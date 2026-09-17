@@ -36,13 +36,13 @@ std::unique_ptr<std::uint64_t> g_heap_value;
 
 // This worker intentionally performs nested calls so stack-frame inspection and
 // thread switching can be tested while several contexts are simultaneously live.
-extern "C" __declspec(noinline) std::uint64_t worker_leaf(unsigned id) {
+extern "C" __declspec(dllexport) __declspec(noinline) std::uint64_t worker_leaf(unsigned id) {
     g_debug_value ^= static_cast<std::uint64_t>(id + 1U);
     return g_debug_value;
 }
 
 // Adds a loop and a local variable so stepping and stack unwinding have useful frames.
-extern "C" __declspec(noinline) std::uint64_t worker_nested(unsigned id) {
+extern "C" __declspec(dllexport) __declspec(noinline) std::uint64_t worker_nested(unsigned id) {
     std::uint64_t local = id;
     for (unsigned index = 0; index != 3U; ++index)
         local += worker_leaf(id + index);
@@ -50,7 +50,7 @@ extern "C" __declspec(noinline) std::uint64_t worker_nested(unsigned id) {
 }
 
 // Keeps each worker distinguishable while waiting on an explicit release signal.
-extern "C" __declspec(noinline) void worker_thread(unsigned id) {
+extern "C" __declspec(dllexport) __declspec(noinline) void worker_thread(unsigned id) {
     const auto value = worker_nested(id);
     if (g_heap_value)
         *g_heap_value += value;
@@ -64,14 +64,14 @@ extern "C" __declspec(noinline) void worker_thread(unsigned id) {
 }
 
 // Provides a stable multi-level call site for step-into and step-over tests.
-extern "C" __declspec(noinline) std::uint64_t compute_value(std::uint64_t value) {
+extern "C" __declspec(dllexport) __declspec(noinline) std::uint64_t compute_value(std::uint64_t value) {
     const auto intermediate = worker_nested(static_cast<unsigned>(value & 3U));
     g_debug_value += intermediate + value;
     return g_debug_value;
 }
 
 // Contains deterministic heap, global, and loop data flow for breakpoint tests.
-extern "C" __declspec(noinline) void debugger_test_entry() {
+extern "C" __declspec(dllexport) __declspec(noinline) void debugger_test_entry() {
     std::uint64_t local = 7U;
     for (unsigned index = 0; index != 4U; ++index)
         local += compute_value(index);
@@ -81,20 +81,23 @@ extern "C" __declspec(noinline) void debugger_test_entry() {
 
 // Raises a controlled first-chance exception. Tests call this only after they
 // have installed an exception expectation, so normal fixture startup is stable.
-extern "C" __declspec(noinline) void trigger_controlled_exception() {
+extern "C" __declspec(dllexport) __declspec(noinline) void trigger_controlled_exception() {
     RaiseException(0xE0424242U, EXCEPTION_NONCONTINUABLE, 0, nullptr);
 }
 
 // Forces one deterministic post-loader stop so tests can resolve PDB symbols
 // without depending on incidental thread callback timing.
-extern "C" __declspec(noinline) void debugger_ready_break() {
+extern "C" __declspec(dllexport) __declspec(noinline) void debugger_ready_break() {
     DebugBreak();
 }
 
-int main(int argc, char** argv) {
+// Exported wrapper target gives trace analysis a stable module-relative entry identity.
+extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) {
+    bool auto_exit = false;
     // The normal debugger fixture remains paused for live tests; recorder runs
     // may opt into a finite execution after exercising the same worker graph.
     if (argc > 1 && std::string_view(argv[1]) == "--auto-exit") {
+        auto_exit = true;
         g_debugger_hold = 0U;
         g_release_workers.store(true, std::memory_order_release);
     }
@@ -112,7 +115,8 @@ int main(int argc, char** argv) {
     // This marker makes manual launches understandable and is not used as a
     // timing primitive by the tests.
     std::cout << "DEBUGGER_READY" << std::endl;
-    debugger_ready_break();
+    if (!auto_exit)
+        debugger_ready_break();
     debugger_test_entry();
     if (g_debugger_trigger_exception == 1U)
         trigger_controlled_exception();
@@ -124,4 +128,9 @@ int main(int argc, char** argv) {
     for (auto& worker : workers)
         worker.join();
     return static_cast<int>(g_debug_value & 0x7fU);
+}
+
+/// Keeps the native process entry point separate from the exported analysis identity.
+int main(int argc, char** argv) {
+    return debugger_main_entry(argc, argv);
 }
