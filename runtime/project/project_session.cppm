@@ -331,20 +331,67 @@ public:
                 core::DiagnosticCode::unsupported,
                 "Complete legacy analyzer profile executed " + std::to_string(unique_legacy_analyzers.size()) +
                 " unique analyzers; expected 34"));
+        std::vector<core::events::EventDraft> promoted_mutations;
+        if (config_.promote_legacy_analysis) {
+            // The legacy context is the compatibility implementation of
+            // Ghidra's Listing/Function model. When requested by a production
+            // runtime consumer, promote its facts into the durable event log
+            // instead of exposing an ephemeral side channel.
+            promoted_mutations.reserve(legacy_context.functions().size() + legacy_context.instructions().size());
+            for (const auto& [entry, legacy_function] : legacy_context.functions()) {
+                core::FunctionSnapshot function;
+                function.key = core::FunctionKey{core::EntityId{core::make_identifier("function", entry)},
+                                                  core::Address{core::AddressSpaceId{"ram"}, entry}};
+                function.name = legacy_function.name.empty() ? "FUN_" + std::to_string(entry) : legacy_function.name;
+                function.analysis_status = "analyzed";
+                for (const auto& range : legacy_function.body_ranges)
+                    function.body.add(core::AddressRange{
+                        core::Address{core::AddressSpaceId{"ram"}, range.start},
+                        core::Address{core::AddressSpaceId{"ram"}, range.end}});
+                if (function.body.empty() && !legacy_function.body.empty())
+                    function.body.add(core::AddressRange{
+                        core::Address{core::AddressSpaceId{"ram"}, *legacy_function.body.begin()},
+                        core::Address{core::AddressSpaceId{"ram"}, *legacy_function.body.rbegin()}});
+                for (const auto instruction_start : legacy_function.instruction_starts)
+                    function.instruction_starts.push_back(instruction_start);
+                for (std::size_t block_index = 0; block_index < legacy_function.blocks.size(); ++block_index) {
+                    const auto& legacy_block = legacy_function.blocks[block_index];
+                    core::BasicBlock block;
+                    block.id = core::EntityId{function.key.entity.value() + ".block." + std::to_string(block_index)};
+                    block.ranges.add(core::AddressRange{
+                        core::Address{core::AddressSpaceId{"ram"}, legacy_block.start},
+                        core::Address{core::AddressSpaceId{"ram"}, legacy_block.end}});
+                    for (const auto address : legacy_block.instructions)
+                        block.instruction_starts.push_back(address);
+                    function.blocks.push_back(std::move(block));
+                }
+                if (!function.body.empty())
+                    promoted_mutations.push_back(
+                        core::events::function_state_changed(config_.id, function, correlation, "legacy-analyzer"));
+            }
+            for (const auto& [address, record] : legacy_context.instructions()) {
+                const auto native_address = core::Address{core::AddressSpaceId{"ram"}, address};
+                auto instruction = core::materialize_decoded_instruction(record.instruction, native_address);
+                instruction.provenance = "legacy-analyzer";
+                promoted_mutations.push_back(core::events::listing_state_changed(config_.id, instruction, correlation));
+            }
+        }
         report->executed_analyzers.insert(report->executed_analyzers.end(), legacy_result.executed_analyzers.begin(),
                                           legacy_result.executed_analyzers.end());
         std::ranges::sort(report->executed_analyzers);
         report->executed_analyzers.erase(
             std::ranges::unique(report->executed_analyzers).begin(), report->executed_analyzers.end());
-        if (!report->commands.empty()) {
+        if (!report->commands.empty() || !promoted_mutations.empty()) {
             std::vector<core::events::EventDraft> mutations;
-            mutations.reserve(report->commands.size());
+            mutations.reserve(report->commands.size() + promoted_mutations.size());
             for (const auto& command : report->commands)
                 mutations.push_back(core::events::EventDraft{
                     config_.id, command.aggregate_kind, command.aggregate_id, command.event_type, 1, correlation,
                     std::nullopt, command.source_service,
                     "mutation-" + command.aggregate_kind + "-" + command.aggregate_id + "-" + command.event_type,
                     command.payload});
+            mutations.insert(mutations.end(), std::make_move_iterator(promoted_mutations.begin()),
+                             std::make_move_iterator(promoted_mutations.end()));
             if (const auto committed = commit(mutations, state_.revision); !committed) {
                 state_.status = ProjectStatus::failed;
                 return std::unexpected(committed.error());

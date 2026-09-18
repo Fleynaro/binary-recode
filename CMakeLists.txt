@@ -16,6 +16,7 @@ add_subdirectory(services)
 add_subdirectory(runtime/project)
 add_subdirectory(tests)
 add_subdirectory(bindings)
+add_subdirectory(runtime/rpc)
 
 add_executable(recode_app src/main.cpp)
 target_link_libraries(recode_app PRIVATE

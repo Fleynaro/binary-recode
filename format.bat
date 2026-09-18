@@ -20,6 +20,7 @@ if /I "%MODE%"=="runtime" set "SOURCE_DIR=%SCRIPT_DIR%runtime"
 if /I "%MODE%"=="services" set "SOURCE_DIR=%SCRIPT_DIR%services"
 if /I "%MODE%"=="tests" set "SOURCE_DIR=%SCRIPT_DIR%tests"
 if /I "%MODE%"=="bindings" set "SOURCE_DIR=%SCRIPT_DIR%bindings"
+if /I "%MODE%"=="rpc" set "SOURCE_DIR=%SCRIPT_DIR%runtime\rpc"
 if not defined SOURCE_DIR goto usage
 
 set /a FILE_COUNT=0
@@ -52,7 +53,7 @@ endlocal
 exit /b 0
 
 :usage
-echo Usage: format.bat [all^|hello^|sleigh^|pe^|function_id^|decompiler^|bsim^|debugger^|trace_recorder^|analyzer^|core^|runtime^|services^|tests^|bindings]
+ echo Usage: format.bat [all^|hello^|sleigh^|pe^|function_id^|decompiler^|bsim^|debugger^|trace_recorder^|analyzer^|core^|runtime^|services^|tests^|bindings^|rpc]
 echo.
 echo Default mode: all.
 endlocal

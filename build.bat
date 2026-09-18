@@ -41,6 +41,11 @@ if /I "%MODE%"=="runtime" (
     set "TEST_FILTER=^recode_runtime_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="rpc" (
+    set "BUILD_TARGET=ghidra-backend recode_runtime_rpc_tests"
+    set "TEST_FILTER=^recode_runtime_rpc_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="services" (
     set "BUILD_TARGET=recode_service_tests"
     set "TEST_FILTER=^recode_service_tests$"
@@ -297,6 +302,7 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="hello" set "BUILD_TARGET=hello_service"
     if /I "%MODE%"=="core" set "BUILD_TARGET=recode_core"
     if /I "%MODE%"=="runtime" set "BUILD_TARGET=recode_runtime"
+    if /I "%MODE%"=="rpc" set "BUILD_TARGET=ghidra-backend"
     if /I "%MODE%"=="services" set "BUILD_TARGET=recode_services"
     if /I "%MODE%"=="services" set "BUILD_TARGET=recode_service_tests"
     if /I "%MODE%"=="project" set "BUILD_TARGET=recode_runtime_project"

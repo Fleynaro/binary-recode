@@ -14,6 +14,9 @@ struct ProjectConfig {
     std::filesystem::path sleigh_specification;
     std::filesystem::path function_id_database;
     bool auto_recover{true};
+    // Promotes the compatibility analyzer context into canonical runtime
+    // events for consumers that require durable post-analysis projections.
+    bool promote_legacy_analysis{false};
 };
 
 /// Identifies the project resource set captured by one load operation.
