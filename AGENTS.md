@@ -36,6 +36,7 @@ The project uses environment variables. Keep this table up to date.
 | Variable | Purpose |
 |---|---|
 | `GHIDRA_INSTALL_DIR` | Path to the installed Ghidra software. |
+| `GHIDRA_SOURCE_DIR` | Root directory of the original Ghidra source tree used for porting, behavior comparison, and source-level reference. |
 | `BINARY_RECODE_DIR` | Root directory of this repository, which contains the backend implementation. |
 | `BINARY_RECODE_VSCODE_DIR` | Root directory of the VS Code extension frontend. This is a separate frontend repository; this repository is the backend. |
 
@@ -43,6 +44,7 @@ The project uses environment variables. Keep this table up to date.
 - Never hard-code environment-variable values in source code.
 - Never commit secrets, machine-specific paths, or other local environment values to Git.
 - When adding a new environment variable, add it to the table above and document its purpose.
+- The original Ghidra sources are always available through `GHIDRA_SOURCE_DIR` when needed. Agents must use them for tasks such as porting functionality from original Ghidra, comparing an existing port against the original implementation, tracing source behavior, or validating compatibility details.
 - `BINARY_RECODE_VSCODE_DIR` points to the VS Code extension frontend. Treat this repository (`BINARY_RECODE_DIR`) as the backend and keep frontend changes in the directory referenced by `BINARY_RECODE_VSCODE_DIR`.
 
 ## PyGhidra Script Execution
