@@ -8,16 +8,29 @@ import analyzer_decompiler_parameter_id;
 import analyzer_test_support;
 import std;
 
+/// Finds the exported target entry so the fixture can add typed helper functions without making
+/// the native unit tests depend on linker ordering or a hard-coded text address.
+[[nodiscard]] std::optional<std::uint64_t> parameter_fixture_entry(const recode::analyzer::AnalysisContext& context) {
+    const auto symbol =
+        std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                     [](const auto& item) { return item.name && *item.name == "parameter_fixture"; });
+    if (symbol == context.image().exported_symbols().end())
+        return std::nullopt;
+    return symbol->address_va;
+}
+
 /// Verifies that the analyzer invokes the native decompiler on a real bounded fixture function.
 TEST(DecompilerParameterId, CompletesNativeParameterPass) {
     auto context = recode::analyzer::tests::load_fixture("decompiler_parameter_id");
     context.options().decompiler_parameter_id = true;
-    ASSERT_TRUE(context.disassemble_flow(0x140001000ULL));
-    ASSERT_TRUE(context.create_function(0x140001000ULL, "parameter_target"));
+    const auto entry = parameter_fixture_entry(context);
+    ASSERT_TRUE(entry.has_value());
+    ASSERT_TRUE(context.disassemble_flow(*entry));
+    ASSERT_TRUE(context.create_function(*entry, "parameter_target"));
     recode::analyzer::DecompilerParameterIdAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
-    const auto* function = context.function_at(0x140001000ULL);
+    const auto* function = context.function_at(*entry);
     ASSERT_NE(function, nullptr);
     EXPECT_TRUE(function->parameter_id_complete);
 }
@@ -26,14 +39,16 @@ TEST(DecompilerParameterId, CompletesNativeParameterPass) {
 TEST(DecompilerParameterId, PreservesCompletedState) {
     auto context = recode::analyzer::tests::load_fixture("decompiler_parameter_id");
     context.options().decompiler_parameter_id = true;
-    ASSERT_TRUE(context.disassemble_flow(0x140001000ULL));
-    ASSERT_TRUE(context.create_function(0x140001000ULL, "parameter_target"));
-    ASSERT_TRUE(context.set_parameter_id_complete(0x140001000ULL));
-    const auto before = context.function_at(0x140001000ULL)->parameters;
+    const auto entry = parameter_fixture_entry(context);
+    ASSERT_TRUE(entry.has_value());
+    ASSERT_TRUE(context.disassemble_flow(*entry));
+    ASSERT_TRUE(context.create_function(*entry, "parameter_target"));
+    ASSERT_TRUE(context.set_parameter_id_complete(*entry));
+    const auto before = context.function_at(*entry)->parameters;
     recode::analyzer::DecompilerParameterIdAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
-    EXPECT_EQ(context.function_at(0x140001000ULL)->parameters, before);
+    EXPECT_EQ(context.function_at(*entry)->parameters, before);
 }
 
 /// Verifies that an unsupported integration body is skipped without escaping

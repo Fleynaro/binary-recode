@@ -18,14 +18,15 @@ def address_text(address) -> str:
     return f"0x{int(address.getOffset()):016X}"
 
 
-def configure_analysis(project, program, pdb_path: Path, include_target: bool) -> list[str]:
-    """Configure PDB type import first, then retain it while running the target analyzer."""
+def configure_analysis(project, program, pdb_path: Path, include_target: bool,
+                       include_dependencies: bool = True) -> list[str]:
+    """Configure optional PDB setup and the target analyzer independently."""
     from ghidra.framework.options import OptionType
     from ghidra.app.plugin.core.analysis import PdbUniversalAnalyzer
     from java.io import File
 
     options = project.getAnalysisOptions(program)
-    enabled_names = set(DEPENDENCIES)
+    enabled_names = set(DEPENDENCIES if include_dependencies else ())
     if include_target:
         enabled_names.add(ANALYZER)
     for name in options.getOptionNames():
@@ -61,6 +62,54 @@ def prepare_code(program) -> None:
         committed = True
     finally:
         program.endTransaction(tx, committed)
+
+
+def seed_weak_signature(program) -> None:
+    """Replace imported types with unlocked, same-size wrong types for a real recovery delta."""
+    from ghidra.program.model.data import LongLongDataType, UnsignedIntegerDataType
+    from ghidra.program.model.symbol import SourceType
+
+    functions = [function for function in program.getFunctionManager().getFunctions(True)
+                 if not function.isExternal() and "parameter_fixture" in function.getName()]
+    if len(functions) != 1:
+        raise RuntimeError(f"Expected one parameter_fixture function, found {len(functions)}")
+
+    function = functions[0]
+    parameters = list(function.getParameters())
+    if len(parameters) != 3:
+        raise RuntimeError(f"Expected three seeded parameters, found {len(parameters)}")
+
+    transaction = program.startTransaction("Seed weak Parameter ID signature")
+    committed = False
+    try:
+        # Keep the PDB-derived ABI locations while making every type a deliberately
+        # misleading analysis fact.  The decompiler must replace these with the
+        # integer and pointer types proven by the machine-code uses.
+        parameters[0].setDataType(UnsignedIntegerDataType.dataType, SourceType.DEFAULT)
+        parameters[1].setDataType(LongLongDataType.dataType, SourceType.DEFAULT)
+        parameters[2].setDataType(LongLongDataType.dataType, SourceType.DEFAULT)
+        function.getReturn().setDataType(UnsignedIntegerDataType.dataType, SourceType.DEFAULT)
+        function.setSignatureSource(SourceType.DEFAULT)
+        committed = True
+    finally:
+        program.endTransaction(transaction, committed)
+
+
+def run_target_analyzer(program) -> None:
+    """Invoke the real Java analyzer command on the prepared target function."""
+    from ghidra.app.plugin.core.analysis import DecompilerFunctionAnalyzer
+    from ghidra.program.model.address import AddressSet
+    from ghidra.util.task import TaskMonitor
+    from ghidra.app.util.importer import MessageLog
+
+    targets = [function for function in program.getFunctionManager().getFunctions(True)
+               if not function.isExternal() and "parameter_fixture" in function.getName()]
+    if len(targets) != 1:
+        raise RuntimeError(f"Expected one target analyzer function, found {len(targets)}")
+    entries = AddressSet(targets[0].getEntryPoint())
+    analyzer = DecompilerFunctionAnalyzer()
+    if not analyzer.added(program, entries, TaskMonitor.DUMMY, MessageLog()):
+        raise RuntimeError("Decompiler Parameter ID analyzer returned failure")
 
 
 def parameter_facts(program):
@@ -120,6 +169,34 @@ def delta_lines(before, after) -> list[str]:
     return lines
 
 
+def has_parameter_type_delta(before, after) -> bool:
+    """Return whether a common fixture function changed at least one parameter type."""
+    before_by_address = {row[0]: row for row in before}
+    after_by_address = {row[0]: row for row in after}
+    for address in sorted(set(before_by_address) & set(after_by_address)):
+        old_parameters = before_by_address[address][2]
+        new_parameters = after_by_address[address][2]
+        if len(old_parameters) != len(new_parameters):
+            continue
+        if any(old[1] != new[1] for old, new in zip(old_parameters, new_parameters)):
+            return True
+    return False
+
+
+def parameter_storage_unchanged(before, after) -> bool:
+    """Return whether the type recovery kept every parameter in its seeded ABI storage."""
+    before_by_address = {row[0]: row for row in before}
+    after_by_address = {row[0]: row for row in after}
+    for address in sorted(set(before_by_address) & set(after_by_address)):
+        old_parameters = before_by_address[address][2]
+        new_parameters = after_by_address[address][2]
+        if len(old_parameters) != len(new_parameters):
+            return False
+        if any(old[2] != new[2] for old, new in zip(old_parameters, new_parameters)):
+            return False
+    return set(before_by_address) == set(after_by_address)
+
+
 def signature_table(lines: list[str], phase: str, rows) -> None:
     """Append one phase table containing only fixture function parameter facts."""
     lines.extend([f"## {phase}", "", "| Function | Name | Return type | Parameter | Type | Storage |", "| --- | --- | --- | --- | --- | --- |"])
@@ -144,7 +221,9 @@ def report(input_path: Path, enabled: list[str], before, after) -> str:
         for address, name, parameters, return_type in after
         for value in [return_type, *(item for parameter in parameters for item in parameter[:2])]
     )
-    lines.extend(["", "## Fixture Assertions", "", f"- **Fixture functions before target analysis:** `{len(before)}`", f"- **Fixture functions after target analysis:** `{len(after)}`", f"- **Meaningful post-analysis types:** `{str(meaningful).lower()}`", "- PDB Universal supplies the source-level type baseline; Decompiler Parameter ID is run afterward and must preserve it.", ""])
+    changed_types = has_parameter_type_delta(before, after)
+    storage_unchanged = parameter_storage_unchanged(before, after)
+    lines.extend(["", "## Fixture Assertions", "", f"- **Fixture functions before target analysis:** `{len(before)}`", f"- **Fixture functions after target analysis:** `{len(after)}`", f"- **Meaningful post-analysis types:** `{str(meaningful).lower()}`", f"- **Parameter types changed:** `{str(changed_types).lower()}`", f"- **Parameter storage unchanged:** `{str(storage_unchanged).lower()}`", "- PDB Universal supplies ABI storage only; the fixture then seeds wrong same-size types, and Decompiler Parameter ID must replace them with types recovered from machine-code use.", ""])
     lines.extend(delta_lines(before, after))
     return "\n".join(lines)
 
@@ -184,16 +263,21 @@ def main() -> int:
             raise RuntimeError(f"Unexpected PDB analysis options: {pdb_enabled}")
         project.analyze(program)
         prepare_code(program)
+        seed_weak_signature(program)
         before = parameter_facts(program)
-        enabled = configure_analysis(project, program, pdb_path, True)
-        if enabled != sorted([ANALYZER, *DEPENDENCIES]):
+        enabled = configure_analysis(project, program, pdb_path, True, include_dependencies=False)
+        if enabled != [ANALYZER]:
             raise RuntimeError(f"Unexpected enabled analysis options: {enabled}")
-        project.analyze(program)
+        run_target_analyzer(program)
         after = parameter_facts(program)
         if not after or any("undefined" in value.lower() or "unknown" in value.lower()
                             for _, _, parameters, return_type in after
                             for value in [return_type, *(item for parameter in parameters for item in parameter[:2])]):
             raise RuntimeError(f"Meaningful parameter types were not preserved: before={before}, after={after}")
+        if not has_parameter_type_delta(before, after):
+            raise RuntimeError(f"Decompiler Parameter ID produced no parameter type change: before={before}, after={after}")
+        if not parameter_storage_unchanged(before, after):
+            raise RuntimeError(f"Decompiler Parameter ID changed parameter storage unexpectedly: before={before}, after={after}")
         output_path.write_text(report(input_path, enabled, before, after), encoding="utf-8", newline="\n")
         project.save(program)
         print(f"[+] Wrote {output_path}")

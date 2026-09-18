@@ -5,31 +5,43 @@
 ## Analysis Configuration
 
 - **Input:** `test_decompiler_parameter_id.exe`
-- **Enabled boolean analyzers:** `Decompiler Parameter ID, PDB Universal`
+- **Enabled boolean analyzers:** `Decompiler Parameter ID`
 
 ## Before target analysis
 
 | Function | Name | Return type | Parameter | Type | Storage |
 | --- | --- | --- | --- | --- | --- |
-| `0x0000000140001000` | `parameter_fixture` | `int` | `param_1` | `int` | `ECX:4` |
-| `0x0000000140001000` | `parameter_fixture` | `int` | `param_2` | `char *` | `RDX:8` |
-| `0x0000000140001000` | `parameter_fixture` | `int` | `param_3` | `int *` | `R8:8` |
+| `0x0000000140001038` | `parameter_fixture` | `uint` | `param_1` | `uint` | `ECX:4` |
+| `0x0000000140001038` | `parameter_fixture` | `uint` | `param_2` | `longlong` | `RDX:8` |
+| `0x0000000140001038` | `parameter_fixture` | `uint` | `param_3` | `longlong` | `R8:8` |
 
 ## After target analysis
 
 | Function | Name | Return type | Parameter | Type | Storage |
 | --- | --- | --- | --- | --- | --- |
-| `0x0000000140001000` | `parameter_fixture` | `int` | `param_1` | `int` | `ECX:4` |
-| `0x0000000140001000` | `parameter_fixture` | `int` | `param_2` | `char *` | `RDX:8` |
-| `0x0000000140001000` | `parameter_fixture` | `int` | `param_3` | `int *` | `R8:8` |
+| `0x0000000140001038` | `parameter_fixture` | `uint` | `param_1` | `int` | `ECX:4` |
+| `0x0000000140001038` | `parameter_fixture` | `uint` | `param_2` | `char *` | `RDX:8` |
+| `0x0000000140001038` | `parameter_fixture` | `uint` | `param_3` | `uint *` | `R8:8` |
 
 ## Fixture Assertions
 
 - **Fixture functions before target analysis:** `1`
 - **Fixture functions after target analysis:** `1`
 - **Meaningful post-analysis types:** `true`
-- PDB Universal supplies the source-level type baseline; Decompiler Parameter ID is run afterward and must preserve it.
+- **Parameter types changed:** `true`
+- **Parameter storage unchanged:** `true`
+- PDB Universal supplies ABI storage only; the fixture then seeds wrong same-size types, and Decompiler Parameter ID must replace them with types recovered from machine-code use.
 
 ## Delta
 
-No changes observed
+### Added rows
+
+- None
+
+### Removed rows
+
+- None
+
+### Changed rows
+
+- `0x0000000140001038` `parameter_fixture` returns `uint` parameters `param_1: uint [ECX:4]; param_2: longlong [RDX:8]; param_3: longlong [R8:8]` -> `0x0000000140001038` `parameter_fixture` returns `uint` parameters `param_1: int [ECX:4]; param_2: char * [RDX:8]; param_3: uint * [R8:8]`
