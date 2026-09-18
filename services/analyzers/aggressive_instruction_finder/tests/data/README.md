@@ -17,7 +17,7 @@ CRT-free no-inline functions provide real x64 bytes and stable PE retention with
 MSVC x64 and the linker invoked by `build.bat`; `/OPT:NOICF` and the fixture's no-inline functions preserve repeated starts.
 
 ## Required Auxiliary Files
-The local `build.bat`, the generated executable, and the repository `TEST/run_ghidra_python.bat` wrapper are required; no fixture-local database is required.
+The local `build.bat`, the generated executable, and the repository `scripts/run_ghidra_python.bat` wrapper are required; no fixture-local database is required.
 
 ## Ghidra Analysis Options
 Enable `Aggressive Instruction Finder` and leave `Create Analysis Bookmarks` enabled; the script disables unrelated boolean analyzers.
@@ -47,7 +47,7 @@ This fixture exercises the analyzer's minimum-function guard, repeated-start has
 ## Dependencies
 
 - MSVC x64 tools and the Windows linker are required by [`build.bat`](build.bat).
-- PyGhidra must be launched through [`../../../../TEST/run_ghidra_python.bat`](../../../../TEST/run_ghidra_python.bat).
+- PyGhidra must be launched through [`../../../../../scripts/run_ghidra_python.bat`](../../../../../scripts/run_ghidra_python.bat).
 - The target language must provide executable x64 disassembly and a pseudo-disassembler.
 
 ## Limitations

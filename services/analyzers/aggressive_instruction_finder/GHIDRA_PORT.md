@@ -54,4 +54,4 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
 uses the real fixture and hardcodes the `0x140001300` bookmark from
 [`tests/data/test_aggressive_instruction_finder.md`](tests/data/test_aggressive_instruction_finder.md).
 It never reads Markdown at runtime. PyGhidra generation uses the required
-[`TEST/run_ghidra_python.bat`](../../../../TEST/run_ghidra_python.bat) wrapper.
+[`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat) wrapper.

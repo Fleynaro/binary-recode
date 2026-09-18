@@ -17,7 +17,7 @@ The fixed PE base and section alignment make two address-like immediate operands
 MSVC x64 and the deterministic linker configuration in `build.bat`.
 
 ## Required Auxiliary Files
-The PE loader, disassembler, and `TEST/run_ghidra_python.bat` are required; no external database is used.
+The PE loader, disassembler, and `scripts/run_ghidra_python.bat` are required; no external database is used.
 
 ## Ghidra Analysis Options
 Enable only `Scalar Operand References` after explicit disassembly and disable unrelated boolean analyzers.
@@ -67,5 +67,5 @@ The fixture deliberately fixes the PE image base and uses section-aligned addres
 ## Reproduction
 
 Run `build.bat`, then
-`TEST\\run_ghidra_python.bat \features\\analyzer\\test_data\\scalar_operand_references\\run_ghidra.py`
+`scripts\\run_ghidra_python.bat \features\\analyzer\\test_data\\scalar_operand_references\\run_ghidra.py`
 from the repository root.

@@ -17,7 +17,7 @@ The raw sequence is an actual byte-level match for the installed x64 Windows pat
 MSVC x64 `/Od /Oy-` and the retention options in `build.bat`.
 
 ## Required Auxiliary Files
-The x86-64 Windows pattern XML/constraints, PE loader/disassembler, and `TEST/run_ghidra_python.bat` are required.
+The x86-64 Windows pattern XML/constraints, PE loader/disassembler, and `scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 Enable the main and phase-specific `Function Start Search` options selected by `run_ghidra.py`.
@@ -47,7 +47,7 @@ real x86-64 Windows `SUB RSP, imm` patterns in the local
 
 ## Reproduction
 
-Run `build.bat`, then the script through `TEST\\run_ghidra_python.bat`.
+Run `build.bat`, then the script through `scripts\\run_ghidra_python.bat`.
 
 The script disassembles bytes without code analysis, removes only the positive
 candidate function, and retains the negative candidate. The observable result is

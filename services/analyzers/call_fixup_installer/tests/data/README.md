@@ -17,7 +17,7 @@ The exact compiler-spec target name gives the analyzer a real discoverable funct
 MSVC x64 and the linker as invoked by `build.bat`.
 
 ## Required Auxiliary Files
-The x86-64 Windows compiler specification containing `security_check_cookie` and `TEST/run_ghidra_python.bat` are required.
+The x86-64 Windows compiler specification containing `security_check_cookie` and `scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 Enable `Call-Fixup Installer` and disable unrelated boolean analyzers.
@@ -47,7 +47,7 @@ The fixture targets the `security_check_cookie` call-fixup declared in `Ghidra/P
 ## Dependencies
 
 - MSVC x64 tools and the Windows linker are required by [`build.bat`](build.bat).
-- PyGhidra must be launched through [`../../../../TEST/run_ghidra_python.bat`](../../../../TEST/run_ghidra_python.bat).
+- PyGhidra must be launched through [`../../../../../scripts/run_ghidra_python.bat`](../../../../../scripts/run_ghidra_python.bat).
 - The imported language must select the x86-64 Windows compiler specification containing the target. No auxiliary fixture file is required.
 
 ## Limitations

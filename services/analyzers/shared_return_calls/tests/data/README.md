@@ -17,7 +17,7 @@ An optimized no-inline forwarding function gives MSVC a legitimate opportunity t
 MSVC x64 optimization and linker retention options from `build.bat`.
 
 ## Required Auxiliary Files
-The PE loader, disassembler, and `TEST/run_ghidra_python.bat` are required; no external database is used.
+The PE loader, disassembler, and `scripts/run_ghidra_python.bat` are required; no external database is used.
 
 ## Ghidra Analysis Options
 Enable only `Shared Return Calls` after seeding the required destination function.
@@ -69,5 +69,5 @@ the analyzer discovered that seed.
 ## Reproduction
 
 Run `build.bat`, then
-`TEST\\run_ghidra_python.bat \features\\analyzer\\test_data\\shared_return_calls\\run_ghidra.py`
+`scripts\\run_ghidra_python.bat \features\\analyzer\\test_data\\shared_return_calls\\run_ghidra.py`
 from the repository root.

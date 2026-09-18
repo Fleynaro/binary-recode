@@ -17,7 +17,7 @@ Real namespace, instance, and static methods produce decorated exports without P
 MSVC x64 and the linker as invoked by `build.bat`; no-inline and volatile state retain the methods.
 
 ## Required Auxiliary Files
-The Microsoft Demangler feature, PE loader/disassembler, and `TEST/run_ghidra_python.bat` are required.
+The Microsoft Demangler feature, PE loader/disassembler, and `scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 Enable only `Demangler Microsoft`, with signature application configured by the script.

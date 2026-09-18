@@ -44,8 +44,8 @@ The project uses environment variables. Keep this table up to date.
 
 ## PyGhidra Script Execution
 
-- Every PyGhidra Python script, including test and diagnostic scripts, must be launched through [`TEST/run_ghidra_python.bat`](TEST/run_ghidra_python.bat).
-- Use `TEST\run_ghidra_python.bat <script.py> [script arguments...]` from the repository root, or pass the script path relative to the `TEST` directory when invoking the wrapper from another directory.
+- Every PyGhidra Python script, including test and diagnostic scripts, must be launched through [`scripts/run_ghidra_python.bat`](scripts/run_ghidra_python.bat).
+- Use `scripts\run_ghidra_python.bat <script.py> [script arguments...]` from the repository root, or pass the script path relative to the `scripts` directory when invoking the wrapper from another directory.
 - Do not launch PyGhidra scripts directly with `python`, `python.exe`, `pyghidraRun`, or `pyghidraRun.bat`; the wrapper is required because it selects and validates the PyGhidra virtual environment and forwards the script arguments consistently.
 
 ## C++

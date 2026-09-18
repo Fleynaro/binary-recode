@@ -17,7 +17,7 @@ Real arithmetic, multiple parameters, and a direct caller give the decompiler ob
 MSVC x64 and the Windows linker as invoked by `build.bat`.
 
 ## Required Auxiliary Files
-The PE loader, decompiler language support, and `TEST/run_ghidra_python.bat` are required; no PDB is required.
+The PE loader, decompiler language support, and `scripts/run_ghidra_python.bat` are required; no PDB is required.
 
 ## Ghidra Analysis Options
 Enable `Call Convention ID` after the script prepares the eligible function and disable unrelated boolean analyzers.
@@ -47,7 +47,7 @@ The analyzer intentionally does not infer a convention for every function. The h
 ## Dependencies
 
 - MSVC x64 tools and the Windows linker are required by [`build.bat`](build.bat).
-- PyGhidra must be launched through [`../../../../TEST/run_ghidra_python.bat`](../../../../TEST/run_ghidra_python.bat).
+- PyGhidra must be launched through [`../../../../../scripts/run_ghidra_python.bat`](../../../../../scripts/run_ghidra_python.bat).
 - The imported language must support p-code and expose more than one calling convention; the x86-64 Windows language does so.
 
 ## Limitations

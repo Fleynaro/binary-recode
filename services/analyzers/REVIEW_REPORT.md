@@ -86,7 +86,7 @@
 - Actual behavior: generated original reports can disagree with native expectations without failing native tests.
 - Impact: focused green tests do not establish 1:1 behavior.
 - Root cause: fixture/oracle and native test graphs are separate and architecture support is shared/hard-coded.
-- Recommended fix: add native integration/parity tests and architecture-aware fixture loading; keep wrapper execution through `TEST/run_ghidra_python.bat`.
+- Recommended fix: add native integration/parity tests and architecture-aware fixture loading; keep wrapper execution through `scripts/run_ghidra_python.bat`.
 - Regression risks: environment-dependent PyGhidra tests require clear skip/failure policy.
 - Relevant tests or validation: detailed module reports identify exact test validity limitations.
 
@@ -130,7 +130,7 @@
 
 - [x] No fixture runner or Markdown oracle was edited during remediation.
 - [x] No secrets or environment values were read into the report; `.env` is absent in this worktree.
-- [x] `TEST/run_ghidra_python.bat` was inspected; it validates `GHIDRA_INSTALL_DIR` and PyGhidra before execution.
+- [x] `scripts/run_ghidra_python.bat` was inspected; it validates `GHIDRA_INSTALL_DIR` and PyGhidra before execution.
 
 ## Validation Results
 

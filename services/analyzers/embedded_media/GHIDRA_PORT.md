@@ -54,4 +54,4 @@ This file records the native port of **Embedded Media**. It complements
 the seven fixture rows from [`tests/data/test_embedded_media.md`](tests/data/test_embedded_media.md)
 and never reads Markdown at runtime. The executable fixture and its generator
 are in [`tests/data/`](tests/data/), with PyGhidra execution required through
-[`TEST/run_ghidra_python.bat`](../../../../TEST/run_ghidra_python.bat).
+[`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat).

@@ -17,7 +17,7 @@ An exported local name matches the authoritative PE list without linking the CRT
 MSVC x64 and the CRT-free linker configuration in `build.bat`.
 
 ## Required Auxiliary Files
-`Ghidra/Features/Base/data/PEFunctionsThatDoNotReturn`, the PE loader, and `TEST/run_ghidra_python.bat` are required.
+`Ghidra/Features/Base/data/PEFunctionsThatDoNotReturn`, the PE loader, and `scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 Enable only `Non-Returning Functions - Known` and its bookmark behavior.
@@ -46,7 +46,7 @@ is an exact entry in `Ghidra/Features/Base/data/PEFunctionsThatDoNotReturn`.
 
 ## Reproduction
 
-Run `build.bat`, then the script through `TEST\\run_ghidra_python.bat`.
+Run `build.bat`, then the script through `scripts\\run_ghidra_python.bat`.
 
 The real analyzer obtains names from the format-constrained PE data file; the
 fixture's exported local symbol supplies that name without depending on a host

@@ -17,7 +17,7 @@ Real Microsoft x64 ABI integer and pointer use is paired with compiler-emitted C
 MSVC x64 and the deterministic options in `build.bat`, including no-inline behavior and `/DEBUG:FULL` PDB emission.
 
 ## Required Auxiliary Files
-Ghidra Decompiler and PDB Universal support, the PE loader/disassembler, the matching `.pdb`, and `TEST/run_ghidra_python.bat` are required.
+Ghidra Decompiler and PDB Universal support, the PE loader/disassembler, the matching `.pdb`, and `scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 The script enables `PDB Universal` first to import types, then keeps it enabled with `Decompiler Parameter ID` while the target runs.

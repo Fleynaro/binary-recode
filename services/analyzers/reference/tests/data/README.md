@@ -19,7 +19,7 @@ fixture assumptions.
 MSVC x64 and the deterministic linker configuration in `build.bat`.
 
 ## Required Auxiliary Files
-The PE loader, disassembler, and `TEST/run_ghidra_python.bat` are required; no manual symbol database is used.
+The PE loader, disassembler, and `scripts/run_ghidra_python.bat` are required; no manual symbol database is used.
 
 ## Ghidra Analysis Options
 Enable only `Reference` after the script's explicit disassembly prerequisite.
@@ -75,5 +75,5 @@ compiler-dependent instruction addresses unasserted.
 ## Reproduction
 
 Run `build.bat`, then
-`TEST\\run_ghidra_python.bat \features\\analyzer\\test_data\\reference\\run_ghidra.py`
+`scripts\\run_ghidra_python.bat \features\\analyzer\\test_data\\reference\\run_ghidra.py`
 from the repository root.

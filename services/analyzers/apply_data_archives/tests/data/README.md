@@ -17,7 +17,7 @@ An exported function with the archive's stable name tests real symbol matching w
 MSVC x64 and the Windows linker as invoked by `build.bat`.
 
 ## Required Auxiliary Files
-The installed `Ghidra/Features/Base/data/typeinfo/generic/generic_clib_64.gdt` archive and `TEST/run_ghidra_python.bat` are required in addition to the generated PE.
+The installed `Ghidra/Features/Base/data/typeinfo/generic/generic_clib_64.gdt` archive and `scripts/run_ghidra_python.bat` are required in addition to the generated PE.
 
 ## Ghidra Analysis Options
 Set `Archive Chooser` to `generic_clib_64.gdt`, enable `Apply Data Archives`, and disable unrelated boolean analyzers.
@@ -47,7 +47,7 @@ This fixture exercises `ApplyDataArchiveAnalyzer`'s user-selected built-in archi
 ## Dependencies
 
 - MSVC x64 tools and the Windows linker are required by [`build.bat`](build.bat).
-- PyGhidra must be launched through [`../../../../TEST/run_ghidra_python.bat`](../../../../TEST/run_ghidra_python.bat).
+- PyGhidra must be launched through [`../../../../../scripts/run_ghidra_python.bat`](../../../../../scripts/run_ghidra_python.bat).
 - The installed Ghidra distribution must contain `Ghidra/Features/Base/data/typeinfo/generic/generic_clib_64.gdt`. This is an analyzer input, not a fixture-local auxiliary file, because archive paths are installation-specific.
 
 ## Limitations

@@ -17,7 +17,7 @@ Read-only arrays with real container structure test the analyzer's byte patterns
 MSVC x64 and the linker as invoked by `build.bat`.
 
 ## Required Auxiliary Files
-The PE loader, `TEST/run_ghidra_python.bat`, and generated executable are required; no external media database is used.
+The PE loader, `scripts/run_ghidra_python.bat`, and generated executable are required; no external media database is used.
 
 ## Ghidra Analysis Options
 Enable only `Embedded Media` and leave `Create Analysis Bookmarks` enabled.
@@ -49,7 +49,7 @@ analysis bookmarks actually created by Ghidra.
 ## Reproduction
 
 Run `build.bat` from this directory, then run
-`TEST\\run_ghidra_python.bat \features\\analyzer\\test_data\\embedded_media\\run_ghidra.py`
+`scripts\\run_ghidra_python.bat \features\\analyzer\\test_data\\embedded_media\\run_ghidra.py`
 from the repository root. The script accepts an optional executable and report
 path.
 

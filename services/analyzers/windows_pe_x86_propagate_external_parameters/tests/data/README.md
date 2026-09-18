@@ -17,7 +17,7 @@ The x86 calling convention and literal PUSH mnemonics are the analyzer's actual 
 MSVC x86 environment selected by `VsDevCmd.bat -arch=x86`, as invoked by `build.bat`.
 
 ## Required Auxiliary Files
-The Windows SDK import library, matching PDB, PE loader, and `TEST/run_ghidra_python.bat` are required.
+The Windows SDK import library, matching PDB, PE loader, and `scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 Enable the named byte analyzer and its explicit `PDB Universal` dependency as configured by `run_ghidra.py`.
@@ -75,5 +75,5 @@ before invoking the real target analyzer; it does not synthesize target comments
 labels, data, or report rows.
 
 Run `build.bat`, then execute
-`TEST\\run_ghidra_python.bat \features\\analyzer\\test_data\\windows_pe_x86_propagate_external_parameters\\run_ghidra.py`
+`scripts\\run_ghidra_python.bat \features\\analyzer\\test_data\\windows_pe_x86_propagate_external_parameters\\run_ghidra.py`
 from the repository root.

@@ -17,7 +17,7 @@ The deterministic arithmetic body exceeds FID's minimum and is compiled twice, g
 MSVC x64 and the linker as invoked by `build.bat`; both builds must preserve identical function bytes.
 
 ## Required Auxiliary Files
-The generated library PE, packed `.fidb`, PE loader, Function ID feature, and `TEST/run_ghidra_python.bat` are required.
+The generated library PE, packed `.fidb`, PE loader, Function ID feature, and `scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 Enable only `Function ID` after the script creates and selects a language-compatible FID database.
@@ -55,7 +55,7 @@ the target PE. No hashes, database rows, or labels are invented by the script.
 ## Reproduction
 
 Run `build.bat`, then run the fixture script through
-`TEST\\run_ghidra_python.bat`. The script accepts an optional target executable
+`scripts\\run_ghidra_python.bat`. The script accepts an optional target executable
 and report path; the library PE and `.fidb` remain beside the script.
 
 The real mechanism matters here: `FidService.hashFunction` produces records via

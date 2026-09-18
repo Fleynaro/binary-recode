@@ -17,7 +17,7 @@ Optimized dense integral cases encourage a real jump table while the sparse case
 MSVC x64 `/O2 /Ob0 /GL-` with linker retention options from `build.bat`.
 
 ## Required Auxiliary Files
-Ghidra Decompiler support, the PE loader/disassembler, and `TEST/run_ghidra_python.bat` are required.
+Ghidra Decompiler support, the PE loader/disassembler, and `scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 Enable only `Decompiler Switch Analysis`; functions and instructions are prepared explicitly.

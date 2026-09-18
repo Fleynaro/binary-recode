@@ -17,7 +17,7 @@ Const pointers in `.rdata` provide relocations, and the explicit pointer-slot lo
 MSVC x64 and the linker as invoked by `build.bat`.
 
 ## Required Auxiliary Files
-The PE loader, `Reference` prerequisite, and `TEST/run_ghidra_python.bat` are required; no CRT or manual symbol database is used.
+The PE loader, `Reference` prerequisite, and `scripts/run_ghidra_python.bat` are required; no CRT or manual symbol database is used.
 
 ## Ghidra Analysis Options
 Retain `Reference`, enable `Data Reference`, and disable unrelated boolean analyzers.
@@ -49,7 +49,7 @@ The target is [`Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analys
 
 ## Dependencies
 
-The C++ fixture requires MSVC x64. The PyGhidra run requires [`TEST/run_ghidra_python.bat`](../../../../../TEST/run_ghidra_python.bat), the PE loader, and the `Reference` analysis prerequisite. No CRT or manual symbol database is used.
+The C++ fixture requires MSVC x64. The PyGhidra run requires [`scripts/run_ghidra_python.bat`](../../../../../scripts/run_ghidra_python.bat), the PE loader, and the `Reference` analysis prerequisite. No CRT or manual symbol database is used.
 
 ## Limitations
 

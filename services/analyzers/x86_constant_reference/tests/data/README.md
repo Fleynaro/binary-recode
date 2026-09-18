@@ -17,7 +17,7 @@ MSVC x86 inline assembly forces the exact LEA pattern and prevents x64 code gene
 MSVC x86 selected by `VsDevCmd.bat -arch=x86`, with inline assembly enabled as invoked by `build.bat`.
 
 ## Required Auxiliary Files
-The x86 PE language, PE loader, and `TEST/run_ghidra_python.bat` are required; no auxiliary database is used.
+The x86 PE language, PE loader, and `scripts/run_ghidra_python.bat` are required; no auxiliary database is used.
 
 ## Ghidra Analysis Options
 Enable only the exact processor-specific analyzer selected by `run_ghidra.py`.
@@ -64,5 +64,5 @@ required to test the requested behavior; an x64 fixture would select a different
 language and analyzer.
 
 Run `build.bat`, then execute
-`TEST\\run_ghidra_python.bat \features\\analyzer\\test_data\\x86_constant_reference\\run_ghidra.py`
+`scripts\\run_ghidra_python.bat \features\\analyzer\\test_data\\x86_constant_reference\\run_ghidra.py`
 from the repository root.

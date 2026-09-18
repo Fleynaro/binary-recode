@@ -54,4 +54,4 @@ hardcodes the fixture addresses and the expected one-row `CALL_RETURN` delta
 from [`tests/data/test_shared_return_calls.md`](tests/data/test_shared_return_calls.md).
 Tests never read Markdown at runtime and use the real PE fixture for provider
 memory validation. PyGhidra scripts must use
-[`TEST/run_ghidra_python.bat`](../../../../TEST/run_ghidra_python.bat).
+[`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat).

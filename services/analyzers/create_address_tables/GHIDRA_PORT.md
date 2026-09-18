@@ -56,4 +56,4 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
 hardcodes the four pointer rows at `0x140002038` through `0x140002050` from
 [`tests/data/test_create_address_tables.md`](tests/data/test_create_address_tables.md)
 and never reads Markdown at runtime. PyGhidra scripts use the required
-[`TEST/run_ghidra_python.bat`](../../../../TEST/run_ghidra_python.bat) wrapper.
+[`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat) wrapper.

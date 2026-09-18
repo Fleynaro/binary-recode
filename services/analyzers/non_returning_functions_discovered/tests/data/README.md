@@ -17,7 +17,7 @@ MSVC `__debugbreak` emits the authoritative x86 `INT3` instruction while preserv
 MSVC x64 with intrinsic support and linker retention as invoked by `build.bat`.
 
 ## Required Auxiliary Files
-The PE loader/disassembler and `TEST/run_ghidra_python.bat` are required; no external no-return database is needed for this discovered path.
+The PE loader/disassembler and `scripts/run_ghidra_python.bat` are required; no external no-return database is needed for this discovered path.
 
 ## Ghidra Analysis Options
 Enable only `Non-Returning Functions - Discovered`, set threshold to three, and disable `Repair Flow Damage` as configured by the script.
@@ -48,7 +48,7 @@ and marks the target when the configured threshold of three is reached.
 
 ## Reproduction
 
-Run `build.bat`, then the script through `TEST\\run_ghidra_python.bat`.
+Run `build.bat`, then the script through `scripts\\run_ghidra_python.bat`.
 
 The harness creates functions only at real exported starts so the analyzer sees
 the same existing-function prerequisite it would see after disassembly. It does

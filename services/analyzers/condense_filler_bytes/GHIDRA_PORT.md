@@ -48,4 +48,4 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
 uses the real fixture and hardcodes the `0x1400002B9`/one-byte result from
 [`tests/data/test_condense_filler_bytes.md`](tests/data/test_condense_filler_bytes.md).
 It never reads the Markdown file at runtime. PyGhidra fixture scripts must be
-launched via [`TEST/run_ghidra_python.bat`](../../../../TEST/run_ghidra_python.bat).
+launched via [`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat).

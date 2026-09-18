@@ -17,7 +17,7 @@ Actual `.rc` compilation and loader-created resource symbols test ID resolution 
 MSVC x64, Windows SDK `rc.exe`, and linker options from `build.bat`.
 
 ## Required Auxiliary Files
-`test_windows_resource_reference.rc`, `resource.h`, Windows SDK tools, the PE loader, and `TEST/run_ghidra_python.bat` are required.
+`test_windows_resource_reference.rc`, `resource.h`, Windows SDK tools, the PE loader, and `scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 Enable only `WindowsResourceReference` after explicit disassembly; the script initializes the Ghidra script bundle host required by the wrapper.
@@ -69,5 +69,5 @@ resource data symbols created by the PE loader.
 
 The fixture uses actual `.rc` syntax and `rc.exe`; no resource table or output row is
 handwritten. Run `build.bat`, then execute
-`TEST\\run_ghidra_python.bat \features\\analyzer\\test_data\\windows_resource_reference\\run_ghidra.py`
+`scripts\\run_ghidra_python.bat \features\\analyzer\\test_data\\windows_resource_reference\\run_ghidra.py`
 from the repository root.

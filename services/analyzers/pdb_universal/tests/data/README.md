@@ -17,7 +17,7 @@ Named fields and ordinary C functions generate genuine PDB symbols and types whi
 MSVC x64 `/Zi /DEBUG:FULL` and matching PDB generation as invoked by `build.bat`.
 
 ## Required Auxiliary Files
-The matching `.pdb`, PDB feature, PE loader, and `TEST/run_ghidra_python.bat` are required.
+The matching `.pdb`, PDB feature, PE loader, and `scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 Enable only `PDB Universal` and set its PDB path before analysis.
@@ -72,5 +72,5 @@ applicator details.
 ## Reproduction
 
 Run `build.bat`, then
-`TEST\\run_ghidra_python.bat \features\\analyzer\\test_data\\pdb_universal\\run_ghidra.py`
+`scripts\\run_ghidra_python.bat \features\\analyzer\\test_data\\pdb_universal\\run_ghidra.py`
 from the repository root. Optional arguments are an executable, PDB, and report path.

@@ -17,7 +17,7 @@ Exported no-inline targets and an exported const pointer array produce real relo
 MSVC x64 and the linker as invoked by `build.bat`; `/OPT:NOICF` and `/OPT:NOREF` preserve targets and table contents.
 
 ## Required Auxiliary Files
-The PE loader, disassembler, and `TEST/run_ghidra_python.bat` are required; no CRT or third-party dependency is needed.
+The PE loader, disassembler, and `scripts/run_ghidra_python.bat` are required; no CRT or third-party dependency is needed.
 
 ## Ghidra Analysis Options
 Enable `Create Address Tables` and its bookmark option while disabling unrelated boolean analyzers.
@@ -49,7 +49,7 @@ The exact implementation is [`Ghidra/Features/Base/src/main/java/ghidra/app/plug
 
 ## Dependencies
 
-The executable depends on MSVC x64 `cl.exe`/`link.exe` and the repository PyGhidra wrapper [`TEST/run_ghidra_python.bat`](../../../../../TEST/run_ghidra_python.bat). The analysis script depends on the PE loader, disassembler command, and target analyzer shipped by the Ghidra installation. No CRT or third-party C++ dependency is required.
+The executable depends on MSVC x64 `cl.exe`/`link.exe` and the repository PyGhidra wrapper [`scripts/run_ghidra_python.bat`](../../../../../scripts/run_ghidra_python.bat). The analysis script depends on the PE loader, disassembler command, and target analyzer shipped by the Ghidra installation. No CRT or third-party C++ dependency is required.
 
 ## Limitations
 

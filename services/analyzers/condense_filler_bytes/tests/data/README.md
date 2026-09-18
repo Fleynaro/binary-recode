@@ -17,7 +17,7 @@ Separate code-section functions provide real linker padding samples while avoidi
 MSVC x64 and the linker as invoked by `build.bat`; function ordering and retention are required for useful samples.
 
 ## Required Auxiliary Files
-`TEST/run_ghidra_python.bat` and the generated executable are required; no external fixture database is needed.
+`scripts/run_ghidra_python.bat` and the generated executable are required; no external fixture database is needed.
 
 ## Ghidra Analysis Options
 Enable only `Condense Filler Bytes` and select Auto filler mode.
@@ -47,7 +47,7 @@ This fixture exercises the analyzer's most-frequent-filler selection and replace
 ## Dependencies
 
 - MSVC x64 tools and the Windows linker are required by [`build.bat`](build.bat).
-- PyGhidra must be launched through [`../../../../TEST/run_ghidra_python.bat`](../../../../TEST/run_ghidra_python.bat).
+- PyGhidra must be launched through [`../../../../../scripts/run_ghidra_python.bat`](../../../../../scripts/run_ghidra_python.bat).
 
 ## Limitations
 

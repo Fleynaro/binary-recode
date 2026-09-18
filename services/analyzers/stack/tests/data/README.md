@@ -17,7 +17,7 @@ Frame-pointer-friendly MSVC code creates real stack storage, mixed operand width
 MSVC x64 `/Oy-` and the deterministic options in `build.bat`.
 
 ## Required Auxiliary Files
-The PE loader, disassembler, and `TEST/run_ghidra_python.bat` are required; no PDB is required.
+The PE loader, disassembler, and `scripts/run_ghidra_python.bat` are required; no PDB is required.
 
 ## Ghidra Analysis Options
 Enable `Stack` and `Stack.Create Local Variables`, disable parameter creation as configured by the script, and disable unrelated analyzers.
@@ -68,5 +68,5 @@ recovered if MSVC/Ghidra cannot prove them.
 ## Reproduction
 
 Run `build.bat`, then
-`TEST\\run_ghidra_python.bat \features\\analyzer\\test_data\\stack\\run_ghidra.py`
+`scripts\\run_ghidra_python.bat \features\\analyzer\\test_data\\stack\\run_ghidra.py`
 from the repository root.

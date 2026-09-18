@@ -17,7 +17,7 @@ The PE export table is a real standalone-EXE source of external entries, unlike 
 MSVC x64 and linker export retention as invoked by `build.bat`.
 
 ## Required Auxiliary Files
-The PE loader, disassembler, and `TEST/run_ghidra_python.bat` are required; no external symbol database is used.
+The PE loader, disassembler, and `scripts/run_ghidra_python.bat` are required; no external symbol database is used.
 
 ## Ghidra Analysis Options
 Enable only `External Entry References` after explicit disassembly.
@@ -49,7 +49,7 @@ the entry is not a fall-through location.
 ## Reproduction
 
 Run `build.bat`, then
-`TEST\\run_ghidra_python.bat \features\\analyzer\\test_data\\external_entry_references\\run_ghidra.py`.
+`scripts\\run_ghidra_python.bat \features\\analyzer\\test_data\\external_entry_references\\run_ghidra.py`.
 
 An ordinary standalone EXE cannot manufacture a caller outside the image or a
 hand-edited external-entry table; this fixture therefore uses the real PE

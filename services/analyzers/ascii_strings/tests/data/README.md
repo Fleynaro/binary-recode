@@ -17,7 +17,7 @@ Initialized read-only arrays provide genuine bytes for the analyzer's memory and
 MSVC x64 and the Windows linker as invoked by `build.bat`.
 
 ## Required Auxiliary Files
-The installed `Ghidra/Features/Base/data/stringngrams/StringModel.sng` and `TEST/run_ghidra_python.bat` are required; the model is not copied into the fixture.
+The installed `Ghidra/Features/Base/data/stringngrams/StringModel.sng` and `scripts/run_ghidra_python.bat` are required; the model is not copied into the fixture.
 
 ## Ghidra Analysis Options
 Enable only `ASCII Strings` with its default minimum-length, terminator, and string-model settings.
@@ -47,7 +47,7 @@ This fixture exercises `StringsAnalyzer`'s default minimum length, null-terminat
 ## Dependencies
 
 - MSVC x64 tools and the Windows linker are required by [`build.bat`](build.bat).
-- PyGhidra must be launched through [`../../../../TEST/run_ghidra_python.bat`](../../../../TEST/run_ghidra_python.bat).
+- PyGhidra must be launched through [`../../../../../scripts/run_ghidra_python.bat`](../../../../../scripts/run_ghidra_python.bat).
 - Ghidra's installed `Ghidra/Features/Base/data/stringngrams/StringModel.sng` is required by the authoritative analyzer; it is not copied into this fixture.
 
 ## Limitations

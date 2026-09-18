@@ -17,7 +17,7 @@ Ordinary structs, enums, globals, and externally visible functions produce rich 
 MSVC x64 `/Zi /DEBUG:FULL` and matching PDB generation as invoked by `build.bat`.
 
 ## Required Auxiliary Files
-The matching `.pdb`, Microsoft DIA support, PE loader, and `TEST/run_ghidra_python.bat` are required.
+The matching `.pdb`, Microsoft DIA support, PE loader, and `scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 Enable only `PDB MSDIA` and select the matching PDB path through the analyzer option.
@@ -70,5 +70,5 @@ mispaired PDB fails instead of producing misleading DIA output.
 ## Reproduction
 
 Run `build.bat` from this directory, then run
-`TEST\\run_ghidra_python.bat \features\\analyzer\\test_data\\pdb_msdia\\run_ghidra.py`
+`scripts\\run_ghidra_python.bat \features\\analyzer\\test_data\\pdb_msdia\\run_ghidra.py`
 from the repository root. Optional arguments are an executable, PDB, and report path.

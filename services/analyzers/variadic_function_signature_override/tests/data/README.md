@@ -18,7 +18,7 @@ MSVC x64 with PDB generation as invoked by `build.bat`.
 
 ## Required Auxiliary Files
 The matching PDB, PDB Universal and ASCII Strings dependencies, Decompiler feature, and
-`TEST/run_ghidra_python.bat` are required.
+`scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 Enable `Variadic Function Signature Override` and its explicit `PDB Universal` and
@@ -75,5 +75,5 @@ pointer (lines 122-132), finds callers (lines 138-157), parses P-code calls (lin
 call-site override with `HighFunctionDBUtil.writeOverride` (lines 327-363).
 
 Run `build.bat`, then execute
-`TEST\\run_ghidra_python.bat \features\\analyzer\\test_data\\variadic_function_signature_override\\run_ghidra.py`
+`scripts\\run_ghidra_python.bat \features\\analyzer\\test_data\\variadic_function_signature_override\\run_ghidra.py`
 from the repository root.

@@ -24,7 +24,7 @@ standalone boundaries.
   are deliberately excluded.
 
 Run `build.bat` from this directory, then from the repository root run
-`TEST\\run_ghidra_python.bat NEW\\services\\bsim\\tests\\data\\run_ghidra.py`.
+`scripts\\run_ghidra_python.bat services\\bsim\\tests\\data\\run_ghidra.py`.
 The generated executable and PDB remain beside the source for consumers that
 need a reproducible PE fixture; they are the existing fixture inputs, not an
 additional test binary.

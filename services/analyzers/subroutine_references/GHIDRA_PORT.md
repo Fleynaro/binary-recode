@@ -78,5 +78,5 @@ Its Ghidra report is human-readable evidence only. The GTest module
 hardcodes the function bodies and call rows from the report and never reads the
 `.md` file. Focused fixture generation uses
 [`tests/data/build.bat`](tests/data/build.bat), and original analysis uses the
-repository-required [`TEST/run_ghidra_python.bat`](../../../../TEST/run_ghidra_python.bat)
+repository-required [`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat)
 wrapper around [`tests/data/run_ghidra.py`](tests/data/run_ghidra.py).

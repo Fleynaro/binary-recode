@@ -17,7 +17,7 @@ PE export symbols are the analyzer's genuine input and no-inline functions retai
 MSVC x64 and the linker as invoked by `build.bat`; `/OPT:NOREF` retains the exported entry points.
 
 ## Required Auxiliary Files
-The PE loader, base disassembler, and `TEST/run_ghidra_python.bat` are required.
+The PE loader, base disassembler, and `scripts/run_ghidra_python.bat` are required.
 
 ## Ghidra Analysis Options
 Enable only `Disassemble Entry Points` with its execute-set behavior configured by `run_ghidra.py`.
