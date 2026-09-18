@@ -16,6 +16,12 @@ Binary ReCode is the autonomous C++23 implementation. Feature code is owned by `
 
 Requirements are MSVC with C++23, CMake 3.28+, Ninja, vcpkg, and the packages in [`vcpkg.json`](vcpkg.json): GTest, pugixml, SQLite3, and zlib.
 
+When configuring through VS Code CMake Tools, select a Visual Studio MSVC x64
+kit rather than an LLVM/Clang kit, then use **CMake: Delete Cache and
+Reconfigure**. The project imports the MSVC `std.ixx` module and cannot use a
+GNU-style Clang compiler. The repository wrapper selects the required MSVC
+environment automatically.
+
 ```powershell
 .\build.bat all
 .\build.bat core

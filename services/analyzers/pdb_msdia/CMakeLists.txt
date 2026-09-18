@@ -73,15 +73,45 @@ if(WIN32)
 
     # Ninja does not inherit Visual Studio's LIB environment from editor
     # sessions. Resolve the Windows SDK libraries to absolute paths so every
-    # consumer of this analyzer links reliably from the repository wrapper.
-    get_filename_component(DIA_RC_BIN_DIR "${CMAKE_RC_COMPILER}" DIRECTORY)
-    get_filename_component(DIA_SDK_VERSION_DIR "${DIA_RC_BIN_DIR}/.." ABSOLUTE)
-    get_filename_component(DIA_SDK_ROOT "${DIA_SDK_VERSION_DIR}/../.." ABSOLUTE)
-    get_filename_component(DIA_SDK_VERSION "${DIA_SDK_VERSION_DIR}" NAME)
+    # consumer of this analyzer links reliably. CMake Tools may select LLVM's
+    # llvm-rc.exe, so CMAKE_RC_COMPILER is not a reliable SDK root.
+    set(DIA_WINDOWS_SDK_LIBRARY_HINTS)
+    if(DEFINED ENV{WindowsSdkDir})
+        file(GLOB DIA_WINDOWS_SDK_ENV_LIBRARY_DIRS LIST_DIRECTORIES true
+             "$ENV{WindowsSdkDir}/Lib/*/um/x64")
+        list(APPEND DIA_WINDOWS_SDK_LIBRARY_HINTS
+             ${DIA_WINDOWS_SDK_ENV_LIBRARY_DIRS})
+    endif()
+    set(DIA_PROGRAM_FILES_X86)
+    if(DEFINED ENV{ProgramFiles})
+        get_filename_component(
+            DIA_PROGRAM_FILES_X86
+            "$ENV{ProgramFiles}/../Program Files (x86)"
+            ABSOLUTE
+        )
+    endif()
+    if(DIA_PROGRAM_FILES_X86)
+        file(GLOB DIA_WINDOWS_SDK_X86_LIBRARY_DIRS LIST_DIRECTORIES true
+             "${DIA_PROGRAM_FILES_X86}/Windows Kits/10/Lib/*/um/x64")
+        list(APPEND DIA_WINDOWS_SDK_LIBRARY_HINTS
+             ${DIA_WINDOWS_SDK_X86_LIBRARY_DIRS})
+    endif()
+    if(DEFINED ENV{ProgramFiles})
+        file(GLOB DIA_WINDOWS_SDK_LIBRARY_DIRS LIST_DIRECTORIES true
+             "$ENV{ProgramFiles}/Windows Kits/10/Lib/*/um/x64")
+        list(APPEND DIA_WINDOWS_SDK_LIBRARY_HINTS
+             ${DIA_WINDOWS_SDK_LIBRARY_DIRS})
+    endif()
+    if(CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES)
+        list(APPEND DIA_WINDOWS_SDK_LIBRARY_HINTS
+             ${CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES})
+    endif()
+    list(REMOVE_DUPLICATES DIA_WINDOWS_SDK_LIBRARY_HINTS)
+
     find_library(DIA_OLE32_LIBRARY NAMES ole32
-                 HINTS "${DIA_SDK_ROOT}/Lib/${DIA_SDK_VERSION}/um/x64")
+                 HINTS ${DIA_WINDOWS_SDK_LIBRARY_HINTS})
     find_library(DIA_OLEAUT32_LIBRARY NAMES oleaut32
-                 HINTS "${DIA_SDK_ROOT}/Lib/${DIA_SDK_VERSION}/um/x64")
+                 HINTS ${DIA_WINDOWS_SDK_LIBRARY_HINTS})
     if(NOT DIA_OLE32_LIBRARY OR NOT DIA_OLEAUT32_LIBRARY)
         message(FATAL_ERROR
             "PDB MSDIA requires ole32.lib and oleaut32.lib from the Windows SDK.")

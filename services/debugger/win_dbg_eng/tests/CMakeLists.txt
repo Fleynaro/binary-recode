@@ -1,27 +1,9 @@
 find_package(GTest CONFIG REQUIRED)
 
-if(MSVC)
-    add_custom_command(
-        OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/data/debugger_debuggee.exe"
-        COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/data/build.bat"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data"
-        DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/data/build.bat"
-            "${CMAKE_CURRENT_SOURCE_DIR}/data/debugger_debuggee.cpp"
-        COMMENT "Building the MSVC debugger integration debuggee"
-    )
-    add_custom_target(win_dbg_eng_debuggee
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/data/debugger_debuggee.exe"
-    )
-else()
-    add_custom_target(win_dbg_eng_debuggee)
-endif()
-
 add_executable(win_dbg_eng_tests)
 target_sources(win_dbg_eng_tests PRIVATE
     FILE_SET cxx_modules TYPE CXX_MODULES FILES debugger_contract_tests.cppm
 )
-add_dependencies(win_dbg_eng_tests win_dbg_eng_debuggee)
 target_link_libraries(win_dbg_eng_tests PRIVATE
     ReCode::WinDbgEng
     ReCode::Std
