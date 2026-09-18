@@ -2,7 +2,7 @@
 
 ## Scope And Sources
 
-This report was written before implementing the function-call miner. The primary source is the checked-in Microsoft sample [`TEST/debugger/TTD/ReplayApi/TraceAnalysis/TraceAnalysis.cpp`](../../../../../TEST/debugger/TTD/ReplayApi/TraceAnalysis/TraceAnalysis.cpp). The installed Microsoft.TimeTravelDebugging.Apis 0.9.5 headers used for the native build are under [`../dependencies/Microsoft.TimeTravelDebugging.Apis.0.9.5/sdk/include/TTD`](../dependencies/Microsoft.TimeTravelDebugging.Apis.0.9.5/sdk/include/TTD). Additional verified API call sites are [`TEST/debugger/TTD/ReplayApi/TraceDebugger/TraceDebugger.cpp`](../../../../../TEST/debugger/TTD/ReplayApi/TraceDebugger/TraceDebugger.cpp), [`TEST/debugger/TTD/ReplayApi/inc/ReplayHelpers.h`](../../../../../TEST/debugger/TTD/ReplayApi/inc/ReplayHelpers.h), and [`TEST/debugger/TTD/docs/Concepts.md`](../../../../../TEST/debugger/TTD/docs/Concepts.md).
+This report was written before implementing the function-call miner. The primary source is the external Microsoft sample `TraceAnalysis.cpp`, which is not included in this standalone repository. The installed Microsoft.TimeTravelDebugging.Apis 0.9.5 headers used for the native build are under [`../dependencies/Microsoft.TimeTravelDebugging.Apis.0.9.5/sdk/include/TTD`](../dependencies/Microsoft.TimeTravelDebugging.Apis.0.9.5/sdk/include/TTD). Additional verified API call sites are the external samples `TraceDebugger.cpp`, `ReplayHelpers.h`, and `Concepts.md`.
 
 The checked-in Microsoft sample is authoritative where generated API documentation disagrees with the 0.9.5 headers. In particular, the samples use `ReplayForward`/`ReplayBackward`, `PositionRange::Min`/`Max`, and `MemoryWatchpointData{Address, Size, AccessMask}`.
 

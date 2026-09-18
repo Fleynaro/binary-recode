@@ -4,7 +4,7 @@
 
 The service ports the standalone Microsoft Replay API boundary, not WinDbg's live debugger. The required package headers/import library are pinned under [`dependencies/Microsoft.TimeTravelDebugging.Apis.0.9.5`](dependencies/Microsoft.TimeTravelDebugging.Apis.0.9.5), while the official API behavior is represented by the copied runtime/bootstrap workflow in [`dependencies`](dependencies) and the checked-in Microsoft API call mappings in this module.
 
-The original Microsoft sample call sites studied for the port remain available under [`TEST/debugger/TTD/ReplayApi`](../../../../TEST/debugger/TTD/ReplayApi); they are research references only, not build or runtime dependencies.
+The original Microsoft sample call sites studied for the port are external to this standalone repository; they are research references only, not build or runtime dependencies.
 
 ## Mapping
 
@@ -22,4 +22,4 @@ The original Microsoft sample call sites studied for the port remain available u
 
 ## Future instruction profiling
 
-The API's memory watchpoint callback with `DataAccessMask::Execute`, together with replay segment continuity and progress callbacks documented in [`TraceAnalysis.cpp`](../../../../TEST/debugger/TTD/ReplayApi/TraceAnalysis/TraceAnalysis.cpp), is the extension point for collecting executed instruction addresses and reducing them into basic blocks, edges, and functions. The session deliberately keeps cursor ownership private so a future analysis service can add a dedicated cursor rather than coupling profiling to debugger state.
+The API's memory watchpoint callback with `DataAccessMask::Execute`, together with replay segment continuity and progress callbacks documented in the original Microsoft `TraceAnalysis.cpp` sample, is the extension point for collecting executed instruction addresses and reducing them into basic blocks, edges, and functions. The session deliberately keeps cursor ownership private so a future analysis service can add a dedicated cursor rather than coupling profiling to debugger state.
