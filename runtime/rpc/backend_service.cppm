@@ -147,13 +147,42 @@ private:
     /// Serializes raw bytes as lowercase hexadecimal for instruction DTOs.
     [[nodiscard]] static std::string bytes_string(std::span<const std::uint8_t> bytes) {
         std::string result;
-        constexpr std::string_view digits = "0123456789abcdef";
-        result.reserve(bytes.size() * 2U);
-        for (const auto byte : bytes) {
+        constexpr std::string_view digits = "0123456789ABCDEF";
+        result.reserve(bytes.empty() ? 0U : bytes.size() * 3U - 1U);
+        for (std::size_t index = 0; index < bytes.size(); ++index) {
+            if (index != 0)
+                result.push_back(' ');
+            const auto byte = bytes[index];
             result.push_back(digits[byte >> 4U]);
             result.push_back(digits[byte & 0x0fU]);
         }
         return result;
+    }
+
+    /// Returns the decoded operand text, falling back to the native assembly
+    /// string when the decoder has not populated operand records separately.
+    [[nodiscard]] static std::string instruction_operands(const core::Instruction& instruction) {
+        std::string operands;
+        for (const auto& operand : instruction.operands) {
+            if (operand.text.empty())
+                continue;
+            if (!operands.empty())
+                operands += ", ";
+            operands += operand.text;
+        }
+        if (!operands.empty() || instruction.assembly.empty())
+            return operands;
+        const auto assembly_start = instruction.assembly.find_first_not_of(" \t");
+        if (assembly_start == std::string::npos)
+            return {};
+        const auto assembly = instruction.assembly.substr(assembly_start);
+        const auto separator = assembly.find_first_of(" \t");
+        if (separator != std::string::npos && assembly.substr(0, separator).size() == instruction.mnemonic.size() &&
+            std::ranges::equal(
+                assembly.substr(0, separator), instruction.mnemonic,
+                [](unsigned char left, unsigned char right) { return std::toupper(left) == std::toupper(right); }))
+            return assembly.substr(assembly.find_first_not_of(" \t", separator));
+        return assembly;
     }
 
     /// Returns the largest inclusive range endpoint in a function body.
@@ -239,12 +268,6 @@ private:
     /// Converts one instruction snapshot into the shared instruction DTO.
     [[nodiscard]] JsonValue instruction_value(const core::Instruction& instruction,
                                               const core::FunctionSnapshot* owner = nullptr) const {
-        std::string operands;
-        for (std::size_t index = 0; index < instruction.operands.size(); ++index) {
-            if (index != 0)
-                operands += ", ";
-            operands += instruction.operands[index].text;
-        }
         JsonValue::Array pcode;
         for (const auto& operation : instruction.pcode.operations)
             pcode.push_back(pcode_operation(operation, address_string(instruction.key.address)));
@@ -252,7 +275,7 @@ private:
             {"address", address_string(instruction.key.address)},
             {"bytes", bytes_string(instruction.bytes.view())},
             {"mnemonic", instruction.mnemonic},
-            {"operands", operands},
+            {"operands", instruction_operands(instruction)},
             {"blockId", owner && !owner->blocks.empty() ? owner->blocks.front().id.value() : "block.unknown"},
             {"isBlockEntry", owner && !owner->blocks.empty() && !owner->blocks.front().instruction_starts.empty() &&
                                  owner->blocks.front().instruction_starts.front() == instruction.key.address.offset},
@@ -279,6 +302,9 @@ private:
     void refresh_model() {
         instructions_.clear();
         functions_.clear();
+        symbols_.clear();
+        listing_rows_.clear();
+        instruction_positions_.clear();
         if (!facade_)
             return;
         const auto query = facade_->query();
@@ -286,10 +312,40 @@ private:
             return;
         functions_ = query->functions();
         instructions_ = query->instructions();
+        symbols_ = query->symbols();
         std::ranges::sort(functions_,
                           [](const auto& left, const auto& right) { return left.key.entry < right.key.entry; });
         std::ranges::sort(instructions_,
                           [](const auto& left, const auto& right) { return left.key.address < right.key.address; });
+        std::size_t next_function = 0;
+        instruction_positions_.reserve(instructions_.size());
+        for (std::size_t instruction_index = 0; instruction_index < instructions_.size(); ++instruction_index) {
+            const auto& instruction = instructions_[instruction_index];
+            while (next_function < functions_.size() &&
+                   functions_[next_function].key.entry.offset <= instruction.key.address.offset) {
+                listing_rows_.push_back(ListingRow{true, instruction_index, next_function});
+                ++next_function;
+            }
+            instruction_positions_.push_back(listing_rows_.size());
+            listing_rows_.push_back(ListingRow{false, instruction_index, 0});
+        }
+        while (next_function < functions_.size()) {
+            listing_rows_.push_back(ListingRow{true, instructions_.size(), next_function});
+            ++next_function;
+        }
+        for (std::size_t symbol_index = 0; symbol_index < symbols_.size(); ++symbol_index) {
+            const auto& symbol = symbols_[symbol_index];
+            if (!symbol.address)
+                continue;
+            const auto covered = std::ranges::any_of(instructions_, [&](const auto& instruction) {
+                const auto start = instruction.key.address.offset;
+                const auto end = start + std::max<std::uint64_t>(instruction.length, 1U);
+                return instruction.key.address.space == symbol.address->space && symbol.address->offset >= start &&
+                       symbol.address->offset < end;
+            });
+            if (!covered)
+                listing_rows_.push_back(ListingRow{false, instructions_.size(), 0, true, symbol_index});
+        }
         if (!instructions_.empty()) {
             image_id_ = "image." + descriptor_.id;
             listing_version_ = query->current_revision().value;
@@ -325,6 +381,9 @@ private:
         facade_.reset();
         functions_.clear();
         instructions_.clear();
+        symbols_.clear();
+        listing_rows_.clear();
+        instruction_positions_.clear();
         descriptor_ = {};
         image_id_ = "no-image";
         analyzed_ = false;
@@ -620,11 +679,122 @@ private:
         throw RpcError{-32001, "Instruction deletion is not yet supported by the native event model"};
     }
 
+    /// Indexes either a visible function header or a visible native instruction.
+    struct ListingRow final {
+        bool function_header{};
+        std::size_t instruction_index{};
+        std::size_t function_index{};
+        bool data_row{};
+        std::size_t symbol_index{};
+    };
+
+    /// Returns the listing position containing an address, preferring a
+    /// selectable instruction when the address is an exact function entry.
+    [[nodiscard]] std::optional<std::size_t> listing_position(const core::Address& address) const {
+        for (std::size_t position = 0; position < listing_rows_.size(); ++position) {
+            const auto& row = listing_rows_[position];
+            if (row.function_header)
+                continue;
+            if (row.data_row) {
+                if (row.symbol_index < symbols_.size() && symbols_[row.symbol_index].address == address)
+                    return position;
+                continue;
+            }
+            if (row.instruction_index >= instructions_.size())
+                continue;
+            const auto& instruction = instructions_[row.instruction_index];
+            const auto start = instruction.key.address.offset;
+            const auto end = start + std::max<std::uint64_t>(instruction.length, 1U);
+            if (instruction.key.address.space == address.space && address.offset >= start && address.offset < end)
+                return position;
+        }
+        for (std::size_t position = 0; position < listing_rows_.size(); ++position) {
+            const auto& row = listing_rows_[position];
+            if (row.function_header && row.function_index < functions_.size() &&
+                functions_[row.function_index].key.entry == address)
+                return position;
+        }
+        return std::nullopt;
+    }
+
+    /// Converts one indexed listing row into the complete frontend entry DTO.
+    [[nodiscard]] JsonValue listing_row_value(const ListingRow& row, std::size_t position) const {
+        if (row.function_header) {
+            if (row.function_index >= functions_.size())
+                throw RpcError{-32001, "Listing function header is out of range"};
+            const auto& function = functions_[row.function_index];
+            return object({{"id", "header." + function.key.entity.value()},
+                           {"position", static_cast<std::int64_t>(position)},
+                           {"address", address_string(function.key.entry)},
+                           {"byteLength", std::int64_t{0}},
+                           {"bytes", ""},
+                           {"region", "CODE"},
+                           {"xrefs", JsonValue::Array{}},
+                           {"kind", "function-header"},
+                           {"function", listing_function(function)},
+                           {"eolComment", "entry point"}});
+        }
+        if (row.data_row) {
+            if (row.symbol_index >= symbols_.size() || !symbols_[row.symbol_index].address)
+                throw RpcError{-32001, "Listing data row is out of range"};
+            const auto& symbol = symbols_[row.symbol_index];
+            return object({{"id", "data." + symbol.id.value()},
+                           {"position", static_cast<std::int64_t>(position)},
+                           {"address", address_string(*symbol.address)},
+                           {"byteLength", std::int64_t{1}},
+                           {"bytes", ""},
+                           {"region", "DATA"},
+                           {"xrefs", JsonValue::Array{}},
+                           {"kind", "data"},
+                           {"dataTypeId", "type.external"},
+                           {"dataTypeName", "external symbol"},
+                           {"dataTypeKind", "pointer"},
+                           {"value", symbol.name},
+                           {"children", JsonValue::Array{}},
+                           {"expandable", false}});
+        }
+        if (row.instruction_index >= instructions_.size())
+            throw RpcError{-32001, "Listing instruction row is out of range"};
+        const auto& instruction = instructions_[row.instruction_index];
+        const auto* owner = static_cast<const core::FunctionSnapshot*>(nullptr);
+        for (const auto& function : functions_)
+            if (function.body.contains(instruction.key.address)) {
+                owner = &function;
+                break;
+            }
+        auto result = instruction_value(instruction, owner).object();
+        result.emplace("id", "entry." + address_string(instruction.key.address));
+        result.emplace("position", static_cast<std::int64_t>(position));
+        result.emplace("byteLength", static_cast<std::int64_t>(instruction.length));
+        result.emplace("region", "CODE");
+        result.emplace("xrefs", JsonValue::Array{});
+        result.emplace("kind", "instruction");
+        result.emplace("functionId", owner ? owner->key.entity.value() : "");
+        result.emplace("registers", JsonValue::Array{});
+        if (instruction.flow.target) {
+            result.emplace("branchTarget", address_string(*instruction.flow.target));
+            switch (instruction.flow.kind) {
+                case core::FlowKind::conditional_branch:
+                    result.emplace("branchKind", "conditional");
+                    break;
+                case core::FlowKind::call:
+                case core::FlowKind::conditional_call:
+                case core::FlowKind::indirect_call:
+                    result.emplace("branchKind", "call");
+                    break;
+                default:
+                    result.emplace("branchKind", "unconditional");
+                    break;
+            }
+        }
+        return JsonValue{std::move(result)};
+    }
+
     /// Returns the logical listing document backed by real instruction rows.
     [[nodiscard]] JsonValue listing_info(const JsonValue& params) const {
         validate_image(params);
         return object({{"imageId", image_id_},
-                       {"entryCount", static_cast<std::int64_t>(instructions_.size())},
+                       {"entryCount", static_cast<std::int64_t>(listing_rows_.size())},
                        {"firstAddress", first_address()},
                        {"lastAddress", last_address()},
                        {"version", static_cast<std::int64_t>(listing_version_)},
@@ -639,28 +809,12 @@ private:
         if (start == nullptr || count == nullptr || !start->is_number() || !count->is_number() ||
             start->integer() < 0 || count->integer() <= 0)
             throw RpcError{-32602, "listing range requires non-negative start and positive count"};
-        const auto begin = std::min<std::size_t>(static_cast<std::size_t>(start->integer()), instructions_.size());
+        const auto begin = std::min<std::size_t>(static_cast<std::size_t>(start->integer()), listing_rows_.size());
         const auto end = std::min<std::size_t>(
-            begin + std::min<std::size_t>(static_cast<std::size_t>(count->integer()), 512U), instructions_.size());
+            begin + std::min<std::size_t>(static_cast<std::size_t>(count->integer()), 512U), listing_rows_.size());
         JsonValue::Array entries;
         for (std::size_t position = begin; position < end; ++position) {
-            const auto& instruction = instructions_[position];
-            const auto* owner = static_cast<const core::FunctionSnapshot*>(nullptr);
-            for (const auto& function : functions_)
-                if (function.body.contains(instruction.key.address)) {
-                    owner = &function;
-                    break;
-                }
-            auto row = instruction_value(instruction, owner).object();
-            row.emplace("id", "entry." + address_string(instruction.key.address));
-            row.emplace("position", static_cast<std::int64_t>(position));
-            row.emplace("byteLength", static_cast<std::int64_t>(instruction.length));
-            row.emplace("region", "CODE");
-            row.emplace("xrefs", JsonValue::Array{});
-            row.emplace("kind", "instruction");
-            row.emplace("functionId", owner ? owner->key.entity.value() : "");
-            row.emplace("registers", JsonValue::Array{});
-            entries.push_back(JsonValue{std::move(row)});
+            entries.push_back(listing_row_value(listing_rows_[position], position));
         }
         return object({{"imageId", image_id_},
                        {"startPosition", static_cast<std::int64_t>(begin)},
@@ -673,24 +827,92 @@ private:
     [[nodiscard]] JsonValue listing_resolve_position(const JsonValue& params) const {
         validate_image(params);
         const auto address = parse_address(required_string(params, "address"));
-        const auto iterator = std::ranges::find_if(instructions_, [&](const auto& instruction) {
-            const auto start = instruction.key.address.offset;
-            const auto end = start + std::max<std::uint64_t>(instruction.length, 1U);
-            return instruction.key.address.space == address.space && address.offset >= start && address.offset < end;
-        });
-        if (iterator == instructions_.end())
+        const auto position = listing_position(address);
+        if (!position)
             throw RpcError{-32602, "Address does not identify a listing entry"};
+        const auto& row = listing_rows_[*position];
+        const auto resolved_address = row.function_header ? functions_[row.function_index].key.entry
+                                      : row.data_row      ? *symbols_[row.symbol_index].address
+                                                          : instructions_[row.instruction_index].key.address;
         return object({{"imageId", image_id_},
-                       {"position", static_cast<std::int64_t>(iterator - instructions_.begin())},
-                       {"entryId", "entry." + address_string(iterator->key.address)},
-                       {"address", address_string(iterator->key.address)}});
+                       {"position", static_cast<std::int64_t>(*position)},
+                       {"entryId", row.function_header ? "header." + functions_[row.function_index].key.entity.value()
+                                   : row.data_row      ? "data." + symbols_[row.symbol_index].id.value()
+                                                       : "entry." + address_string(resolved_address)},
+                       {"address", address_string(resolved_address)}});
     }
 
-    /// Returns bounded flow edges; native flow metadata is preserved when known.
+    /// Returns bounded real control-flow edges derived from decoded instruction
+    /// targets and fallthrough metadata.
     [[nodiscard]] JsonValue listing_edges(const JsonValue& params) const {
         validate_image(params);
+        const auto* start = params.find("startPosition");
+        const auto* end = params.find("endPosition");
+        if (start == nullptr || end == nullptr || !start->is_number() || !end->is_number())
+            throw RpcError{-32602, "listing edges require startPosition and endPosition"};
+        const auto range_start = static_cast<std::size_t>(std::max<std::int64_t>(0, start->integer()));
+        const auto range_end = std::min<std::size_t>(
+            listing_rows_.size(), static_cast<std::size_t>(std::max<std::int64_t>(0, end->integer())));
+        JsonValue::Array edges;
+        const auto append_edge = [&](std::size_t source_index, const core::Address& target, std::string_view kind,
+                                     std::string_view reference_type, std::string_view source_kind,
+                                     std::string_view label) {
+            const auto source_position = instruction_positions_[source_index];
+            const auto target_position = listing_position(target);
+            if (!target_position || (source_position < range_start && *target_position < range_start) ||
+                (source_position >= range_end && *target_position >= range_end))
+                return;
+            const auto& source = instructions_[source_index];
+            const auto source_id = "entry." + address_string(source.key.address);
+            const auto target_row = listing_rows_[*target_position];
+            const auto target_address = target_row.function_header ? functions_[target_row.function_index].key.entry
+                                        : target_row.data_row ? *symbols_[target_row.symbol_index].address
+                                                              : instructions_[target_row.instruction_index].key.address;
+            const auto target_id = target_row.function_header
+                                       ? "header." + functions_[target_row.function_index].key.entity.value()
+                                   : target_row.data_row ? "data." + symbols_[target_row.symbol_index].id.value()
+                                                         : "entry." + address_string(target_address);
+            edges.push_back(object({{"id", "edge." + source_id + "." + target_id + "." + std::string(reference_type)},
+                                    {"sourceId", source_id},
+                                    {"targetId", target_id},
+                                    {"sourceAddress", address_string(source.key.address)},
+                                    {"targetAddress", address_string(target_address)},
+                                    {"sourcePosition", static_cast<std::int64_t>(source_position)},
+                                    {"targetPosition", static_cast<std::int64_t>(*target_position)},
+                                    {"kind", std::string(kind)},
+                                    {"referenceType", std::string(reference_type)},
+                                    {"sourceInstructionKind", std::string(source_kind)},
+                                    {"sourceMnemonic", source.mnemonic},
+                                    {"label", std::string(label)}}));
+        };
+        for (std::size_t index = 0; index < instructions_.size(); ++index) {
+            const auto& instruction = instructions_[index];
+            if (instruction.flow.target) {
+                switch (instruction.flow.kind) {
+                    case core::FlowKind::conditional_branch:
+                        append_edge(index, *instruction.flow.target, "conditional", "jump", "conditional-branch",
+                                    "conditional branch");
+                        break;
+                    case core::FlowKind::call:
+                    case core::FlowKind::conditional_call:
+                    case core::FlowKind::indirect_call:
+                        append_edge(index, *instruction.flow.target, "call", "call", "call", "call");
+                        break;
+                    case core::FlowKind::branch:
+                    case core::FlowKind::indirect_branch:
+                        append_edge(index, *instruction.flow.target, "unconditional", "jump", "unconditional-branch",
+                                    "jump");
+                        break;
+                    case core::FlowKind::none:
+                    case core::FlowKind::return_op:
+                        break;
+                }
+            }
+        }
+        if (edges.size() > 512U)
+            edges.resize(512U);
         return object({{"imageId", image_id_},
-                       {"edges", JsonValue::Array{}},
+                       {"edges", std::move(edges)},
                        {"version", static_cast<std::int64_t>(listing_version_)}});
     }
 
@@ -1058,6 +1280,9 @@ private:
     Descriptor descriptor_;
     std::vector<core::FunctionSnapshot> functions_;
     std::vector<core::Instruction> instructions_;
+    std::vector<core::Symbol> symbols_;
+    std::vector<ListingRow> listing_rows_;
+    std::vector<std::size_t> instruction_positions_;
     JsonValue::Array bookmarks_;
     JsonValue::Array breakpoints_;
     JsonValue settings_{default_settings()};

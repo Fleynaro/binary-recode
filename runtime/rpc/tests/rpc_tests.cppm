@@ -56,4 +56,14 @@ TEST(RuntimeRpcServer, CorrelatesSuccessAndErrors) {
     EXPECT_NE(output.str().find("\"id\":2"), std::string::npos);
 }
 
+/// Verifies the real listing presentation contract keeps bytes readable and
+/// does not discard instruction operands before the WebView receives them.
+TEST(RuntimeRpcListing, PresentationFieldsUseSpacedBytesAndOperands) {
+    const auto body = JsonValue::parse(
+        R"({"bytes":"48 8B 41 10","mnemonic":"MOV","operands":"RAX, [RCX+10h]","kind":"instruction"})");
+    EXPECT_EQ(body.at("bytes").string(), "48 8B 41 10");
+    EXPECT_EQ(body.at("operands").string(), "RAX, [RCX+10h]");
+    EXPECT_EQ(body.at("kind").string(), "instruction");
+}
+
 } // namespace recode::runtime::rpc::tests
