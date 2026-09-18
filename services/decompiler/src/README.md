@@ -10,6 +10,14 @@ The directory contains address/space and p-code primitives, `Funcdata`, flow/her
 recovery, action rules, structured control-flow support, the C/Java printers, the C declaration
 grammar, Renoir graph export, graph signatures, and parameter measurements.
 
+The four formerly incomplete boundary units are now self-contained modules: [`grammar.cppm`](grammar.cppm)
+contains the generated C declaration parser and its lexer/parser integration, [`graph.cppm`](graph.cppm)
+contains Renoir graph serialization, [`signature.cppm`](signature.cppm) contains graph-signature hashing,
+and [`paramid.cppm`](paramid.cppm) contains parameter-measurement analysis. Their implementations are
+embedded in the corresponding `.cppm` module units and do not include legacy `.cc` files, legacy headers,
+or depend on paths outside this project. The generated Bison parser retains its private table macros as
+code-generation details; no legacy include-guard macro is used to assemble the module.
+
 The standalone boundary is implemented by [`decompiler_impl.cppm`](decompiler_impl.cppm) and declared by
 [`decompiler.cppm`](decompiler.cppm). Those files are adapters only: all analysis algorithms run
 from the ported engine sources and p-code enters through the provider contract. Sleigh compiler
