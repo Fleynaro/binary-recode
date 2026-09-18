@@ -26,8 +26,8 @@ The implementation is `recode.service.bsim` and is exposed as
 
 `bsim_service.cppm` implements the public vector/service boundary.
 `bsim_decompiler_adapter.cppm` is a thin adapter to the existing
-`NEW/services/decompiler/src/signature.cppm` and
-`NEW/services/decompiler/src/decompiler_impl.cppm`; it does not duplicate
+`services/decompiler/src/signature.cppm` and
+`services/decompiler/src/decompiler_impl.cppm`; it does not duplicate
 GraphSigManager, SignatureEntry, or block hashing. Vector work is split across
 `bsim_hash_entry.cppm`, `bsim_weight_factory.cppm`,
 `bsim_idf.cppm`, `bsim_vector_compare.cppm`, `bsim_cosine_vector.cppm`, and

@@ -7,7 +7,7 @@ import recode.core.function;
 import recode.service.bsim;
 
 // This is a boundary adapter only. Signature generation remains delegated to
-// Ghidra's existing port in NEW/services/decompiler/src/signature.cppm and the
+// Ghidra's existing port in services/decompiler/src/signature.cppm and the
 // compact fields originate from Ghidra's SignatureResult.java.
 
 export namespace recode::services::bsim {
