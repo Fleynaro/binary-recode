@@ -575,6 +575,13 @@ TEST(DecompilerProvenance, BidirectionalSleighMarkupAndNativeGraph) {
     for (const ClangMarkupNodeProvenance* node : if_tokens) {
         expect_node_chain(conditional, *node);
     }
+    // The outer condition must not inherit operations from nested then/else
+    // statements; otherwise a C selection spans unrelated arithmetic rows.
+    const ClangMarkupNodeProvenance& condition = *if_tokens.front();
+    EXPECT_TRUE(std::ranges::contains(condition.originating_addresses, 0x520000) ||
+                std::ranges::contains(condition.originating_addresses, 0x520002));
+    EXPECT_FALSE(std::ranges::contains(condition.originating_addresses, 0x520004));
+    EXPECT_FALSE(std::ranges::contains(condition.originating_addresses, 0x520009));
     const std::vector<const ClangMarkupNodeProvenance*> arithmetic_tokens = nodes_with_element(conditional, "+", "op");
     ASSERT_FALSE(arithmetic_tokens.empty());
     for (const ClangMarkupNodeProvenance* node : arithmetic_tokens) {

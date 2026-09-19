@@ -1,7 +1,8 @@
 # Decompiler C++ Source and Bidirectional Mapping Plan
 
-**Status:** Stage 1 study and source recheck complete; Stage 2 implementation may
-begin. The plan is intentionally scoped
+**Status:** Stage 1 study and source recheck complete; the bidirectional source
+mapping vertical slice is implemented and verified. Broader Stage 2 work remains
+scoped
 to the requested vertical slice and does not replace the broader integration or
 data-type plans:
 
@@ -485,3 +486,26 @@ test matrix row and source-change notification behavior are verified.
   `-interface`); no actionable diagnostic was emitted for the modified native
   implementation files. This is an environment/toolchain limitation, not a
   source-level clean pass.
+
+## 9. Bidirectional Mapping Fix Verification (2026-09-20)
+
+- [x] Native decompiler provenance no longer folds nested statement operations
+  into an outer condition; the focused provenance regression asserts that the
+  condition excludes both branch-body operations.
+- [x] Mock source-map ranges are half-open at the first line after each emitted
+  statement, preventing adjacent statements from overlapping the function entry.
+- [x] Generated-source selection no longer falls back to an unrelated first
+  instruction when the cursor has no precise mapping.
+- [x] Listing focus changes preserve the latest source range, and asynchronous
+  function loading cannot overwrite an in-flight source selection.
+- [x] Frontend `pnpm test:unit`: 17 files, 92 tests passed; frontend TypeScript
+  compilation, targeted ESLint, and Prettier checks passed.
+- [x] Real `pnpm test:e2e:real`: 1/1 passed. The C++ condition selected exactly
+  `0x140001158` and `0x14000115B` while leaving entry `0x140001150` unselected;
+  clicking `0x14000115D` resolved the mapped `return 1;` source range and
+  returned `0x14000115D`/`0x140001167`.
+- [x] `build.bat decompiler` and `build.bat rpc --no-test` passed; native
+  `format.bat decompiler` and `tidy.bat decompiler --check` passed.
+- [ ] Full frontend `pnpm lint` remains blocked by three pre-existing errors in
+  `extension/tests/backend.real.integration.ts`; targeted lint for every
+  modified frontend file passes.

@@ -409,8 +409,15 @@ collect_markup_tree(const pugi::xml_node& xml_node, std::optional<std::uint64_t>
         }
         const std::vector<std::uint64_t> child_operations =
             collect_markup_tree(child, node_id, statement_id, nodes, statement_operations);
-        for (const std::uint64_t operation : child_operations) {
-            append_unique(subtree_operations, operation);
+        // A nested statement owns its own source range. Do not fold its
+        // operations into the parent's range, otherwise selecting an outer
+        // condition also selects every instruction in its body. Non-statement
+        // markup remains part of the current statement and keeps multi-op
+        // expressions mapped to all of their originating instructions.
+        if (std::string_view(child.name()) != "statement") {
+            for (const std::uint64_t operation : child_operations) {
+                append_unique(subtree_operations, operation);
+            }
         }
     }
     if (statement) {
