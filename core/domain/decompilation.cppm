@@ -31,6 +31,19 @@ struct DecompilationMarkupNode {
     std::vector<std::uint64_t> originating_addresses;
 };
 
+/// Preserves the high-variable identity referenced by Clang variable tokens.
+/// The storage space distinguishes register-backed parameters from stack-backed
+/// locals when the canonical function signature is unavailable.
+struct DecompilationVarnodeProvenance {
+    std::uint32_t create_index{};
+    std::string space;
+    std::uint64_t offset{};
+    std::uint32_t size{};
+    std::optional<std::uint64_t> defining_op;
+    std::string high_variable_name;
+    std::vector<std::uint64_t> clang_node_ids;
+};
+
 /// Provides a direct reverse relation from one machine instruction to native
 /// p-code operations and selectable Clang nodes.
 struct DecompilationInstructionProvenance {
@@ -50,6 +63,7 @@ struct Decompilation {
     std::string control_flow_text;
     std::vector<Instruction> raw_instructions;
     std::vector<DecompilationMarkupNode> markup_nodes;
+    std::vector<DecompilationVarnodeProvenance> varnode_provenance;
     std::vector<DecompilationInstructionProvenance> instruction_provenance;
     std::optional<FunctionSignature> recovered_signature;
     std::vector<VariableDescription> recovered_variables;

@@ -624,7 +624,9 @@ private:
     void run_native_analysis() {
         if (!facade_)
             throw RpcError{-32001, "No project is open"};
-        const auto analyzed = facade_->analyze();
+        auto analyzed = facade_->analyze();
+        if (!analyzed && analyzed.error().message.find("revision changed") != std::string::npos)
+            analyzed = facade_->analyze();
         if (!analyzed)
             throw RpcError{-32001, "Native analysis failed: " + analyzed.error().message};
         analyzed_ = true;
@@ -1466,6 +1468,7 @@ private:
             return source_range(start_line, start_character, end_line, end_character);
         };
         std::map<std::string, std::pair<std::size_t, std::size_t>> token_ranges;
+        std::map<std::uint64_t, std::pair<std::size_t, std::size_t>> node_ranges;
         std::size_t search_cursor = 0;
         for (const auto& node : result->markup_nodes) {
             if (node.content.empty() || node.originating_addresses.empty())
@@ -1485,6 +1488,7 @@ private:
                 continue;
             const auto end = start + effective_content.size();
             search_cursor = end;
+            node_ranges[node.id] = {start, end};
             for (const auto address : node.originating_addresses) {
                 auto& range = token_ranges[address_string(address)];
                 if (range.second == 0 || start < range.first)
@@ -1499,10 +1503,36 @@ private:
             const auto token = token_ranges.find(address);
             if (token == token_ranges.end())
                 continue;
+            JsonValue::Array addresses{JsonValue{address}};
+            // Ghidra's Clang branch token is attached to the conditional jump,
+            // while x86 emits the comparison immediately before it. Carry that
+            // neighboring CMP/TEST address into the same source range so a C
+            // condition selects the instruction users actually expect.
+            const auto current_instruction = std::ranges::find_if(
+                instructions_, [&](const auto& candidate) { return candidate.key.address.offset == provenance.address; });
+            const auto is_branch = current_instruction != instructions_.end() &&
+                                   (current_instruction->mnemonic.starts_with("J") ||
+                                    current_instruction->mnemonic.starts_with("B"));
+            if (is_branch) {
+                auto previous = instructions_.end();
+                for (auto iterator = instructions_.begin(); iterator != instructions_.end(); ++iterator)
+                    if (function.body.contains(iterator->key.address) && iterator->key.address.offset < provenance.address &&
+                        (iterator->mnemonic == "CMP" || iterator->mnemonic == "TEST" || iterator->mnemonic == "TST") &&
+                        (previous == instructions_.end() ||
+                         iterator->key.address.offset > previous->key.address.offset))
+                        previous = iterator;
+                if (previous != instructions_.end()) {
+                    const auto previous_address = address_string(previous->key.address);
+                    if (!std::ranges::any_of(addresses, [&](const auto& value) {
+                            return value.string() == previous_address;
+                        }))
+                        addresses.emplace_back(previous_address);
+                }
+            }
             artifact.instruction_mappings.push_back(object({
                 {"range", range_for(token->second.first, token->second.second)},
                 {"functionId", function.key.entity.value()},
-                {"addresses", JsonValue::Array{JsonValue{address}}},
+                {"addresses", std::move(addresses)},
             }));
         }
         if (artifact.instruction_mappings.empty() && !mapped_addresses.empty()) {
@@ -1570,6 +1600,30 @@ private:
                     parameter_cursor = end;
                 }
             }
+        }
+        for (const auto& node : result->markup_nodes) {
+            if (!node.varnode_ref)
+                continue;
+            const auto varnode = std::ranges::find_if(
+                result->varnode_provenance,
+                [&](const auto& candidate) { return candidate.create_index == *node.varnode_ref; });
+            if (varnode == result->varnode_provenance.end() || varnode->high_variable_name.empty())
+                continue;
+            const bool parameter = varnode->space != "stack" && varnode->space != "unique";
+            const auto symbol_id = function.key.entity.value() + (parameter ? ".parameter." : ".local.") +
+                                   std::to_string(varnode->create_index);
+            const auto rename = variable_renames_.find(symbol_id);
+            const auto symbol_name = rename == variable_renames_.end() ? varnode->high_variable_name : rename->second.second;
+            parameter_symbol_names_[symbol_id] = symbol_name;
+            const auto range = node_ranges.find(node.id);
+            if (range == node_ranges.end())
+                continue;
+            artifact.entries.push_back(object({
+                {"range", range_for(range->second.first, range->second.second)},
+                {"entityType", parameter ? "parameter" : "local"},
+                {"entityId", symbol_id},
+                {"name", symbol_name},
+            }));
         }
         source_artifacts_.emplace(cache_key, artifact);
         return artifact;
@@ -1810,8 +1864,24 @@ private:
             if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
                 throw RpcError{-32602, "newName must be a valid C++ identifier"};
             bool found_symbol = false;
-            for (const auto& function : functions_) {
-                if (function.key.entity.value() == id) {
+            if (const auto known = parameter_symbol_names_.find(id); known != parameter_symbol_names_.end()) {
+                const auto separator = id.rfind(".parameter.");
+                const auto scope = separator == std::string::npos ? id : id.substr(0, separator);
+                const auto duplicate = std::ranges::any_of(parameter_symbol_names_, [&](const auto& candidate) {
+                    return candidate.first.starts_with(scope + ".parameter.") && candidate.first != id &&
+                           candidate.second == name;
+                });
+                if (duplicate)
+                    throw RpcError{-32602, "A parameter with that name already exists in the function"};
+                variable_renames_[id] = {known->second, name};
+                parameter_symbol_names_[id] = name;
+                found_symbol = true;
+                ++source_revision_;
+                refresh_model();
+            }
+            if (!found_symbol) {
+                for (const auto& function : functions_) {
+                    if (function.key.entity.value() == id) {
                     found_symbol = true;
                     if (!facade_)
                         throw RpcError{-32001, "No project is open"};
@@ -1833,36 +1903,37 @@ private:
                     refresh_model();
                     ++source_revision_;
                     break;
-                }
-                for (const auto& variable : function.variables) {
-                    if (variable.id.value() != id)
-                        continue;
-                    const auto duplicate = std::ranges::any_of(function.variables, [&](const auto& candidate) {
-                        return candidate.id.value() != id && candidate.name == name;
-                    });
-                    if (duplicate)
-                        throw RpcError{-32602, "A variable with that name already exists in the function"};
-                    variable_renames_[id] = {variable.name, name};
-                    found_symbol = true;
-                    ++source_revision_;
-                    refresh_model();
-                    break;
-                }
-                if (function.signature) {
-                    for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
-                        const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
-                        if (parameter_id != id)
+                    }
+                    for (const auto& variable : function.variables) {
+                        if (variable.id.value() != id)
                             continue;
-                        const auto duplicate =
-                            std::ranges::any_of(function.signature->parameters,
-                                                [&](const auto& candidate) { return candidate.name == name; });
+                        const auto duplicate = std::ranges::any_of(function.variables, [&](const auto& candidate) {
+                            return candidate.id.value() != id && candidate.name == name;
+                        });
                         if (duplicate)
-                            throw RpcError{-32602, "A parameter with that name already exists in the function"};
-                        variable_renames_[id] = {function.signature->parameters[index].name, name};
+                            throw RpcError{-32602, "A variable with that name already exists in the function"};
+                        variable_renames_[id] = {variable.name, name};
                         found_symbol = true;
                         ++source_revision_;
                         refresh_model();
                         break;
+                    }
+                    if (function.signature) {
+                        for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
+                            const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                            if (parameter_id != id)
+                                continue;
+                            const auto duplicate =
+                                std::ranges::any_of(function.signature->parameters,
+                                                    [&](const auto& candidate) { return candidate.name == name; });
+                            if (duplicate)
+                                throw RpcError{-32602, "A parameter with that name already exists in the function"};
+                            variable_renames_[id] = {function.signature->parameters[index].name, name};
+                            found_symbol = true;
+                            ++source_revision_;
+                            refresh_model();
+                            break;
+                        }
                     }
                 }
             }
@@ -1871,8 +1942,12 @@ private:
         }
         const auto tree = source_tree();
         JsonValue::Array changed;
+        const auto parameter_separator = id.find(".parameter.");
+        const auto local_separator = id.find(".local.");
+        const auto owner_separator = parameter_separator != std::string::npos ? parameter_separator : local_separator;
+        const auto owner_id = owner_separator == std::string::npos ? std::string{} : id.substr(0, owner_separator);
         for (const auto& file : tree.at("files").array())
-            if (file.at("entityId").string() == id ||
+            if (file.at("entityId").string() == id || file.at("entityId").string() == owner_id ||
                 (operation == "rename" && file.at("kind").string().starts_with("function-")))
                 changed.emplace_back(file.at("relativePath"));
         return object({{"entityId", id},
@@ -2810,6 +2885,7 @@ private:
     mutable std::map<std::string, GeneratedFunctionArtifact> source_artifacts_;
     std::map<std::string, std::pair<std::string, std::string>> function_renames_;
     std::map<std::string, std::pair<std::string, std::string>> variable_renames_;
+    mutable std::map<std::string, std::string> parameter_symbol_names_;
     bool analyzed_{};
     mutable std::mutex mutex_;
 };

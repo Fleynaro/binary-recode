@@ -305,6 +305,17 @@ public:
                 snapshot.originating_addresses = node.originating_addresses;
                 decompilation.markup_nodes.push_back(std::move(snapshot));
             }
+            for (const auto& varnode : result.varnode_provenance) {
+                decompilation.varnode_provenance.push_back(core::DecompilationVarnodeProvenance{
+                    varnode.create_index,
+                    varnode.space,
+                    varnode.offset,
+                    varnode.size,
+                    varnode.defining_op,
+                    varnode.high_variable_name,
+                    varnode.clang_node_ids,
+                });
+            }
             for (const auto& instruction : result.instruction_provenance) {
                 decompilation.instruction_provenance.push_back(core::DecompilationInstructionProvenance{
                     instruction.address_space,
