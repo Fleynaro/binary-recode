@@ -1557,7 +1557,44 @@ private:
                 object({{"range", source_range(start_line, start_character, end_line, end_character)},
                         {"entityType", "function"},
                         {"entityId", function.key.entity.value()},
-                        {"name", function.name}}));
+                                               {"name", function.name}}));
+        }
+        const auto parameter_open = function_name_offset == std::string::npos
+                                        ? std::string::npos
+                                        : artifact.source.find('(', function_name_offset + function.name.size());
+        const auto parameter_close = parameter_open == std::string::npos
+                                         ? std::string::npos
+                                         : artifact.source.find(')', parameter_open);
+        if (parameter_open != std::string::npos && parameter_close != std::string::npos) {
+            // Native decompilation can print a reliable C declaration while
+            // the projected FunctionSignature is still empty. Recover the
+            // final identifier in each declaration parameter so F2 resolves
+            // the parameter instead of falling back to the function entity.
+            const auto declaration = artifact.source.substr(parameter_open + 1, parameter_close - parameter_open - 1);
+            const std::regex identifier_before_separator("([A-Za-z_][A-Za-z0-9_]*)\\s*(?:,|$)");
+            std::size_t ordinal = 0;
+            for (std::sregex_iterator iterator(declaration.begin(), declaration.end(), identifier_before_separator),
+                 end;
+                 iterator != end; ++iterator, ++ordinal) {
+                const auto parameter_name = (*iterator)[1].str();
+                const auto effective_name = [&] {
+                    const auto id = function.key.entity.value() + ".parameter." + std::to_string(ordinal);
+                    if (const auto rename = variable_renames_.find(id); rename != variable_renames_.end())
+                        return rename->second.second;
+                    return parameter_name;
+                }();
+                const auto name_offset = artifact.source.find(effective_name, parameter_open + 1);
+                if (name_offset == std::string::npos || name_offset >= parameter_close)
+                    continue;
+                const auto id = function.key.entity.value() + ".parameter." + std::to_string(ordinal);
+                parameter_symbol_names_[id] = effective_name;
+                artifact.entries.push_back(object({
+                    {"range", range_for(name_offset, name_offset + effective_name.size())},
+                    {"entityType", "parameter"},
+                    {"entityId", id},
+                    {"name", effective_name},
+                }));
+            }
         }
         for (const auto& variable : function.variables) {
             std::size_t variable_cursor = 0;
