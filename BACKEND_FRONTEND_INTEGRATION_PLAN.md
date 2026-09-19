@@ -1,6 +1,8 @@
 # Binary ReCode Backend/Frontend Integration Plan
 
-**Status:** refined after repository study and senior-engineering critique
+**Status:** refined after repository study and senior-engineering critique. The
+decompiler C++ source/provenance slice is implemented and verified in
+[`DECOMPILER_SOURCE_MAPPING_IMPLEMENTATION_PLAN.md`](DECOMPILER_SOURCE_MAPPING_IMPLEMENTATION_PLAN.md).
 
 **Scope:**
 

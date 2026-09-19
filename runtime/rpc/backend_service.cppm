@@ -147,6 +147,14 @@ private:
         return output.str();
     }
 
+    /// Formats a provenance offset using the same canonical wire spelling as
+    /// projected instruction addresses.
+    [[nodiscard]] static std::string address_string(std::uint64_t offset) {
+        std::ostringstream output;
+        output << "0x" << std::hex << std::uppercase << offset;
+        return output.str();
+    }
+
     /// Parses a hexadecimal or decimal frontend address into the RAM space.
     [[nodiscard]] static core::Address parse_address(std::string_view value) {
         auto text = std::string(value);
@@ -329,12 +337,27 @@ private:
         if (!query)
             return;
         functions_ = query->functions();
+        for (auto& function : functions_) {
+            if (const auto rename = function_renames_.find(function.key.entity.value());
+                rename != function_renames_.end())
+                function.name = rename->second.second;
+            if (function.signature)
+                for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
+                    const auto id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                    if (const auto rename = variable_renames_.find(id); rename != variable_renames_.end())
+                        function.signature->parameters[index].name = rename->second.second;
+                }
+            for (auto& variable : function.variables)
+                if (const auto rename = variable_renames_.find(variable.id.value()); rename != variable_renames_.end())
+                    variable.name = rename->second.second;
+        }
         instructions_ = query->instructions();
         symbols_ = query->symbols();
         std::ranges::sort(functions_,
                           [](const auto& left, const auto& right) { return left.key.entry < right.key.entry; });
         std::ranges::sort(instructions_,
                           [](const auto& left, const auto& right) { return left.key.address < right.key.address; });
+        source_artifacts_.clear();
         std::size_t next_function = 0;
         for (std::size_t instruction_index = 0; instruction_index < instructions_.size(); ++instruction_index) {
             const auto& instruction = instructions_[instruction_index];
@@ -757,16 +780,11 @@ private:
         if (!facade_)
             throw RpcError{-32001, "No project is open"};
         const auto& function = find_function(required_string(params, "functionId"));
-        auto task = facade_->decompile(function.key);
-        if (!task.valid())
-            throw RpcError{-32001, "Decompiler task could not be queued"};
-        const auto result = task.get();
-        if (!result)
-            throw RpcError{-32001, "Decompiler failed: " + result.error().message};
+        const auto artifact = generated_function_artifact(function);
         return object({{"functionId", function.key.entity.value()},
                        {"language", "c"},
-                       {"source", result->c_source},
-                       {"version", static_cast<std::int64_t>(listing_version_)}});
+                       {"source", artifact.source},
+                       {"version", static_cast<std::int64_t>(source_version())}});
     }
 
     /// Rejects unsupported destructive instruction mutation rather than lying
@@ -1176,8 +1194,9 @@ private:
             const auto relative = std::filesystem::path("functions") / function.key.entity.value();
             const auto source_path = directory / (function.key.entity.value() + ".cpp");
             const auto header_path = directory / (function.key.entity.value() + ".h");
-            write_generated(source_path, generated_source(function), error);
-            write_generated(header_path, "// Generated declaration for " + function.name + "\n", error);
+            const auto artifact = generated_function_artifact(function);
+            write_generated(source_path, artifact.source, error);
+            write_generated(header_path, generated_function_header(function, artifact.source), error);
             files.push_back(
                 object({{"relativePath", (relative / (function.key.entity.value() + ".cpp")).generic_string()},
                         {"absolutePath", source_path.generic_string()},
@@ -1195,7 +1214,7 @@ private:
         }
         return object({{"rootRelativePath", "ghidra"},
                        {"rootPath", root.generic_string()},
-                       {"sourceVersion", static_cast<std::int64_t>(facade_->query()->current_revision().value)},
+                       {"sourceVersion", static_cast<std::int64_t>(source_version())},
                        {"removedFiles", std::move(removed_type_files)},
                        {"files", std::move(files)}});
     }
@@ -1360,14 +1379,216 @@ private:
         std::filesystem::permissions(path, status.permissions() & ~writable, error);
     }
 
-    /// Generates a readable source view from real native instruction bytes.
-    [[nodiscard]] std::string generated_source(const core::FunctionSnapshot& function) const {
-        std::string result = "// Generated from native PE analysis.\nvoid " + function.name + "() {\n";
-        for (const auto& instruction : instructions_)
-            if (function.body.contains(instruction.key.address))
-                result += "  // " + address_string(instruction.key.address) + "  " + instruction.assembly + "\n";
-        result += "}\n";
-        return result;
+    /// Stores the generated C text and the exact ranges used by both navigation
+    /// directions. The JSON arrays are cached because source/tree, source/map,
+    /// and source/resolveSymbol must observe one immutable publication.
+    struct GeneratedFunctionArtifact final {
+        std::string source;
+        JsonValue::Array entries;
+        JsonValue::Array instruction_mappings;
+    };
+
+    /// Converts a half-open source range into the wire representation shared by
+    /// the extension host and WebView.
+    [[nodiscard]] static JsonValue source_range(std::uint32_t start_line, std::uint32_t start_character,
+                                                std::uint32_t end_line, std::uint32_t end_character) {
+        return object({{"startLine", static_cast<std::int64_t>(start_line)},
+                       {"startCharacter", static_cast<std::int64_t>(start_character)},
+                       {"endLine", static_cast<std::int64_t>(end_line)},
+                       {"endCharacter", static_cast<std::int64_t>(end_character)}});
+    }
+
+    /// Replaces identifier tokens without changing strings or longer names.
+    [[nodiscard]] static std::string replace_identifier(std::string source, std::string_view old_name,
+                                                        std::string_view new_name) {
+        if (old_name.empty() || old_name == new_name)
+            return source;
+        std::size_t cursor = 0;
+        while ((cursor = source.find(old_name, cursor)) != std::string::npos) {
+            const auto is_identifier = [](char character) {
+                return std::isalnum(static_cast<unsigned char>(character)) || character == '_';
+            };
+            const bool left_boundary = cursor == 0 || !is_identifier(source[cursor - 1]);
+            const auto end = cursor + old_name.size();
+            const bool right_boundary = end == source.size() || !is_identifier(source[end]);
+            if (left_boundary && right_boundary) {
+                source.replace(cursor, old_name.size(), new_name);
+                cursor += new_name.size();
+            } else {
+                cursor = end;
+            }
+        }
+        return source;
+    }
+
+    /// Creates a generated C artifact from the native decompiler and maps
+    /// Clang markup tokens back to their originating machine addresses. The
+    /// token relation follows Ghidra's `Ghidra/Features/Decompiler/src/decompile/cpp/prettyprint.cc`
+    /// `EmitMarkup::tagOp` and `EmitMarkup::beginStatement` contract.
+    [[nodiscard]] GeneratedFunctionArtifact generated_function_artifact(const core::FunctionSnapshot& function) const {
+        const auto revision = facade_ ? facade_->query()->current_revision().value : std::uint64_t{};
+        const auto cache_key =
+            function.key.entity.value() + ":" + std::to_string(revision) + ":" + std::to_string(source_revision_);
+        if (const auto cached = source_artifacts_.find(cache_key); cached != source_artifacts_.end())
+            return cached->second;
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        auto task = facade_->decompile(function.key);
+        if (!task.valid())
+            throw RpcError{-32001, "Decompiler task could not be queued for " + function.key.entity.value()};
+        const auto result = task.get();
+        if (!result)
+            throw RpcError{-32001,
+                           "Decompiler failed for " + function.key.entity.value() + ": " + result.error().message};
+        GeneratedFunctionArtifact artifact;
+        artifact.source = result->c_source;
+        if (artifact.source.empty())
+            throw RpcError{-32001, "Decompiler returned empty C source for " + function.key.entity.value()};
+        for (const auto& [variable_id, rename] : variable_renames_)
+            if (variable_id.starts_with(function.key.entity.value() + "."))
+                artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
+        if (const auto rename = function_renames_.find(function.key.entity.value()); rename != function_renames_.end())
+            artifact.source =
+                replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
+
+        std::vector<std::size_t> line_starts{0};
+        for (std::size_t index = 0; index < artifact.source.size(); ++index)
+            if (artifact.source[index] == '\n')
+                line_starts.push_back(index + 1);
+        const auto position = [&line_starts](std::size_t offset) {
+            const auto iterator = std::upper_bound(line_starts.begin(), line_starts.end(), offset);
+            const auto line = static_cast<std::uint32_t>(std::distance(line_starts.begin(), iterator) - 1);
+            return std::pair{line, static_cast<std::uint32_t>(offset - line_starts[line])};
+        };
+        const auto range_for = [&position](std::size_t start, std::size_t end) {
+            const auto [start_line, start_character] = position(start);
+            const auto [end_line, end_character] = position(end);
+            return source_range(start_line, start_character, end_line, end_character);
+        };
+        std::map<std::string, std::pair<std::size_t, std::size_t>> token_ranges;
+        std::size_t search_cursor = 0;
+        for (const auto& node : result->markup_nodes) {
+            if (node.content.empty() || node.originating_addresses.empty())
+                continue;
+            auto effective_content = node.content;
+            for (const auto& [variable_id, rename] : variable_renames_)
+                if (variable_id.starts_with(function.key.entity.value() + "."))
+                    effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
+            if (const auto rename = function_renames_.find(function.key.entity.value());
+                rename != function_renames_.end())
+                effective_content = replace_identifier(std::move(effective_content), rename->second.first,
+                                                        rename->second.second);
+            auto start = artifact.source.find(effective_content, search_cursor);
+            if (start == std::string::npos)
+                start = artifact.source.find(effective_content);
+            if (start == std::string::npos)
+                continue;
+            const auto end = start + effective_content.size();
+            search_cursor = end;
+            for (const auto address : node.originating_addresses) {
+                auto& range = token_ranges[address_string(address)];
+                if (range.second == 0 || start < range.first)
+                    range.first = start;
+                range.second = std::max(range.second, end);
+            }
+        }
+        std::set<std::string> mapped_addresses;
+        for (const auto& provenance : result->instruction_provenance) {
+            const auto address = address_string(provenance.address);
+            mapped_addresses.insert(address);
+            const auto token = token_ranges.find(address);
+            if (token == token_ranges.end())
+                continue;
+            artifact.instruction_mappings.push_back(object({
+                {"range", range_for(token->second.first, token->second.second)},
+                {"functionId", function.key.entity.value()},
+                {"addresses", JsonValue::Array{JsonValue{address}}},
+            }));
+        }
+        if (artifact.instruction_mappings.empty() && !mapped_addresses.empty()) {
+            const auto last_line = static_cast<std::uint32_t>(line_starts.size() - 1);
+            artifact.instruction_mappings.push_back(object({
+                {"range", source_range(0, 0, last_line + 1, 0)},
+                {"functionId", function.key.entity.value()},
+                {"addresses",
+                 [&mapped_addresses] {
+                     JsonValue::Array values;
+                     for (const auto& address : mapped_addresses)
+                         values.emplace_back(address);
+                     return values;
+                 }()},
+            }));
+        }
+        const auto function_name_offset = artifact.source.find(function.name);
+        if (function_name_offset != std::string::npos) {
+            const auto [start_line, start_character] = position(function_name_offset);
+            const auto [end_line, end_character] = position(function_name_offset + function.name.size());
+            artifact.entries.push_back(
+                object({{"range", source_range(start_line, start_character, end_line, end_character)},
+                        {"entityType", "function"},
+                        {"entityId", function.key.entity.value()},
+                        {"name", function.name}}));
+        }
+        for (const auto& variable : function.variables) {
+            std::size_t variable_cursor = 0;
+            while ((variable_cursor = artifact.source.find(variable.name, variable_cursor)) != std::string::npos) {
+                const auto end = variable_cursor + variable.name.size();
+                const auto left = variable_cursor == 0 ? '\0' : artifact.source[variable_cursor - 1];
+                const auto right = end == artifact.source.size() ? '\0' : artifact.source[end];
+                const auto identifier_character = [](char character) {
+                    return std::isalnum(static_cast<unsigned char>(character)) || character == '_';
+                };
+                if ((left == '\0' || !identifier_character(left)) && (right == '\0' || !identifier_character(right))) {
+                    const auto is_parameter =
+                        function.signature &&
+                        std::ranges::any_of(function.signature->parameters,
+                                            [&](const auto& parameter) { return parameter.name == variable.name; });
+                    artifact.entries.push_back(object({
+                        {"range", range_for(variable_cursor, end)},
+                        {"entityType", is_parameter ? "parameter" : "local"},
+                        {"entityId", variable.id.value()},
+                        {"name", variable.name},
+                    }));
+                }
+                variable_cursor = end;
+            }
+        }
+        if (function.signature) {
+            for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
+                const auto& parameter = function.signature->parameters[index];
+                std::size_t parameter_cursor = 0;
+                const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                while ((parameter_cursor = artifact.source.find(parameter.name, parameter_cursor)) !=
+                       std::string::npos) {
+                    const auto end = parameter_cursor + parameter.name.size();
+                    artifact.entries.push_back(object({
+                        {"range", range_for(parameter_cursor, end)},
+                        {"entityType", "parameter"},
+                        {"entityId", parameter_id},
+                        {"name", parameter.name},
+                    }));
+                    parameter_cursor = end;
+                }
+            }
+        }
+        source_artifacts_.emplace(cache_key, artifact);
+        return artifact;
+    }
+
+    /// Produces the matching readonly function declaration header.
+    [[nodiscard]] static std::string generated_function_header(const core::FunctionSnapshot& function,
+                                                               std::string_view source) {
+        const auto open_brace = source.find('{');
+        if (open_brace != std::string::npos) {
+            const auto line_start = source.rfind('\n', open_brace);
+            auto declaration =
+                std::string(source.substr(line_start == std::string::npos ? 0 : line_start + 1,
+                                          open_brace - (line_start == std::string::npos ? 0 : line_start + 1)));
+            while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.back())))
+                declaration.pop_back();
+            return "#pragma once\n\n" + declaration + ";\n";
+        }
+        return "#pragma once\n\nvoid " + function.name + "();\n";
     }
 
     /// Returns a source map for one generated function document.
@@ -1424,7 +1645,7 @@ private:
                     line += 2;
                 }
                 return object({{"documentPath", path},
-                               {"sourceVersion", static_cast<std::int64_t>(facade_->query()->current_revision().value)},
+                               {"sourceVersion", static_cast<std::int64_t>(source_version())},
                                {"entries", std::move(entries)},
                                {"instructionMappings", std::move(mappings)}});
             }
@@ -1432,27 +1653,32 @@ private:
         for (const auto& function : functions_) {
             if (path.find(function.key.entity.value()) == std::string::npos)
                 continue;
-            entries.push_back(object({{"range", object({{"startLine", std::int64_t{0}},
-                                                        {"startCharacter", std::int64_t{0}},
-                                                        {"endLine", std::int64_t{1}},
-                                                        {"endCharacter", std::int64_t{1}}})},
-                                      {"entityType", "function"},
-                                      {"entityId", function.key.entity.value()},
-                                      {"name", function.name}}));
-            JsonValue::Array addresses;
-            for (const auto& instruction : instructions_)
-                if (function.body.contains(instruction.key.address))
-                    addresses.push_back(address_string(instruction.key.address));
-            mappings.push_back(object({{"range", object({{"startLine", std::int64_t{0}},
-                                                         {"startCharacter", std::int64_t{0}},
-                                                         {"endLine", std::int64_t{100000}},
-                                                         {"endCharacter", std::int64_t{0}}})},
-                                       {"functionId", function.key.entity.value()},
-                                       {"addresses", std::move(addresses)}}));
+            const auto artifact = generated_function_artifact(function);
+            if (std::filesystem::path(path).extension() == ".h") {
+                const auto header = generated_function_header(function, artifact.source);
+                const auto name_offset = header.find(function.name);
+                if (name_offset != std::string::npos) {
+                    const auto line =
+                        static_cast<std::uint32_t>(std::count(header.begin(), header.begin() + name_offset, '\n'));
+                    const auto line_start = header.rfind('\n', name_offset);
+                    const auto character = static_cast<std::uint32_t>(
+                        name_offset - (line_start == std::string::npos ? 0 : line_start + 1));
+                    entries.push_back(object({
+                        {"range", source_range(line, character, line,
+                                               character + static_cast<std::uint32_t>(function.name.size()))},
+                        {"entityType", "function"},
+                        {"entityId", function.key.entity.value()},
+                        {"name", function.name},
+                    }));
+                }
+            } else {
+                entries = artifact.entries;
+                mappings = artifact.instruction_mappings;
+            }
+            break;
         }
         return object({{"documentPath", path},
-                       {"sourceVersion", static_cast<std::int64_t>(facade_ ? facade_->query()->current_revision().value
-                                                                           : listing_version_)},
+                       {"sourceVersion", static_cast<std::int64_t>(source_version())},
                        {"entries", std::move(entries)},
                        {"instructionMappings", std::move(mappings)}});
     }
@@ -1518,6 +1744,31 @@ private:
                 }
             }
         }
+        const auto character = params.at("character").integer();
+        for (const auto& function : functions_) {
+            if (path.find(function.key.entity.value()) == std::string::npos)
+                continue;
+            const auto mapped = source_map(object({{"documentPath", path}}));
+            for (const auto& entry : mapped.at("entries").array()) {
+                const auto& range = entry.at("range");
+                const auto start_line = range.at("startLine").integer();
+                const auto end_line = range.at("endLine").integer();
+                const auto start_character = range.at("startCharacter").integer();
+                const auto end_character = range.at("endCharacter").integer();
+                const bool after_start = line > start_line || (line == start_line && character >= start_character);
+                const bool before_end = line < end_line || (line == end_line && character < end_character);
+                if (after_start && before_end) {
+                    auto result = entry.object();
+                    result.emplace("documentPath", path);
+                    return JsonValue(std::move(result));
+                }
+            }
+            return object({{"documentPath", path},
+                           {"entityType", "function"},
+                           {"entityId", function.key.entity.value()},
+                           {"name", function.name},
+                           {"range", source_range(0, 0, 0, 0)}});
+        }
         for (const auto& function : functions_)
             if (path.find(function.key.entity.value()) != std::string::npos)
                 return object({{"documentPath", path},
@@ -1558,19 +1809,71 @@ private:
             const auto name = required_string(params, "newName");
             if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
                 throw RpcError{-32602, "newName must be a valid C++ identifier"};
-            bool found = false;
-            for (auto& function : functions_)
+            bool found_symbol = false;
+            for (const auto& function : functions_) {
                 if (function.key.entity.value() == id) {
-                    function.name = name;
-                    found = true;
+                    found_symbol = true;
+                    if (!facade_)
+                        throw RpcError{-32001, "No project is open"};
+                    const core::contracts::CommandRequest request{
+                        core::CommandId{"rpc-rename-" + id + "-" + std::to_string(source_version())},
+                        core::ProjectId{descriptor_.id},
+                        core::CorrelationId{"rpc-rename-correlation-" + id},
+                        std::nullopt,
+                        facade_->query()->current_revision(),
+                        core::contracts::ExecutionMode::inline_mode,
+                        core::contracts::WorkPriority::interactive,
+                        core::contracts::RenameFunction{function.key, name, "user"}};
+                    const auto committed = facade_->execute(request);
+                    if (!committed)
+                        throw RpcError{-32602, committed.error().message};
+                    if (committed->status != core::contracts::CommandStatus::completed)
+                        throw RpcError{-32001, "Function rename did not complete"};
+                    function_renames_.erase(id);
+                    refresh_model();
+                    ++source_revision_;
+                    break;
                 }
-            if (!found)
-                throw RpcError{-32602, "Unknown generated function: " + id};
+                for (const auto& variable : function.variables) {
+                    if (variable.id.value() != id)
+                        continue;
+                    const auto duplicate = std::ranges::any_of(function.variables, [&](const auto& candidate) {
+                        return candidate.id.value() != id && candidate.name == name;
+                    });
+                    if (duplicate)
+                        throw RpcError{-32602, "A variable with that name already exists in the function"};
+                    variable_renames_[id] = {variable.name, name};
+                    found_symbol = true;
+                    ++source_revision_;
+                    refresh_model();
+                    break;
+                }
+                if (function.signature) {
+                    for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
+                        const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                        if (parameter_id != id)
+                            continue;
+                        const auto duplicate =
+                            std::ranges::any_of(function.signature->parameters,
+                                                [&](const auto& candidate) { return candidate.name == name; });
+                        if (duplicate)
+                            throw RpcError{-32602, "A parameter with that name already exists in the function"};
+                        variable_renames_[id] = {function.signature->parameters[index].name, name};
+                        found_symbol = true;
+                        ++source_revision_;
+                        refresh_model();
+                        break;
+                    }
+                }
+            }
+            if (!found_symbol)
+                throw RpcError{-32602, "Unknown generated symbol: " + id};
         }
         const auto tree = source_tree();
         JsonValue::Array changed;
         for (const auto& file : tree.at("files").array())
-            if (file.at("entityId").string() == id)
+            if (file.at("entityId").string() == id ||
+                (operation == "rename" && file.at("kind").string().starts_with("function-")))
                 changed.emplace_back(file.at("relativePath"));
         return object({{"entityId", id},
                        {"changedFiles", std::move(changed)},
@@ -2471,6 +2774,13 @@ private:
         return listing_rows_.empty() ? "0x0" : address_string(listing_row_address(listing_rows_.back()));
     }
 
+    /// Returns the revision visible to generated-source consumers, including
+    /// process-local variable renames that have no canonical event yet.
+    [[nodiscard]] std::uint64_t source_version() const {
+        const auto canonical = facade_ ? facade_->query()->current_revision().value : std::uint64_t{};
+        return std::max(canonical, source_revision_);
+    }
+
     /// Stores the frontend project identity without owning project resources.
     struct Descriptor final {
         std::string id;
@@ -2496,6 +2806,10 @@ private:
     std::string image_id_{"no-image"};
     std::uint64_t listing_version_{};
     std::uint64_t marker_sequence_{};
+    std::uint64_t source_revision_{};
+    mutable std::map<std::string, GeneratedFunctionArtifact> source_artifacts_;
+    std::map<std::string, std::pair<std::string, std::string>> function_renames_;
+    std::map<std::string, std::pair<std::string, std::string>> variable_renames_;
     bool analyzed_{};
     mutable std::mutex mutex_;
 };

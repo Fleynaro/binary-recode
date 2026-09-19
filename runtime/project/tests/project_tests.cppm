@@ -127,6 +127,10 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     }
     EXPECT_EQ(result->status, core::DecompilationStatus::complete);
     EXPECT_FALSE(result->c_source.empty());
+    // RPC-facing decompilation preserves the Clang markup graph so source maps
+    // can resolve a C token back to one or more machine instructions.
+    EXPECT_FALSE(result->markup_nodes.empty());
+    EXPECT_FALSE(result->instruction_provenance.empty());
     (*facade)->close();
     runtime->shutdown();
     std::error_code error;

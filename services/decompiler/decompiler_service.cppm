@@ -99,8 +99,8 @@ public:
     /// Returns direct-call child bodies whose ranges are known by the projection.
     [[nodiscard]] std::vector<recode::decompiler::FunctionDescription> functions() const override {
         const auto functions = query_ ? query_->functions() : std::vector<core::FunctionSnapshot>{};
-        const auto root = std::ranges::find_if(functions,
-                                               [&](const auto& function) { return function.key.entry.offset == root_entry_; });
+        const auto root = std::ranges::find_if(
+            functions, [&](const auto& function) { return function.key.entry.offset == root_entry_; });
         if (root == functions.end())
             return {};
         std::set<std::uint64_t> callees;
@@ -165,8 +165,8 @@ public:
         std::set<std::uint64_t> function_entries;
         for (const auto& function : functions)
             function_entries.insert(function.key.entry.offset);
-        const auto root = std::ranges::find_if(functions,
-                                               [&](const auto& function) { return function.key.entry.offset == address; });
+        const auto root =
+            std::ranges::find_if(functions, [&](const auto& function) { return function.key.entry.offset == address; });
         if (root == functions.end())
             return std::nullopt;
         recode::decompiler::FlowDescription description;
@@ -274,7 +274,7 @@ public:
             // to the decoded function body so neighboring exports are not read.
             const auto native_end = body_end->end.offset + 1U;
             const auto result = native.decompile(recode::decompiler::FunctionDescription{
-                request.function.name, request.function.key.entry.offset, native_end});
+                request.function.name, request.function.key.entry.offset, native_end, true});
             core::Decompilation decompilation;
             decompilation.function = request.function.key;
             decompilation.read_revision = request.read_revision;
@@ -290,6 +290,30 @@ public:
                         instruction.key.address.offset >= request.function.key.entry.offset &&
                         instruction.key.address.offset <= body_end->end.offset)
                         decompilation.raw_instructions.push_back(instruction);
+            for (const auto& node : result.clang_nodes) {
+                core::DecompilationMarkupNode snapshot;
+                snapshot.id = node.id;
+                snapshot.element = node.element;
+                snapshot.content = node.content;
+                snapshot.selectable = node.selectable;
+                snapshot.parent_id = node.parent_id;
+                snapshot.statement_id = node.statement_id;
+                snapshot.varnode_ref = node.varnode_ref;
+                snapshot.field_offset = node.field_offset;
+                snapshot.primary_operation_ref = node.primary_operation_ref;
+                snapshot.operation_refs = node.operation_refs;
+                snapshot.originating_addresses = node.originating_addresses;
+                decompilation.markup_nodes.push_back(std::move(snapshot));
+            }
+            for (const auto& instruction : result.instruction_provenance) {
+                decompilation.instruction_provenance.push_back(core::DecompilationInstructionProvenance{
+                    instruction.address_space,
+                    instruction.address,
+                    instruction.length,
+                    instruction.pcode_operations,
+                    instruction.clang_node_ids,
+                });
+            }
             return decompilation;
         } catch (const ghidra::DecoderError& error) {
             return fallback(request, std::string("Native decompiler decoder failure: ") + error.explain);

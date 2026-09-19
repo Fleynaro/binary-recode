@@ -13,6 +13,34 @@ export namespace recode::core {
 /// Classifies whether a decompilation completed, timed out, or failed.
 enum class DecompilationStatus : std::uint8_t { complete, timeout, cancelled, failed };
 
+/// Mirrors `Ghidra/Features/Decompiler/src/decompile/cpp/prettyprint.cc`
+/// `EmitMarkup` token references after the legacy native graph leaves
+/// the decompiler service. Operation references remain the stable bridge to
+/// originating machine instructions.
+struct DecompilationMarkupNode {
+    std::uint64_t id{};
+    std::string element;
+    std::string content;
+    bool selectable{};
+    std::optional<std::uint64_t> parent_id;
+    std::optional<std::uint64_t> statement_id;
+    std::optional<std::uint32_t> varnode_ref;
+    std::optional<std::int64_t> field_offset;
+    std::optional<std::uint64_t> primary_operation_ref;
+    std::vector<std::uint64_t> operation_refs;
+    std::vector<std::uint64_t> originating_addresses;
+};
+
+/// Provides a direct reverse relation from one machine instruction to native
+/// p-code operations and selectable Clang nodes.
+struct DecompilationInstructionProvenance {
+    std::string address_space;
+    std::uint64_t address{};
+    std::uint32_t length{};
+    std::vector<std::uint64_t> pcode_operations;
+    std::vector<std::uint64_t> clang_node_ids;
+};
+
 /// Stores the structured and textual artifacts of one decompiler task.
 struct Decompilation {
     FunctionKey function;
@@ -21,6 +49,8 @@ struct Decompilation {
     std::string c_source;
     std::string control_flow_text;
     std::vector<Instruction> raw_instructions;
+    std::vector<DecompilationMarkupNode> markup_nodes;
+    std::vector<DecompilationInstructionProvenance> instruction_provenance;
     std::optional<FunctionSignature> recovered_signature;
     std::vector<VariableDescription> recovered_variables;
     std::vector<SwitchFact> switches;
