@@ -71,6 +71,16 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     }
     EXPECT_GT(loaded->memory_regions, 0U);
     EXPECT_GT(loaded->decoded_instructions, 0U);
+    // Generated-source initialization may commit type records after PE load;
+    // analysis must recapture the event-log revision before its start marker.
+    core::DataTypeDescriptor revision_marker;
+    revision_marker.id = "type.analysis_revision_marker";
+    revision_marker.name = "AnalysisRevisionMarker";
+    revision_marker.kind = core::DataTypeKind::structure;
+    revision_marker.size = 1;
+    revision_marker.alignment = 1;
+    const auto marker_revision = (*facade)->upsert_data_type(revision_marker);
+    ASSERT_TRUE(marker_revision) << (marker_revision ? "" : marker_revision.error().message);
     core::Result<AnalysisSummary> analyzed;
     try {
         analyzed = (*facade)->analyze();

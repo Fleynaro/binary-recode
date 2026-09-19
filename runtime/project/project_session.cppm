@@ -360,6 +360,15 @@ public:
         std::scoped_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        // RPC workspace initialization may seed generated type records through
+        // the same event store after the load snapshot was captured. Reconcile
+        // the lifecycle revision immediately before the analysis transaction so
+        // the start marker cannot use a stale optimistic-concurrency value.
+        const auto current_revision = log_->last_revision(config_.id);
+        if (!current_revision)
+            return std::unexpected(current_revision.error());
+        if (state_.revision.value != current_revision->value)
+            state_.revision = *current_revision;
         state_.status = ProjectStatus::analyzing;
         const auto run = core::AnalysisRunId{core::make_identifier("analysis", next_operation_++)};
         const auto correlation = core::CorrelationId{core::make_identifier("analysis-correlation", next_operation_++)};

@@ -31,7 +31,9 @@ public:
             return std::unexpected(current.error());
         if (expected && expected->value != current->value)
             return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
-                                                     "Project revision changed before commit",
+                                                     "Project revision changed before commit (expected " +
+                                                         std::to_string(expected->value) + ", current " +
+                                                         std::to_string(current->value) + ")",
                                                      "Recapture a current immutable project snapshot."));
         auto append = store_->append(project, drafts);
         if (!append)
