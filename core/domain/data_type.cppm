@@ -5,6 +5,9 @@ import recode.core.identifiers;
 
 export namespace recode::core {
 
+// Port reference: Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/DataType.java
+// and Structure.java. The native model stores immutable snapshots rather than a mutable DataTypeManager.
+
 /// Classifies a serializable data-type descriptor.
 enum class DataTypeKind : std::uint8_t {
     void_type,
@@ -18,15 +21,94 @@ enum class DataTypeKind : std::uint8_t {
     union_type,
     typedef_type,
     enumeration,
+    function_definition,
     unknown,
 };
 
 /// Describes one field in a structure or union descriptor.
 struct DataTypeField {
+    /// Stable identity retained across ordinal changes and renames.
+    std::string id;
+    /// Source-level field identifier.
     std::string name;
+    /// Referenced canonical data-type identity.
     std::string type_id;
+    /// Byte offset from the containing composite start.
     std::uint32_t offset{};
+    /// Allocated byte length, including an explicit flexible/zero-length value.
+    std::uint32_t length{};
+    /// Bit offset within the allocated storage unit.
+    std::uint32_t bit_offset{};
+    /// Number of bits occupied by a bit-field; zero means a normal field.
     std::uint32_t bit_size{};
+    /// Display order within the containing composite.
+    std::uint32_t ordinal{};
+    /// User or analysis comment associated with the field.
+    std::string comment;
+};
+
+/// Describes one named enumeration member.
+struct DataTypeEnumValue {
+    /// Stable identity retained across value ordering and renames.
+    std::string id;
+    /// C/C++ enumerator identifier.
+    std::string name;
+    /// Signed value preserved as a full 64-bit integer.
+    std::int64_t value{};
+    /// Display order independent from the numeric value.
+    std::uint32_t ordinal{};
+    /// User or analysis comment associated with the enumerator.
+    std::string comment;
+};
+
+/// Describes one parameter of a function-definition data type.
+struct DataTypeParameter {
+    /// Stable identity retained across parameter reorder and rename.
+    std::string id;
+    /// Source-level parameter identifier.
+    std::string name;
+    /// Referenced canonical data-type identity.
+    std::string type_id;
+    /// Display order in the signature.
+    std::uint32_t ordinal{};
+    /// Optional ABI storage spelling.
+    std::string storage;
+    /// User or analysis comment associated with the parameter.
+    std::string comment;
+};
+
+/// Describes the signature payload carried by a function-definition type.
+struct DataTypeFunctionSignature {
+    /// Canonical return data-type identity.
+    std::string return_type;
+    /// Ordered named parameters.
+    std::vector<DataTypeParameter> parameters;
+    /// Compiler-spec calling convention spelling.
+    std::string calling_convention;
+    /// Whether the signature accepts a variable argument tail.
+    bool variadic{};
+    /// Whether the function is declared not to return.
+    bool no_return{};
+    /// Whether the function may be inlined by the consumer.
+    bool inline_hint{};
+    /// Whether the first parameter uses an implicit object/this calling convention.
+    bool this_call{};
+    /// Optional ABI return-storage spelling.
+    std::string return_storage;
+};
+
+/// Identifies the generated readonly header that owns one or more types.
+struct DataTypeFileBinding {
+    /// Stable identity of the generated file record.
+    std::string id;
+    /// Project-relative path, normally below ghidra/types.
+    std::string relative_path;
+    /// Ordered type identities rendered in this file.
+    std::vector<std::string> type_ids;
+    /// Whether the file is backend-owned and must be readonly.
+    bool readonly{true};
+    /// Monotonic binding revision used for optimistic file-order edits.
+    std::uint64_t revision{};
 };
 
 /// Stores an immutable, serializable data-type graph node.
@@ -41,9 +123,14 @@ struct DataTypeDescriptor {
     std::string element_type;
     std::uint32_t element_count{};
     std::vector<DataTypeField> fields;
-    std::vector<std::pair<std::string, std::int64_t>> enum_values;
+    std::vector<DataTypeEnumValue> enum_values;
+    std::optional<DataTypeFunctionSignature> function_signature;
     std::optional<std::string> source_archive;
     std::string declaration;
+    std::string comment;
+    std::string file_id;
+    std::int32_t source_priority{};
+    std::uint64_t revision{};
 };
 
 /// Provides a strong type name for assignments and signatures.

@@ -74,6 +74,11 @@ public:
         }));
     }
 
+    /// Registers a hook invoked after a successful response frame is written.
+    void set_after_response(std::function<void(std::string_view, const JsonValue&)> hook) {
+        after_response_ = std::move(hook);
+    }
+
 private:
     /// Validates and dispatches one parsed request envelope.
     void dispatch(const JsonValue& request) {
@@ -90,8 +95,11 @@ private:
         const auto& actual_params = params == nullptr ? empty_params : *params;
         try {
             const auto result = handler_(method->string(), actual_params);
-            if (id != nullptr)
+            if (id != nullptr) {
                 transport_.write(object({{"jsonrpc", "2.0"}, {"id", *id}, {"result", result}}));
+                if (after_response_)
+                    after_response_(method->string(), result);
+            }
         } catch (const RpcError& error) {
             if (id != nullptr)
                 write_error(id, error);
@@ -121,6 +129,7 @@ private:
 
     Transport& transport_;
     Handler handler_;
+    std::function<void(std::string_view, const JsonValue&)> after_response_;
 };
 
 } // namespace recode::runtime::rpc

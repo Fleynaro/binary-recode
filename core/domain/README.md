@@ -9,6 +9,10 @@ This directory contains immutable, serializable vocabulary shared by the C++23 s
 - `DecodedInstruction` is the transient numeric-address boundary; [`instruction.cppm`](instruction.cppm) remains the space-aware listing/persistence snapshot. [`services/sleigh/sleigh_runtime.cppm`](../../services/sleigh/sleigh_runtime.cppm) and [`services/decompiler/src/decompiler.cppm`](../../services/decompiler/src/decompiler.cppm) must alias the transient values instead of declaring service DTOs.
 - [`instruction.cppm`](instruction.cppm) owns `materialize_decoded_instruction()`, the only raw-decoder-to-listing promotion boundary. Runtime ingestion uses it before emitting listing events; contracts keep raw decoder results separate from persisted identity-bearing instructions.
 - Project snapshots are represented by [`memory_region.cppm`](memory_region.cppm), [`function.cppm`](function.cppm), [`reference.cppm`](reference.cppm), [`symbol.cppm`](symbol.cppm), and the data-type modules.
+- [`data_type.cppm`](data_type.cppm) contains stable-ID fields, enum members,
+  function-signature parameters, and generated-file bindings. Complete event
+  encoding is implemented by [`../events/type_events.cppm`](../events/type_events.cppm)
+  and verified by [`../tests/data_type_tests.cppm`](../tests/data_type_tests.cppm).
 - Debugger snapshots and transient stop/event values are represented by [`debugger.cppm`](debugger.cppm). They describe target semantics only and contain no DbgEng, Windows, GDB, LLDB, or remote-protocol types.
 - Replay timeline values are represented by [`replay.cppm`](replay.cppm); positions are opaque sequence/step pairs because recorded timelines may contain gaps.
 - Recorder requests/results are represented by [`trace_recording.cppm`](trace_recording.cppm); these values intentionally contain no TTD command-line or operating-system concepts.

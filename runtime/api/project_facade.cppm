@@ -41,6 +41,37 @@ public:
         return session_->query();
     }
 
+    /// Commits one complete data-type descriptor and returns its revision.
+    [[nodiscard]] core::Result<core::Revision> upsert_data_type(core::DataTypeDescriptor type,
+                                                                std::optional<core::Revision> expected = std::nullopt) {
+        return session_->upsert_data_type(std::move(type), expected);
+    }
+
+    /// Commits a data type and optional generated-file binding as one atomic batch.
+    [[nodiscard]] core::Result<core::Revision>
+    upsert_data_type_with_file(core::DataTypeDescriptor type, std::optional<core::DataTypeFileBinding> file,
+                               std::optional<core::Revision> expected = std::nullopt) {
+        return session_->upsert_data_type_with_file(std::move(type), std::move(file), expected);
+    }
+
+    /// Commits one ordered generated type-file binding and returns its revision.
+    [[nodiscard]] core::Result<core::Revision>
+    upsert_data_type_file(core::DataTypeFileBinding file, std::optional<core::Revision> expected = std::nullopt) {
+        return session_->upsert_data_type_file(std::move(file), expected);
+    }
+
+    /// Removes one data type after caller-side dependency validation.
+    [[nodiscard]] core::Result<core::Revision> remove_data_type(std::string type_id,
+                                                                std::optional<core::Revision> expected = std::nullopt) {
+        return session_->remove_data_type(std::move(type_id), expected);
+    }
+
+    /// Removes one generated type-file binding after caller-side emptiness validation.
+    [[nodiscard]] core::Result<core::Revision>
+    remove_data_type_file(std::string file_id, std::optional<core::Revision> expected = std::nullopt) {
+        return session_->remove_data_type_file(std::move(file_id), expected);
+    }
+
     /// Queues native decompilation for one current function snapshot.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>> decompile(core::FunctionKey function) {
         return session_->decompile(std::move(function));

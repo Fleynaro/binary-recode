@@ -143,6 +143,86 @@ public:
         return projection_;
     }
 
+    /// Commits a complete canonical data-type snapshot through the event log.
+    [[nodiscard]] core::Result<core::Revision> upsert_data_type(core::DataTypeDescriptor type,
+                                                                std::optional<core::Revision> expected = std::nullopt) {
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        type.revision = state_.revision.value + 1;
+        const auto correlation = core::CorrelationId{core::make_identifier("type", next_operation_++)};
+        const auto event = core::events::type_state_changed(config_.id, type, correlation);
+        const auto committed = commit(std::span{&event, 1}, expected);
+        if (!committed)
+            return std::unexpected(committed.error());
+        return committed->committed_revision;
+    }
+
+    /// Commits a type snapshot and its generated-file binding in one event batch.
+    [[nodiscard]] core::Result<core::Revision>
+    upsert_data_type_with_file(core::DataTypeDescriptor type, std::optional<core::DataTypeFileBinding> file,
+                               std::optional<core::Revision> expected = std::nullopt) {
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        const auto correlation = core::CorrelationId{core::make_identifier("type-batch", next_operation_++)};
+        const auto count = file ? 2U : 1U;
+        type.revision = state_.revision.value + count;
+        if (file)
+            file->revision = state_.revision.value + count;
+        std::vector<core::events::EventDraft> events;
+        events.push_back(core::events::type_state_changed(config_.id, type, correlation));
+        if (file)
+            events.push_back(core::events::type_file_state_changed(config_.id, *file, correlation));
+        const auto committed = commit(events, expected);
+        if (!committed)
+            return std::unexpected(committed.error());
+        return committed->committed_revision;
+    }
+
+    /// Commits an ordered generated type-file binding through the event log.
+    [[nodiscard]] core::Result<core::Revision>
+    upsert_data_type_file(core::DataTypeFileBinding file, std::optional<core::Revision> expected = std::nullopt) {
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        file.revision = state_.revision.value + 1;
+        const auto correlation = core::CorrelationId{core::make_identifier("type-file", next_operation_++)};
+        const auto event = core::events::type_file_state_changed(config_.id, file, correlation);
+        const auto committed = commit(std::span{&event, 1}, expected);
+        if (!committed)
+            return std::unexpected(committed.error());
+        return committed->committed_revision;
+    }
+
+    /// Commits a canonical data-type removal through the event log.
+    [[nodiscard]] core::Result<core::Revision> remove_data_type(std::string type_id,
+                                                                std::optional<core::Revision> expected = std::nullopt) {
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        const auto correlation = core::CorrelationId{core::make_identifier("type-remove", next_operation_++)};
+        const auto event = core::events::type_removed(config_.id, std::move(type_id), correlation);
+        const auto committed = commit(std::span{&event, 1}, expected);
+        if (!committed)
+            return std::unexpected(committed.error());
+        return committed->committed_revision;
+    }
+
+    /// Commits a generated type-file removal through the event log.
+    [[nodiscard]] core::Result<core::Revision>
+    remove_data_type_file(std::string file_id, std::optional<core::Revision> expected = std::nullopt) {
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        const auto correlation = core::CorrelationId{core::make_identifier("type-file-remove", next_operation_++)};
+        const auto event = core::events::type_file_removed(config_.id, std::move(file_id), correlation);
+        const auto committed = commit(std::span{&event, 1}, expected);
+        if (!committed)
+            return std::unexpected(committed.error());
+        return committed->committed_revision;
+    }
+
     /// Loads the primary PE, materializes regions, decodes the entry body, and commits all state changes.
     [[nodiscard]] core::Result<LoadSummary> load_primary_binary() {
         std::scoped_lock lock(mutex_);
@@ -322,15 +402,15 @@ public:
                 legacy_result.errors.begin(), legacy_result.errors.end(), std::string{},
                 [](std::string left, const std::string& right) { return left.empty() ? right : left + "; " + right; });
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                "Complete legacy analyzer profile failed: " + details));
+                                                     "Complete legacy analyzer profile failed: " + details));
         }
         std::set<std::string> unique_legacy_analyzers(legacy_result.executed_analyzers.begin(),
-                                                       legacy_result.executed_analyzers.end());
+                                                      legacy_result.executed_analyzers.end());
         if (unique_legacy_analyzers.size() != 34U)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::unsupported,
-                "Complete legacy analyzer profile executed " + std::to_string(unique_legacy_analyzers.size()) +
-                " unique analyzers; expected 34"));
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Complete legacy analyzer profile executed " +
+                                                         std::to_string(unique_legacy_analyzers.size()) +
+                                                         " unique analyzers; expected 34"));
         std::vector<core::events::EventDraft> promoted_mutations;
         if (config_.promote_legacy_analysis) {
             // The legacy context is the compatibility implementation of
@@ -341,26 +421,24 @@ public:
             for (const auto& [entry, legacy_function] : legacy_context.functions()) {
                 core::FunctionSnapshot function;
                 function.key = core::FunctionKey{core::EntityId{core::make_identifier("function", entry)},
-                                                  core::Address{core::AddressSpaceId{"ram"}, entry}};
+                                                 core::Address{core::AddressSpaceId{"ram"}, entry}};
                 function.name = legacy_function.name.empty() ? "FUN_" + std::to_string(entry) : legacy_function.name;
                 function.analysis_status = "analyzed";
                 for (const auto& range : legacy_function.body_ranges)
-                    function.body.add(core::AddressRange{
-                        core::Address{core::AddressSpaceId{"ram"}, range.start},
-                        core::Address{core::AddressSpaceId{"ram"}, range.end}});
+                    function.body.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, range.start},
+                                                         core::Address{core::AddressSpaceId{"ram"}, range.end}});
                 if (function.body.empty() && !legacy_function.body.empty())
-                    function.body.add(core::AddressRange{
-                        core::Address{core::AddressSpaceId{"ram"}, *legacy_function.body.begin()},
-                        core::Address{core::AddressSpaceId{"ram"}, *legacy_function.body.rbegin()}});
+                    function.body.add(
+                        core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, *legacy_function.body.begin()},
+                                           core::Address{core::AddressSpaceId{"ram"}, *legacy_function.body.rbegin()}});
                 for (const auto instruction_start : legacy_function.instruction_starts)
                     function.instruction_starts.push_back(instruction_start);
                 for (std::size_t block_index = 0; block_index < legacy_function.blocks.size(); ++block_index) {
                     const auto& legacy_block = legacy_function.blocks[block_index];
                     core::BasicBlock block;
                     block.id = core::EntityId{function.key.entity.value() + ".block." + std::to_string(block_index)};
-                    block.ranges.add(core::AddressRange{
-                        core::Address{core::AddressSpaceId{"ram"}, legacy_block.start},
-                        core::Address{core::AddressSpaceId{"ram"}, legacy_block.end}});
+                    block.ranges.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, legacy_block.start},
+                                                        core::Address{core::AddressSpaceId{"ram"}, legacy_block.end}});
                     for (const auto address : legacy_block.instructions)
                         block.instruction_starts.push_back(address);
                     function.blocks.push_back(std::move(block));
@@ -379,8 +457,8 @@ public:
         report->executed_analyzers.insert(report->executed_analyzers.end(), legacy_result.executed_analyzers.begin(),
                                           legacy_result.executed_analyzers.end());
         std::ranges::sort(report->executed_analyzers);
-        report->executed_analyzers.erase(
-            std::ranges::unique(report->executed_analyzers).begin(), report->executed_analyzers.end());
+        report->executed_analyzers.erase(std::ranges::unique(report->executed_analyzers).begin(),
+                                         report->executed_analyzers.end());
         if (!report->commands.empty() || !promoted_mutations.empty()) {
             std::vector<core::events::EventDraft> mutations;
             mutations.reserve(report->commands.size() + promoted_mutations.size());

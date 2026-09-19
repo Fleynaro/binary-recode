@@ -890,9 +890,11 @@ completion response as the source of truth.
 
 Remaining implementation boundaries verified during validation are intentionally
 not hidden: native instruction deletion returns `-32001` until a canonical
-delete event is available; native type/field projection and CFG/listing edge
-projection are still empty for this fixture; and the broad legacy mock E2E suite
-has a Selenium virtualization/navigation failure in its existing native listing
-workflow. The real PE create/analyze/search/listing E2E and all backend C++ tests
-pass, but these limitations prevent claiming the entire definition-of-done
+delete event is available; analyzer/PDB promotion into the canonical type graph,
+normalized child SQLite indexes, type assignment propagation, undo/redo, and
+real-backend type-editor E2E remain partial. The dedicated type implementation
+specification and verification log is
+[`DATA_TYPE_EDITOR_IMPLEMENTATION_PLAN.md`](DATA_TYPE_EDITOR_IMPLEMENTATION_PLAN.md).
+The real PE create/analyze/search/listing E2E and all backend C++ tests pass, but
+these type-editor boundaries prevent claiming the entire definition-of-done
 matrix as complete.

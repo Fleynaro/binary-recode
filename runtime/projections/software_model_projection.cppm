@@ -111,6 +111,8 @@ public:
         const auto regions = regions_;
         const auto symbols = symbols_;
         const auto references = references_;
+        const auto types = types_;
+        const auto type_files = type_files_;
         const auto applied = applied_events_;
         const auto revision = revision_;
         for (const auto& event : events) {
@@ -120,6 +122,8 @@ public:
                 regions_ = regions;
                 symbols_ = symbols;
                 references_ = references;
+                types_ = types;
+                type_files_ = type_files;
                 applied_events_ = applied;
                 revision_ = revision;
                 return std::unexpected(result.error());
@@ -142,6 +146,8 @@ public:
         regions_.clear();
         symbols_.clear();
         references_.clear();
+        types_.clear();
+        type_files_.clear();
         applied_events_.clear();
         revision_ = core::Revision{0};
         for (const auto& event : events)
@@ -231,6 +237,35 @@ public:
         return result;
     }
 
+    /// Returns all canonical data types in deterministic stable-ID order.
+    [[nodiscard]] std::vector<core::DataTypeDescriptor> data_types() const override {
+        std::scoped_lock lock(mutex_);
+        std::vector<core::DataTypeDescriptor> result;
+        result.reserve(types_.size());
+        for (const auto& [unused, type] : types_)
+            result.push_back(type);
+        return result;
+    }
+
+    /// Returns one canonical data type by stable identity.
+    [[nodiscard]] std::optional<core::DataTypeDescriptor> data_type(std::string_view id) const override {
+        std::scoped_lock lock(mutex_);
+        const auto iterator = types_.find(std::string{id});
+        return iterator == types_.end() ? std::nullopt : std::optional{iterator->second};
+    }
+
+    /// Returns all generated type-file bindings in deterministic path order.
+    [[nodiscard]] std::vector<core::DataTypeFileBinding> data_type_files() const override {
+        std::scoped_lock lock(mutex_);
+        std::vector<core::DataTypeFileBinding> result;
+        result.reserve(type_files_.size());
+        for (const auto& [unused, file] : type_files_)
+            result.push_back(file);
+        std::ranges::sort(result,
+                          [](const auto& left, const auto& right) { return left.relative_path < right.relative_path; });
+        return result;
+    }
+
 private:
     /// Applies one event while the projection mutex is held.
     [[nodiscard]] core::Result<void> apply_locked(const core::events::EventEnvelope& event) {
@@ -262,7 +297,202 @@ private:
                                                          "Projection event contains an invalid numeric field"));
             return value;
         };
-        if (event.event_type == "MemoryStateChanged") {
+        const auto required_number = [&](std::string_view name) -> core::Result<std::uint64_t> {
+            if (!fields.contains(std::string{name}))
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::event_corrupt,
+                                      "Projection event is missing numeric field " + std::string{name}));
+            return number(name);
+        };
+        if (event.event_type == "TypeRemoved") {
+            auto id = require("id");
+            if (!id)
+                return std::unexpected(id.error());
+            types_.erase(*id);
+            for (auto& [unused, file] : type_files_)
+                file.type_ids.erase(std::remove(file.type_ids.begin(), file.type_ids.end(), *id), file.type_ids.end());
+        } else if (event.event_type == "TypeFileRemoved") {
+            auto id = require("id");
+            if (!id)
+                return std::unexpected(id.error());
+            type_files_.erase(*id);
+        } else if (event.event_type == "TypeStateChanged") {
+            if (event.schema_version == 1) {
+                auto id = require("id");
+                auto name = require("name");
+                auto size = required_number("size");
+                if (!id || !name || !size)
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::event_corrupt, "Invalid legacy type state event"));
+                core::DataTypeDescriptor legacy;
+                legacy.id = std::move(*id);
+                legacy.name = std::move(*name);
+                legacy.kind = core::DataTypeKind::unknown;
+                legacy.size = static_cast<std::uint32_t>(*size);
+                legacy.alignment = legacy.size == 0 ? 1 : std::min<std::uint32_t>(legacy.size, 8);
+                types_[legacy.id] = std::move(legacy);
+                return {};
+            }
+            auto id = require("id");
+            auto name = require("name");
+            auto kind = require("kind");
+            auto size = required_number("size");
+            auto alignment = required_number("alignment");
+            auto field_count = required_number("field_count");
+            auto enum_count = required_number("enum_count");
+            if (!id || !name || !kind || !size || !alignment || !field_count || !enum_count)
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::event_corrupt, "Invalid type state event"));
+            const auto parse_kind = [](std::string_view value) -> std::optional<core::DataTypeKind> {
+                static const std::map<std::string_view, core::DataTypeKind> values{
+                    {"void", core::DataTypeKind::void_type},
+                    {"boolean", core::DataTypeKind::boolean},
+                    {"signed_integer", core::DataTypeKind::signed_integer},
+                    {"unsigned_integer", core::DataTypeKind::unsigned_integer},
+                    {"floating_point", core::DataTypeKind::floating_point},
+                    {"pointer", core::DataTypeKind::pointer},
+                    {"array", core::DataTypeKind::array},
+                    {"structure", core::DataTypeKind::structure},
+                    {"union", core::DataTypeKind::union_type},
+                    {"typedef", core::DataTypeKind::typedef_type},
+                    {"enumeration", core::DataTypeKind::enumeration},
+                    {"function_definition", core::DataTypeKind::function_definition},
+                    {"unknown", core::DataTypeKind::unknown},
+                };
+                const auto iterator = values.find(value);
+                return iterator == values.end() ? std::nullopt : std::optional{iterator->second};
+            };
+            const auto parsed_kind = parse_kind(*kind);
+            if (!parsed_kind)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Type state event contains an unknown kind"));
+            core::DataTypeDescriptor type;
+            type.id = std::move(*id);
+            type.name = std::move(*name);
+            type.kind = *parsed_kind;
+            type.size = static_cast<std::uint32_t>(*size);
+            type.alignment = static_cast<std::uint32_t>(*alignment);
+            type.path = fields.contains("path") ? fields.at("path") : "";
+            type.signed_value = fields.contains("signed") && fields.at("signed") == "1";
+            type.element_type = fields.contains("element_type") ? fields.at("element_type") : "";
+            if (fields.contains("element_count")) {
+                const auto element_count = number("element_count");
+                if (!element_count)
+                    return std::unexpected(element_count.error());
+                type.element_count = static_cast<std::uint32_t>(*element_count);
+            }
+            if (fields.contains("source_archive") && !fields.at("source_archive").empty())
+                type.source_archive = fields.at("source_archive");
+            type.declaration = fields.contains("declaration") ? fields.at("declaration") : "";
+            type.comment = fields.contains("comment") ? fields.at("comment") : "";
+            type.file_id = fields.contains("file_id") ? fields.at("file_id") : "";
+            if (fields.contains("source_priority")) {
+                std::int64_t priority{};
+                const auto value = fields.at("source_priority");
+                const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), priority);
+                if (error != std::errc{} || end != value.data() + value.size())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Type state event contains an invalid source priority"));
+                type.source_priority = static_cast<std::int32_t>(priority);
+            }
+            if (fields.contains("revision")) {
+                const auto revision = number("revision");
+                if (!revision)
+                    return std::unexpected(revision.error());
+                type.revision = *revision;
+            }
+            const auto text = [&](std::string_view key) -> std::string {
+                const auto iterator = fields.find(std::string{key});
+                return iterator == fields.end() ? std::string{} : iterator->second;
+            };
+            const auto unsigned_value = [&](std::string_view key) -> core::Result<std::uint32_t> {
+                const auto value = text(key);
+                if (value.empty())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Type state event is missing " + std::string{key}));
+                std::uint32_t result{};
+                const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+                if (error != std::errc{} || end != value.data() + value.size())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Type state event contains an invalid number"));
+                return result;
+            };
+            for (std::uint32_t index = 0; index < *field_count; ++index) {
+                const auto prefix = "field." + std::to_string(index) + ".";
+                auto offset = unsigned_value(prefix + "offset");
+                auto length = unsigned_value(prefix + "length");
+                auto bit_offset = unsigned_value(prefix + "bit_offset");
+                auto bit_size = unsigned_value(prefix + "bit_size");
+                auto ordinal = unsigned_value(prefix + "ordinal");
+                if (!offset || !length || !bit_offset || !bit_size || !ordinal)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Type state event contains an invalid field"));
+                type.fields.push_back(core::DataTypeField{text(prefix + "id"), text(prefix + "name"),
+                                                          text(prefix + "type_id"), *offset, *length, *bit_offset,
+                                                          *bit_size, *ordinal, text(prefix + "comment")});
+            }
+            for (std::uint32_t index = 0; index < *enum_count; ++index) {
+                const auto prefix = "enum." + std::to_string(index) + ".";
+                const auto value = text(prefix + "value");
+                std::int64_t parsed_value{};
+                const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed_value);
+                auto ordinal = unsigned_value(prefix + "ordinal");
+                if (value.empty() || error != std::errc{} || end != value.data() + value.size() || !ordinal)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Type state event contains an invalid enum value"));
+                type.enum_values.push_back(core::DataTypeEnumValue{text(prefix + "id"), text(prefix + "name"),
+                                                                   parsed_value, *ordinal, text(prefix + "comment")});
+            }
+            if (fields.contains("has_signature") && fields.at("has_signature") == "1") {
+                core::DataTypeFunctionSignature signature;
+                signature.return_type = text("signature.return_type");
+                signature.calling_convention = text("signature.calling_convention");
+                signature.variadic = text("signature.variadic") == "1";
+                signature.no_return = text("signature.no_return") == "1";
+                signature.inline_hint = text("signature.inline") == "1";
+                signature.this_call = text("signature.this_call") == "1";
+                signature.return_storage = text("signature.return_storage");
+                const auto parameter_count = unsigned_value("signature.parameter_count");
+                if (!parameter_count)
+                    return std::unexpected(parameter_count.error());
+                for (std::uint32_t index = 0; index < *parameter_count; ++index) {
+                    const auto prefix = "signature.parameter." + std::to_string(index) + ".";
+                    auto ordinal = unsigned_value(prefix + "ordinal");
+                    if (!ordinal)
+                        return std::unexpected(ordinal.error());
+                    signature.parameters.push_back(
+                        core::DataTypeParameter{text(prefix + "id"), text(prefix + "name"), text(prefix + "type_id"),
+                                                *ordinal, text(prefix + "storage"), text(prefix + "comment")});
+                }
+                type.function_signature = std::move(signature);
+            }
+            types_[type.id] = std::move(type);
+        } else if (event.event_type == "TypeFileStateChanged") {
+            auto id = require("id");
+            auto path = require("relative_path");
+            auto count = number("type_count");
+            if (!id || !path || !count)
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::event_corrupt, "Invalid type-file state event"));
+            core::DataTypeFileBinding file;
+            file.id = std::move(*id);
+            file.relative_path = std::move(*path);
+            file.readonly = !fields.contains("readonly") || fields.at("readonly") == "1";
+            if (fields.contains("revision")) {
+                const auto revision = number("revision");
+                if (!revision)
+                    return std::unexpected(revision.error());
+                file.revision = *revision;
+            }
+            for (std::uint64_t index = 0; index < *count; ++index) {
+                const auto iterator = fields.find("type." + std::to_string(index));
+                if (iterator == fields.end())
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::event_corrupt, "Type-file event is missing a member"));
+                file.type_ids.push_back(iterator->second);
+            }
+            type_files_[file.id] = std::move(file);
+        } else if (event.event_type == "MemoryStateChanged") {
             auto id = require("id");
             auto space = require("space");
             auto start = number("start");
@@ -381,6 +611,8 @@ private:
     std::map<core::EntityId, core::MemoryRegion> regions_;
     std::map<core::EntityId, core::Symbol> symbols_;
     std::vector<core::Reference> references_;
+    std::map<std::string, core::DataTypeDescriptor> types_;
+    std::map<std::string, core::DataTypeFileBinding> type_files_;
 };
 
 } // namespace recode::runtime::projections

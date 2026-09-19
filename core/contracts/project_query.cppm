@@ -9,6 +9,7 @@ import recode.core.instruction;
 import recode.core.memory_region;
 import recode.core.reference;
 import recode.core.symbol;
+import recode.core.data_type;
 
 export namespace recode::core::contracts {
 
@@ -47,6 +48,15 @@ public:
 
     /// Returns current mapped memory regions.
     [[nodiscard]] virtual std::vector<MemoryRegion> memory_regions() const = 0;
+
+    /// Returns all current canonical data-type descriptors in stable ID order.
+    [[nodiscard]] virtual std::vector<DataTypeDescriptor> data_types() const = 0;
+
+    /// Returns one canonical data type by stable identity, if it exists.
+    [[nodiscard]] virtual std::optional<DataTypeDescriptor> data_type(std::string_view id) const = 0;
+
+    /// Returns all generated type-file bindings in deterministic path order.
+    [[nodiscard]] virtual std::vector<DataTypeFileBinding> data_type_files() const = 0;
 };
 
 } // namespace recode::core::contracts

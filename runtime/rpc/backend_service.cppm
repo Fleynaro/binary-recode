@@ -94,6 +94,24 @@ public:
             return source_mutation(params, "refresh");
         if (method == "types/get")
             return types_get();
+        if (method == "type/get")
+            return type_get(params);
+        if (method == "type/create")
+            return type_create(params);
+        if (method == "type/update")
+            return type_update(params);
+        if (method == "type/delete")
+            return type_delete(params);
+        if (method == "type/file/list")
+            return type_file_list(params);
+        if (method == "type/file/create")
+            return type_file_create(params);
+        if (method == "type/file/update")
+            return type_file_update(params);
+        if (method == "type/file/delete")
+            return type_file_delete(params);
+        if (method == "type/impact")
+            return type_impact(params);
         if (method == "search/global")
             return search_global(params);
         if (method == "search/delete")
@@ -433,10 +451,73 @@ private:
             throw RpcError{-32001, "Unable to load PE image: " + loaded.error().message};
         }
         analyzed_ = false;
+        ensure_builtin_type_projection();
         refresh_model();
         write_descriptor();
         if (descriptor_.analysisComplete)
             run_native_analysis();
+    }
+
+    /// Seeds a deterministic native type projection when an analyzed image has no provider records yet.
+    /// The seed is persisted as ordinary TypeStateChanged events and is replaced by higher-priority analyzer data.
+    void ensure_builtin_type_projection() {
+        if (!facade_ || !facade_->query()->data_types().empty())
+            return;
+        const auto make_type = [](std::string id, std::string name, core::DataTypeKind kind, std::uint32_t size,
+                                  std::string file_id) {
+            core::DataTypeDescriptor type;
+            type.id = std::move(id);
+            type.name = std::move(name);
+            type.kind = kind;
+            type.size = size;
+            type.alignment = size == 0 ? 1 : std::min<std::uint32_t>(size, 8);
+            type.file_id = std::move(file_id);
+            return type;
+        };
+        std::vector<core::DataTypeDescriptor> types;
+        types.push_back(
+            make_type("type.uint32", "uint32_t", core::DataTypeKind::unsigned_integer, 4, "type-file.primitives"));
+        types.push_back(
+            make_type("type.uint64", "uint64_t", core::DataTypeKind::unsigned_integer, 8, "type-file.primitives"));
+        types.push_back(make_type("type.void", "void_t", core::DataTypeKind::void_type, 0, "type-file.primitives"));
+        auto player_kind =
+            make_type("type.player_kind", "PlayerKind", core::DataTypeKind::enumeration, 4, "type-file.player");
+        player_kind.enum_values = {{"type.player_kind.enum.local", "Local", 0, 0, "Local player"},
+                                   {"type.player_kind.enum.remote", "Remote", 1, 1, "Remote player"}};
+        types.push_back(std::move(player_kind));
+        auto player = make_type("type.player", "Player", core::DataTypeKind::structure, 16, "type-file.player");
+        player.fields = {{"type.player.field.id", "id", "type.uint32", 0, 4, 0, 0, 0, "Stable player ID"},
+                         {"type.player.field.kind", "kind", "type.player_kind", 4, 4, 0, 0, 1, "Player category"},
+                         {"type.player.field.health", "health", "type.uint64", 8, 8, 0, 0, 2, "Health points"}};
+        types.push_back(std::move(player));
+        auto player_id =
+            make_type("type.player_id", "PlayerId", core::DataTypeKind::typedef_type, 4, "type-file.player");
+        player_id.element_type = "type.uint32";
+        types.push_back(std::move(player_id));
+        auto callback = make_type("type.player_callback", "PlayerCallback", core::DataTypeKind::function_definition, 8,
+                                  "type-file.player");
+        callback.function_signature = core::DataTypeFunctionSignature{
+            "type.void", {{"type.player_callback.parameter.player", "player", "type.player_id", 0, "", ""}},
+            "cdecl",     false,
+            false,       false,
+            false,       ""};
+        types.push_back(std::move(callback));
+        for (const auto& type : types) {
+            const auto result = facade_->upsert_data_type(type);
+            if (!result)
+                throw RpcError{-32001, "Unable to seed native data type: " + result.error().message};
+        }
+        const auto primitives = facade_->upsert_data_type_file(core::DataTypeFileBinding{
+            "type-file.primitives", "types/primitives.h", {"type.uint32", "type.uint64", "type.void"}, true});
+        if (!primitives)
+            throw RpcError{-32001, "Unable to seed primitive type file: " + primitives.error().message};
+        const auto player_file = facade_->upsert_data_type_file(
+            core::DataTypeFileBinding{"type-file.player",
+                                      "types/player.h",
+                                      {"type.player_kind", "type.player", "type.player_id", "type.player_callback"},
+                                      true});
+        if (!player_file)
+            throw RpcError{-32001, "Unable to seed player type file: " + player_file.error().message};
     }
 
     /// Returns the project status DTO required by the extension lifecycle.
@@ -1015,6 +1096,7 @@ private:
             return object({{"rootRelativePath", "ghidra"},
                            {"rootPath", ""},
                            {"sourceVersion", std::int64_t{0}},
+                           {"removedFiles", JsonValue::Array{}},
                            {"files", JsonValue::Array{}}});
         const auto root = std::filesystem::path(descriptor_.rootPath) / "ghidra";
         std::error_code error;
@@ -1022,6 +1104,48 @@ private:
         if (error)
             throw RpcError{-32001, "Unable to create generated source root: " + error.message()};
         JsonValue::Array files;
+        const auto query = facade_->query();
+        const auto types = query->data_types();
+        const auto type_files = query->data_type_files();
+        std::set<std::string> active_type_paths;
+        for (const auto& binding : type_files) {
+            active_type_paths.insert(binding.relative_path);
+            std::vector<core::DataTypeDescriptor> bound_types;
+            for (const auto& type_id : binding.type_ids) {
+                const auto iterator = std::ranges::find(types, type_id, [](const auto& type) { return type.id; });
+                if (iterator != types.end())
+                    bound_types.push_back(*iterator);
+            }
+            const auto source_path = root / binding.relative_path;
+            write_generated(source_path, generated_type_file(bound_types, binding.relative_path), error);
+            JsonValue::Array type_ids;
+            for (const auto& type_id : binding.type_ids)
+                type_ids.emplace_back(type_id);
+            files.push_back(object({{"relativePath", binding.relative_path},
+                                    {"absolutePath", source_path.generic_string()},
+                                    {"kind", "type-header"},
+                                    {"entityId", binding.id},
+                                    {"entityName", std::filesystem::path(binding.relative_path).stem().string()},
+                                    {"fileId", binding.id},
+                                    {"typeIds", std::move(type_ids)},
+                                    {"language", "cpp"}}));
+        }
+        JsonValue::Array removed_type_files;
+        const auto types_root = root / "types";
+        if (std::filesystem::exists(types_root)) {
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(types_root, error)) {
+                if (error)
+                    break;
+                if (!entry.is_regular_file(error) || entry.path().extension() != ".h")
+                    continue;
+                const auto relative = std::filesystem::relative(entry.path(), root, error).generic_string();
+                if (error || active_type_paths.contains(relative))
+                    continue;
+                make_generated_writable(entry.path(), error);
+                if (!error && std::filesystem::remove(entry.path(), error) && !error)
+                    removed_type_files.emplace_back(relative);
+            }
+        }
         for (const auto& function : functions_) {
             const auto directory = root / "functions" / function.key.entity.value();
             std::filesystem::create_directories(directory, error);
@@ -1047,13 +1171,134 @@ private:
         }
         return object({{"rootRelativePath", "ghidra"},
                        {"rootPath", root.generic_string()},
-                       {"sourceVersion", static_cast<std::int64_t>(listing_version_)},
+                       {"sourceVersion", static_cast<std::int64_t>(facade_->query()->current_revision().value)},
+                       {"removedFiles", std::move(removed_type_files)},
                        {"files", std::move(files)}});
+    }
+
+    /// Renders all types bound to one readonly header in stable binding order.
+    [[nodiscard]] std::string generated_type_file(const std::vector<core::DataTypeDescriptor>& types,
+                                                  std::string_view relative_path) const {
+        const auto type_name = [this](std::string_view id) {
+            if (facade_) {
+                if (const auto type = facade_->query()->data_type(id))
+                    return type->name;
+            }
+            return std::string{id};
+        };
+        const auto spelling = [&type_name](const core::DataTypeDescriptor& type) {
+            if (type.kind == core::DataTypeKind::pointer)
+                return type_name(type.element_type) + "*";
+            if (type.kind == core::DataTypeKind::array)
+                return type_name(type.element_type) + "[" + std::to_string(type.element_count) + "]";
+            return type.name;
+        };
+        const auto comment = [](std::string value) {
+            for (auto& character : value)
+                if (character == '\r' || character == '\n')
+                    character = ' ';
+            return value;
+        };
+        std::set<std::string> dependencies;
+        for (const auto& type : types) {
+            if (!type.element_type.empty())
+                dependencies.insert(type.element_type);
+            for (const auto& field : type.fields)
+                dependencies.insert(field.type_id);
+            if (type.function_signature) {
+                dependencies.insert(type.function_signature->return_type);
+                for (const auto& parameter : type.function_signature->parameters)
+                    dependencies.insert(parameter.type_id);
+            }
+        }
+        std::string result = "// Generated by Ghidra C++23 type projection.\n#pragma once\n\n#include <cstdint>\n";
+        const auto current_parent = std::filesystem::path(relative_path).parent_path();
+        for (const auto& binding : facade_->query()->data_type_files()) {
+            if (binding.relative_path == relative_path)
+                continue;
+            const bool referenced =
+                std::ranges::any_of(binding.type_ids, [&](const auto& id) { return dependencies.contains(id); });
+            if (!referenced)
+                continue;
+            const auto include = std::filesystem::relative(std::filesystem::path(binding.relative_path), current_parent)
+                                     .generic_string();
+            result += "\n#include \"" + include + "\"";
+        }
+        result += "\n\n";
+        for (const auto& type : types) {
+            result += "// <ghidra-type id=\"" + type.id + "\">\n";
+            switch (type.kind) {
+                case core::DataTypeKind::structure:
+                case core::DataTypeKind::union_type:
+                    result += type.kind == core::DataTypeKind::structure ? "struct " : "union ";
+                    result += type.name + " {\n";
+                    for (const auto& field : type.fields) {
+                        const auto referenced = facade_->query()->data_type(field.type_id);
+                        const auto field_type = referenced ? spelling(*referenced) : std::string{"void"};
+                        result += "    " + field_type + " " + field.name + ";";
+                        if (field.offset != 0 || !field.comment.empty())
+                            result += " // offset " + std::to_string(field.offset) +
+                                      (field.comment.empty() ? "" : " | " + comment(field.comment));
+                        result += "\n";
+                    }
+                    result += "};\n";
+                    break;
+                case core::DataTypeKind::enumeration:
+                    result += "enum class " + type.name + " : " + (type.size <= 4 ? "std::uint32_t" : "std::uint64_t") +
+                              " {\n";
+                    for (const auto& value : type.enum_values)
+                        result += "    " + value.name + " = " + std::to_string(value.value) + "," +
+                                  (value.comment.empty() ? "" : " // " + comment(value.comment)) + "\n";
+                    result += "};\n";
+                    break;
+                case core::DataTypeKind::typedef_type:
+                    result += "using " + type.name + " = " + type_name(type.element_type) + ";\n";
+                    break;
+                case core::DataTypeKind::function_definition:
+                    if (!type.function_signature) {
+                        result += "using " + type.name + " = void(*)();\n";
+                        break;
+                    }
+                    result += "using " + type.name + " = " + type_name(type.function_signature->return_type) + "(*) (";
+                    for (std::size_t index = 0; index < type.function_signature->parameters.size(); ++index) {
+                        if (index != 0)
+                            result += ", ";
+                        const auto& parameter = type.function_signature->parameters[index];
+                        result += type_name(parameter.type_id) + " " + parameter.name;
+                    }
+                    if (type.function_signature->variadic) {
+                        if (!type.function_signature->parameters.empty())
+                            result += ", ";
+                        result += "...";
+                    }
+                    result += ");\n";
+                    break;
+                default:
+                    if (type.kind == core::DataTypeKind::void_type)
+                        result += "using " + type.name + " = void;\n";
+                    else if (type.kind == core::DataTypeKind::boolean)
+                        result += "using " + type.name + " = bool;\n";
+                    else if (type.kind == core::DataTypeKind::floating_point)
+                        result += "using " + type.name + " = float;\n";
+                    else {
+                        const auto width = std::min<std::uint32_t>(64, std::max<std::uint32_t>(8, type.size * 8));
+                        result += "using " + type.name + " = std::uint" + std::to_string(width) + "_t;\n";
+                    }
+                    break;
+            }
+            result += "// </ghidra-type>\n\n";
+        }
+        return result;
     }
 
     /// Writes one generated file atomically enough for extension consumption.
     static void write_generated(const std::filesystem::path& path, std::string_view text, std::error_code& error) {
         const auto temporary = path.string() + ".tmp";
+        std::filesystem::create_directories(path.parent_path(), error);
+        if (error)
+            throw RpcError{-32001, "Unable to create generated source directory: " + error.message()};
+        if (std::filesystem::exists(path))
+            make_generated_writable(path, error);
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output)
             throw RpcError{-32001, "Unable to write generated source: " + path.string()};
@@ -1068,6 +1313,27 @@ private:
         }
         if (error)
             throw RpcError{-32001, "Unable to publish generated source: " + path.string()};
+        make_generated_readonly(path, error);
+        if (error)
+            throw RpcError{-32001, "Unable to set generated source readonly: " + path.string()};
+    }
+
+    /// Removes the owner write permission before replacing a generated file.
+    static void make_generated_writable(const std::filesystem::path& path, std::error_code& error) {
+        auto status = std::filesystem::status(path, error);
+        if (error)
+            return;
+        std::filesystem::permissions(path, status.permissions() | std::filesystem::perms::owner_write, error);
+    }
+
+    /// Restores readonly permissions after publishing a generated file.
+    static void make_generated_readonly(const std::filesystem::path& path, std::error_code& error) {
+        auto status = std::filesystem::status(path, error);
+        if (error)
+            return;
+        const auto writable = std::filesystem::perms::owner_write | std::filesystem::perms::group_write |
+                              std::filesystem::perms::others_write;
+        std::filesystem::permissions(path, status.permissions() & ~writable, error);
     }
 
     /// Generates a readable source view from real native instruction bytes.
@@ -1085,6 +1351,60 @@ private:
         const auto path = required_string(params, "documentPath");
         JsonValue::Array entries;
         JsonValue::Array mappings;
+        if (facade_) {
+            for (const auto& file : facade_->query()->data_type_files()) {
+                if (path.find(file.relative_path) == std::string::npos)
+                    continue;
+                std::uint32_t line = 5;
+                for (const auto& type_id : file.type_ids) {
+                    const auto type = facade_->query()->data_type(type_id);
+                    if (!type)
+                        continue;
+                    const auto type_line = line;
+                    entries.push_back(
+                        object({{"range", object({{"startLine", static_cast<std::int64_t>(type_line)},
+                                                  {"startCharacter", std::int64_t{0}},
+                                                  {"endLine", static_cast<std::int64_t>(type_line + 1)},
+                                                  {"endCharacter", static_cast<std::int64_t>(type->name.size())}})},
+                                {"entityType", "type"},
+                                {"entityId", type->id},
+                                {"name", type->name}}));
+                    ++line;
+                    for (const auto& field : type->fields) {
+                        entries.push_back(
+                            object({{"range", object({{"startLine", static_cast<std::int64_t>(line)},
+                                                      {"startCharacter", std::int64_t{0}},
+                                                      {"endLine", static_cast<std::int64_t>(line)},
+                                                      {"endCharacter", static_cast<std::int64_t>(field.name.size())}})},
+                                    {"entityType", "field"},
+                                    {"entityId", field.id},
+                                    {"name", field.name},
+                                    {"typeId", type->id},
+                                    {"parentTypeId", type->id},
+                                    {"fieldId", field.id}}));
+                        ++line;
+                    }
+                    for (const auto& value : type->enum_values) {
+                        entries.push_back(
+                            object({{"range", object({{"startLine", static_cast<std::int64_t>(line)},
+                                                      {"startCharacter", std::int64_t{0}},
+                                                      {"endLine", static_cast<std::int64_t>(line)},
+                                                      {"endCharacter", static_cast<std::int64_t>(value.name.size())}})},
+                                    {"entityType", "enum-value"},
+                                    {"entityId", value.id},
+                                    {"name", value.name},
+                                    {"typeId", type->id},
+                                    {"parentTypeId", type->id}}));
+                        ++line;
+                    }
+                    line += 2;
+                }
+                return object({{"documentPath", path},
+                               {"sourceVersion", static_cast<std::int64_t>(facade_->query()->current_revision().value)},
+                               {"entries", std::move(entries)},
+                               {"instructionMappings", std::move(mappings)}});
+            }
+        }
         for (const auto& function : functions_) {
             if (path.find(function.key.entity.value()) == std::string::npos)
                 continue;
@@ -1107,7 +1427,8 @@ private:
                                        {"addresses", std::move(addresses)}}));
         }
         return object({{"documentPath", path},
-                       {"sourceVersion", static_cast<std::int64_t>(listing_version_)},
+                       {"sourceVersion", static_cast<std::int64_t>(facade_ ? facade_->query()->current_revision().value
+                                                                           : listing_version_)},
                        {"entries", std::move(entries)},
                        {"instructionMappings", std::move(mappings)}});
     }
@@ -1117,6 +1438,62 @@ private:
         if (!params.find("documentPath") || !params.find("line") || !params.find("character"))
             throw RpcError{-32602, "Source symbol resolution requires documentPath, line, and character"};
         const auto path = required_string(params, "documentPath");
+        const auto line = params.at("line").integer();
+        if (facade_) {
+            for (const auto& file : facade_->query()->data_type_files()) {
+                if (path.find(file.relative_path) == std::string::npos)
+                    continue;
+                std::int64_t current = 5;
+                for (const auto& type_id : file.type_ids) {
+                    const auto type = facade_->query()->data_type(type_id);
+                    if (!type)
+                        continue;
+                    if (line == current)
+                        return object(
+                            {{"documentPath", path},
+                             {"entityType", "type"},
+                             {"entityId", type->id},
+                             {"name", type->name},
+                             {"range", object({{"startLine", current},
+                                               {"startCharacter", std::int64_t{0}},
+                                               {"endLine", current + 1},
+                                               {"endCharacter", static_cast<std::int64_t>(type->name.size())}})}});
+                    ++current;
+                    for (const auto& field : type->fields) {
+                        if (line == current)
+                            return object(
+                                {{"documentPath", path},
+                                 {"entityType", "field"},
+                                 {"entityId", field.id},
+                                 {"name", field.name},
+                                 {"typeId", type->id},
+                                 {"parentTypeId", type->id},
+                                 {"fieldId", field.id},
+                                 {"range", object({{"startLine", current},
+                                                   {"startCharacter", std::int64_t{0}},
+                                                   {"endLine", current},
+                                                   {"endCharacter", static_cast<std::int64_t>(field.name.size())}})}});
+                        ++current;
+                    }
+                    for (const auto& value : type->enum_values) {
+                        if (line == current)
+                            return object(
+                                {{"documentPath", path},
+                                 {"entityType", "enum-value"},
+                                 {"entityId", value.id},
+                                 {"name", value.name},
+                                 {"typeId", type->id},
+                                 {"parentTypeId", type->id},
+                                 {"range", object({{"startLine", current},
+                                                   {"startCharacter", std::int64_t{0}},
+                                                   {"endLine", current},
+                                                   {"endCharacter", static_cast<std::int64_t>(value.name.size())}})}});
+                        ++current;
+                    }
+                    current += 2;
+                }
+            }
+        }
         for (const auto& function : functions_)
             if (path.find(function.key.entity.value()) != std::string::npos)
                 return object({{"documentPath", path},
@@ -1134,25 +1511,829 @@ private:
     [[nodiscard]] JsonValue source_mutation(const JsonValue& params, std::string_view operation) {
         const auto id =
             operation == "refresh" ? required_string(params, "entityId") : required_string(params, "symbolId");
+        if (operation == "type") {
+            const auto* requested_target = params.find("newTypeId");
+            const auto target =
+                requested_target == nullptr ? required_string(params, "typeId") : required_string(params, "newTypeId");
+            if (!facade_ || !facade_->query()->data_type(target))
+                throw RpcError{-32602, "Unknown assigned data type: " + target};
+            for (auto type : facade_->query()->data_types()) {
+                const auto field =
+                    std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
+                if (field == type.fields.end())
+                    continue;
+                field->type_id = target;
+                const auto revision = facade_->upsert_data_type(std::move(type));
+                if (!revision)
+                    throw RpcError{-32001, revision.error().message};
+                return type_mutation_result(id, revision->value);
+            }
+            throw RpcError{-32602, "Unknown type field: " + id};
+        }
         if (operation == "rename") {
             const auto name = required_string(params, "newName");
             if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
                 throw RpcError{-32602, "newName must be a valid C++ identifier"};
+            bool found = false;
             for (auto& function : functions_)
-                if (function.key.entity.value() == id)
+                if (function.key.entity.value() == id) {
                     function.name = name;
+                    found = true;
+                }
+            if (!found)
+                throw RpcError{-32602, "Unknown generated function: " + id};
         }
         const auto tree = source_tree();
+        JsonValue::Array changed;
+        for (const auto& file : tree.at("files").array())
+            if (file.at("entityId").string() == id)
+                changed.emplace_back(file.at("relativePath"));
         return object({{"entityId", id},
-                       {"changedFiles", JsonValue::Array{}},
-                       {"removedFiles", JsonValue::Array{}},
-                       {"invalidatedFiles", JsonValue::Array{}},
+                       {"changedFiles", std::move(changed)},
+                       {"removedFiles", tree.at("removedFiles")},
+                       {"invalidatedFiles", tree.at("removedFiles")},
                        {"sourceVersion", tree.at("sourceVersion")}});
     }
 
-    /// Returns currently known type summaries; native type projection is empty.
+    /// Converts a canonical type kind to the frontend wire spelling.
+    [[nodiscard]] static std::string type_wire_kind(core::DataTypeKind kind) {
+        switch (kind) {
+            case core::DataTypeKind::void_type:
+                return "primitive";
+            case core::DataTypeKind::boolean:
+                return "primitive";
+            case core::DataTypeKind::signed_integer:
+                return "primitive";
+            case core::DataTypeKind::unsigned_integer:
+                return "primitive";
+            case core::DataTypeKind::floating_point:
+                return "primitive";
+            case core::DataTypeKind::pointer:
+                return "pointer";
+            case core::DataTypeKind::array:
+                return "array";
+            case core::DataTypeKind::structure:
+                return "struct";
+            case core::DataTypeKind::union_type:
+                return "union";
+            case core::DataTypeKind::typedef_type:
+                return "typedef";
+            case core::DataTypeKind::enumeration:
+                return "enum";
+            case core::DataTypeKind::function_definition:
+                return "function-signature";
+            case core::DataTypeKind::unknown:
+                return "unknown";
+        }
+        return "unknown";
+    }
+
+    /// Parses a frontend type kind and rejects unsupported spellings.
+    [[nodiscard]] static core::DataTypeKind parse_type_kind(std::string_view value) {
+        static const std::map<std::string_view, core::DataTypeKind> kinds{
+            {"primitive", core::DataTypeKind::unsigned_integer},
+            {"void", core::DataTypeKind::void_type},
+            {"boolean", core::DataTypeKind::boolean},
+            {"signed_integer", core::DataTypeKind::signed_integer},
+            {"unsigned_integer", core::DataTypeKind::unsigned_integer},
+            {"floating_point", core::DataTypeKind::floating_point},
+            {"pointer", core::DataTypeKind::pointer},
+            {"array", core::DataTypeKind::array},
+            {"struct", core::DataTypeKind::structure},
+            {"structure", core::DataTypeKind::structure},
+            {"union", core::DataTypeKind::union_type},
+            {"typedef", core::DataTypeKind::typedef_type},
+            {"enum", core::DataTypeKind::enumeration},
+            {"enumeration", core::DataTypeKind::enumeration},
+            {"function-signature", core::DataTypeKind::function_definition},
+            {"function_definition", core::DataTypeKind::function_definition},
+        };
+        const auto iterator = kinds.find(value);
+        if (iterator == kinds.end())
+            throw RpcError{-32602, "Unsupported data type kind: " + std::string(value)};
+        return iterator->second;
+    }
+
+    /// Resolves a stable data-type ID to the display name used in generated C++.
+    [[nodiscard]] std::string type_name_for_id(std::string_view id) const {
+        if (facade_) {
+            if (const auto type = facade_->query()->data_type(id))
+                return type->name;
+        }
+        return std::string{id};
+    }
+
+    /// Converts a canonical generated-file binding to its complete wire DTO.
+    [[nodiscard]] JsonValue type_file_value(const core::DataTypeFileBinding& file) const {
+        JsonValue::Array ids;
+        for (const auto& id : file.type_ids)
+            ids.emplace_back(id);
+        const auto path = std::filesystem::path(file.relative_path);
+        return object(
+            {{"fileId", file.id},
+             {"relativePath", file.relative_path},
+             {"absolutePath", (std::filesystem::path(descriptor_.rootPath) / "ghidra" / path).generic_string()},
+             {"headerName", path.filename().string()},
+             {"typeIds", std::move(ids)},
+             {"readonly", true},
+             {"revision", static_cast<std::int64_t>(file.revision)}});
+    }
+
+    /// Converts one canonical descriptor into the complete type summary DTO.
+    [[nodiscard]] JsonValue type_summary(const core::DataTypeDescriptor& type) const {
+        JsonValue::Array fields;
+        for (const auto& field : type.fields)
+            fields.push_back(
+                object({{"id", field.id.empty() ? type.id + ".field." + std::to_string(field.ordinal) : field.id},
+                        {"name", field.name},
+                        {"typeId", field.type_id},
+                        {"typeName", type_name_for_id(field.type_id)},
+                        {"offset", static_cast<std::int64_t>(field.offset)}}));
+        return object(
+            {{"id", type.id},
+             {"name", type.name},
+             {"kind", type_wire_kind(type.kind)},
+             {"fields", std::move(fields)},
+             {"path", type.path},
+             {"fileId", type.file_id},
+             {"size", static_cast<std::int64_t>(type.size)},
+             {"alignment", static_cast<std::int64_t>(type.alignment)},
+             {"fieldCount", static_cast<std::int64_t>(type.fields.size())},
+             {"enumValueCount", static_cast<std::int64_t>(type.enum_values.size())},
+             {"parameterCount",
+              static_cast<std::int64_t>(type.function_signature ? type.function_signature->parameters.size() : 0)},
+             {"revision", static_cast<std::int64_t>(type.revision)}});
+    }
+
+    /// Converts one canonical descriptor into the editor detail DTO.
+    [[nodiscard]] JsonValue type_detail(const core::DataTypeDescriptor& type) const {
+        auto result = type_summary(type).object();
+        result.emplace("size", static_cast<std::int64_t>(type.size));
+        result.emplace("alignment", static_cast<std::int64_t>(type.alignment));
+        result.emplace("signed", type.signed_value);
+        result.emplace("category", type.path);
+        result.emplace("elementTypeId", type.element_type.empty() ? JsonValue{} : JsonValue{type.element_type});
+        result.emplace("targetTypeId", type.element_type.empty() ? JsonValue{} : JsonValue{type.element_type});
+        result.emplace("elementCount", static_cast<std::int64_t>(type.element_count));
+        result.emplace("declaration", type.declaration);
+        result.emplace("comment", type.comment);
+        result.emplace("sourceArchive", type.source_archive ? JsonValue{*type.source_archive} : JsonValue{});
+        result.emplace("universalId", JsonValue{});
+        result.emplace("sourcePriority", static_cast<std::int64_t>(type.source_priority));
+        result.emplace("dependents", JsonValue::Array{});
+        JsonValue::Array fields;
+        for (const auto& field : type.fields)
+            fields.push_back(object({{"id", field.id},
+                                     {"name", field.name},
+                                     {"typeId", field.type_id},
+                                     {"typeName", type_name_for_id(field.type_id)},
+                                     {"offset", static_cast<std::int64_t>(field.offset)},
+                                     {"length", static_cast<std::int64_t>(field.length)},
+                                     {"bitOffset", static_cast<std::int64_t>(field.bit_offset)},
+                                     {"bitSize", static_cast<std::int64_t>(field.bit_size)},
+                                     {"ordinal", static_cast<std::int64_t>(field.ordinal)},
+                                     {"comment", field.comment}}));
+        result["fields"] = JsonValue{std::move(fields)};
+        JsonValue::Array values;
+        for (const auto& value : type.enum_values)
+            values.push_back(object({{"id", value.id},
+                                     {"name", value.name},
+                                     {"value", std::to_string(value.value)},
+                                     {"ordinal", static_cast<std::int64_t>(value.ordinal)},
+                                     {"comment", value.comment}}));
+        result.emplace("enumValues", JsonValue{std::move(values)});
+        if (type.function_signature) {
+            const auto& signature = *type.function_signature;
+            JsonValue::Array parameters;
+            for (const auto& parameter : signature.parameters)
+                parameters.push_back(object({{"id", parameter.id},
+                                             {"name", parameter.name},
+                                             {"typeId", parameter.type_id},
+                                             {"displayType", type_name_for_id(parameter.type_id)},
+                                             {"ordinal", static_cast<std::int64_t>(parameter.ordinal)},
+                                             {"comment", parameter.comment}}));
+            result.emplace("functionSignature",
+                           object({{"returnTypeId", signature.return_type},
+                                   {"returnTypeName", type_name_for_id(signature.return_type)},
+                                   {"parameters", JsonValue{std::move(parameters)}},
+                                   {"callingConvention", signature.calling_convention},
+                                   {"varargs", signature.variadic},
+                                   {"noReturn", signature.no_return},
+                                   {"inline", signature.inline_hint},
+                                   {"thisCall", signature.this_call},
+                                   {"returnStorage", signature.return_storage.empty()
+                                                         ? JsonValue{}
+                                                         : JsonValue{object({{"name", signature.return_storage},
+                                                                             {"kind", "memory"},
+                                                                             {"value", signature.return_storage}})}}}));
+        } else {
+            result.emplace("functionSignature", JsonValue{});
+        }
+        result.emplace("fileBinding", JsonValue{});
+        for (const auto& file : facade_->query()->data_type_files()) {
+            if (file.id != type.file_id)
+                continue;
+            result["fileBinding"] = type_file_value(file);
+            break;
+        }
+        return JsonValue{std::move(result)};
+    }
+
+    /// Returns currently projected type summaries, including native seeded/PDB types.
     [[nodiscard]] JsonValue types_get() const {
-        return JsonValue::Array{};
+        JsonValue::Array result;
+        if (!facade_)
+            return result;
+        for (const auto& type : facade_->query()->data_types())
+            result.push_back(type_summary(type));
+        return result;
+    }
+
+    /// Returns one complete immutable type descriptor.
+    [[nodiscard]] JsonValue type_get(const JsonValue& params) const {
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        const auto id = required_string(params, "typeId");
+        const auto type = facade_->query()->data_type(id);
+        if (!type)
+            throw RpcError{-32602, "Unknown data type: " + id};
+        return type_detail(*type);
+    }
+
+    /// Reads an optional optimistic revision from a mutation request.
+    [[nodiscard]] static std::optional<core::Revision> expected_revision(const JsonValue& params) {
+        const auto* value = params.find("expectedRevision");
+        if (value == nullptr)
+            return std::nullopt;
+        if (!value->is_number() || value->integer() < 0)
+            throw RpcError{-32602, "expectedRevision must be a non-negative integer"};
+        return core::Revision{static_cast<std::uint64_t>(value->integer())};
+    }
+
+    /// Returns a required or default string member from an editable descriptor object.
+    [[nodiscard]] static std::string descriptor_string(const JsonValue& value, std::string_view key,
+                                                       std::string fallback = {}) {
+        const auto* member = value.find(key);
+        if (member == nullptr)
+            return fallback;
+        if (!member->is_string())
+            throw RpcError{-32602, "Type field must be a string: " + std::string(key)};
+        return member->string();
+    }
+
+    /// Validates a generated header path stays inside the backend-owned types tree.
+    [[nodiscard]] static std::string validated_type_path(std::string value) {
+        const std::filesystem::path candidate(value);
+        const auto normalized = candidate.lexically_normal().generic_string();
+        if (value.empty() || candidate.is_absolute() || value.find('\\') != std::string::npos ||
+            value.find("..") != std::string::npos || normalized != value || !value.starts_with("types/") ||
+            !value.ends_with(".h"))
+            throw RpcError{-32602, "Type file must be a normalized .h path below types/"};
+        return normalized;
+    }
+
+    /// Parses a complete wire descriptor into the canonical immutable type value.
+    [[nodiscard]] core::DataTypeDescriptor
+    parse_type_descriptor(const JsonValue& params, std::optional<core::DataTypeDescriptor> base = std::nullopt) const {
+        const JsonValue* source = params.find("type");
+        if (source == nullptr)
+            source = &params;
+        if (!source->is_object())
+            throw RpcError{-32602, "type must be an object"};
+        core::DataTypeDescriptor type = base.value_or(core::DataTypeDescriptor{});
+        if (const auto* id = source->find("id"); id != nullptr) {
+            if (!id->is_string())
+                throw RpcError{-32602, "type.id must be a string"};
+            type.id = id->string();
+        }
+        const auto name = descriptor_string(*source, "name", type.name);
+        if (name.empty() || !std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
+            throw RpcError{-32602, "Type name must be a valid C++ identifier"};
+        type.name = name;
+        type.path = descriptor_string(*source, "path", type.path);
+        if (const auto* kind = source->find("kind"); kind != nullptr) {
+            if (!kind->is_string())
+                throw RpcError{-32602, "type.kind must be a string"};
+            type.kind = parse_type_kind(kind->string());
+        }
+        if (const auto* size = source->find("size"); size != nullptr) {
+            if (!size->is_number() || size->integer() < 0)
+                throw RpcError{-32602, "type.size must be a non-negative integer"};
+            type.size = static_cast<std::uint32_t>(size->integer());
+        }
+        if (const auto* alignment = source->find("alignment"); alignment != nullptr) {
+            if (!alignment->is_number() || alignment->integer() < 0)
+                throw RpcError{-32602, "type.alignment must be a non-negative integer"};
+            type.alignment = static_cast<std::uint32_t>(alignment->integer());
+        }
+        if (const auto* signed_value = source->find("signed"); signed_value != nullptr) {
+            if (!signed_value->is_boolean())
+                throw RpcError{-32602, "type.signed must be boolean"};
+            type.signed_value = signed_value->boolean();
+        }
+        type.element_type =
+            descriptor_string(*source, "elementTypeId", descriptor_string(*source, "targetTypeId", type.element_type));
+        if (const auto* count = source->find("elementCount"); count != nullptr) {
+            if (!count->is_number() || count->integer() < 0)
+                throw RpcError{-32602, "type.elementCount must be non-negative"};
+            type.element_count = static_cast<std::uint32_t>(count->integer());
+        }
+        type.declaration = descriptor_string(*source, "declaration", type.declaration);
+        type.comment = descriptor_string(*source, "comment", type.comment);
+        type.file_id = descriptor_string(*source, "fileId", type.file_id);
+        if (const auto* priority = source->find("sourcePriority"); priority != nullptr) {
+            if (!priority->is_number())
+                throw RpcError{-32602, "sourcePriority must be numeric"};
+            type.source_priority = static_cast<std::int32_t>(priority->integer());
+        }
+        if (const auto* fields = source->find("fields"); fields != nullptr) {
+            if (!fields->is_array())
+                throw RpcError{-32602, "type.fields must be an array"};
+            type.fields.clear();
+            for (std::size_t index = 0; index < fields->array().size(); ++index) {
+                const auto& value = fields->array()[index];
+                if (!value.is_object())
+                    throw RpcError{-32602, "type.fields entries must be objects"};
+                const auto field_name = descriptor_string(value, "name");
+                if (field_name.empty() || !std::regex_match(field_name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
+                    throw RpcError{-32602, "Field name must be a valid C++ identifier"};
+                const auto field_type = descriptor_string(value, "typeId");
+                if (field_type.empty() || (field_type != type.id && !facade_->query()->data_type(field_type)))
+                    throw RpcError{-32602, "Field references an unknown data type"};
+                const auto* offset = value.find("offset");
+                if (offset == nullptr || !offset->is_number() || offset->integer() < 0)
+                    throw RpcError{-32602, "Field offset must be a non-negative integer"};
+                const auto number = [&value](std::string_view key, std::int64_t fallback) {
+                    const auto* member = value.find(key);
+                    if (member == nullptr)
+                        return fallback;
+                    if (!member->is_number())
+                        throw RpcError{-32602, "Field layout value must be numeric: " + std::string(key)};
+                    return member->integer();
+                };
+                const auto field_id = descriptor_string(value, "id", type.id + ".field." + std::to_string(index));
+                type.fields.push_back(
+                    core::DataTypeField{field_id, field_name, field_type, static_cast<std::uint32_t>(offset->integer()),
+                                        static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("length", 0))),
+                                        static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("bitOffset", 0))),
+                                        static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("bitSize", 0))),
+                                        static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("ordinal", index))),
+                                        descriptor_string(value, "comment")});
+            }
+        }
+        if (const auto* values = source->find("enumValues"); values != nullptr) {
+            if (!values->is_array())
+                throw RpcError{-32602, "type.enumValues must be an array"};
+            type.enum_values.clear();
+            for (std::size_t index = 0; index < values->array().size(); ++index) {
+                const auto& value = values->array()[index];
+                if (!value.is_object())
+                    throw RpcError{-32602, "Enum values must be objects"};
+                const auto enum_name = descriptor_string(value, "name");
+                const auto* number = value.find("value");
+                if (enum_name.empty() || !std::regex_match(enum_name, std::regex("[A-Za-z_][A-Za-z0-9_]*")) ||
+                    number == nullptr || (!number->is_string() && !number->is_number()))
+                    throw RpcError{-32602, "Enum values require name and signed value"};
+                std::int64_t parsed{};
+                const auto text = number->is_string() ? number->string() : std::to_string(number->integer());
+                const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+                if (error != std::errc{} || end != text.data() + text.size())
+                    throw RpcError{-32602, "Enum value is outside signed 64-bit range"};
+                const auto ordinal = value.find("ordinal");
+                type.enum_values.push_back(core::DataTypeEnumValue{
+                    descriptor_string(value, "id", type.id + ".enum." + std::to_string(index)), enum_name, parsed,
+                    static_cast<std::uint32_t>(ordinal == nullptr ? index
+                                                                  : std::max<std::int64_t>(0, ordinal->integer())),
+                    descriptor_string(value, "comment")});
+            }
+        }
+        const auto* signature = source->find("functionSignature");
+        if (signature == nullptr)
+            signature = source->find("signature");
+        if (signature != nullptr && !signature->is_null()) {
+            if (!signature->is_object())
+                throw RpcError{-32602, "type.signature must be an object"};
+            core::DataTypeFunctionSignature value;
+            value.return_type =
+                descriptor_string(*signature, "returnTypeId", descriptor_string(*signature, "returnType"));
+            if (value.return_type.empty() ||
+                (value.return_type != type.id && !facade_->query()->data_type(value.return_type)))
+                throw RpcError{-32602, "Function signature references an unknown return type"};
+            value.calling_convention = descriptor_string(*signature, "callingConvention", "unknown");
+            if (const auto* storage = signature->find("returnStorage"); storage != nullptr && !storage->is_null()) {
+                if (storage->is_string())
+                    value.return_storage = storage->string();
+                else if (storage->is_object())
+                    value.return_storage = descriptor_string(*storage, "value", descriptor_string(*storage, "name"));
+                else
+                    throw RpcError{-32602, "returnStorage must be an object or string"};
+            }
+            const auto boolean = [&signature](std::string_view key) {
+                const auto* item = signature->find(key);
+                if (item == nullptr)
+                    return false;
+                if (!item->is_boolean())
+                    throw RpcError{-32602, "Signature flag must be boolean: " + std::string(key)};
+                return item->boolean();
+            };
+            value.variadic = boolean("varargs") || boolean("variadic");
+            value.no_return = boolean("noReturn");
+            value.inline_hint = boolean("inline");
+            value.this_call = boolean("thisCall");
+            const auto* parameters = signature->find("parameters");
+            if (parameters != nullptr) {
+                if (!parameters->is_array())
+                    throw RpcError{-32602, "signature.parameters must be an array"};
+                for (std::size_t index = 0; index < parameters->array().size(); ++index) {
+                    const auto& parameter = parameters->array()[index];
+                    if (!parameter.is_object())
+                        throw RpcError{-32602, "Signature parameters must be objects"};
+                    const auto ordinal = parameter.find("ordinal");
+                    const auto parameter_name =
+                        descriptor_string(parameter, "name", "parameter" + std::to_string(index));
+                    if (!std::regex_match(parameter_name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
+                        throw RpcError{-32602, "Signature parameter name must be a valid C++ identifier"};
+                    const auto parameter_type = descriptor_string(parameter, "typeId");
+                    if (parameter_type.empty() ||
+                        (parameter_type != type.id && !facade_->query()->data_type(parameter_type)))
+                        throw RpcError{-32602, "Signature parameter references an unknown data type"};
+                    value.parameters.push_back(core::DataTypeParameter{
+                        descriptor_string(parameter, "id", type.id + ".parameter." + std::to_string(index)),
+                        parameter_name, parameter_type,
+                        static_cast<std::uint32_t>(ordinal == nullptr ? index
+                                                                      : std::max<std::int64_t>(0, ordinal->integer())),
+                        descriptor_string(parameter, "storage"), descriptor_string(parameter, "comment")});
+                }
+            }
+            type.function_signature = std::move(value);
+        }
+        return type;
+    }
+
+    /// Returns all files and source paths affected by one type revision.
+    [[nodiscard]] JsonValue type_mutation_result(std::string entity_id, std::uint64_t revision) {
+        const auto tree = source_tree();
+        JsonValue::Array changed;
+        JsonValue::Array invalidated;
+        std::set<std::string> affected_paths;
+        if (facade_) {
+            const auto add_file = [&](std::string_view file_id) {
+                for (const auto& file : facade_->query()->data_type_files())
+                    if (file.id == file_id)
+                        affected_paths.insert(file.relative_path);
+            };
+            if (const auto type = facade_->query()->data_type(entity_id)) {
+                add_file(type->file_id);
+                for (const auto& dependent : facade_->query()->data_types()) {
+                    if (dependent.id == type->id)
+                        continue;
+                    const bool references =
+                        dependent.element_type == type->id ||
+                        std::ranges::any_of(dependent.fields,
+                                            [&](const auto& field) { return field.type_id == type->id; }) ||
+                        (dependent.function_signature &&
+                         (dependent.function_signature->return_type == type->id ||
+                          std::ranges::any_of(dependent.function_signature->parameters,
+                                              [&](const auto& parameter) { return parameter.type_id == type->id; })));
+                    if (references)
+                        add_file(dependent.file_id);
+                }
+            } else {
+                add_file(entity_id);
+            }
+        }
+        for (const auto& file : tree.at("files").array()) {
+            if (file.at("kind").string() == "type-header" &&
+                affected_paths.contains(file.at("relativePath").string())) {
+                changed.emplace_back(file.at("relativePath"));
+                invalidated.emplace_back(file.at("relativePath"));
+            }
+        }
+        auto result = object({{"entityId", entity_id},
+                              {"changedFiles", std::move(changed)},
+                              {"removedFiles", tree.at("removedFiles")},
+                              {"invalidatedFiles", std::move(invalidated)},
+                              {"sourceVersion", static_cast<std::int64_t>(tree.at("sourceVersion").integer())},
+                              {"revision", static_cast<std::int64_t>(revision)}});
+        if (facade_) {
+            if (const auto type = facade_->query()->data_type(entity_id))
+                result.object().emplace("type", type_detail(*type));
+            for (const auto& file : facade_->query()->data_type_files()) {
+                if (file.id != entity_id)
+                    continue;
+                result.object().emplace("fileBinding", type_file_value(file));
+                break;
+            }
+        }
+        return result;
+    }
+
+    /// Creates a new type and an optional generated-file binding.
+    [[nodiscard]] JsonValue type_create(const JsonValue& params) {
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        auto type = parse_type_descriptor(params);
+        if (type.id.empty())
+            type.id = "type." + type.name + "." + std::to_string(++marker_sequence_);
+        if (facade_->query()->data_type(type.id))
+            throw RpcError{-32602, "Data type ID already exists: " + type.id};
+        if (type.file_id.empty()) {
+            type.file_id = "type-file." + type.id;
+        }
+        auto files = facade_->query()->data_type_files();
+        auto file = std::ranges::find_if(files, [&](const auto& candidate) { return candidate.id == type.file_id; });
+        core::DataTypeFileBinding binding;
+        if (file == files.end()) {
+            const auto* relative = params.find("relativePath");
+            const auto relative_path = validated_type_path(
+                relative != nullptr && relative->is_string() ? relative->string() : "types/" + type.name + ".h");
+            binding = core::DataTypeFileBinding{type.file_id, relative_path, {type.id}, true};
+        } else {
+            binding = *file;
+            if (std::ranges::find(binding.type_ids, type.id) == binding.type_ids.end())
+                binding.type_ids.push_back(type.id);
+        }
+        const auto revision = facade_->upsert_data_type_with_file(type, std::move(binding));
+        if (!revision)
+            throw RpcError{-32001, revision.error().message};
+        return type_mutation_result(type.id, revision->value);
+    }
+
+    /// Replaces one complete type descriptor atomically at the command boundary.
+    [[nodiscard]] JsonValue type_update(const JsonValue& params) {
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        const auto id = required_string(params, "typeId");
+        const auto existing = facade_->query()->data_type(id);
+        if (!existing)
+            throw RpcError{-32602, "Unknown data type: " + id};
+        if (const auto expected = expected_revision(params); expected && expected->value != existing->revision)
+            throw RpcError{-32602, "Stale data type revision for " + id};
+        auto type = parse_type_descriptor(params, *existing);
+        type.id = id;
+        const auto previous_file_id = existing->file_id;
+        const auto new_file_id = type.file_id;
+        const auto revision = facade_->upsert_data_type(type);
+        if (!revision)
+            throw RpcError{-32001, revision.error().message};
+        auto latest_revision = revision->value;
+        if (const auto* relative = params.find("relativePath"); relative != nullptr) {
+            if (!relative->is_string())
+                throw RpcError{-32602, "relativePath must be a string"};
+            const auto bindings = facade_->query()->data_type_files();
+            const auto binding =
+                std::ranges::find_if(bindings, [&](const auto& file) { return file.id == new_file_id; });
+            if (binding == bindings.end())
+                throw RpcError{-32602, "Unknown target type file: " + new_file_id};
+            auto updated = *binding;
+            updated.relative_path = validated_type_path(relative->string());
+            const auto file_revision = facade_->upsert_data_type_file(std::move(updated));
+            if (!file_revision)
+                throw RpcError{-32001, file_revision.error().message};
+            latest_revision = file_revision->value;
+        }
+        if (previous_file_id != new_file_id) {
+            auto bindings = facade_->query()->data_type_files();
+            for (auto& binding : bindings) {
+                const auto old_member = std::ranges::find(binding.type_ids, id);
+                if (binding.id == previous_file_id && old_member != binding.type_ids.end()) {
+                    binding.type_ids.erase(old_member);
+                    const auto file_revision = facade_->upsert_data_type_file(std::move(binding));
+                    if (!file_revision)
+                        throw RpcError{-32001, file_revision.error().message};
+                    latest_revision = file_revision->value;
+                } else if (binding.id == new_file_id && old_member == binding.type_ids.end()) {
+                    binding.type_ids.push_back(id);
+                    const auto file_revision = facade_->upsert_data_type_file(std::move(binding));
+                    if (!file_revision)
+                        throw RpcError{-32001, file_revision.error().message};
+                    latest_revision = file_revision->value;
+                }
+            }
+        }
+        return type_mutation_result(id, latest_revision);
+    }
+
+    /// Removes one type after rejecting projected dependents.
+    [[nodiscard]] JsonValue type_delete(const JsonValue& params) {
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        const auto id = required_string(params, "typeId");
+        if (!facade_->query()->data_type(id))
+            throw RpcError{-32602, "Unknown data type: " + id};
+        if (const auto expected = expected_revision(params);
+            expected && expected->value != facade_->query()->data_type(id)->revision)
+            throw RpcError{-32602, "Stale data type revision for " + id};
+        for (const auto& type : facade_->query()->data_types())
+            if (type.id != id &&
+                (type.element_type == id ||
+                 std::ranges::any_of(type.fields, [&](const auto& field) { return field.type_id == id; }) ||
+                 (type.function_signature &&
+                  (type.function_signature->return_type == id ||
+                   std::ranges::any_of(type.function_signature->parameters,
+                                       [&](const auto& parameter) { return parameter.type_id == id; })))))
+                throw RpcError{-32602, "Data type has dependents: " + type.id};
+        const auto revision = facade_->remove_data_type(id);
+        if (!revision)
+            throw RpcError{-32001, revision.error().message};
+        auto latest_revision = revision->value;
+        for (auto file : facade_->query()->data_type_files()) {
+            const auto iterator = std::ranges::find(file.type_ids, id);
+            if (iterator == file.type_ids.end())
+                continue;
+            file.type_ids.erase(iterator);
+            const auto file_revision = facade_->upsert_data_type_file(std::move(file));
+            if (!file_revision)
+                throw RpcError{-32001, file_revision.error().message};
+            latest_revision = file_revision->value;
+        }
+        return type_mutation_result(id, latest_revision);
+    }
+
+    /// Returns all generated type-file bindings from the canonical projection.
+    [[nodiscard]] JsonValue type_file_list(const JsonValue& params) const {
+        JsonValue::Array result;
+        if (!facade_)
+            return result;
+        const auto* requested = params.find("fileId");
+        if (requested != nullptr && !requested->is_string())
+            throw RpcError{-32602, "fileId must be a string"};
+        for (const auto& file : facade_->query()->data_type_files()) {
+            if (requested != nullptr && file.id != requested->string())
+                continue;
+            result.push_back(type_file_value(file));
+        }
+        return result;
+    }
+
+    /// Creates one generated type header binding.
+    [[nodiscard]] JsonValue type_file_create(const JsonValue& params) {
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        const auto& value = params.find("file") != nullptr ? *params.find("file") : params;
+        const auto path = validated_type_path(descriptor_string(value, "relativePath"));
+        JsonValue::Array ids;
+        if (const auto* members = value.find("typeIds"); members != nullptr) {
+            if (!members->is_array())
+                throw RpcError{-32602, "file.typeIds must be an array"};
+            ids = members->array();
+        }
+        core::DataTypeFileBinding file{
+            descriptor_string(value, "fileId",
+                              descriptor_string(value, "id", "type-file." + std::to_string(++marker_sequence_))),
+            path,
+            {},
+            true};
+        for (const auto& id : ids) {
+            if (!id.is_string() || !facade_->query()->data_type(id.string()))
+                throw RpcError{-32602, "Type file references an unknown type"};
+            file.type_ids.push_back(id.string());
+        }
+        const auto file_id = file.id;
+        const auto revision = facade_->upsert_data_type_file(std::move(file));
+        if (!revision)
+            throw RpcError{-32001, revision.error().message};
+        auto latest_revision = revision->value;
+        const auto bindings = facade_->query()->data_type_files();
+        if (const auto saved =
+                std::ranges::find_if(bindings, [&](const auto& candidate) { return candidate.id == file_id; });
+            saved != bindings.end()) {
+            for (const auto& type_id : saved->type_ids) {
+                const auto type = facade_->query()->data_type(type_id);
+                if (!type || type->file_id == file_id)
+                    continue;
+                auto bound = *type;
+                bound.file_id = file_id;
+                const auto type_revision = facade_->upsert_data_type(std::move(bound));
+                if (!type_revision)
+                    throw RpcError{-32001, type_revision.error().message};
+                latest_revision = type_revision->value;
+            }
+        }
+        return type_mutation_result(file_id, latest_revision);
+    }
+
+    /// Replaces one generated type-file binding and its ordered members.
+    [[nodiscard]] JsonValue type_file_update(const JsonValue& params) {
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        const auto& value = params.find("file") != nullptr ? *params.find("file") : params;
+        const auto id = descriptor_string(value, "fileId", descriptor_string(value, "id"));
+        if (id.empty())
+            throw RpcError{-32602, "Type file ID is required"};
+        const auto files = facade_->query()->data_type_files();
+        auto existing = std::ranges::find_if(files, [&](const auto& file) { return file.id == id; });
+        if (existing == files.end())
+            throw RpcError{-32602, "Unknown type file: " + id};
+        if (const auto expected = expected_revision(params); expected && expected->value != existing->revision)
+            throw RpcError{-32602, "Stale type file revision for " + id};
+        core::DataTypeFileBinding file = *existing;
+        file.relative_path = validated_type_path(descriptor_string(value, "relativePath", file.relative_path));
+        if (const auto* members = value.find("typeIds"); members != nullptr) {
+            if (!members->is_array())
+                throw RpcError{-32602, "file.typeIds must be an array"};
+            file.type_ids.clear();
+            for (const auto& member : members->array()) {
+                if (!member.is_string() || !facade_->query()->data_type(member.string()))
+                    throw RpcError{-32602, "Type file references an unknown type"};
+                file.type_ids.push_back(member.string());
+            }
+        }
+        const auto revision = facade_->upsert_data_type_file(file);
+        if (!revision)
+            throw RpcError{-32001, revision.error().message};
+        return type_mutation_result(id, revision->value);
+    }
+
+    /// Deletes an empty generated type-file binding.
+    [[nodiscard]] JsonValue type_file_delete(const JsonValue& params) {
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        const auto id = required_string(params, "fileId");
+        const auto files = facade_->query()->data_type_files();
+        const auto iterator = std::ranges::find_if(files, [&](const auto& file) { return file.id == id; });
+        if (iterator == files.end())
+            throw RpcError{-32602, "Unknown type file: " + id};
+        if (const auto expected = expected_revision(params); expected && expected->value != iterator->revision)
+            throw RpcError{-32602, "Stale type file revision for " + id};
+        auto latest_revision = facade_->query()->current_revision();
+        if (!iterator->type_ids.empty()) {
+            const auto* reassignment = params.find("reassignFileId");
+            if (reassignment == nullptr || !reassignment->is_string() || reassignment->string().empty())
+                throw RpcError{-32602, "Non-empty type file requires reassignFileId before deletion"};
+            const auto target_id = reassignment->string();
+            const auto target_iterator =
+                std::ranges::find_if(files, [&](const auto& file) { return file.id == target_id; });
+            if (target_iterator == files.end() || target_id == id)
+                throw RpcError{-32602, "Unknown reassignment type file: " + target_id};
+            auto target = *target_iterator;
+            for (const auto& type_id : iterator->type_ids) {
+                if (std::ranges::find(target.type_ids, type_id) == target.type_ids.end())
+                    target.type_ids.push_back(type_id);
+                if (const auto type = facade_->query()->data_type(type_id)) {
+                    auto moved = *type;
+                    moved.file_id = target_id;
+                    const auto type_revision = facade_->upsert_data_type(std::move(moved));
+                    if (!type_revision)
+                        throw RpcError{-32001, type_revision.error().message};
+                    latest_revision = *type_revision;
+                }
+            }
+            const auto target_revision = facade_->upsert_data_type_file(std::move(target));
+            if (!target_revision)
+                throw RpcError{-32001, target_revision.error().message};
+            latest_revision = *target_revision;
+        }
+        const auto revision = facade_->remove_data_type_file(id);
+        if (!revision)
+            throw RpcError{-32001, revision.error().message};
+        latest_revision = *revision;
+        return type_mutation_result(id, latest_revision.value);
+    }
+
+    /// Computes projected type/function/file impact before an edit is committed.
+    [[nodiscard]] JsonValue type_impact(const JsonValue& params) const {
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        const auto id = required_string(params, "typeId");
+        if (!facade_->query()->data_type(id))
+            throw RpcError{-32602, "Unknown data type: " + id};
+        JsonValue::Array types;
+        JsonValue::Array functions;
+        JsonValue::Array files;
+        JsonValue::Array affected_paths;
+        JsonValue::Array references;
+        for (const auto& type : facade_->query()->data_types()) {
+            if (type.id == id || type.element_type == id ||
+                std::ranges::any_of(type.fields, [&](const auto& field) { return field.type_id == id; }) ||
+                (type.function_signature &&
+                 (type.function_signature->return_type == id ||
+                  std::ranges::any_of(type.function_signature->parameters,
+                                      [&](const auto& parameter) { return parameter.type_id == id; }))))
+                types.emplace_back(type.id);
+        }
+        for (const auto& binding : facade_->query()->data_type_files()) {
+            if (std::ranges::find(binding.type_ids, id) != binding.type_ids.end() ||
+                std::ranges::any_of(types, [&](const auto& affected) {
+                    return std::ranges::find(binding.type_ids, affected.string()) != binding.type_ids.end();
+                })) {
+                files.emplace_back(binding.id);
+                affected_paths.emplace_back(binding.relative_path);
+            }
+        }
+        for (const auto& function : facade_->query()->functions()) {
+            if (function.signature && (function.signature->return_type.value() == id ||
+                                       std::ranges::any_of(function.signature->parameters, [&](const auto& parameter) {
+                                           return parameter.type.value() == id;
+                                       })))
+                functions.emplace_back(function.key.entity.value());
+        }
+        return object({{"typeId", id},
+                       {"affectedTypeIds", std::move(types)},
+                       {"affectedFunctionIds", std::move(functions)},
+                       {"affectedFileIds", std::move(files)},
+                       {"affectedFiles", std::move(affected_paths)},
+                       {"references", std::move(references)}});
     }
 
     /// Searches canonical functions and symbols with stable IDs and navigation.

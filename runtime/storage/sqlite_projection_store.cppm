@@ -48,7 +48,11 @@ public:
             "CREATE TABLE IF NOT EXISTS references_projection(entity_id TEXT PRIMARY KEY, source_address INTEGER NOT "
             "NULL, target_address INTEGER NOT NULL, kind TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS data_objects(entity_id TEXT PRIMARY KEY, address INTEGER NOT NULL, type TEXT "
-            "NOT NULL, value TEXT NOT NULL);");
+            "NOT NULL, value TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS data_types(entity_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, "
+            "size INTEGER NOT NULL, payload TEXT NOT NULL, revision INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
+            "payload TEXT NOT NULL, revision INTEGER NOT NULL);");
         if (!schema)
             return std::unexpected(schema.error());
         const std::vector<std::string> project_value{project.value()};
@@ -177,6 +181,31 @@ public:
                 "INSERT INTO symbols(entity_id,space,address,name,namespace,priority) VALUES(?,?,?,?,?,?) "
                 "ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,address=excluded.address,"
                 "name=excluded.name,namespace=excluded.namespace,priority=excluded.priority;",
+                values);
+        } else if (event.event_type == "TypeRemoved") {
+            const std::vector<std::string> values{field("id")};
+            entity_result = connection_->execute("DELETE FROM data_types WHERE entity_id=?;", values);
+        } else if (event.event_type == "TypeFileRemoved") {
+            const std::vector<std::string> values{field("id")};
+            entity_result = connection_->execute("DELETE FROM data_type_files WHERE entity_id=?;", values);
+        } else if (event.event_type == "TypeStateChanged") {
+            auto size = number("size");
+            if (!size)
+                return fail(size.error());
+            const std::vector<std::string> values{field("id"), field("name"), field("kind"),
+                                                  *size,       event.payload, std::to_string(event.global_sequence)};
+            entity_result = connection_->execute(
+                "INSERT INTO data_types(entity_id,name,kind,size,payload,revision) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(entity_id) DO UPDATE SET name=excluded.name,kind=excluded.kind,size=excluded.size,"
+                "payload=excluded.payload,revision=excluded.revision;",
+                values);
+        } else if (event.event_type == "TypeFileStateChanged") {
+            const std::vector<std::string> values{field("id"), field("relative_path"), event.payload,
+                                                  std::to_string(event.global_sequence)};
+            entity_result = connection_->execute(
+                "INSERT INTO data_type_files(entity_id,relative_path,payload,revision) VALUES(?,?,?,?) "
+                "ON CONFLICT(entity_id) DO UPDATE SET relative_path=excluded.relative_path,payload=excluded.payload,"
+                "revision=excluded.revision;",
                 values);
         } else if (event.event_type == "AnalysisRunStateChanged") {
             const std::vector<std::string> values{field("run"), field("status"), std::to_string(event.global_sequence)};
