@@ -706,8 +706,11 @@ continuing.
   multi-type rendering, source maps, and notifications are covered.
 - [x] Frontend contracts build, full typecheck, lint, unit suite (87 tests),
   and focused data editor tests pass.
-- [x] Mock VS Code E2E type flow passes: create a new type, add a field, save
-  through RPC, and keep the generated source readonly path.
+- [x] Mock VS Code E2E type flow passes: create a new type in a new header,
+  add a field, then reopen and edit existing struct, enum, typedef, and
+  function-signature declarations from their generated source. The suite
+  verifies RPC saves, repeated panel targeting, and generated-source
+  synchronization.
 - [ ] Real-backend type editor E2E is not yet run; current real smoke does not
   build/drive the complete type lifecycle.
 - [ ] Native/mock persistence-after-new-process, normalized child SQLite

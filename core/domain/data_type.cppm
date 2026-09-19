@@ -133,6 +133,40 @@ struct DataTypeDescriptor {
     std::uint64_t revision{};
 };
 
+/// Validates composite field storage, bit ranges, overlap, and declared type size.
+/// Returns an English diagnostic when the proposed layout is invalid; a zero type size means "infer later".
+[[nodiscard]] inline std::optional<std::string> validate_data_type_layout(const DataTypeDescriptor& type) {
+    if (type.kind != DataTypeKind::structure && type.kind != DataTypeKind::union_type)
+        return std::nullopt;
+    std::uint64_t maximum_end = 0;
+    for (const auto& field : type.fields) {
+        if (field.length == 0)
+            return "Field '" + field.name + "' must have a positive storage length";
+        const auto end = static_cast<std::uint64_t>(field.offset) + field.length;
+        maximum_end = std::max(maximum_end, end);
+        if (field.bit_size != 0 && static_cast<std::uint64_t>(field.bit_offset) + field.bit_size >
+                                       static_cast<std::uint64_t>(field.length) * 8U)
+            return "Bit-field '" + field.name + "' exceeds its storage length";
+        if (type.size != 0 && end > type.size)
+            return "Field '" + field.name + "' extends beyond the declared type size";
+    }
+    if (type.kind == DataTypeKind::structure) {
+        for (std::size_t left = 0; left < type.fields.size(); ++left) {
+            const auto left_end = static_cast<std::uint64_t>(type.fields[left].offset) + type.fields[left].length;
+            for (std::size_t right = left + 1; right < type.fields.size(); ++right) {
+                const auto right_end =
+                    static_cast<std::uint64_t>(type.fields[right].offset) + type.fields[right].length;
+                if (type.fields[left].offset < right_end && type.fields[right].offset < left_end)
+                    return "Structure fields '" + type.fields[left].name + "' and '" + type.fields[right].name +
+                           "' overlap";
+            }
+        }
+    }
+    if (type.size != 0 && maximum_end > type.size)
+        return "Structure layout exceeds the declared type size";
+    return std::nullopt;
+}
+
 /// Provides a strong type name for assignments and signatures.
 using DataTypeId = StrongIdentifier<struct DataTypeIdTag>;
 

@@ -336,7 +336,6 @@ private:
         std::ranges::sort(instructions_,
                           [](const auto& left, const auto& right) { return left.key.address < right.key.address; });
         std::size_t next_function = 0;
-        instruction_positions_.reserve(instructions_.size());
         for (std::size_t instruction_index = 0; instruction_index < instructions_.size(); ++instruction_index) {
             const auto& instruction = instructions_[instruction_index];
             while (next_function < functions_.size() &&
@@ -344,7 +343,6 @@ private:
                 listing_rows_.push_back(ListingRow{true, instruction_index, next_function});
                 ++next_function;
             }
-            instruction_positions_.push_back(listing_rows_.size());
             listing_rows_.push_back(ListingRow{false, instruction_index, 0});
         }
         while (next_function < functions_.size()) {
@@ -363,6 +361,23 @@ private:
             });
             if (!covered)
                 listing_rows_.push_back(ListingRow{false, instructions_.size(), 0, true, symbol_index});
+        }
+        // The frontend scrolls by this logical stream, so every row must share one address order.
+        // Headers remain immediately before their entry instruction at equal addresses.
+        std::ranges::stable_sort(listing_rows_, [&](const auto& left, const auto& right) {
+            const auto left_address = listing_row_address(left);
+            const auto right_address = listing_row_address(right);
+            if (left_address != right_address)
+                return left_address < right_address;
+            if (left.function_header != right.function_header)
+                return left.function_header;
+            return left.data_row < right.data_row;
+        });
+        instruction_positions_.assign(instructions_.size(), listing_rows_.size());
+        for (std::size_t position = 0; position < listing_rows_.size(); ++position) {
+            const auto& row = listing_rows_[position];
+            if (!row.function_header && !row.data_row && row.instruction_index < instruction_positions_.size())
+                instruction_positions_[row.instruction_index] = position;
         }
         if (!instructions_.empty()) {
             image_id_ = "image." + descriptor_.id;
@@ -768,6 +783,15 @@ private:
         bool data_row{};
         std::size_t symbol_index{};
     };
+
+    /// Returns the address used to order one canonical listing row.
+    [[nodiscard]] core::Address listing_row_address(const ListingRow& row) const {
+        if (row.function_header)
+            return functions_[row.function_index].key.entry;
+        if (row.data_row)
+            return *symbols_[row.symbol_index].address;
+        return instructions_[row.instruction_index].key.address;
+    }
 
     /// Returns the listing position containing an address, preferring a
     /// selectable instruction when the address is an exact function entry.
@@ -1967,6 +1991,8 @@ private:
             }
             type.function_signature = std::move(value);
         }
+        if (const auto layout_error = core::validate_data_type_layout(type); layout_error)
+            throw RpcError{-32602, *layout_error};
         return type;
     }
 
@@ -2437,12 +2463,12 @@ private:
 
     /// Returns the first projected instruction address or zero for an empty image.
     [[nodiscard]] std::string first_address() const {
-        return instructions_.empty() ? "0x0" : address_string(instructions_.front().key.address);
+        return listing_rows_.empty() ? "0x0" : address_string(listing_row_address(listing_rows_.front()));
     }
 
     /// Returns the last projected instruction address or zero for an empty image.
     [[nodiscard]] std::string last_address() const {
-        return instructions_.empty() ? "0x0" : address_string(instructions_.back().key.address);
+        return listing_rows_.empty() ? "0x0" : address_string(listing_row_address(listing_rows_.back()));
     }
 
     /// Stores the frontend project identity without owning project resources.
