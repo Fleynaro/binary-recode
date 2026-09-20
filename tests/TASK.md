@@ -271,7 +271,7 @@ Keep those intact.
 
 Add a separate real-backend startup mode using:
 
-`BINARY_RECODE_DIR`
+`BINARY_RECODE_BACKEND_PATH`
 
 which points to the backend directory:
 
@@ -569,7 +569,7 @@ DEFINITION OF DONE
 The task is complete only when ALL of the following are true:
 
 * Real backend can be launched from the VS Code extension.
-* Frontend can select real-backend mode using `BINARY_RECODE_DIR`.
+* Frontend can select real-backend mode using `BINARY_RECODE_BACKEND_PATH`.
 * Real backend communicates through JSON-RPC.
 * Project creation works with a real `.exe`.
 * PE image is actually loaded and parsed.

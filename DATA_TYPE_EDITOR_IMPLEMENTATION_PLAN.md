@@ -600,7 +600,7 @@ headers and multiple type kinds, then:
 Extend the opt-in real runner from
 `e2e/real-backend-smoke.test.ts` or add
 `e2e/real-type-editor.test.ts`. It must validate environment variables and the
-fixture through `BINARY_RECODE_DIR`, build the prescribed backend target,
+fixture through `BINARY_RECODE_BACKEND_PATH`, build the prescribed backend target,
 create an isolated project, run native analysis, and assert that canonical
 types/file bindings exist before editing. Then run at least one complete
 struct edit, one enum or typedef edit, one signature edit, file binding with
@@ -631,7 +631,7 @@ against the mock.
   wrappers. Use `build.bat` focused modes, then `NEW\build.bat all` for the
   final integration check. For frontend use the repository's `pnpm` build,
   unit, integration, and focused E2E scripts.
-- Verify `GHIDRA_INSTALL_DIR`, `GHIDRA_SOURCE_DIR`, `BINARY_RECODE_DIR`, and
+- Verify `GHIDRA_INSTALL_DIR`, `GHIDRA_SOURCE_DIR`, `BINARY_RECODE_BACKEND_PATH`, and
   `BINARY_RECODE_VSCODE_DIR` before builds/tests; never commit their values.
 
 ## 9. Ordered Implementation Gates

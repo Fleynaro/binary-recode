@@ -653,7 +653,7 @@ next one is enabled.
 **Responsibilities:**
 
 - Preserve the current default bundled mock executable and all mock scripts.
-- Add an explicit real mode selected by `BINARY_RECODE_DIR`, without changing
+- Add an explicit real mode selected by `BINARY_RECODE_BACKEND_PATH`, without changing
   the shared RPC contract or React code paths.
 - Resolve the real executable from a documented backend build output or an
   explicit `GHIDRA_BACKEND_EXECUTABLE` override, then fail clearly if missing.
@@ -686,7 +686,7 @@ next one is enabled.
 - Existing `pnpm build:backend`, `pnpm test:integration`, and mock E2E scripts
   remain unchanged in meaning.
 - Add a backend path-resolution test for mock default, explicit mock override,
-  real mode via `BINARY_RECODE_DIR`, missing executable, and Windows paths.
+  real mode via `BINARY_RECODE_BACKEND_PATH`, missing executable, and Windows paths.
 - Keep extension validators strict enough to reject malformed real DTOs while
   accepting every existing mock DTO.
 
@@ -697,7 +697,8 @@ suite. It will use the existing ExTester infrastructure and a distinct runner
 argument/environment, for example `GHIDRA_E2E_BACKEND=real` plus a separate
 `--test-file real-backend.test.js`.
 
-The fixture is resolved from `BINARY_RECODE_DIR`, never hardcoded into a
+The fixture is resolved from the backend executable selected by
+`BINARY_RECODE_BACKEND_PATH`, never hardcoded into a
 production path:
 
 ```text
@@ -706,7 +707,7 @@ services/analyzers/tests/data/test_analyzers_integration.exe
 
 The test runner will:
 
-1. Verify `BINARY_RECODE_DIR` and `BINARY_RECODE_VSCODE_DIR` point to the
+1. Verify `BINARY_RECODE_BACKEND_PATH` and `BINARY_RECODE_VSCODE_DIR` point to the
    expected repositories and verify the fixture exists.
 2. Build the backend runtime executable with the prescribed `build.bat` mode
    and build/package the extension without bundling the mock for the real run.
@@ -878,7 +879,8 @@ and tests:
   complete legacy analyzer function/instruction results into canonical events
   before `analysis/start` completes.
 - The production executable is emitted as
-  `BINARY_RECODE_DIR/build/ghidra-backend.exe`; the frontend resolver also
+  `build/ghidra-backend.exe` under the backend checkout selected by
+  `BINARY_RECODE_BACKEND_PATH`; the frontend resolver also
   searches the recursive build tree and accepts
   `BINARY_RECODE_BACKEND_PATH`/`ghidra.backendPath` overrides. The mock remains
   the default when no real mode is selected.

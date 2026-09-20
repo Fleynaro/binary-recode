@@ -445,7 +445,7 @@ format; it is an internal backend artifact used to construct line mappings.
 - [x] Inspect frontend contract, extension source controller, analysis panels,
   WebView listing/state, and existing tests.
 - [x] Inspect mock rendering/rename paths and existing E2E behavior.
-- [x] Verify `GHIDRA_INSTALL_DIR`, `GHIDRA_SOURCE_DIR`, `BINARY_RECODE_DIR`, and
+- [x] Verify `GHIDRA_INSTALL_DIR`, `GHIDRA_SOURCE_DIR`, `BINARY_RECODE_BACKEND_PATH`, and
   `BINARY_RECODE_VSCODE_DIR`.
 - [x] Re-read this plan against the current source paths. The revised boundaries
   are the optional address-aware `OpenFunctionMessage`, native provider adapters
