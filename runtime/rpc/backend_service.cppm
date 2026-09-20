@@ -1813,56 +1813,109 @@ private:
         const auto path = required_string(params, "documentPath");
         const auto line = params.at("line").integer();
         const auto character = params.at("character").integer();
+        std::string normalized_path = path;
+        std::ranges::replace(normalized_path, '\\', '/');
         if (facade_) {
             for (const auto& file : facade_->query()->data_type_files()) {
-                if (path.find(file.relative_path) == std::string::npos)
+                std::string normalized_relative_path = file.relative_path;
+                std::ranges::replace(normalized_relative_path, '\\', '/');
+                if (normalized_path.find(normalized_relative_path) == std::string::npos)
                     continue;
-                std::int64_t current = 5;
+                const auto source = generated_type_file(
+                    [&] {
+                        std::vector<core::DataTypeDescriptor> bound_types;
+                        for (const auto& type_id : file.type_ids) {
+                            if (const auto type = facade_->query()->data_type(type_id))
+                                bound_types.push_back(*type);
+                        }
+                        return bound_types;
+                    }(),
+                    file.relative_path);
+                std::vector<std::string> lines;
+                std::size_t line_start = 0;
+                while (line_start <= source.size()) {
+                    const auto line_end = source.find('\n', line_start);
+                    lines.push_back(source.substr(line_start, line_end == std::string::npos ? std::string::npos
+                                                                                            : line_end - line_start));
+                    if (line_end == std::string::npos)
+                        break;
+                    line_start = line_end + 1;
+                }
                 for (const auto& type_id : file.type_ids) {
                     const auto type = facade_->query()->data_type(type_id);
                     if (!type)
                         continue;
-                    if (line == current)
-                        return object(
-                            {{"documentPath", path},
-                             {"entityType", "type"},
-                             {"entityId", type->id},
-                             {"name", type->name},
-                             {"range", object({{"startLine", current},
-                                               {"startCharacter", std::int64_t{0}},
-                                               {"endLine", current + 1},
-                                               {"endCharacter", static_cast<std::int64_t>(type->name.size())}})}});
-                    ++current;
+                    const auto marker = "// <ghidra-type id=\"" + type->id + "\">";
+                    const auto marker_iterator = std::ranges::find_if(
+                        lines, [&](const auto& candidate) { return candidate.find(marker) != std::string::npos; });
+                    if (marker_iterator == lines.end())
+                        continue;
+                    const auto marker_line = static_cast<std::int64_t>(std::distance(lines.begin(), marker_iterator));
+                    const auto next_marker =
+                        std::ranges::find_if(lines.begin() + marker_line + 1, lines.end(), [](const auto& candidate) {
+                            return candidate.find("// <ghidra-type id=\"") != std::string::npos;
+                        });
+                    const auto section_end = next_marker == lines.end()
+                                                 ? static_cast<std::int64_t>(lines.size())
+                                                 : static_cast<std::int64_t>(std::distance(lines.begin(), next_marker));
+                    if (line == marker_line)
+                        return object({{"documentPath", path},
+                                       {"entityType", "type"},
+                                       {"entityId", type->id},
+                                       {"name", type->name},
+                                       {"range", object({{"startLine", marker_line},
+                                                         {"startCharacter", std::int64_t{0}},
+                                                         {"endLine", marker_line},
+                                                         {"endCharacter",
+                                                          static_cast<std::int64_t>(lines[marker_line].size())}})}});
+                    const auto find_child = [&](std::string_view child_name, std::string_view entity_type,
+                                                std::string_view entity_id, std::string_view type_id,
+                                                std::int64_t start_line, std::size_t start_character,
+                                                std::size_t end_character) -> JsonValue {
+                        if (line != start_line || character < static_cast<std::int64_t>(start_character) ||
+                            character >= static_cast<std::int64_t>(end_character))
+                            return JsonValue{};
+                        auto result =
+                            object({{"documentPath", path},
+                                    {"entityType", std::string{entity_type}},
+                                    {"entityId", std::string{entity_id}},
+                                    {"name", std::string{child_name}},
+                                    {"typeId", std::string{type_id}},
+                                    {"parentTypeId", type->id},
+                                    {"range", object({{"startLine", start_line},
+                                                      {"startCharacter", static_cast<std::int64_t>(start_character)},
+                                                      {"endLine", start_line},
+                                                      {"endCharacter", static_cast<std::int64_t>(end_character)}})}})
+                                .object();
+                        if (entity_type == "field" || entity_type == "type-parameter")
+                            result.emplace("fieldId", std::string{entity_id});
+                        return JsonValue{std::move(result)};
+                    };
                     for (const auto& field : type->fields) {
-                        if (line == current)
-                            return object(
-                                {{"documentPath", path},
-                                 {"entityType", "field"},
-                                 {"entityId", field.id},
-                                 {"name", field.name},
-                                 {"typeId", type->id},
-                                 {"parentTypeId", type->id},
-                                 {"fieldId", field.id},
-                                 {"range", object({{"startLine", current},
-                                                   {"startCharacter", std::int64_t{0}},
-                                                   {"endLine", current},
-                                                   {"endCharacter", static_cast<std::int64_t>(field.name.size())}})}});
-                        ++current;
+                        for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
+                             ++candidate_line) {
+                            const auto position = lines[candidate_line].find(field.name);
+                            if (position == std::string::npos)
+                                continue;
+                            if (auto result = find_child(field.name, "field", field.id, field.type_id, candidate_line,
+                                                         0, lines[candidate_line].size());
+                                !result.is_null())
+                                return result;
+                            break;
+                        }
                     }
                     for (const auto& value : type->enum_values) {
-                        if (line == current)
-                            return object(
-                                {{"documentPath", path},
-                                 {"entityType", "enum-value"},
-                                 {"entityId", value.id},
-                                 {"name", value.name},
-                                 {"typeId", type->id},
-                                 {"parentTypeId", type->id},
-                                 {"range", object({{"startLine", current},
-                                                   {"startCharacter", std::int64_t{0}},
-                                                   {"endLine", current},
-                                                   {"endCharacter", static_cast<std::int64_t>(value.name.size())}})}});
-                        ++current;
+                        for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
+                             ++candidate_line) {
+                            const auto position = lines[candidate_line].find(value.name);
+                            if (position == std::string::npos)
+                                continue;
+                            if (auto result = find_child(value.name, "enum-value", value.id, type->id, candidate_line,
+                                                         0, lines[candidate_line].size());
+                                !result.is_null())
+                                return result;
+                            break;
+                        }
                     }
                     if (type->function_signature) {
                         std::string signature_line =
@@ -1879,7 +1932,7 @@ private:
                                                    ? facade_->query()->data_type(parameter.type_id)->name
                                                    : parameter.type_id) +
                                               " " + parameter.name;
-                            if (line == current && character >= static_cast<std::int64_t>(start_character) &&
+                            if (line == marker_line + 1 && character >= static_cast<std::int64_t>(start_character) &&
                                 character < static_cast<std::int64_t>(signature_line.size()))
                                 return object(
                                     {{"documentPath", path},
@@ -1889,13 +1942,12 @@ private:
                                      {"parentTypeId", type->id},
                                      {"fieldId", parameter.id},
                                      {"range",
-                                      object({{"startLine", current},
+                                      object({{"startLine", marker_line + 1},
                                               {"startCharacter", static_cast<std::int64_t>(start_character)},
-                                              {"endLine", current},
+                                              {"endLine", marker_line + 1},
                                               {"endCharacter", static_cast<std::int64_t>(signature_line.size())}})}});
                         }
                     }
-                    current += 2;
                 }
             }
         }
@@ -2218,6 +2270,7 @@ private:
             {{"id", type.id},
              {"name", type.name},
              {"kind", type_wire_kind(type.kind)},
+             {"comment", type.comment},
              {"fields", std::move(fields)},
              {"path", type.path},
              {"fileId", type.file_id},
