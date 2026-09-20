@@ -1546,8 +1546,9 @@ private:
         // headers for every directly called projected function.
         const auto source_relative_path = function_source_relative_path(function, ".cpp");
         const auto source_parent = source_relative_path.parent_path();
+        const auto callees = called_functions(function);
         std::string includes = "#include \"" + function_source_name(function) + ".h\"\n";
-        for (const auto* callee : called_functions(function)) {
+        for (const auto* callee : callees) {
             const auto callee_header = function_source_relative_path(*callee, ".h");
             includes +=
                 "#include \"" + std::filesystem::relative(callee_header, source_parent).generic_string() + "\"\n";
@@ -1661,6 +1662,67 @@ private:
                         {"entityType", "function"},
                         {"entityId", function.key.entity.value()},
                         {"name", function.name}}));
+        }
+        // Preserve call-site identity in the same source-map entries used by
+        // the mock backend.  The decompiler's `funcname` nodes carry the
+        // rendered token and the originating call address, while the projected
+        // callee supplies the stable entity ID needed by F12 navigation.
+        for (const auto& node : result->markup_nodes) {
+            if (node.element != "funcname")
+                continue;
+            const auto range = node_ranges.find(node.id);
+            if (range == node_ranges.end())
+                continue;
+            const auto callee = std::ranges::find_if(callees, [&](const auto* candidate) {
+                return node.content == function_source_name(*candidate) || node.content == candidate->name;
+            });
+            if (callee == callees.end())
+                continue;
+            artifact.entries.push_back(object({{"range", range_for(range->second.first, range->second.second)},
+                                               {"entityType", "function"},
+                                               {"entityId", (*callee)->key.entity.value()},
+                                               {"name", node.content}}));
+        }
+        // Some decompiler providers omit `funcname` markup for a direct call
+        // even though the generated source and include graph identify it.
+        // Recover those call entries from the rendered body so F12 remains
+        // deterministic for every address-derived FUN_* token.
+        const auto body_start = artifact.source.find('{', function_name_offset);
+        const auto is_identifier_character = [](char value) {
+            return std::isalnum(static_cast<unsigned char>(value)) || value == '_';
+        };
+        const auto has_function_entry = [&](std::size_t start, std::size_t end, std::string_view entity_id) {
+            return std::ranges::any_of(artifact.entries, [&](const auto& entry) {
+                return entry.at("entityType").string() == "function" && entry.at("entityId").string() == entity_id &&
+                       entry.at("range").at("startLine").integer() == position(start).first &&
+                       entry.at("range").at("startCharacter").integer() == position(start).second &&
+                       entry.at("range").at("endLine").integer() == position(end).first &&
+                       entry.at("range").at("endCharacter").integer() == position(end).second;
+            });
+        };
+        if (body_start != std::string::npos) {
+            for (const auto* callee : callees) {
+                const std::array<std::string, 2> candidate_names{function_source_name(*callee), callee->name};
+                for (const auto& candidate_name : candidate_names) {
+                    if (candidate_name.empty())
+                        continue;
+                    std::size_t search = body_start;
+                    while ((search = artifact.source.find(candidate_name, search)) != std::string::npos) {
+                        const auto end = search + candidate_name.size();
+                        const bool bounded =
+                            (search == 0 || !is_identifier_character(artifact.source[search - 1])) &&
+                            (end == artifact.source.size() || !is_identifier_character(artifact.source[end]));
+                        if (bounded && !has_function_entry(search, end, callee->key.entity.value()))
+                            artifact.entries.push_back(object({
+                                {"range", range_for(search, end)},
+                                {"entityType", "function"},
+                                {"entityId", callee->key.entity.value()},
+                                {"name", candidate_name},
+                            }));
+                        search = end;
+                    }
+                }
+            }
         }
         const auto parameter_open = function_name_offset == std::string::npos
                                         ? std::string::npos

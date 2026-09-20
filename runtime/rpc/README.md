@@ -24,7 +24,8 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   `.h`, where `<ENTRY>` is the uppercase hexadecimal entry offset without the
   `0x` prefix. Each source includes its own header first and then headers of
   directly called projected functions using stable relative paths. Source-map
-  matching uses these address-derived paths rather than mutable entity IDs.
+  matching uses these address-derived paths rather than mutable entity IDs, and
+  call-site entries retain the callee entity for F12 navigation.
 - The `recode_backend` executable is composed in the parent runtime CMake file.
 
 ## Validation
