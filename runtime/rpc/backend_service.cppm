@@ -1479,8 +1479,8 @@ private:
                     effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
             if (const auto rename = function_renames_.find(function.key.entity.value());
                 rename != function_renames_.end())
-                effective_content = replace_identifier(std::move(effective_content), rename->second.first,
-                                                        rename->second.second);
+                effective_content =
+                    replace_identifier(std::move(effective_content), rename->second.first, rename->second.second);
             auto start = artifact.source.find(effective_content, search_cursor);
             if (start == std::string::npos)
                 start = artifact.source.find(effective_content);
@@ -1508,24 +1508,25 @@ private:
             // while x86 emits the comparison immediately before it. Carry that
             // neighboring CMP/TEST address into the same source range so a C
             // condition selects the instruction users actually expect.
-            const auto current_instruction = std::ranges::find_if(
-                instructions_, [&](const auto& candidate) { return candidate.key.address.offset == provenance.address; });
-            const auto is_branch = current_instruction != instructions_.end() &&
-                                   (current_instruction->mnemonic.starts_with("J") ||
-                                    current_instruction->mnemonic.starts_with("B"));
+            const auto current_instruction = std::ranges::find_if(instructions_, [&](const auto& candidate) {
+                return candidate.key.address.offset == provenance.address;
+            });
+            const auto is_branch =
+                current_instruction != instructions_.end() &&
+                (current_instruction->mnemonic.starts_with("J") || current_instruction->mnemonic.starts_with("B"));
             if (is_branch) {
                 auto previous = instructions_.end();
                 for (auto iterator = instructions_.begin(); iterator != instructions_.end(); ++iterator)
-                    if (function.body.contains(iterator->key.address) && iterator->key.address.offset < provenance.address &&
+                    if (function.body.contains(iterator->key.address) &&
+                        iterator->key.address.offset < provenance.address &&
                         (iterator->mnemonic == "CMP" || iterator->mnemonic == "TEST" || iterator->mnemonic == "TST") &&
                         (previous == instructions_.end() ||
                          iterator->key.address.offset > previous->key.address.offset))
                         previous = iterator;
                 if (previous != instructions_.end()) {
                     const auto previous_address = address_string(previous->key.address);
-                    if (!std::ranges::any_of(addresses, [&](const auto& value) {
-                            return value.string() == previous_address;
-                        }))
+                    if (!std::ranges::any_of(addresses,
+                                             [&](const auto& value) { return value.string() == previous_address; }))
                         addresses.emplace_back(previous_address);
                 }
             }
@@ -1557,14 +1558,13 @@ private:
                 object({{"range", source_range(start_line, start_character, end_line, end_character)},
                         {"entityType", "function"},
                         {"entityId", function.key.entity.value()},
-                                               {"name", function.name}}));
+                        {"name", function.name}}));
         }
         const auto parameter_open = function_name_offset == std::string::npos
                                         ? std::string::npos
                                         : artifact.source.find('(', function_name_offset + function.name.size());
-        const auto parameter_close = parameter_open == std::string::npos
-                                         ? std::string::npos
-                                         : artifact.source.find(')', parameter_open);
+        const auto parameter_close =
+            parameter_open == std::string::npos ? std::string::npos : artifact.source.find(')', parameter_open);
         if (parameter_open != std::string::npos && parameter_close != std::string::npos) {
             // Native decompilation can print a reliable C declaration while
             // the projected FunctionSignature is still empty. Recover the
@@ -1641,16 +1641,17 @@ private:
         for (const auto& node : result->markup_nodes) {
             if (!node.varnode_ref)
                 continue;
-            const auto varnode = std::ranges::find_if(
-                result->varnode_provenance,
-                [&](const auto& candidate) { return candidate.create_index == *node.varnode_ref; });
+            const auto varnode = std::ranges::find_if(result->varnode_provenance, [&](const auto& candidate) {
+                return candidate.create_index == *node.varnode_ref;
+            });
             if (varnode == result->varnode_provenance.end() || varnode->high_variable_name.empty())
                 continue;
             const bool parameter = varnode->space != "stack" && varnode->space != "unique";
             const auto symbol_id = function.key.entity.value() + (parameter ? ".parameter." : ".local.") +
                                    std::to_string(varnode->create_index);
             const auto rename = variable_renames_.find(symbol_id);
-            const auto symbol_name = rename == variable_renames_.end() ? varnode->high_variable_name : rename->second.second;
+            const auto symbol_name =
+                rename == variable_renames_.end() ? varnode->high_variable_name : rename->second.second;
             parameter_symbol_names_[symbol_id] = symbol_name;
             const auto range = node_ranges.find(node.id);
             if (range == node_ranges.end())
@@ -1687,6 +1688,13 @@ private:
         const auto path = required_string(params, "documentPath");
         JsonValue::Array entries;
         JsonValue::Array mappings;
+        const auto type_name = [this](std::string_view id) {
+            if (facade_) {
+                if (const auto type = facade_->query()->data_type(id))
+                    return type->name;
+            }
+            return std::string{id};
+        };
         if (facade_) {
             for (const auto& file : facade_->query()->data_type_files()) {
                 if (path.find(file.relative_path) == std::string::npos)
@@ -1732,6 +1740,30 @@ private:
                                     {"typeId", type->id},
                                     {"parentTypeId", type->id}}));
                         ++line;
+                    }
+                    if (type->function_signature) {
+                        std::string signature_line =
+                            "using " + type->name + " = " + type_name(type->function_signature->return_type) + "(*) (";
+                        for (const auto& parameter : type->function_signature->parameters) {
+                            if (signature_line.back() != '(')
+                                signature_line += ", ";
+                            const auto start_character = signature_line.size();
+                            signature_line += type_name(parameter.type_id) + " " + parameter.name;
+                            entries.push_back(
+                                object({{"range",
+                                         object({{"startLine", static_cast<std::int64_t>(line)},
+                                                 {"startCharacter", static_cast<std::int64_t>(start_character)},
+                                                 {"endLine", static_cast<std::int64_t>(line)},
+                                                 {"endCharacter", static_cast<std::int64_t>(signature_line.size())}})},
+                                        {"entityType", "type-parameter"},
+                                        {"entityId", parameter.id},
+                                        {"name", parameter.name},
+                                        {"parentTypeId", type->id},
+                                        // fieldId is the existing related-child
+                                        // slot used by native in-place actions.
+                                        {"fieldId", parameter.id}}));
+                            ++line;
+                        }
                     }
                     line += 2;
                 }
@@ -1780,6 +1812,7 @@ private:
             throw RpcError{-32602, "Source symbol resolution requires documentPath, line, and character"};
         const auto path = required_string(params, "documentPath");
         const auto line = params.at("line").integer();
+        const auto character = params.at("character").integer();
         if (facade_) {
             for (const auto& file : facade_->query()->data_type_files()) {
                 if (path.find(file.relative_path) == std::string::npos)
@@ -1831,11 +1864,41 @@ private:
                                                    {"endCharacter", static_cast<std::int64_t>(value.name.size())}})}});
                         ++current;
                     }
+                    if (type->function_signature) {
+                        std::string signature_line =
+                            "using " + type->name + " = " +
+                            (facade_->query()->data_type(type->function_signature->return_type)
+                                 ? facade_->query()->data_type(type->function_signature->return_type)->name
+                                 : type->function_signature->return_type) +
+                            "(*) (";
+                        for (const auto& parameter : type->function_signature->parameters) {
+                            if (signature_line.back() != '(')
+                                signature_line += ", ";
+                            const auto start_character = signature_line.size();
+                            signature_line += (facade_->query()->data_type(parameter.type_id)
+                                                   ? facade_->query()->data_type(parameter.type_id)->name
+                                                   : parameter.type_id) +
+                                              " " + parameter.name;
+                            if (line == current && character >= static_cast<std::int64_t>(start_character) &&
+                                character < static_cast<std::int64_t>(signature_line.size()))
+                                return object(
+                                    {{"documentPath", path},
+                                     {"entityType", "type-parameter"},
+                                     {"entityId", parameter.id},
+                                     {"name", parameter.name},
+                                     {"parentTypeId", type->id},
+                                     {"fieldId", parameter.id},
+                                     {"range",
+                                      object({{"startLine", current},
+                                              {"startCharacter", static_cast<std::int64_t>(start_character)},
+                                              {"endLine", current},
+                                              {"endCharacter", static_cast<std::int64_t>(signature_line.size())}})}});
+                        }
+                    }
                     current += 2;
                 }
             }
         }
-        const auto character = params.at("character").integer();
         for (const auto& function : functions_) {
             if (path.find(function.key.entity.value()) == std::string::npos)
                 continue;
@@ -1886,13 +1949,26 @@ private:
             for (auto type : facade_->query()->data_types()) {
                 const auto field =
                     std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
-                if (field == type.fields.end())
-                    continue;
-                field->type_id = target;
-                const auto revision = facade_->upsert_data_type(std::move(type));
-                if (!revision)
-                    throw RpcError{-32001, revision.error().message};
-                return type_mutation_result(id, revision->value);
+                if (field != type.fields.end()) {
+                    field->type_id = target;
+                    const auto owner_type_id = type.id;
+                    const auto revision = facade_->upsert_data_type(std::move(type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    return type_mutation_result(id, revision->value, owner_type_id);
+                }
+                if (type.function_signature) {
+                    const auto parameter = std::ranges::find_if(
+                        type.function_signature->parameters, [&](const auto& candidate) { return candidate.id == id; });
+                    if (parameter != type.function_signature->parameters.end()) {
+                        parameter->type_id = target;
+                        const auto owner_type_id = type.id;
+                        const auto revision = facade_->upsert_data_type(std::move(type));
+                        if (!revision)
+                            throw RpcError{-32001, revision.error().message};
+                        return type_mutation_result(id, revision->value, owner_type_id);
+                    }
+                }
             }
             throw RpcError{-32602, "Unknown type field: " + id};
         }
@@ -1901,6 +1977,55 @@ private:
             if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
                 throw RpcError{-32602, "newName must be a valid C++ identifier"};
             bool found_symbol = false;
+            if (facade_) {
+                for (auto type : facade_->query()->data_types()) {
+                    const auto field =
+                        std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
+                    if (field != type.fields.end()) {
+                        if (std::ranges::any_of(type.fields, [&](const auto& candidate) {
+                                return candidate.id != id && candidate.name == name;
+                            }))
+                            throw RpcError{-32602, "A field with that name already exists in the type"};
+                        field->name = name;
+                        const auto owner_type_id = type.id;
+                        const auto revision = facade_->upsert_data_type(std::move(type));
+                        if (!revision)
+                            throw RpcError{-32001, revision.error().message};
+                        return type_mutation_result(id, revision->value, owner_type_id);
+                    }
+                    const auto enum_value = std::ranges::find_if(
+                        type.enum_values, [&](const auto& candidate) { return candidate.id == id; });
+                    if (enum_value != type.enum_values.end()) {
+                        if (std::ranges::any_of(type.enum_values, [&](const auto& candidate) {
+                                return candidate.id != id && candidate.name == name;
+                            }))
+                            throw RpcError{-32602, "An enum value with that name already exists in the type"};
+                        enum_value->name = name;
+                        const auto owner_type_id = type.id;
+                        const auto revision = facade_->upsert_data_type(std::move(type));
+                        if (!revision)
+                            throw RpcError{-32001, revision.error().message};
+                        return type_mutation_result(id, revision->value, owner_type_id);
+                    }
+                    if (type.function_signature) {
+                        const auto parameter =
+                            std::ranges::find_if(type.function_signature->parameters,
+                                                 [&](const auto& candidate) { return candidate.id == id; });
+                        if (parameter != type.function_signature->parameters.end()) {
+                            if (std::ranges::any_of(type.function_signature->parameters, [&](const auto& candidate) {
+                                    return candidate.id != id && candidate.name == name;
+                                }))
+                                throw RpcError{-32602, "A function-signature parameter with that name already exists"};
+                            parameter->name = name;
+                            const auto owner_type_id = type.id;
+                            const auto revision = facade_->upsert_data_type(std::move(type));
+                            if (!revision)
+                                throw RpcError{-32001, revision.error().message};
+                            return type_mutation_result(id, revision->value, owner_type_id);
+                        }
+                    }
+                }
+            }
             if (const auto known = parameter_symbol_names_.find(id); known != parameter_symbol_names_.end()) {
                 const auto separator = id.rfind(".parameter.");
                 const auto scope = separator == std::string::npos ? id : id.substr(0, separator);
@@ -1919,27 +2044,27 @@ private:
             if (!found_symbol) {
                 for (const auto& function : functions_) {
                     if (function.key.entity.value() == id) {
-                    found_symbol = true;
-                    if (!facade_)
-                        throw RpcError{-32001, "No project is open"};
-                    const core::contracts::CommandRequest request{
-                        core::CommandId{"rpc-rename-" + id + "-" + std::to_string(source_version())},
-                        core::ProjectId{descriptor_.id},
-                        core::CorrelationId{"rpc-rename-correlation-" + id},
-                        std::nullopt,
-                        facade_->query()->current_revision(),
-                        core::contracts::ExecutionMode::inline_mode,
-                        core::contracts::WorkPriority::interactive,
-                        core::contracts::RenameFunction{function.key, name, "user"}};
-                    const auto committed = facade_->execute(request);
-                    if (!committed)
-                        throw RpcError{-32602, committed.error().message};
-                    if (committed->status != core::contracts::CommandStatus::completed)
-                        throw RpcError{-32001, "Function rename did not complete"};
-                    function_renames_.erase(id);
-                    refresh_model();
-                    ++source_revision_;
-                    break;
+                        found_symbol = true;
+                        if (!facade_)
+                            throw RpcError{-32001, "No project is open"};
+                        const core::contracts::CommandRequest request{
+                            core::CommandId{"rpc-rename-" + id + "-" + std::to_string(source_version())},
+                            core::ProjectId{descriptor_.id},
+                            core::CorrelationId{"rpc-rename-correlation-" + id},
+                            std::nullopt,
+                            facade_->query()->current_revision(),
+                            core::contracts::ExecutionMode::inline_mode,
+                            core::contracts::WorkPriority::interactive,
+                            core::contracts::RenameFunction{function.key, name, "user"}};
+                        const auto committed = facade_->execute(request);
+                        if (!committed)
+                            throw RpcError{-32602, committed.error().message};
+                        if (committed->status != core::contracts::CommandStatus::completed)
+                            throw RpcError{-32001, "Function rename did not complete"};
+                        function_renames_.erase(id);
+                        refresh_model();
+                        ++source_revision_;
+                        break;
                     }
                     for (const auto& variable : function.variables) {
                         if (variable.id.value() != id)
@@ -1957,7 +2082,8 @@ private:
                     }
                     if (function.signature) {
                         for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
-                            const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                            const auto parameter_id =
+                                function.key.entity.value() + ".parameter." + std::to_string(index);
                             if (parameter_id != id)
                                 continue;
                             const auto duplicate =
@@ -2412,7 +2538,8 @@ private:
     }
 
     /// Returns all files and source paths affected by one type revision.
-    [[nodiscard]] JsonValue type_mutation_result(std::string entity_id, std::uint64_t revision) {
+    [[nodiscard]] JsonValue type_mutation_result(std::string entity_id, std::uint64_t revision,
+                                                 std::string affected_type_id = {}) {
         const auto tree = source_tree();
         JsonValue::Array changed;
         JsonValue::Array invalidated;
@@ -2423,7 +2550,26 @@ private:
                     if (file.id == file_id)
                         affected_paths.insert(file.relative_path);
             };
-            if (const auto type = facade_->query()->data_type(entity_id)) {
+            if (!affected_type_id.empty()) {
+                if (const auto type = facade_->query()->data_type(affected_type_id)) {
+                    add_file(type->file_id);
+                    for (const auto& dependent : facade_->query()->data_types()) {
+                        if (dependent.id == type->id)
+                            continue;
+                        const bool references =
+                            dependent.element_type == type->id ||
+                            std::ranges::any_of(dependent.fields,
+                                                [&](const auto& field) { return field.type_id == type->id; }) ||
+                            (dependent.function_signature &&
+                             (dependent.function_signature->return_type == type->id ||
+                              std::ranges::any_of(dependent.function_signature->parameters, [&](const auto& parameter) {
+                                  return parameter.type_id == type->id;
+                              })));
+                        if (references)
+                            add_file(dependent.file_id);
+                    }
+                }
+            } else if (const auto type = facade_->query()->data_type(entity_id)) {
                 add_file(type->file_id);
                 for (const auto& dependent : facade_->query()->data_types()) {
                     if (dependent.id == type->id)
