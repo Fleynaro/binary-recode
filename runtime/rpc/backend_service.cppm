@@ -90,6 +90,10 @@ public:
             return source_mutation(params, "rename");
         if (method == "source/setSymbolType")
             return source_mutation(params, "type");
+        if (method == "source/setEnumValue")
+            return source_mutation(params, "value");
+        if (method == "source/setComment")
+            return source_mutation(params, "comment");
         if (method == "source/refreshEntity")
             return source_mutation(params, "refresh");
         if (method == "types/get")
@@ -1271,6 +1275,8 @@ private:
         }
         result += "\n\n";
         for (const auto& type : types) {
+            if (!type.comment.empty())
+                result += "// " + comment(type.comment) + "\n";
             result += "// <ghidra-type id=\"" + type.id + "\">\n";
             switch (type.kind) {
                 case core::DataTypeKind::structure:
@@ -1281,9 +1287,8 @@ private:
                         const auto referenced = facade_->query()->data_type(field.type_id);
                         const auto field_type = referenced ? spelling(*referenced) : std::string{"void"};
                         result += "    " + field_type + " " + field.name + ";";
-                        if (field.offset != 0 || !field.comment.empty())
-                            result += " // offset " + std::to_string(field.offset) +
-                                      (field.comment.empty() ? "" : " | " + comment(field.comment));
+                        result += " // offset " + std::to_string(field.offset) + " | " +
+                                  (field.comment.empty() ? "No comment" : comment(field.comment));
                         result += "\n";
                     }
                     result += "};\n";
@@ -1292,8 +1297,8 @@ private:
                     result += "enum class " + type.name + " : " + (type.size <= 4 ? "std::uint32_t" : "std::uint64_t") +
                               " {\n";
                     for (const auto& value : type.enum_values)
-                        result += "    " + value.name + " = " + std::to_string(value.value) + "," +
-                                  (value.comment.empty() ? "" : " // " + comment(value.comment)) + "\n";
+                        result += "    " + value.name + " = " + std::to_string(value.value) + "," + " // " +
+                                  (value.comment.empty() ? "No comment" : comment(value.comment)) + "\n";
                     result += "};\n";
                     break;
                 case core::DataTypeKind::typedef_type:
@@ -1304,6 +1309,9 @@ private:
                         result += "using " + type.name + " = void(*)();\n";
                         break;
                     }
+                    for (const auto& parameter : type.function_signature->parameters)
+                        result += "// Parameter " + parameter.name + ": " +
+                                  (parameter.comment.empty() ? "No comment" : comment(parameter.comment)) + "\n";
                     result += "using " + type.name + " = " + type_name(type.function_signature->return_type) + "(*) (";
                     for (std::size_t index = 0; index < type.function_signature->parameters.size(); ++index) {
                         if (index != 0)
@@ -1858,20 +1866,11 @@ private:
                     const auto section_end = next_marker == lines.end()
                                                  ? static_cast<std::int64_t>(lines.size())
                                                  : static_cast<std::int64_t>(std::distance(lines.begin(), next_marker));
-                    if (line == marker_line)
-                        return object({{"documentPath", path},
-                                       {"entityType", "type"},
-                                       {"entityId", type->id},
-                                       {"name", type->name},
-                                       {"range", object({{"startLine", marker_line},
-                                                         {"startCharacter", std::int64_t{0}},
-                                                         {"endLine", marker_line},
-                                                         {"endCharacter",
-                                                          static_cast<std::int64_t>(lines[marker_line].size())}})}});
-                    const auto find_child = [&](std::string_view child_name, std::string_view entity_type,
-                                                std::string_view entity_id, std::string_view type_id,
-                                                std::int64_t start_line, std::size_t start_character,
-                                                std::size_t end_character) -> JsonValue {
+                    const auto make_symbol =
+                        [&](std::string_view entity_type, std::string_view entity_id, std::string_view symbol_name,
+                            std::string_view edit_target, std::int64_t start_line, std::size_t start_character,
+                            std::size_t end_character, std::string_view type_id = {}, std::string_view value = {},
+                            std::string_view comment_text = {}) -> JsonValue {
                         if (line != start_line || character < static_cast<std::int64_t>(start_character) ||
                             character >= static_cast<std::int64_t>(end_character))
                             return JsonValue{};
@@ -1879,41 +1878,98 @@ private:
                             object({{"documentPath", path},
                                     {"entityType", std::string{entity_type}},
                                     {"entityId", std::string{entity_id}},
-                                    {"name", std::string{child_name}},
-                                    {"typeId", std::string{type_id}},
+                                    {"name", std::string{symbol_name}},
+                                    {"editTarget", std::string{edit_target}},
                                     {"parentTypeId", type->id},
+                                    {"ownerTypeId", type->id},
                                     {"range", object({{"startLine", start_line},
                                                       {"startCharacter", static_cast<std::int64_t>(start_character)},
                                                       {"endLine", start_line},
                                                       {"endCharacter", static_cast<std::int64_t>(end_character)}})}})
                                 .object();
+                        if (!type_id.empty())
+                            result.emplace("typeId", std::string{type_id});
+                        if (!value.empty())
+                            result.emplace("value", std::string{value});
+                        if (!comment_text.empty())
+                            result.emplace("comment", std::string{comment_text});
                         if (entity_type == "field" || entity_type == "type-parameter")
                             result.emplace("fieldId", std::string{entity_id});
                         return JsonValue{std::move(result)};
                     };
+                    if (!type->comment.empty() && line == marker_line - 1)
+                        return make_symbol("type", type->id, type->name, "comment", line, 0,
+                                           lines[marker_line - 1].size(), {}, {}, type->comment);
+                    const auto declaration_line = marker_line + 1;
+                    const auto declaration_name = lines[declaration_line].find(type->name);
+                    if (declaration_name != std::string::npos)
+                        if (auto result = make_symbol("type", type->id, type->name, "name", declaration_line,
+                                                      declaration_name, declaration_name + type->name.size());
+                            !result.is_null())
+                            return result;
                     for (const auto& field : type->fields) {
                         for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
                              ++candidate_line) {
-                            const auto position = lines[candidate_line].find(field.name);
-                            if (position == std::string::npos)
+                            const auto name_position = lines[candidate_line].find(field.name);
+                            if (name_position == std::string::npos)
                                 continue;
-                            if (auto result = find_child(field.name, "field", field.id, field.type_id, candidate_line,
-                                                         0, lines[candidate_line].size());
+                            const auto comment_position = lines[candidate_line].find("//");
+                            if (comment_position != std::string::npos)
+                                if (auto result =
+                                        make_symbol("field", field.id, field.name, "comment", candidate_line,
+                                                    comment_position + 3, lines[candidate_line].size(), field.type_id,
+                                                    {}, field.comment.empty() ? "No comment" : field.comment);
+                                    !result.is_null())
+                                    return result;
+                            if (auto result =
+                                    make_symbol("field", field.id, field.name, "name", candidate_line, name_position,
+                                                name_position + field.name.size(), field.type_id, {}, field.comment);
                                 !result.is_null())
                                 return result;
+                            const auto referenced = facade_->query()->data_type(field.type_id);
+                            const auto field_type_name = referenced ? referenced->name : field.type_id;
+                            const auto type_position = lines[candidate_line].find(field_type_name);
+                            if (type_position != std::string::npos)
+                                if (auto result = make_symbol("field", field.id, field.name, "type", candidate_line,
+                                                              type_position, type_position + field_type_name.size(),
+                                                              field.type_id, {}, field.comment);
+                                    !result.is_null())
+                                    return result;
                             break;
                         }
                     }
                     for (const auto& value : type->enum_values) {
                         for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
                              ++candidate_line) {
-                            const auto position = lines[candidate_line].find(value.name);
-                            if (position == std::string::npos)
+                            const auto name_position = lines[candidate_line].find(value.name);
+                            if (name_position == std::string::npos)
                                 continue;
-                            if (auto result = find_child(value.name, "enum-value", value.id, type->id, candidate_line,
-                                                         0, lines[candidate_line].size());
+                            const auto comment_position = lines[candidate_line].find("//");
+                            if (comment_position != std::string::npos)
+                                if (auto result =
+                                        make_symbol("enum-value", value.id, value.name, "comment", candidate_line,
+                                                    comment_position + 3, lines[candidate_line].size(), type->id,
+                                                    std::to_string(value.value),
+                                                    value.comment.empty() ? "No comment" : value.comment);
+                                    !result.is_null())
+                                    return result;
+                            if (auto result = make_symbol("enum-value", value.id, value.name, "name", candidate_line,
+                                                          name_position, name_position + value.name.size(), type->id,
+                                                          std::to_string(value.value), value.comment);
                                 !result.is_null())
                                 return result;
+                            const auto equals = lines[candidate_line].find('=', name_position + value.name.size());
+                            if (equals != std::string::npos) {
+                                const auto literal_start = lines[candidate_line].find_first_not_of(" \t", equals + 1);
+                                const auto literal_end = lines[candidate_line].find_first_of(", ", literal_start);
+                                if (literal_start != std::string::npos)
+                                    if (auto result = make_symbol(
+                                            "enum-value", value.id, value.name, "value", candidate_line, literal_start,
+                                            literal_end == std::string::npos ? comment_position : literal_end, type->id,
+                                            std::to_string(value.value), value.comment);
+                                        !result.is_null())
+                                        return result;
+                            }
                             break;
                         }
                     }
@@ -1924,7 +1980,27 @@ private:
                                  ? facade_->query()->data_type(type->function_signature->return_type)->name
                                  : type->function_signature->return_type) +
                             "(*) (";
-                        for (const auto& parameter : type->function_signature->parameters) {
+                        const auto signature_line_number =
+                            marker_line + 1 + static_cast<std::int64_t>(type->function_signature->parameters.size());
+                        const auto& signature_source = lines[signature_line_number];
+                        const auto return_prefix = signature_source.find(" = ") + 3;
+                        const auto return_end = signature_source.find("(*)", return_prefix);
+                        if (return_prefix < signature_source.size() && return_end != std::string::npos)
+                            if (auto result = make_symbol("type", type->id, type->name, "type", signature_line_number,
+                                                          return_prefix, return_end,
+                                                          type->function_signature->return_type, {}, type->comment);
+                                !result.is_null())
+                                return result;
+                        for (std::size_t parameter_index = 0;
+                             parameter_index < type->function_signature->parameters.size(); ++parameter_index) {
+                            const auto& parameter = type->function_signature->parameters[parameter_index];
+                            const auto comment_line = marker_line + 1 + static_cast<std::int64_t>(parameter_index);
+                            if (auto result =
+                                    make_symbol("type-parameter", parameter.id, parameter.name, "comment", comment_line,
+                                                0, lines[comment_line].size(), parameter.type_id, {},
+                                                parameter.comment.empty() ? "No comment" : parameter.comment);
+                                !result.is_null())
+                                return result;
                             if (signature_line.back() != '(')
                                 signature_line += ", ";
                             const auto start_character = signature_line.size();
@@ -1932,20 +2008,23 @@ private:
                                                    ? facade_->query()->data_type(parameter.type_id)->name
                                                    : parameter.type_id) +
                                               " " + parameter.name;
-                            if (line == marker_line + 1 && character >= static_cast<std::int64_t>(start_character) &&
-                                character < static_cast<std::int64_t>(signature_line.size()))
-                                return object(
-                                    {{"documentPath", path},
-                                     {"entityType", "type-parameter"},
-                                     {"entityId", parameter.id},
-                                     {"name", parameter.name},
-                                     {"parentTypeId", type->id},
-                                     {"fieldId", parameter.id},
-                                     {"range",
-                                      object({{"startLine", marker_line + 1},
-                                              {"startCharacter", static_cast<std::int64_t>(start_character)},
-                                              {"endLine", marker_line + 1},
-                                              {"endCharacter", static_cast<std::int64_t>(signature_line.size())}})}});
+                            const auto name_position = signature_line.find(parameter.name, start_character);
+                            if (name_position != std::string::npos)
+                                if (auto result = make_symbol("type-parameter", parameter.id, parameter.name, "name",
+                                                              signature_line_number, name_position,
+                                                              name_position + parameter.name.size(), parameter.type_id,
+                                                              {}, parameter.comment);
+                                    !result.is_null())
+                                    return result;
+                            const auto parameter_type_name = facade_->query()->data_type(parameter.type_id)
+                                                                 ? facade_->query()->data_type(parameter.type_id)->name
+                                                                 : parameter.type_id;
+                            if (auto result = make_symbol("type-parameter", parameter.id, parameter.name, "type",
+                                                          signature_line_number, start_character,
+                                                          start_character + parameter_type_name.size(),
+                                                          parameter.type_id, {}, parameter.comment);
+                                !result.is_null())
+                                return result;
                         }
                     }
                 }
@@ -1996,9 +2075,23 @@ private:
             const auto* requested_target = params.find("newTypeId");
             const auto target =
                 requested_target == nullptr ? required_string(params, "typeId") : required_string(params, "newTypeId");
+            const auto target_kind =
+                params.find("targetKind") == nullptr ? std::string{} : params.at("targetKind").string();
+            const auto owner_type_id =
+                params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
             if (!facade_ || !facade_->query()->data_type(target))
                 throw RpcError{-32602, "Unknown assigned data type: " + target};
             for (auto type : facade_->query()->data_types()) {
+                if (target_kind == "return-type" && type.id == owner_type_id && type.function_signature) {
+                    type.function_signature->return_type = target;
+                    const auto owner_id = type.id;
+                    const auto revision = facade_->upsert_data_type(std::move(type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    return type_mutation_result(id, revision->value, owner_id);
+                }
+                if (target_kind == "return-type")
+                    continue;
                 const auto field =
                     std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
                 if (field != type.fields.end()) {
@@ -2024,6 +2117,82 @@ private:
             }
             throw RpcError{-32602, "Unknown type field: " + id};
         }
+        if (operation == "value") {
+            const auto text = required_string(params, "value");
+            std::int64_t value{};
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (error != std::errc{} || end != text.data() + text.size())
+                throw RpcError{-32602, "Enum value must be a signed 64-bit integer"};
+            if (!facade_)
+                throw RpcError{-32001, "No project is open"};
+            for (auto type : facade_->query()->data_types()) {
+                const auto enum_value =
+                    std::ranges::find_if(type.enum_values, [&](const auto& candidate) { return candidate.id == id; });
+                if (enum_value == type.enum_values.end())
+                    continue;
+                if (std::ranges::any_of(type.enum_values, [&](const auto& candidate) {
+                        return candidate.id != id && candidate.value == value;
+                    }))
+                    throw RpcError{-32602, "An enum value with that number already exists"};
+                enum_value->value = value;
+                const auto owner_id = type.id;
+                const auto revision = facade_->upsert_data_type(std::move(type));
+                if (!revision)
+                    throw RpcError{-32001, revision.error().message};
+                return type_mutation_result(id, revision->value, owner_id);
+            }
+            throw RpcError{-32602, "Unknown enum value: " + id};
+        }
+        if (operation == "comment") {
+            const auto comment = required_string(params, "comment");
+            if (!facade_)
+                throw RpcError{-32001, "No project is open"};
+            const auto requested_owner =
+                params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
+            for (auto type : facade_->query()->data_types()) {
+                if (type.id == id && (requested_owner.empty() || requested_owner == type.id)) {
+                    type.comment = comment;
+                    const auto owner_id = type.id;
+                    const auto revision = facade_->upsert_data_type(std::move(type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    return type_mutation_result(id, revision->value, owner_id);
+                }
+                const auto field =
+                    std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
+                if (field != type.fields.end()) {
+                    field->comment = comment;
+                    const auto owner_id = type.id;
+                    const auto revision = facade_->upsert_data_type(std::move(type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    return type_mutation_result(id, revision->value, owner_id);
+                }
+                const auto enum_value =
+                    std::ranges::find_if(type.enum_values, [&](const auto& candidate) { return candidate.id == id; });
+                if (enum_value != type.enum_values.end()) {
+                    enum_value->comment = comment;
+                    const auto owner_id = type.id;
+                    const auto revision = facade_->upsert_data_type(std::move(type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    return type_mutation_result(id, revision->value, owner_id);
+                }
+                if (type.function_signature) {
+                    const auto parameter = std::ranges::find_if(
+                        type.function_signature->parameters, [&](const auto& candidate) { return candidate.id == id; });
+                    if (parameter != type.function_signature->parameters.end()) {
+                        parameter->comment = comment;
+                        const auto owner_id = type.id;
+                        const auto revision = facade_->upsert_data_type(std::move(type));
+                        if (!revision)
+                            throw RpcError{-32001, revision.error().message};
+                        return type_mutation_result(id, revision->value, owner_id);
+                    }
+                }
+            }
+            throw RpcError{-32602, "Unknown comment target: " + id};
+        }
         if (operation == "rename") {
             const auto name = required_string(params, "newName");
             if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
@@ -2031,6 +2200,28 @@ private:
             bool found_symbol = false;
             if (facade_) {
                 for (auto type : facade_->query()->data_types()) {
+                    if (type.id == id) {
+                        if (std::ranges::any_of(facade_->query()->data_types(), [&](const auto& candidate) {
+                                return candidate.id != id && candidate.name == name;
+                            }))
+                            throw RpcError{-32602, "A data type with that name already exists"};
+                        type.name = name;
+                        const auto canonical_name = type.name;
+                        std::optional<core::DataTypeFileBinding> binding;
+                        for (const auto& candidate : facade_->query()->data_type_files()) {
+                            if (std::ranges::find(candidate.type_ids, type.id) != candidate.type_ids.end()) {
+                                binding = candidate;
+                                break;
+                            }
+                        }
+                        const auto revision = facade_->upsert_data_type_with_file(std::move(type), std::move(binding));
+                        if (!revision)
+                            throw RpcError{-32001, revision.error().message};
+                        auto result = type_mutation_result(id, revision->value, id);
+                        result.object().emplace("renamedTo", name);
+                        result.object().emplace("canonicalNameBeforeCommit", canonical_name);
+                        return result;
+                    }
                     const auto field =
                         std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
                     if (field != type.fields.end()) {

@@ -149,7 +149,13 @@ public:
         std::scoped_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
-        type.revision = state_.revision.value + 1;
+        // Type revisions are optimistic-concurrency revisions of the canonical
+        // DTO, not the global event-log sequence. Native seeded types may have
+        // a DTO revision ahead of the project command sequence.
+        const auto requested_name = type.name;
+        const auto current_type = projection_->data_type(type.id);
+        type.revision = current_type ? current_type->revision + 1 : state_.revision.value + 1;
+        type.name = requested_name;
         const auto correlation = core::CorrelationId{core::make_identifier("type", next_operation_++)};
         const auto event = core::events::type_state_changed(config_.id, type, correlation);
         const auto committed = commit(std::span{&event, 1}, expected);
@@ -167,9 +173,17 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
         const auto correlation = core::CorrelationId{core::make_identifier("type-batch", next_operation_++)};
         const auto count = file ? 2U : 1U;
-        type.revision = state_.revision.value + count;
-        if (file)
-            file->revision = state_.revision.value + count;
+        const auto requested_name = type.name;
+        const auto current_type = projection_->data_type(type.id);
+        type.revision = current_type ? current_type->revision + 1 : state_.revision.value + 1;
+        type.name = requested_name;
+        if (file) {
+            const auto current_file = projection_->data_type_files();
+            const auto existing = std::ranges::find_if(current_file, [&](const auto& candidate) {
+                return candidate.id == file->id;
+            });
+            file->revision = existing == current_file.end() ? state_.revision.value + count : existing->revision + 1;
+        }
         std::vector<core::events::EventDraft> events;
         events.push_back(core::events::type_state_changed(config_.id, type, correlation));
         if (file)
