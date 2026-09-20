@@ -540,6 +540,11 @@ next one is enabled.
 
 - Materialize function/type C++ files from real backend state under
   `<rootPath>/ghidra`.
+- Keep function source paths mock-compatible and address-stable:
+  `functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` plus the matching `.h`, where
+  `<ENTRY>` is uppercase hexadecimal without the `0x` prefix. Every generated
+  `.cpp` includes its own header first and includes headers for its direct
+  projected callees using relative paths.
 - Produce stable function directories and stable entity IDs independent of
   names/positions.
 - Produce half-open source mappings for functions, parameters, locals, fields,

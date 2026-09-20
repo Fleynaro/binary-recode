@@ -159,6 +159,66 @@ private:
         return output.str();
     }
 
+    /// Returns the stable Ghidra-style source basename derived only from the
+    /// function entry address.  Display-name changes must never move generated
+    /// files, matching the mock backend's `FUN_<address>` convention.
+    [[nodiscard]] static std::string function_source_name(const core::FunctionSnapshot& function) {
+        const auto address = address_string(function.key.entry);
+        return "FUN_" + address.substr(2);
+    }
+
+    /// Returns one project-relative generated function path for the requested
+    /// extension.  The directory and filename intentionally use the same
+    /// address-derived basename as the mock backend.
+    [[nodiscard]] static std::filesystem::path function_source_relative_path(const core::FunctionSnapshot& function,
+                                                                             std::string_view extension) {
+        const auto name = function_source_name(function);
+        return std::filesystem::path("functions") / name / (name + std::string(extension));
+    }
+
+    /// Tests whether a document path is the generated source/header belonging
+    /// to one function, accepting both frontend absolute paths and relative
+    /// paths while normalizing Windows separators.
+    [[nodiscard]] static bool is_function_document_path(std::string path, const core::FunctionSnapshot& function,
+                                                        std::string_view extension) {
+        std::ranges::replace(path, '\\', '/');
+        const auto expected = function_source_relative_path(function, extension).generic_string();
+        return path == expected || path.ends_with("/" + expected);
+    }
+
+    /// Returns the directly called projected functions in deterministic source
+    /// order.  Native flow targets are used instead of display names so calls
+    /// to renamed functions still include the correct stable header.
+    [[nodiscard]] std::vector<const core::FunctionSnapshot*>
+    called_functions(const core::FunctionSnapshot& function) const {
+        std::set<std::string> called_ids;
+        for (const auto& instruction : instructions_) {
+            if (!function.body.contains(instruction.key.address) || !instruction.flow.target)
+                continue;
+            const auto is_call = instruction.flow.kind == core::FlowKind::call ||
+                                 instruction.flow.kind == core::FlowKind::conditional_call ||
+                                 instruction.flow.kind == core::FlowKind::indirect_call;
+            if (!is_call)
+                continue;
+            const auto callee = std::ranges::find_if(functions_, [&](const auto& candidate) {
+                return candidate.key.entry == *instruction.flow.target && candidate.key.entity != function.key.entity;
+            });
+            if (callee != functions_.end())
+                called_ids.insert(callee->key.entity.value());
+        }
+        std::vector<const core::FunctionSnapshot*> result;
+        for (const auto& id : called_ids) {
+            const auto callee =
+                std::ranges::find(functions_, id, [](const auto& candidate) { return candidate.key.entity.value(); });
+            if (callee != functions_.end())
+                result.push_back(&*callee);
+        }
+        std::ranges::sort(result, [](const auto* left, const auto* right) {
+            return function_source_name(*left) < function_source_name(*right);
+        });
+        return result;
+    }
+
     /// Parses a hexadecimal or decimal frontend address into the RAM space.
     [[nodiscard]] static core::Address parse_address(std::string_view value) {
         auto text = std::string(value);
@@ -1178,7 +1238,7 @@ private:
                                     {"typeIds", std::move(type_ids)},
                                     {"language", "cpp"}}));
         }
-        JsonValue::Array removed_type_files;
+        JsonValue::Array removed_files;
         const auto types_root = root / "types";
         if (std::filesystem::exists(types_root)) {
             for (const auto& entry : std::filesystem::recursive_directory_iterator(types_root, error)) {
@@ -1191,37 +1251,57 @@ private:
                     continue;
                 make_generated_writable(entry.path(), error);
                 if (!error && std::filesystem::remove(entry.path(), error) && !error)
-                    removed_type_files.emplace_back(relative);
+                    removed_files.emplace_back(relative);
+            }
+        }
+        std::set<std::string> active_function_paths;
+        for (const auto& function : functions_) {
+            active_function_paths.insert(function_source_relative_path(function, ".cpp").generic_string());
+            active_function_paths.insert(function_source_relative_path(function, ".h").generic_string());
+        }
+        const auto functions_root = root / "functions";
+        if (std::filesystem::exists(functions_root)) {
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(functions_root, error)) {
+                if (error)
+                    break;
+                if (!entry.is_regular_file(error) ||
+                    (entry.path().extension() != ".cpp" && entry.path().extension() != ".h"))
+                    continue;
+                const auto relative = std::filesystem::relative(entry.path(), root, error).generic_string();
+                if (error || active_function_paths.contains(relative))
+                    continue;
+                make_generated_writable(entry.path(), error);
+                if (!error && std::filesystem::remove(entry.path(), error) && !error)
+                    removed_files.emplace_back(relative);
             }
         }
         for (const auto& function : functions_) {
-            const auto directory = root / "functions" / function.key.entity.value();
+            const auto relative_source = function_source_relative_path(function, ".cpp");
+            const auto relative_header = function_source_relative_path(function, ".h");
+            const auto directory = root / relative_source.parent_path();
             std::filesystem::create_directories(directory, error);
-            const auto relative = std::filesystem::path("functions") / function.key.entity.value();
-            const auto source_path = directory / (function.key.entity.value() + ".cpp");
-            const auto header_path = directory / (function.key.entity.value() + ".h");
+            const auto source_path = root / relative_source;
+            const auto header_path = root / relative_header;
             const auto artifact = generated_function_artifact(function);
             write_generated(source_path, artifact.source, error);
             write_generated(header_path, generated_function_header(function, artifact.source), error);
-            files.push_back(
-                object({{"relativePath", (relative / (function.key.entity.value() + ".cpp")).generic_string()},
-                        {"absolutePath", source_path.generic_string()},
-                        {"kind", "function-source"},
-                        {"entityId", function.key.entity.value()},
-                        {"entityName", function.name},
-                        {"language", "cpp"}}));
-            files.push_back(
-                object({{"relativePath", (relative / (function.key.entity.value() + ".h")).generic_string()},
-                        {"absolutePath", header_path.generic_string()},
-                        {"kind", "function-header"},
-                        {"entityId", function.key.entity.value()},
-                        {"entityName", function.name},
-                        {"language", "cpp"}}));
+            files.push_back(object({{"relativePath", relative_source.generic_string()},
+                                    {"absolutePath", source_path.generic_string()},
+                                    {"kind", "function-source"},
+                                    {"entityId", function.key.entity.value()},
+                                    {"entityName", function.name},
+                                    {"language", "cpp"}}));
+            files.push_back(object({{"relativePath", relative_header.generic_string()},
+                                    {"absolutePath", header_path.generic_string()},
+                                    {"kind", "function-header"},
+                                    {"entityId", function.key.entity.value()},
+                                    {"entityName", function.name},
+                                    {"language", "cpp"}}));
         }
         return object({{"rootRelativePath", "ghidra"},
                        {"rootPath", root.generic_string()},
                        {"sourceVersion", static_cast<std::int64_t>(source_version())},
-                       {"removedFiles", std::move(removed_type_files)},
+                       {"removedFiles", std::move(removed_files)},
                        {"files", std::move(files)}});
     }
 
@@ -1461,6 +1541,20 @@ private:
             artifact.source =
                 replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
 
+        // Keep generated translation units self-contained like the mock
+        // backend: the own declaration comes first, followed by stable
+        // headers for every directly called projected function.
+        const auto source_relative_path = function_source_relative_path(function, ".cpp");
+        const auto source_parent = source_relative_path.parent_path();
+        std::string includes = "#include \"" + function_source_name(function) + ".h\"\n";
+        for (const auto* callee : called_functions(function)) {
+            const auto callee_header = function_source_relative_path(*callee, ".h");
+            includes +=
+                "#include \"" + std::filesystem::relative(callee_header, source_parent).generic_string() + "\"\n";
+        }
+        includes.push_back('\n');
+        artifact.source = includes + artifact.source;
+
         std::vector<std::size_t> line_starts{0};
         for (std::size_t index = 0; index < artifact.source.size(); ++index)
             if (artifact.source[index] == '\n')
@@ -1680,13 +1774,21 @@ private:
                                                                std::string_view source) {
         const auto open_brace = source.find('{');
         if (open_brace != std::string::npos) {
-            const auto line_start = source.rfind('\n', open_brace);
-            auto declaration =
-                std::string(source.substr(line_start == std::string::npos ? 0 : line_start + 1,
-                                          open_brace - (line_start == std::string::npos ? 0 : line_start + 1)));
-            while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.back())))
-                declaration.pop_back();
-            return "#pragma once\n\n" + declaration + ";\n";
+            auto line_end = open_brace;
+            while (line_end != 0) {
+                const auto line_start = source.rfind('\n', line_end - 1U);
+                const auto content_start = line_start == std::string::npos ? 0U : line_start + 1U;
+                auto declaration = std::string(source.substr(content_start, line_end - content_start));
+                while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.front())))
+                    declaration.erase(declaration.begin());
+                while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.back())))
+                    declaration.pop_back();
+                if (!declaration.empty())
+                    return "#pragma once\n\n" + declaration + ";\n";
+                if (line_start == std::string::npos)
+                    break;
+                line_end = line_start;
+            }
         }
         return "#pragma once\n\nvoid " + function.name + "();\n";
     }
@@ -1782,7 +1884,8 @@ private:
             }
         }
         for (const auto& function : functions_) {
-            if (path.find(function.key.entity.value()) == std::string::npos)
+            const auto extension = std::filesystem::path(path).extension().string();
+            if (!is_function_document_path(path, function, extension))
                 continue;
             const auto artifact = generated_function_artifact(function);
             if (std::filesystem::path(path).extension() == ".h") {
@@ -2031,7 +2134,7 @@ private:
             }
         }
         for (const auto& function : functions_) {
-            if (path.find(function.key.entity.value()) == std::string::npos)
+            if (!is_function_document_path(path, function, ".cpp") && !is_function_document_path(path, function, ".h"))
                 continue;
             const auto mapped = source_map(object({{"documentPath", path}}));
             for (const auto& entry : mapped.at("entries").array()) {
@@ -2055,7 +2158,7 @@ private:
                            {"range", source_range(0, 0, 0, 0)}});
         }
         for (const auto& function : functions_)
-            if (path.find(function.key.entity.value()) != std::string::npos)
+            if (is_function_document_path(path, function, ".cpp") || is_function_document_path(path, function, ".h"))
                 return object({{"documentPath", path},
                                {"entityType", "function"},
                                {"entityId", function.key.entity.value()},
