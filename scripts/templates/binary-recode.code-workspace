@@ -1,0 +1,19 @@
+{
+	"folders": [
+		{
+			"path": "binary-recode"
+		},
+		{
+			"path": "binary-recode-vscode"
+		}
+	],
+	"settings": {
+		"cmake.sourceDirectory": "${workspaceFolder}/binary-recode",
+		"files.associations": {
+			"*.cppm": "cpp"
+		},
+		"clangd.arguments": [
+			"--experimental-modules-support",
+		]
+	}
+}
