@@ -1,0 +1,110 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+
+rem Create matching backend and frontend worktrees with a shared workspace file.
+
+set "SCRIPT_DIR=%~dp0"
+for %%I in ("%SCRIPT_DIR%..") do set "BACKEND_SOURCE=%%~fI"
+for %%I in ("%SCRIPT_DIR%..\..") do set "WORKSPACE_ROOT=%%~fI"
+
+set "FRONTEND_SOURCE=%WORKSPACE_ROOT%\binary-recode-vscode"
+set "WORKTREES_ROOT=%WORKSPACE_ROOT%\worktrees"
+set "TEMPLATE_PATH=%SCRIPT_DIR%templates\binary-recode.code-workspace"
+
+if not exist "%BACKEND_SOURCE%\.git" (
+    echo ERROR: Backend Git repository was not found at "%BACKEND_SOURCE%".
+    exit /b 1
+)
+if not exist "%FRONTEND_SOURCE%\.git" (
+    echo ERROR: Frontend Git repository was not found at "%FRONTEND_SOURCE%".
+    exit /b 1
+)
+if not exist "%TEMPLATE_PATH%" (
+    echo ERROR: Workspace template was not found at "%TEMPLATE_PATH%".
+    exit /b 1
+)
+
+set "WORKTREE_NAME=%~1"
+if defined WORKTREE_NAME goto validate_name
+
+set /a WORKER_INDEX=1
+:select_default_name
+set "WORKTREE_NAME=worker-%WORKER_INDEX%"
+set "GROUP_DIR=%WORKTREES_ROOT%\%WORKTREE_NAME%"
+if exist "%GROUP_DIR%" (
+    set /a WORKER_INDEX+=1
+    goto select_default_name
+)
+goto validate_name
+
+:validate_name
+if "%~2" neq "" (
+    echo ERROR: Only one worktree name argument is supported.
+    exit /b 2
+)
+
+set "GROUP_DIR=%WORKTREES_ROOT%\%WORKTREE_NAME%"
+if exist "%GROUP_DIR%" (
+    echo ERROR: Worktree group already exists at "%GROUP_DIR%".
+    echo Remediation: choose another name or remove the existing group after reviewing its work.
+    exit /b 1
+)
+
+set "BRANCH_NAME=agent/%WORKTREE_NAME%"
+git -C "%BACKEND_SOURCE%" check-ref-format --branch "%BRANCH_NAME%" >nul 2>&1
+if errorlevel 1 (
+    echo ERROR: "%WORKTREE_NAME%" is not valid for a Git worktree name.
+    echo Remediation: use a name without spaces or Git ref characters such as ~ ^ : ? * [ or backslash.
+    exit /b 2
+)
+
+git -C "%BACKEND_SOURCE%" show-ref --verify --quiet "refs/heads/%BRANCH_NAME%"
+if not errorlevel 1 (
+    echo ERROR: Backend branch "%BRANCH_NAME%" already exists.
+    echo Remediation: choose another worktree name.
+    exit /b 1
+)
+git -C "%FRONTEND_SOURCE%" show-ref --verify --quiet "refs/heads/%BRANCH_NAME%"
+if not errorlevel 1 (
+    echo ERROR: Frontend branch "%BRANCH_NAME%" already exists.
+    echo Remediation: choose another worktree name.
+    exit /b 1
+)
+
+set "BACKEND_WORKTREE=%GROUP_DIR%\binary-recode"
+set "FRONTEND_WORKTREE=%GROUP_DIR%\binary-recode-vscode"
+set "WORKSPACE_FILE=%GROUP_DIR%\binary-recode.code-workspace"
+
+mkdir "%GROUP_DIR%" >nul 2>&1
+if errorlevel 1 (
+    echo ERROR: Could not create worktree group directory "%GROUP_DIR%".
+    exit /b 1
+)
+
+echo Creating backend worktree at "%BACKEND_WORKTREE%"...
+git -C "%BACKEND_SOURCE%" worktree add -b "%BRANCH_NAME%" "%BACKEND_WORKTREE%"
+if errorlevel 1 goto creation_failed
+
+echo Creating frontend worktree at "%FRONTEND_WORKTREE%"...
+git -C "%FRONTEND_SOURCE%" worktree add -b "%BRANCH_NAME%" "%FRONTEND_WORKTREE%"
+if errorlevel 1 goto creation_failed
+
+copy /Y "%TEMPLATE_PATH%" "%WORKSPACE_FILE%" >nul
+if errorlevel 1 goto creation_failed
+
+echo.
+echo Agent worktree is ready: %WORKTREE_NAME%
+echo Open "%WORKSPACE_FILE%" in VS Code.
+echo Backend:  "%BACKEND_WORKTREE%"
+echo Frontend: "%FRONTEND_WORKTREE%"
+exit /b 0
+
+:creation_failed
+echo ERROR: Could not create the complete backend/frontend worktree pair.
+echo Cleaning up the partial worktree and branch.
+git -C "%FRONTEND_SOURCE%" worktree remove --force "%FRONTEND_WORKTREE%" >nul 2>&1
+git -C "%FRONTEND_SOURCE%" branch -D "%BRANCH_NAME%" >nul 2>&1
+git -C "%BACKEND_SOURCE%" worktree remove --force "%BACKEND_WORKTREE%" >nul 2>&1
+git -C "%BACKEND_SOURCE%" branch -D "%BRANCH_NAME%" >nul 2>&1
+rmdir /S /Q "%GROUP_DIR%" >nul 2>&1
+exit /b 1
