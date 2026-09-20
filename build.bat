@@ -2,6 +2,14 @@
 setlocal
 
 set "SCRIPT_DIR=%~dp0"
+set "BUILD_ARGUMENTS=%*"
+
+rem MSVC has a short object-file path limit. Re-enter through a temporary
+rem SUBST drive when this checkout is nested deeply enough to exceed it.
+if not defined RECODE_BUILD_SHORT_PATH call :run_from_short_path
+if errorlevel 1 exit /b 1
+if defined RECODE_BUILD_DELEGATED exit /b %errorlevel%
+if defined RECODE_BUILD_SHORT_PATH set "SCRIPT_DIR=%~dp0"
 
 set "MODE=%~1"
 if not defined MODE set "MODE=all"
@@ -10,7 +18,11 @@ if /I "%MODE%"=="help" goto usage
 if /I "%MODE%"=="/?" goto usage
 if /I "%MODE%"=="-h" goto usage
 
-set "BUILD_DIR=%SCRIPT_DIR%build"
+if defined RECODE_BUILD_DIR (
+    set "BUILD_DIR=%RECODE_BUILD_DIR%"
+) else (
+    set "BUILD_DIR=%SCRIPT_DIR%build"
+)
 set "BUILD_TARGET=recode_app"
 set "TEST_FILTER=^recode_app_smoke$"
 set "RUN_TESTS=1"
@@ -381,7 +393,7 @@ if not exist "%CMAKE_EXE%" set "CMAKE_EXE=cmake"
 if "%AUTO_TTD_TRACE%"=="1" call :ensure_ttd_dependencies
 if errorlevel 1 exit /b 1
 
-"%CMAKE_EXE%" -S "%SCRIPT_DIR%." -B "%SCRIPT_DIR%build" -G "Ninja" ^
+"%CMAKE_EXE%" -S "%SCRIPT_DIR%." -B "%BUILD_DIR%" -G "Ninja" ^
     -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
     -DVCPKG_TARGET_TRIPLET=x64-windows ^
     -DCMAKE_BUILD_TYPE=Debug ^
@@ -414,6 +426,33 @@ echo Build mode: %MODE%
 echo Build directory: "%BUILD_DIR%"
 endlocal
 exit /b 0
+
+:run_from_short_path
+set "BUILD_SCRIPT_PATH=%SCRIPT_DIR%build.bat"
+for /f %%L in ('powershell -NoProfile -Command "$p=[IO.Path]::GetFullPath($env:BUILD_SCRIPT_PATH); $p.Length"') do set "BUILD_SCRIPT_LENGTH=%%L"
+if not defined BUILD_SCRIPT_LENGTH exit /b 0
+if %BUILD_SCRIPT_LENGTH% LEQ 100 exit /b 0
+
+for %%D in (R S T U V W) do if not defined SHORT_BUILD_DRIVE if not exist "%%D:\" set "SHORT_BUILD_DRIVE=%%D"
+if not defined SHORT_BUILD_DRIVE (
+    echo WARNING: No free drive letter was found for shortening the build path.
+    echo          The build will continue with the original path.
+    exit /b 0
+)
+
+subst %SHORT_BUILD_DRIVE%: "%SCRIPT_DIR:~0,-1%"
+if errorlevel 1 (
+    echo ERROR: Failed to create a temporary short build path.
+    exit /b 1
+)
+
+set "RECODE_BUILD_SHORT_PATH=1"
+set "RECODE_BUILD_DIR=%TEMP%\recode-build-%SHORT_BUILD_DRIVE%"
+call "%SHORT_BUILD_DRIVE%:\build.bat" %BUILD_ARGUMENTS%
+set "BUILD_EXIT_CODE=%errorlevel%"
+subst %SHORT_BUILD_DRIVE%: /D
+set "RECODE_BUILD_DELEGATED=1"
+exit /b %BUILD_EXIT_CODE%
 
 :ensure_ttd_dependencies
 set "TTD_DEPENDENCY_ROOT=%SCRIPT_DIR%services\debugger\win_ttd\dependencies"
