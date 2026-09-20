@@ -43,7 +43,7 @@ The project uses environment variables. Keep this table up to date.
 - Never commit secrets, machine-specific paths, or other local environment values to Git.
 - When adding a new environment variable, add it to the table above and document its purpose.
 - The original Ghidra sources are always available through `GHIDRA_SOURCE_DIR` when needed. Agents must use them for tasks such as porting functionality from original Ghidra, comparing an existing port against the original implementation, tracing source behavior, or validating compatibility details.
-- To locate the backend and frontend checkouts, run [`scripts/show_project_paths.bat`](scripts/show_project_paths.bat). The script verifies the sibling `binary-recode.code-workspace` and prints the absolute paths; use the printed frontend path when accessing or modifying the VS Code project.
+- To locate the backend and frontend checkouts, run [`scripts/show_project_paths.bat`](scripts/show_project_paths.bat). The script verifies a sibling `*.code-workspace` file and prints the absolute paths; use the printed frontend path when accessing or modifying the VS Code project.
 - To create an isolated backend/frontend pair for another agent, run [`scripts/create_agent_worktree.bat`](scripts/create_agent_worktree.bat) with an optional name; without a name it selects the next available `worker-N` directory under `../../worktrees`.
 
 ## PyGhidra Script Execution

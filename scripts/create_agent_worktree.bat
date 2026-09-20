@@ -73,7 +73,7 @@ if not errorlevel 1 (
 
 set "BACKEND_WORKTREE=%GROUP_DIR%\binary-recode"
 set "FRONTEND_WORKTREE=%GROUP_DIR%\binary-recode-vscode"
-set "WORKSPACE_FILE=%GROUP_DIR%\binary-recode.code-workspace"
+set "WORKSPACE_FILE=%GROUP_DIR%\%WORKTREE_NAME%.code-workspace"
 
 mkdir "%GROUP_DIR%" >nul 2>&1
 if errorlevel 1 (
