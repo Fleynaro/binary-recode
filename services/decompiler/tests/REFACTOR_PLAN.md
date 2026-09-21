@@ -83,8 +83,9 @@ scenario or semantic expectation will be removed or weakened.
 - [x] Ran `build.bat decompiler`; all 7 registered focused CTest entries passed.
 - [x] `build.bat all` completed successfully from a temporary `R:` subst drive
   to avoid the deep-worktree MSVC object-path limit; all 57 registered CTest
-  entries passed. A direct deep-path invocation still reproduces the unrelated
-  analyzer `C1083` path-length failure.
+  entries passed. `build.bat` now detects the generated analyzer dependency
+  path itself, so the same short-path delegation also works for a direct
+  deep-worktree invocation.
 
 ## Follow-Up Correction
 
