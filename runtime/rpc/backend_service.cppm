@@ -1315,12 +1315,15 @@ private:
             }
             return std::string{id};
         };
-        const auto spelling = [&type_name](const core::DataTypeDescriptor& type) {
-            if (type.kind == core::DataTypeKind::pointer)
-                return type_name(type.element_type) + "*";
-            if (type.kind == core::DataTypeKind::array)
-                return type_name(type.element_type) + "[" + std::to_string(type.element_count) + "]";
-            return type.name;
+        const std::function<std::string(std::string_view)> spelling = [this, &spelling](std::string_view id) {
+            const auto type = facade_ ? facade_->query()->data_type(id) : std::nullopt;
+            if (!type)
+                return std::string{id};
+            if (type->kind == core::DataTypeKind::pointer)
+                return spelling(type->element_type) + "*";
+            if (type->kind == core::DataTypeKind::array)
+                return spelling(type->element_type) + "[" + std::to_string(type->element_count) + "]";
+            return type->name;
         };
         const auto comment = [](std::string value) {
             for (auto& character : value)
@@ -1365,7 +1368,7 @@ private:
                     result += type.name + " {\n";
                     for (const auto& field : type.fields) {
                         const auto referenced = facade_->query()->data_type(field.type_id);
-                        const auto field_type = referenced ? spelling(*referenced) : std::string{"void"};
+                        const auto field_type = referenced ? spelling(field.type_id) : std::string{"void"};
                         result += "    " + field_type + " " + field.name + ";";
                         result += " // offset " + std::to_string(field.offset) + " | " +
                                   (field.comment.empty() ? "No comment" : comment(field.comment));
@@ -1407,10 +1410,14 @@ private:
                     result += ");\n";
                     break;
                 case core::DataTypeKind::pointer:
-                    result += "using " + type.name + " = " + type_name(type.element_type) + "*;\n";
+                    if (const auto target = facade_->query()->data_type(type.element_type);
+                        target && target->kind == core::DataTypeKind::array)
+                        result += "using " + type.name + " = " + type_name(type.element_type) + "*;\n";
+                    else
+                        result += "using " + type.name + " = " + spelling(type.element_type) + "*;\n";
                     break;
                 case core::DataTypeKind::array:
-                    result += "using " + type.name + " = " + type_name(type.element_type) + "[" +
+                    result += "using " + type.name + " = " + spelling(type.element_type) + "[" +
                               std::to_string(type.element_count) + "];\n";
                     break;
                 default:
@@ -1993,6 +2000,16 @@ private:
         const auto path = required_string(params, "documentPath");
         const auto line = params.at("line").integer();
         const auto character = params.at("character").integer();
+        const std::function<std::string(std::string_view)> spelling = [this, &spelling](std::string_view id) {
+            const auto type = facade_ ? facade_->query()->data_type(id) : std::nullopt;
+            if (!type)
+                return std::string{id};
+            if (type->kind == core::DataTypeKind::pointer)
+                return spelling(type->element_type) + "*";
+            if (type->kind == core::DataTypeKind::array)
+                return spelling(type->element_type) + "[" + std::to_string(type->element_count) + "]";
+            return type->name;
+        };
         std::string normalized_path = path;
         std::ranges::replace(normalized_path, '\\', '/');
         if (facade_) {
@@ -2099,7 +2116,7 @@ private:
                                 !result.is_null())
                                 return result;
                             const auto referenced = facade_->query()->data_type(field.type_id);
-                            const auto field_type_name = referenced ? referenced->name : field.type_id;
+                            const auto field_type_name = referenced ? spelling(field.type_id) : field.type_id;
                             const auto type_position = lines[candidate_line].find(field_type_name);
                             if (type_position != std::string::npos)
                                 if (auto result = make_symbol("field", field.id, field.name, "type", candidate_line,
@@ -3132,6 +3149,14 @@ private:
                         throw RpcError{-32001, file_revision.error().message};
                     latest_revision = file_revision->value;
                 }
+            }
+            for (const auto& binding : facade_->query()->data_type_files()) {
+                if (binding.id != previous_file_id || !binding.type_ids.empty())
+                    continue;
+                const auto file_revision = facade_->remove_data_type_file(binding.id);
+                if (!file_revision)
+                    throw RpcError{-32001, file_revision.error().message};
+                latest_revision = file_revision->value;
             }
         }
         return type_mutation_result(id, latest_revision);
