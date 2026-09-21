@@ -428,10 +428,13 @@ endlocal
 exit /b 0
 
 :run_from_short_path
-set "BUILD_SCRIPT_PATH=%SCRIPT_DIR%build.bat"
-for /f %%L in ('powershell -NoProfile -Command "$p=[IO.Path]::GetFullPath($env:BUILD_SCRIPT_PATH); $p.Length"') do set "BUILD_SCRIPT_LENGTH=%%L"
-if not defined BUILD_SCRIPT_LENGTH exit /b 0
-if %BUILD_SCRIPT_LENGTH% LEQ 100 exit /b 0
+rem Probe the longest known MSVC dependency-file path rather than the build
+rem script itself. A checkout can have a short build.bat path while generated
+rem analyzer object/dependency paths still exceed MSVC's practical limit.
+set "OBJECT_PATH_PROBE=%SCRIPT_DIR%services\analyzers\aggressive_instruction_finder\CMakeFiles\analyzer_aggressive_instruction_finder_tests.dir\tests\aggressive_instruction_finder_tests.cppm.obj.ddi"
+for /f %%L in ('powershell -NoProfile -Command "$p=[IO.Path]::GetFullPath($env:OBJECT_PATH_PROBE); $p.Length"') do set "OBJECT_PATH_LENGTH=%%L"
+if not defined OBJECT_PATH_LENGTH exit /b 0
+if %OBJECT_PATH_LENGTH% LEQ 240 exit /b 0
 
 for %%D in (R S T U V W) do if not defined SHORT_BUILD_DRIVE if not exist "%%D:\" set "SHORT_BUILD_DRIVE=%%D"
 if not defined SHORT_BUILD_DRIVE (

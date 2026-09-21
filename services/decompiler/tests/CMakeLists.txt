@@ -4,6 +4,7 @@ add_executable(decompiler_tests)
 target_sources(decompiler_tests
     PUBLIC
         FILE_SET cxx_modules TYPE CXX_MODULES FILES
+            decompiler_test_support.cppm
             decompiler_tests.cppm
             decompiler_datatests.cppm
             native_marshal_tests.cppm

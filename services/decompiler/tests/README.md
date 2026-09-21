@@ -11,6 +11,14 @@ reading Markdown at runtime. The tests feed those bytes through the compiled Sle
 the module-level [`../../sleigh_runtime/specifications/x86-64.sla`](../../sleigh_runtime/specifications/x86-64.sla), then
 run the real native flow, SSA, actions, and C printer.
 
+[`decompiler_test_support.cppm`](decompiler_test_support.cppm) contains the shared test-only
+infrastructure: table/callback metadata providers, deterministic p-code providers, architecture
+and Sleigh-context factories, compact metadata bricks (`MetadataBuilder`, storage/parameter/local
+builders, and type factories), embedded/scripted fixture runners, and semantic result assertions.
+Scenario modules keep fixture bytes, metadata records, expected output, and assertions next to
+the test that owns them. The requested refactoring scope and preservation rules are recorded in
+[`REFACTOR_PLAN.md`](REFACTOR_PLAN.md).
+
 [`native_funcproto_tests.cppm`](native_funcproto_tests.cppm) independently initializes a Toy-like
 native `Architecture`, decodes the three compiler-spec models used by
 [`Ghidra/Features/Decompiler/src/decompile/unittests/testfuncproto.cc`](../../../../Ghidra/Features/Decompiler/src/decompile/unittests/testfuncproto.cc),
