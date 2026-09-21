@@ -9,6 +9,8 @@ import recode.decompiler;
 import sleigh_runtime;
 import std;
 
+import decompiler_test_support;
+
 static_assert(std::is_same_v<recode::decompiler::Storage, recode::core::StorageLocation>);
 static_assert(std::is_same_v<recode::decompiler::PcodeOperation, recode::core::PcodeOp>);
 static_assert(std::is_same_v<recode::decompiler::Instruction, recode::core::DecodedInstruction>);
@@ -16,258 +18,12 @@ static_assert(std::is_same_v<recode::decompiler::PcodeOpcode, recode::core::Pcod
 
 namespace recode::decompiler::tests {
 
-/// Provides one deterministic instruction so the frontend can be tested independently of decoding.
-class SingleInstructionProvider final : public PcodeProvider {
-public:
-    /// Constructs a provider for a single one-byte COPY instruction.
-    SingleInstructionProvider() = default;
-
-    /// Returns the documented COPY operation at address zero and rejects other addresses.
-    [[nodiscard]] std::expected<Instruction, ProviderError> decode(std::uint64_t address) const override {
-        if (address != 0) {
-            return std::unexpected(ProviderError{"SingleInstructionProvider has no instruction at this address"});
-        }
-        Instruction instruction;
-        instruction.address = 0;
-        instruction.length = 1;
-        instruction.mnemonic = "mov";
-        instruction.assembly = "rax, 7";
-        instruction.pcode.push_back(PcodeOperation{
-            std::to_underlying(sleigh_runtime::PcodeOpcode::copy),
-            Storage{"register", 0, 8},
-            {Storage{"const", 7, 8}},
-        });
-        instruction.pcode.push_back(PcodeOperation{
-            std::to_underlying(sleigh_runtime::PcodeOpcode::return_op),
-            std::nullopt,
-            {Storage{"const", 0, 8}},
-        });
-        return instruction;
-    }
-};
-
-/// Provides a one-byte COPY/RETURN sequence using deliberately non-x86 space
-/// and register names. This catches bootstrap code that silently assumes RAX,
-/// RSP, or the conventional `ram` space.
-class GenericInstructionProvider final : public PcodeProvider {
-public:
-    /// Constructs the deterministic generic instruction provider.
-    GenericInstructionProvider() = default;
-
-    /// Returns one instruction at address zero and rejects unmapped addresses.
-    [[nodiscard]] std::expected<Instruction, ProviderError> decode(std::uint64_t address) const override {
-        if (address != 0) {
-            return std::unexpected(ProviderError{"GenericInstructionProvider has no instruction at this address"});
-        }
-        Instruction instruction;
-        instruction.address = address;
-        instruction.length = 1;
-        instruction.mnemonic = "load-immediate";
-        instruction.assembly = "A0, 1";
-        instruction.pcode.push_back(PcodeOperation{std::to_underlying(sleigh_runtime::PcodeOpcode::copy),
-                                                   Storage{"registers", 0, 4},
-                                                   {Storage{"const", 1, 4}}});
-        instruction.pcode.push_back(PcodeOperation{
-            std::to_underlying(sleigh_runtime::PcodeOpcode::return_op), std::nullopt, {Storage{"const", 0, 4}}});
-        return instruction;
-    }
-};
-
-/// Provides LOAD and STORE operations whose memory selector is carried solely
-/// by `memory_space`, as required by the frontend contract.
-class MemoryOperandProvider final : public PcodeProvider {
-public:
-    /// Constructs the memory operand provider.
-    MemoryOperandProvider() = default;
-
-    /// Returns one instruction with address/value operands and no legacy selector.
-    [[nodiscard]] std::expected<Instruction, ProviderError> decode(std::uint64_t address) const override {
-        if (address != 0) {
-            return std::unexpected(ProviderError{"MemoryOperandProvider has no instruction at this address"});
-        }
-        Instruction instruction;
-        instruction.address = address;
-        instruction.length = 1;
-        instruction.pcode.push_back(PcodeOperation{std::to_underlying(sleigh_runtime::PcodeOpcode::load),
-                                                   Storage{"registers", 0, 4},
-                                                   {Storage{"const", 0, 4}},
-                                                   std::optional<std::string>{"data"}});
-        instruction.pcode.push_back(PcodeOperation{std::to_underlying(sleigh_runtime::PcodeOpcode::store),
-                                                   std::nullopt,
-                                                   {Storage{"const", 4, 4}, Storage{"const", 1, 4}},
-                                                   std::optional<std::string>{"data"}});
-        instruction.pcode.push_back(PcodeOperation{
-            std::to_underlying(sleigh_runtime::PcodeOpcode::return_op), std::nullopt, {Storage{"registers", 0, 4}}});
-        return instruction;
-    }
-};
-
-/// Supplies a non-x86 architecture description with no stack register and a
-/// four-byte pointer ABI, exercising provider-derived compiler bootstrap data.
-static ArchitectureDescription generic_architecture() {
-    ArchitectureDescription description;
-    description.name = "generic-provider-32";
-    description.calling_convention = "generic_cc";
-    description.pointer_size = 4;
-    description.code_space = "program";
-    description.data_space = "data";
-    description.spaces = {
-        SpaceDescription{"program", 4, 1, false, 2, 0, true},
-        SpaceDescription{"data", 4, 1, false, 3, 0, true},
-        SpaceDescription{"registers", 4, 1, false, 4, 0, true},
-    };
-    description.registers = {
-        RegisterDescription{"A0", Storage{"registers", 0, 4}},
-        RegisterDescription{"A1", Storage{"registers", 4, 4}},
-    };
-    return description;
-}
-
-/// Rejects an instruction length that would wrap the provider address space.
-class OverflowInstructionProvider final : public PcodeProvider {
-public:
-    /// Constructs the malformed provider used by the overflow contract test.
-    OverflowInstructionProvider() = default;
-
-    /// Returns a two-byte instruction at the maximum-minus-one address.
-    [[nodiscard]] std::expected<Instruction, ProviderError> decode(std::uint64_t address) const override {
-        Instruction instruction;
-        instruction.address = address;
-        instruction.length = 2;
-        return instruction;
-    }
-};
-
-/// Returns a validly addressed instruction containing an out-of-range opcode.
-class InvalidOpcodeProvider final : public PcodeProvider {
-public:
-    /// Constructs the malformed opcode provider.
-    InvalidOpcodeProvider() = default;
-
-    /// Returns one operation whose numeric opcode is reserved as CPUI_MAX.
-    [[nodiscard]] std::expected<Instruction, ProviderError> decode(std::uint64_t address) const override {
-        Instruction instruction;
-        instruction.address = address;
-        instruction.length = 1;
-        instruction.pcode.push_back(PcodeOperation{static_cast<std::uint32_t>(ghidra::CPUI_MAX), std::nullopt, {}});
-        return instruction;
-    }
-};
-
-/// Supplies a union, typedef, signedness, explicit declarations, and a custom
-/// prototype storage layout for one generic function.
-class MetadataTypeProvider final : public TypeProvider {
-public:
-    /// Resolves all metadata types used by the prototype below.
-    [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-        if (name == "int32") {
-            return TypeDescription{"int32", 4, "", TypeKind::signed_integer, true, "", 0, {}};
-        }
-        if (name == "uint32") {
-            return TypeDescription{"uint32", 4, "", TypeKind::unsigned_integer, false, "", 0, {}};
-        }
-        if (name == "Payload") {
-            TypeDescription type;
-            type.name = "Payload";
-            type.size = 8;
-            type.declaration = "union Payload { int32 value; uint32 bits; };";
-            type.kind = TypeKind::union_type;
-            type.fields = {TypeFieldDescription{"value", "int32", 0}, TypeFieldDescription{"bits", "uint32", 0}};
-            return type;
-        }
-        if (name == "PayloadAlias") {
-            TypeDescription type;
-            type.name = "PayloadAlias";
-            type.size = 8;
-            type.declaration = "typedef union Payload PayloadAlias;";
-            type.kind = TypeKind::typedef_type;
-            type.element_type = "Payload";
-            return type;
-        }
-        return std::nullopt;
-    }
-};
-
-/// Supplies the exact convention and custom locations used to verify the
-/// prototype frontend does not fall back to the architecture default model.
-class MetadataPrototypeProvider final : public PrototypeProvider {
-public:
-    /// Returns the metadata-bearing prototype at address zero.
-    [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-        if (address != 0) {
-            return std::nullopt;
-        }
-        PrototypeDescription prototype;
-        prototype.calling_convention = "metadata_cc";
-        prototype.return_type = "PayloadAlias";
-        prototype.return_storage = Storage{"registers", 0, 4};
-        prototype.parameters = {
-            PrototypeParameterDescription{"payload", "Payload", Storage{"registers", 4, 4}},
-        };
-        return prototype;
-    }
-};
-
-/// Preserves a namespace supplied independently of the symbol's short name.
-class NamespacedSymbolProvider final : public SymbolProvider {
-public:
-    /// Returns the namespaced symbol at the generic function entry.
-    [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-        if (address != 0) {
-            return std::nullopt;
-        }
-        return SymbolDescription{address, "run", "module::detail"};
-    }
-};
-
-/// Builds the minimal x86-like provider architecture used by frontend tests.
-static ArchitectureDescription test_architecture() {
-    ArchitectureDescription description;
-    description.name = "test-x86-64";
-    description.calling_convention = "__cdecl";
-    description.spaces = {
-        SpaceDescription{"ram", 8, 1, false, 2, 0, true},
-        SpaceDescription{"register", 8, 1, false, 3, 0, true},
-    };
-    description.registers = {
-        RegisterDescription{"RAX", Storage{"register", 0, 8}},
-        RegisterDescription{"RCX", Storage{"register", 8, 8}},
-        RegisterDescription{"RDX", Storage{"register", 0x10, 8}},
-        RegisterDescription{"RBX", Storage{"register", 0x18, 8}},
-        RegisterDescription{"RSP", Storage{"register", 0x20, 8}},
-        RegisterDescription{"R8", Storage{"register", 0x80, 8}},
-        RegisterDescription{"R9", Storage{"register", 0x88, 8}},
-    };
-    return description;
-}
-
-/// Removes formatting-only spaces at the ends of generated C source lines.
-///
-/// The native printer emits two trailing spaces on some blank lines. Golden
-/// tests compare generated structure and expressions without depending on
-/// that presentation detail.
-static std::string without_trailing_whitespace(std::string value) {
-    std::size_t line_start = 0;
-    while (line_start < value.size()) {
-        const std::size_t newline = value.find('\n', line_start);
-        const std::size_t line_end = newline == std::string::npos ? value.size() : newline;
-        std::size_t trim_end = line_end;
-        while (trim_end > line_start && (value[trim_end - 1] == ' ' || value[trim_end - 1] == '\t')) {
-            --trim_end;
-        }
-        value.erase(trim_end, line_end - trim_end);
-        if (newline == std::string::npos) {
-            break;
-        }
-        line_start = trim_end + 1;
-    }
-    return value;
-}
+using namespace recode::decompiler::test_support;
 
 /// Verifies the entire provider contract and the native engine's raw-flow path.
 TEST(DecompilerFrontend, MaterializesProviderPcodeAndFlow) {
     try {
-        auto provider = std::make_shared<SingleInstructionProvider>();
+        auto provider = single_instruction_provider();
         auto memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0x90});
         Decompiler decompiler(test_architecture(), provider, memory);
 
@@ -289,7 +45,7 @@ TEST(DecompilerFrontend, MaterializesProviderPcodeAndFlow) {
 /// Verifies that malformed provider ranges fail before native analysis starts.
 TEST(DecompilerFrontend, RejectsInstructionOutsideFunctionRange) {
     try {
-        auto provider = std::make_shared<SingleInstructionProvider>();
+        auto provider = single_instruction_provider();
         auto memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0x90});
         Decompiler decompiler(test_architecture(), provider, memory);
 
@@ -305,7 +61,7 @@ TEST(DecompilerFrontend, RejectsInstructionOutsideFunctionRange) {
 /// pointer width, and no stack register can bootstrap the native engine.
 TEST(DecompilerFrontend, BootstrapsProviderArchitectureWithoutX86Names) {
     try {
-        auto provider = std::make_shared<GenericInstructionProvider>();
+        auto provider = generic_instruction_provider();
         auto memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0});
         Decompiler decompiler(generic_architecture(), provider, memory);
 
@@ -326,7 +82,7 @@ TEST(DecompilerFrontend, BootstrapsProviderArchitectureWithoutX86Names) {
 /// target memory space is supplied through the canonical metadata field.
 TEST(DecompilerFrontend, PreservesLoadStoreMemoryOperands) {
     try {
-        auto provider = std::make_shared<MemoryOperandProvider>();
+        auto provider = memory_operand_provider();
         auto memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0, 0, 0, 0, 0, 0, 0, 0});
         Decompiler decompiler(generic_architecture(), provider, memory);
 
@@ -348,11 +104,30 @@ TEST(DecompilerFrontend, PreservesLoadStoreMemoryOperands) {
 TEST(DecompilerFrontend, PreservesMetadataConventionStorageAndNamespace) {
     try {
         ProviderContext context;
-        context.pcode = std::make_shared<GenericInstructionProvider>();
+        context.pcode = generic_instruction_provider();
         context.memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0});
-        context.types = std::make_shared<MetadataTypeProvider>();
-        context.prototypes = std::make_shared<MetadataPrototypeProvider>();
-        context.symbols = std::make_shared<NamespacedSymbolProvider>();
+        TypeDescription payload;
+        payload.name = "Payload";
+        payload.size = 8;
+        payload.declaration = "union Payload { int32 value; uint32 bits; };";
+        payload.kind = TypeKind::union_type;
+        payload.fields = {TypeFieldDescription{"value", "int32", 0}, TypeFieldDescription{"bits", "uint32", 0}};
+        TypeDescription payload_alias;
+        payload_alias.name = "PayloadAlias";
+        payload_alias.size = 8;
+        payload_alias.declaration = "typedef union Payload PayloadAlias;";
+        payload_alias.kind = TypeKind::typedef_type;
+        payload_alias.element_type = "Payload";
+        context.types = std::make_shared<MetadataProvider>(MetadataTables{
+            {}, {integer_type("int32", 4, true), integer_type("uint32", 4, false), payload, payload_alias}, {}, {}});
+        context.prototypes = std::make_shared<MetadataProvider>(MetadataTables{
+            {},
+            {},
+            {{0, make_prototype("metadata_cc", "PayloadAlias", Storage{"registers", 0, 4},
+                                {PrototypeParameterDescription{"payload", "Payload", Storage{"registers", 4, 4}}})}},
+            {}});
+        context.symbols = std::make_shared<MetadataProvider>(
+            MetadataTables{{SymbolDescription{0, "run", "module::detail"}}, {}, {}, {}});
         Decompiler decompiler(generic_architecture(), std::move(context));
 
         const DecompilationResult result = decompiler.decompile(FunctionDescription{"fallback", 0, 1});
@@ -371,7 +146,7 @@ TEST(DecompilerFrontend, PreservesMetadataConventionStorageAndNamespace) {
 /// Verifies that instruction end-address arithmetic is checked before the
 /// native flow builder can wrap back to address zero.
 TEST(DecompilerFrontend, RejectsInstructionAddressOverflow) {
-    auto provider = std::make_shared<OverflowInstructionProvider>();
+    auto provider = overflow_instruction_provider();
     auto memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0});
     Decompiler decompiler(test_architecture(), provider, memory);
 
@@ -383,7 +158,7 @@ TEST(DecompilerFrontend, RejectsInstructionAddressOverflow) {
 /// Verifies that reserved numeric opcode values are rejected before casting to
 /// the native OpCode enum.
 TEST(DecompilerFrontend, RejectsInvalidPcodeOpcode) {
-    auto provider = std::make_shared<InvalidOpcodeProvider>();
+    auto provider = invalid_opcode_provider();
     auto memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0});
     Decompiler decompiler(test_architecture(), provider, memory);
 
@@ -393,86 +168,6 @@ TEST(DecompilerFrontend, RejectsInvalidPcodeOpcode) {
 /// Runs Example 1 from machine bytes through Sleigh, native p-code flow, SSA,
 /// type recovery, control-flow actions, and the real C printer.
 TEST(DecompilerExamples, Example1StringLengthWorkerWEndToEnd) {
-    /// Supplies the externally known name for the function entry.
-    class TestSymbolProvider final : public SymbolProvider {
-    public:
-        /// Returns the documented function symbol at the test image entry.
-        [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-            if (address != 0x1000) {
-                return std::nullopt;
-            }
-            return SymbolDescription{address, "StringLengthWorkerW", ""};
-        }
-    };
-
-    /// Supplies the primitive and pointer types.
-    class TestTypeProvider final : public TypeProvider {
-    public:
-        /// Resolves the requested Example 1 type without embedding it in the engine.
-        [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-            TypeDescription type;
-            type.name = std::string(name);
-            if (name == "wchar_t") {
-                type.size = 2;
-                type.kind = TypeKind::unicode_character;
-            } else if (name == "wchar_t *" || name == "__uint64 *") {
-                type.size = 8;
-                type.kind = TypeKind::pointer;
-                type.element_type = name == "wchar_t *" ? "wchar_t" : "__uint64";
-            } else if (name == "__uint64") {
-                type.size = 8;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "long") {
-                type.size = 4;
-                type.kind = TypeKind::signed_integer;
-            } else if (name == "int") {
-                type.size = 4;
-                type.kind = TypeKind::signed_integer;
-            } else {
-                return std::nullopt;
-            }
-            return type;
-        }
-    };
-
-    /// Supplies the typed ABI storage for the parameters and result.
-    class TestPrototypeProvider final : public PrototypeProvider {
-    public:
-        /// Returns the documented x86-64 register prototype at the function entry.
-        [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-            if (address != 0x1000) {
-                return std::nullopt;
-            }
-            PrototypeDescription prototype;
-            prototype.calling_convention = "__cdecl";
-            prototype.return_type = "long";
-            prototype.return_storage = Storage{"register", 0, 4};
-            prototype.parameters = {
-                PrototypeParameterDescription{"param_1", "wchar_t *", Storage{"register", 8, 8}},
-                PrototypeParameterDescription{"param_2", "__uint64", Storage{"register", 0x10, 8}},
-                PrototypeParameterDescription{"param_3", "__uint64 *", Storage{"register", 0x80, 8}},
-            };
-            return prototype;
-        }
-    };
-
-    /// Supplies the documented stack-local names and types.
-    class TestVariableProvider final : public VariableProvider {
-    public:
-        /// Returns typed locals at their stack-frame storage locations.
-        [[nodiscard]] std::vector<VariableDescription> variables_at(std::uint64_t address) const override {
-            if (address != 0x1000) {
-                return {};
-            }
-            return {
-                VariableDescription{"local_res8", "wchar_t *", Storage{"stack", 8, 8}},
-                VariableDescription{"local_res10", "__uint64", Storage{"stack", 0x10, 8}},
-                VariableDescription{"local_10", "int", Storage{"stack", static_cast<std::uint64_t>(-0x10), 4}},
-                VariableDescription{"local_res18", "__uint64", Storage{"stack", static_cast<std::uint64_t>(-0x18), 8}},
-            };
-        }
-    };
-
     // The bytes below are the complete contiguous function from Example 1.
     // Each group is one x86-64 instruction from the listing: the first three
     // save RCX/RDX/R8, SUB reserves the stack frame, and the following groups
@@ -563,10 +258,26 @@ long __cdecl StringLengthWorkerW(wchar_t * param_1,__uint64 param_2,__uint64 * p
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
-    providers.symbols = std::make_shared<TestSymbolProvider>();
-    providers.types = std::make_shared<TestTypeProvider>();
-    providers.prototypes = std::make_shared<TestPrototypeProvider>();
-    providers.variables = std::make_shared<TestVariableProvider>();
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .symbol(0x1000, "StringLengthWorkerW")
+            .type(legacy_type("wchar_t", 2, TypeKind::unicode_character))
+            .type(legacy_type("wchar_t *", 8, TypeKind::pointer, "wchar_t"))
+            .type(legacy_type("__uint64 *", 8, TypeKind::pointer, "__uint64"))
+            .type(legacy_type("__uint64", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("long", 4, TypeKind::signed_integer))
+            .type(legacy_type("int", 4, TypeKind::signed_integer))
+            .prototype(0x1000, make_prototype("__cdecl", "long", storage("register", 0, 4),
+                                              {parameter("param_1", "wchar_t *", storage("register", 8, 8)),
+                                               parameter("param_2", "__uint64", storage("register", 0x10, 8)),
+                                               parameter("param_3", "__uint64 *", storage("register", 0x80, 8))}))
+            .locals(0x1000,
+                    {variable("local_res8", "wchar_t *", storage("stack", 8, 8)),
+                     variable("local_res10", "__uint64", storage("stack", 0x10, 8)),
+                     variable("local_10", "int", storage("stack", static_cast<std::uint64_t>(-0x10), 4)),
+                     variable("local_res18", "__uint64", storage("stack", static_cast<std::uint64_t>(-0x18), 8))})
+            .build();
+    install_metadata(providers, metadata);
     Decompiler decompiler(test_architecture(), std::move(providers));
     const DecompilationResult result =
         decompiler.decompile(FunctionDescription{"StringLengthWorkerW", 0x1000, 0x1000 + function_bytes.size()});
@@ -586,94 +297,6 @@ long __cdecl StringLengthWorkerW(wchar_t * param_1,__uint64 param_2,__uint64 * p
 /// Runs the Visual Studio `bsearch` example through the real decoder and
 /// decompiler, including provider-backed `__doserrno` and callback metadata.
 TEST(DecompilerExamples, Example2BsearchEndToEnd) {
-    /// Supplies Example 2 symbols and remembers child addresses discovered from CALL p-code.
-    class TestProviders final : public SymbolProvider,
-                                public TypeProvider,
-                                public PrototypeProvider,
-                                public VariableProvider {
-    public:
-        /// Resolves the root and discovered external function symbols.
-        [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-            if (address == 0x14170ca74) {
-                return SymbolDescription{address, "bsearch", ""};
-            }
-            if (address != 0) {
-                if (children_.empty()) {
-                    children_[address] = "__doserrno";
-                } else if (children_.find(address) == children_.end()) {
-                    children_[address] = "FUN_141715f74";
-                }
-                return SymbolDescription{address, children_[address], ""};
-            }
-            return std::nullopt;
-        }
-
-        /// Resolves the primitive and callback pointer types used by bsearch.
-        [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-            TypeDescription type;
-            type.name = std::string(name);
-            if (name == "void") {
-                type.size = 1;
-                type.kind = TypeKind::void_type;
-            } else if (name == "int") {
-                type.size = 4;
-                type.kind = TypeKind::signed_integer;
-            } else if (name == "size_t" || name == "ulonglong" || name == "ulong") {
-                type.size = 8;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "void *" || name == "ulong *" || name == "_PtFuncCompare *") {
-                type.size = 8;
-                type.kind = TypeKind::pointer;
-                type.element_type = name == "void *" ? "void" : (name == "ulong *" ? "ulong" : "void");
-            } else {
-                return std::nullopt;
-            }
-            return type;
-        }
-
-        /// Supplies bsearch, __doserrno, and the library helper prototypes.
-        [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-            PrototypeDescription prototype;
-            if (address == 0x14170ca74) {
-                prototype.calling_convention = "__cdecl";
-                prototype.return_type = "void *";
-                prototype.return_storage = Storage{"register", 0, 8};
-                prototype.parameters = {
-                    PrototypeParameterDescription{"_Key", "void *", Storage{"register", 8, 8}},
-                    PrototypeParameterDescription{"_Base", "void *", Storage{"register", 0x10, 8}},
-                    PrototypeParameterDescription{"_NumOfElements", "size_t", Storage{"register", 0x80, 8}},
-                    PrototypeParameterDescription{"_SizeOfElements", "size_t", Storage{"register", 0x88, 8}},
-                    PrototypeParameterDescription{"_PtFuncCompare", "_PtFuncCompare *", Storage{"stack", 0x60, 8}},
-                };
-                return prototype;
-            }
-            const auto child = children_.find(address);
-            if (child != children_.end() && child->second == "__doserrno") {
-                prototype.return_type = "ulong *";
-                prototype.return_storage = Storage{"register", 0, 8};
-                return prototype;
-            }
-            prototype.return_type = "void";
-            return prototype;
-        }
-
-        /// Supplies the four saved register locals from the x64 prologue.
-        [[nodiscard]] std::vector<VariableDescription> variables_at(std::uint64_t address) const override {
-            if (address != 0x14170ca74) {
-                return {};
-            }
-            return {
-                VariableDescription{"local_res8", "undefined8", Storage{"stack", 8, 8}},
-                VariableDescription{"local_res10", "undefined8", Storage{"stack", 0x10, 8}},
-                VariableDescription{"local_res18", "undefined8", Storage{"stack", 0x18, 8}},
-                VariableDescription{"local_res20", "undefined8", Storage{"stack", 0x20, 8}},
-            };
-        }
-
-    private:
-        mutable std::map<std::uint64_t, std::string> children_;
-    };
-
     // The following groups are the complete Example 2 instruction listing.
     const std::vector<std::uint8_t> function_bytes{
         0x48, 0x8b, 0xc4,                   // MOV RAX, RSP.
@@ -762,11 +385,49 @@ TEST(DecompilerExamples, Example2BsearchEndToEnd) {
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
-    auto metadata = std::make_shared<TestProviders>();
-    providers.symbols = metadata;
-    providers.types = metadata;
-    providers.prototypes = metadata;
-    providers.variables = metadata;
+    auto children = std::make_shared<std::map<std::uint64_t, std::string>>();
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .on_symbol([children](std::uint64_t address) -> std::optional<SymbolDescription> {
+                if (address == 0x14170ca74)
+                    return SymbolDescription{address, "bsearch", ""};
+                if (address == 0)
+                    return std::nullopt;
+                if (children->empty())
+                    (*children)[address] = "__doserrno";
+                else if (!children->contains(address))
+                    (*children)[address] = "FUN_141715f74";
+                return SymbolDescription{address, children->at(address), ""};
+            })
+            .type(legacy_type("void", 1, TypeKind::void_type))
+            .type(legacy_type("int", 4, TypeKind::signed_integer))
+            .type(legacy_type("size_t", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("ulonglong", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("ulong", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("void *", 8, TypeKind::pointer, "void"))
+            .type(legacy_type("ulong *", 8, TypeKind::pointer, "ulong"))
+            .type(legacy_type("_PtFuncCompare *", 8, TypeKind::pointer, "void"))
+            .on_prototype([children](std::uint64_t address) -> std::optional<PrototypeDescription> {
+                if (address == 0x14170ca74)
+                    return make_prototype("__cdecl", "void *", storage("register", 0, 8),
+                                          {parameter("_Key", "void *", storage("register", 8, 8)),
+                                           parameter("_Base", "void *", storage("register", 0x10, 8)),
+                                           parameter("_NumOfElements", "size_t", storage("register", 0x80, 8)),
+                                           parameter("_SizeOfElements", "size_t", storage("register", 0x88, 8)),
+                                           parameter("_PtFuncCompare", "_PtFuncCompare *", storage("stack", 0x60, 8))});
+                const auto child = children->find(address);
+                if (child != children->end() && child->second == "__doserrno")
+                    return make_prototype("default", "ulong *", storage("register", 0, 8), {});
+                if (child != children->end())
+                    return make_prototype("default", "void", std::nullopt, {});
+                return std::nullopt;
+            })
+            .locals(0x14170ca74, {variable("local_res8", "undefined8", storage("stack", 8, 8)),
+                                  variable("local_res10", "undefined8", storage("stack", 0x10, 8)),
+                                  variable("local_res18", "undefined8", storage("stack", 0x18, 8)),
+                                  variable("local_res20", "undefined8", storage("stack", 0x20, 8))})
+            .build();
+    install_metadata(providers, metadata);
     Decompiler decompiler(std::move(architecture), std::move(providers));
     const DecompilationResult result =
         decompiler.decompile(FunctionDescription{"bsearch", 0x14170ca74, 0x14170ca74 + function_bytes.size()});
@@ -848,115 +509,6 @@ bsearch(void * _Key,void * _Base,size_t _NumOfElements,size_t _SizeOfElements,
 /// Runs Example 3 through the complete native pipeline, including typed child
 /// calls to the two helpers and the external `rand()` function.
 TEST(DecompilerExamples, Example3TypedChildCallEndToEnd) {
-    /// Supplies symbols for the root function and every direct child call.
-    class TestSymbolProvider final : public SymbolProvider {
-    public:
-        /// Resolves the known Example 3 symbols by their machine-code address.
-        [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-            if (address == 0x140333210) {
-                return SymbolDescription{address, "FUN_140333210", ""};
-            }
-            if (address == 0x14032b6f4) {
-                return SymbolDescription{address, "FUN_14032b6f4", ""};
-            }
-            if (address == 0x14032b5e0) {
-                return SymbolDescription{address, "FUN_14032b5e0", ""};
-            }
-            if (address == 0x141705a10) {
-                return SymbolDescription{address, "rand", ""};
-            }
-            return std::nullopt;
-        }
-    };
-
-    /// Supplies the primitive, floating-point, and saved-register types.
-    class TestTypeProvider final : public TypeProvider {
-    public:
-        /// Resolves the type names used by Example 3's prototype and locals.
-        [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-            TypeDescription type;
-            type.name = std::string(name);
-            if (name == "undefined1") {
-                type.size = 1;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "undefined8") {
-                type.size = 8;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "undefined1[16]") {
-                type.size = 16;
-                type.kind = TypeKind::array;
-                type.element_type = "undefined1";
-                type.element_count = 16;
-            } else if (name == "int") {
-                type.size = 4;
-                type.kind = TypeKind::signed_integer;
-            } else if (name == "uint") {
-                type.size = 4;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "float") {
-                type.size = 4;
-                type.kind = TypeKind::floating_point;
-            } else {
-                return std::nullopt;
-            }
-            return type;
-        }
-    };
-
-    /// Supplies root, helper, and rand prototypes so call return values are typed.
-    class TestPrototypeProvider final : public PrototypeProvider {
-    public:
-        /// Returns the ABI storage and return type for a known Example 3 function.
-        [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-            PrototypeDescription prototype;
-            if (address == 0x140333210) {
-                prototype.calling_convention = "__fastcall";
-                prototype.return_type = "int";
-                prototype.return_storage = Storage{"register", 0, 4};
-                prototype.parameters = {
-                    PrototypeParameterDescription{"param_1", "undefined8", Storage{"register", 8, 8}},
-                    PrototypeParameterDescription{"param_2", "int", Storage{"register", 0x10, 4}},
-                };
-                return prototype;
-            }
-            if (address == 0x14032b6f4) {
-                prototype.return_type = "void";
-                return prototype;
-            }
-            if (address == 0x14032b5e0) {
-                prototype.return_type = "void";
-                prototype.parameters = {
-                    PrototypeParameterDescription{"param_1", "undefined8", Storage{"register", 8, 8}},
-                };
-                return prototype;
-            }
-            if (address == 0x141705a10) {
-                prototype.return_type = "int";
-                prototype.return_storage = Storage{"register", 0, 4};
-                return prototype;
-            }
-            return std::nullopt;
-        }
-    };
-
-    /// Supplies the saved nonvolatile register locals from Example 3.
-    class TestVariableProvider final : public VariableProvider {
-    public:
-        /// Returns stack locals with the documented storage and types.
-        [[nodiscard]] std::vector<VariableDescription> variables_at(std::uint64_t address) const override {
-            if (address != 0x140333210) {
-                return {};
-            }
-            return {
-                VariableDescription{"local_res8", "undefined8", Storage{"stack", 8, 8}},
-                VariableDescription{"local_18", "undefined1[16]",
-                                    Storage{"stack", static_cast<std::uint64_t>(-0x18), 16}},
-                VariableDescription{"local_28", "undefined1[16]",
-                                    Storage{"stack", static_cast<std::uint64_t>(-0x28), 16}},
-            };
-        }
-    };
-
     // These bytes are the complete contiguous function from Example 3.
     // The prologue saves RBX/RDI and reserves 0x40 bytes; MOVAPS saves XMM6
     // and XMM7; the first two CALL instructions target the supplied helper
@@ -1011,10 +563,31 @@ TEST(DecompilerExamples, Example3TypedChildCallEndToEnd) {
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
-    providers.symbols = std::make_shared<TestSymbolProvider>();
-    providers.types = std::make_shared<TestTypeProvider>();
-    providers.prototypes = std::make_shared<TestPrototypeProvider>();
-    providers.variables = std::make_shared<TestVariableProvider>();
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .symbol(0x140333210, "FUN_140333210")
+            .symbol(0x14032b6f4, "FUN_14032b6f4")
+            .symbol(0x14032b5e0, "FUN_14032b5e0")
+            .symbol(0x141705a10, "rand")
+            .type(legacy_type("undefined1", 1, TypeKind::unsigned_integer))
+            .type(legacy_type("undefined8", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("undefined1[16]", 16, TypeKind::array, "undefined1", 16))
+            .type(legacy_type("int", 4, TypeKind::signed_integer))
+            .type(legacy_type("uint", 4, TypeKind::unsigned_integer))
+            .type(legacy_type("float", 4, TypeKind::floating_point))
+            .prototype(0x140333210, make_prototype("__fastcall", "int", storage("register", 0, 4),
+                                                   {parameter("param_1", "undefined8", storage("register", 8, 8)),
+                                                    parameter("param_2", "int", storage("register", 0x10, 4))}))
+            .prototype(0x14032b6f4, make_prototype("default", "void", std::nullopt, {}))
+            .prototype(0x14032b5e0, make_prototype("default", "void", std::nullopt,
+                                                   {parameter("param_1", "undefined8", storage("register", 8, 8))}))
+            .prototype(0x141705a10, make_prototype("default", "int", storage("register", 0, 4), {}))
+            .locals(0x140333210,
+                    {variable("local_res8", "undefined8", storage("stack", 8, 8)),
+                     variable("local_18", "undefined1[16]", storage("stack", static_cast<std::uint64_t>(-0x18), 16)),
+                     variable("local_28", "undefined1[16]", storage("stack", static_cast<std::uint64_t>(-0x28), 16))})
+            .build();
+    install_metadata(providers, metadata);
     Decompiler decompiler(std::move(architecture), std::move(providers));
     const DecompilationResult result =
         decompiler.decompile(FunctionDescription{"FUN_140333210", 0x140333210, 0x140333210 + function_bytes.size()});
@@ -1048,66 +621,8 @@ int __fastcall FUN_140333210(undefined8 param_1,int param_2)
 
 /// Exercises the iterator loop and indirect callback call from Example 4.
 TEST(DecompilerExamples, Example4VectorConstructorIteratorEndToEnd) {
-    /// Supplies the typed iterator prototype and callback symbol metadata.
-    class TestProviders final : public SymbolProvider,
-                                public TypeProvider,
-                                public PrototypeProvider,
-                                public VariableProvider {
-    public:
-        /// Names the root function.
-        [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-            if (address == 0x140001500)
-                return SymbolDescription{address, "vector_constructor_iterator", ""};
-            return std::nullopt;
-        }
-        /// Supplies primitive and callback pointer types.
-        [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-            TypeDescription type;
-            type.name = std::string(name);
-            if (name == "void") {
-                type.size = 1;
-                type.kind = TypeKind::void_type;
-            } else if (name == "int") {
-                type.size = 4;
-                type.kind = TypeKind::signed_integer;
-            } else if (name == "__uint64") {
-                type.size = 8;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "void *" || name == "_func_void_ptr_void_ptr *") {
-                type.size = 8;
-                type.kind = TypeKind::pointer;
-                type.element_type = "void";
-            } else
-                return std::nullopt;
-            return type;
-        }
-        /// Supplies the four documented iterator parameters.
-        [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-            if (address != 0x140001500)
-                return std::nullopt;
-            PrototypeDescription prototype;
-            prototype.calling_convention = "__cdecl";
-            prototype.return_type = "void";
-            prototype.parameters = {
-                PrototypeParameterDescription{"param_1", "void *", Storage{"register", 8, 8}},
-                PrototypeParameterDescription{"param_2", "__uint64", Storage{"register", 0x10, 8}},
-                PrototypeParameterDescription{"param_3", "int", Storage{"register", 0x80, 4}},
-                PrototypeParameterDescription{"param_4", "_func_void_ptr_void_ptr *", Storage{"register", 0x88, 8}},
-            };
-            return prototype;
-        }
-        /// Supplies the saved register locals.
-        [[nodiscard]] std::vector<VariableDescription> variables_at(std::uint64_t address) const override {
-            if (address != 0x140001500)
-                return {};
-            return {
-                VariableDescription{"local_res8", "undefined8", Storage{"stack", 8, 8}},
-                VariableDescription{"local_res10", "undefined8", Storage{"stack", 0x10, 8}},
-                VariableDescription{"local_res18", "undefined8", Storage{"stack", 0x18, 8}},
-            };
-        }
-    };
-    // The following groups are the complete Example 4 instruction listing.
+    // Shared metadata bricks keep the provider declaration compact while the following groups remain the complete
+    // Example 4 instruction listing.
     const std::vector<std::uint8_t> function_bytes{
         0x48, 0x89, 0x5c, 0x24, 0x08, // MOV [RSP+local_res8], RBX: save RBX.
         0x48, 0x89, 0x6c, 0x24, 0x10, // MOV [RSP+local_res10], RBP: save RBP.
@@ -1141,11 +656,25 @@ TEST(DecompilerExamples, Example4VectorConstructorIteratorEndToEnd) {
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
-    auto metadata = std::make_shared<TestProviders>();
-    providers.symbols = metadata;
-    providers.types = metadata;
-    providers.prototypes = metadata;
-    providers.variables = metadata;
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .symbol(0x140001500, "vector_constructor_iterator")
+            .type(legacy_type("void", 1, TypeKind::void_type))
+            .type(legacy_type("int", 4, TypeKind::signed_integer))
+            .type(legacy_type("__uint64", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("void *", 8, TypeKind::pointer, "void"))
+            .type(legacy_type("_func_void_ptr_void_ptr *", 8, TypeKind::pointer, "void"))
+            .prototype(0x140001500, make_prototype("__cdecl", "void", std::nullopt,
+                                                   {parameter("param_1", "void *", storage("register", 8, 8)),
+                                                    parameter("param_2", "__uint64", storage("register", 0x10, 8)),
+                                                    parameter("param_3", "int", storage("register", 0x80, 4)),
+                                                    parameter("param_4", "_func_void_ptr_void_ptr *",
+                                                              storage("register", 0x88, 8))}))
+            .locals(0x140001500, {variable("local_res8", "undefined8", storage("stack", 8, 8)),
+                                  variable("local_res10", "undefined8", storage("stack", 0x10, 8)),
+                                  variable("local_res18", "undefined8", storage("stack", 0x18, 8))})
+            .build();
+    install_metadata(providers, metadata);
     Decompiler decompiler(std::move(architecture), std::move(providers));
     const DecompilationResult result = decompiler.decompile(
         FunctionDescription{"vector_constructor_iterator", 0x140001500, 0x140001500 + function_bytes.size()});
@@ -1174,69 +703,7 @@ vector_constructor_iterator
 
 /// Exercises the bounded slot append and typed allocation call from Example 5.
 TEST(DecompilerExamples, Example5SlotAppendEndToEnd) {
-    /// Supplies the function, allocator child, primitive types, and prototype.
-    class TestProviders final : public SymbolProvider,
-                                public TypeProvider,
-                                public PrototypeProvider,
-                                public VariableProvider {
-    public:
-        /// Names the root and dynamically discovered allocator child.
-        [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-            if (address == 0x141501684)
-                return SymbolDescription{address, "FUN_141501684", ""};
-            if (address != 0)
-                return SymbolDescription{address, "FUN_140001044", ""};
-            return std::nullopt;
-        }
-        /// Supplies integer and pointer types used by the table update.
-        [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-            TypeDescription type;
-            type.name = std::string(name);
-            if (name == "void") {
-                type.size = 1;
-                type.kind = TypeKind::void_type;
-            } else if (name == "int") {
-                type.size = 4;
-                type.kind = TypeKind::signed_integer;
-            } else if (name == "longlong" || name == "ulonglong" || name == "undefined8") {
-                type.size = 8;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "longlong *" || name == "undefined8 *" || name == "void *") {
-                type.size = 8;
-                type.kind = TypeKind::pointer;
-                type.element_type = "undefined8";
-            } else
-                return std::nullopt;
-            return type;
-        }
-        /// Supplies the root ABI and allocator return prototype.
-        [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-            PrototypeDescription prototype;
-            if (address == 0x141501684) {
-                prototype.return_type = "void";
-                prototype.parameters = {
-                    PrototypeParameterDescription{"param_1", "longlong", Storage{"register", 8, 8}},
-                    PrototypeParameterDescription{"param_2", "ulonglong", Storage{"register", 0x10, 8}},
-                    PrototypeParameterDescription{"param_3", "undefined8", Storage{"register", 0x80, 8}},
-                };
-                return prototype;
-            }
-            if (address != 0) {
-                prototype.return_type = "void *";
-                prototype.return_storage = Storage{"register", 0, 8};
-                return prototype;
-            }
-            return std::nullopt;
-        }
-        /// Supplies saved-register locals for the bounded slot function.
-        [[nodiscard]] std::vector<VariableDescription> variables_at(std::uint64_t address) const override {
-            if (address != 0x141501684)
-                return {};
-            return {VariableDescription{"local_res8", "undefined8", Storage{"stack", 8, 8}},
-                    VariableDescription{"local_res10", "undefined8", Storage{"stack", 0x10, 8}},
-                    VariableDescription{"local_res18", "undefined8", Storage{"stack", 0x18, 8}}};
-        }
-    };
+    // Shared metadata bricks keep this scenario's provider declaration beside its machine bytes.
     // The following groups are the complete Example 5 instruction listing.
     const std::vector<std::uint8_t> function_bytes{
         0x48, 0x89, 0x5c, 0x24, 0x08, // MOV [RSP+local_res8], RBX: save RBX.
@@ -1280,11 +747,38 @@ TEST(DecompilerExamples, Example5SlotAppendEndToEnd) {
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
-    auto metadata = std::make_shared<TestProviders>();
-    providers.symbols = metadata;
-    providers.types = metadata;
-    providers.prototypes = metadata;
-    providers.variables = metadata;
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .on_symbol([](std::uint64_t address) -> std::optional<SymbolDescription> {
+                if (address == 0x141501684)
+                    return SymbolDescription{address, "FUN_141501684", ""};
+                if (address != 0)
+                    return SymbolDescription{address, "FUN_140001044", ""};
+                return std::nullopt;
+            })
+            .type(legacy_type("void", 1, TypeKind::void_type))
+            .type(legacy_type("int", 4, TypeKind::signed_integer))
+            .type(legacy_type("longlong", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("ulonglong", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("undefined8", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("longlong *", 8, TypeKind::pointer, "undefined8"))
+            .type(legacy_type("undefined8 *", 8, TypeKind::pointer, "undefined8"))
+            .type(legacy_type("void *", 8, TypeKind::pointer, "undefined8"))
+            .on_prototype([](std::uint64_t address) -> std::optional<PrototypeDescription> {
+                if (address == 0x141501684)
+                    return make_prototype("default", "void", std::nullopt,
+                                          {parameter("param_1", "longlong", storage("register", 8, 8)),
+                                           parameter("param_2", "ulonglong", storage("register", 0x10, 8)),
+                                           parameter("param_3", "undefined8", storage("register", 0x80, 8))});
+                if (address != 0)
+                    return make_prototype("default", "void *", storage("register", 0, 8), {});
+                return std::nullopt;
+            })
+            .locals(0x141501684, {variable("local_res8", "undefined8", storage("stack", 8, 8)),
+                                  variable("local_res10", "undefined8", storage("stack", 0x10, 8)),
+                                  variable("local_res18", "undefined8", storage("stack", 0x18, 8))})
+            .build();
+    install_metadata(providers, metadata);
     Decompiler decompiler(std::move(architecture), std::move(providers));
     const DecompilationResult result =
         decompiler.decompile(FunctionDescription{"FUN_141501684", 0x141501684, 0x141501684 + function_bytes.size()});
@@ -1320,163 +814,7 @@ void __cdecl FUN_141501684(longlong param_1,ulonglong param_2,undefined8 param_3
 /// Runs the MetricSpentOnBankInterest constructor/destructor example through
 /// the complete native pipeline and locks the current native C-printer output.
 TEST(DecompilerExamples, Example6MetricSpentOnBankInterestEndToEnd) {
-    /// Supplies symbols, types, prototypes, and stack-local metadata from Example 6.
-    class TestProviders final : public SymbolProvider,
-                                public TypeProvider,
-                                public PrototypeProvider,
-                                public VariableProvider {
-    public:
-        /// Names the root function and every direct call target in the listing.
-        [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-            if (address == 0x140a6d118) {
-                return SymbolDescription{
-                    address, "MetricSpentOnBankInterest::MetricSpentOnBankInterest_Constructor_or_Destructor", ""};
-            }
-            if (address == 0x14132745c) {
-                return SymbolDescription{address, "FUN_14132745c", ""};
-            }
-            if (address == 0x14015dcec) {
-                return SymbolDescription{address, "FUN_14015dcec", ""};
-            }
-            if (address == 0x14015dd88) {
-                return SymbolDescription{address, "FUN_14015dd88", ""};
-            }
-            if (address == 0x140a6c838) {
-                return SymbolDescription{address, "rage::fwEvent::~fwEvent", ""};
-            }
-            if (address == 0x1413290b8) {
-                return SymbolDescription{address, "FUN_1413290b8", ""};
-            }
-            return std::nullopt;
-        }
-
-        /// Resolves the primitive, pointer, and temporary array types used by Example 6.
-        [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-            TypeDescription type;
-            type.name = std::string(name);
-            if (name == "void") {
-                type.size = 1;
-                type.kind = TypeKind::void_type;
-            } else if (name == "int") {
-                type.size = 4;
-                type.kind = TypeKind::signed_integer;
-            } else if (name == "undefined") {
-                type.size = 1;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "undefined1") {
-                type.size = 1;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "undefined4") {
-                type.size = 4;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "undefined8") {
-                type.size = 8;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "undefined4[2]") {
-                type.size = 8;
-                type.kind = TypeKind::array;
-                type.element_type = "undefined4";
-                type.element_count = 2;
-            } else if (name == "undefined1[56]") {
-                type.size = 56;
-                type.kind = TypeKind::array;
-                type.element_type = "undefined1";
-                type.element_count = 56;
-            } else if (name == "undefined1[48]") {
-                type.size = 48;
-                type.kind = TypeKind::array;
-                type.element_type = "undefined1";
-                type.element_count = 48;
-            } else if (name == "MetricSpentOnBankInterest_vftable *[3]") {
-                type.size = 24;
-                type.kind = TypeKind::array;
-                type.element_type = "MetricSpentOnBankInterest_vftable *";
-                type.element_count = 3;
-            } else if (name == "MetricSpentOnBankInterest_vftable *") {
-                type.size = 8;
-                type.kind = TypeKind::pointer;
-                type.element_type = "MetricSpentOnBankInterest_vftable";
-            } else if (name == "fwEvent *") {
-                type.size = 8;
-                type.kind = TypeKind::pointer;
-                type.element_type = "fwEvent";
-            } else {
-                return std::nullopt;
-            }
-            return type;
-        }
-
-        /// Supplies the root fastcall prototype and the typed direct-call signatures.
-        [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-            PrototypeDescription prototype;
-            if (address == 0x140a6d118) {
-                prototype.calling_convention = "__fastcall";
-                prototype.return_type = "void";
-                prototype.parameters = {
-                    PrototypeParameterDescription{"param_1", "int", Storage{"register", 8, 4}},
-                    PrototypeParameterDescription{"param_2", "undefined1", Storage{"register", 0x10, 1}},
-                    PrototypeParameterDescription{"param_3", "undefined1", Storage{"register", 0x80, 1}},
-                };
-                return prototype;
-            }
-            if (address == 0x14132745c) {
-                prototype.return_type = "void";
-                prototype.parameters = {
-                    PrototypeParameterDescription{"param_1", "MetricSpentOnBankInterest_vftable *",
-                                                  Storage{"register", 8, 8}},
-                };
-                return prototype;
-            }
-            if (address == 0x14015dcec || address == 0x14015dd88) {
-                prototype.return_type = "void";
-                prototype.parameters = {
-                    PrototypeParameterDescription{"param_1", "undefined1 *", Storage{"register", 8, 8}},
-                };
-                return prototype;
-            }
-            if (address == 0x140a6c838) {
-                prototype.return_type = "undefined1";
-                return prototype;
-            }
-            if (address == 0x1413290b8) {
-                prototype.return_type = "void";
-                prototype.parameters = {
-                    PrototypeParameterDescription{"param_1", "MetricSpentOnBankInterest_vftable *",
-                                                  Storage{"register", 8, 8}},
-                };
-                return prototype;
-            }
-            return std::nullopt;
-        }
-
-        /// Supplies the documented local storage ranges and names for the root function.
-        [[nodiscard]] std::vector<VariableDescription> variables_at(std::uint64_t address) const override {
-            if (address != 0x140a6d118) {
-                return {};
-            }
-            return {
-                VariableDescription{"local_res8", "undefined4[2]", Storage{"stack", 0x8, 8}},
-                VariableDescription{"local_a8", "MetricSpentOnBankInterest_vftable *[3]",
-                                    Storage{"stack", static_cast<std::uint64_t>(-0xa8), 24}},
-                VariableDescription{"local_90", "undefined1[56]",
-                                    Storage{"stack", static_cast<std::uint64_t>(-0x90), 56}},
-                VariableDescription{"local_58", "undefined1[48]",
-                                    Storage{"stack", static_cast<std::uint64_t>(-0x58), 48}},
-                VariableDescription{"local_res18", "undefined8", Storage{"stack", 0x18, 8}},
-                VariableDescription{"local_res10", "undefined8", Storage{"stack", 0x10, 8}},
-                VariableDescription{"local_8", "undefined", Storage{"stack", static_cast<std::uint64_t>(-0x8), 1}},
-                VariableDescription{"local_18", "undefined1", Storage{"stack", static_cast<std::uint64_t>(-0x18), 1}},
-                VariableDescription{"local_28", "undefined8", Storage{"stack", static_cast<std::uint64_t>(-0x28), 8}},
-                VariableDescription{"local_b8", "undefined1", Storage{"stack", static_cast<std::uint64_t>(-0xb8), 1}},
-                VariableDescription{"local_c0", "undefined1", Storage{"stack", static_cast<std::uint64_t>(-0xc0), 1}},
-                VariableDescription{"local_c8", "undefined4", Storage{"stack", static_cast<std::uint64_t>(-0xc8), 4}},
-                VariableDescription{"local_d0", "undefined4", Storage{"stack", static_cast<std::uint64_t>(-0xd0), 4}},
-                VariableDescription{"local_d8", "undefined8", Storage{"stack", static_cast<std::uint64_t>(-0xd8), 8}},
-                VariableDescription{"local_e0", "undefined8", Storage{"stack", static_cast<std::uint64_t>(-0xe0), 8}},
-                VariableDescription{"local_e8", "undefined1", Storage{"stack", static_cast<std::uint64_t>(-0xe8), 1}},
-            };
-        }
-    };
+    // Shared metadata bricks keep this scenario's provider declaration beside its machine bytes and output contract.
 
     // These bytes reproduce the complete contiguous Example 6 listing.
     const std::vector<std::uint8_t> function_bytes{
@@ -1535,11 +873,63 @@ TEST(DecompilerExamples, Example6MetricSpentOnBankInterestEndToEnd) {
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
-    auto metadata = std::make_shared<TestProviders>();
-    providers.symbols = metadata;
-    providers.types = metadata;
-    providers.prototypes = metadata;
-    providers.variables = metadata;
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .symbol(0x140a6d118, "MetricSpentOnBankInterest::MetricSpentOnBankInterest_Constructor_or_Destructor")
+            .symbol(0x14132745c, "FUN_14132745c")
+            .symbol(0x14015dcec, "FUN_14015dcec")
+            .symbol(0x14015dd88, "FUN_14015dd88")
+            .symbol(0x140a6c838, "rage::fwEvent::~fwEvent")
+            .symbol(0x1413290b8, "FUN_1413290b8")
+            .type(legacy_type("void", 1, TypeKind::void_type))
+            .type(legacy_type("int", 4, TypeKind::signed_integer))
+            .type(legacy_type("undefined", 1, TypeKind::unsigned_integer))
+            .type(legacy_type("undefined1", 1, TypeKind::unsigned_integer))
+            .type(legacy_type("undefined4", 4, TypeKind::unsigned_integer))
+            .type(legacy_type("undefined8", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("undefined4[2]", 8, TypeKind::array, "undefined4", 2))
+            .type(legacy_type("undefined1[56]", 56, TypeKind::array, "undefined1", 56))
+            .type(legacy_type("undefined1[48]", 48, TypeKind::array, "undefined1", 48))
+            .type(legacy_type("MetricSpentOnBankInterest_vftable *[3]", 24, TypeKind::array,
+                              "MetricSpentOnBankInterest_vftable *", 3))
+            .type(legacy_type("MetricSpentOnBankInterest_vftable *", 8, TypeKind::pointer,
+                              "MetricSpentOnBankInterest_vftable"))
+            .type(legacy_type("fwEvent *", 8, TypeKind::pointer, "fwEvent"))
+            .prototype(0x140a6d118, make_prototype("__fastcall", "void", std::nullopt,
+                                                   {parameter("param_1", "int", storage("register", 8, 4)),
+                                                    parameter("param_2", "undefined1", storage("register", 0x10, 1)),
+                                                    parameter("param_3", "undefined1", storage("register", 0x80, 1))}))
+            .prototype(0x14132745c, make_prototype("default", "void", std::nullopt,
+                                                   {parameter("param_1", "MetricSpentOnBankInterest_vftable *",
+                                                              storage("register", 8, 8))}))
+            .prototype(0x14015dcec, make_prototype("default", "void", std::nullopt,
+                                                   {parameter("param_1", "undefined1 *", storage("register", 8, 8))}))
+            .prototype(0x14015dd88, make_prototype("default", "void", std::nullopt,
+                                                   {parameter("param_1", "undefined1 *", storage("register", 8, 8))}))
+            .prototype(0x140a6c838, make_prototype("default", "undefined1", std::nullopt, {}))
+            .prototype(0x1413290b8, make_prototype("default", "void", std::nullopt,
+                                                   {parameter("param_1", "MetricSpentOnBankInterest_vftable *",
+                                                              storage("register", 8, 8))}))
+            .locals(0x140a6d118,
+                    {variable("local_res8", "undefined4[2]", storage("stack", 0x8, 8)),
+                     variable("local_a8", "MetricSpentOnBankInterest_vftable *[3]",
+                              storage("stack", static_cast<std::uint64_t>(-0xa8), 24)),
+                     variable("local_90", "undefined1[56]", storage("stack", static_cast<std::uint64_t>(-0x90), 56)),
+                     variable("local_58", "undefined1[48]", storage("stack", static_cast<std::uint64_t>(-0x58), 48)),
+                     variable("local_res18", "undefined8", storage("stack", 0x18, 8)),
+                     variable("local_res10", "undefined8", storage("stack", 0x10, 8)),
+                     variable("local_8", "undefined", storage("stack", static_cast<std::uint64_t>(-0x8), 1)),
+                     variable("local_18", "undefined1", storage("stack", static_cast<std::uint64_t>(-0x18), 1)),
+                     variable("local_28", "undefined8", storage("stack", static_cast<std::uint64_t>(-0x28), 8)),
+                     variable("local_b8", "undefined1", storage("stack", static_cast<std::uint64_t>(-0xb8), 1)),
+                     variable("local_c0", "undefined1", storage("stack", static_cast<std::uint64_t>(-0xc0), 1)),
+                     variable("local_c8", "undefined4", storage("stack", static_cast<std::uint64_t>(-0xc8), 4)),
+                     variable("local_d0", "undefined4", storage("stack", static_cast<std::uint64_t>(-0xd0), 4)),
+                     variable("local_d8", "undefined8", storage("stack", static_cast<std::uint64_t>(-0xd8), 8)),
+                     variable("local_e0", "undefined8", storage("stack", static_cast<std::uint64_t>(-0xe0), 8)),
+                     variable("local_e8", "undefined1", storage("stack", static_cast<std::uint64_t>(-0xe8), 1))})
+            .build();
+    install_metadata(providers, metadata);
     try {
         Decompiler decompiler(std::move(architecture), std::move(providers));
         const DecompilationResult result = decompiler.decompile(FunctionDescription{
@@ -1597,115 +987,7 @@ MetricSpentOnBankInterest::MetricSpentOnBankInterest_Constructor_or_Destructor
 
 /// Runs the Visual Studio malloc implementation through the native decompiler pipeline.
 TEST(DecompilerExamples, Example7MallocEndToEnd) {
-    /// Supplies the malloc symbols, ABI types, and direct-call prototypes from Example 7.
-    class TestProviders final : public SymbolProvider,
-                                public TypeProvider,
-                                public PrototypeProvider,
-                                public VariableProvider {
-    public:
-        /// Resolves malloc and every direct library call target in the listing.
-        [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-            if (address == 0x14170f4e8) {
-                return SymbolDescription{address, "malloc", ""};
-            }
-            if (address == 0x141714a00) {
-                return SymbolDescription{address, "_FF_MSGBANNER", ""};
-            }
-            if (address == 0x141714a74) {
-                return SymbolDescription{address, "FUN_141714a74", ""};
-            }
-            if (address == 0x1417112e4) {
-                return SymbolDescription{address, "__crtExitProcess", ""};
-            }
-            if (address == 0x14171eb00) {
-                return SymbolDescription{address, "_callnewh", ""};
-            }
-            if (address == 0x141711004) {
-                return SymbolDescription{address, "__doserrno", ""};
-            }
-            return std::nullopt;
-        }
-
-        /// Resolves the primitive and Windows allocation types used by malloc.
-        [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-            TypeDescription type;
-            type.name = std::string(name);
-            if (name == "void") {
-                type.size = 1;
-                type.kind = TypeKind::void_type;
-            } else if (name == "int") {
-                type.size = 4;
-                type.kind = TypeKind::signed_integer;
-            } else if (name == "size_t" || name == "SIZE_T") {
-                type.size = 8;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "ulong") {
-                type.size = 8;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "ulong *") {
-                type.size = 8;
-                type.kind = TypeKind::pointer;
-                type.element_type = "ulong";
-            } else if (name == "void *" || name == "LPVOID" || name == "HANDLE") {
-                type.size = 8;
-                type.kind = TypeKind::pointer;
-                type.element_type = "void";
-            } else {
-                return std::nullopt;
-            }
-            return type;
-        }
-
-        /// Supplies malloc, CRT helper, new-handler, and DOS-error prototypes.
-        [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-            PrototypeDescription prototype;
-            if (address == 0x14170f4e8) {
-                prototype.calling_convention = "__cdecl";
-                prototype.return_type = "void *";
-                prototype.return_storage = Storage{"register", 0, 8};
-                prototype.parameters = {
-                    PrototypeParameterDescription{"_Size", "size_t", Storage{"register", 8, 8}},
-                };
-                return prototype;
-            }
-            if (address == 0x141714a00) {
-                prototype.return_type = "void";
-                return prototype;
-            }
-            if (address == 0x141714a74 || address == 0x1417112e4) {
-                prototype.return_type = "void";
-                prototype.parameters = {
-                    PrototypeParameterDescription{"param_1", "int", Storage{"register", 8, 4}},
-                };
-                return prototype;
-            }
-            if (address == 0x14171eb00) {
-                prototype.return_type = "int";
-                prototype.return_storage = Storage{"register", 0, 4};
-                prototype.parameters = {
-                    PrototypeParameterDescription{"_Size", "size_t", Storage{"register", 8, 8}},
-                };
-                return prototype;
-            }
-            if (address == 0x141711004) {
-                prototype.return_type = "ulong *";
-                prototype.return_storage = Storage{"register", 0, 8};
-                return prototype;
-            }
-            return std::nullopt;
-        }
-
-        /// Supplies the two saved-register locals listed for malloc.
-        [[nodiscard]] std::vector<VariableDescription> variables_at(std::uint64_t address) const override {
-            if (address != 0x14170f4e8) {
-                return {};
-            }
-            return {
-                VariableDescription{"local_res8", "undefined8", Storage{"stack", 0x8, 8}},
-                VariableDescription{"local_res10", "undefined8", Storage{"stack", 0x10, 8}},
-            };
-        }
-    };
+    // Shared metadata bricks keep this scenario's provider declaration beside its machine bytes.
 
     // These bytes reproduce the address-ordered Example 7 listing. The LAB_14170f57c
     // block is placed before the common epilogue because its branch target precedes
@@ -1771,11 +1053,37 @@ TEST(DecompilerExamples, Example7MallocEndToEnd) {
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
-    auto metadata = std::make_shared<TestProviders>();
-    providers.symbols = metadata;
-    providers.types = metadata;
-    providers.prototypes = metadata;
-    providers.variables = metadata;
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .symbol(0x14170f4e8, "malloc")
+            .symbol(0x141714a00, "_FF_MSGBANNER")
+            .symbol(0x141714a74, "FUN_141714a74")
+            .symbol(0x1417112e4, "__crtExitProcess")
+            .symbol(0x14171eb00, "_callnewh")
+            .symbol(0x141711004, "__doserrno")
+            .type(legacy_type("void", 1, TypeKind::void_type))
+            .type(legacy_type("int", 4, TypeKind::signed_integer))
+            .type(legacy_type("size_t", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("SIZE_T", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("ulong", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("ulong *", 8, TypeKind::pointer, "ulong"))
+            .type(legacy_type("void *", 8, TypeKind::pointer, "void"))
+            .type(legacy_type("LPVOID", 8, TypeKind::pointer, "void"))
+            .type(legacy_type("HANDLE", 8, TypeKind::pointer, "void"))
+            .prototype(0x14170f4e8, make_prototype("__cdecl", "void *", storage("register", 0, 8),
+                                                   {parameter("_Size", "size_t", storage("register", 8, 8))}))
+            .prototype(0x141714a00, make_prototype("default", "void", std::nullopt, {}))
+            .prototype(0x141714a74, make_prototype("default", "void", std::nullopt,
+                                                   {parameter("param_1", "int", storage("register", 8, 4))}))
+            .prototype(0x1417112e4, make_prototype("default", "void", std::nullopt,
+                                                   {parameter("param_1", "int", storage("register", 8, 4))}))
+            .prototype(0x14171eb00, make_prototype("default", "int", storage("register", 0, 4),
+                                                   {parameter("_Size", "size_t", storage("register", 8, 8))}))
+            .prototype(0x141711004, make_prototype("default", "ulong *", storage("register", 0, 8), {}))
+            .locals(0x14170f4e8, {variable("local_res8", "undefined8", storage("stack", 0x8, 8)),
+                                  variable("local_res10", "undefined8", storage("stack", 0x10, 8))})
+            .build();
+    install_metadata(providers, metadata);
     try {
         Decompiler decompiler(std::move(architecture), std::move(providers));
         const DecompilationResult result =
@@ -1837,64 +1145,7 @@ code_r0x00014170f58e:
 
 /// Runs the SIMD floating-point rounding helper through the native decompiler pipeline.
 TEST(DecompilerExamples, Example8FloatingPointRoundEndToEnd) {
-    /// Supplies the root symbol and pointer prototype from Example 8.
-    class TestProviders final : public SymbolProvider,
-                                public TypeProvider,
-                                public PrototypeProvider,
-                                public VariableProvider {
-    public:
-        /// Names the Example 8 root function.
-        [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-            if (address == 0x141500d88) {
-                return SymbolDescription{address, "UndefinedFunction_141500d88", ""};
-            }
-            return std::nullopt;
-        }
-
-        /// Resolves scalar, floating-point, pointer, and SIMD temporary types.
-        [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-            TypeDescription type;
-            type.name = std::string(name);
-            if (name == "void") {
-                type.size = 1;
-                type.kind = TypeKind::void_type;
-            } else if (name == "int") {
-                type.size = 4;
-                type.kind = TypeKind::signed_integer;
-            } else if (name == "uint") {
-                type.size = 4;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "undefined8") {
-                type.size = 8;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "undefined8 *") {
-                type.size = 8;
-                type.kind = TypeKind::pointer;
-                type.element_type = "undefined8";
-            } else {
-                return std::nullopt;
-            }
-            return type;
-        }
-
-        /// Supplies the void prototype and the documented RCX pointer parameter.
-        [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-            if (address != 0x141500d88) {
-                return std::nullopt;
-            }
-            PrototypeDescription prototype;
-            prototype.return_type = "void";
-            prototype.parameters = {
-                PrototypeParameterDescription{"param_1", "undefined8 *", Storage{"register", 8, 8}},
-            };
-            return prototype;
-        }
-
-        /// Example 8 has no externally named stack locals.
-        [[nodiscard]] std::vector<VariableDescription> variables_at(std::uint64_t) const override {
-            return {};
-        }
-    };
+    // Shared metadata bricks keep this scenario's provider declaration beside its machine bytes.
 
     // These bytes reproduce the complete Example 8 SIMD instruction listing.
     const std::vector<std::uint8_t> function_bytes{
@@ -1931,8 +1182,8 @@ TEST(DecompilerExamples, Example8FloatingPointRoundEndToEnd) {
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
-    auto metadata = std::make_shared<TestProviders>();
-    providers.symbols = metadata;
+    const ProviderContext metadata = MetadataBuilder{}.symbol(0x141500d88, "UndefinedFunction_141500d88").build();
+    install_metadata(providers, metadata);
     try {
         Decompiler decompiler(std::move(architecture), std::move(providers));
         const DecompilationResult result = decompiler.decompile(
@@ -1971,50 +1222,7 @@ void __cdecl UndefinedFunction_141500d88(undefined8 *param_1)
 
 /// Runs the TLS-backed event context update through the native decompiler pipeline.
 TEST(DecompilerExamples, Example9TlsContextUpdateEndToEnd) {
-    /// Supplies the root symbol, longlong type, and RCX source-object prototype.
-    class TestProviders final : public SymbolProvider,
-                                public TypeProvider,
-                                public PrototypeProvider,
-                                public VariableProvider {
-    public:
-        /// Names the Example 9 root function.
-        [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-            if (address == 0x141500e30) {
-                return SymbolDescription{address, "UndefinedFunction_141500e30", ""};
-            }
-            return std::nullopt;
-        }
-
-        /// Resolves the signed 64-bit source-object type.
-        [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-            if (name != "longlong") {
-                return std::nullopt;
-            }
-            TypeDescription type;
-            type.name = "longlong";
-            type.size = 8;
-            type.kind = TypeKind::signed_integer;
-            return type;
-        }
-
-        /// Supplies the void prototype and the documented source-object parameter.
-        [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-            if (address != 0x141500e30) {
-                return std::nullopt;
-            }
-            PrototypeDescription prototype;
-            prototype.return_type = "void";
-            prototype.parameters = {
-                PrototypeParameterDescription{"param_1", "longlong", Storage{"register", 8, 8}},
-            };
-            return prototype;
-        }
-
-        /// Example 9 has no externally named stack locals.
-        [[nodiscard]] std::vector<VariableDescription> variables_at(std::uint64_t) const override {
-            return {};
-        }
-    };
+    // Shared metadata bricks keep this scenario's provider declaration beside its machine bytes.
 
     // These bytes reproduce the complete Example 9 TLS instruction listing.
     const std::vector<std::uint8_t> function_bytes{
@@ -2039,11 +1247,14 @@ TEST(DecompilerExamples, Example9TlsContextUpdateEndToEnd) {
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
-    auto metadata = std::make_shared<TestProviders>();
-    providers.symbols = metadata;
-    providers.types = metadata;
-    providers.prototypes = metadata;
-    providers.variables = metadata;
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .symbol(0x141500e30, "UndefinedFunction_141500e30")
+            .type(legacy_type("longlong", 8, TypeKind::signed_integer))
+            .prototype(0x141500e30, make_prototype("default", "void", std::nullopt,
+                                                   {parameter("param_1", "longlong", storage("register", 8, 8))}))
+            .build();
+    install_metadata(providers, metadata);
     try {
         Decompiler decompiler(std::move(architecture), std::move(providers));
         const DecompilationResult result = decompiler.decompile(
@@ -2074,87 +1285,7 @@ void __cdecl UndefinedFunction_141500e30(longlong param_1)
 
 /// Runs the global table-entry initialization loop through the native decompiler pipeline.
 TEST(DecompilerExamples, Example10GlobalTableInitializationEndToEnd) {
-    /// Supplies the root and allocator symbols, primitive types, and ABI prototypes.
-    class TestProviders final : public SymbolProvider,
-                                public TypeProvider,
-                                public PrototypeProvider,
-                                public VariableProvider {
-    public:
-        /// Names the root function and direct allocation helper.
-        [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-            if (address == 0x141500bb0) {
-                return SymbolDescription{address, "FUN_141500bb0", ""};
-            }
-            if (address == 0x140001044) {
-                return SymbolDescription{address, "FUN_140001044", ""};
-            }
-            return std::nullopt;
-        }
-
-        /// Resolves the integer, pointer, array, and overflow-helper types used by the loop.
-        [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-            TypeDescription type;
-            type.name = std::string(name);
-            if (name == "void") {
-                type.size = 1;
-                type.kind = TypeKind::void_type;
-            } else if (name == "int") {
-                type.size = 4;
-                type.kind = TypeKind::signed_integer;
-            } else if (name == "longlong") {
-                type.size = 8;
-                type.kind = TypeKind::signed_integer;
-            } else if (name == "undefined8" || name == "ulonglong") {
-                type.size = 8;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "undefined1") {
-                type.size = 1;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "undefined1[16]") {
-                type.size = 16;
-                type.kind = TypeKind::array;
-                type.element_type = "undefined1";
-                type.element_count = 16;
-            } else {
-                return std::nullopt;
-            }
-            return type;
-        }
-
-        /// Supplies the root two-int prototype and allocator return/argument types.
-        [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-            PrototypeDescription prototype;
-            if (address == 0x141500bb0) {
-                prototype.return_type = "void";
-                prototype.parameters = {
-                    PrototypeParameterDescription{"param_1", "int", Storage{"register", 8, 4}},
-                    PrototypeParameterDescription{"param_2", "int", Storage{"register", 0x10, 4}},
-                };
-                return prototype;
-            }
-            if (address == 0x140001044) {
-                prototype.return_type = "undefined8";
-                prototype.return_storage = Storage{"register", 0, 8};
-                prototype.parameters = {
-                    PrototypeParameterDescription{"param_1", "undefined8", Storage{"register", 8, 8}},
-                };
-                return prototype;
-            }
-            return std::nullopt;
-        }
-
-        /// Supplies the three saved-register locals from the prologue.
-        [[nodiscard]] std::vector<VariableDescription> variables_at(std::uint64_t address) const override {
-            if (address != 0x141500bb0) {
-                return {};
-            }
-            return {
-                VariableDescription{"local_res8", "undefined8", Storage{"stack", 0x8, 8}},
-                VariableDescription{"local_res10", "undefined8", Storage{"stack", 0x10, 8}},
-                VariableDescription{"local_res18", "undefined8", Storage{"stack", 0x18, 8}},
-            };
-        }
-    };
+    // Shared metadata bricks keep this scenario's provider declaration beside its machine bytes.
 
     // These bytes reproduce the complete Example 10 table initialization listing.
     const std::vector<std::uint8_t> function_bytes{
@@ -2207,11 +1338,27 @@ TEST(DecompilerExamples, Example10GlobalTableInitializationEndToEnd) {
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
-    auto metadata = std::make_shared<TestProviders>();
-    providers.symbols = metadata;
-    providers.types = metadata;
-    providers.prototypes = metadata;
-    providers.variables = metadata;
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .symbol(0x141500bb0, "FUN_141500bb0")
+            .symbol(0x140001044, "FUN_140001044")
+            .type(legacy_type("void", 1, TypeKind::void_type))
+            .type(legacy_type("int", 4, TypeKind::signed_integer))
+            .type(legacy_type("longlong", 8, TypeKind::signed_integer))
+            .type(legacy_type("undefined8", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("ulonglong", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("undefined1", 1, TypeKind::unsigned_integer))
+            .type(legacy_type("undefined1[16]", 16, TypeKind::array, "undefined1", 16))
+            .prototype(0x141500bb0, make_prototype("default", "void", std::nullopt,
+                                                   {parameter("param_1", "int", storage("register", 8, 4)),
+                                                    parameter("param_2", "int", storage("register", 0x10, 4))}))
+            .prototype(0x140001044, make_prototype("default", "undefined8", storage("register", 0, 8),
+                                                   {parameter("param_1", "undefined8", storage("register", 8, 8))}))
+            .locals(0x141500bb0, {variable("local_res8", "undefined8", storage("stack", 0x8, 8)),
+                                  variable("local_res10", "undefined8", storage("stack", 0x10, 8)),
+                                  variable("local_res18", "undefined8", storage("stack", 0x18, 8))})
+            .build();
+    install_metadata(providers, metadata);
     try {
         Decompiler decompiler(std::move(architecture), std::move(providers));
         const DecompilationResult result =
@@ -2268,65 +1415,7 @@ void __cdecl FUN_141500bb0(int param_1,int param_2)
 
 /// Runs the first-free global-slot registration helper through the native decompiler pipeline.
 TEST(DecompilerExamples, Example11GlobalSlotRegistrationEndToEnd) {
-    /// Supplies the root symbol, scalar types, and boolean-like return prototype.
-    class TestProviders final : public SymbolProvider,
-                                public TypeProvider,
-                                public PrototypeProvider,
-                                public VariableProvider {
-    public:
-        /// Names the Example 11 root function.
-        [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-            if (address == 0x141500c44) {
-                return SymbolDescription{address, "FUN_141500c44", ""};
-            }
-            return std::nullopt;
-        }
-
-        /// Resolves all scalar types used by the slot search and return value.
-        [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-            TypeDescription type;
-            type.name = std::string(name);
-            if (name == "void") {
-                type.size = 1;
-                type.kind = TypeKind::void_type;
-            } else if (name == "int") {
-                type.size = 4;
-                type.kind = TypeKind::signed_integer;
-            } else if (name == "uint") {
-                type.size = 4;
-                type.kind = TypeKind::unsigned_integer;
-            } else if (name == "longlong") {
-                type.size = 8;
-                type.kind = TypeKind::signed_integer;
-            } else if (name == "ulonglong") {
-                type.size = 8;
-                type.kind = TypeKind::unsigned_integer;
-            } else {
-                return std::nullopt;
-            }
-            return type;
-        }
-
-        /// Supplies the ulonglong return and longlong/int parameter ABI locations.
-        [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-            if (address != 0x141500c44) {
-                return std::nullopt;
-            }
-            PrototypeDescription prototype;
-            prototype.return_type = "ulonglong";
-            prototype.return_storage = Storage{"register", 0, 8};
-            prototype.parameters = {
-                PrototypeParameterDescription{"param_1", "longlong", Storage{"register", 8, 8}},
-                PrototypeParameterDescription{"param_2", "int", Storage{"register", 0x10, 4}},
-            };
-            return prototype;
-        }
-
-        /// Example 11 has no externally named stack locals.
-        [[nodiscard]] std::vector<VariableDescription> variables_at(std::uint64_t) const override {
-            return {};
-        }
-    };
+    // Shared metadata bricks keep this scenario's provider declaration beside its machine bytes.
 
     // These bytes reproduce the complete Example 11 global-slot registration listing.
     const std::vector<std::uint8_t> function_bytes{
@@ -2372,11 +1461,19 @@ TEST(DecompilerExamples, Example11GlobalSlotRegistrationEndToEnd) {
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
-    auto metadata = std::make_shared<TestProviders>();
-    providers.symbols = metadata;
-    providers.types = metadata;
-    providers.prototypes = metadata;
-    providers.variables = metadata;
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .symbol(0x141500c44, "FUN_141500c44")
+            .type(legacy_type("void", 1, TypeKind::void_type))
+            .type(legacy_type("int", 4, TypeKind::signed_integer))
+            .type(legacy_type("uint", 4, TypeKind::unsigned_integer))
+            .type(legacy_type("longlong", 8, TypeKind::signed_integer))
+            .type(legacy_type("ulonglong", 8, TypeKind::unsigned_integer))
+            .prototype(0x141500c44, make_prototype("default", "ulonglong", storage("register", 0, 8),
+                                                   {parameter("param_1", "longlong", storage("register", 8, 8)),
+                                                    parameter("param_2", "int", storage("register", 0x10, 4))}))
+            .build();
+    install_metadata(providers, metadata);
     try {
         Decompiler decompiler(std::move(architecture), std::move(providers));
         const DecompilationResult result =
@@ -2561,82 +1658,6 @@ TEST(DecompilerXml, RejectsProcessingInstructions) {
         EXPECT_EQ(error.explain, "Processing instructions are not supported");
     }
 }
-
-/// Records the SAX callbacks needed to verify event ordering and error
-/// completion without changing the production ContentHandler interface.
-class XmlEventRecorder final : public ghidra::ContentHandler {
-public:
-    /// Records that parsing started.
-    void startDocument() override {
-        ++start_documents;
-    }
-
-    /// Records that parsing completed successfully.
-    void endDocument() override {
-        ++end_documents;
-    }
-
-    /// Records element-start names and ignores the namespace placeholder.
-    void startElement(const std::string&, const std::string& local_name, const std::string&,
-                      const ghidra::Attributes&) override {
-        start_elements.push_back(local_name);
-    }
-
-    /// Records element-end names and ignores the namespace placeholder.
-    void endElement(const std::string&, const std::string& local_name, const std::string&) override {
-        end_elements.push_back(local_name);
-    }
-
-    /// Records a character callback using the callback's explicit byte length.
-    void characters(const char* text, ghidra::int4 start, ghidra::int4 length) override {
-        character_chunks.emplace_back(text + start, static_cast<std::size_t>(length));
-    }
-
-    /// Records ignorable whitespace using the callback's explicit byte length.
-    void ignorableWhitespace(const char* text, ghidra::int4 start, ghidra::int4 length) override {
-        whitespace_chunks.emplace_back(text + start, static_cast<std::size_t>(length));
-    }
-
-    /// Records the XML declaration version.
-    void setVersion(const std::string& value) override {
-        version = value;
-    }
-
-    /// Records the XML declaration encoding.
-    void setEncoding(const std::string& value) override {
-        encoding = value;
-    }
-
-    /// Stores the parser diagnostic and does not throw from the callback.
-    void setError(const std::string& value) override {
-        error = value;
-    }
-
-    /// Implements the unused locator callback required by the SAX contract.
-    void setDocumentLocator(ghidra::Locator) override {}
-
-    /// Implements the unused namespace-prefix callback required by the SAX contract.
-    void startPrefixMapping(const std::string&, const std::string&) override {}
-
-    /// Implements the unused namespace-prefix callback required by the SAX contract.
-    void endPrefixMapping(const std::string&) override {}
-
-    /// Processing instructions are rejected before this callback can be used.
-    void processingInstruction(const std::string&, const std::string&) override {}
-
-    /// The legacy parser does not expose unknown entities to this handler.
-    void skippedEntity(const std::string&) override {}
-
-    int start_documents = 0;
-    int end_documents = 0;
-    std::vector<std::string> start_elements;
-    std::vector<std::string> end_elements;
-    std::vector<std::string> character_chunks;
-    std::vector<std::string> whitespace_chunks;
-    std::string version;
-    std::string encoding;
-    std::string error;
-};
 
 /// Verifies source-level entity boundaries and that failed parsing does not
 /// emit an end-document callback after reporting an error.

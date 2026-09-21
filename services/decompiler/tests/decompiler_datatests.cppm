@@ -9,218 +9,11 @@ import recode.decompiler;
 import sleigh_runtime;
 import std;
 
+import decompiler_test_support;
+
 namespace recode::decompiler::datatests {
 
-/// Provides the compact symbol table used by the embedded datatest programs.
-/// Original contract: `Ghidra/Features/Decompiler/src/decompile/database.cc`
-/// and the `<symbol>` records in `Ghidra/Features/Decompiler/src/decompile/datatests`.
-class SymbolTableProvider final : public SymbolProvider {
-public:
-    /// Stores immutable symbol records for one test image.
-    explicit SymbolTableProvider(std::vector<SymbolDescription> symbols) : symbols_(std::move(symbols)) {}
-
-    /// Returns the symbol whose address exactly matches the provider request.
-    [[nodiscard]] std::optional<SymbolDescription> symbol_at(std::uint64_t address) const override {
-        for (const SymbolDescription& symbol : symbols_) {
-            if (symbol.address == address) {
-                return symbol;
-            }
-        }
-        return std::nullopt;
-    }
-
-    /// Returns every symbol so data and function mappings are installed before flow recovery.
-    [[nodiscard]] std::vector<SymbolDescription> symbols() const override {
-        return symbols_;
-    }
-
-private:
-    std::vector<SymbolDescription> symbols_;
-};
-
-/// Provides source-level types without requiring compiler-spec or database XML.
-/// Original contract: `Ghidra/Features/Decompiler/src/decompile/type.cc` and
-/// the `parse line` type commands used by the original datatests.
-class TypeTableProvider final : public TypeProvider {
-public:
-    /// Stores immutable provider type descriptions for a test image.
-    explicit TypeTableProvider(std::vector<TypeDescription> types) : types_(std::move(types)) {}
-
-    /// Resolves a named type while preserving the provider's declaration and shape.
-    [[nodiscard]] std::optional<TypeDescription> type_named(std::string_view name) const override {
-        for (const TypeDescription& type : types_) {
-            if (type.name == name) {
-                return type;
-            }
-        }
-        return std::nullopt;
-    }
-
-private:
-    std::vector<TypeDescription> types_;
-};
-
-/// Provides typed root and external function prototypes for real CALL analysis.
-/// Original contract: `Ghidra/Features/Decompiler/src/decompile/fspec.cc` and
-/// the prototype declarations embedded in the original XML command streams.
-class PrototypeTableProvider final : public PrototypeProvider {
-public:
-    /// Stores address-keyed immutable prototypes.
-    explicit PrototypeTableProvider(std::vector<std::pair<std::uint64_t, PrototypeDescription>> prototypes)
-        : prototypes_(std::move(prototypes)) {}
-
-    /// Returns the prototype assigned to the requested function address.
-    [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
-        for (const auto& prototype : prototypes_) {
-            if (prototype.first == address) {
-                return prototype.second;
-            }
-        }
-        return std::nullopt;
-    }
-
-private:
-    std::vector<std::pair<std::uint64_t, PrototypeDescription>> prototypes_;
-};
-
-/// Supplies source names and types for stack or register locals.
-/// Original contract: high-symbol and local-variable metadata normally carried
-/// by the Ghidra database rather than by an XML datatest command.
-class VariableTableProvider final : public VariableProvider {
-public:
-    /// Stores address-keyed local variable records.
-    explicit VariableTableProvider(std::vector<std::pair<std::uint64_t, std::vector<VariableDescription>>> variables)
-        : variables_(std::move(variables)) {}
-
-    /// Returns the locals associated with a function entry.
-    [[nodiscard]] std::vector<VariableDescription> variables_at(std::uint64_t address) const override {
-        for (const auto& variable_set : variables_) {
-            if (variable_set.first == address) {
-                return variable_set.second;
-            }
-        }
-        return {};
-    }
-
-private:
-    std::vector<std::pair<std::uint64_t, std::vector<VariableDescription>>> variables_;
-};
-
-/// Supplies address-keyed flow corrections before native control-flow recovery.
-/// Original contract: `Ghidra/Features/Decompiler/src/decompile/override.cc` and
-/// the `<com>override ...</com>` commands in the prioritized datatests.
-class FlowTableProvider final : public FlowProvider {
-public:
-    /// Stores immutable function-local override records.
-    explicit FlowTableProvider(std::vector<std::pair<std::uint64_t, FlowDescription>> flows)
-        : flows_(std::move(flows)) {}
-
-    /// Returns the flow metadata associated with one function entry.
-    [[nodiscard]] std::optional<FlowDescription> flow_at(std::uint64_t address) const override {
-        for (const auto& flow : flows_) {
-            if (flow.first == address) {
-                return flow.second;
-            }
-        }
-        return std::nullopt;
-    }
-
-private:
-    std::vector<std::pair<std::uint64_t, FlowDescription>> flows_;
-};
-
-/// Supplies bounded child bodies needed by full-body inlining and cross-function flow.
-class FunctionTableProvider final : public FunctionProvider {
-public:
-    /// Stores immutable function-body descriptions.
-    explicit FunctionTableProvider(std::vector<FunctionDescription> functions) : functions_(std::move(functions)) {}
-
-    /// Returns every child body known to the provider.
-    [[nodiscard]] std::vector<FunctionDescription> functions() const override {
-        return functions_;
-    }
-
-private:
-    std::vector<FunctionDescription> functions_;
-};
-
-/// Supplies structured call-fixups without requiring the unavailable SLEIGH text parser.
-class InjectionTableProvider final : public InjectionProvider {
-public:
-    /// Stores immutable call-fixup records.
-    explicit InjectionTableProvider(std::vector<CallFixupDescription> call_fixups,
-                                    std::vector<CallOtherFixupDescription> call_other_fixups = {})
-        : call_fixups_(std::move(call_fixups)), call_other_fixups_(std::move(call_other_fixups)) {}
-
-    /// Returns provider-owned call-fixups for registration before prototypes are applied.
-    [[nodiscard]] std::vector<CallFixupDescription> call_fixups() const override {
-        return call_fixups_;
-    }
-
-    /// Returns provider-owned CALLOTHER payloads keyed by their emitted index.
-    [[nodiscard]] std::vector<CallOtherFixupDescription> call_other_fixups() const override {
-        return call_other_fixups_;
-    }
-
-private:
-    std::vector<CallFixupDescription> call_fixups_;
-    std::vector<CallOtherFixupDescription> call_other_fixups_;
-};
-
-/// Supplies one real LOAD whose result is intentionally unused, matching the
-/// side-effect-sensitive shape of the original deadvolatile fixture.
-class VolatileLoadProvider final : public PcodeProvider {
-public:
-    /// Constructs the deterministic volatile-load p-code provider.
-    VolatileLoadProvider() = default;
-
-    /// Emits a four-byte LOAD from the provider-marked volatile range and a constant return.
-    [[nodiscard]] std::expected<Instruction, ProviderError> decode(std::uint64_t address) const override {
-        if (address != 0) {
-            return std::unexpected(ProviderError{"VolatileLoadProvider has no instruction at this address"});
-        }
-        Instruction instruction;
-        instruction.address = address;
-        instruction.length = 1;
-        instruction.mnemonic = "volatile-load";
-        instruction.assembly = "[0x2000]";
-        instruction.pcode = {
-            PcodeOperation{std::to_underlying(sleigh_runtime::PcodeOpcode::load),
-                           Storage{"register", 8, 4},
-                           {Storage{"ram", 0x2000, 8}},
-                           std::optional<std::string>{"ram"}},
-            PcodeOperation{std::to_underlying(sleigh_runtime::PcodeOpcode::copy),
-                           Storage{"register", 0, 4},
-                           {Storage{"const", 0, 4}}},
-            PcodeOperation{
-                std::to_underlying(sleigh_runtime::PcodeOpcode::return_op), std::nullopt, {Storage{"const", 0, 4}}},
-        };
-        return instruction;
-    }
-};
-
-/// Provides a small address-keyed p-code program for provider-only override
-/// and callother tests. It intentionally exposes the same Instruction contract
-/// as the Sleigh adapter so the native flow engine remains the code under test.
-class ScriptedPcodeProvider final : public PcodeProvider {
-public:
-    /// Stores immutable instructions keyed by their native entry address.
-    explicit ScriptedPcodeProvider(std::vector<Instruction> instructions) : instructions_(std::move(instructions)) {}
-
-    /// Returns the scripted instruction or a precise provider diagnostic.
-    [[nodiscard]] std::expected<Instruction, ProviderError> decode(std::uint64_t address) const override {
-        const auto iterator =
-            std::find_if(instructions_.begin(), instructions_.end(),
-                         [address](const Instruction& instruction) { return instruction.address == address; });
-        if (iterator == instructions_.end()) {
-            return std::unexpected(ProviderError{"Scripted p-code has no instruction at the requested address"});
-        }
-        return *iterator;
-    }
-
-private:
-    std::vector<Instruction> instructions_;
-};
+using namespace recode::decompiler::test_support;
 
 /// Builds the x86-64 provider architecture used by every embedded case.
 /// Original architecture: `x86:LE:64:default:gcc` in the original datatests.
@@ -624,29 +417,6 @@ static PrototypeDescription make_prototype(std::string calling_convention, std::
     prototype.return_storage = std::move(return_storage);
     prototype.parameters = std::move(parameters);
     return prototype;
-}
-
-/// Builds provider metadata from independent symbol, type, prototype, and local tables.
-/// This is the portable replacement for XML commands that only describe external
-/// facts rather than changing the decompiler algorithm.
-static ProviderContext
-make_metadata(std::vector<SymbolDescription> symbols, std::vector<TypeDescription> types,
-              std::vector<std::pair<std::uint64_t, PrototypeDescription>> prototypes,
-              std::vector<std::pair<std::uint64_t, std::vector<VariableDescription>>> variables = {}) {
-    ProviderContext context;
-    if (!symbols.empty()) {
-        context.symbols = std::make_shared<SymbolTableProvider>(std::move(symbols));
-    }
-    if (!types.empty()) {
-        context.types = std::make_shared<TypeTableProvider>(std::move(types));
-    }
-    if (!prototypes.empty()) {
-        context.prototypes = std::make_shared<PrototypeTableProvider>(std::move(prototypes));
-    }
-    if (!variables.empty()) {
-        context.variables = std::make_shared<VariableTableProvider>(std::move(variables));
-    }
-    return context;
 }
 
 /// Verifies that a native run produced raw, analyzed, flow, and printed artifacts.
@@ -1789,7 +1559,7 @@ TEST(DecompilerDatatests, ProviderBitfieldExtraction) {
 /// Original fixture comment: the value returned by the LOAD is unused, but the
 /// volatile read must still be present.
 TEST(DecompilerDatatests, ProviderVolatileReadRetainsUnusedSideEffect) {
-    auto provider = std::make_shared<VolatileLoadProvider>();
+    auto provider = volatile_load_provider();
     auto memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0},
                                                  std::vector<MemoryRangeDescription>{{"ram", 0x2000, 4}});
     ProviderContext context;
