@@ -111,6 +111,15 @@ if errorlevel 1 goto creation_failed
 copy /Y "%TEMPLATE_PATH%" "%WORKSPACE_FILE%" >nul
 if errorlevel 1 goto creation_failed
 
+where code >nul 2>&1
+if errorlevel 1 (
+    echo WARNING: VS Code CLI was not found in PATH. Worktree was created but not added to the current workspace.
+) else (
+    echo Adding worktree group to the current VS Code workspace...
+    code --add "%GROUP_DIR%"
+    if errorlevel 1 echo WARNING: Could not add the worktree group to the current VS Code workspace.
+)
+
 echo.
 echo Agent worktree is ready: %WORKTREE_NAME%
 echo Open "%WORKSPACE_FILE%" in VS Code.

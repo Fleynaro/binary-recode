@@ -36,6 +36,7 @@ The project uses environment variables. Keep this table up to date.
 - Before multi-repository work, ensure the frontend checkout and shared workspace are initialized with [`scripts/setup_multi_workspace.bat`](scripts/setup_multi_workspace.bat). If the frontend is absent, [`scripts/create_agent_worktree.bat`](scripts/create_agent_worktree.bat) offers to run this setup automatically.
 - Whenever the user asks to create a new worktree, including for parallel work, agents **must** use [`scripts/create_agent_worktree.bat`](scripts/create_agent_worktree.bat) and must not use Kilo Code's built-in worktree or other single-repository worktree mechanisms. This repository is developed together with a frontend repository, and the custom script creates the isolated backend/frontend pair required for multi-repository tasks.
 - Run [`scripts/create_agent_worktree.bat`](scripts/create_agent_worktree.bat) with an optional name; without a name it selects the next available `worker-N` directory under `../../worktrees`. After creation, use the resulting paths and workspace metadata from the script rather than creating or reconstructing the worktree through Kilo Code.
+- When the user asks to remove a worktree for a task, agents **must** use [`scripts/remove_agent_worktree.bat`](scripts/remove_agent_worktree.bat) with the worktree name; do not remove the backend/frontend pair manually or through Kilo Code.
 
 ## PyGhidra Script Execution
 

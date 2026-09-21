@@ -64,6 +64,15 @@ if errorlevel 1 echo WARNING: Frontend branch was not removed or did not exist.
 git -C "%BACKEND_SOURCE%" worktree prune
 git -C "%FRONTEND_SOURCE%" worktree prune
 
+where code >nul 2>&1
+if errorlevel 1 (
+    echo WARNING: VS Code CLI was not found in PATH. The worktree was not removed from the current workspace.
+) else (
+    echo Removing worktree group from the current VS Code workspace...
+    code --remove "%GROUP_DIR%"
+    if errorlevel 1 echo WARNING: Could not remove the worktree group from the current VS Code workspace.
+)
+
 if exist "%GROUP_DIR%" rmdir /S /Q "%GROUP_DIR%"
 if exist "%GROUP_DIR%" (
     echo ERROR: Worktree group directory could not be removed: "%GROUP_DIR%".
