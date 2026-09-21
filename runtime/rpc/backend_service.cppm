@@ -1406,6 +1406,13 @@ private:
                     }
                     result += ");\n";
                     break;
+                case core::DataTypeKind::pointer:
+                    result += "using " + type.name + " = " + type_name(type.element_type) + "*;\n";
+                    break;
+                case core::DataTypeKind::array:
+                    result += "using " + type.name + " = " + type_name(type.element_type) + "[" +
+                              std::to_string(type.element_count) + "];\n";
+                    break;
                 default:
                     if (type.kind == core::DataTypeKind::void_type)
                         result += "using " + type.name + " = void;\n";
@@ -2632,7 +2639,7 @@ private:
                         {"typeId", field.type_id},
                         {"typeName", type_name_for_id(field.type_id)},
                         {"offset", static_cast<std::int64_t>(field.offset)}}));
-        return object(
+        auto result = object(
             {{"id", type.id},
              {"name", type.name},
              {"kind", type_wire_kind(type.kind)},
@@ -2646,7 +2653,17 @@ private:
              {"enumValueCount", static_cast<std::int64_t>(type.enum_values.size())},
              {"parameterCount",
               static_cast<std::int64_t>(type.function_signature ? type.function_signature->parameters.size() : 0)},
-             {"revision", static_cast<std::int64_t>(type.revision)}});
+             {"revision", static_cast<std::int64_t>(type.revision)}})
+            .object();
+        if (!type.element_type.empty()) {
+            if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::typedef_type)
+                result.emplace("targetTypeId", type.element_type);
+            else
+                result.emplace("elementTypeId", type.element_type);
+        }
+        if (type.element_count != 0)
+            result.emplace("elementCount", static_cast<std::int64_t>(type.element_count));
+        return JsonValue{std::move(result)};
     }
 
     /// Converts one canonical descriptor into the editor detail DTO.
