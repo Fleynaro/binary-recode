@@ -47,6 +47,7 @@ The project uses environment variables. Keep this table up to date.
 ## Multi-Repository Worktrees
 
 - To locate the backend and frontend checkouts, run [`scripts/show_project_paths.bat`](scripts/show_project_paths.bat). The script verifies a sibling `*.code-workspace` file and prints the absolute paths; use the printed frontend path when accessing or modifying the VS Code project.
+- Before multi-repository work, ensure the frontend checkout and shared workspace are initialized with [`scripts/setup_multi_workspace.bat`](scripts/setup_multi_workspace.bat). If the frontend is absent, [`scripts/create_agent_worktree.bat`](scripts/create_agent_worktree.bat) offers to run this setup automatically.
 - Whenever the user asks to create a new worktree, including for parallel work, agents **must** use [`scripts/create_agent_worktree.bat`](scripts/create_agent_worktree.bat) and must not use Kilo Code's built-in worktree or other single-repository worktree mechanisms. This repository is developed together with a frontend repository, and the custom script creates the isolated backend/frontend pair required for multi-repository tasks.
 - Run [`scripts/create_agent_worktree.bat`](scripts/create_agent_worktree.bat) with an optional name; without a name it selects the next available `worker-N` directory under `../../worktrees`. After creation, use the resulting paths and workspace metadata from the script rather than creating or reconstructing the worktree through Kilo Code.
 

@@ -16,8 +16,27 @@ if not exist "%BACKEND_SOURCE%\.git" (
     exit /b 1
 )
 if not exist "%FRONTEND_SOURCE%\.git" (
-    echo ERROR: Frontend Git repository was not found at "%FRONTEND_SOURCE%".
-    exit /b 1
+    if exist "%FRONTEND_SOURCE%" (
+        echo ERROR: The frontend path exists but is not a Git repository: "%FRONTEND_SOURCE%".
+        exit /b 1
+    )
+
+    echo Frontend Git repository was not found at "%FRONTEND_SOURCE%".
+    choice /C YN /N /M "Run scripts\setup_multi_workspace.bat to set it up now? [Y/N] "
+    if errorlevel 2 (
+        echo ERROR: Frontend setup was declined.
+        exit /b 1
+    )
+
+    call "%SCRIPT_DIR%setup_multi_workspace.bat"
+    if errorlevel 1 (
+        echo ERROR: Frontend setup failed.
+        exit /b 1
+    )
+    if not exist "%FRONTEND_SOURCE%\.git" (
+        echo ERROR: Frontend Git repository is still unavailable at "%FRONTEND_SOURCE%".
+        exit /b 1
+    )
 )
 if not exist "%TEMPLATE_PATH%" (
     echo ERROR: Workspace template was not found at "%TEMPLATE_PATH%".
