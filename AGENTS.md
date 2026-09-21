@@ -1,24 +1,10 @@
 # Agent Rules
 
-## C++23 Ghidra Port
+## Project Direction
 
-- This repository is a fork of the original Ghidra source tree. The project goal is to study the original Ghidra Java and C sources and build an independent, end-to-end autonomous Ghidra implementation in modern C++23 at the repository root.
-- Port the implementation module by module, preserving the original functionality 1:1. Do not remove, simplify, stub, or otherwise cut original behavior merely to make a module easier to implement.
-- Every ported C++23 module must be as autonomous as practical, with explicit boundaries, minimal coupling, and all runtime behavior required for its own operation. A module must not depend on the original Java or C implementation at runtime unless this is explicitly documented as a temporary migration step.
-- The `framework` directory contains the core model. It is intentionally limited for now and currently focuses on p-code; it must not assume the original database or other Ghidra subsystems. The long-term core model is an RDF-like system of facts and hypotheses.
-- The `features` directory contains feature modules such as the Sleigh runtime p-code decoder, PE loader, decompiler, and future equivalents of other Ghidra capabilities.
-- Every feature module must contain a `tests` directory with thorough Google Test coverage. Tests must use one consistent format, include meaningful English comments, and verify behavior and edge cases against the original Ghidra contract.
-- Source files in every C++23 module must include comments with relative references to the corresponding original Ghidra source files, classes, methods, algorithms, or documentation. These references are mandatory and must make the origin of the ported behavior traceable.
-- Keep porting evidence and behavior mappings explicit: when the original implementation has non-obvious invariants, compatibility rules, serialization details, or error behavior, document them in the C++23 source comments and tests.
-- When creating or changing a module, keep its documentation, build configuration, dependencies, source-to-original references, and Google Test coverage synchronized with the implementation.
-
-## Ghidra Documentation
-
-- The [`/docs`](docs/) directory is exclusively for the Ghidra Java project: its architecture, modules, dependencies, and runtime behavior. Do not use it to document the separate C++ project.
-- Before changing Ghidra code, read the relevant `README.md` files and `.md` documents. For architecture or module-navigation tasks, start with [`docs/ARCHITECTURE_OVERVIEW_RU.md`](docs/ARCHITECTURE_OVERVIEW_RU.md) and verify documentation against the source code.
-- Update the relevant Ghidra documentation when a change affects Ghidra architecture, build process, configuration, or user-visible behavior. Follow the source code when documentation conflicts with it.
-- Ghidra documentation must contain relative references to the source files, directories, tests, and configuration it describes. Specialized documents must link back to the architecture overview, and the overview must link to specialized documents. Verify all added links before completing the task.
-- Record verified answers about Ghidra architecture, module dependencies, or source implementation in [`docs/FAQ_RU.md`](docs/FAQ_RU.md), with references to current code and related documentation.
+- This project is based on a port of Ghidra, but it is an independent implementation with its own architecture and feature priorities.
+- The primary objective is binary lifting: reimplementing analyzed binaries as new, readable source code while preserving their behavior.
+- Treat Ghidra compatibility as a foundation for analysis capabilities, not as the final scope. Do not optimize the project merely for patching, inspecting, or reproducing Ghidra behavior; build toward the larger end-to-end lifting and reimplementation goal.
 
 ## C++ Project Documentation
 
