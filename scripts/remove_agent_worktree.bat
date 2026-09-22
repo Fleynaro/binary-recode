@@ -7,8 +7,8 @@ set "SCRIPT_DIR=%~dp0"
 for %%I in ("%SCRIPT_DIR%..") do set "BACKEND_SOURCE=%%~fI"
 for %%I in ("%SCRIPT_DIR%..\..") do set "WORKSPACE_ROOT=%%~fI"
 
-set "FRONTEND_SOURCE=%WORKSPACE_ROOT%\binary-recode-vscode"
-set "WORKTREES_ROOT=%WORKSPACE_ROOT%\worktrees"
+set "FRONTEND_SOURCE=%WORKSPACE_ROOT%\re-vscode"
+set "WORKTREES_ROOT=%WORKSPACE_ROOT%\wt"
 
 if not exist "%BACKEND_SOURCE%\.git" (
     echo ERROR: Backend Git repository was not found at "%BACKEND_SOURCE%".
@@ -30,16 +30,17 @@ if "%~2" neq "" (
     exit /b 2
 )
 
-set "BRANCH_NAME=agent/%WORKTREE_NAME%"
-git -C "%BACKEND_SOURCE%" check-ref-format --branch "%BRANCH_NAME%" >nul 2>&1
+set "BACKEND_BRANCH_NAME=re/%WORKTREE_NAME%"
+set "FRONTEND_BRANCH_NAME=re-vscode/%WORKTREE_NAME%"
+git -C "%BACKEND_SOURCE%" check-ref-format --branch "%BACKEND_BRANCH_NAME%" >nul 2>&1
 if errorlevel 1 (
     echo ERROR: "%WORKTREE_NAME%" is not a valid worktree name.
     exit /b 2
 )
 
 set "GROUP_DIR=%WORKTREES_ROOT%\%WORKTREE_NAME%"
-set "BACKEND_WORKTREE=%GROUP_DIR%\binary-recode"
-set "FRONTEND_WORKTREE=%GROUP_DIR%\binary-recode-vscode"
+set "BACKEND_WORKTREE=%GROUP_DIR%\re"
+set "FRONTEND_WORKTREE=%GROUP_DIR%\re-vscode"
 
 echo Removing backend worktree at "%BACKEND_WORKTREE%"...
 git -C "%BACKEND_SOURCE%" worktree remove --force "%BACKEND_WORKTREE%" >nul 2>&1
@@ -53,12 +54,12 @@ if errorlevel 1 if exist "%FRONTEND_WORKTREE%" (
     echo WARNING: Frontend worktree could not be removed by Git.
 )
 
-echo Removing branch "%BRANCH_NAME%" from backend...
-git -C "%BACKEND_SOURCE%" branch -D "%BRANCH_NAME%" >nul 2>&1
+echo Removing branch "%BACKEND_BRANCH_NAME%" from backend...
+git -C "%BACKEND_SOURCE%" branch -D "%BACKEND_BRANCH_NAME%" >nul 2>&1
 if errorlevel 1 echo WARNING: Backend branch was not removed or did not exist.
 
-echo Removing branch "%BRANCH_NAME%" from frontend...
-git -C "%FRONTEND_SOURCE%" branch -D "%BRANCH_NAME%" >nul 2>&1
+echo Removing branch "%FRONTEND_BRANCH_NAME%" from frontend...
+git -C "%FRONTEND_SOURCE%" branch -D "%FRONTEND_BRANCH_NAME%" >nul 2>&1
 if errorlevel 1 echo WARNING: Frontend branch was not removed or did not exist.
 
 git -C "%BACKEND_SOURCE%" worktree prune

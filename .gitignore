@@ -96,7 +96,7 @@ vcpkg-downloads/
 # IDE metadata
 .idea/
 *.code-workspace
-!scripts/templates/binary-recode.code-workspace
+!scripts/templates/re.code-workspace
 .clangd/
 .cache/
 

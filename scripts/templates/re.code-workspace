@@ -1,14 +1,14 @@
 {
 	"folders": [
 		{
-			"path": "binary-recode"
+			"path": "re"
 		},
 		{
-			"path": "binary-recode-vscode"
+			"path": "re-vscode"
 		}
 	],
 	"settings": {
-		"cmake.sourceDirectory": "${workspaceFolder}/binary-recode",
+		"cmake.sourceDirectory": "${workspaceFolder}/re",
 		"files.associations": {
 			"*.cppm": "cpp"
 		},

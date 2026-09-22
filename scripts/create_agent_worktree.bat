@@ -7,9 +7,9 @@ set "SCRIPT_DIR=%~dp0"
 for %%I in ("%SCRIPT_DIR%..") do set "BACKEND_SOURCE=%%~fI"
 for %%I in ("%SCRIPT_DIR%..\..") do set "WORKSPACE_ROOT=%%~fI"
 
-set "FRONTEND_SOURCE=%WORKSPACE_ROOT%\binary-recode-vscode"
-set "WORKTREES_ROOT=%WORKSPACE_ROOT%\worktrees"
-set "TEMPLATE_PATH=%SCRIPT_DIR%templates\binary-recode.code-workspace"
+set "FRONTEND_SOURCE=%WORKSPACE_ROOT%\re-vscode"
+set "WORKTREES_ROOT=%WORKSPACE_ROOT%\wt"
+set "TEMPLATE_PATH=%SCRIPT_DIR%templates\re.code-workspace"
 
 if not exist "%BACKEND_SOURCE%\.git" (
     echo ERROR: Backend Git repository was not found at "%BACKEND_SOURCE%".
@@ -69,29 +69,35 @@ if exist "%GROUP_DIR%" (
     exit /b 1
 )
 
-set "BRANCH_NAME=agent/%WORKTREE_NAME%"
-git -C "%BACKEND_SOURCE%" check-ref-format --branch "%BRANCH_NAME%" >nul 2>&1
+set "BACKEND_BRANCH_NAME=re/%WORKTREE_NAME%"
+set "FRONTEND_BRANCH_NAME=re-vscode/%WORKTREE_NAME%"
+git -C "%BACKEND_SOURCE%" check-ref-format --branch "%BACKEND_BRANCH_NAME%" >nul 2>&1
 if errorlevel 1 (
     echo ERROR: "%WORKTREE_NAME%" is not valid for a Git worktree name.
     echo Remediation: use a name without spaces or Git ref characters such as ~ ^ : ? * [ or backslash.
     exit /b 2
 )
 
-git -C "%BACKEND_SOURCE%" show-ref --verify --quiet "refs/heads/%BRANCH_NAME%"
+git -C "%BACKEND_SOURCE%" show-ref --verify --quiet "refs/heads/%BACKEND_BRANCH_NAME%"
 if not errorlevel 1 (
-    echo ERROR: Backend branch "%BRANCH_NAME%" already exists.
+    echo ERROR: Backend branch "%BACKEND_BRANCH_NAME%" already exists.
     echo Remediation: choose another worktree name.
     exit /b 1
 )
-git -C "%FRONTEND_SOURCE%" show-ref --verify --quiet "refs/heads/%BRANCH_NAME%"
+git -C "%FRONTEND_SOURCE%" check-ref-format --branch "%FRONTEND_BRANCH_NAME%" >nul 2>&1
+if errorlevel 1 (
+    echo ERROR: "%WORKTREE_NAME%" is not valid for a Git worktree name.
+    exit /b 2
+)
+git -C "%FRONTEND_SOURCE%" show-ref --verify --quiet "refs/heads/%FRONTEND_BRANCH_NAME%"
 if not errorlevel 1 (
-    echo ERROR: Frontend branch "%BRANCH_NAME%" already exists.
+    echo ERROR: Frontend branch "%FRONTEND_BRANCH_NAME%" already exists.
     echo Remediation: choose another worktree name.
     exit /b 1
 )
 
-set "BACKEND_WORKTREE=%GROUP_DIR%\binary-recode"
-set "FRONTEND_WORKTREE=%GROUP_DIR%\binary-recode-vscode"
+set "BACKEND_WORKTREE=%GROUP_DIR%\re"
+set "FRONTEND_WORKTREE=%GROUP_DIR%\re-vscode"
 set "WORKSPACE_FILE=%GROUP_DIR%\%WORKTREE_NAME%.code-workspace"
 
 mkdir "%GROUP_DIR%" >nul 2>&1
@@ -101,11 +107,11 @@ if errorlevel 1 (
 )
 
 echo Creating backend worktree at "%BACKEND_WORKTREE%"...
-git -C "%BACKEND_SOURCE%" worktree add -b "%BRANCH_NAME%" "%BACKEND_WORKTREE%"
+git -C "%BACKEND_SOURCE%" worktree add -b "%BACKEND_BRANCH_NAME%" "%BACKEND_WORKTREE%"
 if errorlevel 1 goto creation_failed
 
 echo Creating frontend worktree at "%FRONTEND_WORKTREE%"...
-git -C "%FRONTEND_SOURCE%" worktree add -b "%BRANCH_NAME%" "%FRONTEND_WORKTREE%"
+git -C "%FRONTEND_SOURCE%" worktree add -b "%FRONTEND_BRANCH_NAME%" "%FRONTEND_WORKTREE%"
 if errorlevel 1 goto creation_failed
 
 copy /Y "%TEMPLATE_PATH%" "%WORKSPACE_FILE%" >nul
@@ -131,8 +137,8 @@ exit /b 0
 echo ERROR: Could not create the complete backend/frontend worktree pair.
 echo Cleaning up the partial worktree and branch.
 git -C "%FRONTEND_SOURCE%" worktree remove --force "%FRONTEND_WORKTREE%" >nul 2>&1
-git -C "%FRONTEND_SOURCE%" branch -D "%BRANCH_NAME%" >nul 2>&1
+git -C "%FRONTEND_SOURCE%" branch -D "%FRONTEND_BRANCH_NAME%" >nul 2>&1
 git -C "%BACKEND_SOURCE%" worktree remove --force "%BACKEND_WORKTREE%" >nul 2>&1
-git -C "%BACKEND_SOURCE%" branch -D "%BRANCH_NAME%" >nul 2>&1
+git -C "%BACKEND_SOURCE%" branch -D "%BACKEND_BRANCH_NAME%" >nul 2>&1
 rmdir /S /Q "%GROUP_DIR%" >nul 2>&1
 exit /b 1

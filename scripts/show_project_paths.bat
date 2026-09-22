@@ -11,8 +11,8 @@ for %%W in ("%WORKSPACE_ROOT%\*.code-workspace") do if exist "%%~fW" if not defi
 
 if not defined WORKSPACE_FILE goto :workspace_not_found
 
-set "BACKEND_DIR=%WORKSPACE_ROOT%\binary-recode"
-set "FRONTEND_DIR=%WORKSPACE_ROOT%\binary-recode-vscode"
+set "BACKEND_DIR=%WORKSPACE_ROOT%\re"
+set "FRONTEND_DIR=%WORKSPACE_ROOT%\re-vscode"
 
 echo Backend: %BACKEND_DIR%
 echo Frontend: %FRONTEND_DIR%

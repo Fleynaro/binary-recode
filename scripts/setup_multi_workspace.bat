@@ -8,9 +8,25 @@ set "SCRIPT_DIR=%~dp0"
 rem The workspace root is the parent of the backend repository, two levels above this script.
 for %%I in ("%SCRIPT_DIR%..\..") do set "WORKSPACE_ROOT=%%~fI"
 
-set "FRONTEND_DIR=%WORKSPACE_ROOT%\binary-recode-vscode"
-set "TEMPLATE_PATH=%SCRIPT_DIR%templates\binary-recode.code-workspace"
-set "WORKSPACE_PATH=%WORKSPACE_ROOT%\binary-recode.code-workspace"
+set "BACKEND_SOURCE=%WORKSPACE_ROOT%\binary-recode"
+set "BACKEND_TARGET=%WORKSPACE_ROOT%\re"
+if exist "%BACKEND_SOURCE%" if /I not "%BACKEND_SOURCE%"=="%BACKEND_TARGET%" (
+    if exist "%BACKEND_TARGET%" (
+        echo ERROR: Cannot rename backend because "%BACKEND_TARGET%" already exists.
+        exit /b 1
+    )
+    echo Renaming backend checkout to "%BACKEND_TARGET%"...
+    move /Y "%BACKEND_SOURCE%" "%BACKEND_TARGET%" >nul
+    if errorlevel 1 (
+        echo ERROR: Could not rename the backend checkout.
+        exit /b 1
+    )
+    set "SCRIPT_DIR=%BACKEND_TARGET%\scripts\"
+)
+
+set "FRONTEND_DIR=%WORKSPACE_ROOT%\re-vscode"
+set "TEMPLATE_PATH=%SCRIPT_DIR%templates\re.code-workspace"
+set "WORKSPACE_PATH=%WORKSPACE_ROOT%\re.code-workspace"
 set "FRONTEND_REPOSITORY=git@github.com:Fleynaro/binary-recode-vscode.git"
 
 if not exist "%TEMPLATE_PATH%" (
