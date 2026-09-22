@@ -1121,6 +1121,20 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerFieldRenameR
     const auto typed_source = read_source();
     EXPECT_NE(typed_source.find("field_0x18"), std::string::npos) << typed_source;
 
+    const auto function_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
+    const auto field_entry = std::ranges::find_if(function_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "field" && entry.at("entityId").string() == "field.rpc.damage.ped.18";
+    });
+    ASSERT_NE(field_entry, function_map.at("entries").array().end())
+        << "generated function source did not map its structure field occurrence";
+    const auto field_symbol = service().handle("source/resolveSymbol",
+                                               object({{"documentPath", source_path.string()},
+                                                       {"line", field_entry->at("range").at("startLine")},
+                                                       {"character", field_entry->at("range").at("startCharacter")}}));
+    ASSERT_FALSE(field_symbol.is_null());
+    EXPECT_EQ(field_symbol.at("entityType").string(), "field");
+    EXPECT_EQ(field_symbol.at("fieldId").string(), "field.rpc.damage.ped.18");
+
     const auto renamed = service().handle("source/renameSymbol",
                                           object({{"symbolId", "field.rpc.damage.ped.18"}, {"newName", "index"}}));
     EXPECT_EQ(renamed.at("entityId").string(), "field.rpc.damage.ped.18");
