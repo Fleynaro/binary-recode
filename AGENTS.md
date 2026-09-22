@@ -8,7 +8,8 @@
 
 ## Task Execution Reports
 
-- Every agent must create and maintain an English Markdown execution report for every task, including investigation-only, implementation, debugging, review, and documentation tasks.
+- Every agent must create and maintain an English Markdown execution report for every non-trivial task, including investigation-only, implementation, debugging, review, and documentation tasks.
+- Small `chore` tasks do not require an execution report when they are limited to deleting obsolete files, making minor text or configuration adjustments, or applying similarly narrow maintenance changes with no substantive behavior or architecture impact. If the scope expands beyond such a small maintenance change, the normal reporting requirements apply.
 - Create the report at the beginning of the task under `tasks/`. Use the UTC start timestamp followed by a filesystem-safe task slug as the filename: `tasks/YYYY-MM-DD_HH-mm-ss_<task-slug>.md`. Use the actual task start time, keep the timestamp unchanged, and choose a short descriptive slug. The timestamp must be precise enough to keep reports chronologically sortable when multiple tasks start on the same day.
 - Do not postpone report creation until the task is complete. Update the report throughout the work and make the final update before reporting completion. If the `tasks/` directory does not exist, create it as part of starting the report.
 - The report's `Task Statement` must be written in clear English. When the user's original statement is not English, translate it and lightly edit or reorganize it for clarity and professional readability; do not translate mechanically or add assumptions. Preserve every requirement, constraint, acceptance criterion, and expected outcome. The original wording may be included as an additional quoted context section when useful, but it is not a substitute for the polished English statement.
