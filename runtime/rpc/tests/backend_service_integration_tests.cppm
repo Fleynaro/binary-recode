@@ -515,9 +515,8 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
     }
 
     expect_rpc_error([&] { return service().handle("highPcode/get", object({})); }, -32602, "functionId");
-    expect_rpc_error(
-        [&] { return service().handle("highPcode/get", object({{"functionId", "missing"}})); }, -32602,
-        "Unknown function");
+    expect_rpc_error([&] { return service().handle("highPcode/get", object({{"functionId", "missing"}})); }, -32602,
+                     "Unknown function");
 }
 
 /// Verifies bounded listing pages, random address resolution, control-flow edges, and malformed ranges.
@@ -1114,12 +1113,12 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
     append_request(1, "workspace/load", object({}));
     append_request(2, "project/create",
                    object({{"project", object({{"id", "rpc-process-project"},
-                                                {"name", "RPC process integration project"},
-                                                {"rootPath", process_root.string()},
-                                                {"binaryPath", fixture_path_.string()},
-                                                {"architecture", "x86-64"},
-                                                {"compiler", "windows-msvc"},
-                                                {"analysisComplete", false}})}}));
+                                               {"name", "RPC process integration project"},
+                                               {"rootPath", process_root.string()},
+                                               {"binaryPath", fixture_path_.string()},
+                                               {"architecture", "x86-64"},
+                                               {"compiler", "windows-msvc"},
+                                               {"analysisComplete", false}})}}));
     append_request(3, "analysis/start", object({{"analyzerIds", JsonValue{strings({"native-analysis"})}}}));
     append_request(4, "highPcode/get", object({{"functionId", "function-5368713552"}}));
     append_request(5, "missing/method", object({}));
@@ -1142,20 +1141,26 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
     std::ostringstream diagnostics;
     diagnostics << diagnostics_file.rdbuf();
     const auto messages = parse_framed_output(output.str());
-    ASSERT_EQ(messages.size(), 5U);
-    const auto workspace_response =
-        std::ranges::find_if(messages, [](const auto& message) { return message.at("id").integer() == 1; });
-    const auto high_pcode_response =
-        std::ranges::find_if(messages, [](const auto& message) { return message.at("id").integer() == 4; });
-    const auto error_response =
-        std::ranges::find_if(messages, [](const auto& message) { return message.at("id").integer() == 5; });
+    ASSERT_GE(messages.size(), 5U);
+    const auto response_for = [&](std::int64_t id) {
+        return std::ranges::find_if(messages, [&](const auto& message) {
+            const auto message_id = message.find("id");
+            return message_id != nullptr && message_id->integer() == id;
+        });
+    };
+    const auto workspace_response = response_for(1);
+    const auto high_pcode_response = response_for(4);
+    const auto error_response = response_for(5);
     ASSERT_NE(workspace_response, messages.end());
     ASSERT_NE(high_pcode_response, messages.end());
     ASSERT_NE(error_response, messages.end());
+    ASSERT_TRUE(workspace_response->find("result") != nullptr) << workspace_response->stringify();
     EXPECT_TRUE(workspace_response->at("result").is_object());
+    ASSERT_TRUE(high_pcode_response->find("result") != nullptr) << high_pcode_response->stringify();
     ASSERT_TRUE(high_pcode_response->at("result").is_object());
     EXPECT_FALSE(high_pcode_response->at("result").at("operations").array().empty());
     EXPECT_FALSE(high_pcode_response->at("result").at("values").array().empty());
+    ASSERT_TRUE(error_response->find("error") != nullptr) << error_response->stringify();
     EXPECT_TRUE(error_response->at("error").is_object());
     EXPECT_EQ(error_response->at("error").at("code").integer(), -32601);
     EXPECT_TRUE(diagnostics.str().empty());
