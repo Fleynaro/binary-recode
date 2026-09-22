@@ -369,6 +369,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
 
     const auto snapshot = service().handle("workspace/load", object({}));
     EXPECT_EQ(snapshot.at("backendVersion").string(), "ghidra-cpp23/1.0");
+    EXPECT_FALSE(snapshot.at("backendBuildTimestamp").string().empty());
     EXPECT_EQ(snapshot.at("project").at("state").string(), "open");
     EXPECT_FALSE(snapshot.at("image").at("imageId").string().empty());
 }

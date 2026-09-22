@@ -787,6 +787,7 @@ private:
                       })},
             {"functions", std::move(functions)},
             {"backendVersion", "ghidra-cpp23/1.0"},
+            {"backendBuildTimestamp", RECODE_BACKEND_BUILD_TIMESTAMP},
             {"project", project_status()},
         });
         return result;
