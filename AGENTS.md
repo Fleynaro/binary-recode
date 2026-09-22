@@ -6,6 +6,25 @@
 - The primary objective is binary lifting: reimplementing analyzed binaries as new, readable source code while preserving their behavior.
 - Treat Ghidra compatibility as a foundation for analysis capabilities, not as the final scope. Do not optimize the project merely for patching, inspecting, or reproducing Ghidra behavior; build toward the larger end-to-end lifting and reimplementation goal.
 
+## Task Execution Reports
+
+- Every agent must create and maintain an English Markdown execution report for every task, including investigation-only, implementation, debugging, review, and documentation tasks.
+- Create the report at the beginning of the task under `tasks/`. Use the UTC start timestamp followed by a filesystem-safe task slug as the filename: `tasks/YYYY-MM-DD_HH-mm-ss_<task-slug>.md`. Use the actual task start time, keep the timestamp unchanged, and choose a short descriptive slug. The timestamp must be precise enough to keep reports chronologically sortable when multiple tasks start on the same day.
+- Do not postpone report creation until the task is complete. Update the report throughout the work and make the final update before reporting completion. If the `tasks/` directory does not exist, create it as part of starting the report.
+- The report's `Task Statement` must be written in clear English. When the user's original statement is not English, translate it and lightly edit or reorganize it for clarity and professional readability; do not translate mechanically or add assumptions. Preserve every requirement, constraint, acceptance criterion, and expected outcome. The original wording may be included as an additional quoted context section when useful, but it is not a substitute for the polished English statement.
+- Every report must contain these sections:
+  - `Task Statement`: the complete initial task, requirements, constraints, and expected outcome.
+  - `Execution Timeline`: chronological milestones, decisions, commands, and meaningful implementation steps, with relative or absolute timestamps where useful.
+  - `Implementation Details`: what changed or was investigated, why the approach was selected, and links to relevant repository files using relative Markdown references.
+  - `Problems and Resolutions`: each encountered problem, its symptoms and root cause when known, the attempted approaches, and the resolution or remaining limitation.
+  - `Validation`: builds, tests, scripts, static analysis, and manual checks, including exact commands, results, and links to relevant logs or reports when available.
+  - `Performance and Process Reflection`: a factual self-review of development speed and workflow efficiency.
+  - `Final Outcome`: completed requirements, intentionally omitted work, remaining risks, and follow-up work.
+- The `Performance and Process Reflection` section is mandatory and must quantify, whenever applicable: total wall-clock duration; time spent editing, investigating, building, and waiting; each test/build duration; how many times each test or validation command was run; whether a full or focused check was used and why; time lost to retries, setup, environment, or tooling; parallel-agent/worktree conflicts, rebases, blocked files, or duplicated work; and concrete changes that would make a similar task faster.
+- Optimize for fast feedback. Prefer the narrowest relevant build, test, or static-analysis command during iteration, avoid rerunning long full-project checks after every small edit, and reserve broader validation for appropriate milestones or the final verification. The report must explicitly explain any expensive command run repeatedly or any validation intentionally skipped.
+- Record failed commands and their durations rather than hiding them. Distinguish code failures from environmental, dependency, infrastructure, and parallel-worktree issues. If timing cannot be measured exactly, mark it as an estimate and state how it was obtained.
+- Keep reports factual and concise enough to remain useful for future process optimization. Never include secrets, credentials, or machine-specific values that should not be committed.
+
 ## C++ Project Documentation
 
 - The C++ project developed alongside Ghidra is a separate project, even though it resides in the same repository. Document it in its own directories, not in `/docs`.
@@ -24,9 +43,7 @@ The project uses environment variables. Keep this table up to date.
 | `GHIDRA_INSTALL_DIR` | Path to the installed Ghidra software. |
 | `GHIDRA_SOURCE_DIR` | Root directory of the original Ghidra source tree used for porting, behavior comparison, and source-level reference. |
 
-- Before running builds, tests, or tools, verify that the required environment variables exist and contain valid values.
 - Never hard-code environment-variable values in source code.
-- Never commit secrets, machine-specific paths, or other local environment values to Git.
 - When adding a new environment variable, add it to the table above and document its purpose.
 - The original Ghidra sources are always available through `GHIDRA_SOURCE_DIR` when needed. Agents must use them for tasks such as porting functionality from original Ghidra, comparing an existing port against the original implementation, tracing source behavior, or validating compatibility details.
 
