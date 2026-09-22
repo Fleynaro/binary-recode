@@ -467,7 +467,14 @@ for /f %%L in ('powershell -NoProfile -Command "$p=[IO.Path]::GetFullPath($env:O
 if not defined OBJECT_PATH_LENGTH exit /b 0
 if %OBJECT_PATH_LENGTH% LEQ 240 exit /b 0
 
-for %%D in (R S T U V W) do if not defined SHORT_BUILD_DRIVE if not exist "%%D:\" set "SHORT_BUILD_DRIVE=%%D"
+rem A stale SUBST mapping can point at a deleted worktree, making the root
+rem inaccessible even though the drive letter is still reserved. Check the
+rem SUBST table explicitly before probing the physical drive root.
+for %%D in (R S T U V W X Y Z) do (
+    set "SHORT_DRIVE_MAPPED="
+    for /f "tokens=1 delims=:" %%M in ('subst') do if /I "%%M"=="%%D" set "SHORT_DRIVE_MAPPED=1"
+    if not defined SHORT_DRIVE_MAPPED if not defined SHORT_BUILD_DRIVE if not exist "%%D:\NUL" set "SHORT_BUILD_DRIVE=%%D"
+)
 if not defined SHORT_BUILD_DRIVE (
     echo WARNING: No free drive letter was found for shortening the build path.
     echo          The build will continue with the original path.
