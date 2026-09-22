@@ -54,16 +54,32 @@ struct DecompilationInstructionProvenance {
     std::vector<std::uint64_t> clang_node_ids;
 };
 
+/// Preserves one analyzed SSA P-code operation and its explicit Varnode edges.
+/// The sequence value is stable for the lifetime of one decompilation result
+/// and is the bridge used by the High P-Code RPC projection.
+struct DecompilationPcodeOperationProvenance {
+    std::uint64_t sequence{};
+    std::string opcode;
+    std::uint32_t opcode_value{};
+    std::string address_space;
+    std::uint64_t address{};
+    std::optional<std::uint32_t> output_varnode;
+    std::vector<std::uint32_t> input_varnodes;
+    std::vector<std::uint64_t> clang_node_ids;
+};
+
 /// Stores the structured and textual artifacts of one decompiler task.
 struct Decompilation {
     FunctionKey function;
     Revision read_revision;
     DecompilationStatus status{DecompilationStatus::failed};
     std::string c_source;
+    std::string high_pcode;
     std::string control_flow_text;
     std::vector<Instruction> raw_instructions;
     std::vector<DecompilationMarkupNode> markup_nodes;
     std::vector<DecompilationVarnodeProvenance> varnode_provenance;
+    std::vector<DecompilationPcodeOperationProvenance> pcode_provenance;
     std::vector<DecompilationInstructionProvenance> instruction_provenance;
     std::optional<FunctionSignature> recovered_signature;
     std::vector<VariableDescription> recovered_variables;

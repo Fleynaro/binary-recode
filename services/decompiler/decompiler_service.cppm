@@ -281,6 +281,7 @@ public:
             decompilation.status = core::DecompilationStatus::complete;
             if (request.include_text)
                 decompilation.c_source = result.c_source;
+            decompilation.high_pcode = result.high_pcode;
             if (request.include_control_flow)
                 decompilation.control_flow_text = result.control_flow;
             const auto provider_project = request.providers.project ? request.providers.project : query_;
@@ -314,6 +315,18 @@ public:
                     varnode.defining_op,
                     varnode.high_variable_name,
                     varnode.clang_node_ids,
+                });
+            }
+            for (const auto& operation : result.pcode_provenance) {
+                decompilation.pcode_provenance.push_back(core::DecompilationPcodeOperationProvenance{
+                    operation.sequence,
+                    operation.opcode,
+                    operation.opcode_value,
+                    operation.address_space,
+                    operation.address,
+                    operation.output_varnode,
+                    operation.input_varnodes,
+                    operation.clang_node_ids,
                 });
             }
             for (const auto& instruction : result.instruction_provenance) {
