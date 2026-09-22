@@ -78,6 +78,22 @@ struct EventBatch {
     return result;
 }
 
+/// Encodes an ordered map using the same escaping rules as the compact event payload format.
+[[nodiscard]] inline std::string encode_fields(const std::map<std::string, std::string>& fields) {
+    std::string result;
+    for (const auto& [key, value] : fields) {
+        result += key;
+        result.push_back('=');
+        for (const auto character : value) {
+            if (character == '\\' || character == ';' || character == '=')
+                result.push_back('\\');
+            result.push_back(character);
+        }
+        result.push_back(';');
+    }
+    return result;
+}
+
 /// Decodes a deterministic event payload into escaped key/value fields.
 [[nodiscard]] inline std::map<std::string, std::string> decode_fields(std::string_view payload) {
     std::map<std::string, std::string> fields;

@@ -1061,6 +1061,73 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
               "type.uint64");
 }
 
+/// Verifies the real damage function can receive a structure pointer and that field renames regenerate its C source.
+TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerFieldRenameRegeneratesSource) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto snapshot = service().handle("workspace/load", object({}));
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
+        return candidate.at("entry").string() == "0x140001A00";
+    });
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "damage function 0x140001A00 is not projected";
+    const auto function_id = function->at("id").string();
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end()) << "damage source file is not generated";
+    const auto source_path = std::filesystem::path(source_file->at("absolutePath").string());
+    const auto read_source = [&source_path]() {
+        std::ifstream file(source_path, std::ios::binary);
+        if (!file)
+            throw std::runtime_error("Unable to read generated damage source: " + source_path.string());
+        std::ostringstream content;
+        content << file.rdbuf();
+        return content.str();
+    };
+
+    const auto structure = object({
+        {"id", "type.rpc.damage.ped"},
+        {"name", "Ped"},
+        {"kind", "struct"},
+        {"size", std::int64_t{32}},
+        {"alignment", std::int64_t{8}},
+        {"fileId", "type-file.rpc.damage.ped"},
+        {"fields", JsonValue{JsonValue::Array{object({{"id", "field.rpc.damage.ped.18"},
+                                                      {"name", "field_0x18"},
+                                                      {"typeId", "type.uint32"},
+                                                      {"offset", std::int64_t{24}},
+                                                      {"length", std::int64_t{4}},
+                                                      {"ordinal", std::int64_t{0}}})}}},
+    });
+    static_cast<void>(
+        service().handle("type/create", object({{"type", structure}, {"relativePath", "types/rpc-damage-ped.h"}})));
+    static_cast<void>(
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.damage.ped.pointer"},
+                                                                 {"name", "PedPtr"},
+                                                                 {"kind", "pointer"},
+                                                                 {"size", std::int64_t{8}},
+                                                                 {"alignment", std::int64_t{8}},
+                                                                 {"targetTypeId", "type.rpc.damage.ped"},
+                                                                 {"fileId", "type-file.rpc.damage.ped.pointer"}})}})));
+
+    const auto parameter_id = function_id + ".parameter.0";
+    const auto assigned =
+        service().handle("source/setSymbolType", object({{"symbolId", parameter_id},
+                                                         {"targetKind", "parameter"},
+                                                         {"ownerTypeId", function_id},
+                                                         {"newTypeId", "type.rpc.damage.ped.pointer"}}));
+    EXPECT_EQ(assigned.at("entityId").string(), parameter_id);
+    const auto typed_source = read_source();
+    EXPECT_NE(typed_source.find("field_0x18"), std::string::npos) << typed_source;
+
+    const auto renamed = service().handle("source/renameSymbol",
+                                          object({{"symbolId", "field.rpc.damage.ped.18"}, {"newName", "index"}}));
+    EXPECT_EQ(renamed.at("entityId").string(), "field.rpc.damage.ped.18");
+    const auto renamed_source = read_source();
+    EXPECT_NE(renamed_source.find("index"), std::string::npos) << renamed_source;
+    EXPECT_EQ(renamed_source.find("field_0x18"), std::string::npos) << renamed_source;
+}
+
 /// Verifies global search correlation, function/type/field categories, empty queries, and immutable deletion errors.
 TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
