@@ -580,6 +580,26 @@ private:
             function.name = std::move(*name);
             function.body.add(core::AddressRange{function.key.entry, core::Address{function.key.entry.space, *end}});
             function.analysis_status = fields.contains("status") ? fields.at("status") : "materialized";
+            if (fields.contains("has_signature") && fields.at("has_signature") == "1") {
+                core::FunctionSignature signature;
+                signature.return_type = core::DataTypeId{fields.at("signature.return_type")};
+                signature.calling_convention.name = fields.at("signature.calling_convention");
+                signature.variadic = fields.at("signature.variadic") == "1";
+                signature.no_return = fields.at("signature.no_return") == "1";
+                signature.source = fields.at("signature.source");
+                const auto parameter_count =
+                    static_cast<std::size_t>(std::stoull(fields.at("signature.parameter_count")));
+                for (std::size_t index = 0; index < parameter_count; ++index) {
+                    const auto prefix = "signature.parameter." + std::to_string(index) + ".";
+                    signature.parameters.push_back(
+                        core::FunctionParameter{fields.at(prefix + "name"),
+                                                core::DataTypeId{fields.at(prefix + "type")},
+                                                {},
+                                                static_cast<std::uint32_t>(std::stoul(fields.at(prefix + "ordinal"))),
+                                                false});
+                }
+                function.signature = std::move(signature);
+            }
             functions_[function.key.entry] = std::move(function);
         } else if (event.event_type == "SymbolStateChanged") {
             auto id = require("id");

@@ -2382,6 +2382,83 @@ private:
                 params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
             if (!facade_ || !facade_->query()->data_type(target))
                 throw RpcError{-32602, "Unknown assigned data type: " + target};
+            if (target_kind == "parameter") {
+                const auto separator = id.find(".parameter.");
+                if (separator == std::string::npos)
+                    throw RpcError{-32602, "Parameter symbol ID is malformed: " + id};
+                const auto function_id = id.substr(0, separator);
+                const auto index_text = id.substr(separator + std::string_view{".parameter."}.size());
+                std::size_t index{};
+                try {
+                    index = std::stoull(index_text);
+                } catch (const std::exception&) {
+                    throw RpcError{-32602, "Parameter symbol ID has an invalid ordinal: " + id};
+                }
+                for (const auto& function : functions_) {
+                    if (function.key.entity.value() != function_id)
+                        continue;
+                    std::optional<core::FunctionSignature> recovered_signature = function.signature;
+                    if (!recovered_signature) {
+                        const auto decompiled = facade_->decompile(function.key).get();
+                        if (!decompiled || decompiled->c_source.empty())
+                            throw RpcError{-32602, "Function parameter has no recoverable signature: " + id};
+                        const auto open = decompiled->c_source.find('(');
+                        const auto close = decompiled->c_source.find(')', open == std::string::npos ? 0 : open + 1);
+                        if (open == std::string::npos || close == std::string::npos || close <= open + 1)
+                            throw RpcError{-32602, "Function parameter signature could not be recovered: " + id};
+                        core::FunctionSignature signature;
+                        signature.return_type = core::DataTypeId{"type.void"};
+                        const auto parameter_text = decompiled->c_source.substr(open + 1, close - open - 1);
+                        std::size_t cursor = 0;
+                        while (cursor < parameter_text.size()) {
+                            const auto comma = parameter_text.find(',', cursor);
+                            const auto end = comma == std::string::npos ? parameter_text.size() : comma;
+                            const auto first = parameter_text.find_first_not_of(" \t\r\n", cursor);
+                            const auto last = parameter_text.find_last_not_of(" \t\r\n", end == 0 ? 0 : end - 1);
+                            if (first != std::string::npos && last >= first) {
+                                const auto parameter = parameter_text.substr(first, last - first + 1);
+                                const auto name_start = parameter.find_last_of(" \t");
+                                const auto name = name_start == std::string::npos
+                                                      ? "param_" + std::to_string(signature.parameters.size() + 1)
+                                                      : parameter.substr(name_start + 1);
+                                signature.parameters.push_back(
+                                    core::FunctionParameter{name,
+                                                            core::DataTypeId{"type.uint64"},
+                                                            {},
+                                                            static_cast<std::uint32_t>(signature.parameters.size()),
+                                                            false});
+                            }
+                            if (comma == std::string::npos)
+                                break;
+                            cursor = comma + 1;
+                        }
+                        recovered_signature = std::move(signature);
+                    }
+                    if (index >= recovered_signature->parameters.size())
+                        throw RpcError{-32602, "Function parameter ordinal is outside the recovered signature: " + id};
+                    auto signature = *recovered_signature;
+                    signature.parameters[index].type = core::DataTypeId{target};
+                    const core::contracts::CommandRequest request{
+                        core::CommandId{"rpc-set-parameter-type-" + id + "-" + std::to_string(source_version())},
+                        core::ProjectId{descriptor_.id},
+                        core::CorrelationId{"rpc-set-parameter-type-correlation-" + id},
+                        std::nullopt,
+                        facade_->query()->current_revision(),
+                        core::contracts::ExecutionMode::inline_mode,
+                        core::contracts::WorkPriority::interactive,
+                        core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
+                    const auto committed = facade_->execute(request);
+                    if (!committed)
+                        throw RpcError{-32602, committed.error().message};
+                    if (committed->status != core::contracts::CommandStatus::completed)
+                        throw RpcError{-32001, "Function parameter type assignment did not complete"};
+                    refresh_model();
+                    ++source_revision_;
+                    const auto revision = committed->committed_revision.value_or(core::Revision{source_version()});
+                    return type_mutation_result(id, revision.value, function_id);
+                }
+                throw RpcError{-32602, "Unknown function parameter: " + id};
+            }
             for (auto type : facade_->query()->data_types()) {
                 if (target_kind == "return-type" && type.id == owner_type_id && type.function_signature) {
                     type.function_signature->return_type = target;

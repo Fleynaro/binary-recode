@@ -149,6 +149,115 @@ private:
     std::uint64_t root_entry_{};
 };
 
+/// Converts projected canonical data types into the provider descriptions used by native decompilation.
+class QueryTypeProvider final : public recode::decompiler::TypeProvider {
+public:
+    /// Captures the immutable project query for one decompilation task.
+    explicit QueryTypeProvider(std::shared_ptr<const core::contracts::IProjectQuery> query)
+        : query_(std::move(query)) {}
+
+    /// Resolves a canonical type ID or source name to native type metadata.
+    [[nodiscard]] std::optional<recode::decompiler::TypeDescription> type_named(std::string_view name) const override {
+        if (!query_)
+            return std::nullopt;
+        const auto types = query_->data_types();
+        const auto found =
+            std::ranges::find_if(types, [name](const auto& type) { return type.id == name || type.name == name; });
+        if (found == types.end())
+            return std::nullopt;
+        return describe(*found);
+    }
+
+private:
+    /// Maps a canonical type kind to the native decompiler kind enum.
+    [[nodiscard]] static recode::decompiler::TypeKind type_kind(core::DataTypeKind kind) {
+        switch (kind) {
+            case core::DataTypeKind::void_type:
+                return recode::decompiler::TypeKind::void_type;
+            case core::DataTypeKind::boolean:
+                return recode::decompiler::TypeKind::boolean;
+            case core::DataTypeKind::signed_integer:
+                return recode::decompiler::TypeKind::signed_integer;
+            case core::DataTypeKind::unsigned_integer:
+                return recode::decompiler::TypeKind::unsigned_integer;
+            case core::DataTypeKind::floating_point:
+                return recode::decompiler::TypeKind::floating_point;
+            case core::DataTypeKind::pointer:
+                return recode::decompiler::TypeKind::pointer;
+            case core::DataTypeKind::array:
+                return recode::decompiler::TypeKind::array;
+            case core::DataTypeKind::structure:
+                return recode::decompiler::TypeKind::structure;
+            case core::DataTypeKind::union_type:
+                return recode::decompiler::TypeKind::union_type;
+            case core::DataTypeKind::typedef_type:
+                return recode::decompiler::TypeKind::typedef_type;
+            case core::DataTypeKind::enumeration:
+                return recode::decompiler::TypeKind::enumeration;
+            case core::DataTypeKind::function_definition:
+            case core::DataTypeKind::unknown:
+                return recode::decompiler::TypeKind::signed_integer;
+        }
+        return recode::decompiler::TypeKind::signed_integer;
+    }
+
+    /// Copies one canonical descriptor while retaining canonical references for recursive lookup.
+    [[nodiscard]] static recode::decompiler::TypeDescription describe(const core::DataTypeDescriptor& source) {
+        recode::decompiler::TypeDescription result;
+        result.name = source.name;
+        result.size = source.size;
+        result.kind = type_kind(source.kind);
+        result.signed_value = source.signed_value;
+        result.element_type = source.element_type;
+        result.element_count = source.element_count;
+        result.declaration = source.declaration;
+        for (const auto& field : source.fields)
+            result.fields.push_back({field.name, field.type_id, field.offset});
+        for (const auto& value : source.enum_values)
+            result.enum_values.push_back({value.name, value.value});
+        return result;
+    }
+
+    std::shared_ptr<const core::contracts::IProjectQuery> query_;
+};
+
+/// Exposes projected function signatures as address-keyed native prototypes.
+class QueryPrototypeProvider final : public recode::decompiler::PrototypeProvider {
+public:
+    /// Captures the immutable project query for one decompilation task.
+    explicit QueryPrototypeProvider(std::shared_ptr<const core::contracts::IProjectQuery> query)
+        : query_(std::move(query)) {}
+
+    /// Returns the current projected signature for a function entry.
+    [[nodiscard]] std::optional<recode::decompiler::PrototypeDescription>
+    prototype_at(std::uint64_t address) const override {
+        if (!query_)
+            return std::nullopt;
+        const auto functions = query_->functions();
+        const auto found = std::ranges::find_if(
+            functions, [address](const auto& function) { return function.key.entry.offset == address; });
+        if (found == functions.end() || !found->signature)
+            return std::nullopt;
+        recode::decompiler::PrototypeDescription result;
+        result.calling_convention =
+            found->signature->calling_convention.name.empty() ? "default" : found->signature->calling_convention.name;
+        result.return_type = found->signature->return_type.value();
+        result.no_return = found->signature->no_return;
+        for (const auto& parameter : found->signature->parameters) {
+            std::optional<recode::decompiler::Storage> storage;
+            if (!parameter.storage.empty()) {
+                const auto& location = parameter.storage.front();
+                storage = recode::decompiler::Storage{location.space.name(), location.offset, location.size};
+            }
+            result.parameters.push_back({parameter.name, parameter.type.value(), std::move(storage), {}});
+        }
+        return result;
+    }
+
+private:
+    std::shared_ptr<const core::contracts::IProjectQuery> query_;
+};
+
 /// Marks direct jumps into known function entries as bounded tail calls so the
 /// native flow engine does not search for the callee's operation in the root body.
 class QueryFlowProvider final : public recode::decompiler::FlowProvider {
@@ -256,10 +365,13 @@ public:
             recode::decompiler::ProviderContext native_context;
             native_context.pcode = legacy_pcode;
             native_context.memory = legacy_memory;
-            native_context.functions = std::make_shared<QueryFunctionProvider>(
-                request.providers.project ? request.providers.project : query_, request.function.key.entry.offset);
-            native_context.flow = std::make_shared<QueryFlowProvider>(
-                request.providers.project ? request.providers.project : query_, request.function.key.entry.offset);
+            const auto provider_project = request.providers.project ? request.providers.project : query_;
+            native_context.types = std::make_shared<QueryTypeProvider>(provider_project);
+            native_context.prototypes = std::make_shared<QueryPrototypeProvider>(provider_project);
+            native_context.functions =
+                std::make_shared<QueryFunctionProvider>(provider_project, request.function.key.entry.offset);
+            native_context.flow =
+                std::make_shared<QueryFlowProvider>(provider_project, request.function.key.entry.offset);
             recode::decompiler::Decompiler native{architecture, std::move(native_context)};
             const auto ranges = request.function.body.ranges();
             if (ranges.empty())
@@ -283,7 +395,6 @@ public:
                 decompilation.c_source = result.c_source;
             if (request.include_control_flow)
                 decompilation.control_flow_text = result.control_flow;
-            const auto provider_project = request.providers.project ? request.providers.project : query_;
             if (provider_project)
                 for (const auto& instruction : provider_project->instructions())
                     if (instruction.key.address.space == request.function.key.entry.space &&

@@ -672,6 +672,27 @@ private:
                                                 {}};
     }
 
+    /// Persists a user-assigned function signature so subsequent decompilations receive the updated prototype.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse>
+    handle_command(const core::contracts::AssignFunctionSignature& command,
+                   const core::contracts::CommandRequest& request) {
+        auto current = projection_->function_at(command.function.entry);
+        if (!current)
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::invalid_argument, "Cannot update an unknown function"));
+        current->signature = command.signature;
+        const auto draft = core::events::function_state_changed(config_.id, *current, request.correlation, "user");
+        const auto committed = commit(std::span{&draft, 1}, request.expected_revision);
+        if (!committed)
+            return std::unexpected(committed.error());
+        return core::contracts::CommandResponse{request.id,
+                                                core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{*current},
+                                                {},
+                                                committed->committed_revision,
+                                                {}};
+    }
+
     /// Routes a user-created function through the same function projection event as analysis output.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     handle_command(const core::contracts::CreateFunction& command, const core::contracts::CommandRequest& request) {
