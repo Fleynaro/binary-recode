@@ -26,9 +26,16 @@ target_link_libraries(recode_runtime_project PUBLIC
     ReCode::Analyzer
 )
 target_compile_features(recode_runtime_project PUBLIC cxx_std_23)
-target_compile_definitions(recode_runtime_project PUBLIC
-    SLEIGH_RUNTIME_SPECIFICATION_DIR="${CMAKE_SOURCE_DIR}/services/sleigh/specifications"
-)
+if(DEFINED ENV{RECODE_SOURCE_ROOT})
+    file(TO_CMAKE_PATH "$ENV{RECODE_SOURCE_ROOT}/services/sleigh/specifications" RECODE_SLEIGH_RUNTIME_SPECIFICATION_DIR)
+    target_compile_definitions(recode_runtime_project PUBLIC
+        SLEIGH_RUNTIME_SPECIFICATION_DIR="${RECODE_SLEIGH_RUNTIME_SPECIFICATION_DIR}"
+    )
+else()
+    target_compile_definitions(recode_runtime_project PUBLIC
+        SLEIGH_RUNTIME_SPECIFICATION_DIR="${CMAKE_SOURCE_DIR}/services/sleigh/specifications"
+    )
+endif()
 
 if(BUILD_TESTING)
     add_subdirectory(tests)

@@ -3,6 +3,7 @@ setlocal
 
 set "SCRIPT_DIR=%~dp0"
 set "BUILD_ARGUMENTS=%*"
+if not defined RECODE_SOURCE_ROOT set "RECODE_SOURCE_ROOT=%SCRIPT_DIR:~0,-1%"
 
 rem MSVC has a short object-file path limit. Re-enter through a temporary
 rem SUBST drive when this checkout is nested deeply enough to exceed it.
@@ -310,6 +311,10 @@ if /I "%~3"=="--clean" (
     if exist "%BUILD_DIR%" rmdir /s /q "%BUILD_DIR%"
 )
 
+if /I "%MODE%"=="rpc" call :clear_published_backend
+if /I "%MODE%"=="all" call :clear_published_backend
+if errorlevel 1 exit /b 1
+
 if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="hello" set "BUILD_TARGET=hello_service"
     if /I "%MODE%"=="core" set "BUILD_TARGET=recode_core"
@@ -421,10 +426,36 @@ if "%RUN_TESTS%"=="1" (
 
 if "%RUN_TESTS%"=="1" if "%AUTO_TTD_TRACE%"=="1" call :cleanup_ttd_trace
 
+if /I "%MODE%"=="rpc" call :publish_backend
+if /I "%MODE%"=="all" call :publish_backend
+if errorlevel 1 exit /b 1
+
 echo Build completed successfully.
 echo Build mode: %MODE%
 echo Build directory: "%BUILD_DIR%"
 endlocal
+exit /b 0
+
+:clear_published_backend
+if not defined RECODE_SOURCE_ROOT exit /b 0
+if exist "%RECODE_SOURCE_ROOT%\build\ghidra-backend.exe" del /q /f "%RECODE_SOURCE_ROOT%\build\ghidra-backend.exe"
+for %%D in (sqlite3.dll pugixml.dll zd.dll) do if exist "%RECODE_SOURCE_ROOT%\build\%%D" del /q /f "%RECODE_SOURCE_ROOT%\build\%%D"
+exit /b 0
+
+:publish_backend
+if not defined RECODE_SOURCE_ROOT (
+    echo ERROR: RECODE_SOURCE_ROOT is not available for backend publication.
+    exit /b 1
+)
+if not exist "%BUILD_DIR%\ghidra-backend.exe" (
+    echo ERROR: The RPC backend executable was not produced at "%BUILD_DIR%\ghidra-backend.exe".
+    exit /b 1
+)
+if not exist "%RECODE_SOURCE_ROOT%\build" mkdir "%RECODE_SOURCE_ROOT%\build"
+copy /y "%BUILD_DIR%\ghidra-backend.exe" "%RECODE_SOURCE_ROOT%\build\ghidra-backend.exe" >nul
+if errorlevel 1 exit /b 1
+for %%D in (sqlite3.dll pugixml.dll zd.dll) do if exist "%BUILD_DIR%\%%D" copy /y "%BUILD_DIR%\%%D" "%RECODE_SOURCE_ROOT%\build\%%D" >nul
+echo Published RPC backend: "%RECODE_SOURCE_ROOT%\build\ghidra-backend.exe"
 exit /b 0
 
 :run_from_short_path
