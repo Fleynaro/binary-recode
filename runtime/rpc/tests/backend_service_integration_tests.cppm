@@ -698,6 +698,53 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         -32602, "non-negative");
 }
 
+/// Verifies that cursor resolution distinguishes a field token from the same text inside its type name.
+TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifierBoundaries) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto tree = service().handle("source/tree", object({}));
+    const auto player_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
+        return file.at("relativePath").string() == "types/player.h";
+    });
+    ASSERT_NE(player_file, tree.at("files").array().end());
+    const auto path = player_file->at("absolutePath").string();
+    std::ifstream source_file(path);
+    ASSERT_TRUE(source_file) << "Unable to read generated player header: " << path;
+    std::ostringstream source;
+    source << source_file.rdbuf();
+    const auto source_text = source.str();
+    const auto field_marker = source_text.find("uint32_t id;");
+    ASSERT_NE(field_marker, std::string::npos);
+    const auto line_start = source_text.rfind('\n', field_marker);
+    const auto line_end = source_text.find('\n', field_marker);
+    ASSERT_NE(line_end, std::string::npos);
+    const auto line_number = static_cast<std::int64_t>(
+        std::count(source_text.begin(), source_text.begin() + static_cast<std::ptrdiff_t>(field_marker), '\n'));
+    const auto line_text = source_text.substr(line_start == std::string::npos ? 0U : line_start + 1U,
+                                              line_end - (line_start == std::string::npos ? 0U : line_start + 1U));
+    const auto type_position = line_text.find("uint32_t");
+    const auto field_position = line_text.find("id", type_position + std::string_view{"uint32_t"}.size());
+    ASSERT_NE(type_position, std::string::npos);
+    ASSERT_NE(field_position, std::string::npos);
+
+    const auto type_symbol =
+        service().handle("source/resolveSymbol", object({{"documentPath", path},
+                                                         {"line", line_number},
+                                                         {"character", static_cast<std::int64_t>(type_position)}}));
+    ASSERT_FALSE(type_symbol.is_null());
+    EXPECT_EQ(type_symbol.at("entityType").string(), "field");
+    EXPECT_EQ(type_symbol.at("entityId").string(), "type.player.field.id");
+    EXPECT_EQ(type_symbol.at("editTarget").string(), "type");
+    EXPECT_EQ(type_symbol.at("fieldId").string(), "type.player.field.id");
+
+    const auto field_symbol =
+        service().handle("source/resolveSymbol", object({{"documentPath", path},
+                                                         {"line", line_number},
+                                                         {"character", static_cast<std::int64_t>(field_position)}}));
+    ASSERT_FALSE(field_symbol.is_null());
+    EXPECT_EQ(field_symbol.at("entityId").string(), "type.player.field.id");
+    EXPECT_EQ(field_symbol.at("editTarget").string(), "name");
+}
+
 /// Verifies all editable type families, complete details, stale revisions, impact, and deletion dependencies.
 TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
@@ -943,6 +990,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
                   .at("typeId")
                   .string(),
               "type.rpc.mutation.pointer");
+    EXPECT_EQ(service()
+                  .handle("type/get", object({{"typeId", "type.rpc.mutation.struct"}}))
+                  .at("fields")
+                  .array()
+                  .front()
+                  .at("typeName")
+                  .string(),
+              "RpcMutationStruct*");
     const auto array_field =
         service().handle("source/setSymbolType",
                          object({{"symbolId", "field.rpc.mutation.first"}, {"newTypeId", "type.rpc.mutation.array"}}));

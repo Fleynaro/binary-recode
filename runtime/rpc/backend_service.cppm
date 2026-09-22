@@ -1483,23 +1483,6 @@ private:
     /// Renders all types bound to one readonly header in stable binding order.
     [[nodiscard]] std::string generated_type_file(const std::vector<core::DataTypeDescriptor>& types,
                                                   std::string_view relative_path) const {
-        const auto type_name = [this](std::string_view id) {
-            if (facade_) {
-                if (const auto type = facade_->query()->data_type(id))
-                    return type->name;
-            }
-            return std::string{id};
-        };
-        const std::function<std::string(std::string_view)> spelling = [this, &spelling](std::string_view id) {
-            const auto type = facade_ ? facade_->query()->data_type(id) : std::nullopt;
-            if (!type)
-                return std::string{id};
-            if (type->kind == core::DataTypeKind::pointer)
-                return spelling(type->element_type) + "*";
-            if (type->kind == core::DataTypeKind::array)
-                return spelling(type->element_type) + "[" + std::to_string(type->element_count) + "]";
-            return type->name;
-        };
         const auto comment = [](std::string value) {
             for (auto& character : value)
                 if (character == '\r' || character == '\n')
@@ -1555,7 +1538,8 @@ private:
                     result += type.name + " {\n";
                     for (const auto& field : type.fields) {
                         const auto referenced = facade_->query()->data_type(field.type_id);
-                        const auto field_type = referenced ? spelling(field.type_id) : std::string{"void"};
+                        const auto field_type =
+                            referenced ? source_type_spelling_for_id(field.type_id) : std::string{"void"};
                         result += "    " + field_type + " " + field.name + ";";
                         result += " // offset " + std::to_string(field.offset) + " | " +
                                   (field.comment.empty() ? "No comment" : comment(field.comment));
@@ -1572,7 +1556,7 @@ private:
                     result += "};\n";
                     break;
                 case core::DataTypeKind::typedef_type:
-                    result += "using " + type.name + " = " + spelling(type.element_type) + ";\n";
+                    result += "using " + type.name + " = " + source_type_spelling_for_id(type.element_type) + ";\n";
                     break;
                 case core::DataTypeKind::function_definition:
                     if (!type.function_signature) {
@@ -1582,12 +1566,13 @@ private:
                     for (const auto& parameter : type.function_signature->parameters)
                         result += "// Parameter " + parameter.name + ": " +
                                   (parameter.comment.empty() ? "No comment" : comment(parameter.comment)) + "\n";
-                    result += "using " + type.name + " = " + spelling(type.function_signature->return_type) + "(*) (";
+                    result += "using " + type.name + " = " +
+                              source_type_spelling_for_id(type.function_signature->return_type) + "(*) (";
                     for (std::size_t index = 0; index < type.function_signature->parameters.size(); ++index) {
                         if (index != 0)
                             result += ", ";
                         const auto& parameter = type.function_signature->parameters[index];
-                        result += spelling(parameter.type_id) + " " + parameter.name;
+                        result += source_type_spelling_for_id(parameter.type_id) + " " + parameter.name;
                     }
                     if (type.function_signature->variadic) {
                         if (!type.function_signature->parameters.empty())
@@ -2141,23 +2126,6 @@ private:
         const auto path = required_string(params, "documentPath");
         JsonValue::Array entries;
         JsonValue::Array mappings;
-        const auto type_name = [this](std::string_view id) {
-            if (facade_) {
-                if (const auto type = facade_->query()->data_type(id))
-                    return type->name;
-            }
-            return std::string{id};
-        };
-        const std::function<std::string(std::string_view)> spelling = [this, &spelling](std::string_view id) {
-            const auto type = facade_ ? facade_->query()->data_type(id) : std::nullopt;
-            if (!type)
-                return std::string{id};
-            if (type->kind == core::DataTypeKind::pointer)
-                return spelling(type->element_type) + "*";
-            if (type->kind == core::DataTypeKind::array)
-                return spelling(type->element_type) + "[" + std::to_string(type->element_count) + "]";
-            return type->name;
-        };
         if (facade_) {
             for (const auto& file : facade_->query()->data_type_files()) {
                 if (path.find(file.relative_path) == std::string::npos)
@@ -2181,13 +2149,13 @@ private:
                                              std::size_t last_line) -> std::optional<JsonValue> {
                     for (std::size_t line_index = first_line; line_index < last_line && line_index < lines.size();
                          ++line_index) {
-                        const auto character = lines[line_index].find(token);
-                        if (character == std::string::npos)
+                        const auto character = find_identifier(lines[line_index], token);
+                        if (!character)
                             continue;
                         return source_range(static_cast<std::uint32_t>(line_index),
-                                            static_cast<std::uint32_t>(character),
+                                            static_cast<std::uint32_t>(*character),
                                             static_cast<std::uint32_t>(line_index),
-                                            static_cast<std::uint32_t>(character + token.size()));
+                                            static_cast<std::uint32_t>(*character + token.size()));
                     }
                     return std::nullopt;
                 };
@@ -2291,16 +2259,6 @@ private:
         const auto character = params.at("character").integer();
         if (line < 0 || character < 0)
             throw RpcError{-32602, "Source line and character must be non-negative"};
-        const std::function<std::string(std::string_view)> spelling = [this, &spelling](std::string_view id) {
-            const auto type = facade_ ? facade_->query()->data_type(id) : std::nullopt;
-            if (!type)
-                return std::string{id};
-            if (type->kind == core::DataTypeKind::pointer)
-                return spelling(type->element_type) + "*";
-            if (type->kind == core::DataTypeKind::array)
-                return spelling(type->element_type) + "[" + std::to_string(type->element_count) + "]";
-            return type->name;
-        };
         std::string normalized_path = path;
         std::ranges::replace(normalized_path, '\\', '/');
         bool known_document = false;
@@ -2385,17 +2343,23 @@ private:
                         return make_symbol("type", type->id, type->name, "comment", line, 0,
                                            lines[marker_line - 1].size(), {}, {}, type->comment);
                     const auto declaration_line = marker_line + 1;
-                    const auto declaration_name = lines[declaration_line].find(type->name);
-                    if (declaration_name != std::string::npos)
+                    const auto declaration_name = find_identifier(lines[declaration_line], type->name);
+                    if (declaration_name)
                         if (auto result = make_symbol("type", type->id, type->name, "name", declaration_line,
-                                                      declaration_name, declaration_name + type->name.size());
+                                                      *declaration_name, *declaration_name + type->name.size());
                             !result.is_null())
                             return result;
                     for (const auto& field : type->fields) {
                         for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
                              ++candidate_line) {
-                            const auto name_position = lines[candidate_line].find(field.name);
-                            if (name_position == std::string::npos)
+                            const auto referenced = facade_->query()->data_type(field.type_id);
+                            const auto field_type_name =
+                                referenced ? source_type_spelling_for_id(field.type_id) : field.type_id;
+                            const auto type_position = find_identifier(lines[candidate_line], field_type_name);
+                            const auto name_position =
+                                find_identifier(lines[candidate_line], field.name,
+                                                type_position ? *type_position + field_type_name.size() : 0U);
+                            if (!name_position)
                                 continue;
                             const auto comment_position = lines[candidate_line].find("//");
                             if (comment_position != std::string::npos)
@@ -2406,16 +2370,13 @@ private:
                                     !result.is_null())
                                     return result;
                             if (auto result =
-                                    make_symbol("field", field.id, field.name, "name", candidate_line, name_position,
-                                                name_position + field.name.size(), field.type_id, {}, field.comment);
+                                    make_symbol("field", field.id, field.name, "name", candidate_line, *name_position,
+                                                *name_position + field.name.size(), field.type_id, {}, field.comment);
                                 !result.is_null())
                                 return result;
-                            const auto referenced = facade_->query()->data_type(field.type_id);
-                            const auto field_type_name = referenced ? spelling(field.type_id) : field.type_id;
-                            const auto type_position = lines[candidate_line].find(field_type_name);
-                            if (type_position != std::string::npos)
+                            if (type_position)
                                 if (auto result = make_symbol("field", field.id, field.name, "type", candidate_line,
-                                                              type_position, type_position + field_type_name.size(),
+                                                              *type_position, *type_position + field_type_name.size(),
                                                               field.type_id, {}, field.comment);
                                     !result.is_null())
                                     return result;
@@ -2425,8 +2386,8 @@ private:
                     for (const auto& value : type->enum_values) {
                         for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
                              ++candidate_line) {
-                            const auto name_position = lines[candidate_line].find(value.name);
-                            if (name_position == std::string::npos)
+                            const auto name_position = find_identifier(lines[candidate_line], value.name);
+                            if (!name_position)
                                 continue;
                             const auto comment_position = lines[candidate_line].find("//");
                             if (comment_position != std::string::npos)
@@ -2438,11 +2399,11 @@ private:
                                     !result.is_null())
                                     return result;
                             if (auto result = make_symbol("enum-value", value.id, value.name, "name", candidate_line,
-                                                          name_position, name_position + value.name.size(), type->id,
+                                                          *name_position, *name_position + value.name.size(), type->id,
                                                           std::to_string(value.value), value.comment);
                                 !result.is_null())
                                 return result;
-                            const auto equals = lines[candidate_line].find('=', name_position + value.name.size());
+                            const auto equals = lines[candidate_line].find('=', *name_position + value.name.size());
                             if (equals != std::string::npos) {
                                 const auto literal_start = lines[candidate_line].find_first_not_of(" \t", equals + 1);
                                 const auto literal_end = lines[candidate_line].find_first_of(", ", literal_start);
@@ -2459,7 +2420,8 @@ private:
                     }
                     if (type->function_signature) {
                         std::string signature_line =
-                            "using " + type->name + " = " + spelling(type->function_signature->return_type) + "(*) (";
+                            "using " + type->name + " = " +
+                            source_type_spelling_for_id(type->function_signature->return_type) + "(*) (";
                         const auto signature_line_number =
                             marker_line + 1 + static_cast<std::int64_t>(type->function_signature->parameters.size());
                         const auto& signature_source = lines[signature_line_number];
@@ -2484,16 +2446,16 @@ private:
                             if (signature_line.back() != '(')
                                 signature_line += ", ";
                             const auto start_character = signature_line.size();
-                            signature_line += spelling(parameter.type_id) + " " + parameter.name;
-                            const auto name_position = signature_line.find(parameter.name, start_character);
-                            if (name_position != std::string::npos)
+                            signature_line += source_type_spelling_for_id(parameter.type_id) + " " + parameter.name;
+                            const auto name_position = find_identifier(signature_line, parameter.name, start_character);
+                            if (name_position)
                                 if (auto result = make_symbol("type-parameter", parameter.id, parameter.name, "name",
-                                                              signature_line_number, name_position,
-                                                              name_position + parameter.name.size(), parameter.type_id,
+                                                              signature_line_number, *name_position,
+                                                              *name_position + parameter.name.size(), parameter.type_id,
                                                               {}, parameter.comment);
                                     !result.is_null())
                                     return result;
-                            const auto parameter_type_name = spelling(parameter.type_id);
+                            const auto parameter_type_name = source_type_spelling_for_id(parameter.type_id);
                             if (auto result = make_symbol("type-parameter", parameter.id, parameter.name, "type",
                                                           signature_line_number, start_character,
                                                           start_character + parameter_type_name.size(),
@@ -2895,13 +2857,88 @@ private:
         return iterator->second;
     }
 
-    /// Resolves a stable data-type ID to the display name used in generated C++.
-    [[nodiscard]] std::string type_name_for_id(std::string_view id) const {
-        if (facade_) {
-            if (const auto type = facade_->query()->data_type(id))
-                return type->name;
+    /// Finds one complete identifier token without matching a substring inside another identifier.
+    [[nodiscard]] static std::optional<std::size_t> find_identifier(std::string_view line, std::string_view token,
+                                                                    std::size_t start = 0) {
+        if (token.empty())
+            return std::nullopt;
+        const auto is_identifier_character = [](char value) {
+            return std::isalnum(static_cast<unsigned char>(value)) || value == '_';
+        };
+        for (auto position = line.find(token, start); position != std::string_view::npos;
+             position = line.find(token, position + 1U)) {
+            const bool starts_identifier = position == 0 || !is_identifier_character(line[position - 1U]);
+            const auto end = position + token.size();
+            const bool ends_identifier = end == line.size() || !is_identifier_character(line[end]);
+            if (starts_identifier && ends_identifier)
+                return position;
         }
-        return std::string{id};
+        return std::nullopt;
+    }
+
+    /// Resolves a stable data-type ID to the unparenthesized spelling emitted in generated source.
+    [[nodiscard]] std::string source_type_spelling_for_id(std::string_view id) const {
+        const std::function<std::string(std::string_view, std::set<std::string>&)> spelling =
+            [this, &spelling](std::string_view current_id, std::set<std::string>& active) {
+                if (!facade_)
+                    return std::string{current_id};
+                const auto type = facade_->query()->data_type(current_id);
+                if (!type)
+                    return std::string{current_id};
+                if (!active.insert(type->id).second)
+                    return type->name;
+                if (type->kind == core::DataTypeKind::pointer) {
+                    const auto result = spelling(type->element_type, active) + "*";
+                    active.erase(type->id);
+                    return result;
+                }
+                if (type->kind == core::DataTypeKind::array) {
+                    const auto result =
+                        spelling(type->element_type, active) + "[" + std::to_string(type->element_count) + "]";
+                    active.erase(type->id);
+                    return result;
+                }
+                const auto result = type->name;
+                active.erase(type->id);
+                return result;
+            };
+        std::set<std::string> active;
+        return spelling(id, active);
+    }
+
+    /// Resolves a stable data-type ID to the complete C++ spelling used by DTOs.
+    [[nodiscard]] std::string type_name_for_id(std::string_view id) const {
+        const std::function<std::pair<std::string, core::DataTypeKind>(std::string_view, std::set<std::string>&)>
+            spelling = [this, &spelling](std::string_view current_id,
+                                         std::set<std::string>& active) -> std::pair<std::string, core::DataTypeKind> {
+            if (!facade_)
+                return {std::string{current_id}, core::DataTypeKind::unknown};
+            const auto type = facade_->query()->data_type(current_id);
+            if (!type)
+                return {std::string{current_id}, core::DataTypeKind::unknown};
+            if (!active.insert(type->id).second)
+                return {type->name, type->kind};
+            if (type->kind == core::DataTypeKind::pointer) {
+                const auto target = spelling(type->element_type, active);
+                const bool points_to_array = target.second == core::DataTypeKind::array;
+                const auto result = points_to_array ? "(" + target.first + ")*" : target.first + "*";
+                active.erase(type->id);
+                return {result, type->kind};
+            }
+            if (type->kind == core::DataTypeKind::array) {
+                const auto element = spelling(type->element_type, active);
+                const bool contains_pointer = element.second == core::DataTypeKind::pointer;
+                const auto suffix = "[" + std::to_string(type->element_count) + "]";
+                const auto result = contains_pointer ? "(" + element.first + ")" + suffix : element.first + suffix;
+                active.erase(type->id);
+                return {result, type->kind};
+            }
+            const auto result = std::pair{type->name, type->kind};
+            active.erase(type->id);
+            return result;
+        };
+        std::set<std::string> active;
+        return spelling(id, active).first;
     }
 
     /// Converts a canonical generated-file binding to its complete wire DTO.
