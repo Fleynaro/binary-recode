@@ -2323,6 +2323,7 @@ private:
                                     {"entityId", std::string{entity_id}},
                                     {"name", std::string{symbol_name}},
                                     {"editTarget", std::string{edit_target}},
+                                    {"typeKind", type_wire_kind(type->kind)},
                                     {"parentTypeId", type->id},
                                     {"ownerTypeId", type->id},
                                     {"range", object({{"startLine", start_line},
@@ -2350,6 +2351,18 @@ private:
                                                       *declaration_name, *declaration_name + type->name.size());
                             !result.is_null())
                             return result;
+                    if (type->kind == core::DataTypeKind::typedef_type) {
+                        const auto target_name = source_type_spelling_for_id(type->element_type);
+                        const auto target_position =
+                            find_identifier(lines[declaration_line], target_name,
+                                            declaration_name ? *declaration_name + type->name.size() : 0U);
+                        if (target_position)
+                            if (auto result = make_symbol("type", type->id, type->name, "type", declaration_line,
+                                                          *target_position, *target_position + target_name.size(),
+                                                          type->element_type, {}, type->comment);
+                                !result.is_null())
+                                return result;
+                    }
                     for (const auto& field : type->fields) {
                         for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
                              ++candidate_line) {
@@ -2595,6 +2608,16 @@ private:
                 throw RpcError{-32602, "Unknown function parameter: " + id};
             }
             for (auto type : facade_->query()->data_types()) {
+                if (target_kind == "typedef" && type.id == (owner_type_id.empty() ? id : owner_type_id)) {
+                    if (type.kind != core::DataTypeKind::typedef_type)
+                        throw RpcError{-32602, "Typedef target assignment requires a typedef owner: " + type.id};
+                    type.element_type = target;
+                    const auto owner_id = type.id;
+                    const auto revision = upsert_type_with_binding(std::move(type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    return type_mutation_result(id, revision->value, owner_id);
+                }
                 if (target_kind == "return-type" && type.id == owner_type_id && type.function_signature) {
                     type.function_signature->return_type = target;
                     const auto owner_id = type.id;

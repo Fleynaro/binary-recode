@@ -744,6 +744,43 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     ASSERT_FALSE(field_symbol.is_null());
     EXPECT_EQ(field_symbol.at("entityId").string(), "type.player.field.id");
     EXPECT_EQ(field_symbol.at("editTarget").string(), "name");
+
+    const auto typedef_marker = source_text.find("using PlayerId =");
+    ASSERT_NE(typedef_marker, std::string::npos);
+    const auto typedef_line_start = source_text.rfind('\n', typedef_marker);
+    const auto typedef_line_end = source_text.find('\n', typedef_marker);
+    ASSERT_NE(typedef_line_end, std::string::npos);
+    const auto typedef_line_number = static_cast<std::int64_t>(
+        std::count(source_text.begin(), source_text.begin() + static_cast<std::ptrdiff_t>(typedef_marker), '\n'));
+    const auto typedef_line =
+        source_text.substr(typedef_line_start == std::string::npos ? 0U : typedef_line_start + 1U,
+                           typedef_line_end - (typedef_line_start == std::string::npos ? 0U : typedef_line_start + 1U));
+    const auto typedef_name_position = typedef_line.find("PlayerId");
+    ASSERT_NE(typedef_name_position, std::string::npos);
+    const auto typedef_symbol = service().handle(
+        "source/resolveSymbol", object({{"documentPath", path},
+                                        {"line", typedef_line_number},
+                                        {"character", static_cast<std::int64_t>(typedef_name_position)}}));
+    ASSERT_FALSE(typedef_symbol.is_null());
+    EXPECT_EQ(typedef_symbol.at("entityType").string(), "type");
+    EXPECT_EQ(typedef_symbol.at("entityId").string(), "type.player_id");
+    EXPECT_EQ(typedef_symbol.at("editTarget").string(), "name");
+    EXPECT_EQ(typedef_symbol.at("typeKind").string(), "typedef");
+    EXPECT_EQ(typedef_symbol.at("ownerTypeId").string(), "type.player_id");
+
+    const auto typedef_target_position = typedef_line.find("uint32_t", typedef_name_position + 1U);
+    ASSERT_NE(typedef_target_position, std::string::npos);
+    const auto typedef_target_symbol = service().handle(
+        "source/resolveSymbol", object({{"documentPath", path},
+                                        {"line", typedef_line_number},
+                                        {"character", static_cast<std::int64_t>(typedef_target_position)}}));
+    ASSERT_FALSE(typedef_target_symbol.is_null());
+    EXPECT_EQ(typedef_target_symbol.at("entityType").string(), "type");
+    EXPECT_EQ(typedef_target_symbol.at("entityId").string(), "type.player_id");
+    EXPECT_EQ(typedef_target_symbol.at("editTarget").string(), "type");
+    EXPECT_EQ(typedef_target_symbol.at("typeId").string(), "type.uint32");
+    EXPECT_EQ(typedef_target_symbol.at("typeKind").string(), "typedef");
+    EXPECT_EQ(typedef_target_symbol.at("ownerTypeId").string(), "type.player_id");
 }
 
 /// Verifies all editable type families, complete details, stale revisions, impact, and deletion dependencies.
@@ -939,6 +976,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
         static_cast<void>(service().handle(
             "type/create", object({{"type", mutation_signature}, {"relativePath", "types/rpc-mutation-signature.h"}})));
         static_cast<void>(service().handle("type/create",
+                                           object({{"type", object({{"id", "type.rpc.mutation.typedef"},
+                                                                    {"name", "RpcMutationAlias"},
+                                                                    {"kind", "typedef"},
+                                                                    {"size", std::int64_t{4}},
+                                                                    {"alignment", std::int64_t{4}},
+                                                                    {"targetTypeId", "type.uint32"},
+                                                                    {"fileId", "type-file.rpc.mutation.typedef"}})}})));
+        static_cast<void>(service().handle("type/create",
                                            object({{"type", object({{"id", "type.rpc.mutation.pointer"},
                                                                     {"name", "RpcMutationStructPtr"},
                                                                     {"kind", "pointer"},
@@ -1014,6 +1059,16 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
     const auto final_field_type = service().handle(
         "source/setSymbolType", object({{"symbolId", "field.rpc.mutation.first"}, {"newTypeId", "type.uint64"}}));
     EXPECT_EQ(final_field_type.at("entityId").string(), "field.rpc.mutation.first");
+
+    const auto typedef_type =
+        service().handle("source/setSymbolType", object({{"symbolId", "type.rpc.mutation.typedef"},
+                                                         {"targetKind", "typedef"},
+                                                         {"ownerTypeId", "type.rpc.mutation.typedef"},
+                                                         {"newTypeId", "type.uint64"}}));
+    EXPECT_EQ(typedef_type.at("entityId").string(), "type.rpc.mutation.typedef");
+    EXPECT_EQ(
+        service().handle("type/get", object({{"typeId", "type.rpc.mutation.typedef"}})).at("targetTypeId").string(),
+        "type.uint64");
 
     expect_rpc_error(
         [&] {
