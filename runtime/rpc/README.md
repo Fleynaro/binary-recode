@@ -20,7 +20,7 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - [`server.cppm`](server.cppm) validates envelopes, serializes dispatch, and
   writes responses without interleaving frames.
 - [`backend_service.cppm`](backend_service.cppm) materializes readonly function
-   sources under `ghidra/functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` and the matching
+   sources under `recode/functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` and the matching
    `.h`, where `<ENTRY>` is the uppercase hexadecimal entry offset without the
    `0x` prefix. Each source includes its own header first and then headers of
    directly called projected functions using stable relative paths. Source-map

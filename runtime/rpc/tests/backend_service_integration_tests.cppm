@@ -356,9 +356,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
     EXPECT_TRUE(std::filesystem::path(status.at("project").at("binaryPath").string()).is_absolute());
 
     const auto initialized = service().handle("workspace/initialize", object({}));
-    EXPECT_EQ(initialized.at("rootRelativePath").string(), "ghidra");
+    EXPECT_EQ(initialized.at("rootRelativePath").string(), "recode");
     EXPECT_GT(initialized.at("files").array().size(), 0U);
-    EXPECT_TRUE(std::filesystem::is_regular_file(project_root_ / ".ghidra" / "project.json"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(project_root_ / ".recode" / "project.json"));
     const auto generated_file =
         std::filesystem::path(initialized.at("files").array().front().at("absolutePath").string());
     ASSERT_TRUE(std::filesystem::is_regular_file(generated_file));
@@ -368,7 +368,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
     EXPECT_TRUE(service().handle("type/file/list", object({})).array().size() >= 2U);
 
     const auto snapshot = service().handle("workspace/load", object({}));
-    EXPECT_EQ(snapshot.at("backendVersion").string(), "ghidra-cpp23/1.0");
+    EXPECT_EQ(snapshot.at("backendVersion").string(), "recode-cpp23/1.0");
     EXPECT_FALSE(snapshot.at("backendBuildTimestamp").string().empty());
     EXPECT_EQ(snapshot.at("project").at("state").string(), "open");
     EXPECT_FALSE(snapshot.at("image").at("imageId").string().empty());
@@ -1376,7 +1376,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectCloseReturnsClosedSnapshot) {
     EXPECT_TRUE(service().handle("listing/bookmarks", object({})).array().empty());
     EXPECT_TRUE(service().handle("listing/breakpoints", object({})).array().empty());
     EXPECT_TRUE(service().handle("source/tree", object({})).at("files").array().empty());
-    EXPECT_FALSE(std::filesystem::exists(project_root_ / "ghidra"));
+    EXPECT_FALSE(std::filesystem::exists(project_root_ / "recode"));
 }
 
 } // namespace

@@ -22,7 +22,7 @@
 - [x] No requested source file was inaccessible.
 - [ ] Frontend real E2E was not launched; frontend behavior was assessed by source inspection and contract tracing.
 - [x] Post-remediation full-project build, clang-format, and clang-tidy were run; the clean short-path full build passed all 57 tests and tidy completed without diagnostics.
-- [ ] No Ghidra comparison script was needed for the identified RPC and test-harness findings; `GHIDRA_INSTALL_DIR` and `GHIDRA_SOURCE_DIR` were present and valid.
+- [ ] No ReCode comparison script was needed for the identified RPC and test-harness findings; `GHIDRA_INSTALL_DIR` and `GHIDRA_SOURCE_DIR` were present and valid.
 
 ## Validation Performed
 
@@ -81,7 +81,7 @@ No findings.
 - Severity: high.
 - Source reference: `runtime/rpc/backend_service.cppm:497-510` (`close_project`); project-scoped members at `runtime/rpc/backend_service.cppm:3661-3672`; close test at `runtime/rpc/tests/backend_service_integration_tests.cppm:856-862`.
 - Affected component: project lifecycle, generated-source ownership, marker isolation, and cache correctness.
-- Technical evidence: `close_project` closes and clears the facade, model vectors, descriptor, image ID, and `analyzed_`, but does not remove `ghidra` files and does not clear `bookmarks_`, `breakpoints_`, `source_artifacts_`, `function_renames_`, `variable_renames_`, `parameter_symbol_names_`, or `source_revision_`. `listing_bookmarks` and `listing_breakpoints` return their arrays without checking that a project is open.
+- Technical evidence: `close_project` closes and clears the facade, model vectors, descriptor, image ID, and `analyzed_`, but does not remove `recode` files and does not clear `bookmarks_`, `breakpoints_`, `source_artifacts_`, `function_renames_`, `variable_renames_`, `parameter_symbol_names_`, or `source_revision_`. `listing_bookmarks` and `listing_breakpoints` return their arrays without checking that a project is open.
 - Expected behavior: `project/close` removes or invalidates generated output and a subsequent project starts with no markers, stale source artifacts, or rename metadata from the previous project. The contract explicitly requires close to remove/invalidate generated output.
 - Actual behavior: readonly generated files remain on disk after `project/close`; marker arrays and caches remain process-local and can be returned or reused after close/reopen. A project with matching entity IDs can receive a prior project's renamed source artifact.
 - Impact: cross-project data leakage, stale editor files, incorrect marker display, and source-map/decompilation results from a prior image. This also makes the backend unsafe for the frontend's project-switch lifecycle.
@@ -165,7 +165,7 @@ No findings.
 - Affected component: direct-versus-framed RPC integration and notification publication.
 - Technical evidence: the test constructs an in-memory `Transport` and `Server`, calls `service().handle` through a lambda, and installs its own notification hook. It checks only that output starts with `Content-Length: ` and contains string fragments for `"id":71` and `"method":"source/changed"`; it never parses the declared length, JSON body, response ID, notification parameters, stderr, or the production `main.cpp` hook.
 - Expected behavior: the executable-level gate should prove Windows binary stdio, process startup/EOF, exact request correlation, valid Content-Length byte counts, error framing, stdout purity, and the notification behavior actually installed by `main.cpp`.
-- Actual behavior: the staged test can pass while the executable entry point, frame length, response ordering, or notification field lists are wrong. `ghidra_backend_smoke` only launches the executable without requests and therefore does not close this gap.
+- Actual behavior: the staged test can pass while the executable entry point, frame length, response ordering, or notification field lists are wrong. `recode_backend_smoke` only launches the executable without requests and therefore does not close this gap.
 - Impact: transport regressions can reach the frontend even though the new integration target is green; direct handler success is mistaken for process-level RPC compatibility.
 - Reproduction: change only production `main.cpp` notification filtering or frame serialization and rerun the in-memory test; it still exercises its local hook and weak substring checks.
 - Root cause: the test uses the adapter classes directly and duplicates production wiring instead of treating the executable as the system under test.
@@ -179,11 +179,11 @@ No findings.
 - Severity: medium.
 - Source reference: `runtime/rpc/tests/backend_service_integration_tests.cppm:57-72` and `:113-118`; lifecycle assertions at `:270-286` and `:856-862`.
 - Affected component: fixture cleanup and filesystem ownership verification.
-- Technical evidence: `make_tree_writable` silently breaks on iterator errors, and `TearDownTestSuite` ignores the `remove_all` error code. The tests verify only that `.ghidra/project.json` and some files exist; they do not assert readonly attributes, stale-file removal, `removedFiles`, `invalidatedFiles`, or generated-root absence after close.
+- Technical evidence: `make_tree_writable` silently breaks on iterator errors, and `TearDownTestSuite` ignores the `remove_all` error code. The tests verify only that `.recode/project.json` and some files exist; they do not assert readonly attributes, stale-file removal, `removedFiles`, `invalidatedFiles`, or generated-root absence after close.
 - Expected behavior: every backend-owned generated file is readonly after publication, stale files are removed and reported, close invalidates/removes output, and any cleanup failure is visible.
 - Actual behavior: a test can pass while readonly protection is missing, stale generated files remain, or teardown leaves a locked project root. The fixed temp directory then affects the next run.
 - Impact: false green integration results, cross-run contamination, and failure to detect the exact filesystem regressions the plan calls out.
-- Reproduction: make removal or permission changes fail, or leave an old header under `ghidra/types`; the helper suppresses the error and assertions still check only positive file existence.
+- Reproduction: make removal or permission changes fail, or leave an old header under `recode/types`; the helper suppresses the error and assertions still check only positive file existence.
 - Root cause: cleanup is treated as best-effort test harness work rather than an RPC contract invariant.
 - Recommended fix: assert platform-appropriate readonly attributes, call `source/tree` after mutations and close to verify removals, use unique test roots, and fail teardown on unexpected cleanup errors while preserving diagnostics.
 - Regression risks: Windows readonly attributes and POSIX permission bits need separate checks; cleanup must not mask the original test failure.
