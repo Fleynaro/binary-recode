@@ -1977,6 +1977,105 @@ private:
                 }
             }
         }
+
+        // Maps decompiler field tokens in function bodies to their stable type-field IDs so
+        // native context actions can rename or retype `object->field` occurrences directly.
+        const auto type_descriptors =
+            facade_ ? facade_->query()->data_types() : std::vector<core::DataTypeDescriptor>{};
+        const auto find_field_in_type = [&](std::string root_type_id, std::string_view field_name,
+                                            std::optional<std::int64_t> field_offset)
+            -> std::optional<std::tuple<std::string, std::string, std::string, std::string>> {
+            std::set<std::string> visited;
+            while (!root_type_id.empty() && visited.insert(root_type_id).second) {
+                const auto type = std::ranges::find_if(
+                    type_descriptors, [&](const auto& candidate) { return candidate.id == root_type_id; });
+                if (type == type_descriptors.end())
+                    return std::nullopt;
+                if (type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::union_type) {
+                    const auto field = std::ranges::find_if(type->fields, [&](const auto& candidate) {
+                        return candidate.name == field_name &&
+                               (!field_offset || candidate.offset == static_cast<std::uint32_t>(*field_offset));
+                    });
+                    if (field != type->fields.end())
+                        return std::tuple{type->id, field->id, field->name, field->type_id};
+                    return std::nullopt;
+                }
+                if (type->kind != core::DataTypeKind::pointer && type->kind != core::DataTypeKind::array &&
+                    type->kind != core::DataTypeKind::typedef_type)
+                    return std::nullopt;
+                root_type_id = type->element_type;
+            }
+            return std::nullopt;
+        };
+        const auto node_by_id = [&] {
+            std::map<std::uint64_t, const core::DecompilationMarkupNode*> result_nodes;
+            for (const auto& node : result->markup_nodes)
+                result_nodes.emplace(node.id, &node);
+            return result_nodes;
+        }();
+        const auto variable_type_for_node =
+            [&](const core::DecompilationMarkupNode& field_node) -> std::optional<std::string> {
+            const core::DecompilationMarkupNode* current = &field_node;
+            while (current != nullptr) {
+                if (current->varnode_ref) {
+                    const auto provenance =
+                        std::ranges::find_if(result->varnode_provenance, [&](const auto& candidate) {
+                            return candidate.create_index == *current->varnode_ref;
+                        });
+                    if (provenance != result->varnode_provenance.end()) {
+                        if (function.signature) {
+                            const auto parameter =
+                                std::ranges::find_if(function.signature->parameters, [&](const auto& candidate) {
+                                    return candidate.name == provenance->high_variable_name;
+                                });
+                            if (parameter != function.signature->parameters.end())
+                                return parameter->type.value();
+                        }
+                        const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                            return candidate.name == provenance->high_variable_name;
+                        });
+                        if (variable != function.variables.end())
+                            return variable->type.value();
+                    }
+                }
+                if (!current->parent_id)
+                    break;
+                const auto parent = node_by_id.find(*current->parent_id);
+                if (parent == node_by_id.end())
+                    break;
+                current = parent->second;
+            }
+            return std::nullopt;
+        };
+        for (const auto& node : result->markup_nodes) {
+            if (node.element != "field" || node.content.empty())
+                continue;
+            const auto range = node_ranges.find(node.id);
+            if (range == node_ranges.end())
+                continue;
+            auto field = variable_type_for_node(node).and_then(
+                [&](const auto& type_id) { return find_field_in_type(type_id, node.content, node.field_offset); });
+            if (!field) {
+                for (const auto& type : type_descriptors) {
+                    if (type.kind != core::DataTypeKind::structure && type.kind != core::DataTypeKind::union_type)
+                        continue;
+                    field = find_field_in_type(type.id, node.content, node.field_offset);
+                    if (field)
+                        break;
+                }
+            }
+            if (!field)
+                continue;
+            const auto& [owner_type_id, field_id, field_name, field_type_id] = *field;
+            artifact.entries.push_back(object({{"range", range_for(range->second.first, range->second.second)},
+                                               {"entityType", "field"},
+                                               {"entityId", field_id},
+                                               {"name", field_name},
+                                               {"typeId", field_type_id},
+                                               {"parentTypeId", owner_type_id},
+                                               {"ownerTypeId", owner_type_id},
+                                               {"fieldId", field_id}}));
+        }
         const auto parameter_open = function_name_offset == std::string::npos
                                         ? std::string::npos
                                         : artifact.source.find('(', function_name_offset + function.name.size());

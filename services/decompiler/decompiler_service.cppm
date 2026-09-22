@@ -169,6 +169,30 @@ public:
     }
 
 private:
+    /// Resolves a canonical type graph to the C++ spelling consumed by the native decompiler.
+    /// Wrapper descriptors keep stable IDs for RPC mutations, but their source spelling must remain
+    /// structural so generated function declarations do not reference an undeclared `Ptr_*` alias.
+    [[nodiscard]] std::string source_name(std::string_view type_id, std::set<std::string>& active) const {
+        if (!query_)
+            return std::string{type_id};
+        const auto type = query_->data_type(type_id);
+        if (!type || !active.insert(type->id).second)
+            return type ? type->name : std::string{type_id};
+        if (type->kind == core::DataTypeKind::pointer) {
+            const auto target = source_name(type->element_type, active);
+            active.erase(type->id);
+            return target + "*";
+        }
+        if (type->kind == core::DataTypeKind::array) {
+            const auto element = source_name(type->element_type, active);
+            active.erase(type->id);
+            return element + "[" + std::to_string(type->element_count) + "]";
+        }
+        const auto result = type->name;
+        active.erase(type->id);
+        return result;
+    }
+
     /// Maps a canonical type kind to the native decompiler kind enum.
     [[nodiscard]] static recode::decompiler::TypeKind type_kind(core::DataTypeKind kind) {
         switch (kind) {
@@ -201,10 +225,11 @@ private:
         return recode::decompiler::TypeKind::signed_integer;
     }
 
-    /// Copies one canonical descriptor while retaining canonical references for recursive lookup.
-    [[nodiscard]] static recode::decompiler::TypeDescription describe(const core::DataTypeDescriptor& source) {
+    /// Converts one canonical descriptor while retaining references and source expressions for recursive lookup.
+    [[nodiscard]] recode::decompiler::TypeDescription describe(const core::DataTypeDescriptor& source) const {
         recode::decompiler::TypeDescription result;
-        result.name = source.name;
+        std::set<std::string> active;
+        result.name = source_name(source.id, active);
         result.size = source.size;
         result.kind = type_kind(source.kind);
         result.signed_value = source.signed_value;
