@@ -22,10 +22,10 @@ target_compile_definitions(recode_runtime_rpc PUBLIC
     RECODE_BACKEND_BUILD_TIMESTAMP="${RECODE_BACKEND_BUILD_TIMESTAMP}"
 )
 
-add_executable(ghidra-backend main.cpp)
-target_link_libraries(ghidra-backend PRIVATE ReCode::RuntimeRpc)
-target_compile_features(ghidra-backend PRIVATE cxx_std_23)
-set_target_properties(ghidra-backend PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+add_executable(recode-backend main.cpp)
+target_link_libraries(recode-backend PRIVATE ReCode::RuntimeRpc)
+target_compile_features(recode-backend PRIVATE cxx_std_23)
+set_target_properties(recode-backend PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
 if(BUILD_TESTING)
     add_subdirectory(tests)

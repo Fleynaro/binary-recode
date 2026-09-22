@@ -48,7 +48,7 @@ Transport and real-backend integration tests are registered with the runtime tes
 target. Run `build.bat rpc` to build the target and execute the test group. The
 suite includes an executable-level case that closes stdin after sending framed
 requests; this is the supported process smoke check. A standalone CTest entry
-that launches `ghidra-backend` without input is intentionally not registered,
+that launches `recode-backend` without input is intentionally not registered,
 because the production server must wait for RPC input until stdin reaches EOF.
 The executable must keep stdout exclusively framed JSON-RPC and write diagnostics
 to stderr. The real-backend suite requires the checked-in PE fixture and writes

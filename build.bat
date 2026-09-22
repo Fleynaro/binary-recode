@@ -55,7 +55,7 @@ if /I "%MODE%"=="runtime" (
     goto mode_selected
 )
 if /I "%MODE%"=="rpc" (
-    set "BUILD_TARGET=ghidra-backend recode_runtime_rpc_tests"
+    set "BUILD_TARGET=recode-backend recode_runtime_rpc_tests"
     set "TEST_FILTER=^recode_runtime_rpc_tests$"
     goto mode_selected
 )
@@ -319,7 +319,7 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="hello" set "BUILD_TARGET=hello_service"
     if /I "%MODE%"=="core" set "BUILD_TARGET=recode_core"
     if /I "%MODE%"=="runtime" set "BUILD_TARGET=recode_runtime"
-    if /I "%MODE%"=="rpc" set "BUILD_TARGET=ghidra-backend"
+    if /I "%MODE%"=="rpc" set "BUILD_TARGET=recode-backend"
     if /I "%MODE%"=="services" set "BUILD_TARGET=recode_services"
     if /I "%MODE%"=="services" set "BUILD_TARGET=recode_service_tests"
     if /I "%MODE%"=="project" set "BUILD_TARGET=recode_runtime_project"
@@ -438,7 +438,7 @@ exit /b 0
 
 :clear_published_backend
 if not defined RECODE_SOURCE_ROOT exit /b 0
-if exist "%RECODE_SOURCE_ROOT%\build\ghidra-backend.exe" del /q /f "%RECODE_SOURCE_ROOT%\build\ghidra-backend.exe"
+if exist "%RECODE_SOURCE_ROOT%\build\recode-backend.exe" del /q /f "%RECODE_SOURCE_ROOT%\build\recode-backend.exe"
 for %%D in (sqlite3.dll pugixml.dll zd.dll) do if exist "%RECODE_SOURCE_ROOT%\build\%%D" del /q /f "%RECODE_SOURCE_ROOT%\build\%%D"
 exit /b 0
 
@@ -447,15 +447,15 @@ if not defined RECODE_SOURCE_ROOT (
     echo ERROR: RECODE_SOURCE_ROOT is not available for backend publication.
     exit /b 1
 )
-if not exist "%BUILD_DIR%\ghidra-backend.exe" (
-    echo ERROR: The RPC backend executable was not produced at "%BUILD_DIR%\ghidra-backend.exe".
+if not exist "%BUILD_DIR%\recode-backend.exe" (
+    echo ERROR: The RPC backend executable was not produced at "%BUILD_DIR%\recode-backend.exe".
     exit /b 1
 )
 if not exist "%RECODE_SOURCE_ROOT%\build" mkdir "%RECODE_SOURCE_ROOT%\build"
-copy /y "%BUILD_DIR%\ghidra-backend.exe" "%RECODE_SOURCE_ROOT%\build\ghidra-backend.exe" >nul
+copy /y "%BUILD_DIR%\recode-backend.exe" "%RECODE_SOURCE_ROOT%\build\recode-backend.exe" >nul
 if errorlevel 1 exit /b 1
 for %%D in (sqlite3.dll pugixml.dll zd.dll) do if exist "%BUILD_DIR%\%%D" copy /y "%BUILD_DIR%\%%D" "%RECODE_SOURCE_ROOT%\build\%%D" >nul
-echo Published RPC backend: "%RECODE_SOURCE_ROOT%\build\ghidra-backend.exe"
+echo Published RPC backend: "%RECODE_SOURCE_ROOT%\build\recode-backend.exe"
 exit /b 0
 
 :run_from_short_path

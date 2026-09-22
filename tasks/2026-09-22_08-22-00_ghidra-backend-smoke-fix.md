@@ -20,7 +20,7 @@ worktree and an attempted fix.
   transport, worktree scripts, and existing test reports.
 - 2026-09-22 08:30 UTC (approximate): Confirmed that
   `ghidra_backend_smoke` originated from `runtime/rpc/CMakeLists.txt` and was
-  registered as `add_test(NAME ghidra_backend_smoke COMMAND ghidra-backend)`.
+  registered as `add_test(NAME ghidra_backend_smoke COMMAND recode-backend)`.
 - 2026-09-22 08:35 UTC (approximate): Created the paired worktree with
   `scripts/create_agent_worktree.bat ghidra-smoke-fix`.
 - 2026-09-22 08:40 UTC (approximate): Built the RPC target without tests and
@@ -60,7 +60,7 @@ RPC server lifecycle.
 
 ## Problems and Resolutions
 
-- **Problem:** `ghidra_backend_smoke` launched `ghidra-backend` without sending
+- **Problem:** `ghidra_backend_smoke` launched `recode-backend` without sending
   requests or closing stdin. `Server::run()` correctly waited for input, so
   CTest waited until its long default timeout.
   **Resolution:** Removed the invalid standalone registration and retained the

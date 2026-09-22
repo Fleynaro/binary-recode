@@ -4,7 +4,7 @@ These GoogleTest cases validate the real process adapter independently from
 the VS Code extension. They cover standards-compliant JSON values,
 `Content-Length` framing, response correlation, malformed input errors,
 stdout/stderr separation, and an executable-level request exchange that
-exercises PE loading and analyzer state through `ghidra-backend`. The process
+exercises PE loading and analyzer state through `recode-backend`. The process
 input is redirected from a finite file so the server receives EOF and exits
 deterministically.
 

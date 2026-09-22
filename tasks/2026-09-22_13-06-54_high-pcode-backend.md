@@ -18,7 +18,7 @@ The original user requirements also included the corresponding frontend visualiz
 - 2026-09-22 08:40-09:20 UTC: Added runtime integration coverage for the exact `0x140001150` function, then extended the production process-frame test to create a project, run native analysis, and invoke `highPcode/get` through the actual backend executable.
 - 2026-09-22 09:00-09:30 UTC: Diagnosed stale C++ module caches and notification frames without request IDs. A clean RPC build and ID-aware response selection resolved both issues; the runtime suite reached 19/19 passing tests.
 - 2026-09-22 10:04-10:46 UTC: Investigated the continuing `Unknown method: highPcode/get` screenshot. The root cause was stale `%TEMP%\\recode-build-*` executable discovery, not the function or RPC implementation. Replaced temporary-directory scanning with workspace-local sibling discovery and published backend artifacts.
-- 2026-09-22 10:17-10:35 UTC: Updated `build.bat` and CMake resource-path handling so `build.bat rpc` publishes `../binary-recode/build/ghidra-backend.exe` and runtime DLLs while keeping Sleigh resources addressable outside the temporary short-path build directory.
+- 2026-09-22 10:17-10:35 UTC: Updated `build.bat` and CMake resource-path handling so `build.bat rpc` publishes `../binary-recode/build/recode-backend.exe` and runtime DLLs while keeping Sleigh resources addressable outside the temporary short-path build directory.
 - 2026-09-22 10:35-10:46 UTC: Validated the workspace-local runner with a real backend readiness probe and a real E2E smoke run. Backend startup, project creation, native analysis, listing, generated source navigation, and related workflow steps executed successfully; two unrelated pre-existing type-editor assertions remained.
 - 2026-09-22 10:47-11:00 UTC (estimated from command completion): Re-ran the final RPC build after publication/CMake changes; the suite again passed 19/19 and republished the backend artifact. The no-override readiness probe passed against that fresh artifact.
 - 2026-09-22 13:06 UTC: Created and finalized this English execution report in the backend worktree.
@@ -81,7 +81,7 @@ The original user requirements also included the corresponding frontend visualiz
 ## Validation
 
 - `cmd /c build.bat rpc --clean --no-test`: passed after merge; confirmed a clean C++23 backend build.
-- `cmd /c build.bat rpc`: passed; runtime RPC target and tests completed with `19/19` tests passing. The final run took approximately 265 seconds for CTest and published `build/ghidra-backend.exe`.
+- `cmd /c build.bat rpc`: passed; runtime RPC target and tests completed with `19/19` tests passing. The final run took approximately 265 seconds for CTest and published `build/recode-backend.exe`.
 - `pnpm --filter ghidra-vscode test`: passed; default sibling backend path regression test passed.
 - `pnpm --filter ghidra-vscode test:integration:real`: passed without `BINARY_RECODE_BACKEND_PATH`; readiness reported `ghidra-cpp23/1.0`.
 - `pnpm typecheck`: passed for contracts, webview, and extension.

@@ -28,7 +28,7 @@
 
 - [x] `git status --short`, `git diff --cached --stat`, `git diff --cached --name-status`, and `git diff --cached --check` completed after remediation. The scope includes the RPC backend, integration module/CMake/README, this report, and paired real-E2E runner assertions.
 - [x] `GHIDRA_INSTALL_DIR` and `GHIDRA_SOURCE_DIR` were verified to exist. `VCPKG_ROOT` was verified to exist.
-- [x] `build.bat rpc` configured and built `ghidra-backend` and `recode_runtime_rpc_tests`; its CTest invocation passed 18 GoogleTest cases (14 real-backend cases plus 4 baseline RPC cases).
+- [x] `build.bat rpc` configured and built `recode-backend` and `recode_runtime_rpc_tests`; its CTest invocation passed 18 GoogleTest cases (14 real-backend cases plus 4 baseline RPC cases).
 - [x] A clean short-path `build.bat all --clean` rebuilt the backend module cache and passed all 57 registered CTest tests, including `recode_runtime_rpc_tests`.
 - [x] CTest registration inspection showed the RPC test target registered in the 57-test configured project.
 - [x] After remediation, the produced executable was run directly after the build wrapper exited; `BackendServiceIntegrationTest.ProductionBackendFramesRequests` passed with the stable copied fixture/backend paths.
@@ -293,11 +293,11 @@ No findings.
 - Severity: low.
 - Source reference: `../../binary-recode-vscode/tools/run-real-e2e.mjs:39-57`; documented candidates at `../../binary-recode-vscode/BACKEND_INTEGRATION.md:20-35`.
 - Affected component: opt-in real E2E runner path resolution.
-- Technical evidence: the documentation lists `build/bin/ghidra-backend`, `NEW/build/bin/ghidra-backend`, and their configuration variants, while `run-real-e2e.mjs` searches only root, `Release`, and `Debug` paths.
+- Technical evidence: the documentation lists `build/bin/recode-backend`, `NEW/build/bin/recode-backend`, and their configuration variants, while `run-real-e2e.mjs` searches only root, `Release`, and `Debug` paths.
 - Expected behavior: every documented build output layout should be discoverable, or the documentation should be narrowed to the actual runner behavior.
 - Actual behavior: a valid executable placed under a documented `bin` directory is reported missing unless `BINARY_RECODE_BACKEND_PATH` is set.
 - Impact: focused real E2E fails before startup on a supported packaging layout; this is primarily a developer/CI discoverability problem.
-- Reproduction: build or copy `ghidra-backend.exe` to a documented `build/bin` path and run `pnpm test:e2e:real` without an override.
+- Reproduction: build or copy `recode-backend.exe` to a documented `build/bin` path and run `pnpm test:e2e:real` without an override.
 - Root cause: candidate lists in the runner and integration documentation drifted.
 - Recommended fix: add the missing candidates or remove them from the documented contract and add a path-resolution test for each supported layout.
 - Regression risks: preserve explicit override precedence and Windows `.exe` handling.

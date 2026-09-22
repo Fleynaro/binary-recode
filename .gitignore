@@ -116,9 +116,5 @@ desktop.ini
 .env.local
 .env.*.local
 
-# Local Ghidra project metadata and generated backend source tree
-.ghidra/
-ghidra/
-
 # Personal workspace notes
 TODO.md

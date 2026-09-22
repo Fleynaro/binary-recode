@@ -17,7 +17,7 @@ The production RPC target now emits `backendBuildTimestamp` in the existing `wor
 
 ## Problems and Resolutions
 
-The focused `build.bat rpc` command compiled the changed C++ modules but could not relink `ghidra-backend.exe` because an existing running backend process held the executable open (`LNK1168`). The process was not terminated because it was not started by this task. The RPC static library target itself subsequently reported `ninja: no work to do`, confirming the changed module had compiled successfully.
+The focused `build.bat rpc` command compiled the changed C++ modules but could not relink `recode-backend.exe` because an existing running backend process held the executable open (`LNK1168`). The process was not terminated because it was not started by this task. The RPC static library target itself subsequently reported `ninja: no work to do`, confirming the changed module had compiled successfully.
 
 ## Validation
 
@@ -33,4 +33,4 @@ Estimated wall-clock duration: 12 minutes. Investigation took about 2 minutes, e
 
 ## Final Outcome
 
-Completed the backend-to-frontend build identity display. Real backend builds expose an ISO UTC build timestamp, and the frontend displays it as seconds, minutes, hours, or days ago with the exact timestamp available on hover. Mock backends remain compatible and show their version without a fabricated build age. Final executable relinking and the backend integration test run remain pending until the currently running backend process releases `build/ghidra-backend.exe`.
+Completed the backend-to-frontend build identity display. Real backend builds expose an ISO UTC build timestamp, and the frontend displays it as seconds, minutes, hours, or days ago with the exact timestamp available on hover. Mock backends remain compatible and show their version without a fabricated build age. Final executable relinking and the backend integration test run remain pending until the currently running backend process releases `build/recode-backend.exe`.

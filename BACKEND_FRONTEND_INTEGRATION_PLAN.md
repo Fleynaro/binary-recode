@@ -206,7 +206,7 @@ explicitly rather than hiding them behind RPC success responses.
 ```text
 VS Code extension host
   BackendClient (vscode-jsonrpc, child lifecycle)
-    -> ghidra-backend process
+    -> recode-backend process
        runtime/rpc (Content-Length, JSON-RPC validation, dispatch, errors)
          -> runtime/backend facade adapter
             -> ProjectFacade / ProjectSession
@@ -884,7 +884,7 @@ and tests:
   complete legacy analyzer function/instruction results into canonical events
   before `analysis/start` completes.
 - The production executable is emitted as
-  `build/ghidra-backend.exe` under the backend checkout selected by
+  `build/recode-backend.exe` under the backend checkout selected by
   `BINARY_RECODE_BACKEND_PATH`; the frontend resolver also
   searches the recursive build tree and accepts
   `BINARY_RECODE_BACKEND_PATH`/`ghidra.backendPath` overrides. The mock remains

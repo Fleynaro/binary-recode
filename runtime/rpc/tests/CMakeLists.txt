@@ -10,9 +10,9 @@ target_link_libraries(recode_runtime_rpc_tests PRIVATE ReCode::RuntimeRpc GTest:
 target_compile_features(recode_runtime_rpc_tests PRIVATE cxx_std_23)
 target_compile_definitions(recode_runtime_rpc_tests PRIVATE
     RECODE_RUNTIME_RPC_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/test_analyzers_integration.exe"
-    RECODE_RUNTIME_RPC_BACKEND_PATH="$<TARGET_FILE:ghidra-backend>"
+    RECODE_RUNTIME_RPC_BACKEND_PATH="$<TARGET_FILE:recode-backend>"
 )
-add_dependencies(recode_runtime_rpc_tests ghidra-backend)
+add_dependencies(recode_runtime_rpc_tests recode-backend)
 add_custom_command(TARGET recode_runtime_rpc_tests POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/fixtures"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

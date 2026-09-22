@@ -696,7 +696,7 @@ continuing.
 - [x] Native `build.bat all` passes: 57 CTest tests passed, including
   `core_domain_tests`, `recode_runtime_rpc_tests`, `ghidra_backend_smoke`, and
   project/integration tests.
-- [x] Native framed smoke against `ghidra-backend.exe` creates
+- [x] Native framed smoke against `recode-backend.exe` creates
   `ghidra/types/player.h` and `primitives.h`, returns file-level `fileId` and
   ordered `typeIds`, and exits cleanly.
 - [x] Native read-only clang-tidy checks ran through `tidy.bat core --check`
