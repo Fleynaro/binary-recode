@@ -228,6 +228,15 @@ protected:
         return functions.front().at("id").string();
     }
 
+    /// Returns the stable projected function ID for an exact native entry address.
+    [[nodiscard]] static std::string function_id_at_entry(std::string_view entry) {
+        const auto functions = service().handle("workspace/load", object({})).at("functions").array();
+        for (const auto& function : functions)
+            if (function.at("entry").string() == entry)
+                return function.at("id").string();
+        throw std::runtime_error("real PE is missing function entry: " + std::string(entry));
+    }
+
     /// Returns a valid instruction listing entry for marker and navigation tests.
     [[nodiscard]] static JsonValue first_instruction_entry() {
         const auto page = service().handle(
@@ -448,6 +457,66 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     expect_rpc_error([&] { return service().handle("symbol/references", object({{"symbolId", "missing"}})); }, -32602,
                      "Unknown symbol");
     expect_rpc_error([&] { return service().handle("instruction/delete", object({})); }, -32001, "not yet supported");
+}
+
+/// Verifies that the real decompiler exposes semantic SSA operations and values
+/// through highPcode/get for the recursive FUN_140001150 fixture function.
+TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnownFunction) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140001150");
+    const auto response = service().handle("highPcode/get", object({{"functionId", function_id}}));
+
+    ASSERT_EQ(response.at("functionId").string(), function_id);
+    EXPECT_GE(response.at("version").integer(), 0);
+    EXPECT_FALSE(response.at("text").string().empty());
+    const auto& operations = response.at("operations").array();
+    const auto& values = response.at("values").array();
+    const auto& instructions = response.at("instructions").array();
+    ASSERT_FALSE(operations.empty());
+    ASSERT_FALSE(values.empty());
+    EXPECT_FALSE(instructions.empty());
+
+    std::set<std::string> operation_ids;
+    std::set<std::string> value_ids;
+    for (const auto& value : values) {
+        ASSERT_TRUE(value.find("id") != nullptr);
+        ASSERT_TRUE(value.find("label") != nullptr);
+        ASSERT_TRUE(value.find("kind") != nullptr);
+        ASSERT_TRUE(value.find("space") != nullptr);
+        ASSERT_TRUE(value.find("offset") != nullptr);
+        ASSERT_TRUE(value.find("uses") != nullptr);
+        EXPECT_TRUE(value_ids.insert(value.at("id").string()).second);
+    }
+    for (const auto& operation : operations) {
+        ASSERT_TRUE(operation.find("id") != nullptr);
+        ASSERT_TRUE(operation.find("opcode") != nullptr);
+        ASSERT_TRUE(operation.find("category") != nullptr);
+        ASSERT_TRUE(operation.find("address") != nullptr);
+        ASSERT_TRUE(operation.find("inputs") != nullptr);
+        ASSERT_TRUE(operation.find("output") != nullptr);
+        ASSERT_TRUE(operation.find("display") != nullptr);
+        EXPECT_TRUE(operation_ids.insert(operation.at("id").string()).second);
+        EXPECT_FALSE(operation.at("opcode").string().empty());
+        EXPECT_FALSE(operation.at("display").string().empty());
+        for (const auto& input : operation.at("inputs").array())
+            EXPECT_TRUE(value_ids.contains(input.string()));
+        if (!operation.at("output").is_null())
+            EXPECT_TRUE(value_ids.contains(operation.at("output").string()));
+    }
+    for (const auto& value : values)
+        for (const auto& use : value.at("uses").array())
+            EXPECT_TRUE(operation_ids.contains(use.string()));
+    for (const auto& instruction : instructions) {
+        ASSERT_TRUE(instruction.find("address") != nullptr);
+        ASSERT_TRUE(instruction.find("length") != nullptr);
+        ASSERT_TRUE(instruction.find("operations") != nullptr);
+        for (const auto& operation : instruction.at("operations").array())
+            EXPECT_TRUE(operation_ids.contains(operation.string()));
+    }
+
+    expect_rpc_error([&] { return service().handle("highPcode/get", object({})); }, -32602, "functionId");
+    expect_rpc_error([&] { return service().handle("highPcode/get", object({{"functionId", "missing"}})); }, -32602,
+                     "Unknown function");
 }
 
 /// Verifies bounded listing pages, random address resolution, control-flow edges, and malformed ranges.
@@ -1022,10 +1091,14 @@ TEST_F(BackendServiceIntegrationTest, FramedServerCorrelatesMutationAndNotificat
 
 /// Verifies the production backend executable, exact frame lengths, response IDs, and stderr/stdout separation.
 TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
-    const auto input_path = project_root_ / "rpc-process-input.txt";
-    const auto output_path = project_root_ / "rpc-process-output.txt";
-    const auto diagnostics_path = project_root_ / "rpc-process-diagnostics.txt";
+    const auto process_root = project_root_ / "rpc-process-project";
+    const auto input_path = process_root / "rpc-process-input.txt";
+    const auto output_path = process_root / "rpc-process-output.txt";
+    const auto diagnostics_path = process_root / "rpc-process-diagnostics.txt";
     std::error_code error;
+    std::filesystem::remove_all(process_root, error);
+    std::filesystem::create_directories(process_root, error);
+    ASSERT_FALSE(error) << "Unable to create process project root: " << error.message();
     std::filesystem::remove(input_path, error);
     std::filesystem::remove(output_path, error);
     std::filesystem::remove(diagnostics_path, error);
@@ -1038,7 +1111,17 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
         input << "Content-Length: " << body.size() << "\r\n\r\n" << body;
     };
     append_request(1, "workspace/load", object({}));
-    append_request(2, "missing/method", object({}));
+    append_request(2, "project/create",
+                   object({{"project", object({{"id", "rpc-process-project"},
+                                               {"name", "RPC process integration project"},
+                                               {"rootPath", process_root.string()},
+                                               {"binaryPath", fixture_path_.string()},
+                                               {"architecture", "x86-64"},
+                                               {"compiler", "windows-msvc"},
+                                               {"analysisComplete", false}})}}));
+    append_request(3, "analysis/start", object({{"analyzerIds", JsonValue{strings({"native-analysis"})}}}));
+    append_request(4, "highPcode/get", object({{"functionId", "function-5368713552"}}));
+    append_request(5, "missing/method", object({}));
     {
         std::ofstream input_file(input_path, std::ios::binary | std::ios::trunc);
         ASSERT_TRUE(input_file) << "Unable to create process input: " << input_path;
@@ -1058,14 +1141,26 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
     std::ostringstream diagnostics;
     diagnostics << diagnostics_file.rdbuf();
     const auto messages = parse_framed_output(output.str());
-    ASSERT_EQ(messages.size(), 2U);
-    const auto workspace_response =
-        std::ranges::find_if(messages, [](const auto& message) { return message.at("id").integer() == 1; });
-    const auto error_response =
-        std::ranges::find_if(messages, [](const auto& message) { return message.at("id").integer() == 2; });
+    ASSERT_GE(messages.size(), 5U);
+    const auto response_for = [&](std::int64_t id) {
+        return std::ranges::find_if(messages, [&](const auto& message) {
+            const auto message_id = message.find("id");
+            return message_id != nullptr && message_id->integer() == id;
+        });
+    };
+    const auto workspace_response = response_for(1);
+    const auto high_pcode_response = response_for(4);
+    const auto error_response = response_for(5);
     ASSERT_NE(workspace_response, messages.end());
+    ASSERT_NE(high_pcode_response, messages.end());
     ASSERT_NE(error_response, messages.end());
+    ASSERT_TRUE(workspace_response->find("result") != nullptr) << workspace_response->stringify();
     EXPECT_TRUE(workspace_response->at("result").is_object());
+    ASSERT_TRUE(high_pcode_response->find("result") != nullptr) << high_pcode_response->stringify();
+    ASSERT_TRUE(high_pcode_response->at("result").is_object());
+    EXPECT_FALSE(high_pcode_response->at("result").at("operations").array().empty());
+    EXPECT_FALSE(high_pcode_response->at("result").at("values").array().empty());
+    ASSERT_TRUE(error_response->find("error") != nullptr) << error_response->stringify();
     EXPECT_TRUE(error_response->at("error").is_object());
     EXPECT_EQ(error_response->at("error").at("code").integer(), -32601);
     EXPECT_TRUE(diagnostics.str().empty());
@@ -1075,6 +1170,7 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
     std::filesystem::remove(input_path, error);
     std::filesystem::remove(output_path, error);
     std::filesystem::remove(diagnostics_path, error);
+    std::filesystem::remove_all(process_root, error);
     ASSERT_FALSE(error) << "Unable to clean production process fixture: " << error.message();
 }
 

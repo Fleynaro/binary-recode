@@ -50,6 +50,8 @@ public:
             return function_resolve_address(params);
         if (method == "cfg/get")
             return cfg_get(params);
+        if (method == "highPcode/get")
+            return high_pcode_get(params);
         if (method == "instructions/get")
             return instructions_get(params);
         if (method == "decompiler/get")
@@ -362,6 +364,85 @@ private:
     /// Produces stable human-readable PCode text without changing native facts.
     [[nodiscard]] static std::string operation_text(const core::PcodeOp& operation) {
         return "op." + std::to_string(static_cast<std::uint32_t>(operation.opcode));
+    }
+
+    /// Returns the stable JSON identity for one native SSA Varnode snapshot.
+    [[nodiscard]] static std::string high_pcode_value_id(std::uint32_t create_index) {
+        return "vn." + std::to_string(create_index);
+    }
+
+    /// Returns the stable JSON identity for one native SSA operation snapshot.
+    [[nodiscard]] static std::string high_pcode_operation_id(std::uint64_t sequence) {
+        return "op." + std::to_string(sequence);
+    }
+
+    /// Maps native operation names to the closed category vocabulary used by the
+    /// frontend filters and visual styling.
+    [[nodiscard]] static std::string high_pcode_operation_category(std::string_view opcode) {
+        if (opcode == "MULTIEQUAL")
+            return "merge";
+        if (opcode == "CALL" || opcode == "CALLIND" || opcode == "CALLOTHER")
+            return "call";
+        if (opcode == "BRANCH" || opcode == "CBRANCH" || opcode == "BRANCHIND" || opcode == "RETURN")
+            return "branch";
+        if (opcode == "LOAD" || opcode == "STORE")
+            return "memory";
+        if (opcode.starts_with("INT_") || opcode.starts_with("FLOAT_"))
+            return "arithmetic";
+        if (opcode.starts_with("BOOL_") || opcode == "INT_EQUAL" || opcode == "INT_NOTEQUAL")
+            return "comparison";
+        if (opcode == "COPY" || opcode == "CAST" || opcode == "SUBPIECE" || opcode == "PIECE" || opcode == "ZEXT" ||
+            opcode == "SEXT")
+            return "cast";
+        return "other";
+    }
+
+    /// Converts a native storage snapshot into a semantic High P-Code value kind.
+    [[nodiscard]] static std::string high_pcode_value_kind(const core::DecompilationVarnodeProvenance& varnode) {
+        if (varnode.space == "const")
+            return "constant";
+        if (varnode.space == "stack")
+            return "stack";
+        if (varnode.space == "register")
+            return varnode.defining_op ? "register" : (varnode.high_variable_name.empty() ? "register" : "parameter");
+        if (varnode.space == "ram")
+            return varnode.defining_op ? "memory" : (varnode.high_variable_name.empty() ? "memory" : "parameter");
+        if (varnode.space == "unique")
+            return "temporary";
+        return "unknown";
+    }
+
+    /// Produces a readable SSA value label while retaining storage provenance.
+    [[nodiscard]] static std::string high_pcode_value_label(const core::DecompilationVarnodeProvenance& varnode) {
+        if (varnode.space == "const")
+            return address_string(varnode.offset);
+        if (!varnode.high_variable_name.empty()) {
+            if (varnode.defining_op)
+                return varnode.high_variable_name + "_" + std::to_string(varnode.create_index);
+            return varnode.high_variable_name;
+        }
+        if (varnode.space == "register") {
+            static constexpr std::array<std::pair<std::uint64_t, std::string_view>, 8> names{{{0x00, "RAX"},
+                                                                                              {0x08, "RCX"},
+                                                                                              {0x10, "RDX"},
+                                                                                              {0x18, "RBX"},
+                                                                                              {0x20, "RSP"},
+                                                                                              {0x28, "RBP"},
+                                                                                              {0x30, "RSI"},
+                                                                                              {0x38, "RDI"}}};
+            if (const auto register_name =
+                    std::ranges::find_if(names, [&](const auto& entry) { return entry.first == varnode.offset; });
+                register_name != names.end())
+                return std::string(register_name->second);
+            return "reg_0x" + address_string(varnode.offset).substr(2);
+        }
+        if (varnode.space == "stack")
+            return "stack_" + address_string(varnode.offset);
+        if (varnode.space == "ram")
+            return "mem[" + address_string(varnode.offset) + "]";
+        if (varnode.space == "unique")
+            return "tmp_" + std::to_string(varnode.create_index);
+        return varnode.space + ":" + address_string(varnode.offset);
     }
 
     /// Converts one instruction snapshot into the shared instruction DTO.
@@ -1583,6 +1664,10 @@ private:
     /// and source/resolveSymbol must observe one immutable publication.
     struct GeneratedFunctionArtifact final {
         std::string source;
+        std::string high_pcode;
+        JsonValue::Array high_pcode_operations;
+        JsonValue::Array high_pcode_values;
+        JsonValue::Array high_pcode_instructions;
         JsonValue::Array entries;
         JsonValue::Array instruction_mappings;
     };
@@ -1641,6 +1726,79 @@ private:
                            "Decompiler failed for " + function.key.entity.value() + ": " + result.error().message};
         GeneratedFunctionArtifact artifact;
         artifact.source = result->c_source;
+        artifact.high_pcode = result->high_pcode;
+        std::map<std::uint32_t, std::string> value_labels;
+        std::map<std::uint32_t, std::vector<std::string>> value_uses;
+        for (const auto& varnode : result->varnode_provenance)
+            value_labels.emplace(varnode.create_index, high_pcode_value_label(varnode));
+        for (const auto& operation : result->pcode_provenance)
+            for (const auto input : operation.input_varnodes)
+                value_uses[input].push_back(high_pcode_operation_id(operation.sequence));
+        for (const auto& varnode : result->varnode_provenance) {
+            JsonValue::Array uses;
+            for (const auto& use : value_uses[varnode.create_index])
+                uses.emplace_back(use);
+            auto value = object({
+                                    {"id", high_pcode_value_id(varnode.create_index)},
+                                    {"label", value_labels.at(varnode.create_index)},
+                                    {"kind", high_pcode_value_kind(varnode)},
+                                    {"space", varnode.space},
+                                    {"offset", address_string(varnode.offset)},
+                                    {"size", static_cast<std::int64_t>(varnode.size)},
+                                    {"uses", std::move(uses)},
+                                })
+                             .object();
+            if (!varnode.high_variable_name.empty())
+                value.emplace("highVariable", varnode.high_variable_name);
+            if (varnode.defining_op)
+                value.emplace("definingOperationId", high_pcode_operation_id(*varnode.defining_op));
+            artifact.high_pcode_values.emplace_back(JsonValue{std::move(value)});
+        }
+        for (const auto& operation : result->pcode_provenance) {
+            JsonValue::Array inputs;
+            std::string display = operation.opcode;
+            if (!operation.input_varnodes.empty())
+                display += " ";
+            for (std::size_t index = 0; index < operation.input_varnodes.size(); ++index) {
+                if (index != 0)
+                    display += ", ";
+                const auto label = value_labels.find(operation.input_varnodes[index]);
+                display +=
+                    label == value_labels.end() ? high_pcode_value_id(operation.input_varnodes[index]) : label->second;
+                inputs.emplace_back(high_pcode_value_id(operation.input_varnodes[index]));
+            }
+            if (operation.output_varnode) {
+                const auto label = value_labels.find(*operation.output_varnode);
+                display += " -> ";
+                display += label == value_labels.end() ? high_pcode_value_id(*operation.output_varnode) : label->second;
+            }
+            JsonValue::Array clang_nodes;
+            for (const auto node : operation.clang_node_ids)
+                clang_nodes.emplace_back(static_cast<std::int64_t>(node));
+            artifact.high_pcode_operations.push_back(object({
+                {"id", high_pcode_operation_id(operation.sequence)},
+                {"opcode", operation.opcode},
+                {"opcodeValue", static_cast<std::int64_t>(operation.opcode_value)},
+                {"address", address_string(operation.address)},
+                {"addressSpace", operation.address_space},
+                {"category", high_pcode_operation_category(operation.opcode)},
+                {"inputs", std::move(inputs)},
+                {"output",
+                 operation.output_varnode ? JsonValue{high_pcode_value_id(*operation.output_varnode)} : JsonValue{}},
+                {"display", std::move(display)},
+                {"clangNodeIds", std::move(clang_nodes)},
+            }));
+        }
+        for (const auto& instruction : result->instruction_provenance) {
+            JsonValue::Array operations;
+            for (const auto sequence : instruction.pcode_operations)
+                operations.emplace_back(high_pcode_operation_id(sequence));
+            artifact.high_pcode_instructions.push_back(object({
+                {"address", address_string(instruction.address)},
+                {"length", static_cast<std::int64_t>(instruction.length)},
+                {"operations", std::move(operations)},
+            }));
+        }
         if (artifact.source.empty())
             throw RpcError{-32001, "Decompiler returned empty C source for " + function.key.entity.value()};
         for (const auto& [variable_id, rename] : variable_renames_)
@@ -1938,6 +2096,20 @@ private:
         }
         source_artifacts_.emplace(cache_key, artifact);
         return artifact;
+    }
+
+    /// Returns the structured SSA graph and native text for one selected function.
+    [[nodiscard]] JsonValue high_pcode_get(const JsonValue& params) const {
+        const auto& function = find_function(required_string(params, "functionId"));
+        const auto artifact = generated_function_artifact(function);
+        return object({
+            {"functionId", function.key.entity.value()},
+            {"version", static_cast<std::int64_t>(source_version())},
+            {"text", artifact.high_pcode},
+            {"operations", artifact.high_pcode_operations},
+            {"values", artifact.high_pcode_values},
+            {"instructions", artifact.high_pcode_instructions},
+        });
     }
 
     /// Produces the matching readonly function declaration header.
