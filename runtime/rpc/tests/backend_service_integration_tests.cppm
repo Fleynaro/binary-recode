@@ -1,0 +1,1186 @@
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.runtime.rpc.backend_service.integration_tests;
+
+import recode.runtime.rpc.backend_service;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.server;
+import recode.runtime.rpc.transport;
+import std;
+
+namespace recode::runtime::rpc::tests {
+namespace {
+
+/// Builds a JSON array containing owned strings for RPC request parameters.
+[[nodiscard]] JsonValue::Array strings(std::initializer_list<std::string_view> values) {
+    JsonValue::Array result;
+    result.reserve(values.size());
+    for (const auto value : values)
+        result.emplace_back(std::string(value));
+    return result;
+}
+
+/// Verifies that an RPC callback fails with the documented code and message fragment.
+template <typename Callback>
+void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view message_fragment) {
+    try {
+        static_cast<void>(std::forward<Callback>(callback)());
+        ADD_FAILURE() << "Expected RPC error " << code;
+    } catch (const RpcError& error) {
+        EXPECT_EQ(error.code(), code);
+        EXPECT_NE(std::string(error.what()).find(message_fragment), std::string::npos);
+    } catch (const std::exception& error) {
+        ADD_FAILURE() << "Expected RpcError " << code << ", received std::exception: " << error.what();
+    } catch (...) {
+        ADD_FAILURE() << "Expected RpcError " << code << ", received an unknown exception";
+    }
+}
+
+/// Returns the first generated type summary with the requested stable ID.
+[[nodiscard]] const JsonValue& find_type_summary(const JsonValue& summaries, std::string_view id) {
+    for (const auto& summary : summaries.array())
+        if (summary.at("id").string() == id)
+            return summary;
+    throw std::runtime_error("type summary is missing: " + std::string(id));
+}
+
+/// Returns the first instruction row from a bounded listing page.
+[[nodiscard]] const JsonValue& first_instruction(const JsonValue& listing_page) {
+    for (const auto& entry : listing_page.at("entries").array())
+        if (entry.at("kind").string() == "instruction")
+            return entry;
+    throw std::runtime_error("listing page contains no instruction row");
+}
+
+/// Makes a generated source tree writable before temporary test-project cleanup.
+void make_tree_writable(const std::filesystem::path& root) {
+    std::error_code error;
+    if (!std::filesystem::exists(root))
+        return;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root, error)) {
+        if (error)
+            break;
+        if (!entry.is_regular_file(error))
+            continue;
+        const auto status = std::filesystem::status(entry.path(), error);
+        if (!error)
+            std::filesystem::permissions(entry.path(), status.permissions() | std::filesystem::perms::owner_write,
+                                         error);
+        error.clear();
+    }
+}
+
+/// Parses every Content-Length framed JSON document and rejects truncated or extra bytes.
+[[nodiscard]] std::vector<JsonValue> parse_framed_output(std::string_view output) {
+    std::vector<JsonValue> messages;
+    std::size_t cursor = 0;
+    while (cursor < output.size()) {
+        constexpr std::string_view prefix = "Content-Length: ";
+        if (!output.substr(cursor).starts_with(prefix))
+            throw std::runtime_error("RPC process emitted a non-framed stdout prefix");
+        const auto header_end = output.find("\r\n\r\n", cursor);
+        if (header_end == std::string_view::npos)
+            throw std::runtime_error("RPC process emitted an incomplete frame header");
+        const auto length_text = output.substr(cursor + prefix.size(), header_end - cursor - prefix.size());
+        const auto length = std::stoull(std::string(length_text));
+        const auto body_start = header_end + 4U;
+        if (body_start + length > output.size())
+            throw std::runtime_error("RPC process emitted a truncated frame body");
+        messages.push_back(JsonValue::parse(output.substr(body_start, length)));
+        cursor = body_start + length;
+    }
+    return messages;
+}
+
+/// Quotes a filesystem path for the Windows command interpreter used by the process test.
+[[nodiscard]] std::string shell_path(const std::filesystem::path& path) {
+    return "\"" + path.string() + "\"";
+}
+
+/// Provides one real PE-backed BackendService to every RPC integration test.
+class BackendServiceIntegrationTest : public ::testing::Test {
+protected:
+    /// Creates the native service and loads the real executable once per suite.
+    static void SetUpTestSuite() {
+        fixture_path_ = std::filesystem::path(RECODE_RUNTIME_RPC_FIXTURE_PATH);
+        suite_token_ = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        project_root_ = std::filesystem::temp_directory_path() / ("recode-runtime-rpc-real-project-" + suite_token_);
+        std::error_code error;
+        make_tree_writable(project_root_);
+        std::filesystem::remove_all(project_root_, error);
+        std::filesystem::create_directories(project_root_, error);
+        if (error) {
+            setup_error_ = "Unable to create integration project root: " + error.message();
+            return;
+        }
+        project_roots_.push_back(project_root_);
+        if (!std::filesystem::is_regular_file(fixture_path_)) {
+            setup_error_ = "Real RPC fixture is missing: " + fixture_path_.string();
+            return;
+        }
+        service_ = std::make_unique<BackendService>();
+        try {
+            const auto response =
+                service_->handle("project/create", object({{"project", object({{"id", "rpc-real-project"},
+                                                                               {"name", "RPC real integration project"},
+                                                                               {"rootPath", project_root_.string()},
+                                                                               {"binaryPath", fixture_path_.string()},
+                                                                               {"architecture", "x86-64"},
+                                                                               {"compiler", "windows-msvc"},
+                                                                               {"analysisComplete", false}})}}));
+            if (response.at("state").string() != "open")
+                setup_error_ = "project/create did not return an open project";
+        } catch (const std::exception& error_exception) {
+            setup_error_ = "project/create failed: " + std::string(error_exception.what());
+        } catch (...) {
+            setup_error_ = "project/create failed with an unknown exception";
+        }
+    }
+
+    /// Closes the service and removes generated readonly files after the suite.
+    static void TearDownTestSuite() {
+        service_.reset();
+        std::error_code error;
+        for (const auto& root : project_roots_) {
+            make_tree_writable(root);
+            std::filesystem::remove_all(root, error);
+            if (error)
+                break;
+        }
+        if (error)
+            ADD_FAILURE() << "Unable to clean integration project root: " << error.message();
+    }
+
+    /// Fails each scenario clearly when the one-time fixture setup did not complete.
+    void SetUp() override {
+        if (setup_error_.empty())
+            reopen_after_close();
+        ASSERT_TRUE(setup_error_.empty()) << setup_error_;
+    }
+
+    /// Reopens the persisted real project only when a shuffled test follows the close scenario.
+    static void reopen_after_close() {
+        if (service().handle("project/status", object({})).at("state").string() == "open")
+            return;
+        try {
+            std::error_code error;
+            project_root_ =
+                std::filesystem::temp_directory_path() /
+                ("recode-runtime-rpc-real-project-reopened-" + suite_token_ + "-" + std::to_string(++reopen_count_));
+            std::filesystem::create_directories(project_root_, error);
+            if (error)
+                throw std::runtime_error("Unable to create reopened project root: " + error.message());
+            project_roots_.push_back(project_root_);
+            static_cast<void>(
+                service().handle("project/create", object({{"project", object({{"id", "rpc-real-project"},
+                                                                               {"name", "RPC real integration project"},
+                                                                               {"rootPath", project_root_.string()},
+                                                                               {"binaryPath", fixture_path_.string()},
+                                                                               {"architecture", "x86-64"},
+                                                                               {"compiler", "windows-msvc"},
+                                                                               {"analysisComplete", false}})}})));
+            analyzed_ = false;
+            analysis_error_.clear();
+            analysis_result_ = JsonValue{};
+        } catch (const std::exception& error) {
+            setup_error_ = "Unable to reopen project after close: " + std::string(error.what());
+        }
+    }
+
+    /// Returns the shared service after suite setup has loaded the fixture.
+    [[nodiscard]] static BackendService& service() {
+        if (!service_)
+            throw std::runtime_error("shared RPC service is not initialized");
+        return *service_;
+    }
+
+    /// Runs native analysis only once while allowing query tests to be independent of declaration order.
+    [[nodiscard]] static bool ensure_analyzed() {
+        if (analyzed_)
+            return analysis_error_.empty();
+        try {
+            analysis_result_ =
+                service().handle("analysis/start", object({{"analyzerIds", JsonValue{strings({"native-analysis"})}}}));
+            analyzed_ = true;
+        } catch (const std::exception& error) {
+            analysis_error_ = error.what();
+        } catch (...) {
+            analysis_error_ = "unknown native analysis failure";
+        }
+        return analysis_error_.empty();
+    }
+
+    /// Returns the active image identifier used by listing and instruction requests.
+    [[nodiscard]] static std::string image_id() {
+        return service().handle("workspace/load", object({})).at("image").at("imageId").string();
+    }
+
+    /// Returns a stable function ID from the post-analysis workspace snapshot.
+    [[nodiscard]] static std::string first_function_id() {
+        const auto functions = service().handle("workspace/load", object({})).at("functions").array();
+        if (functions.empty())
+            throw std::runtime_error("real PE produced no projected functions");
+        for (const auto& function : functions)
+            if (function.at("blockCount").integer() > 0)
+                return function.at("id").string();
+        return functions.front().at("id").string();
+    }
+
+    /// Returns the stable projected function ID for an exact native entry address.
+    [[nodiscard]] static std::string function_id_at_entry(std::string_view entry) {
+        const auto functions = service().handle("workspace/load", object({})).at("functions").array();
+        for (const auto& function : functions)
+            if (function.at("entry").string() == entry)
+                return function.at("id").string();
+        throw std::runtime_error("real PE is missing function entry: " + std::string(entry));
+    }
+
+    /// Returns a valid instruction listing entry for marker and navigation tests.
+    [[nodiscard]] static JsonValue first_instruction_entry() {
+        const auto page = service().handle(
+            "listing/range",
+            object({{"imageId", image_id()}, {"startPosition", std::int64_t{0}}, {"count", std::int64_t{32}}}));
+        return first_instruction(page);
+    }
+
+    /// Creates a complete structure descriptor used by type mutation tests.
+    [[nodiscard]] static JsonValue structure_descriptor(std::string id, std::string name, std::string file_id) {
+        return object({{"id", std::move(id)},
+                       {"name", std::move(name)},
+                       {"kind", "struct"},
+                       {"size", std::int64_t{8}},
+                       {"alignment", std::int64_t{4}},
+                       {"fileId", std::move(file_id)},
+                       {"comment", "RPC integration structure"},
+                       {"fields", JsonValue{JsonValue::Array{
+                                      object({{"id", "field.rpc.first"},
+                                              {"name", "first"},
+                                              {"typeId", "type.uint32"},
+                                              {"offset", std::int64_t{0}},
+                                              {"length", std::int64_t{4}},
+                                              {"ordinal", std::int64_t{0}},
+                                              {"comment", "First value"}}),
+                                      object({{"id", "field.rpc.second"},
+                                              {"name", "second"},
+                                              {"typeId", "type.uint32"},
+                                              {"offset", std::int64_t{4}},
+                                              {"length", std::int64_t{4}},
+                                              {"ordinal", std::int64_t{1}},
+                                              {"comment", "Second value"}}),
+                                  }}}});
+    }
+
+    /// Creates an enum descriptor with signed values and duplicate-safe member IDs.
+    [[nodiscard]] static JsonValue enum_descriptor(std::string id, std::string name, std::string file_id) {
+        return object(
+            {{"id", std::move(id)},
+             {"name", std::move(name)},
+             {"kind", "enum"},
+             {"size", std::int64_t{4}},
+             {"alignment", std::int64_t{4}},
+             {"fileId", std::move(file_id)},
+             {"enumValues",
+              JsonValue{JsonValue::Array{
+                  object({{"id", "enum.rpc.zero"}, {"name", "Zero"}, {"value", "-1"}, {"ordinal", std::int64_t{0}}}),
+                  object({{"id", "enum.rpc.one"}, {"name", "One"}, {"value", "7"}, {"ordinal", std::int64_t{1}}}),
+              }}}});
+    }
+
+    /// Creates a function-signature descriptor with a parameter and calling-convention metadata.
+    [[nodiscard]] static JsonValue signature_descriptor(std::string id, std::string name, std::string file_id) {
+        const auto parameter = object({{"id", "parameter.rpc.value"},
+                                       {"name", "value"},
+                                       {"typeId", "type.uint32"},
+                                       {"ordinal", std::int64_t{0}},
+                                       {"storage", "rcx"},
+                                       {"comment", "Input value"}});
+        const auto signature = object({{"returnTypeId", "type.uint32"},
+                                       {"callingConvention", "cdecl"},
+                                       {"varargs", true},
+                                       {"noReturn", false},
+                                       {"inline", true},
+                                       {"thisCall", false},
+                                       {"parameters", JsonValue{JsonValue::Array{parameter}}}});
+        return object({{"id", std::move(id)},
+                       {"name", std::move(name)},
+                       {"kind", "function-signature"},
+                       {"size", std::int64_t{8}},
+                       {"alignment", std::int64_t{8}},
+                       {"fileId", std::move(file_id)},
+                       {"functionSignature", signature}});
+    }
+
+    inline static std::unique_ptr<BackendService> service_;
+    inline static std::filesystem::path fixture_path_;
+    inline static std::filesystem::path project_root_;
+    inline static std::vector<std::filesystem::path> project_roots_;
+    inline static std::string suite_token_;
+    inline static std::string setup_error_;
+    inline static std::string analysis_error_;
+    inline static JsonValue analysis_result_;
+    inline static bool analyzed_{};
+    inline static std::uint32_t reopen_count_{};
+};
+
+/// Verifies the pre-project readiness snapshot and lifecycle errors without loading a second fixture.
+TEST_F(BackendServiceIntegrationTest, ReadinessAndInvalidLifecycleRequests) {
+    BackendService empty_service;
+    const auto ready = empty_service.handle("workspace/load", object({}));
+    EXPECT_EQ(ready.at("image").at("imageId").string(), "no-image");
+    EXPECT_TRUE(ready.at("functions").array().empty());
+    EXPECT_EQ(empty_service.handle("project/status", object({})).at("state").string(), "closed");
+    EXPECT_TRUE(empty_service.handle("types/get", object({})).array().empty());
+
+    expect_rpc_error(
+        [&] {
+            return empty_service.handle("analysis/start",
+                                        object({{"analyzerIds", JsonValue{strings({"native-analysis"})}}}));
+        },
+        -32001, "No project");
+    expect_rpc_error([&] { return empty_service.handle("missing/method", object({})); }, -32601, "Unknown method");
+    expect_rpc_error([&] { return empty_service.handle("project/create", object({})); }, -32602, "project");
+    expect_rpc_error([&] { return empty_service.handle("workspace/initialize", object({{"project", "invalid"}})); },
+                     -32602, "project must be an object");
+}
+
+/// Verifies project status, workspace initialization, generated source, and persisted descriptor metadata.
+TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization) {
+    const auto status = service().handle("project/status", object({}));
+    ASSERT_EQ(status.at("state").string(), "open");
+    EXPECT_TRUE(status.at("analysisStatus").string() == "not-analyzed" ||
+                status.at("analysisStatus").string() == "ready");
+    EXPECT_EQ(status.at("project").at("id").string(), "rpc-real-project");
+    EXPECT_TRUE(std::filesystem::path(status.at("project").at("rootPath").string()).is_absolute());
+    EXPECT_TRUE(std::filesystem::path(status.at("project").at("binaryPath").string()).is_absolute());
+
+    const auto initialized = service().handle("workspace/initialize", object({}));
+    EXPECT_EQ(initialized.at("rootRelativePath").string(), "ghidra");
+    EXPECT_GT(initialized.at("files").array().size(), 0U);
+    EXPECT_TRUE(std::filesystem::is_regular_file(project_root_ / ".ghidra" / "project.json"));
+    const auto generated_file =
+        std::filesystem::path(initialized.at("files").array().front().at("absolutePath").string());
+    ASSERT_TRUE(std::filesystem::is_regular_file(generated_file));
+    const auto writable_bits = std::filesystem::perms::owner_write | std::filesystem::perms::group_write |
+                               std::filesystem::perms::others_write;
+    EXPECT_EQ(std::filesystem::status(generated_file).permissions() & writable_bits, std::filesystem::perms::none);
+    EXPECT_TRUE(service().handle("type/file/list", object({})).array().size() >= 2U);
+
+    const auto snapshot = service().handle("workspace/load", object({}));
+    EXPECT_EQ(snapshot.at("backendVersion").string(), "ghidra-cpp23/1.0");
+    EXPECT_EQ(snapshot.at("project").at("state").string(), "open");
+    EXPECT_FALSE(snapshot.at("image").at("imageId").string().empty());
+}
+
+/// Verifies the real analyzer catalog, selection validation, lifecycle events, and projected revision.
+TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
+    const auto catalog = service().handle("analysis/catalog", object({}));
+    ASSERT_GE(catalog.array().size(), 2U);
+    const auto pe_load = std::ranges::find_if(
+        catalog.array(), [](const auto& analyzer) { return analyzer.at("id").string() == "pe-load"; });
+    const auto native_analysis = std::ranges::find_if(
+        catalog.array(), [](const auto& analyzer) { return analyzer.at("id").string() == "native-analysis"; });
+    ASSERT_NE(pe_load, catalog.array().end());
+    ASSERT_NE(native_analysis, catalog.array().end());
+    EXPECT_TRUE(native_analysis->at("settings").array().empty());
+
+    expect_rpc_error([&] { return service().handle("analysis/start", object({})); }, -32602, "at least one");
+    expect_rpc_error(
+        [&] { return service().handle("analysis/start", object({{"analyzerIds", JsonValue{strings({"unknown"})}}})); },
+        -32602, "Unsupported analyzer ID");
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    ASSERT_EQ(analysis_result_.at("status").string(), "completed");
+    EXPECT_FALSE(analysis_result_.at("analysisId").string().empty());
+    EXPECT_GT(analysis_result_.at("events").array().size(), 0U);
+    EXPECT_EQ(service().handle("project/status", object({})).at("analysisStatus").string(), "ready");
+}
+
+/// Verifies function summaries, address ownership, CFG edges, bounded instructions, dependencies, and decompilation.
+TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFacts) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = first_function_id();
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    EXPECT_EQ(function.at("id").string(), function_id);
+    EXPECT_FALSE(function.at("entry").string().empty());
+    EXPECT_TRUE(function.find("parameters") != nullptr);
+    EXPECT_TRUE(function.find("locals") != nullptr);
+
+    const auto image = image_id();
+    const auto resolved =
+        service().handle("function/resolveAddress", object({{"imageId", image}, {"address", function.at("entry")}}));
+    EXPECT_EQ(resolved.at("id").string(), function_id);
+    expect_rpc_error(
+        [&] {
+            return service().handle("function/resolveAddress",
+                                    object({{"imageId", "wrong-image"}, {"address", "0x0"}}));
+        },
+        -32602, "Unknown image ID");
+    expect_rpc_error([&] { return service().handle("function/get", object({{"functionId", "missing"}})); }, -32602,
+                     "Unknown function");
+
+    const auto cfg = service().handle("cfg/get", object({{"functionId", function_id}}));
+    EXPECT_EQ(cfg.at("functionId").string(), function_id);
+    EXPECT_EQ(cfg.at("blocks").array().size(), static_cast<std::size_t>(function.at("blockCount").integer()));
+    EXPECT_TRUE(cfg.find("edges") != nullptr);
+
+    const auto instructions = service().handle("instructions/get", object({{"imageId", image},
+                                                                           {"startAddress", function.at("entry")},
+                                                                           {"endAddress", function.at("end")},
+                                                                           {"maxInstructions", std::int64_t{8}}}));
+    EXPECT_FALSE(instructions.at("instructions").array().empty());
+    EXPECT_LE(instructions.at("instructions").array().size(), 8U);
+    EXPECT_FALSE(instructions.at("instructions").array().front().at("bytes").string().empty());
+    EXPECT_FALSE(instructions.at("instructions").array().front().at("mnemonic").string().empty());
+    EXPECT_TRUE(instructions.at("instructions").array().front().find("pcode") != nullptr);
+    expect_rpc_error(
+        [&] {
+            return service().handle("instructions/get", object({{"imageId", image},
+                                                                {"startAddress", function.at("end")},
+                                                                {"endAddress", function.at("entry")}}));
+        },
+        -32602, "must not exceed");
+    expect_rpc_error(
+        [&] {
+            return service().handle("instructions/get", object({{"imageId", image},
+                                                                {"startAddress", function.at("entry")},
+                                                                {"endAddress", function.at("end")},
+                                                                {"maxInstructions", std::int64_t{0}}}));
+        },
+        -32602, "must be positive");
+
+    const auto decompiler = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    EXPECT_EQ(decompiler.at("functionId").string(), function_id);
+    EXPECT_FALSE(decompiler.at("source").string().empty());
+    EXPECT_EQ(decompiler.at("language").string(), "c");
+    EXPECT_FALSE(service().handle("function/dependencies", object({{"functionId", function_id}})).is_null());
+    expect_rpc_error([&] { return service().handle("symbol/references", object({{"symbolId", "missing"}})); }, -32602,
+                     "Unknown symbol");
+    expect_rpc_error([&] { return service().handle("instruction/delete", object({})); }, -32001, "not yet supported");
+}
+
+/// Verifies that the real decompiler exposes semantic SSA operations and values
+/// through highPcode/get for the recursive FUN_140001150 fixture function.
+TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnownFunction) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140001150");
+    const auto response = service().handle("highPcode/get", object({{"functionId", function_id}}));
+
+    ASSERT_EQ(response.at("functionId").string(), function_id);
+    EXPECT_GE(response.at("version").integer(), 0);
+    EXPECT_FALSE(response.at("text").string().empty());
+    const auto& operations = response.at("operations").array();
+    const auto& values = response.at("values").array();
+    const auto& instructions = response.at("instructions").array();
+    ASSERT_FALSE(operations.empty());
+    ASSERT_FALSE(values.empty());
+    EXPECT_FALSE(instructions.empty());
+
+    std::set<std::string> operation_ids;
+    std::set<std::string> value_ids;
+    for (const auto& value : values) {
+        ASSERT_TRUE(value.find("id") != nullptr);
+        ASSERT_TRUE(value.find("label") != nullptr);
+        ASSERT_TRUE(value.find("kind") != nullptr);
+        ASSERT_TRUE(value.find("space") != nullptr);
+        ASSERT_TRUE(value.find("offset") != nullptr);
+        ASSERT_TRUE(value.find("uses") != nullptr);
+        EXPECT_TRUE(value_ids.insert(value.at("id").string()).second);
+    }
+    for (const auto& operation : operations) {
+        ASSERT_TRUE(operation.find("id") != nullptr);
+        ASSERT_TRUE(operation.find("opcode") != nullptr);
+        ASSERT_TRUE(operation.find("category") != nullptr);
+        ASSERT_TRUE(operation.find("address") != nullptr);
+        ASSERT_TRUE(operation.find("inputs") != nullptr);
+        ASSERT_TRUE(operation.find("output") != nullptr);
+        ASSERT_TRUE(operation.find("display") != nullptr);
+        EXPECT_TRUE(operation_ids.insert(operation.at("id").string()).second);
+        EXPECT_FALSE(operation.at("opcode").string().empty());
+        EXPECT_FALSE(operation.at("display").string().empty());
+        for (const auto& input : operation.at("inputs").array())
+            EXPECT_TRUE(value_ids.contains(input.string()));
+        if (!operation.at("output").is_null())
+            EXPECT_TRUE(value_ids.contains(operation.at("output").string()));
+    }
+    for (const auto& value : values)
+        for (const auto& use : value.at("uses").array())
+            EXPECT_TRUE(operation_ids.contains(use.string()));
+    for (const auto& instruction : instructions) {
+        ASSERT_TRUE(instruction.find("address") != nullptr);
+        ASSERT_TRUE(instruction.find("length") != nullptr);
+        ASSERT_TRUE(instruction.find("operations") != nullptr);
+        for (const auto& operation : instruction.at("operations").array())
+            EXPECT_TRUE(operation_ids.contains(operation.string()));
+    }
+
+    expect_rpc_error([&] { return service().handle("highPcode/get", object({})); }, -32602, "functionId");
+    expect_rpc_error(
+        [&] { return service().handle("highPcode/get", object({{"functionId", "missing"}})); }, -32602,
+        "Unknown function");
+}
+
+/// Verifies bounded listing pages, random address resolution, control-flow edges, and malformed ranges.
+TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto image = image_id();
+    const auto info = service().handle("listing/info", object({{"imageId", image}}));
+    ASSERT_GT(info.at("entryCount").integer(), 0);
+    EXPECT_FALSE(info.at("firstAddress").string().empty());
+    EXPECT_FALSE(info.at("lastAddress").string().empty());
+    EXPECT_TRUE(info.at("settings").is_object());
+
+    const auto first_page = service().handle(
+        "listing/range", object({{"imageId", image}, {"startPosition", std::int64_t{0}}, {"count", std::int64_t{4}}}));
+    EXPECT_EQ(first_page.at("startPosition").integer(), 0);
+    EXPECT_LE(first_page.at("entries").array().size(), 4U);
+    const auto large_page = service().handle(
+        "listing/range",
+        object({{"imageId", image}, {"startPosition", std::int64_t{0}}, {"count", std::int64_t{4096}}}));
+    EXPECT_LE(large_page.at("entries").array().size(), 512U);
+    const auto first = first_instruction(first_page);
+    const auto resolved =
+        service().handle("listing/resolvePosition", object({{"imageId", image}, {"address", first.at("address")}}));
+    EXPECT_EQ(resolved.at("entryId").string(), first.at("id").string());
+    EXPECT_EQ(resolved.at("address").string(), first.at("address").string());
+    const auto edges = service().handle(
+        "listing/edges",
+        object({{"imageId", image}, {"startPosition", std::int64_t{0}}, {"endPosition", info.at("entryCount")}}));
+    EXPECT_TRUE(edges.at("edges").array().size() <= 512U);
+
+    const auto empty_page = service().handle(
+        "listing/range",
+        object({{"imageId", image}, {"startPosition", std::int64_t{9999999}}, {"count", std::int64_t{4}}}));
+    EXPECT_TRUE(empty_page.at("entries").array().empty());
+    expect_rpc_error([&] { return service().handle("listing/info", object({{"imageId", "wrong"}})); }, -32602,
+                     "Unknown image ID");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "listing/range",
+                object({{"imageId", image}, {"startPosition", std::int64_t{-1}}, {"count", std::int64_t{1}}}));
+        },
+        -32602, "non-negative");
+    expect_rpc_error(
+        [&] { return service().handle("listing/resolvePosition", object({{"imageId", image}, {"address", "0x1"}})); },
+        -32602, "does not identify");
+    expect_rpc_error([&] { return service().handle("listing/edges", object({{"imageId", image}})); }, -32602,
+                     "require");
+}
+
+/// Verifies bookmark and breakpoint identity, updates, removal, validation, and listing settings round trips.
+TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto image = image_id();
+    const auto entry = first_instruction_entry();
+    const auto entry_id = entry.at("id").string();
+    const auto address = entry.at("address").string();
+    EXPECT_TRUE(service().handle("listing/bookmarks", object({})).array().empty());
+    const auto bookmark = service().handle(
+        "listing/bookmark/create",
+        object({{"entryId", entry_id}, {"address", address}, {"color", "blue"}, {"comment", "Initial"}}));
+    ASSERT_FALSE(bookmark.at("id").string().empty());
+    EXPECT_EQ(service().handle("listing/bookmarks", object({})).array().size(), 1U);
+    const auto updated =
+        service().handle("listing/bookmark/update",
+                         object({{"bookmarkId", bookmark.at("id")}, {"color", "purple"}, {"comment", "Updated"}}));
+    EXPECT_EQ(updated.at("comment").string(), "Updated");
+    EXPECT_EQ(service()
+                  .handle("listing/bookmark/delete", object({{"bookmarkId", bookmark.at("id")}}))
+                  .at("bookmarkId")
+                  .string(),
+              bookmark.at("id").string());
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "listing/bookmark/create",
+                object({{"entryId", entry_id}, {"address", address}, {"color", "orange"}, {"comment", "bad"}}));
+        },
+        -32602, "Invalid bookmark color");
+    expect_rpc_error([&] { return service().handle("listing/bookmark/delete", object({{"bookmarkId", "missing"}})); },
+                     -32602, "Unknown bookmark");
+
+    EXPECT_TRUE(service().handle("listing/breakpoints", object({})).array().empty());
+    const auto breakpoint = service().handle("listing/breakpoint/set",
+                                             object({{"entryId", entry_id}, {"address", address}, {"enabled", true}}));
+    ASSERT_FALSE(breakpoint.at("id").string().empty());
+    EXPECT_EQ(service().handle("listing/breakpoints", object({})).array().size(), 1U);
+    const auto breakpoint_search = service().handle(
+        "search/global", object({{"query", breakpoint.at("id")}, {"filter", "breakpoints"}, {"requestId", "marker"}}));
+    ASSERT_EQ(breakpoint_search.at("results").array().size(), 1U);
+    EXPECT_EQ(service()
+                  .handle("search/delete", object({{"id", breakpoint.at("id")}, {"kind", "breakpoints"}}))
+                  .at("deletedId")
+                  .string(),
+              breakpoint.at("id").string());
+    const auto changed_breakpoint = service().handle(
+        "listing/breakpoint/set", object({{"entryId", entry_id}, {"address", address}, {"enabled", false}}));
+    EXPECT_TRUE(changed_breakpoint.is_null());
+    EXPECT_TRUE(service().handle("listing/breakpoints", object({})).array().empty());
+    expect_rpc_error(
+        [&] {
+            return service().handle("listing/breakpoint/set", object({{"entryId", entry_id}, {"address", address}}));
+        },
+        -32602, "enabled must be boolean");
+
+    const auto defaults = service().handle("listing/settings/get", object({}));
+    EXPECT_TRUE(defaults.at("showPCode").boolean());
+    auto custom = defaults;
+    custom.object()["showPCode"] = false;
+    custom.object()["maxPCodeLines"] = std::int64_t{5000};
+    custom.object()["columnWidths"].object()["address"] = std::int64_t{1};
+    custom.object()["columnWidths"].object()["bytes"] = std::int64_t{999};
+    custom.object()["columnWidths"].object()["code"] = std::int64_t{1};
+    const auto effective = service().handle("listing/settings/set", custom);
+    EXPECT_EQ(effective.at("maxPCodeLines").integer(), 1000);
+    EXPECT_EQ(effective.at("columnWidths").at("address").integer(), 80);
+    EXPECT_EQ(effective.at("columnWidths").at("bytes").integer(), 240);
+    EXPECT_EQ(effective.at("columnWidths").at("code").integer(), 64);
+    EXPECT_FALSE(service().handle("listing/settings/get", object({})).at("showPCode").boolean());
+    expect_rpc_error([&] { return service().handle("listing/settings/set", object({{"showPCode", false}})); }, -32602,
+                     "must be boolean");
+    expect_rpc_error([&] { return service().handle("listing/settings/set", JsonValue{nullptr}); }, -32602,
+                     "must be an object");
+}
+
+/// Verifies generated function/type source files, source maps, and cursor resolution for real artifacts.
+TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndTypes) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto tree = service().handle("source/tree", object({}));
+    const auto& files = tree.at("files").array();
+    const auto type_file = std::ranges::find_if(files, [](const auto& file) {
+        return file.at("kind").string() == "type-header" && !file.at("typeIds").array().empty();
+    });
+    ASSERT_NE(type_file, files.end());
+    const auto type_map = service().handle("source/map", object({{"documentPath", type_file->at("absolutePath")}}));
+    EXPECT_FALSE(type_map.at("entries").array().empty());
+    bool resolved_type_symbol = false;
+    for (const auto& entry : type_map.at("entries").array()) {
+        const auto& range = entry.at("range");
+        const auto symbol =
+            service().handle("source/resolveSymbol", object({{"documentPath", type_file->at("absolutePath")},
+                                                             {"line", range.at("startLine")},
+                                                             {"character", range.at("startCharacter")}}));
+        if (!symbol.is_null()) {
+            resolved_type_symbol = true;
+            EXPECT_FALSE(symbol.at("entityId").string().empty());
+            break;
+        }
+    }
+    EXPECT_TRUE(resolved_type_symbol);
+
+    const auto function_file =
+        std::ranges::find_if(files, [](const auto& file) { return file.at("kind").string() == "function-source"; });
+    ASSERT_NE(function_file, files.end());
+    const auto function_map =
+        service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
+    EXPECT_FALSE(function_map.at("instructionMappings").array().empty());
+    EXPECT_FALSE(function_map.at("entries").array().empty());
+    const auto& function_entry = function_map.at("entries").array().front();
+    const auto resolved_function = service().handle(
+        "source/resolveSymbol", object({{"documentPath", function_file->at("absolutePath")},
+                                        {"line", function_entry.at("range").at("startLine")},
+                                        {"character", function_entry.at("range").at("startCharacter")}}));
+    ASSERT_FALSE(resolved_function.is_null());
+    EXPECT_EQ(resolved_function.at("entityType").string(), "function");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "source/resolveSymbol",
+                object({{"documentPath", "missing.cpp"}, {"line", std::int64_t{0}}, {"character", std::int64_t{0}}}));
+        },
+        -32602, "Unknown source document");
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/resolveSymbol", object({{"documentPath", function_file->at("absolutePath")},
+                                                                    {"line", std::int64_t{-1}},
+                                                                    {"character", std::int64_t{0}}}));
+        },
+        -32602, "non-negative");
+}
+
+/// Verifies all editable type families, complete details, stale revisions, impact, and deletion dependencies.
+TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto struct_create = service().handle(
+        "type/create", object({{"type", structure_descriptor("type.rpc.struct", "RpcStruct", "type-file.rpc.struct")},
+                               {"relativePath", "types/rpc-struct.h"}}));
+    EXPECT_EQ(struct_create.at("entityId").string(), "type.rpc.struct");
+    const auto struct_detail = service().handle("type/get", object({{"typeId", "type.rpc.struct"}}));
+    EXPECT_EQ(struct_detail.at("fields").array().size(), 2U);
+    EXPECT_EQ(struct_detail.at("fields").array().front().at("typeName").string(), "uint32_t");
+
+    const auto enum_create = service().handle(
+        "type/create", object({{"type", enum_descriptor("type.rpc.enum", "RpcMode", "type-file.rpc.enum")},
+                               {"relativePath", "types/rpc-enum.h"}}));
+    EXPECT_EQ(enum_create.at("type").at("enumValues").array().size(), 2U);
+    const auto typedef_create =
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.typedef"},
+                                                                 {"name", "RpcAlias"},
+                                                                 {"kind", "typedef"},
+                                                                 {"size", std::int64_t{4}},
+                                                                 {"alignment", std::int64_t{4}},
+                                                                 {"targetTypeId", "type.uint32"},
+                                                                 {"fileId", "type-file.rpc.typedef"}})},
+                                                {"relativePath", "types/rpc-typedef.h"}}));
+    EXPECT_EQ(typedef_create.at("type").at("targetTypeId").string(), "type.uint32");
+    const auto signature_create = service().handle(
+        "type/create", object({{"type", signature_descriptor("type.rpc.signature", "RpcCallback", "type-file.rpc.sig")},
+                               {"relativePath", "types/rpc-signature.h"}}));
+    EXPECT_EQ(signature_create.at("type").at("functionSignature").at("parameters").array().size(), 1U);
+
+    const auto pointer_create =
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.pointer"},
+                                                                 {"name", "RpcStructPtr"},
+                                                                 {"kind", "pointer"},
+                                                                 {"size", std::int64_t{8}},
+                                                                 {"alignment", std::int64_t{8}},
+                                                                 {"targetTypeId", "type.rpc.struct"},
+                                                                 {"fileId", "type-file.rpc.pointer"}})}}));
+    EXPECT_EQ(pointer_create.at("type").at("targetTypeId").string(), "type.rpc.struct");
+    const auto array_create =
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.array"},
+                                                                 {"name", "RpcStructArray"},
+                                                                 {"kind", "array"},
+                                                                 {"size", std::int64_t{16}},
+                                                                 {"alignment", std::int64_t{4}},
+                                                                 {"elementTypeId", "type.uint32"},
+                                                                 {"elementCount", std::int64_t{4}},
+                                                                 {"fileId", "type-file.rpc.array"}})}}));
+    EXPECT_EQ(array_create.at("type").at("elementCount").integer(), 4);
+    const auto union_field = object({{"id", "field.rpc.union"},
+                                     {"name", "value"},
+                                     {"typeId", "type.uint32"},
+                                     {"offset", std::int64_t{0}},
+                                     {"length", std::int64_t{4}}});
+    const auto union_create =
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.union"},
+                                                                 {"name", "RpcUnion"},
+                                                                 {"kind", "union"},
+                                                                 {"size", std::int64_t{4}},
+                                                                 {"alignment", std::int64_t{4}},
+                                                                 {"fields", JsonValue{JsonValue::Array{union_field}}},
+                                                                 {"fileId", "type-file.rpc.union"}})}}));
+    EXPECT_EQ(union_create.at("type").at("kind").string(), "union");
+
+    const auto old_revision = struct_detail.at("revision").integer();
+    expect_rpc_error(
+        [&] {
+            return service().handle("type/update",
+                                    object({{"typeId", "type.rpc.struct"}, {"expectedRevision", old_revision + 1}}));
+        },
+        -32602, "Stale data type revision");
+    const auto updated = service().handle(
+        "type/update", object({{"typeId", "type.rpc.struct"},
+                               {"expectedRevision", old_revision},
+                               {"type", object({{"name", "RpcStructRenamed"}, {"comment", "Updated structure"}})}}));
+    EXPECT_EQ(updated.at("type").at("name").string(), "RpcStructRenamed");
+    const auto impact = service().handle("type/impact", object({{"typeId", "type.rpc.struct"}}));
+    EXPECT_NE(std::ranges::find(impact.at("affectedTypeIds").array(), "type.rpc.pointer",
+                                [](const auto& value) { return value.string(); }),
+              impact.at("affectedTypeIds").array().end());
+
+    const auto types = service().handle("types/get", object({}));
+    EXPECT_FALSE(types.array().empty());
+    EXPECT_EQ(find_type_summary(types, "type.rpc.struct").at("name").string(), "RpcStructRenamed");
+    expect_rpc_error([&] { return service().handle("type/delete", object({{"typeId", "type.rpc.struct"}})); }, -32602,
+                     "dependents");
+    const auto orphan = service().handle("type/create", object({{"type", object({{"id", "type.rpc.orphan"},
+                                                                                 {"name", "RpcOrphan"},
+                                                                                 {"kind", "struct"},
+                                                                                 {"size", std::int64_t{1}},
+                                                                                 {"alignment", std::int64_t{1}}})},
+                                                                {"relativePath", "types/rpc-orphan.h"}}));
+    EXPECT_EQ(service().handle("type/delete", object({{"typeId", orphan.at("entityId")}})).at("entityId").string(),
+              orphan.at("entityId").string());
+    expect_rpc_error([&] { return service().handle("type/get", object({{"typeId", "type.rpc.orphan"}})); }, -32602,
+                     "Unknown data type");
+}
+
+/// Verifies type-file creation, ordering, reassignment on deletion, and strict path/member validation.
+TEST_F(BackendServiceIntegrationTest, TypeFileBindingsAreOrderedAndSafe) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto first_file = service().handle(
+        "type/file/create",
+        object({{"file", object({{"fileId", "type-file.rpc.group"},
+                                 {"relativePath", "types/rpc-group.h"},
+                                 {"typeIds", JsonValue{strings({"type.player_kind", "type.player_id"})}}})}}));
+    EXPECT_EQ(first_file.at("fileBinding").at("fileId").string(), "type-file.rpc.group");
+    const auto filtered = service().handle("type/file/list", object({{"fileId", "type-file.rpc.group"}}));
+    ASSERT_EQ(filtered.array().size(), 1U);
+    ASSERT_EQ(filtered.array().front().at("typeIds").array().size(), 2U);
+    EXPECT_EQ(filtered.array().front().at("typeIds").array()[0].string(), "type.player_kind");
+    const auto all_files_after_move = service().handle("type/file/list", object({}));
+    for (const auto moved_id : {std::string_view{"type.player_kind"}, std::string_view{"type.player_id"}}) {
+        std::size_t ownership_count = 0;
+        for (const auto& file : all_files_after_move.array())
+            ownership_count += static_cast<std::size_t>(std::ranges::count(
+                file.at("typeIds").array(), moved_id, [](const auto& value) { return value.string(); }));
+        EXPECT_EQ(ownership_count, 1U);
+    }
+
+    const auto file_revision = filtered.array().front().at("revision").integer();
+    const auto reordered = service().handle(
+        "type/file/update", object({{"fileId", "type-file.rpc.group"},
+                                    {"expectedRevision", file_revision},
+                                    {"relativePath", "types/rpc-group-renamed.h"},
+                                    {"typeIds", JsonValue{strings({"type.player_id", "type.player_kind"})}}}));
+    EXPECT_EQ(reordered.at("fileBinding").at("relativePath").string(), "types/rpc-group-renamed.h");
+    expect_rpc_error(
+        [&] {
+            return service().handle("type/file/update",
+                                    object({{"fileId", "type-file.rpc.group"}, {"expectedRevision", file_revision}}));
+        },
+        -32602, "Stale type file revision");
+    expect_rpc_error(
+        [&] {
+            return service().handle("type/file/create",
+                                    object({{"fileId", "type-file.bad"}, {"relativePath", "../escape.h"}}));
+        },
+        -32602, "normalized .h path");
+    expect_rpc_error(
+        [&] {
+            return service().handle("type/file/create", object({{"fileId", "type-file.bad"},
+                                                                {"relativePath", "types/bad.h"},
+                                                                {"typeIds", JsonValue{strings({"missing"})}}}));
+        },
+        -32602, "unknown type");
+
+    const auto empty = service().handle(
+        "type/file/create", object({{"fileId", "type-file.rpc.empty"}, {"relativePath", "types/rpc-empty.h"}}));
+    ASSERT_EQ(empty.at("fileBinding").at("fileId").string(), "type-file.rpc.empty");
+    const auto non_empty_delete = service().handle(
+        "type/file/delete", object({{"fileId", "type-file.rpc.group"}, {"reassignFileId", "type-file.rpc.empty"}}));
+    EXPECT_EQ(non_empty_delete.at("entityId").string(), "type-file.rpc.group");
+    EXPECT_FALSE(non_empty_delete.at("removedFiles").array().empty());
+    EXPECT_TRUE(non_empty_delete.at("invalidatedFiles").is_array());
+    EXPECT_TRUE(service().handle("type/file/list", object({{"fileId", "type-file.rpc.group"}})).array().empty());
+    EXPECT_EQ(service()
+                  .handle("type/file/delete",
+                          object({{"fileId", "type-file.rpc.empty"}, {"reassignFileId", "type-file.primitives"}}))
+                  .at("entityId")
+                  .string(),
+              "type-file.rpc.empty");
+    expect_rpc_error([&] { return service().handle("type/file/delete", object({{"fileId", "missing"}})); }, -32602,
+                     "Unknown type file");
+}
+
+/// Verifies rename, type assignment, enum-value, comment, refresh, and optimistic source mutations.
+TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTypes) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto has_type = [](std::string_view id) {
+        const auto types = service().handle("types/get", object({}));
+        return std::ranges::any_of(types.array(), [&](const auto& type) { return type.at("id").string() == id; });
+    };
+    if (!has_type("type.rpc.mutation.struct")) {
+        auto mutation_struct =
+            structure_descriptor("type.rpc.mutation.struct", "RpcMutationStruct", "type-file.rpc.mutation.struct");
+        mutation_struct.object()["fields"].array()[0].object()["id"] = "field.rpc.mutation.first";
+        mutation_struct.object()["fields"].array()[1].object()["id"] = "field.rpc.mutation.second";
+        static_cast<void>(service().handle(
+            "type/create", object({{"type", mutation_struct}, {"relativePath", "types/rpc-mutation.h"}})));
+        auto mutation_enum =
+            enum_descriptor("type.rpc.mutation.enum", "RpcMutationMode", "type-file.rpc.mutation.enum");
+        mutation_enum.object()["enumValues"].array()[0].object()["id"] = "enum.rpc.mutation.zero";
+        mutation_enum.object()["enumValues"].array()[1].object()["id"] = "enum.rpc.mutation.one";
+        static_cast<void>(service().handle(
+            "type/create", object({{"type", mutation_enum}, {"relativePath", "types/rpc-mutation-enum.h"}})));
+        auto mutation_signature = signature_descriptor("type.rpc.mutation.signature", "RpcMutationCallback",
+                                                       "type-file.rpc.mutation.signature");
+        mutation_signature.object()["functionSignature"].object()["parameters"].array()[0].object()["id"] =
+            "parameter.rpc.mutation.value";
+        static_cast<void>(service().handle(
+            "type/create", object({{"type", mutation_signature}, {"relativePath", "types/rpc-mutation-signature.h"}})));
+        static_cast<void>(service().handle("type/create",
+                                           object({{"type", object({{"id", "type.rpc.mutation.pointer"},
+                                                                    {"name", "RpcMutationStructPtr"},
+                                                                    {"kind", "pointer"},
+                                                                    {"size", std::int64_t{8}},
+                                                                    {"alignment", std::int64_t{8}},
+                                                                    {"targetTypeId", "type.rpc.mutation.struct"},
+                                                                    {"fileId", "type-file.rpc.mutation.pointer"}})}})));
+        static_cast<void>(
+            service().handle("type/create", object({{"type", object({{"id", "type.rpc.mutation.array"},
+                                                                     {"name", "RpcMutationArray"},
+                                                                     {"kind", "array"},
+                                                                     {"size", std::int64_t{16}},
+                                                                     {"alignment", std::int64_t{4}},
+                                                                     {"elementTypeId", "type.uint32"},
+                                                                     {"elementCount", std::int64_t{4}},
+                                                                     {"fileId", "type-file.rpc.mutation.array"}})}})));
+    }
+    const auto rename = service().handle(
+        "source/renameSymbol", object({{"symbolId", "type.rpc.mutation.struct"}, {"newName", "RpcMutationStruct"}}));
+    EXPECT_EQ(rename.at("entityId").string(), "type.rpc.mutation.struct");
+    EXPECT_FALSE(rename.at("changedFiles").array().empty());
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/renameSymbol",
+                                    object({{"symbolId", "type.rpc.mutation.struct"}, {"newName", "not-valid!"}}));
+        },
+        -32602, "valid C++ identifier");
+
+    const auto type_comment = service().handle(
+        "source/setComment", object({{"symbolId", "type.rpc.mutation.struct"}, {"comment", "Mutation test comment"}}));
+    EXPECT_EQ(type_comment.at("entityId").string(), "type.rpc.mutation.struct");
+    const auto field_type = service().handle(
+        "source/setSymbolType", object({{"symbolId", "field.rpc.mutation.first"}, {"newTypeId", "type.uint64"}}));
+    EXPECT_EQ(field_type.at("entityId").string(), "field.rpc.mutation.first");
+    const auto field_comment = service().handle(
+        "source/setComment", object({{"symbolId", "field.rpc.mutation.first"}, {"comment", "Updated field comment"}}));
+    EXPECT_EQ(field_comment.at("entityId").string(), "field.rpc.mutation.first");
+    const auto field_rename = service().handle(
+        "source/renameSymbol", object({{"symbolId", "field.rpc.mutation.first"}, {"newName", "primary"}}));
+    EXPECT_EQ(field_rename.at("entityId").string(), "field.rpc.mutation.first");
+    const auto pointer_field = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", "field.rpc.mutation.first"}, {"newTypeId", "type.rpc.mutation.pointer"}}));
+    EXPECT_EQ(pointer_field.at("entityId").string(), "field.rpc.mutation.first");
+    EXPECT_EQ(service()
+                  .handle("type/get", object({{"typeId", "type.rpc.mutation.struct"}}))
+                  .at("fields")
+                  .array()
+                  .front()
+                  .at("typeId")
+                  .string(),
+              "type.rpc.mutation.pointer");
+    const auto array_field =
+        service().handle("source/setSymbolType",
+                         object({{"symbolId", "field.rpc.mutation.first"}, {"newTypeId", "type.rpc.mutation.array"}}));
+    EXPECT_EQ(array_field.at("entityId").string(), "field.rpc.mutation.first");
+    EXPECT_EQ(service()
+                  .handle("type/get", object({{"typeId", "type.rpc.mutation.struct"}}))
+                  .at("fields")
+                  .array()
+                  .front()
+                  .at("typeId")
+                  .string(),
+              "type.rpc.mutation.array");
+    const auto final_field_type = service().handle(
+        "source/setSymbolType", object({{"symbolId", "field.rpc.mutation.first"}, {"newTypeId", "type.uint64"}}));
+    EXPECT_EQ(final_field_type.at("entityId").string(), "field.rpc.mutation.first");
+
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setEnumValue",
+                                    object({{"symbolId", "enum.rpc.mutation.zero"}, {"value", "7"}}));
+        },
+        -32602, "already exists");
+    const auto enum_value =
+        service().handle("source/setEnumValue", object({{"symbolId", "enum.rpc.mutation.zero"}, {"value", "9"}}));
+    EXPECT_EQ(enum_value.at("entityId").string(), "enum.rpc.mutation.zero");
+    const auto enum_comment = service().handle(
+        "source/setComment", object({{"symbolId", "enum.rpc.mutation.zero"}, {"comment", "Updated enum comment"}}));
+    EXPECT_EQ(enum_comment.at("entityId").string(), "enum.rpc.mutation.zero");
+    const auto enum_rename = service().handle(
+        "source/renameSymbol", object({{"symbolId", "enum.rpc.mutation.zero"}, {"newName", "ZeroValue"}}));
+    EXPECT_EQ(enum_rename.at("entityId").string(), "enum.rpc.mutation.zero");
+
+    const auto parameter_type = service().handle(
+        "source/setSymbolType", object({{"symbolId", "parameter.rpc.mutation.value"}, {"newTypeId", "type.uint64"}}));
+    EXPECT_EQ(parameter_type.at("entityId").string(), "parameter.rpc.mutation.value");
+    const auto parameter_comment = service().handle(
+        "source/setComment", object({{"symbolId", "parameter.rpc.mutation.value"}, {"comment", "Updated parameter"}}));
+    EXPECT_EQ(parameter_comment.at("entityId").string(), "parameter.rpc.mutation.value");
+    const auto parameter_rename = service().handle(
+        "source/renameSymbol", object({{"symbolId", "parameter.rpc.mutation.value"}, {"newName", "inputValue"}}));
+    EXPECT_EQ(parameter_rename.at("entityId").string(), "parameter.rpc.mutation.value");
+    const auto return_type =
+        service().handle("source/setSymbolType", object({{"symbolId", "type.rpc.mutation.signature"},
+                                                         {"targetKind", "return-type"},
+                                                         {"ownerTypeId", "type.rpc.mutation.signature"},
+                                                         {"newTypeId", "type.uint64"}}));
+    EXPECT_EQ(return_type.at("entityId").string(), "type.rpc.mutation.signature");
+
+    const auto refreshed = service().handle("source/refreshEntity", object({{"entityId", "type.rpc.mutation.struct"}}));
+    EXPECT_EQ(refreshed.at("entityId").string(), "type.rpc.mutation.struct");
+    const auto detail = service().handle("type/get", object({{"typeId", "type.rpc.mutation.struct"}}));
+    EXPECT_EQ(detail.at("name").string(), "RpcMutationStruct");
+    EXPECT_EQ(detail.at("comment").string(), "Mutation test comment");
+    EXPECT_EQ(detail.at("fields").array().front().at("typeId").string(), "type.uint64");
+    EXPECT_EQ(detail.at("fields").array().front().at("name").string(), "primary");
+    EXPECT_EQ(service()
+                  .handle("type/get", object({{"typeId", "type.rpc.mutation.signature"}}))
+                  .at("functionSignature")
+                  .at("returnTypeId")
+                  .string(),
+              "type.uint64");
+}
+
+/// Verifies global search correlation, function/type/field categories, empty queries, and immutable deletion errors.
+TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto import_search = service().handle(
+        "search/global", object({{"query", "GetTickCount"}, {"filter", "functions"}, {"requestId", "rpc-import"}}));
+    EXPECT_EQ(import_search.at("requestId").string(), "rpc-import");
+    ASSERT_FALSE(import_search.at("results").array().empty());
+    EXPECT_EQ(import_search.at("results").array().front().at("category").string(), "import");
+    EXPECT_EQ(import_search.at("results").array().front().at("navigation").at("kind").string(), "listing");
+
+    const auto type_search = service().handle(
+        "search/global", object({{"query", "Player"}, {"filter", "types"}, {"requestId", "rpc-type"}}));
+    ASSERT_FALSE(type_search.at("results").array().empty());
+    EXPECT_TRUE(std::ranges::any_of(type_search.at("results").array(), [](const auto& result) {
+        return result.at("kind").string() == "types" && result.at("category").string() == "struct" &&
+               result.at("name").string() == "Player";
+    }));
+    const auto& player_result = *std::ranges::find_if(type_search.at("results").array(), [](const auto& result) {
+        return result.at("kind").string() == "types" && result.at("name").string() == "Player";
+    });
+    EXPECT_GT(player_result.at("navigation").at("line").integer(), 0);
+
+    const auto field_search = service().handle(
+        "search/global", object({{"query", "health"}, {"filter", "fields"}, {"requestId", "rpc-field"}}));
+    ASSERT_FALSE(field_search.at("results").array().empty());
+    EXPECT_EQ(field_search.at("results").array().front().at("category").string(), "field");
+    EXPECT_EQ(field_search.at("results").array().front().at("parentName").string(), "Player");
+    EXPECT_EQ(field_search.at("results").array().front().at("navigation").at("kind").string(), "source");
+    EXPECT_GT(field_search.at("results").array().front().at("navigation").at("line").integer(), 0);
+
+    EXPECT_TRUE(service()
+                    .handle("search/global", object({{"query", "   "}, {"filter", "all"}, {"requestId", "rpc-empty"}}))
+                    .at("results")
+                    .array()
+                    .empty());
+    expect_rpc_error(
+        [&] {
+            return service().handle("search/global",
+                                    object({{"query", "Player"}, {"filter", "invalid"}, {"requestId", "rpc-invalid"}}));
+        },
+        -32602, "Unsupported search filter");
+    expect_rpc_error(
+        [&] { return service().handle("search/delete", object({{"id", "type.player"}, {"kind", "types"}})); }, -32001,
+        "cannot be deleted");
+}
+
+/// Verifies framed dispatch, request correlation, and source-change notification publication for real mutations.
+TEST_F(BackendServiceIntegrationTest, FramedServerCorrelatesMutationAndNotification) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto type_id = "type.rpc.framed";
+    const auto request_body = object({{"jsonrpc", "2.0"},
+                                      {"id", std::int64_t{71}},
+                                      {"method", "type/create"},
+                                      {"params", object({{"type", object({{"id", type_id},
+                                                                          {"name", "RpcFramed"},
+                                                                          {"kind", "struct"},
+                                                                          {"size", std::int64_t{1}},
+                                                                          {"alignment", std::int64_t{1}}})},
+                                                         {"relativePath", "types/rpc-framed.h"}})}});
+    const auto body = request_body.stringify();
+    std::ostringstream framed;
+    framed << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+    std::istringstream input{framed.str()};
+    std::ostringstream output;
+    std::ostringstream diagnostics;
+    Transport transport{input, output, diagnostics};
+    Server server{transport,
+                  [&](std::string_view method, const JsonValue& params) { return service().handle(method, params); }};
+    server.set_after_response([&](std::string_view method, const JsonValue& result) {
+        if (method == "type/create")
+            server.notify("source/changed", object({{"changedFiles", result.at("changedFiles")},
+                                                    {"removedFiles", result.at("removedFiles")},
+                                                    {"invalidatedFiles", result.at("invalidatedFiles")},
+                                                    {"sourceVersion", result.at("sourceVersion")}}));
+    });
+    EXPECT_EQ(server.run(), 0);
+    const auto output_text = output.str();
+    EXPECT_TRUE(output_text.starts_with("Content-Length: "));
+    EXPECT_NE(output_text.find("\"id\":71"), std::string::npos);
+    EXPECT_NE(output_text.find("\"method\":\"source/changed\""), std::string::npos);
+    EXPECT_TRUE(diagnostics.str().empty());
+}
+
+/// Verifies the production backend executable, exact frame lengths, response IDs, and stderr/stdout separation.
+TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
+    const auto process_root = project_root_ / "rpc-process-project";
+    const auto input_path = process_root / "rpc-process-input.txt";
+    const auto output_path = process_root / "rpc-process-output.txt";
+    const auto diagnostics_path = process_root / "rpc-process-diagnostics.txt";
+    std::error_code error;
+    std::filesystem::remove_all(process_root, error);
+    std::filesystem::create_directories(process_root, error);
+    ASSERT_FALSE(error) << "Unable to create process project root: " << error.message();
+    std::filesystem::remove(input_path, error);
+    std::filesystem::remove(output_path, error);
+    std::filesystem::remove(diagnostics_path, error);
+
+    std::ostringstream input;
+    const auto append_request = [&](std::int64_t id, std::string_view method, JsonValue params) {
+        const auto body =
+            object({{"jsonrpc", "2.0"}, {"id", id}, {"method", std::string(method)}, {"params", std::move(params)}})
+                .stringify();
+        input << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+    };
+    append_request(1, "workspace/load", object({}));
+    append_request(2, "project/create",
+                   object({{"project", object({{"id", "rpc-process-project"},
+                                                {"name", "RPC process integration project"},
+                                                {"rootPath", process_root.string()},
+                                                {"binaryPath", fixture_path_.string()},
+                                                {"architecture", "x86-64"},
+                                                {"compiler", "windows-msvc"},
+                                                {"analysisComplete", false}})}}));
+    append_request(3, "analysis/start", object({{"analyzerIds", JsonValue{strings({"native-analysis"})}}}));
+    append_request(4, "highPcode/get", object({{"functionId", "function-5368713552"}}));
+    append_request(5, "missing/method", object({}));
+    {
+        std::ofstream input_file(input_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(input_file) << "Unable to create process input: " << input_path;
+        input_file << input.str();
+    }
+    const auto process_command = shell_path(std::filesystem::path(RECODE_RUNTIME_RPC_BACKEND_PATH)) + " < " +
+                                 shell_path(input_path) + " > " + shell_path(output_path) + " 2> " +
+                                 shell_path(diagnostics_path);
+    const auto command = "cmd.exe /d /s /c " + shell_path(process_command);
+    ASSERT_EQ(std::system(command.c_str()), 0) << "Process command: " << command;
+    std::ifstream output_file(output_path, std::ios::binary);
+    ASSERT_TRUE(output_file) << "Unable to read process output: " << output_path;
+    std::ostringstream output;
+    output << output_file.rdbuf();
+    std::ifstream diagnostics_file(diagnostics_path, std::ios::binary);
+    ASSERT_TRUE(diagnostics_file) << "Unable to read process diagnostics: " << diagnostics_path;
+    std::ostringstream diagnostics;
+    diagnostics << diagnostics_file.rdbuf();
+    const auto messages = parse_framed_output(output.str());
+    ASSERT_EQ(messages.size(), 5U);
+    const auto workspace_response =
+        std::ranges::find_if(messages, [](const auto& message) { return message.at("id").integer() == 1; });
+    const auto high_pcode_response =
+        std::ranges::find_if(messages, [](const auto& message) { return message.at("id").integer() == 4; });
+    const auto error_response =
+        std::ranges::find_if(messages, [](const auto& message) { return message.at("id").integer() == 5; });
+    ASSERT_NE(workspace_response, messages.end());
+    ASSERT_NE(high_pcode_response, messages.end());
+    ASSERT_NE(error_response, messages.end());
+    EXPECT_TRUE(workspace_response->at("result").is_object());
+    ASSERT_TRUE(high_pcode_response->at("result").is_object());
+    EXPECT_FALSE(high_pcode_response->at("result").at("operations").array().empty());
+    EXPECT_FALSE(high_pcode_response->at("result").at("values").array().empty());
+    EXPECT_TRUE(error_response->at("error").is_object());
+    EXPECT_EQ(error_response->at("error").at("code").integer(), -32601);
+    EXPECT_TRUE(diagnostics.str().empty());
+    output_file.close();
+    diagnostics_file.close();
+
+    std::filesystem::remove(input_path, error);
+    std::filesystem::remove(output_path, error);
+    std::filesystem::remove(diagnostics_path, error);
+    std::filesystem::remove_all(process_root, error);
+    ASSERT_FALSE(error) << "Unable to clean production process fixture: " << error.message();
+}
+
+/// Verifies active-project close semantics and that the process-local snapshot returns to the closed state.
+TEST_F(BackendServiceIntegrationTest, ProjectCloseReturnsClosedSnapshot) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto closed = service().handle("project/close", object({}));
+    EXPECT_EQ(closed.at("state").string(), "closed");
+    EXPECT_EQ(closed.at("analysisStatus").string(), "not-analyzed");
+    EXPECT_EQ(service().handle("workspace/load", object({})).at("image").at("imageId").string(), "no-image");
+    EXPECT_TRUE(service().handle("listing/bookmarks", object({})).array().empty());
+    EXPECT_TRUE(service().handle("listing/breakpoints", object({})).array().empty());
+    EXPECT_TRUE(service().handle("source/tree", object({})).at("files").array().empty());
+    EXPECT_FALSE(std::filesystem::exists(project_root_ / "ghidra"));
+}
+
+} // namespace
+} // namespace recode::runtime::rpc::tests
