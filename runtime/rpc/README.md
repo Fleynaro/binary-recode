@@ -20,15 +20,33 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - [`server.cppm`](server.cppm) validates envelopes, serializes dispatch, and
   writes responses without interleaving frames.
 - [`backend_service.cppm`](backend_service.cppm) materializes readonly function
-  sources under `ghidra/functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` and the matching
-  `.h`, where `<ENTRY>` is the uppercase hexadecimal entry offset without the
-  `0x` prefix. Each source includes its own header first and then headers of
-  directly called projected functions using stable relative paths. Source-map
-  matching uses these address-derived paths rather than mutable entity IDs, and
-  call-site entries retain the callee entity for F12 navigation.
+   sources under `ghidra/functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` and the matching
+   `.h`, where `<ENTRY>` is the uppercase hexadecimal entry offset without the
+   `0x` prefix. Each source includes its own header first and then headers of
+   directly called projected functions using stable relative paths. Source-map
+   matching uses these address-derived paths rather than mutable entity IDs, and
+ call-site entries retain the callee entity for F12 navigation.
+- Project and binary paths are normalized to absolute generic paths at the RPC
+  boundary. Closing a project removes backend-owned generated sources and clears
+  markers, source artifacts, rename overlays, and listing indexes while retaining
+  extension-owned persisted settings.
+- Global search covers projected functions, data-string symbols, types, fields,
+  bookmarks, and breakpoints. Type and field source navigation is resolved from
+  the generated source map rather than fixed line offsets.
+- [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm)
+  runs the complete adapter contract against
+  `services/analyzers/tests/data/test_analyzers_integration.exe`. The suite
+  creates one temporary project and loads the real PE once, then covers lifecycle,
+  analysis, listing, CFG/decompiler queries, source maps, markers, settings,
+  search, framed transport, and data-type editor mutations. Type-file ownership
+  and generated source locations are checked as integration invariants.
 - The `recode_backend` executable is composed in the parent runtime CMake file.
 
 ## Validation
 
-Transport tests are registered with the runtime test target. The executable
-must keep stdout exclusively framed JSON-RPC and write diagnostics to stderr.
+Transport and real-backend integration tests are registered with the runtime test
+target. Run `build.bat rpc` to build the target and execute both test groups.
+The executable must keep stdout exclusively framed JSON-RPC and write diagnostics
+to stderr. The real-backend suite requires the checked-in PE fixture and writes
+the fixture to a stable build-local `runtime/rpc/tests/fixtures/` path during
+post-build setup, then writes only to temporary project directories.

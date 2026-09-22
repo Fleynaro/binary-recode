@@ -144,6 +144,15 @@ private:
         return *member;
     }
 
+    /// Converts a user-supplied filesystem path to an absolute normalized wire path.
+    [[nodiscard]] static std::string absolute_path(std::string value, std::string_view key) {
+        std::error_code error;
+        const auto normalized = std::filesystem::absolute(std::filesystem::path(std::move(value)), error);
+        if (error)
+            throw RpcError{-32602, "Unable to normalize " + std::string(key) + ": " + error.message()};
+        return normalized.lexically_normal().generic_string();
+    }
+
     /// Formats a canonical address string accepted by the TypeScript client.
     [[nodiscard]] static std::string address_string(const core::Address& address) {
         std::ostringstream output;
@@ -494,16 +503,53 @@ private:
                       .stringify();
     }
 
-    /// Closes the active facade and clears all process-local indexes.
+    /// Removes backend-owned generated files and records cleanup failures for the closing RPC.
+    void remove_generated_root(std::string_view root_path) noexcept {
+        if (root_path.empty())
+            return;
+        std::error_code error;
+        const auto root = std::filesystem::path(root_path) / "ghidra";
+        if (!std::filesystem::exists(root, error)) {
+            if (error)
+                cleanup_error_ = "Unable to inspect generated source root: " + error.message();
+            return;
+        }
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(root, error)) {
+            if (error)
+                break;
+            if (!entry.is_regular_file(error))
+                continue;
+            make_generated_writable(entry.path(), error);
+            if (error)
+                break;
+        }
+        if (!error)
+            std::filesystem::remove_all(root, error);
+        if (error)
+            cleanup_error_ = "Unable to remove generated source root: " + error.message();
+    }
+
+    /// Closes the active facade and clears every project-scoped process-local value.
     void close_project() noexcept {
+        const auto previous_root = descriptor_.rootPath;
         if (facade_)
             facade_->close();
+        remove_generated_root(previous_root);
         facade_.reset();
         functions_.clear();
         instructions_.clear();
         symbols_.clear();
         listing_rows_.clear();
         instruction_positions_.clear();
+        bookmarks_.clear();
+        breakpoints_.clear();
+        marker_sequence_ = 0;
+        source_artifacts_.clear();
+        function_renames_.clear();
+        variable_renames_.clear();
+        parameter_symbol_names_.clear();
+        source_revision_ = 0;
+        listing_version_ = 0;
         descriptor_ = {};
         image_id_ = "no-image";
         analyzed_ = false;
@@ -514,8 +560,8 @@ private:
         Descriptor next;
         next.id = required_string(descriptor, "id");
         next.name = required_string(descriptor, "name");
-        next.rootPath = required_string(descriptor, "rootPath");
-        next.binaryPath = required_string(descriptor, "binaryPath");
+        next.rootPath = absolute_path(required_string(descriptor, "rootPath"), "rootPath");
+        next.binaryPath = absolute_path(required_string(descriptor, "binaryPath"), "binaryPath");
         next.architecture = required_string(descriptor, "architecture");
         next.compiler = required_string(descriptor, "compiler");
         if (const auto* complete = descriptor.find("analysisComplete"); complete != nullptr) {
@@ -526,6 +572,10 @@ private:
         if (!std::filesystem::is_regular_file(next.binaryPath))
             throw RpcError{-32001, "Binary does not exist: " + next.binaryPath};
         close_project();
+        if (!cleanup_error_.empty()) {
+            const auto failure = std::exchange(cleanup_error_, {});
+            throw RpcError{-32001, failure};
+        }
         descriptor_ = next;
         core::BinaryArtifact artifact;
         artifact.id = core::ArtifactId{descriptor_.id + ".binary"};
@@ -680,6 +730,10 @@ private:
     /// Closes the current project and returns the closed status.
     [[nodiscard]] JsonValue project_close() {
         close_project();
+        if (!cleanup_error_.empty()) {
+            const auto failure = std::exchange(cleanup_error_, {});
+            throw RpcError{-32001, failure};
+        }
         return project_status();
     }
 
@@ -1194,7 +1248,35 @@ private:
     [[nodiscard]] JsonValue settings_set(const JsonValue& params) {
         if (!params.is_object())
             throw RpcError{-32602, "Listing settings must be an object"};
-        settings_ = params;
+        const auto& defaults = default_settings();
+        const auto boolean_keys = {"showPCode",       "showAddresses",  "showHexBytes",        "showEolComments",
+                                   "showXRefs",       "showJumpArrows", "showFunctionHeaders", "showDataTypes",
+                                   "showBreakpoints", "showBookmarks"};
+        auto normalized = defaults.object();
+        for (const auto key : boolean_keys) {
+            const auto* value = params.find(key);
+            if (value == nullptr || !value->is_boolean())
+                throw RpcError{-32602, "Listing settings member must be boolean: " + std::string(key)};
+            normalized[key] = *value;
+        }
+        const auto* max_pcode_lines = params.find("maxPCodeLines");
+        if (max_pcode_lines == nullptr || !max_pcode_lines->is_number())
+            throw RpcError{-32602, "maxPCodeLines must be an integer"};
+        normalized["maxPCodeLines"] = std::clamp(max_pcode_lines->integer(), std::int64_t{1}, std::int64_t{1000});
+        const auto* column_widths = params.find("columnWidths");
+        if (column_widths == nullptr || !column_widths->is_object())
+            throw RpcError{-32602, "columnWidths must be an object"};
+        auto normalized_widths = defaults.at("columnWidths").object();
+        const auto width_limits = std::array<std::tuple<std::string_view, std::int64_t, std::int64_t>, 3>{
+            {{"address", 80, 240}, {"bytes", 96, 240}, {"code", 64, 180}}};
+        for (const auto& [key, minimum, maximum] : width_limits) {
+            const auto* width = column_widths->find(key);
+            if (width == nullptr || !width->is_number())
+                throw RpcError{-32602, "column width must be an integer: " + std::string(key)};
+            normalized_widths[std::string(key)] = std::clamp(width->integer(), minimum, maximum);
+        }
+        normalized["columnWidths"] = JsonValue{std::move(normalized_widths)};
+        settings_ = JsonValue{std::move(normalized)};
         return settings_;
     }
 
@@ -1908,73 +1990,83 @@ private:
             for (const auto& file : facade_->query()->data_type_files()) {
                 if (path.find(file.relative_path) == std::string::npos)
                     continue;
-                std::uint32_t line = 5;
+                std::vector<core::DataTypeDescriptor> bound_types;
+                for (const auto& type_id : file.type_ids)
+                    if (const auto type = facade_->query()->data_type(type_id))
+                        bound_types.push_back(*type);
+                const auto source = generated_type_file(bound_types, file.relative_path);
+                std::vector<std::string> lines;
+                std::size_t source_cursor = 0;
+                while (source_cursor <= source.size()) {
+                    const auto line_end = source.find('\n', source_cursor);
+                    lines.push_back(source.substr(
+                        source_cursor, line_end == std::string::npos ? std::string::npos : line_end - source_cursor));
+                    if (line_end == std::string::npos)
+                        break;
+                    source_cursor = line_end + 1U;
+                }
+                const auto token_range = [&](std::string_view token, std::size_t first_line,
+                                             std::size_t last_line) -> std::optional<JsonValue> {
+                    for (std::size_t line_index = first_line; line_index < last_line && line_index < lines.size();
+                         ++line_index) {
+                        const auto character = lines[line_index].find(token);
+                        if (character == std::string::npos)
+                            continue;
+                        return source_range(static_cast<std::uint32_t>(line_index),
+                                            static_cast<std::uint32_t>(character),
+                                            static_cast<std::uint32_t>(line_index),
+                                            static_cast<std::uint32_t>(character + token.size()));
+                    }
+                    return std::nullopt;
+                };
                 for (const auto& type_id : file.type_ids) {
                     const auto type = facade_->query()->data_type(type_id);
                     if (!type || type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array)
                         continue;
-                    const auto type_line = line;
-                    entries.push_back(
-                        object({{"range", object({{"startLine", static_cast<std::int64_t>(type_line)},
-                                                  {"startCharacter", std::int64_t{0}},
-                                                  {"endLine", static_cast<std::int64_t>(type_line + 1)},
-                                                  {"endCharacter", static_cast<std::int64_t>(type->name.size())}})},
-                                {"entityType", "type"},
-                                {"entityId", type->id},
-                                {"name", type->name}}));
-                    ++line;
-                    for (const auto& field : type->fields) {
-                        entries.push_back(
-                            object({{"range", object({{"startLine", static_cast<std::int64_t>(line)},
-                                                      {"startCharacter", std::int64_t{0}},
-                                                      {"endLine", static_cast<std::int64_t>(line)},
-                                                      {"endCharacter", static_cast<std::int64_t>(field.name.size())}})},
-                                    {"entityType", "field"},
-                                    {"entityId", field.id},
-                                    {"name", field.name},
-                                    {"typeId", type->id},
-                                    {"parentTypeId", type->id},
-                                    {"fieldId", field.id}}));
-                        ++line;
-                    }
-                    for (const auto& value : type->enum_values) {
-                        entries.push_back(
-                            object({{"range", object({{"startLine", static_cast<std::int64_t>(line)},
-                                                      {"startCharacter", std::int64_t{0}},
-                                                      {"endLine", static_cast<std::int64_t>(line)},
-                                                      {"endCharacter", static_cast<std::int64_t>(value.name.size())}})},
-                                    {"entityType", "enum-value"},
-                                    {"entityId", value.id},
-                                    {"name", value.name},
-                                    {"typeId", type->id},
-                                    {"parentTypeId", type->id}}));
-                        ++line;
-                    }
-                    if (type->function_signature) {
-                        std::string signature_line =
-                            "using " + type->name + " = " + spelling(type->function_signature->return_type) + "(*) (";
-                        for (const auto& parameter : type->function_signature->parameters) {
-                            if (signature_line.back() != '(')
-                                signature_line += ", ";
-                            const auto start_character = signature_line.size();
-                            signature_line += spelling(parameter.type_id) + " " + parameter.name;
-                            entries.push_back(
-                                object({{"range",
-                                         object({{"startLine", static_cast<std::int64_t>(line)},
-                                                 {"startCharacter", static_cast<std::int64_t>(start_character)},
-                                                 {"endLine", static_cast<std::int64_t>(line)},
-                                                 {"endCharacter", static_cast<std::int64_t>(signature_line.size())}})},
-                                        {"entityType", "type-parameter"},
-                                        {"entityId", parameter.id},
-                                        {"name", parameter.name},
-                                        {"parentTypeId", type->id},
-                                        // fieldId is the existing related-child
-                                        // slot used by native in-place actions.
-                                        {"fieldId", parameter.id}}));
-                            ++line;
-                        }
-                    }
-                    line += 2;
+                    const auto marker = "// <ghidra-type id=\"" + type->id + "\">";
+                    const auto marker_iterator = std::ranges::find_if(
+                        lines, [&](const auto& candidate) { return candidate.find(marker) != std::string::npos; });
+                    if (marker_iterator == lines.end())
+                        continue;
+                    const auto marker_line = static_cast<std::size_t>(std::distance(lines.begin(), marker_iterator));
+                    const auto next_marker =
+                        std::ranges::find_if(lines.begin() + marker_line + 1U, lines.end(), [](const auto& candidate) {
+                            return candidate.find("// <ghidra-type id=\"") != std::string::npos;
+                        });
+                    const auto section_end = next_marker == lines.end()
+                                                 ? lines.size()
+                                                 : static_cast<std::size_t>(std::distance(lines.begin(), next_marker));
+                    if (const auto range = token_range(type->name, marker_line + 1U, section_end))
+                        entries.push_back(object(
+                            {{"range", *range}, {"entityType", "type"}, {"entityId", type->id}, {"name", type->name}}));
+                    for (const auto& field : type->fields)
+                        if (const auto range = token_range(field.name, marker_line + 1U, section_end))
+                            entries.push_back(object({{"range", *range},
+                                                      {"entityType", "field"},
+                                                      {"entityId", field.id},
+                                                      {"name", field.name},
+                                                      {"typeId", field.type_id},
+                                                      {"parentTypeId", type->id},
+                                                      {"fieldId", field.id}}));
+                    for (const auto& value : type->enum_values)
+                        if (const auto range = token_range(value.name, marker_line + 1U, section_end))
+                            entries.push_back(object({{"range", *range},
+                                                      {"entityType", "enum-value"},
+                                                      {"entityId", value.id},
+                                                      {"name", value.name},
+                                                      {"typeId", type->id},
+                                                      {"parentTypeId", type->id}}));
+                    if (type->function_signature)
+                        for (const auto& parameter : type->function_signature->parameters)
+                            if (const auto range = token_range(parameter.name, marker_line + 1U, section_end))
+                                entries.push_back(object({{"range", *range},
+                                                          {"entityType", "type-parameter"},
+                                                          {"entityId", parameter.id},
+                                                          {"name", parameter.name},
+                                                          {"parentTypeId", type->id},
+                                                          // fieldId is the existing related-child slot used by
+                                                          // native in-place actions.
+                                                          {"fieldId", parameter.id}}));
                 }
                 return object({{"documentPath", path},
                                {"sourceVersion", static_cast<std::int64_t>(source_version())},
@@ -2021,8 +2113,12 @@ private:
         if (!params.find("documentPath") || !params.find("line") || !params.find("character"))
             throw RpcError{-32602, "Source symbol resolution requires documentPath, line, and character"};
         const auto path = required_string(params, "documentPath");
+        if (!params.at("line").is_number() || !params.at("character").is_number())
+            throw RpcError{-32602, "Source line and character must be numbers"};
         const auto line = params.at("line").integer();
         const auto character = params.at("character").integer();
+        if (line < 0 || character < 0)
+            throw RpcError{-32602, "Source line and character must be non-negative"};
         const std::function<std::string(std::string_view)> spelling = [this, &spelling](std::string_view id) {
             const auto type = facade_ ? facade_->query()->data_type(id) : std::nullopt;
             if (!type)
@@ -2035,12 +2131,16 @@ private:
         };
         std::string normalized_path = path;
         std::ranges::replace(normalized_path, '\\', '/');
+        bool known_document = false;
         if (facade_) {
             for (const auto& file : facade_->query()->data_type_files()) {
                 std::string normalized_relative_path = file.relative_path;
                 std::ranges::replace(normalized_relative_path, '\\', '/');
-                if (normalized_path.find(normalized_relative_path) == std::string::npos)
+                const auto absolute_file_path =
+                    (std::filesystem::path(descriptor_.rootPath) / "ghidra" / file.relative_path).generic_string();
+                if (normalized_path != normalized_relative_path && normalized_path != absolute_file_path)
                     continue;
+                known_document = true;
                 const auto source = generated_type_file(
                     [&] {
                         std::vector<core::DataTypeDescriptor> bound_types;
@@ -2187,9 +2287,7 @@ private:
                     }
                     if (type->function_signature) {
                         std::string signature_line =
-                            "using " + type->name + " = " +
-                            spelling(type->function_signature->return_type) +
-                            "(*) (";
+                            "using " + type->name + " = " + spelling(type->function_signature->return_type) + "(*) (";
                         const auto signature_line_number =
                             marker_line + 1 + static_cast<std::int64_t>(type->function_signature->parameters.size());
                         const auto& signature_source = lines[signature_line_number];
@@ -2238,6 +2336,7 @@ private:
         for (const auto& function : functions_) {
             if (!is_function_document_path(path, function, ".cpp") && !is_function_document_path(path, function, ".h"))
                 continue;
+            known_document = true;
             const auto mapped = source_map(object({{"documentPath", path}}));
             for (const auto& entry : mapped.at("entries").array()) {
                 const auto& range = entry.at("range");
@@ -2253,22 +2352,9 @@ private:
                     return JsonValue(std::move(result));
                 }
             }
-            return object({{"documentPath", path},
-                           {"entityType", "function"},
-                           {"entityId", function.key.entity.value()},
-                           {"name", function.name},
-                           {"range", source_range(0, 0, 0, 0)}});
         }
-        for (const auto& function : functions_)
-            if (is_function_document_path(path, function, ".cpp") || is_function_document_path(path, function, ".h"))
-                return object({{"documentPath", path},
-                               {"entityType", "function"},
-                               {"entityId", function.key.entity.value()},
-                               {"name", function.name},
-                               {"range", object({{"startLine", std::int64_t{0}},
-                                                 {"startCharacter", std::int64_t{0}},
-                                                 {"endLine", std::int64_t{0}},
-                                                 {"endCharacter", static_cast<std::int64_t>(function.name.size())}})}});
+        if (!known_document)
+            throw RpcError{-32602, "Unknown source document: " + path};
         return JsonValue{};
     }
 
@@ -2675,22 +2761,22 @@ private:
                         {"typeId", field.type_id},
                         {"typeName", type_name_for_id(field.type_id)},
                         {"offset", static_cast<std::int64_t>(field.offset)}}));
-        auto result = object(
-            {{"id", type.id},
-             {"name", type.name},
-             {"kind", type_wire_kind(type.kind)},
-             {"comment", type.comment},
-             {"fields", std::move(fields)},
-             {"path", type.path},
-             {"fileId", type.file_id},
-             {"size", static_cast<std::int64_t>(type.size)},
-             {"alignment", static_cast<std::int64_t>(type.alignment)},
-             {"fieldCount", static_cast<std::int64_t>(type.fields.size())},
-             {"enumValueCount", static_cast<std::int64_t>(type.enum_values.size())},
-             {"parameterCount",
-              static_cast<std::int64_t>(type.function_signature ? type.function_signature->parameters.size() : 0)},
-             {"revision", static_cast<std::int64_t>(type.revision)}})
-            .object();
+        auto result =
+            object({{"id", type.id},
+                    {"name", type.name},
+                    {"kind", type_wire_kind(type.kind)},
+                    {"comment", type.comment},
+                    {"fields", std::move(fields)},
+                    {"path", type.path},
+                    {"fileId", type.file_id},
+                    {"size", static_cast<std::int64_t>(type.size)},
+                    {"alignment", static_cast<std::int64_t>(type.alignment)},
+                    {"fieldCount", static_cast<std::int64_t>(type.fields.size())},
+                    {"enumValueCount", static_cast<std::int64_t>(type.enum_values.size())},
+                    {"parameterCount", static_cast<std::int64_t>(
+                                           type.function_signature ? type.function_signature->parameters.size() : 0)},
+                    {"revision", static_cast<std::int64_t>(type.revision)}})
+                .object();
         if (!type.element_type.empty()) {
             if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::typedef_type)
                 result.emplace("targetTypeId", type.element_type);
@@ -3087,6 +3173,46 @@ private:
         return result;
     }
 
+    /// Moves ordered type members to one file while removing duplicate ownership from previous bindings.
+    [[nodiscard]] std::uint64_t rebind_type_file_members(std::string_view file_id,
+                                                         const std::vector<std::string>& type_ids) {
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        auto latest_revision = facade_->query()->current_revision().value;
+        for (auto binding : facade_->query()->data_type_files()) {
+            if (binding.id == file_id)
+                continue;
+            const auto original_size = binding.type_ids.size();
+            std::erase_if(binding.type_ids,
+                          [&](const auto& type_id) { return std::ranges::find(type_ids, type_id) != type_ids.end(); });
+            if (binding.type_ids.size() == original_size)
+                continue;
+            if (binding.type_ids.empty()) {
+                const auto removed = facade_->remove_data_type_file(binding.id);
+                if (!removed)
+                    throw RpcError{-32001, removed.error().message};
+                latest_revision = removed->value;
+            } else {
+                const auto updated = facade_->upsert_data_type_file(std::move(binding));
+                if (!updated)
+                    throw RpcError{-32001, updated.error().message};
+                latest_revision = updated->value;
+            }
+        }
+        for (const auto& type_id : type_ids) {
+            const auto type = facade_->query()->data_type(type_id);
+            if (!type || type->file_id == file_id)
+                continue;
+            auto moved = *type;
+            moved.file_id = std::string(file_id);
+            const auto updated = facade_->upsert_data_type(std::move(moved));
+            if (!updated)
+                throw RpcError{-32001, updated.error().message};
+            latest_revision = updated->value;
+        }
+        return latest_revision;
+    }
+
     /// Creates a new type and an optional generated-file binding.
     [[nodiscard]] JsonValue type_create(const JsonValue& params) {
         if (!facade_)
@@ -3260,23 +3386,12 @@ private:
         const auto revision = facade_->upsert_data_type_file(std::move(file));
         if (!revision)
             throw RpcError{-32001, revision.error().message};
-        auto latest_revision = revision->value;
         const auto bindings = facade_->query()->data_type_files();
-        if (const auto saved =
-                std::ranges::find_if(bindings, [&](const auto& candidate) { return candidate.id == file_id; });
-            saved != bindings.end()) {
-            for (const auto& type_id : saved->type_ids) {
-                const auto type = facade_->query()->data_type(type_id);
-                if (!type || type->file_id == file_id)
-                    continue;
-                auto bound = *type;
-                bound.file_id = file_id;
-                const auto type_revision = facade_->upsert_data_type(std::move(bound));
-                if (!type_revision)
-                    throw RpcError{-32001, type_revision.error().message};
-                latest_revision = type_revision->value;
-            }
-        }
+        const auto saved =
+            std::ranges::find_if(bindings, [&](const auto& candidate) { return candidate.id == file_id; });
+        if (saved == bindings.end())
+            throw RpcError{-32001, "Created type file was not projected: " + file_id};
+        const auto latest_revision = rebind_type_file_members(file_id, saved->type_ids);
         return type_mutation_result(file_id, latest_revision);
     }
 
@@ -3309,7 +3424,8 @@ private:
         const auto revision = facade_->upsert_data_type_file(file);
         if (!revision)
             throw RpcError{-32001, revision.error().message};
-        return type_mutation_result(id, revision->value);
+        const auto latest_revision = rebind_type_file_members(id, file.type_ids);
+        return type_mutation_result(id, latest_revision);
     }
 
     /// Deletes an empty generated type-file binding.
@@ -3405,10 +3521,19 @@ private:
 
     /// Searches canonical functions and symbols with stable IDs and navigation.
     [[nodiscard]] JsonValue search_global(const JsonValue& params) const {
-        const auto query = required_string(params, "query");
+        const auto raw_query = required_string(params, "query");
         const auto filter = required_string(params, "filter");
         const auto request_id = required_string(params, "requestId");
+        static constexpr std::array<std::string_view, 7> filters{"all",     "functions", "types",      "fields",
+                                                                 "strings", "bookmarks", "breakpoints"};
+        if (std::ranges::find(filters, filter) == filters.end())
+            throw RpcError{-32602, "Unsupported search filter: " + filter};
         JsonValue::Array results;
+        const auto first_query_character = raw_query.find_first_not_of(" \t\r\n");
+        const auto query = first_query_character == std::string::npos
+                               ? std::string{}
+                               : raw_query.substr(first_query_character,
+                                                  raw_query.find_last_not_of(" \t\r\n") - first_query_character + 1U);
         if (!query.empty()) {
             const auto lowered_query = lower(query);
             for (const auto& function : functions_) {
@@ -3443,13 +3568,177 @@ private:
                                                                      {"imageId", image_id_},
                                                                      {"address", address_string(address)}})}}));
                 }
+                if (filter == "all" || filter == "strings") {
+                    for (const auto& symbol : facade_->query()->symbols()) {
+                        if (symbol.kind != core::SymbolKind::data || !symbol.address)
+                            continue;
+                        if (lower(symbol.name).find(lowered_query) == std::string::npos)
+                            continue;
+                        results.push_back(
+                            object({{"id", symbol.id.value()},
+                                    {"kind", "strings"},
+                                    {"entityKind", "strings"},
+                                    {"name", symbol.name},
+                                    {"detail", "native data string"},
+                                    {"navigation", object({{"kind", "listing"},
+                                                           {"imageId", image_id_},
+                                                           {"address", address_string(*symbol.address)}})}}));
+                    }
+                }
+                if (filter == "all" || filter == "bookmarks") {
+                    for (const auto& bookmark : bookmarks_) {
+                        const auto searchable =
+                            lower(bookmark.at("id").string() + " " + bookmark.at("comment").string() + " " +
+                                  bookmark.at("address").string());
+                        if (searchable.find(lowered_query) == std::string::npos)
+                            continue;
+                        results.push_back(object({{"id", bookmark.at("id")},
+                                                  {"kind", "bookmarks"},
+                                                  {"entityKind", "bookmarks"},
+                                                  {"name", bookmark.at("id")},
+                                                  {"detail", bookmark.at("address")},
+                                                  {"comment", bookmark.at("comment")},
+                                                  {"navigation", object({{"kind", "listing"},
+                                                                         {"imageId", image_id_},
+                                                                         {"address", bookmark.at("address")}})}}));
+                    }
+                }
+                if (filter == "all" || filter == "breakpoints") {
+                    for (const auto& breakpoint : breakpoints_) {
+                        const auto searchable =
+                            lower(breakpoint.at("id").string() + " " + breakpoint.at("entryId").string() + " " +
+                                  breakpoint.at("address").string());
+                        if (searchable.find(lowered_query) == std::string::npos)
+                            continue;
+                        results.push_back(object({{"id", breakpoint.at("id")},
+                                                  {"kind", "breakpoints"},
+                                                  {"entityKind", "breakpoints"},
+                                                  {"name", breakpoint.at("id")},
+                                                  {"detail", breakpoint.at("address")},
+                                                  {"navigation", object({{"kind", "listing"},
+                                                                         {"imageId", image_id_},
+                                                                         {"address", breakpoint.at("address")}})}}));
+                    }
+                }
+            }
+            if (facade_) {
+                const auto type_category = [](core::DataTypeKind kind) -> std::string_view {
+                    switch (kind) {
+                        case core::DataTypeKind::pointer:
+                            return "pointer";
+                        case core::DataTypeKind::array:
+                            return "array";
+                        case core::DataTypeKind::structure:
+                            return "struct";
+                        case core::DataTypeKind::union_type:
+                            return "union";
+                        case core::DataTypeKind::enumeration:
+                            return "enum";
+                        case core::DataTypeKind::typedef_type:
+                            return "typedef";
+                        case core::DataTypeKind::function_definition:
+                            return "function-signature";
+                        default:
+                            return "primitive";
+                    }
+                };
+                const auto source_target = [&](std::string_view relative_path, std::int64_t line, std::int64_t column) {
+                    return object({{"kind", "source"},
+                                   {"file", (std::filesystem::path(descriptor_.rootPath) / "ghidra" /
+                                             std::filesystem::path(relative_path))
+                                                .generic_string()},
+                                   {"line", line},
+                                   {"column", column}});
+                };
+                const auto source_navigation = [&](std::string_view relative_path, std::string_view entity_id,
+                                                   std::string_view entity_type) {
+                    const auto absolute_path =
+                        (std::filesystem::path(descriptor_.rootPath) / "ghidra" / relative_path).generic_string();
+                    auto navigation = source_target(relative_path, std::int64_t{0}, std::int64_t{0});
+                    const auto mapping = source_map(object({{"documentPath", absolute_path}}));
+                    for (const auto& entry : mapping.at("entries").array()) {
+                        if (entry.at("entityId").string() != entity_id ||
+                            entry.at("entityType").string() != entity_type)
+                            continue;
+                        navigation.object()["line"] = entry.at("range").at("startLine");
+                        navigation.object()["column"] = entry.at("range").at("startCharacter");
+                        break;
+                    }
+                    return navigation;
+                };
+                const auto type_file = [&](const core::DataTypeDescriptor& type) -> std::string {
+                    for (const auto& binding : facade_->query()->data_type_files())
+                        if (binding.id == type.file_id)
+                            return binding.relative_path;
+                    return "types/" + type.name + ".h";
+                };
+                const auto append_type = [&](const core::DataTypeDescriptor& type) {
+                    const auto relative_path = type_file(type);
+                    const auto detail = relative_path + " | " + std::to_string(type.size) + " B | " +
+                                        std::to_string(type.fields.size()) + " fields";
+                    const auto searchable =
+                        lower(type.id + " " + type.name + " " + relative_path + " " + detail + " " + type.comment);
+                    if (searchable.find(lowered_query) == std::string::npos)
+                        return;
+                    results.push_back(object({{"id", type.id},
+                                              {"kind", "types"},
+                                              {"entityKind", "types"},
+                                              {"category", std::string(type_category(type.kind))},
+                                              {"name", type.name},
+                                              {"detail", detail},
+                                              {"comment", type.comment.empty() ? "No comment" : type.comment},
+                                              {"navigation", source_navigation(relative_path, type.id, "type")}}));
+                };
+                const auto append_field = [&](const core::DataTypeDescriptor& parent,
+                                              const core::DataTypeField& field) {
+                    const auto relative_path = type_file(parent);
+                    const auto detail = parent.name + "." + field.name + " : " + type_name_for_id(field.type_id);
+                    const auto searchable = lower(field.id + " " + field.name + " " + detail + " " + field.comment +
+                                                  " " + parent.name + " " + relative_path);
+                    if (searchable.find(lowered_query) == std::string::npos)
+                        return;
+                    results.push_back(object({{"id", field.id},
+                                              {"kind", "fields"},
+                                              {"entityKind", "fields"},
+                                              {"category", "field"},
+                                              {"name", field.name},
+                                              {"detail", detail},
+                                              {"comment", field.comment.empty() ? "No comment" : field.comment},
+                                              {"parentName", parent.name},
+                                              {"navigation", source_navigation(relative_path, field.id, "field")}}));
+                };
+                for (const auto& type : facade_->query()->data_types()) {
+                    if (filter == "all" || filter == "types")
+                        append_type(type);
+                    if (filter == "all" || filter == "types" || filter == "fields")
+                        for (const auto& field : type.fields)
+                            append_field(type, field);
+                }
             }
         }
         return object({{"requestId", request_id}, {"results", std::move(results)}, {"isComplete", true}});
     }
 
     /// Rejects deletion of immutable native analysis facts.
-    [[nodiscard]] JsonValue search_delete(const JsonValue&) const {
+    [[nodiscard]] JsonValue search_delete(const JsonValue& params) {
+        const auto id = required_string(params, "id");
+        const auto kind = required_string(params, "kind");
+        if (kind == "bookmarks") {
+            const auto iterator =
+                std::ranges::find(bookmarks_, id, [](const auto& bookmark) { return bookmark.at("id").string(); });
+            if (iterator == bookmarks_.end())
+                throw RpcError{-32602, "Unknown bookmark"};
+            bookmarks_.erase(iterator);
+            return object({{"deletedId", id}});
+        }
+        if (kind == "breakpoints") {
+            const auto iterator = std::ranges::find(
+                breakpoints_, id, [](const auto& breakpoint) { return breakpoint.at("id").string(); });
+            if (iterator == breakpoints_.end())
+                throw RpcError{-32602, "Unknown breakpoint"};
+            breakpoints_.erase(iterator);
+            return object({{"deletedId", id}});
+        }
         throw RpcError{-32001, "Native analysis entities cannot be deleted through this runtime"};
     }
 
@@ -3545,6 +3834,7 @@ private:
     std::uint64_t listing_version_{};
     std::uint64_t marker_sequence_{};
     std::uint64_t source_revision_{};
+    std::string cleanup_error_;
     mutable std::map<std::string, GeneratedFunctionArtifact> source_artifacts_;
     std::map<std::string, std::pair<std::string, std::string>> function_renames_;
     std::map<std::string, std::pair<std::string, std::string>> variable_renames_;
