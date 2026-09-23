@@ -8,8 +8,6 @@ import :pcode;
 
 export namespace ghidra {
 // Converted declaration source: loadimage_interface.cppm
-#ifndef __LOADIMAGE_HH__
-#define __LOADIMAGE_HH__
 
 /// \brief Exception indicating data was not available
 ///
@@ -188,11 +186,7 @@ inline void LoadImage::getReadonly(RangeList& list) const {}
 /// \param size is the number of bytes to retrieve from the image
 /// \param addr is the starting address of the bytes to retrieve
 
-#endif
-
 // Converted declaration source: memstate_interface.cppm
-#ifndef __MEMSTATE_HH__
-#define __MEMSTATE_HH__
 
 /// \brief Memory storage/state for a single AddressSpace
 ///
@@ -378,8 +372,6 @@ inline uintb MemoryState::getValue(const VarnodeData* vn) const
 {
     return getValue(vn->space, vn->offset, vn->size);
 }
-
-#endif
 
 } // namespace ghidra
 

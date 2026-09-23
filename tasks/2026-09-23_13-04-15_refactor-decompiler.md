@@ -27,6 +27,8 @@ Audit remaining out-of-class implementations, document legitimate exceptions, tr
 - 2026-09-23: Co-located all ten CPool member implementations and eight XML identifier definitions in `interface_datatypes.cppm`; removed `cpool.cppm`; added a constant-pool XML round-trip/duplicate-reference test and deterministic empty-record initialization.
 - 2026-09-23: Co-located 37 cycle-free private implementation units in their owner partitions, inlined thirteen additional safe methods, split `CircleRange`/`ValueSet` from the runtime-dependent solver, formatted the final C++ tree, and passed the clean focused build plus all 56 integration tests. The tidy wrapper skipped module consumers because it cannot parse MSVC `.ifc` files.
 - 2026-09-23: Completed final source/owner audit, reviewed the combined worktree diff, and recorded residual SCC and testing gaps in the module plan and review report.
+- 2026-09-23 18:58:03 UTC: Started the follow-up request to remove the remaining legacy Ghidra header guards from the twelve module interfaces.
+- 2026-09-23: Removed 64 guard triplets while retaining the standard `__PTRDIFF_MAX__` fallback; focused tests passed, one RPC test transiently failed in the first full rerun, and the isolated test plus complete rerun passed.
 
 ## Implementation Details
 
@@ -40,6 +42,7 @@ Audit remaining out-of-class implementations, document legitimate exceptions, tr
 - Moved the ten CPool methods (record encode/decode, pool insert/lookup, reference encode/decode, and internal map operations) directly inside their owning classes and moved their eight XML identifier definitions into the same datatype partition. Added a focused XML round-trip test and removed the obsolete CPool implementation source from CMake and the worktree.
 - Updated module/port navigation in [`README.md`](../services/decompiler/README.md) and [`GHIDRA_PORT.md`](../services/decompiler/GHIDRA_PORT.md).
 - The final 56-test integration suite passed; `format.bat decompiler` passed; `tidy.bat decompiler --check` returned exit 0 but skipped all module consumers because the MSVC `.ifc` scanner is unsupported.
+- Follow-up guard cleanup removed the 64 Ghidra `#ifndef`/`#define`/outer-`#endif` triplets across the twelve partitions and preserved the `__PTRDIFF_MAX__` feature fallback.
 
 ## Problems and Resolutions
 
@@ -58,7 +61,7 @@ Audit remaining out-of-class implementations, document legitimate exceptions, tr
 - A trial move of `modelrules.cppm` failed on higher-layer `Architecture`/marshal-identifier dependencies; restored the private implementation unit and documented the prototype/runtime cycle instead.
 - The first CircleRange/ValueSet body split had a malformed namespace-boundary string; corrected the wrapper, after which the full `ValueSetSolver` lower implementation remained private because its method bodies use runtime `FlowBlock`.
 - PrintC class bodies were moved into runtime except the two switch emitters; moving the whole implementation unit first exposed the named `BlockSwitch` import cycle and then an inherited unqualified `toupper`. Restored the sibling-dependent methods, kept the other 104 bodies in runtime, and qualified the standard call as `std::toupper`.
-- No test failures or parallel-worktree conflicts have occurred; compile failures were resolved as described above.
+- The first full run after guard removal had one transient `BackendServiceIntegrationTest.ProductionBackendFramesRequests` failure (`Unknown function: function-5368713552`); the isolated case and complete-suite rerun passed. No decompiler-focused test failed and no parallel-worktree conflict occurred.
 
 ## Validation
 
@@ -86,18 +89,21 @@ Audit remaining out-of-class implementations, document legitimate exceptions, tr
 - Final focused `build.bat decompiler`: passed with exit code 0 in 8.748 seconds; 7/7 tests, CTest 3.18 seconds.
 - Final `build.bat all`: passed 56/56 tests in 280.428 seconds; total CTest time 207.31 seconds. Earlier full-suite milestone runs also passed 56/56 in 375.111 seconds (CTest 295.36 seconds) and 334.826 seconds (CTest 251.73 seconds).
 - `format.bat decompiler`: passed. `tidy.bat decompiler --check`: exited 0, but skipped all 128 C++ module consumer files because clang-tidy cannot parse MSVC `.ifc` files.
+- Guard dry run validated 64 balanced guard triplets/192 directives across twelve partitions. After removal, only the non-header `__PTRDIFF_MAX__` portability guard remains.
+- Follow-up `build.bat decompiler`: passed 7/7 in 35.161 seconds; CTest 3.26 seconds. `format.bat decompiler` passed in 13.066 seconds; `tidy.bat decompiler --check` exited 0 in 4.044 seconds and skipped the 128 MSVC module consumers.
+- Guard follow-up first `build.bat all`: 55/56 passed in 318.258 seconds; `ProductionBackendFramesRequests` failed with an unknown-function error. Its isolated RPC test passed 1/1 in 28.654 seconds; the full retry passed 56/56 in 273.457 seconds, CTest 255.27 seconds.
 - Final source audit: 3,939 explicit-return and 288 constructor signature candidates, with 2,368 same-file, 1,853 cross-file and six unresolved frontend matches. Final `git diff HEAD --check` passed, and the two module-local review reports are present/readable.
 
 ## Performance and Process Reflection
 
-- Wall-clock elapsed at the 18:46:57 UTC checkpoint: 5 hours 42 minutes 42 seconds from the supplied 13:04:15 UTC task-start time.
-- Estimated allocation: approximately 70 minutes inventory/architecture/dependency investigation, 115 minutes source/tests/docs implementation, 75 minutes waiting for builds/tests, and the remainder in tool/report/audit overhead. These rounded phase estimates are derived from wall-clock milestones and are not a stopwatch breakdown.
-- Build wrapper invocations: 45 focused decompiler attempts were reconstructed from the migration milestones (the first shell path failed; 13 compile/link retries were needed to resolve partition types, export boundaries, namespace imports, stale archive state, standard-name lookup, and source-transfer gaps). All successful focused runs passed 7/7 tests; the terminal contains exact durations for batches A-I, CPool, and final validation, while several intermediate transfer-build durations were not retained after transcript compaction and are estimates from wrapper-response times. There were three full `build.bat all` runs, all 56/56, at 375.111, 334.826, and 280.428 seconds.
-- CTest durations were 3.97, 3.37, 3.60, 9.40, 3.57, 3.49, 5.24, 3.39, 4.16, 3.89, 3.43, 3.92, 4.07 and 3.26 seconds for the named focused phases; the final incremental focused run was 3.18 seconds. Full CTest totals were 295.36, 251.73, and 207.31 seconds.
-- Formatter and tidy wrappers were each run twice. The final tidy check exited 0 but performed no clang-tidy analysis because all 128 module consumers were skipped. The CMake clean build was repeated after source-set changes to remove stale archive members; incremental builds were used for subsequent batches.
-- Two read-only agents produced isolated worktree audit reports. No agent modified source/build files; there were no worktree, rebase, or merge conflicts. The only duplicated work was the necessary compile/build retry after a diagnosed module-cycle or preamble-transfer failure.
+- Wall-clock elapsed at the 19:35:33 UTC checkpoint: 6 hours 31 minutes 18 seconds from the supplied 13:04:15 UTC task-start time; the guard-removal follow-up ran from 18:58:03 UTC.
+- Estimated allocation across both tasks: approximately 70 minutes inventory/architecture/member audit, 130 minutes source/tests/docs edits, 95 minutes build/test waiting, and 96 minutes tool/report/retry/agent workflow. These rounded phase estimates are based on milestone clocks; they are not continuous profiling.
+- Focused decompiler build attempts: approximately 46 across the migration plus guard follow-up, including the initial current-directory lookup failure and thirteen compile/link retries resolving module ownership/import issues. Successful focused runs passed 7/7; retained representative timings are listed in Validation, while several co-location retry durations were not retained and are estimates from wrapper response intervals.
+- Full `build.bat all` ran five times: four 56/56 passes at 375.111, 334.826, 280.428, and 273.457 seconds, plus one 55/56 transient run at 318.258 seconds. CTest times for these were 295.36, 251.73, 207.31, 286.46, and 255.27 seconds. The isolated RPC test passed 1/1 in 28.654 seconds.
+- Formatter/tidy wrappers were each run three times; the follow-up format took 13.066 seconds. The final tidy check exited 0 in 4.044 seconds but did not analyze C++ module bodies because all 128 module consumers were skipped. A clean CMake rebuild was used after target-source removals to clear stale archive members; preserved incremental builds were used elsewhere.
+- Two read-only agents produced updated source/member audit reports. Neither edited source/CMake or ran builds; there were no merge, rebase, or worktree conflicts. The RPC failure was isolated, passed independently, and passed in the repeated full run.
 
 ## Final Outcome
 
-- Complete in the paired backend/frontend worktree. All 65 declaration groups are in twelve dependency-ordered partitions; the 30-line facade has no class/member implementations. Thirty-seven private units were co-located, thirteen safe methods were inlined, the CPool unit was removed, and the CPool XML round-trip regression passes. The repository integration suite passes 56/56.
-- Remaining risks are documented: 1,853 cross-file signature candidates remain in 26 private units because of evidenced SCC/dependency edges, six unresolved matches belong to frontend classes outside this native scope, and the tidy wrapper skipped all 128 module consumers. Direct tests remain absent for ValueSetSolver, TypeCode prototype decoding, switch structuring/printing, and universal action registration. No commit was made.
+- Complete in the paired backend/frontend worktree. All 65 declaration groups are in twelve dependency-ordered partitions; the 30-line facade has no class/member implementations. Thirty-seven private units were co-located, thirteen safe methods were inlined, CPool behavior has a round-trip regression test, and all 64 legacy header guards were removed except the standard `__PTRDIFF_MAX__` feature check. The repeated repository-wide integration suite passed 56/56.
+- Remaining risks are documented: 1,853 cross-file signature candidates remain in 26 private units because of evidenced SCC/dependency edges, six unresolved matches belong to frontend classes outside this native scope, and tidy skipped all 128 module consumers. Direct tests remain absent for ValueSetSolver, TypeCode prototype decoding, switch structuring/printing, and universal action registration. No commit was made.

@@ -16,8 +16,6 @@ export using std::uint16_t;
 export using std::uint32_t;
 export using std::uint64_t;
 export using std::uintptr_t;
-#ifndef __TYPES_H__
-#define __TYPES_H__
 
 // Use of uintm and intm is deprecated.  They must currently be set to be 32-bit.
 typedef uint32_t uintm;
@@ -95,11 +93,7 @@ CPUI_DEBUG        --    This is the ONE debug switch that should be passed in
 // # define VARBANK_DEBUG
 #endif
 
-#endif
-
 // Converted declaration source: error_interface.cppm
-#ifndef __ERROR_HH__
-#define __ERROR_HH__
 
 export using std::dec;
 export using std::deque;
@@ -166,11 +160,7 @@ struct ParseError : public LowlevelError { // Parsing error
     ParseError(const string& s) : LowlevelError(s) {}
 };
 
-#endif
-
 // Converted declaration source: opcodes_interface.cppm
-#ifndef __OPCODES_HH__
-#define __OPCODES_HH__
 
 export using std::string;
 
@@ -285,11 +275,7 @@ extern OpCode get_opcode(const string& nm); ///< Convert a name string to the ma
 
 extern OpCode get_booleanflip(OpCode opc, bool& reorder); ///< Get the complementary OpCode
 
-#endif
-
 // Converted declaration source: crc32_interface.cppm
-#ifndef __CRC32_HH__
-#define __CRC32_HH__
 
 extern uint4 crc32tab[]; ///< Table for quickly computing a 32-bit Cyclic Redundacy Check (CRC)
 
@@ -302,11 +288,7 @@ inline uint4 crc_update(uint4 reg, uint4 val) {
     return crc32tab[(reg ^ val) & 0xff] ^ (reg >> 8);
 }
 
-#endif
-
 // Converted declaration source: multiprecision_interface.cppm
-#ifndef __CPUI_MULTIPRECISION__
-#define __CPUI_MULTIPRECISION__
 
 extern void leftshift128(uint8* in, uint8* out, int4 sa); ///< 128-bit INT_LEFT operation with constant shift amount
 extern bool uless128(uint8* in1, uint8* in2);             ///< 128-bit INT_LESS operation
@@ -324,11 +306,7 @@ inline void set_u128(uint8* res, uint8 val) {
     res[1] = 0;
 }
 
-#endif
-
 // Converted declaration source: partmap_interface.cppm
-#ifndef __PARTMAP_HH__
-#define __PARTMAP_HH__
 
 /// \brief A map from a linear space to value objects
 ///
@@ -517,8 +495,6 @@ const _valuetype& partmap<_linetype, _valuetype>::bounds(const _linetype& pnt, _
     return defaultvalue;
 }
 
-#endif
-
 #if 0
 export using std::cout;
 
@@ -549,8 +525,6 @@ int main(int argc,char **argv)
 #endif
 
 // Converted declaration source: rangemap_interface.cppm
-#ifndef __RANGEMAP_HH__
-#define __RANGEMAP_HH__
 
 /// \brief An interval map container
 ///
@@ -1029,8 +1003,6 @@ typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_last_
     }
     return end();
 }
-
-#endif
 
 } // namespace ghidra
 

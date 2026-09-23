@@ -15,8 +15,6 @@ import :runtime;
 
 export namespace ghidra {
 // Converted declaration source: ruleaction_interface.cppm
-#ifndef __RULEACTION_HH__
-#define __RULEACTION_HH__
 
 /// \brief Structure for sorting out pointer expression trees
 ///
@@ -1763,11 +1761,7 @@ public:
     virtual int4 applyOp(PcodeOp* op, Funcdata& data);
 };
 
-#endif
-
 // Converted declaration source: subflow_interface.cppm
-#ifndef __SUBFLOW_HH__
-#define __SUBFLOW_HH__
 
 /// \brief Class for shrinking big Varnodes carrying smaller logical values
 ///
@@ -2229,11 +2223,7 @@ public:
     bool doTrace(void); ///< Trace lanes as far as possible from the root Varnode
 };
 
-#endif
-
 // Converted declaration source: blockaction_interface.cppm
-#ifndef __BLOCKACTION_HH__
-#define __BLOCKACTION_HH__
 
 /// \file blockaction.hh
 /// \brief Actions and classes associated with transforming and structuring the control-flow graph
@@ -2618,11 +2608,7 @@ public:
     virtual int4 apply(Funcdata& data);
 };
 
-#endif
-
 // Converted declaration source: double_interface.cppm
-#ifndef __DOUBLE_HH__
-#define __DOUBLE_HH__
 
 /// \brief A logical value whose storage is split between two Varnodes
 ///
@@ -3012,11 +2998,7 @@ public:
     static void reassignIndirects(Funcdata& data, PcodeOp* newStore, const vector<PcodeOp*>& indirects);
 };
 
-#endif
-
 // Converted declaration source: constseq_interface.cppm
-#ifndef __CONSTSEQ_HH__
-#define __CONSTSEQ_HH__
 
 class MapEntry;
 
@@ -3161,11 +3143,7 @@ public:
     virtual int4 applyOp(PcodeOp* op, Funcdata& data);
 };
 
-#endif
-
 // Converted declaration source: bitfield_interface.cppm
-#ifndef __BITFIELD_HH__
-#define __BITFIELD_HH__
 
 /// \brief Description of the bitfields covered by a Varnode
 class BitFieldNodeState {
@@ -3456,11 +3434,7 @@ public:
     virtual int4 applyOp(PcodeOp* op, Funcdata& data);
 };
 
-#endif
-
 // Converted declaration source: coreaction_interface.cppm
-#ifndef __COREACTION_HH__
-#define __COREACTION_HH__
 
 /// \brief Gather raw p-code for a function.
 class ActionStart : public Action {
@@ -4705,11 +4679,7 @@ public:
     } ///< Return \b true if there are edges left to iterate
 };
 
-#endif
-
 // Converted declaration source: condexe_interface.cppm
-#ifndef __CONDEXE_HH__
-#define __CONDEXE_HH__
 
 /// \brief A class for simplifying a series of conditionally executed statements.
 ///
@@ -4887,8 +4857,6 @@ public:
     virtual void getOpList(vector<uint4>& oplist) const;
     virtual int4 applyOp(PcodeOp* op, Funcdata& data);
 };
-
-#endif
 
 } // namespace ghidra
 

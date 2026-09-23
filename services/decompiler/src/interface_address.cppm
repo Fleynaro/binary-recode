@@ -6,8 +6,6 @@ import :serialization;
 
 export namespace ghidra {
 // Converted declaration source: space_interface.cppm
-#ifndef __SPACE_HH__
-#define __SPACE_HH__
 
 /// \brief Fundemental address space types
 ///
@@ -554,11 +552,7 @@ inline bool AddrSpace::compareByIndex(const AddrSpace* a, const AddrSpace* b) {
     return (a->index < b->index);
 }
 
-#endif
-
 // Converted declaration source: address_interface.cppm
-#ifndef __ADDRESS_HH__
-#define __ADDRESS_HH__
 
 class AddrSpaceManager;
 
@@ -1256,7 +1250,5 @@ extern int4 count_leading_zeros(uintb val);   ///< Return the number of leading 
 
 extern uintb coveringmask(uintb val);            ///< Return a mask that \e covers the given value
 extern int4 bit_transitions(uintb val, int4 sz); ///< Calculate the number of bit transitions in the sized value
-
-#endif
 
 } // namespace ghidra

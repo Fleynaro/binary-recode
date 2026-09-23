@@ -7,8 +7,6 @@ import :foundation;
 
 export namespace ghidra {
 // Converted declaration source: capability_interface.cppm
-#ifndef __CAPABILITY_HH__
-#define __CAPABILITY_HH__
 
 export using std::string;
 export using std::vector;
@@ -37,11 +35,7 @@ public:
     static void initializeAll(void); ///< Finish initialization for all extension points
 };
 
-#endif
-
 // Converted declaration source: xml_interface.cppm
-#ifndef __XML_HH__
-#define __XML_HH__
 
 export using std::dec;
 export using std::hex;
@@ -475,11 +469,7 @@ inline bool xml_readbool(const string& attr)
     return false;
 }
 
-#endif
-
 // Converted declaration source: marshal_interface.cppm
-#ifndef __MARSHAL_HH__
-#define __MARSHAL_HH__
 
 export using std::list;
 export using std::unordered_map;
@@ -1259,8 +1249,6 @@ extern ElementId ELEM_TARGET;        ///< Marshaling element \<target>
 extern ElementId ELEM_VAL;           ///< Marshaling element \<val>
 extern ElementId ELEM_VALUE;         ///< Marshaling element \<value>
 extern ElementId ELEM_VOID;          ///< Marshaling element \<void>
-
-#endif
 
 } // namespace ghidra
 

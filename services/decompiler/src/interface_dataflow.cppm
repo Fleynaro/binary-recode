@@ -14,8 +14,6 @@ export namespace ghidra {
 class Varnode;
 
 // Converted declaration source: typeop_interface.cppm
-#ifndef __TYPEOP_HH__
-#define __TYPEOP_HH__
 
 class PcodeOp;
 class Translate;
@@ -1132,11 +1130,7 @@ public:
     }
 };
 
-#endif
-
 // Converted declaration source: op_interface.cppm
-#ifndef __OP_HH__
-#define __OP_HH__
 
 extern ElementId ELEM_IOP;    ///< Marshaling element \<iop>
 extern ElementId ELEM_UNIMPL; ///< Marshaling element \<unimpl>
@@ -1688,11 +1682,7 @@ public:
     list<PcodeOp*>::const_iterator end(OpCode opc) const;
 };
 
-#endif
-
 // Converted declaration source: cover_interface.cppm
-#ifndef __COVER_HH__
-#define __COVER_HH__
 
 class PcodeOp;
 export class FlowBlock;
@@ -1837,11 +1827,7 @@ public:
     } ///< Get end of CoverBlocks
 };
 
-#endif
-
 // Converted declaration source: varnode_interface.cppm
-#ifndef __VARNODE_HH__
-#define __VARNODE_HH__
 
 class HighVariable;
 
@@ -2509,11 +2495,7 @@ inline AddrSpace* Varnode::getSpaceFromConst(void) const {
     return (AddrSpace*)(uintp)loc.getOffset();
 }
 
-#endif
-
 // Converted declaration source: variable_interface.cppm
-#ifndef __VARIABLE_HH__
-#define __VARIABLE_HH__
 
 class Symbol;
 
@@ -2931,11 +2913,7 @@ inline bool HighVariable::isSameGroup(const HighVariable* op2) const
     return piece->getGroup() == op2->piece->getGroup();
 }
 
-#endif
-
 // Converted declaration source: database_interface.cppm
-#ifndef __DATABASE_HH__
-#define __DATABASE_HH__
 
 class Architecture;
 class Funcdata;
@@ -4168,11 +4146,7 @@ inline Symbol::Symbol(Scope* sc)
     depthResolution = 0;
 }
 
-#endif
-
 // Converted declaration source: varmap_interface.cppm
-#ifndef __VARMAP_HH__
-#define __VARMAP_HH__
 
 extern AttributeId ATTRIB_LOCK; ///< Marshaling attribute "lock"
 extern AttributeId ATTRIB_MAIN; ///< Marshaling attribute "main"
@@ -4510,11 +4484,7 @@ public:
     ///< Add a provider-supplied local name recommendation
 };
 
-#endif
-
 // Converted declaration source: dynamic_interface.cppm
-#ifndef __DYNAMIC_HH__
-#define __DYNAMIC_HH__
 
 /// \brief An edge between a Varnode and a PcodeOp
 ///
@@ -4611,11 +4581,7 @@ public:
     static const uint4 transtable[]; ///< Translation of op-codes to hash values
 };
 
-#endif
-
 // Converted declaration source: expression_interface.cppm
-#ifndef __EXPRESSION_HH__
-#define __EXPRESSION_HH__
 
 /// \brief An edge in a data-flow path or graph
 ///
@@ -4879,8 +4845,6 @@ extern bool functionalEquality(Varnode* vn1, Varnode* vn2);
 extern bool functionalDifference(Varnode* vn1, Varnode* vn2, int4 depth);
 extern Varnode* rootPointer(Varnode* vn, uintb& offset);
 extern bool pointerEquality(Varnode* vn1, Varnode* vn2);
-
-#endif
 
 } // namespace ghidra
 

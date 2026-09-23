@@ -9,8 +9,6 @@ import :memory;
 
 export namespace ghidra {
 // Converted declaration source: type_interface.cppm
-#ifndef __TYPE_HH__
-#define __TYPE_HH__
 
 extern AttributeId ATTRIB_ALIGNMENT; ///< Marshaling attribute "alignment"
 extern AttributeId ATTRIB_ARRAYSIZE; ///< Marshaling attribute "arraysize"
@@ -1409,11 +1407,7 @@ inline void TypePointerRel::markEphemeral(TypeFactory& typegrp)
         submeta = SUB_PTRREL_UNK;
 }
 
-#endif
-
 // Converted declaration source: cpool_interface.cppm
-#ifndef __CPOOL_HH__
-#define __CPOOL_HH__
 
 extern AttributeId ATTRIB_A;      ///< Marshaling attribute "a"
 extern AttributeId ATTRIB_B;      ///< Marshaling attribute "b"
@@ -1824,7 +1818,5 @@ public:
         decoder.closeElement(elemId);
     }
 };
-
-#endif
 
 } // namespace ghidra

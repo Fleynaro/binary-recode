@@ -10,8 +10,6 @@ import :datatypes;
 
 export namespace ghidra {
 // Converted declaration source: comment_interface.cppm
-#ifndef __COMMENT_HH__
-#define __COMMENT_HH__
 
 export class FlowBlock;
 class PcodeOp;
@@ -261,11 +259,7 @@ public:
     } ///< Advance to the next comment
 };
 
-#endif
-
 // Converted declaration source: prettyprint_interface.cppm
-#ifndef __PRETTYPRINT_HH__
-#define __PRETTYPRINT_HH__
 
 class Varnode;
 class PcodeOp;
@@ -1712,11 +1706,7 @@ inline void Emit::emitPending(void)
     }
 }
 
-#endif
-
 // Converted declaration source: cast_interface.cppm
-#ifndef __CAST_HH__
-#define __CAST_HH__
 
 class Varnode;
 class PcodeOp;
@@ -1899,11 +1889,7 @@ public:
     virtual bool isZextCast(Datatype* outtype, Datatype* intype) const;
 };
 
-#endif
-
 // Converted declaration source: printlanguage_interface.cppm
-#ifndef __PRINTLANGUAGE_HH__
-#define __PRINTLANGUAGE_HH__
 
 class PrintLanguage;
 class ResolvedUnion;
@@ -2568,7 +2554,5 @@ public:
     static int4 mostNaturalBase(uintb val);          ///< Determine the most natural base for an integer
     static void formatBinary(ostream& s, uintb val); ///< Print a number in binary form
 };
-
-#endif
 
 } // namespace ghidra

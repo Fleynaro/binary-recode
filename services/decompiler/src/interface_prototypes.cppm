@@ -12,8 +12,6 @@ import :dataflow;
 
 export namespace ghidra {
 // Converted declaration source: modelrules_interface.cppm
-#ifndef __MODELRULES_HH__
-#define __MODELRULES_HH__
 
 struct ParameterPieces;
 class ParamListStandard;
@@ -630,11 +628,7 @@ inline bool ModelRule::canAffectFillinOutput(void) const
     return assign->canAffectFillinOutput();
 }
 
-#endif
-
 // Converted declaration source: fspec_interface.cppm
-#ifndef __FSPEC_HH__
-#define __FSPEC_HH__
 
 class ProtoModel;
 class JoinRecord;
@@ -2938,11 +2932,7 @@ inline bool EffectRecord::operator!=(const EffectRecord& op2) const
     return (type != op2.type);
 }
 
-#endif
-
 // Converted declaration source: merge_interface.cppm
-#ifndef __MERGE_HH__
-#define __MERGE_HH__
 
 /// \file merge.hh
 /// \brief Utilities for merging low-level Varnodes into high-level variables
@@ -3103,11 +3093,7 @@ inline bool Merge::compareHighByBlock(const HighVariable* a, const HighVariable*
     return (result < 0);
 }
 
-#endif
-
 // Converted declaration source: unionresolve_interface.cppm
-#ifndef __UNIONRESOLVE_HH__
-#define __UNIONRESOLVE_HH__
 
 /// \brief A data-type \e resolved from an associated TypeUnion or TypeStruct
 ///
@@ -3357,11 +3343,7 @@ inline bool ResolveEdge::operator<(const ResolveEdge& op2) const
     return (opTime < op2.opTime);
 }
 
-#endif
-
 // Converted declaration source: override_interface.cppm
-#ifndef __OVERRIDE_HH__
-#define __OVERRIDE_HH__
 
 class FuncCallSpecs; // Forward declaration
 
@@ -3526,7 +3508,5 @@ public:
     void encode(Encoder& encoder, Architecture* glb) const;
     void decode(Decoder& decoder, Architecture* glb);
 };
-
-#endif
 
 } // namespace ghidra

@@ -280,3 +280,69 @@
 ### Final Follow-Up Decision
 
 - [x] No refactor-scope findings require code remediation. Broader solver, TypeCode, switch, and universal-action tests remain useful follow-up coverage.
+
+## Review: Legacy Guard Removal
+
+### Scope Confirmation
+
+- [x] Reviewed the follow-up diff against base `11c929a9e1d676e9747a948f5771fc5a593da6df` on `re/refactor-decompiler-20260923`; scope is limited to old Ghidra header-guard directives in twelve interface partitions and the guard-removal execution report.
+- [x] **Date:** 2026-09-23.
+- [x] **Reviewer:** Kilo Code, self-review.
+- [x] **Assumptions:** Only the legacy include-guard opener, matching macro definition, and matching outer `#endif` are obsolete; nested feature/platform preprocessor conditions remain functional.
+- [x] The standard `__PTRDIFF_MAX__` fallback in `grammar.cppm` is not a header guard and is intentionally preserved.
+
+### Source Inspection
+
+- [x] Verified all 64 legacy guard wrappers and their 192 directives were removed across the twelve interface partitions.
+- [x] Confirmed the remaining `#ifndef __...` occurrence is the `__PTRDIFF_MAX__` portability fallback; no old `_HH_`, `_H_`, or `__CPUI_MULTIPRECISION__` guard remains.
+- [x] Confirmed nested `#if`/`#ifdef` blocks remain and no declarations or definitions were removed with the wrappers.
+
+### Test Inspection
+
+- [x] No test source or CMake registration was changed by this follow-up; existing focused and integration suites were rerun.
+
+### Critical
+
+- [x] No findings.
+
+### High
+
+- [x] No findings.
+
+### Medium
+
+- [x] No findings.
+
+### Low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No guard-removal defect was found; no remediation IDs are open for this change.
+
+### Verified Strengths
+
+- [x] Removal was limited to balanced, recognized legacy header guards; nested compile-time feature conditions were preserved.
+- [x] The full decompiler focused suite and full project test suite passed after removal.
+
+### Reviewed Areas With No Findings
+
+- [x] Twelve interface partition sources and all guard-definition pairs.
+- [x] CMake/module graph, primary exports, and module source ownership were unchanged.
+- [x] User documentation does not rely on the removed guard macros.
+
+### Validation
+
+- [x] Guard inventory dry run validated 64 balanced macro triplets before edits.
+- [x] Focused decompiler build/test passed 7/7.
+- [x] Full integration retry passed 56/56 after one transient RPC test failure; the RPC case passed in isolation.
+- [x] `git diff HEAD --check` passed after the edit.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No guard-removal-specific risk remains. `BackendServiceIntegrationTest.ProductionBackendFramesRequests` failed once during the first parallel full run with `Unknown function: function-5368713552`, passed in isolation, and passed in the complete retry; treat that as a pre-existing/flaky integration behavior, not evidence of a guard regression.
+
+### Final Follow-Up Decision
+
+- [x] No guard-removal findings require remediation; the separate historical medium findings above remain outside this change.

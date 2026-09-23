@@ -192,7 +192,7 @@ Migration order follows the dependency direction discovered in the native interf
 ## Phase 3 - Cleanup
 
 - [x] Remove every migrated declaration group from `ghidra_decompiler.cppm`.
-- [x] Remove obsolete namespace/export wrappers and guard scaffolding; retain only standard-library using aliases required by the public facade.
+- [x] Remove obsolete namespace/export wrappers and all 64 Ghidra header-guard wrappers (`#ifndef`/matching `#define`/outer `#endif`) from the twelve interface partitions; retain the non-header `__PTRDIFF_MAX__` feature fallback and public standard-library using aliases.
 - [x] Resolve module dependency edges and confirm no import cycles at the final focused build.
 - [x] Check the public facade and all existing sibling named-module consumers through the decompiler build/tests.
 - [x] Move all ten CPool member implementations into their declarations in `interface_datatypes.cppm`, move the eight CPool identifier definitions to the same owner, and remove `cpool.cppm` from the target/source tree.
@@ -242,7 +242,7 @@ Migration order follows the dependency direction discovered in the native interf
 | After Batch I | 30 lines | All 65 responsibility groups migrated; zero class/struct bodies and zero method candidates remain in the facade source. |
 | CPool co-location | 30 lines | Ten methods moved into their owning classes; obsolete implementation unit removed; round-trip and duplicate-reference test added. |
 | Implementation co-location | 30 lines | Thirty-seven private implementation units merged into owner partitions; thirteen safe members inlined; `PrintC` retains two sibling-dependent emitters. |
-| Final | 30 lines | Complete diff review and module-local source/test review reports recorded. |
+| Final | 30 lines | 64 legacy header guards removed; standard `__PTRDIFF_MAX__` fallback preserved; module-local reviews recorded. |
 
 ## Final Audit
 
@@ -250,5 +250,5 @@ Migration order follows the dependency direction discovered in the native interf
 - Initial/final line count and reduction: initial 30,699; final facade 30 lines (99.90% reduction); no class or out-of-class method candidates remain in the facade.
 - Source-wide method inventory: 3,939 explicit-return candidates and 288 constructor candidates; 2,368 candidates share a `.cppm` with their class, 1,853 remain cross-file under documented module cycles, and six frontend matches remain unresolved/ambiguous. Counts use the final source scan's documented regex and apply the five later inline-method updates; see the linked audit report.
 - Current CMake graph: twelve interface partitions, 26 private implementation units, and five named siblings; 37 implementation units have been co-located in their owning partitions. The sibling dependency graph compiles without cycles.
-- Build/test/static-analysis commands, counts, durations and results: final focused `build.bat decompiler` passed 7/7 in 8.748 seconds (CTest 3.18 seconds); final `build.bat all` passed 56/56 in 280.428 seconds (CTest 207.31 seconds). `format.bat decompiler` succeeded; `tidy.bat decompiler --check` exited 0 but skipped all 128 module consumers because the MSVC `.ifc` files are unsupported.
-- Known limitations and follow-up: 1,853 cross-file method candidates remain in 26 private units, grouped by confirmed datatype/prototype/dataflow, prototype/runtime, dataflow/runtime, rendering/dataflow, analysis/runtime, address/p-code, runtime/actions, and BlockSwitch/primary dependencies. Six unresolved matches belong to frontend providers, outside the native refactor. Direct tests remain absent for ValueSetSolver, TypeCode prototype decoding, switch printing/structuring, and universal action registration, though all 56 integration tests pass. Clang-tidy could not analyze MSVC module consumers (128 skipped).
+- Build/test/static-analysis commands, counts, durations and results: final focused `build.bat decompiler` passed 7/7, and final `build.bat all` passed 56/56. The post-guard-removal focused build passed 7/7 in 35.161 seconds; the first full suite had one transient runtime-RPC failure, its isolated case passed, and the full rerun passed 56/56 in 273.457 seconds. `format.bat decompiler` succeeded; `tidy.bat decompiler --check` exited 0 but skipped all 128 module consumers because the MSVC `.ifc` files are unsupported.
+- Known limitations and follow-up: 1,853 cross-file method candidates remain in 26 private units, grouped by confirmed datatype/prototype/dataflow, prototype/runtime, dataflow/runtime, rendering/dataflow, analysis/runtime, address/p-code, runtime/actions, and BlockSwitch/primary dependencies. Six unresolved matches belong to frontend providers, outside the native refactor. Direct tests remain absent for ValueSetSolver, TypeCode prototype decoding, switch printing/structuring, and universal action registration; all 56 integration tests pass. Clang-tidy skipped MSVC module consumers (128 total).

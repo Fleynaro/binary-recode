@@ -13,8 +13,6 @@ import :prototypes;
 
 export namespace ghidra {
 // Converted declaration source: emulate_interface.cppm
-#ifndef __EMULATE_HH__
-#define __EMULATE_HH__
 
 class Emulate; // Forward declaration
 
@@ -266,11 +264,7 @@ public:
     - VarnodeData
  */
 
-#endif
-
 // Converted declaration source: emulateutil_interface.cppm
-#ifndef __EMULATEUTIL_HH__
-#define __EMULATEUTIL_HH__
 
 /// \brief Emulation based on (existing) PcodeOps and Varnodes.
 ///
@@ -448,11 +442,7 @@ public:
     uintb getTempValue(uintb offset) const;
 };
 
-#endif
-
 // Converted declaration source: rangeutil_interface.cppm
-#ifndef __RANGEUTIL_HH__
-#define __RANGEUTIL_HH__
 
 /// \brief A class for manipulating integer value ranges.
 ///
@@ -927,11 +917,7 @@ inline void ValueSetSolver::partitionPrepend(const Partition& head, Partition& p
         part.stopNode = head.stopNode;
 }
 
-#endif
-
 // Converted declaration source: jumptable_interface.cppm
-#ifndef __JUMPTABLE_HH__
-#define __JUMPTABLE_HH__
 
 class EmulateFunction;
 
@@ -1726,8 +1712,6 @@ inline bool JumpTable::IndexPair::compareByPosition(const IndexPair& op1, const 
 {
     return (op1.blockPosition < op2.blockPosition);
 }
-
-#endif
 
 } // namespace ghidra
 

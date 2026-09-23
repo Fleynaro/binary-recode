@@ -7,8 +7,6 @@ import :address;
 
 export namespace ghidra {
 // Converted declaration source: float_interface.cppm
-#ifndef __FLOAT_HH__
-#define __FLOAT_HH__
 
 /// \brief Encoding information for a single floating-point format
 ///
@@ -92,11 +90,7 @@ public:
     uintb opFloat2Float(uintb a, const FloatFormat& outformat) const; ///< Convert between floating-point precisions
 };
 
-#endif
-
 // Converted declaration source: opbehavior_interface.cppm
-#ifndef __OPBEHAVIOR_HH__
-#define __OPBEHAVIOR_HH__
 
 class Translate; // Forward declaration
 
@@ -649,11 +643,7 @@ public:
     virtual uintb evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const;
 };
 
-#endif
-
 // Converted declaration source: pcoderaw_interface.cppm
-#ifndef __PCODERAW_HH__
-#define __PCODERAW_HH__
 
 /// \brief Data defining a specific memory location
 ///
@@ -877,11 +867,7 @@ inline VarnodeData* PcodeOpRaw::getInput(int4 i) const
     return in[i];
 }
 
-#endif
-
 // Converted declaration source: translate_interface.cppm
-#ifndef __TRANSLATE_HH__
-#define __TRANSLATE_HH__
 
 extern AttributeId ATTRIB_CODE;         ///< Marshaling attribute "code"
 extern AttributeId ATTRIB_CONTAIN;      ///< Marshaling attribute "contain"
@@ -1523,11 +1509,7 @@ inline uint4 Translate::getUniqueStart(UniqueLayout layout) const {
     return (layout != ANALYSIS) ? layout + unique_base : layout;
 }
 
-#endif
-
 // Converted declaration source: globalcontext_interface.cppm
-#ifndef __GLOBALCONTEXT_HH__
-#define __GLOBALCONTEXT_HH__
 
 /// \file globalcontext.hh
 /// \brief Utilities for getting address-based context to the disassembler and decompiler
@@ -1872,8 +1854,6 @@ public:
     void setContext(const Address& addr, int4 num, uintm mask, uintm value);
     void setContext(const Address& addr1, const Address& addr2, int4 num, uintm mask, uintm value);
 };
-
-#endif
 
 } // namespace ghidra
 

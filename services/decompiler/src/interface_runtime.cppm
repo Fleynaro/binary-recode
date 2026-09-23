@@ -1286,8 +1286,6 @@ inline bool FlowBlock::compareBlockIndex(const FlowBlock* bl1, const FlowBlock* 
 /// \return \b true if the first comes before the second
 
 // Converted declaration source: action_interface.cppm
-#ifndef __ACTION_HH__
-#define __ACTION_HH__
 
 /// \brief The list of groups defining a \e root Action
 ///
@@ -1701,11 +1699,7 @@ public:
     void universalAction(Architecture* glb);                          ///< Build the universal action
 };
 
-#endif
-
 // Converted declaration source: options_interface.cppm
-#ifndef __OPTIONS_HH__
-#define __OPTIONS_HH__
 
 class Architecture;
 
@@ -2121,11 +2115,7 @@ public:
     virtual string apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const;
 };
 
-#endif
-
 // Converted declaration source: pcodeinject_interface.cppm
-#ifndef __PCODEINJECT_HH__
-#define __PCODEINJECT_HH__
 
 class Architecture;
 
@@ -2429,11 +2419,7 @@ public:
     virtual const vector<OpBehavior*>& getBehaviors(void) = 0;
 };
 
-#endif
-
 // Converted declaration source: prefersplit_interface.cppm
-#ifndef __PREFERSPLIT_HH__
-#define __PREFERSPLIT_HH__
 
 class Funcdata; // Forward declaration
 
@@ -2492,11 +2478,7 @@ public:
     void splitAdditional(void);
 };
 
-#endif
-
 // Converted declaration source: transform_interface.cppm
-#ifndef __TRANSFORM_HH__
-#define __TRANSFORM_HH__
 
 class Funcdata; // Forward declaration
 class TransformOp;
@@ -2796,11 +2778,7 @@ inline bool TransformManager::preexistingGuard(int4 slot, TransformVar* rvn)
     return true;      // The op was not (will not be) visited on slot 0, build now
 }
 
-#endif
-
 // Converted declaration source: userop_interface.cppm
-#ifndef __USEROP_HH__
-#define __USEROP_HH__
 
 extern AttributeId ATTRIB_FARPOINTER; ///< Marshaling attribute "farpointer"
 extern AttributeId ATTRIB_INPUTOP;    ///< Marshaling attribute "inputop"
@@ -3188,11 +3166,7 @@ public:
                               const string& snippet, Architecture* glb);
 };
 
-#endif
-
 // Converted declaration source: printc_interface.cppm
-#ifndef __PRINTC_HH__
-#define __PRINTC_HH__
 
 class FuncProto;
 class JumpTable;
@@ -3712,11 +3686,7 @@ inline void PrintC::pushTypePointerRel(const PcodeOp* op)
     pushAtom(Atom(typePointerRelToken, optoken, EmitMarkup::funcname_color, op));
 }
 
-#endif
-
 // Converted declaration source: printjava_interface.cppm
-#ifndef __PRINTJAVA_HH__
-#define __PRINTJAVA_HH__
 
 /// \brief Factory and static initializer for the "java-language" back-end to the decompiler
 ///
@@ -3772,11 +3742,7 @@ public:
     virtual void opCpoolRefOp(const PcodeOp* op);
 };
 
-#endif
-
 // Converted declaration source: stringmanage_interface.cppm
-#ifndef __STRINGMANAGE_HH__
-#define __STRINGMANAGE_HH__
 
 class Architecture;
 
@@ -3854,11 +3820,7 @@ public:
     virtual const vector<uint1>& getStringData(const Address& addr, Datatype* charType, bool& isTrunc);
 };
 
-#endif
-
 // Converted declaration source: architecture_interface.cppm
-#ifndef __ARCHITECTURE_HH__
-#define __ARCHITECTURE_HH__
 
 #ifdef CPUI_STATISTICS
 /// \brief Class for collecting statistics while processing over multiple functions
@@ -4188,11 +4150,7 @@ public:
     virtual Address resolve(uintb val, int4 sz, const Address& point, uintb& fullEncoding);
 };
 
-#endif
-
 // Converted declaration source: heritage_interface.cppm
-#ifndef __HERITAGE_HH__
-#define __HERITAGE_HH__
 
 /// Container holding the stack system for the renaming algorithm.  Every disjoint address
 /// range (indexed by its initial address) maps to its own Varnode stack.
@@ -4575,11 +4533,7 @@ public:
     const LoadGuard* getStoreGuard(PcodeOp* op) const; ///< Get LoadGuard record associated with given PcodeOp
 };
 
-#endif
-
 // Converted declaration source: funcdata_interface.cppm
-#ifndef __FUNCDATA_HH__
-#define __FUNCDATA_HH__
 
 /// \file funcdata.hh
 /// \brief Utilities for processing data structures associated with a single function
@@ -5617,11 +5571,7 @@ public:
     bool execute(PcodeOp* op, int4 slot, ParamTrial* t, bool allowFail);
 };
 
-#endif
-
 // Converted declaration source: flow_interface.cppm
-#ifndef __FLOW_HH__
-#define __FLOW_HH__
 
 /// \brief A class for generating the control-flow structure for a single function
 ///
@@ -5806,8 +5756,6 @@ public:
         return ((flags & record_jumploads) != 0);
     } ///< Should jump table structure be recorded
 };
-
-#endif
 
 } // namespace ghidra
 
