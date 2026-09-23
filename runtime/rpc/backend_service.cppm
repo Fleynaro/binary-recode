@@ -170,6 +170,22 @@ private:
         return output.str();
     }
 
+    /// Returns the current UTC Unix timestamp in milliseconds for service-owned entities.
+    [[nodiscard]] std::uint64_t current_time_millis() {
+        const auto wall_clock = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        service_timestamp_ = std::max(wall_clock, service_timestamp_ + 1U);
+        return service_timestamp_;
+    }
+
+    /// Reads the latest durable entity timestamp, using zero for legacy or non-projected entities.
+    [[nodiscard]] std::uint64_t entity_last_modified(std::string_view id) const {
+        if (!facade_)
+            return 0;
+        return facade_->query()->last_modified_at(id).value_or(0);
+    }
+
     /// Returns the stable Ghidra-style source basename derived only from the
     /// function entry address.  Display-name changes must never move generated
     /// files, matching the mock backend's `FUN_<address>` convention.
@@ -1302,8 +1318,13 @@ private:
             throw RpcError{-32602, "Invalid bookmark color"};
         const auto comment = required_string(params, "comment");
         const auto id = "bookmark." + std::to_string(++marker_sequence_);
-        auto bookmark =
-            object({{"id", id}, {"entryId", entry}, {"address", address}, {"color", color}, {"comment", comment}});
+        const auto last_modified = current_time_millis();
+        auto bookmark = object({{"id", id},
+                                {"entryId", entry},
+                                {"address", address},
+                                {"color", color},
+                                {"comment", comment},
+                                {"lastModified", static_cast<std::int64_t>(last_modified)}});
         bookmarks_.push_back(bookmark);
         return bookmark;
     }
@@ -1319,6 +1340,7 @@ private:
                 throw RpcError{-32602, "Invalid bookmark color"};
             bookmark.object()["color"] = color;
             bookmark.object()["comment"] = required_string(params, "comment");
+            bookmark.object()["lastModified"] = static_cast<std::int64_t>(current_time_millis());
             return bookmark;
         }
         throw RpcError{-32602, "Unknown bookmark"};
@@ -1357,12 +1379,14 @@ private:
         }
         if (iterator != breakpoints_.end()) {
             iterator->object()["address"] = address;
+            iterator->object()["lastModified"] = static_cast<std::int64_t>(current_time_millis());
             return *iterator;
         }
         auto breakpoint = object({{"id", "breakpoint." + std::to_string(++marker_sequence_)},
                                   {"entryId", entry},
                                   {"address", address},
-                                  {"enabled", true}});
+                                  {"enabled", true},
+                                  {"lastModified", static_cast<std::int64_t>(current_time_millis())}});
         breakpoints_.push_back(breakpoint);
         return breakpoint;
     }
@@ -3302,7 +3326,8 @@ private:
                     {"enumValueCount", static_cast<std::int64_t>(type.enum_values.size())},
                     {"parameterCount", static_cast<std::int64_t>(
                                            type.function_signature ? type.function_signature->parameters.size() : 0)},
-                    {"revision", static_cast<std::int64_t>(type.revision)}})
+                    {"revision", static_cast<std::int64_t>(type.revision)},
+                    {"lastModified", static_cast<std::int64_t>(entity_last_modified(type.id))}})
                 .object();
         if (!type.element_type.empty()) {
             if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::typedef_type)
@@ -4082,204 +4107,347 @@ private:
                        {"references", std::move(references)}});
     }
 
-    /// Searches canonical functions and symbols with stable IDs and navigation.
+    /// Returns recent-first entity matches, including category defaults for an empty query.
     [[nodiscard]] JsonValue search_global(const JsonValue& params) const {
-        const auto raw_query = required_string(params, "query");
+        const auto* query_value = params.find("query");
+        if (query_value == nullptr || !query_value->is_string())
+            throw RpcError{-32602, "Missing or invalid parameter: query"};
+        const auto raw_query = query_value->string();
         const auto filter = required_string(params, "filter");
         const auto request_id = required_string(params, "requestId");
         static constexpr std::array<std::string_view, 7> filters{"all",     "functions", "types",      "fields",
                                                                  "strings", "bookmarks", "breakpoints"};
         if (std::ranges::find(filters, filter) == filters.end())
             throw RpcError{-32602, "Unsupported search filter: " + filter};
-        JsonValue::Array results;
         const auto first_query_character = raw_query.find_first_not_of(" \t\r\n");
         const auto query = first_query_character == std::string::npos
                                ? std::string{}
                                : raw_query.substr(first_query_character,
                                                   raw_query.find_last_not_of(" \t\r\n") - first_query_character + 1U);
-        if (!query.empty()) {
-            const auto lowered_query = lower(query);
-            for (const auto& function : functions_) {
-                const auto name = function.name.empty() ? function.key.entity.value() : function.name;
-                if ((filter == "all" || filter == "functions") && lower(name).find(lowered_query) != std::string::npos)
-                    results.push_back(
-                        object({{"id", function.key.entity.value()},
-                                {"kind", "functions"},
-                                {"entityKind", "functions"},
-                                {"category", "internal"},
-                                {"name", name},
-                                {"detail", "native function"},
+        const auto lowered_query = lower(query);
+        const auto* category_filter_value = params.find("categoryFilter");
+        if (category_filter_value != nullptr && !category_filter_value->is_string())
+            throw RpcError{-32602, "Invalid categoryFilter"};
+        const auto category_filter =
+            category_filter_value == nullptr ? std::string{"all"} : category_filter_value->string();
+        const auto* page_category_value = params.find("pageCategory");
+        if (page_category_value != nullptr &&
+            (!page_category_value->is_string() || page_category_value->string().empty()))
+            throw RpcError{-32602, "Invalid pageCategory"};
+        const auto page_category = page_category_value == nullptr ? std::string{} : page_category_value->string();
+        const auto is_function_category = [](std::string_view value) {
+            return value == "export" || value == "import" || value == "internal";
+        };
+        const auto is_type_category = [](std::string_view value) {
+            return value == "primitive" || value == "struct" || value == "union" || value == "enum" ||
+                   value == "typedef" || value == "pointer" || value == "array" || value == "function-signature" ||
+                   value == "field";
+        };
+        const auto valid_group = [&](std::string_view value) {
+            if (filter == "all")
+                return value == "functions" || value == "types" || value == "fields" || value == "strings" ||
+                       value == "bookmarks" || value == "breakpoints";
+            if (filter == "functions")
+                return is_function_category(value);
+            if (filter == "types")
+                return is_type_category(value);
+            if (filter == "fields")
+                return value == "fields";
+            return value == filter;
+        };
+        const auto valid_category_filter =
+            category_filter == "all" || ((filter == "functions" && is_function_category(category_filter)) ||
+                                         (filter == "types" && is_type_category(category_filter)));
+        if (!valid_category_filter)
+            throw RpcError{-32602, "Unsupported categoryFilter: " + category_filter};
+        if (!page_category.empty() && !valid_group(page_category))
+            throw RpcError{-32602, "Unsupported pageCategory: " + page_category};
+
+        constexpr std::int64_t initial_page_size = 5;
+        constexpr std::int64_t maximum_page_size = 30;
+        auto page_size = page_category.empty() ? initial_page_size : maximum_page_size;
+        if (const auto* limit = params.find("limit"); limit != nullptr) {
+            if (!limit->is_number() || limit->integer() <= 0 || limit->integer() > maximum_page_size)
+                throw RpcError{-32602, "Search page limit must be between 1 and 30"};
+            page_size = limit->integer();
+        }
+        std::optional<std::int64_t> cursor_timestamp;
+        std::string cursor_id;
+        if (const auto* cursor = params.find("cursor"); cursor != nullptr) {
+            if (!cursor->is_object())
+                throw RpcError{-32602, "Invalid search cursor"};
+            const auto* timestamp = cursor->find("lastModified");
+            const auto* id = cursor->find("id");
+            if (timestamp == nullptr || !timestamp->is_number() || timestamp->integer() < 0 || id == nullptr ||
+                !id->is_string() || id->string().empty() || page_category.empty())
+                throw RpcError{-32602, "Invalid search cursor"};
+            cursor_timestamp = timestamp->integer();
+            cursor_id = id->string();
+        }
+
+        /// Keeps only one bounded, ordered page candidate instead of retaining every matching entity.
+        struct SearchCandidate {
+            JsonValue result;
+            std::string bucket;
+            std::string source_path;
+            std::string source_kind;
+        };
+        const auto candidate_precedes = [](const SearchCandidate& left, const SearchCandidate& right) {
+            const auto left_time = left.result.at("lastModified").integer();
+            const auto right_time = right.result.at("lastModified").integer();
+            if (left_time != right_time)
+                return left_time > right_time;
+            return left.result.at("id").string() < right.result.at("id").string();
+        };
+        std::map<std::string, std::vector<SearchCandidate>> pages;
+        std::map<std::string, std::int64_t> category_counts;
+        const auto query_view = facade_ ? facade_->query() : std::shared_ptr<const core::contracts::IProjectQuery>{};
+        const auto entity_last_modified = [&query_view](std::string_view id) {
+            return query_view ? query_view->last_modified_at(id).value_or(0) : std::uint64_t{};
+        };
+        const auto add_result = [&](JsonValue result, std::string source_path = {}, std::string source_kind = {}) {
+            const auto& kind = result.at("kind").string();
+            const auto bucket = (filter == "functions" || filter == "types") ? result.at("category").string() : kind;
+            ++category_counts[bucket];
+            if ((!page_category.empty() && page_category != bucket) ||
+                (category_filter != "all" && category_filter != bucket))
+                return;
+            if (cursor_timestamp.has_value()) {
+                const auto timestamp = result.at("lastModified").integer();
+                const auto& id = result.at("id").string();
+                if (timestamp > *cursor_timestamp || (timestamp == *cursor_timestamp && id <= cursor_id))
+                    return;
+            }
+            SearchCandidate candidate{std::move(result), bucket, std::move(source_path), std::move(source_kind)};
+            auto& page = pages[bucket];
+            const auto position = std::ranges::lower_bound(page, candidate, candidate_precedes);
+            if (position == page.end() && page.size() >= static_cast<std::size_t>(page_size))
+                return;
+            page.insert(position, std::move(candidate));
+            if (page.size() > static_cast<std::size_t>(page_size))
+                page.pop_back();
+        };
+        const auto query_matches = [&lowered_query](std::string_view value) {
+            return lowered_query.empty() || lower(std::string{value}).find(lowered_query) != std::string::npos;
+        };
+        JsonValue::Array results;
+        const auto source_target = [&](std::string_view relative_path, std::int64_t line, std::int64_t column) {
+            return object({{"kind", "source"},
+                           {"file", (std::filesystem::path(descriptor_.rootPath) / "recode" /
+                                     std::filesystem::path(relative_path))
+                                        .generic_string()},
+                           {"line", line},
+                           {"column", column}});
+        };
+        const auto source_navigation = [&](std::string_view relative_path, std::string_view entity_id,
+                                           std::string_view entity_type) {
+            const auto absolute_path =
+                (std::filesystem::path(descriptor_.rootPath) / "recode" / relative_path).generic_string();
+            auto navigation = source_target(relative_path, std::int64_t{0}, std::int64_t{0});
+            const auto mapping = source_map(object({{"documentPath", absolute_path}}));
+            for (const auto& entry : mapping.at("entries").array()) {
+                if (entry.at("entityId").string() != entity_id || entry.at("entityType").string() != entity_type)
+                    continue;
+                navigation.object()["line"] = entry.at("range").at("startLine");
+                navigation.object()["column"] = entry.at("range").at("startCharacter");
+                break;
+            }
+            return navigation;
+        };
+        for (const auto& function : functions_) {
+            const auto name = function.name.empty() ? function.key.entity.value() : function.name;
+            if ((filter == "all" || filter == "functions") && query_matches(name))
+                add_result(object(
+                    {{"id", function.key.entity.value()},
+                     {"kind", "functions"},
+                     {"entityKind", "functions"},
+                     {"category", "internal"},
+                     {"name", name},
+                     {"detail", "native function"},
+                     {"lastModified", static_cast<std::int64_t>(entity_last_modified(function.key.entity.value()))},
+                     {"navigation", object({{"kind", "listing"},
+                                            {"imageId", image_id_},
+                                            {"address", address_string(function.key.entry)}})}}));
+        }
+        if (query_view) {
+            for (const auto& symbol : query_view->symbols()) {
+                if (filter != "all" && filter != "functions")
+                    continue;
+                if (!query_matches(symbol.name))
+                    continue;
+                const auto address = symbol.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0});
+                const auto imported = symbol.id.value().starts_with("import-");
+                add_result(object(
+                    {{"id", symbol.id.value()},
+                     {"kind", "functions"},
+                     {"entityKind", "functions"},
+                     {"category", imported ? "import" : "export"},
+                     {"name", symbol.name},
+                     {"detail", imported ? "external symbol" : "exported symbol"},
+                     {"lastModified", static_cast<std::int64_t>(entity_last_modified(symbol.id.value()))},
+                     {"navigation",
+                      object({{"kind", "listing"}, {"imageId", image_id_}, {"address", address_string(address)}})}}));
+            }
+            if (filter == "all" || filter == "strings") {
+                for (const auto& symbol : query_view->symbols()) {
+                    if (symbol.kind != core::SymbolKind::data || !symbol.address)
+                        continue;
+                    if (!query_matches(symbol.name))
+                        continue;
+                    add_result(
+                        object({{"id", symbol.id.value()},
+                                {"kind", "strings"},
+                                {"entityKind", "strings"},
+                                {"name", symbol.name},
+                                {"detail", "native data string"},
+                                {"lastModified", static_cast<std::int64_t>(entity_last_modified(symbol.id.value()))},
                                 {"navigation", object({{"kind", "listing"},
                                                        {"imageId", image_id_},
-                                                       {"address", address_string(function.key.entry)}})}}));
-            }
-            if (facade_) {
-                for (const auto& symbol : facade_->query()->symbols()) {
-                    if (filter != "all" && filter != "functions")
-                        continue;
-                    if (lower(symbol.name).find(lowered_query) == std::string::npos)
-                        continue;
-                    const auto address = symbol.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0});
-                    const auto imported = symbol.id.value().starts_with("import-");
-                    results.push_back(object({{"id", symbol.id.value()},
-                                              {"kind", "functions"},
-                                              {"entityKind", "functions"},
-                                              {"category", imported ? "import" : "export"},
-                                              {"name", symbol.name},
-                                              {"detail", imported ? "external symbol" : "exported symbol"},
-                                              {"navigation", object({{"kind", "listing"},
-                                                                     {"imageId", image_id_},
-                                                                     {"address", address_string(address)}})}}));
-                }
-                if (filter == "all" || filter == "strings") {
-                    for (const auto& symbol : facade_->query()->symbols()) {
-                        if (symbol.kind != core::SymbolKind::data || !symbol.address)
-                            continue;
-                        if (lower(symbol.name).find(lowered_query) == std::string::npos)
-                            continue;
-                        results.push_back(
-                            object({{"id", symbol.id.value()},
-                                    {"kind", "strings"},
-                                    {"entityKind", "strings"},
-                                    {"name", symbol.name},
-                                    {"detail", "native data string"},
-                                    {"navigation", object({{"kind", "listing"},
-                                                           {"imageId", image_id_},
-                                                           {"address", address_string(*symbol.address)}})}}));
-                    }
-                }
-                if (filter == "all" || filter == "bookmarks") {
-                    for (const auto& bookmark : bookmarks_) {
-                        const auto searchable =
-                            lower(bookmark.at("id").string() + " " + bookmark.at("comment").string() + " " +
-                                  bookmark.at("address").string());
-                        if (searchable.find(lowered_query) == std::string::npos)
-                            continue;
-                        results.push_back(object({{"id", bookmark.at("id")},
-                                                  {"kind", "bookmarks"},
-                                                  {"entityKind", "bookmarks"},
-                                                  {"name", bookmark.at("id")},
-                                                  {"detail", bookmark.at("address")},
-                                                  {"comment", bookmark.at("comment")},
-                                                  {"navigation", object({{"kind", "listing"},
-                                                                         {"imageId", image_id_},
-                                                                         {"address", bookmark.at("address")}})}}));
-                    }
-                }
-                if (filter == "all" || filter == "breakpoints") {
-                    for (const auto& breakpoint : breakpoints_) {
-                        const auto searchable =
-                            lower(breakpoint.at("id").string() + " " + breakpoint.at("entryId").string() + " " +
-                                  breakpoint.at("address").string());
-                        if (searchable.find(lowered_query) == std::string::npos)
-                            continue;
-                        results.push_back(object({{"id", breakpoint.at("id")},
-                                                  {"kind", "breakpoints"},
-                                                  {"entityKind", "breakpoints"},
-                                                  {"name", breakpoint.at("id")},
-                                                  {"detail", breakpoint.at("address")},
-                                                  {"navigation", object({{"kind", "listing"},
-                                                                         {"imageId", image_id_},
-                                                                         {"address", breakpoint.at("address")}})}}));
-                    }
+                                                       {"address", address_string(*symbol.address)}})}}));
                 }
             }
-            if (facade_) {
-                const auto type_category = [](core::DataTypeKind kind) -> std::string_view {
-                    switch (kind) {
-                        case core::DataTypeKind::pointer:
-                            return "pointer";
-                        case core::DataTypeKind::array:
-                            return "array";
-                        case core::DataTypeKind::structure:
-                            return "struct";
-                        case core::DataTypeKind::union_type:
-                            return "union";
-                        case core::DataTypeKind::enumeration:
-                            return "enum";
-                        case core::DataTypeKind::typedef_type:
-                            return "typedef";
-                        case core::DataTypeKind::function_definition:
-                            return "function-signature";
-                        default:
-                            return "primitive";
-                    }
-                };
-                const auto source_target = [&](std::string_view relative_path, std::int64_t line, std::int64_t column) {
-                    return object({{"kind", "source"},
-                                   {"file", (std::filesystem::path(descriptor_.rootPath) / "recode" /
-                                             std::filesystem::path(relative_path))
-                                                .generic_string()},
-                                   {"line", line},
-                                   {"column", column}});
-                };
-                const auto source_navigation = [&](std::string_view relative_path, std::string_view entity_id,
-                                                   std::string_view entity_type) {
-                    const auto absolute_path =
-                        (std::filesystem::path(descriptor_.rootPath) / "recode" / relative_path).generic_string();
-                    auto navigation = source_target(relative_path, std::int64_t{0}, std::int64_t{0});
-                    const auto mapping = source_map(object({{"documentPath", absolute_path}}));
-                    for (const auto& entry : mapping.at("entries").array()) {
-                        if (entry.at("entityId").string() != entity_id ||
-                            entry.at("entityType").string() != entity_type)
-                            continue;
-                        navigation.object()["line"] = entry.at("range").at("startLine");
-                        navigation.object()["column"] = entry.at("range").at("startCharacter");
-                        break;
-                    }
-                    return navigation;
-                };
-                const auto type_file = [&](const core::DataTypeDescriptor& type) -> std::string {
-                    for (const auto& binding : facade_->query()->data_type_files())
-                        if (binding.id == type.file_id)
-                            return binding.relative_path;
-                    return "types/" + type.name + ".h";
-                };
-                const auto append_type = [&](const core::DataTypeDescriptor& type) {
-                    const auto relative_path = type_file(type);
-                    const auto detail = relative_path + " | " + std::to_string(type.size) + " B | " +
-                                        std::to_string(type.fields.size()) + " fields";
-                    const auto searchable =
-                        lower(type.id + " " + type.name + " " + relative_path + " " + detail + " " + type.comment);
-                    if (searchable.find(lowered_query) == std::string::npos)
-                        return;
-                    results.push_back(object({{"id", type.id},
-                                              {"kind", "types"},
-                                              {"entityKind", "types"},
-                                              {"category", std::string(type_category(type.kind))},
-                                              {"name", type.name},
-                                              {"detail", detail},
-                                              {"comment", type.comment.empty() ? "No comment" : type.comment},
-                                              {"navigation", source_navigation(relative_path, type.id, "type")}}));
-                };
-                const auto append_field = [&](const core::DataTypeDescriptor& parent,
-                                              const core::DataTypeField& field) {
-                    const auto relative_path = type_file(parent);
-                    const auto detail = parent.name + "." + field.name + " : " + type_name_for_id(field.type_id);
-                    const auto searchable = lower(field.id + " " + field.name + " " + detail + " " + field.comment +
-                                                  " " + parent.name + " " + relative_path);
-                    if (searchable.find(lowered_query) == std::string::npos)
-                        return;
-                    results.push_back(object({{"id", field.id},
-                                              {"kind", "fields"},
-                                              {"entityKind", "fields"},
-                                              {"category", "field"},
-                                              {"name", field.name},
-                                              {"detail", detail},
-                                              {"comment", field.comment.empty() ? "No comment" : field.comment},
-                                              {"parentName", parent.name},
-                                              {"navigation", source_navigation(relative_path, field.id, "field")}}));
-                };
-                for (const auto& type : facade_->query()->data_types()) {
-                    if (filter == "all" || filter == "types")
-                        append_type(type);
-                    if (filter == "all" || filter == "types" || filter == "fields")
-                        for (const auto& field : type.fields)
-                            append_field(type, field);
+            if (filter == "all" || filter == "bookmarks") {
+                for (const auto& bookmark : bookmarks_) {
+                    if (!lowered_query.empty() &&
+                        !query_matches(bookmark.at("id").string() + " " + bookmark.at("comment").string() + " " +
+                                       bookmark.at("address").string()))
+                        continue;
+                    add_result(object({{"id", bookmark.at("id")},
+                                       {"kind", "bookmarks"},
+                                       {"entityKind", "bookmarks"},
+                                       {"name", bookmark.at("id")},
+                                       {"detail", bookmark.at("address")},
+                                       {"comment", bookmark.at("comment")},
+                                       {"lastModified", bookmark.at("lastModified")},
+                                       {"navigation", object({{"kind", "listing"},
+                                                              {"imageId", image_id_},
+                                                              {"address", bookmark.at("address")}})}}));
+                }
+            }
+            if (filter == "all" || filter == "breakpoints") {
+                for (const auto& breakpoint : breakpoints_) {
+                    if (!lowered_query.empty() &&
+                        !query_matches(breakpoint.at("id").string() + " " + breakpoint.at("entryId").string() + " " +
+                                       breakpoint.at("address").string()))
+                        continue;
+                    add_result(object({{"id", breakpoint.at("id")},
+                                       {"kind", "breakpoints"},
+                                       {"entityKind", "breakpoints"},
+                                       {"name", breakpoint.at("id")},
+                                       {"detail", breakpoint.at("address")},
+                                       {"lastModified", breakpoint.at("lastModified")},
+                                       {"navigation", object({{"kind", "listing"},
+                                                              {"imageId", image_id_},
+                                                              {"address", breakpoint.at("address")}})}}));
                 }
             }
         }
-        return object({{"requestId", request_id}, {"results", std::move(results)}, {"isComplete", true}});
+        if (query_view) {
+            const auto type_category = [](core::DataTypeKind kind) -> std::string_view {
+                switch (kind) {
+                    case core::DataTypeKind::pointer:
+                        return "pointer";
+                    case core::DataTypeKind::array:
+                        return "array";
+                    case core::DataTypeKind::structure:
+                        return "struct";
+                    case core::DataTypeKind::union_type:
+                        return "union";
+                    case core::DataTypeKind::enumeration:
+                        return "enum";
+                    case core::DataTypeKind::typedef_type:
+                        return "typedef";
+                    case core::DataTypeKind::function_definition:
+                        return "function-signature";
+                    default:
+                        return "primitive";
+                }
+            };
+            std::unordered_map<std::string, std::string> type_file_paths;
+            for (const auto& binding : query_view->data_type_files())
+                for (const auto& type_id : binding.type_ids)
+                    type_file_paths[type_id] = binding.relative_path;
+            const auto type_file = [&](const core::DataTypeDescriptor& type) -> std::string {
+                if (const auto binding = type_file_paths.find(type.id); binding != type_file_paths.end())
+                    return binding->second;
+                return "types/" + type.name + ".h";
+            };
+            const auto append_type = [&](const core::DataTypeDescriptor& type) {
+                const auto relative_path = type_file(type);
+                const auto detail = relative_path + " | " + std::to_string(type.size) + " B | " +
+                                    std::to_string(type.fields.size()) + " fields";
+                if (!lowered_query.empty() &&
+                    !query_matches(type.id + " " + type.name + " " + relative_path + " " + detail + " " + type.comment))
+                    return;
+                add_result(object({{"id", type.id},
+                                   {"kind", "types"},
+                                   {"entityKind", "types"},
+                                   {"category", std::string(type_category(type.kind))},
+                                   {"name", type.name},
+                                   {"detail", detail},
+                                   {"comment", type.comment.empty() ? "No comment" : type.comment},
+                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(type.id))}}),
+                           relative_path, "type");
+            };
+            const auto append_field = [&](const core::DataTypeDescriptor& parent, const core::DataTypeField& field) {
+                const auto relative_path = type_file(parent);
+                const auto detail = parent.name + "." + field.name + " : " + type_name_for_id(field.type_id);
+                if (!lowered_query.empty() && !query_matches(field.id + " " + field.name + " " + detail + " " +
+                                                             field.comment + " " + parent.name + " " + relative_path))
+                    return;
+                add_result(object({{"id", field.id},
+                                   {"kind", "fields"},
+                                   {"entityKind", "fields"},
+                                   {"category", "field"},
+                                   {"name", field.name},
+                                   {"detail", detail},
+                                   {"comment", field.comment.empty() ? "No comment" : field.comment},
+                                   {"parentName", parent.name},
+                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(parent.id))}}),
+                           relative_path, "field");
+            };
+            for (const auto& type : query_view->data_types()) {
+                if (filter == "all" || filter == "types")
+                    append_type(type);
+                if (filter == "all" || filter == "types" || filter == "fields")
+                    for (const auto& field : type.fields)
+                        append_field(type, field);
+            }
+        }
+        for (auto& [bucket, page] : pages) {
+            static_cast<void>(bucket);
+            for (auto& candidate : page) {
+                if (!candidate.source_kind.empty())
+                    candidate.result.object()["navigation"] = source_navigation(
+                        candidate.source_path, candidate.result.at("id").string(), candidate.source_kind);
+                results.emplace_back(std::move(candidate.result));
+            }
+        }
+        std::ranges::stable_sort(results, [](const auto& left, const auto& right) {
+            const auto left_time = left.at("lastModified").integer();
+            const auto right_time = right.at("lastModified").integer();
+            if (left_time != right_time)
+                return left_time > right_time;
+            return left.at("id").string() < right.at("id").string();
+        });
+        auto serialized_category_counts = object({});
+        std::int64_t total_count{};
+        if (category_filter == "all") {
+            for (const auto& [category, count] : category_counts) {
+                serialized_category_counts.object()[category] = count;
+                total_count += count;
+            }
+        } else {
+            for (const auto& [category, count] : category_counts)
+                serialized_category_counts.object()[category] = count;
+            if (const auto count = category_counts.find(category_filter); count != category_counts.end())
+                total_count = count->second;
+        }
+        return object({{"requestId", request_id},
+                       {"results", std::move(results)},
+                       {"isComplete", true},
+                       {"totalCount", total_count},
+                       {"categoryCounts", std::move(serialized_category_counts)}});
     }
 
     /// Rejects deletion of immutable native analysis facts.
@@ -4396,6 +4564,7 @@ private:
     std::string image_id_{"no-image"};
     std::uint64_t listing_version_{};
     std::uint64_t marker_sequence_{};
+    std::uint64_t service_timestamp_{};
     std::uint64_t source_revision_{};
     std::string cleanup_error_;
     mutable std::map<std::string, GeneratedFunctionArtifact> source_artifacts_;

@@ -159,3 +159,53 @@ No findings.
 ## Final Follow-up Decision
 
 - [ ] Contract changes should be authorized before treating the abstraction as complete for remote, multi-process, or architecture-independent debugger backends.
+
+---
+
+## Additional Review: Global Search Recency (2026-09-23)
+
+### Review Record
+
+- [x] Scope confirmed: reviewed the uncommitted `global-search-defaults` diff against `HEAD`, limited to the `IProjectQuery` entity-timestamp contract.
+- [x] Source inspected: [`project_query.cppm`](project_query.cppm).
+- [x] Tests inspected: [`backend_service_integration_tests.cppm`](../../runtime/rpc/tests/backend_service_integration_tests.cppm).
+- [x] Validation status: native RPC target compiled and the focused Global Search test passed; clang-tidy skipped MSVC module consumers.
+- Reviewer: Kilo. Assumption: timestamps are optional Unix epoch milliseconds sourced from durable event envelopes.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] The read-only API reports no value for an unknown entity and documents timestamp units.
+- [x] The method does not change query revision semantics; the focused RPC integration test exercises emitted timestamps and ordering.
+- [x] Historical debugger-contract findings above are retained unchanged and are outside this Global Search review scope.
+
+### Unresolved Questions
+
+- [x] None requiring a user decision for this diff.
+
+### Validation And Residual Risks
+
+- [x] `build.bat rpc` and the focused `GlobalSearchReturnsStableEntityCategories` test passed for this scope.
+- [x] `tidy.bat core --check` completed but skipped 144 C++ module consumers because clang-tidy cannot consume MSVC `.ifc` files.
+- [x] Legacy entities without an event timestamp sort as oldest; static analysis of module consumers remains unavailable.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium findings were identified in the Global Search diff; no remediation IDs are pending.

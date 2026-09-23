@@ -113,6 +113,7 @@ public:
         const auto references = references_;
         const auto types = types_;
         const auto type_files = type_files_;
+        const auto last_modified_at = last_modified_at_;
         const auto applied = applied_events_;
         const auto revision = revision_;
         for (const auto& event : events) {
@@ -124,6 +125,7 @@ public:
                 references_ = references;
                 types_ = types;
                 type_files_ = type_files;
+                last_modified_at_ = last_modified_at;
                 applied_events_ = applied;
                 revision_ = revision;
                 return std::unexpected(result.error());
@@ -148,6 +150,7 @@ public:
         references_.clear();
         types_.clear();
         type_files_.clear();
+        last_modified_at_.clear();
         applied_events_.clear();
         revision_ = core::Revision{0};
         for (const auto& event : events)
@@ -159,6 +162,13 @@ public:
     /// Returns the current revision represented by this query view.
     [[nodiscard]] core::Revision current_revision() const override {
         return checkpoint();
+    }
+
+    /// Returns the most recent durable event timestamp for one aggregate identity.
+    [[nodiscard]] std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const override {
+        std::scoped_lock lock(mutex_);
+        const auto iterator = last_modified_at_.find(std::string{entity_id});
+        return iterator == last_modified_at_.end() ? std::nullopt : std::optional{iterator->second};
     }
 
     /// Returns a copy of one exact instruction.
@@ -331,6 +341,9 @@ private:
                 legacy.size = static_cast<std::uint32_t>(*size);
                 legacy.alignment = legacy.size == 0 ? 1 : std::min<std::uint32_t>(legacy.size, 8);
                 types_[legacy.id] = std::move(legacy);
+                last_modified_at_[event.aggregate_id] = event.created_at;
+                applied_events_.insert(event.event_id);
+                revision_ = core::Revision{event.global_sequence};
                 return {};
             }
             auto id = require("id");
@@ -617,6 +630,7 @@ private:
                 symbol.source_priority = std::stoi(priority->second);
             symbols_[symbol.id] = std::move(symbol);
         }
+        last_modified_at_[event.aggregate_id] = event.created_at;
         applied_events_.insert(event.event_id);
         revision_ = core::Revision{event.global_sequence};
         return {};
@@ -633,6 +647,7 @@ private:
     std::vector<core::Reference> references_;
     std::map<std::string, core::DataTypeDescriptor> types_;
     std::map<std::string, core::DataTypeFileBinding> type_files_;
+    std::map<std::string, std::uint64_t> last_modified_at_;
 };
 
 } // namespace recode::runtime::projections
