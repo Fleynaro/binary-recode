@@ -1,5 +1,427 @@
-module recode.decompiler;
+// Native decompiler memory interface declarations and inline implementations.
+export module recode.decompiler:memory;
 import std;
+import :foundation;
+import :serialization;
+import :address;
+import :pcode;
+
+export namespace ghidra {
+// Converted declaration source: loadimage_interface.cppm
+#ifndef __LOADIMAGE_HH__
+#define __LOADIMAGE_HH__
+
+/// \brief Exception indicating data was not available
+///
+/// This exception is thrown when a request for load image
+/// data cannot be met, usually because the requested address
+/// range is not in the image.
+struct DataUnavailError : public LowlevelError {
+    DataUnavailError(const string& s) : LowlevelError(s) {} ///< Instantiate with an explanatory string
+};
+
+/// \brief A record indicating a function symbol
+///
+/// This is a lightweight object holding the Address and name of a function
+struct LoadImageFunc {
+    Address address; ///< Start of function
+    string name;     ///< Name of function
+};
+
+/// \brief A record describing a section bytes in the executable
+///
+/// A lightweight object specifying the location and size of the section and basic properties
+struct LoadImageSection {
+    /// Boolean properties a section might have
+    enum {
+        unalloc = 1,  ///< Not allocated in memory (debug info)
+        noload = 2,   ///< uninitialized section
+        code = 4,     ///< code only
+        data = 8,     ///< data only
+        readonly = 16 ///< read only section
+    };
+    Address address; ///< Starting address of section
+    uintb size;      ///< Number of bytes in section
+    uint4 flags;     ///< Properties of the section
+};
+
+/// \brief An interface into a particular binary executable image
+///
+/// This class provides the abstraction needed by the decompiler
+/// for the numerous load file formats used to encode binary
+/// executables.  The data encoding the machine instructions
+/// for the executable can be accessed via the addresses where
+/// that data would be loaded into RAM.
+/// Properties other than the main data and instructions of the
+/// binary are not supposed to repeatedly queried through this
+/// interface. This information is intended to be read from
+/// this class exactly once, during initialization, and used to
+/// populate the main decompiler database. This class currently
+/// has only rudimentary support for accessing such properties.
+class LoadImage {
+protected:
+    string filename; ///< Name of the loadimage
+public:
+    LoadImage(const string& f);                                            ///< LoadImage constructor
+    virtual ~LoadImage(void);                                              ///< LoadImage destructor
+    const string& getFileName(void) const;                                 ///< Get the name of the LoadImage
+    virtual void loadFill(uint1* ptr, int4 size, const Address& addr) = 0; ///< Get data from the LoadImage
+    virtual void openSymbols(void) const;                                  ///< Prepare to read symbols
+    virtual void closeSymbols(void) const;                                 ///< Stop reading symbols
+    virtual bool getNextSymbol(LoadImageFunc& record) const;               ///< Get the next symbol record
+    virtual void openSectionInfo(void) const;                              ///< Prepare to read section info
+    virtual void closeSectionInfo(void) const;                             ///< Stop reading section info
+    virtual bool getNextSection(LoadImageSection& sec) const;              ///< Get info on the next section
+    virtual void getReadonly(RangeList& list) const; ///< Return list of \e readonly address ranges
+    virtual string getArchType(void) const = 0;      ///< Get a string indicating the architecture type
+    virtual void adjustVma(long adjust) = 0;         ///< Adjust load addresses with a global offset
+    uint1* load(int4 size, const Address& addr);     ///< Load a chunk of image
+};
+
+/// For the base class there is no relevant initialization except
+/// the name of the image.
+/// \param f is the name of the image
+inline LoadImage::LoadImage(const string& f) {
+    filename = f;
+}
+
+/// The destructor for the load image object.
+inline LoadImage::~LoadImage(void) {}
+
+/// The loadimage is usually associated with a file. This routine
+/// retrieves the name as a string.
+/// \return the name of the image
+inline const string& LoadImage::getFileName(void) const {
+    return filename;
+}
+
+/// This routine should read in and parse any symbol information
+/// that the load image contains about executable.  Once this
+/// method is called, individual symbol records are read out
+/// using the getNextSymbol() method.
+inline void LoadImage::openSymbols(void) const {}
+
+/// Once all the symbol information has been read out from the
+/// load image via the openSymbols() and getNextSymbol() calls,
+/// the application should call this method to free up resources
+/// used in parsing the symbol information.
+inline void LoadImage::closeSymbols(void) const {}
+
+/// This method is used to read out an individual symbol record,
+/// LoadImageFunc, from the load image.  Right now, the only
+/// information that can be read out are function starts and the
+/// associated function name.  This method can be called repeatedly
+/// to iterate through all the symbols, until it returns \b false.
+/// This indicates the end of the symbols.
+/// \param record is a reference to the symbol record to be filled in
+/// \return \b true if there are more records to read
+inline bool LoadImage::getNextSymbol(LoadImageFunc& record) const {
+    return false;
+}
+
+/// This method initializes iteration over all the sections of
+/// bytes that are mapped by the load image.  Once this is called,
+/// information on individual sections should be read out with
+/// the getNextSection() method.
+inline void LoadImage::openSectionInfo(void) const {}
+
+/// Once all the section information is read from the load image
+/// using the getNextSection() method, this method should be
+/// called to free up any resources used in parsing the section info.
+inline void LoadImage::closeSectionInfo(void) const {}
+
+/// This method is used to read out a record that describes a
+/// single section of bytes mapped by the load image. This
+/// method can be called repeatedly until it returns \b false,
+/// to get info on additional sections.
+/// \param record is a reference to the info record to be filled in
+/// \return \b true if there are more records to read
+inline bool LoadImage::getNextSection(LoadImageSection& record) const {
+    return false;
+}
+
+/// This method should read out information about \e all
+/// address ranges within the load image that are known to be
+/// \b readonly.  This method is intended to be called only
+/// once, so all information should be written to the passed
+/// RangeList object.
+/// \param list is where readonly info will get put
+inline void LoadImage::getReadonly(RangeList& list) const {}
+
+/// \fn void LoadImage::adjustVma(long adjust)
+/// Most load image formats automatically encode information
+/// about the true loading address(es) for the data in the image.
+/// But if this is missing or incorrect, this routine can be
+/// used to make a global adjustment to the load address. Only
+/// one adjustment is made across \e all addresses in the image.
+/// The offset passed to this method is added to the stored
+/// or default value for any address queried in the image.
+/// This is most often used in a \e raw binary file format.  In
+/// this case, the entire executable file is intended to be
+/// read straight into RAM, as one contiguous chunk, in order to
+/// be executed.  In the absence of any other info, the first
+/// byte of the image file is loaded at offset 0. This method
+/// then would adjust the load address of the first byte.
+/// \param adjust is the offset amount to be added to default values
+
+/// \fn string LoadImage::getArchType(void) const
+/// The load image class is intended to be a generic front-end
+/// to the large variety of load formats in use.  This method
+/// should return a string that identifies the particular
+/// architecture this particular image is intended to run on.
+/// It is currently the responsibility of any derived LoadImage
+/// class to establish a format for this string, but it should
+/// generally contain some indication of the operating system
+/// and the processor.
+/// \return the identifier string
+
+/// \fn void LoadImage::loadFill(uint1 *ptr,int4 size,const Address &addr)
+/// This is the \e core routine of a LoadImage.  Given a particular
+/// address range, this routine retrieves the exact byte values
+/// that are stored at that address when the executable is loaded
+/// into RAM.  The caller must supply a pre-allocated array
+/// of bytes where the returned bytes should be stored.  If the
+/// requested address range does not exist in the image, or
+/// otherwise can't be retrieved, this method throws an
+/// DataUnavailError exception.
+/// \param ptr points to where the resulting bytes will be stored
+/// \param size is the number of bytes to retrieve from the image
+/// \param addr is the starting address of the bytes to retrieve
+
+#endif
+
+// Converted declaration source: memstate_interface.cppm
+#ifndef __MEMSTATE_HH__
+#define __MEMSTATE_HH__
+
+/// \brief Memory storage/state for a single AddressSpace
+///
+/// Class for setting and getting memory values within a space
+/// The basic API is to get/set arrays of byte values via offset within the space.
+/// Helper functions getValue and setValue easily retrieve/store integers
+/// of various sizes from memory, using the endianness encoding specified by the space.
+/// Accesses through the public interface, are automatically broken down into
+/// \b word accesses, through the private insert/find methods, and \b page
+/// accesses through getPage/setPage.  So these are the virtual methods that need
+/// to be overridden in the derived classes.
+
+class MemoryBank {
+    friend class MemoryPageOverlay;
+    friend class MemoryHashOverlay;
+    int4 wordsize;    ///< Number of bytes in an aligned word access
+    int4 pagesize;    ///< Number of bytes in an aligned page access
+    AddrSpace* space; ///< The address space associated with this memory
+protected:
+    virtual void insert(uintb addr, uintb val) = 0; ///< Insert a word in memory bank at an aligned location
+    virtual uintb find(uintb addr) const = 0;       ///< Retrieve a word from memory bank at an aligned location
+    virtual void getPage(uintb addr, uint1* res, int4 skip,
+                         int4 size) const;                                    ///< Retrieve data from a memory \e page
+    virtual void setPage(uintb addr, const uint1* val, int4 skip, int4 size); ///< Write data into a memory page
+public:
+    MemoryBank(AddrSpace* spc, int4 ws, int4 ps); ///< Generic constructor for a memory bank
+    virtual ~MemoryBank(void) {}
+    int4 getWordSize(void) const;    ///< Get the number of bytes in a word for this memory bank
+    int4 getPageSize(void) const;    ///< Get the number of bytes in a page for this memory bank
+    AddrSpace* getSpace(void) const; ///< Get the address space associated with this memory bank
+
+    void setValue(uintb offset, int4 size, uintb val); ///< Set the value of a (small) range of bytes
+    uintb getValue(uintb offset, int4 size) const;     ///< Retrieve the value encoded in a (small) range of bytes
+    void setChunk(uintb offset, int4 size, const uint1* val); ///< Set values of an arbitrary sequence of bytes
+    void getChunk(uintb offset, int4 size, uint1* res) const; ///< Retrieve an arbitrary sequence of bytes
+    static uintb constructValue(const uint1* ptr, int4 size, bool bigendian);       ///< Decode bytes to value
+    static void deconstructValue(uint1* ptr, uintb val, int4 size, bool bigendian); ///< Encode value to bytes
+};
+
+/// A MemoryBank is instantiated with a \e natural word size. Requests for arbitrary byte ranges
+/// may be broken down into units of this size.
+/// \return the number of bytes in a \e word.
+inline int4 MemoryBank::getWordSize(void) const
+
+{
+    return wordsize;
+}
+
+/// A MemoryBank is instantiated with a \e natural page size. Requests for large chunks of data
+/// may be broken down into units of this size.
+/// \return the number of bytes in a \e page.
+inline int4 MemoryBank::getPageSize(void) const
+
+{
+    return pagesize;
+}
+
+/// A MemoryBank is a contiguous sequence of bytes associated with a particular address space.
+/// \return the AddressSpace associated with this bank.
+inline AddrSpace* MemoryBank::getSpace(void) const
+
+{
+    return space;
+}
+
+/// \brief A kind of MemoryBank which retrieves its data from an underlying LoadImage
+///
+/// Any bytes requested on the bank which lie in the LoadImage are retrieved from
+/// the LoadImage.  Other addresses in the space are filled in with zero.
+/// This bank cannot be written to.
+class MemoryImage : public MemoryBank {
+    LoadImage* loader; ///< The underlying LoadImage
+protected:
+    virtual void insert(uintb addr, uintb val) {
+        throw LowlevelError("Writing to read-only MemoryBank");
+    } ///< Exception is thrown for write attempts
+    virtual uintb find(uintb addr) const;                                     ///< Overridden find method
+    virtual void getPage(uintb addr, uint1* res, int4 skip, int4 size) const; ///< Overridded getPage method
+public:
+    MemoryImage(AddrSpace* spc, int4 ws, int4 ps, LoadImage* ld); ///< Constructor for a loadimage memorybank
+};
+
+/// \brief Memory bank that overlays some other memory bank, using a "copy on write" behavior.
+///
+/// Pages are copied from the underlying object only when there is
+/// a write. The underlying access routines are overridden to make optimal use
+/// of this page implementation.  The underlying memory bank can be a \b null pointer
+/// in which case, this memory bank behaves as if it were initially filled with zeros.
+class MemoryPageOverlay : public MemoryBank {
+    MemoryBank* underlie;    ///< Underlying memory object
+    map<uintb, uint1*> page; ///< Overlayed pages
+protected:
+    virtual void insert(uintb addr, uintb val);                               ///< Overridden aligned word insert
+    virtual uintb find(uintb addr) const;                                     ///< Overridden aligned word find
+    virtual void getPage(uintb addr, uint1* res, int4 skip, int4 size) const; ///< Overridden getPage
+    virtual void setPage(uintb addr, const uint1* val, int4 skip, int4 size); ///< Overridden setPage
+public:
+    MemoryPageOverlay(AddrSpace* spc, int4 ws, int4 ps, MemoryBank* ul); ///< Constructor for page overlay
+    virtual ~MemoryPageOverlay(void);
+};
+
+/// \brief A memory bank that implements reads and writes using a hash table.
+///
+/// The initial state of the
+/// bank is taken from an \e underlying memory bank or is all zero, if this bank is initialized with
+/// a \b null pointer.  This implementation will not be very efficient for accessing entire pages.
+class MemoryHashOverlay : public MemoryBank {
+    MemoryBank* underlie;  ///< Underlying memory bank
+    int4 alignshift;       ///< How many LSBs are thrown away from address when doing hash table lookup
+    uintb collideskip;     ///< How many slots to skip after a hashtable collision
+    vector<uintb> address; ///< The hashtable addresses
+    vector<uintb> value;   ///< The hashtable values
+protected:
+    virtual void insert(uintb addr, uintb val); ///< Overridden aligned word insert
+    virtual uintb find(uintb addr) const;       ///< Overridden aligned word find
+public:
+    MemoryHashOverlay(AddrSpace* spc, int4 ws, int4 ps, int4 hashsize,
+                      MemoryBank* ul); ///< Constructor for hash overlay
+};
+
+class Translate; // Forward declaration
+
+/// \brief All storage/state for a pcode machine
+///
+/// Every piece of information in a pcode machine is representable as a triple
+/// (AddrSpace,offset,size).  This class allows getting and setting
+/// of all state information of this form.
+class MemoryState {
+protected:
+    Translate* trans;             ///< Architecture information about memory spaces
+    vector<MemoryBank*> memspace; ///< Memory banks associated with each address space
+public:
+    MemoryState(Translate* t); ///< A constructor for MemoryState
+    ~MemoryState(void) {}
+    Translate* getTranslate(void) const;             ///< Get the Translate object
+    void setMemoryBank(MemoryBank* bank);            ///< Map a memory bank into the state
+    MemoryBank* getMemoryBank(AddrSpace* spc) const; ///< Get a memory bank associated with a particular space
+    void setValue(AddrSpace* spc, uintb off, int4 size, uintb cval); ///< Set a value on the memory state
+    uintb getValue(AddrSpace* spc, uintb off, int4 size) const;      ///< Retrieve a memory value from the memory state
+    void setValue(const string& nm, uintb cval);      ///< Set a value on a named register in the memory state
+    uintb getValue(const string& nm) const;           ///< Retrieve a value from a named register in the memory state
+    void setValue(const VarnodeData* vn, uintb cval); ///< Set value on a given \b varnode
+    uintb getValue(const VarnodeData* vn) const;      ///< Get a value from a \b varnode
+    void getChunk(uint1* res, AddrSpace* spc, uintb off,
+                  int4 size) const; ///< Get a chunk of data from memory state
+    void setChunk(const uint1* val, AddrSpace* spc, uintb off,
+                  int4 size); ///< Set a chunk of data from memory state
+};
+
+/// The MemoryState needs a Translate object in order to be able to convert register names
+/// into varnodes
+/// \param t is the translator
+inline MemoryState::MemoryState(Translate* t)
+
+{
+    trans = t;
+}
+
+/// Retrieve the actual pcode translator being used by this machine state
+/// \return a pointer to the Translate object
+inline Translate* MemoryState::getTranslate(void) const
+
+{
+    return trans;
+}
+
+/// A convenience method for setting a value directly on a varnode rather than
+/// breaking out the components
+/// \param vn is a pointer to the varnode to be written
+/// \param cval is the value to write into the varnode
+inline void MemoryState::setValue(const VarnodeData* vn, uintb cval)
+
+{
+    setValue(vn->space, vn->offset, vn->size, cval);
+}
+
+/// A convenience method for reading a value directly from a varnode rather
+/// than querying for the offset and space
+/// \param vn is a pointer to the varnode to be read
+/// \return the value read from the varnode
+inline uintb MemoryState::getValue(const VarnodeData* vn) const
+
+{
+    return getValue(vn->space, vn->offset, vn->size);
+}
+
+#endif
+
+} // namespace ghidra
+
+namespace ghidra {
+// Implementation bodies co-located from: loadimage.cppm
+
+// Port provenance: mechanically copied from Ghidra/Features/Decompiler/src/decompile/cpp/loadimage.cc.
+// The implementation is preserved from the original native decompiler source.
+/* ###
+ * IP: GHIDRA
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/// This is a convenience method wrapped around the core
+/// loadFill() routine.  It automatically allocates an array
+/// of the desired size, and then fills it with load image data.
+/// If the array cannot be allocated, an exception is thrown.
+/// The caller assumes the responsibility of freeing the
+/// array after it has been used.
+/// \param size is the number of bytes to read from the image
+/// \param addr is the address of the first byte being read
+/// \return a pointer to the desired bytes
+uint1* LoadImage::load(int4 size, const Address& addr)
+
+{
+    uint1* buf = new uint1[size];
+    loadFill(buf, size, addr);
+    return buf;
+}
+
+// Implementation bodies co-located from: memstate.cppm
 
 // Port provenance: mechanically copied from Ghidra/Features/Decompiler/src/decompile/cpp/memstate.cc.
 // The implementation is preserved from the original native decompiler source.
@@ -18,8 +440,6 @@ import std;
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
-namespace ghidra {
 
 /// This is a static convenience routine for decoding a value from a sequence of bytes depending
 /// on the desired endianness
@@ -117,7 +537,7 @@ void MemoryBank::getPage(uintb addr, uint1* res, int4 skip, int4 size) const
         }
         if (startalign + wordsize > endaddr)
             sz -= (startalign + wordsize - endaddr);
-        memcpy(res, ptr, sz);
+        std::memcpy(res, ptr, sz);
         res += sz;
         startalign += wordsize;
     } while (startalign != endalign);
@@ -159,7 +579,7 @@ void MemoryBank::setPage(uintb addr, const uint1* val, int4 skip, int4 size)
             sz -= (startalign + wordsize - endaddr);
         if (sz != wordsize) {
             curval = find(startalign); // Part of word is copied from underlying
-            memcpy(ptr, val, sz);      // Rest is taken from -val-
+            std::memcpy(ptr, val, sz); // Rest is taken from -val-
         } else
             curval = *((const uintb*)val); // -val- supplies entire word
         if (bswap)
@@ -479,7 +899,7 @@ void MemoryPageOverlay::getPage(uintb addr, uint1* res, int4 skip, int4 size) co
         return;
     }
     const uint1* pageptr = (*iter).second;
-    memcpy(res, pageptr + skip, size);
+    std::memcpy(res, pageptr + skip, size);
 }
 
 /// First, a cached version of the desired page is searched for via its address. If it doesn't
@@ -509,7 +929,7 @@ void MemoryPageOverlay::setPage(uintb addr, const uint1* val, int4 skip, int4 si
     } else
         pageptr = (*iter).second;
 
-    memcpy(pageptr + skip, val, size);
+    std::memcpy(pageptr + skip, val, size);
 }
 
 /// A page overlay memory bank needs all the parameters for a generic memory bank
@@ -720,4 +1140,4 @@ void MemoryState::setChunk(const uint1* val, AddrSpace* spc, uintb off, int4 siz
     mspace->setChunk(off, size, val);
 }
 
-} // End namespace ghidra
+} // namespace ghidra

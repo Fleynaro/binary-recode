@@ -116,3 +116,167 @@
 
 - [ ] Native type/storage conversion rules for structured signatures and variables are not specified.
 - [ ] CFG-complete range construction must be verified against adjacent-function and indirect-branch cases.
+
+## Review: Decompiler Module Partition Refactor
+
+### Scope Confirmation
+
+- [x] Reviewed the complete working-tree diff from base commit `11c929a9e1d676e9747a948f5771fc5a593da6df` on branch `re/refactor-decompiler-20260923`, including staged, unstaged, added, moved, and deleted files.
+- [x] Scope is limited to the decompiler module split, implementation co-location, the CPool regression test, CMake source ownership, and synchronized migration/port documentation.
+- [x] The pre-existing provider integration findings above are a separate historical review scope; they were not changed or represented as findings of this refactor review.
+- [x] **Date:** 2026-09-23.
+- [x] **Reviewer:** Kilo Code (self-review after implementation).
+- [x] **Assumptions:** Preserve the public `recode.decompiler` facade, observable p-code/decompiler behavior, and existing service API. The module graph must remain acyclic, with sibling `BlockSwitch` kept private to consumers that need its complete definition.
+- [x] **Areas not inspected:** The paired frontend worktree was not modified or reviewed; original Ghidra source files were not re-audited because this task changed ownership/layout rather than port semantics.
+
+### Source Inspection
+
+- [x] Inspected [`CMakeLists.txt`](CMakeLists.txt), the 30-line [`ghidra_decompiler.cppm`](src/ghidra_decompiler.cppm) facade, all twelve interface partitions under [`src/`](src/), the remaining private implementation units, and the final source-placement audit.
+- [x] Confirmed 65 converted header groups have explicit owners; 37 cycle-free implementation units are co-located and thirteen additional low-dependency methods are in-class.
+- [x] Confirmed class/member splits left private have source references and dependency-cycle explanations in [`DECOMPILER_MODULE_REFACTOR.md`](DECOMPILER_MODULE_REFACTOR.md) and [`decompiler-partition-definition-research.md`](../../tasks/2026-09-23_14-21-22_decompiler-partition-definition-research.md).
+
+### Test Inspection
+
+- [x] Inspected decompiler test registration and coverage in [`tests/CMakeLists.txt`](tests/CMakeLists.txt), [`tests/native_type_tests.cppm`](tests/native_type_tests.cppm), and [`tests/native_circlerange_tests.cppm`](tests/native_circlerange_tests.cppm).
+- [x] The new `NativeType.ConstantPoolXmlRoundTrip` case verifies CPool reference/tag/token/type restoration, default fields, and duplicate-reference rejection.
+- [x] The source audit records remaining direct-test gaps for ValueSetSolver, TypeCode prototype decoding, switch printing/structuring, and universal action registration.
+
+### Validation
+
+- [x] `build.bat decompiler`: final run passed 7/7 tests.
+- [x] `build.bat all`: final run passed 56/56 CTest entries; wrapper duration 280.428 seconds, CTest duration 207.31 seconds.
+- [x] `format.bat decompiler`: passed after the final C++ edits.
+- [x] `tidy.bat decompiler --check`: exited 0; clang-tidy skipped all 128 module consumers because the MSVC `.ifc` files are not supported by the wrapper's scanner, so no clang-tidy diagnostics are claimed.
+- [x] `git diff HEAD --check`: passed after correcting a trailing-whitespace line in a disabled example.
+
+### Critical
+
+- [x] No findings.
+
+### High
+
+- [x] No findings.
+
+### Medium
+
+- [x] No findings.
+
+### Low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No findings were identified in the reviewed refactor diff; no remediation IDs are open for this review.
+
+### Verified Strengths
+
+- [x] The primary facade is reduced from 30,699 lines to 30 lines while every converted source group is owned by an exported partition.
+- [x] The CMake module scanner/build resolves the twelve-partition graph without cycles; sibling module imports are kept out of the primary interface.
+- [x] CPool serialization and deterministic default state are covered by a focused round-trip test, and all project integration tests pass.
+- [x] Remaining cross-file methods are documented against their concrete source owners/import constraints instead of silently treated as complete.
+
+### Reviewed Areas With No Findings
+
+- [x] CMake public/private module source-set ownership and the primary facade re-exports.
+- [x] P-code, address, XML/marshal, datatypes/CPool, symbol/dataflow, ABI, analysis, runtime/CFG, printing, and action/rule partitions.
+- [x] XML output path and decompiler public contracts through focused and integration tests.
+- [x] README/port/module-refactor documentation links and generated-code removal; no machine-local absolute paths were found in reviewed module documentation.
+
+### Unresolved Questions
+
+- [x] No unresolved implementation decision blocks the refactor. Direct regression cases listed above remain desirable follow-up coverage, not confirmed defects.
+
+### Residual Risks
+
+- [x] 1,853 regex-classified cross-file method candidates remain across 26 private units after the five final in-class moves; their dependency evidence is documented. The matcher is a lower bound and six frontend matches are unresolved outside this native source scope.
+- [x] Clang-tidy did not analyze module bodies because the wrapper skipped MSVC `.ifc` consumers; validation therefore rests on focused/full builds, tests, and source/import inspection.
+- [x] Cycle-constrained algorithm exceptions are not presented as equivalent inline ports; their behavior remains covered by the full existing test suite, with the noted direct-test gaps.
+
+### Final Follow-Up Decision
+
+- [x] No critical/high/medium/low findings require remediation for this refactor diff. The earlier provider review findings remain separate and have not been fixed or re-reviewed here.
+
+## Review: Final Module Refactor Audit
+
+### Scope Confirmation
+
+- [x] Reviewed the complete module-refactor diff against base `11c929a9e1d676e9747a948f5771fc5a593da6df` on branch `re/refactor-decompiler-20260923`, including staged, unstaged, added, and deleted files.
+- [x] Scope includes the primary facade, twelve interface partitions, CMake module/source ownership, cycle-safe implementation co-location, CPool test, C++ module documentation, migration ledger, and execution reports.
+- [x] **Date:** 2026-09-23.
+- [x] **Reviewer:** Kilo Code, independent final self-review.
+- [x] **Assumptions:** Existing engine/provider API, calling conventions, p-code behavior, and output contracts are compatibility requirements. Private implementation separation is acceptable only when the audit documents a real module dependency.
+- [x] **Areas not inspected:** The paired frontend worktree was untouched; the original Ghidra sources were not re-opened because the code change is a responsibility/module reorganization rather than a new port.
+
+### Source Inspection
+
+- [x] Inspected the final [`ghidra_decompiler.cppm`](src/ghidra_decompiler.cppm), CMake module graph, all twelve exported partitions, remaining private implementation units, and the current source-owner scan.
+- [x] Confirmed all 65 converted declaration groups have mapped owners, the facade is 30 lines with no class/member definitions, and 37 safe implementation units have been co-located.
+- [x] Confirmed the final import graph builds without cycles; `BlockSwitch` stays a named sibling and is not imported by the primary/runtime interface.
+- [x] Confirmed five additional safe helpers (including `Scope::restrictScope`, `TypeFactory::setPrototype`, `ActionDatabase::buildDefaultGroups`, and generic PrintC naming) plus the earlier safe method set are now defined in their class bodies.
+
+### Test Inspection
+
+- [x] Inspected service CMake registration and the existing native type, marshal, CircleRange, function-prototype, parameter-store, architecture, provider-contract, and decompiler integration tests.
+- [x] Verified `NativeType.ConstantPoolXmlRoundTrip` covers CPool reference/tag/token/type restoration, deterministic defaults, and duplicate rejection.
+- [x] Existing tests exercise the full public consumer graph and cross-service runtime pipeline.
+
+### Validation
+
+- [x] Clean focused build: `build.bat decompiler --clean`, 7/7 CTest entries passed.
+- [x] Final focused run: `build.bat decompiler`, 7/7 passed; 8.748 seconds total, CTest 3.18 seconds.
+- [x] Final integration: `build.bat all`, 56/56 passed; 280.428 seconds total, CTest 207.31 seconds.
+- [x] `format.bat decompiler` passed after the final C++ edits.
+- [x] `tidy.bat decompiler --check` returned exit code 0, but skipped all 128 C++ module consumers because MSVC `.ifc` files are unsupported by its scanner; no clang-tidy diagnostics are claimed.
+- [x] `git diff HEAD --check` passed after removal of formatter-retained trailing whitespace in a disabled example.
+
+### Critical
+
+- [x] No findings.
+
+### High
+
+- [x] No findings.
+
+### Medium
+
+- [x] No findings.
+
+### Low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No findings were identified in this refactor review scope; there are no critical/high/medium/low remediation IDs for this diff.
+
+### Verified Strengths
+
+- [x] The 30,699-line aggregate was reduced to a 30-line facade while preserving the primary module API through twelve partitions.
+- [x] P-code, datatypes, CPool, ABI, dataflow, block/runtime, printing, and action groups compile under the repository module graph.
+- [x] Thirty-seven private implementation units were co-located where dependencies permit; thirteen additional small methods were inlined.
+- [x] Every existing integration test passes, and a direct CPool serialization regression covers the only newly corrected default state.
+- [x] Dependency-constrained methods are listed by owner and cycle evidence in [`DECOMPILER_MODULE_REFACTOR.md`](DECOMPILER_MODULE_REFACTOR.md) and [`decompiler-partition-definition-research.md`](../../tasks/2026-09-23_14-21-22_decompiler-partition-definition-research.md).
+
+### Reviewed Areas With No Findings
+
+- [x] Public facade exports and CMake module dependencies.
+- [x] CPool identifier values, serialization ordering, record ownership, and duplicate-reference behavior.
+- [x] Rule/action, runtime/Funcdata/Architecture/CFG, p-code/memory, XML, range/value, and printer implementation relocation.
+- [x] README/port/plan references; no stale removed-partition links or machine-local paths remain in the decompiler module docs.
+- [x] No duplicate/dead implementation definitions were found for the co-located source units in the final CMake target graph.
+
+### Unresolved Questions
+
+- [x] The regex placement audit leaves six ambiguous frontend constructor/method matches outside this native module scope; they were reported as unresolved rather than attributed speculatively.
+- [x] The source audit does not AST-prove every overload/body relation; it is documented as a lower-bound signature scan.
+
+### Residual Risks
+
+- [x] 1,853 cross-file method candidates remain across 26 private units after the five safe inline moves, with module-cycle dependencies documented. Direct tests remain absent for ValueSetSolver, TypeCode prototype decoding, switch printing/structuring, and universal action registration.
+- [x] The tidy wrapper skipped all module consumer translation units, so static-analysis coverage for module bodies is incomplete; clean/incremental MSVC builds and the 56-test suite pass.
+- [x] The pre-existing provider review still has an open `MEDIUM-001`, and the test-directory review retains `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001`; neither belongs to this module-refactor diff, and no remediation was started.
+
+### Final Follow-Up Decision
+
+- [x] No refactor-scope findings require code remediation. Broader solver, TypeCode, switch, and universal-action tests remain useful follow-up coverage.

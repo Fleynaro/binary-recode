@@ -2,6 +2,18 @@ find_package(pugixml CONFIG REQUIRED)
 
 set(RECODE_DECOMPILER_INTERFACE_MODULE
     src/ghidra_decompiler.cppm
+    src/interface_foundation.cppm
+    src/interface_serialization.cppm
+    src/interface_address.cppm
+    src/interface_pcode.cppm
+    src/interface_memory.cppm
+    src/interface_datatypes.cppm
+    src/interface_rendering.cppm
+    src/interface_dataflow.cppm
+    src/interface_prototypes.cppm
+    src/interface_analysis.cppm
+    src/interface_runtime.cppm
+    src/interface_actions.cppm
     src/block_switch.cppm
     src/grammar.cppm
     src/graph.cppm
@@ -10,70 +22,32 @@ set(RECODE_DECOMPILER_INTERFACE_MODULE
 )
 
 set(RECODE_DECOMPILER_IMPLEMENTATION_MODULES
-    src/action.cppm
     src/address.cppm
-    src/architecture.cppm
-    src/bitfield.cppm
-    src/block.cppm
     src/blockaction.cppm
-    src/capability.cppm
     src/cast.cppm
     src/comment.cppm
-    src/condexe.cppm
-    src/constseq.cppm
-    src/coreaction.cppm
     src/cover.cppm
-    src/cpool.cppm
-    src/crc32.cppm
     src/database.cppm
-    src/double.cppm
     src/dynamic.cppm
     src/emulate.cppm
     src/emulateutil.cppm
-    src/expression.cppm
-    src/float.cppm
-    src/flow.cppm
     src/fspec.cppm
-    src/funcdata.cppm
-    src/funcdata_block.cppm
-    src/funcdata_op.cppm
-    src/funcdata_varnode.cppm
-    src/globalcontext.cppm
-    src/heritage.cppm
     src/jumptable.cppm
-    src/loadimage.cppm
     src/marshal.cppm
-    src/memstate.cppm
     src/merge.cppm
     src/modelrules.cppm
-    src/multiprecision.cppm
     src/op.cppm
-    src/opbehavior.cppm
-    src/opcodes.cppm
-    src/options.cppm
     src/override.cppm
-    src/pcodeinject.cppm
-    src/pcoderaw.cppm
-    src/prefersplit.cppm
     src/prettyprint.cppm
     src/printc.cppm
-    src/printjava.cppm
     src/printlanguage.cppm
     src/rangeutil.cppm
-    src/ruleaction.cppm
     src/space.cppm
-    src/stringmanage.cppm
-    src/subflow.cppm
-    src/transform.cppm
-    src/translate.cppm
     src/type.cppm
     src/typeop.cppm
     src/unionresolve.cppm
-    src/userop.cppm
-    src/variable.cppm
     src/varmap.cppm
     src/varnode.cppm
-    src/xml.cppm
 )
 
 add_library(recode_decompiler STATIC)

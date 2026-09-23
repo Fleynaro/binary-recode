@@ -290,14 +290,6 @@ void Symbol::setThisPointer(bool val)
         dispflags &= ~((uint4)is_this_ptr);
 }
 
-/// The name for a Symbol can be unspecified.  See ScopeInternal::buildUndefinedName
-/// \return \b true if the name of \b this is undefined
-bool Symbol::isNameUndefined(void) const
-
-{
-    return ((name.size() == 15) && (0 == name.compare(0, 7, "$$undef")));
-}
-
 /// Apply provider-owned local naming, typing, and optional stable identity after
 /// recovery has created the mapped symbol that will be attached to high
 /// variables by the printer. A non-zero provider id is persisted so later
@@ -1129,14 +1121,6 @@ const Scope* Scope::stackCodeLabel(const Scope* scope1, const Scope* scope2, con
         scope1 = scope1->getParent();
     }
     return (const Scope*)0;
-}
-
-/// Attach \b this to the given function, which makes \b this the local scope for the function
-/// \param f is the given function to attach to
-void Scope::restrictScope(Funcdata* f)
-
-{
-    fd = f;
 }
 
 /// \param spc is the address space of the range

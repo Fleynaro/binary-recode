@@ -2541,14 +2541,6 @@ int4 JumpTable::numIndicesByBlock(const FlowBlock* bl) const
     return range.second - range.first;
 }
 
-bool JumpTable::isOverride(void) const
-
-{
-    if (jmodel == (JumpModel*)0)
-        return false;
-    return jmodel->isOverride();
-}
-
 /// \brief Force manual override information on \b this jump-table.
 ///
 /// The model is switched over to JumpBasicOverride, which is initialized with an externally

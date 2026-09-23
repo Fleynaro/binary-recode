@@ -689,4 +689,36 @@ TEST(NativeType, EnumMatchingTwo) {
     ASSERT_FALSE(representation.complement);
 }
 
+/// Verifies constant-pool references, token/tag metadata, type references, and XML round-trip behavior.
+/// The fresh pool exercises the in-class record/container implementations while the test architecture
+/// supplies a real TypeFactory so serialized type references must resolve back to the same core type.
+TEST(NativeType, ConstantPoolXmlRoundTrip) {
+    TypeTestEnvironment environment;
+    ghidra::ConstantPoolInternal original;
+    const std::vector<ghidra::uintb> reference{0x1234, 0x5678};
+    ghidra::Datatype* type = base_type(environment.types(), 4, ghidra::TYPE_INT);
+    original.putRecord(reference, ghidra::CPoolRecord::pointer_method, "method_name", type);
+
+    std::ostringstream output;
+    ghidra::XmlEncode encoder(output);
+    original.encode(encoder);
+
+    std::istringstream input(output.str());
+    ghidra::XmlDecode decoder(&environment.architecture());
+    decoder.ingestStream(input);
+    ghidra::ConstantPoolInternal restored;
+    restored.decode(decoder, environment.types());
+
+    const ghidra::CPoolRecord* record = restored.getRecord(reference);
+    ASSERT_NE(record, nullptr);
+    EXPECT_EQ(record->getTag(), ghidra::CPoolRecord::pointer_method);
+    EXPECT_EQ(record->getToken(), "method_name");
+    EXPECT_EQ(record->getType(), type);
+    EXPECT_EQ(record->getValue(), 0U);
+    EXPECT_FALSE(record->isConstructor());
+    EXPECT_FALSE(record->isDestructor());
+    EXPECT_THROW(restored.putRecord(reference, ghidra::CPoolRecord::pointer_method, "duplicate", type),
+                 ghidra::LowlevelError);
+}
+
 } // namespace recode::decompiler::tests

@@ -4179,17 +4179,6 @@ Datatype* TypeFactory::setName(Datatype* ct, const string& n)
     return ct;
 }
 
-/// The display format for the data-type is changed based on the given format.  A value of
-/// zero clears any preexisting format.  Otherwise the value can be one of:
-/// 1=\b hex, 2=\b dec, 4=\b oct, 8=\b bin, 16=\b char
-/// \param ct is the given data-type to change
-/// \param format is the given format
-void TypeFactory::setDisplayFormat(Datatype* ct, uint4 format)
-
-{
-    ct->setDisplayFormat(format);
-}
-
 /// \brief Set fields on a TypeStruct
 ///
 /// Set fields on a structure data-type, establishing its size, alignment, and other properties.
@@ -4232,23 +4221,6 @@ void TypeFactory::setFields(const vector<TypeField>& fd, TypeUnion* ot, int4 new
     ot->flags &= ~(uint4)Datatype::type_incomplete;
     ot->flags |= (flags & (Datatype::variable_length | Datatype::type_incomplete));
     tree.insert(ot);
-}
-
-/// The given prototype is copied into the given code data-type
-/// This method should only be used on an incomplete TypeCode. It will mark the TypeCode as complete.
-/// \param fp is the given prototype to copy
-/// \param newCode is the given code data-type
-/// \param flags are additional flags to transfer into the code data-type
-void TypeFactory::setPrototype(const FuncProto* fp, TypeCode* newCode, uint4 flags)
-
-{
-    if (!newCode->isIncomplete())
-        throw LowlevelError("Can only set prototype on incomplete data-type");
-    tree.erase(newCode);
-    newCode->setPrototype(this, fp);
-    newCode->flags &= ~(uint4)Datatype::type_incomplete;
-    newCode->flags |= (flags & (Datatype::variable_length | Datatype::type_incomplete));
-    tree.insert(newCode);
 }
 
 /// \param nmap is the mapping from integer value to name string
