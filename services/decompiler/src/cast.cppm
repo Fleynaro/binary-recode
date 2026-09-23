@@ -23,9 +23,7 @@ namespace ghidra {
 
 /// Sets the TypeFactory used to produce data-types for the arithmeticOutputStandard() method
 /// \param t is the TypeFactory
-void CastStrategy::setTypeFactory(TypeFactory* t)
-
-{
+void CastStrategy::setTypeFactory(TypeFactory* t) {
     tlst = t;
     promoteSize = tlst->getSizeOfInt();
 }
@@ -38,9 +36,7 @@ void CastStrategy::setTypeFactory(TypeFactory* t)
 /// \param op is the PcodeOp taking the value as input
 /// \param slot is the input slot of the value
 /// \return \b true if the Varnode gets marked for printing
-bool CastStrategy::markExplicitUnsigned(PcodeOp* op, int4 slot) const
-
-{
+bool CastStrategy::markExplicitUnsigned(PcodeOp* op, int4 slot) const {
     TypeOp* opcode = op->getOpcode();
     if (!opcode->inheritsSign())
         return false;
@@ -86,9 +82,7 @@ bool CastStrategy::markExplicitUnsigned(PcodeOp* op, int4 slot) const
 /// \param op is the PcodeOp taking the value as input
 /// \param slot is the input slot of the value
 /// \return \b true if the Varnode gets marked for printing
-bool CastStrategy::markExplicitLongSize(PcodeOp* op, int4 slot) const
-
-{
+bool CastStrategy::markExplicitLongSize(PcodeOp* op, int4 slot) const {
     if (!op->getOpcode()->isShiftOp())
         return false;
     if (slot != 0)
@@ -119,9 +113,7 @@ bool CastStrategy::markExplicitLongSize(PcodeOp* op, int4 slot) const
     return true;
 }
 
-bool CastStrategyC::checkIntPromotionForCompare(const PcodeOp* op, int4 slot) const
-
-{
+bool CastStrategyC::checkIntPromotionForCompare(const PcodeOp* op, int4 slot) const {
     const Varnode* vn = op->getIn(slot);
     int4 exttype1 = intPromotionType(vn);
     if (exttype1 == NO_PROMOTION)
@@ -140,9 +132,7 @@ bool CastStrategyC::checkIntPromotionForCompare(const PcodeOp* op, int4 slot) co
     return true;
 }
 
-bool CastStrategyC::checkIntPromotionForExtension(const PcodeOp* op) const
-
-{
+bool CastStrategyC::checkIntPromotionForExtension(const PcodeOp* op) const {
     const Varnode* vn = op->getIn(0);
     int4 exttype = intPromotionType(vn);
     if (exttype == NO_PROMOTION)
@@ -158,9 +148,7 @@ bool CastStrategyC::checkIntPromotionForExtension(const PcodeOp* op) const
     return true; // Otherwise we need a cast before we extend
 }
 
-int4 CastStrategyC::localExtensionType(const Varnode* vn, const PcodeOp* op) const
-
-{
+int4 CastStrategyC::localExtensionType(const Varnode* vn, const PcodeOp* op) const {
     type_metatype meta = vn->getHighTypeReadFacing(op)->getMetatype();
     int4 natural;
     if (meta == TYPE_UINT || meta == TYPE_BOOL || meta == TYPE_UNKNOWN || meta == TYPE_PARTIALSTRUCT ||
@@ -196,9 +184,7 @@ int4 CastStrategyC::localExtensionType(const Varnode* vn, const PcodeOp* op) con
     return UNKNOWN_PROMOTION;
 }
 
-int4 CastStrategyC::intPromotionType(const Varnode* vn) const
-
-{
+int4 CastStrategyC::intPromotionType(const Varnode* vn) const {
     int4 val;
     if (vn->getSize() >= promoteSize)
         return NO_PROMOTION;
@@ -268,9 +254,7 @@ int4 CastStrategyC::intPromotionType(const Varnode* vn) const
     return UNKNOWN_PROMOTION;
 }
 
-bool CastStrategyC::isExtensionCastImplied(const PcodeOp* op, const PcodeOp* readOp) const
-
-{
+bool CastStrategyC::isExtensionCastImplied(const PcodeOp* op, const PcodeOp* readOp) const {
     const Varnode* outVn = op->getOut();
     if (outVn->isExplicit()) {
 
@@ -411,9 +395,7 @@ Datatype* CastStrategyC::castStandard(Datatype* reqtype, Datatype* curtype, bool
     return reqtype;
 }
 
-Datatype* CastStrategyC::arithmeticOutputStandard(const PcodeOp* op)
-
-{
+Datatype* CastStrategyC::arithmeticOutputStandard(const PcodeOp* op) {
     Datatype* res1 = op->getIn(0)->getHighTypeReadFacing(op);
     if (res1->getMetatype() == TYPE_BOOL) // Treat boolean as if it is cast to an integer
         res1 = tlst->getBase(res1->getSize(), TYPE_INT);
@@ -429,9 +411,7 @@ Datatype* CastStrategyC::arithmeticOutputStandard(const PcodeOp* op)
     return res1;
 }
 
-bool CastStrategyC::isSubpieceCast(Datatype* outtype, Datatype* intype, uint4 offset) const
-
-{
+bool CastStrategyC::isSubpieceCast(Datatype* outtype, Datatype* intype, uint4 offset) const {
     if (offset != 0)
         return false;
     type_metatype inmeta = intype->getMetatype();
@@ -453,18 +433,14 @@ bool CastStrategyC::isSubpieceCast(Datatype* outtype, Datatype* intype, uint4 of
     return true;
 }
 
-bool CastStrategyC::isSubpieceCastEndian(Datatype* outtype, Datatype* intype, uint4 offset, bool isbigend) const
-
-{
+bool CastStrategyC::isSubpieceCastEndian(Datatype* outtype, Datatype* intype, uint4 offset, bool isbigend) const {
     uint4 tmpoff = offset;
     if (isbigend)
         tmpoff = intype->getSize() - 1 - offset;
     return isSubpieceCast(outtype, intype, tmpoff);
 }
 
-bool CastStrategyC::isSextCast(Datatype* outtype, Datatype* intype) const
-
-{
+bool CastStrategyC::isSextCast(Datatype* outtype, Datatype* intype) const {
     type_metatype metaout = outtype->getMetatype();
     if (metaout != TYPE_UINT && metaout != TYPE_INT)
         return false;
@@ -476,9 +452,7 @@ bool CastStrategyC::isSextCast(Datatype* outtype, Datatype* intype) const
     return true;
 }
 
-bool CastStrategyC::isZextCast(Datatype* outtype, Datatype* intype) const
-
-{
+bool CastStrategyC::isZextCast(Datatype* outtype, Datatype* intype) const {
     type_metatype metaout = outtype->getMetatype();
     if (metaout != TYPE_UINT && metaout != TYPE_INT)
         return false;
@@ -491,9 +465,7 @@ bool CastStrategyC::isZextCast(Datatype* outtype, Datatype* intype) const
 }
 
 Datatype* CastStrategyJava::castStandard(Datatype* reqtype, Datatype* curtype, bool care_uint_int,
-                                         bool care_ptr_uint) const
-
-{
+                                         bool care_ptr_uint) const {
     if (curtype == reqtype)
         return (Datatype*)0; // Types are equal, no cast required
     Datatype* reqbase = reqtype;
@@ -552,9 +524,7 @@ Datatype* CastStrategyJava::castStandard(Datatype* reqtype, Datatype* curtype, b
     return reqtype;
 }
 
-bool CastStrategyJava::isZextCast(Datatype* outtype, Datatype* intype) const
-
-{
+bool CastStrategyJava::isZextCast(Datatype* outtype, Datatype* intype) const {
     type_metatype outmeta = outtype->getMetatype();
     if ((outmeta != TYPE_INT) && (outmeta != TYPE_UINT) && (outmeta != TYPE_BOOL))
         return false;

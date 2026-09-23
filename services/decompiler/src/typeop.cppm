@@ -113,9 +113,7 @@ void TypeOp::registerInstructions(vector<TypeOp*>& inst, TypeFactory* tlst, cons
 /// depending on the specific language.
 /// \param inst is the array of TypeOp information objects
 /// \param val is set to \b true for Java operators, \b false for C operators
-void TypeOp::selectJavaOperators(vector<TypeOp*>& inst, bool val)
-
-{
+void TypeOp::selectJavaOperators(vector<TypeOp*>& inst, bool val) {
     if (val) {
         inst[CPUI_INT_ZEXT]->setMetatypeIn(TYPE_UNKNOWN);
         inst[CPUI_INT_ZEXT]->setMetatypeOut(TYPE_INT);
@@ -151,9 +149,7 @@ void TypeOp::selectJavaOperators(vector<TypeOp*>& inst, bool val)
 /// Otherwise CPUI_MAX is returned.
 /// \param op is the given PcodeOp to test
 /// \return the floating-point operation the PcodeOp is equivalent to, or CPUI_MAX
-OpCode TypeOp::floatSignManipulation(PcodeOp* op)
-
-{
+OpCode TypeOp::floatSignManipulation(PcodeOp* op) {
     OpCode opc = op->code();
     if (opc == CPUI_INT_AND) {
         Varnode* cvn = op->getIn(1);
@@ -183,9 +179,7 @@ OpCode TypeOp::floatSignManipulation(PcodeOp* op)
 /// \param sz is the size of the pointer
 /// \param wordsz is the wordsize associated with the pointer
 /// \return the TypePointer object
-Datatype* TypeOp::propagateToPointer(TypeFactory* t, Datatype* dt, int4 sz, int4 wordsz)
-
-{
+Datatype* TypeOp::propagateToPointer(TypeFactory* t, Datatype* dt, int4 sz, int4 wordsz) {
     type_metatype meta = dt->getMetatype();
     if (meta == TYPE_PTR) {
         // Make sure that at least we return a pointer to something the size of -pt-
@@ -202,9 +196,7 @@ Datatype* TypeOp::propagateToPointer(TypeFactory* t, Datatype* dt, int4 sz, int4
 /// \param dt is the pointer data-type
 /// \param sz is the size of the dereferenced pointer
 /// \return the dereferenced data-type
-Datatype* TypeOp::propagateFromPointer(TypeFactory* t, Datatype* dt, int4 sz)
-
-{
+Datatype* TypeOp::propagateFromPointer(TypeFactory* t, Datatype* dt, int4 sz) {
     if (dt->getMetatype() != TYPE_PTR)
         return (Datatype*)0;
     Datatype* ptrto = ((TypePointer*)dt)->getPtrTo();
@@ -228,9 +220,7 @@ Datatype* TypeOp::propagateFromPointer(TypeFactory* t, Datatype* dt, int4 sz)
 /// \param t is the TypeFactory used to construct data-types
 /// \param opc is the op-code value the new object will represent
 /// \param n is the display name that will represent the op-code
-TypeOp::TypeOp(TypeFactory* t, OpCode opc, const string& n)
-
-{
+TypeOp::TypeOp(TypeFactory* t, OpCode opc, const string& n) {
     tlst = t;
     opcode = opc;
     name = n;
@@ -239,17 +229,13 @@ TypeOp::TypeOp(TypeFactory* t, OpCode opc, const string& n)
     behave = (OpBehavior*)0;
 }
 
-TypeOp::~TypeOp(void)
-
-{
+TypeOp::~TypeOp(void) {
     if (behave != (OpBehavior*)0)
         delete behave;
 }
 
 /// \return \b true if the ordering of the inputs does not affect the output
-bool TypeOp::isCommutative(void) const
-
-{
+bool TypeOp::isCommutative(void) const {
     return ((opflags & PcodeOp::commutative) != 0);
 }
 
@@ -277,9 +263,7 @@ Datatype* TypeOp::getInputLocal(const PcodeOp* op, int4 slot) const
 /// \param op is the specific PcodeOp
 /// \param castStrategy is the current casting strategy
 /// \return the data-type
-Datatype* TypeOp::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOp::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return op->outputTypeLocal();
 }
 
@@ -290,9 +274,7 @@ Datatype* TypeOp::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) 
 /// \param slot is the input to consider
 /// \param castStrategy is the current casting strategy
 /// \return the data-type
-Datatype* TypeOp::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOp::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     const Varnode* vn = op->getIn(slot);
     if (vn->isAnnotation())
         return (Datatype*)0;
@@ -318,21 +300,15 @@ Datatype* TypeOp::propagateType(Datatype* alttype, PcodeOp* op, Varnode* invn, V
     return (Datatype*)0; // Don't propagate by default
 }
 
-Datatype* TypeOpBinary::getOutputLocal(const PcodeOp* op) const
-
-{
+Datatype* TypeOpBinary::getOutputLocal(const PcodeOp* op) const {
     return tlst->getBase(op->getOut()->getSize(), metaout);
 }
 
-Datatype* TypeOpBinary::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpBinary::getInputLocal(const PcodeOp* op, int4 slot) const {
     return tlst->getBase(op->getIn(slot)->getSize(), metain);
 }
 
-void TypeOpBinary::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpBinary::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -340,41 +316,29 @@ void TypeOpBinary::printRaw(ostream& s, const PcodeOp* op)
     Varnode::printRaw(s, op->getIn(1));
 }
 
-Datatype* TypeOpUnary::getOutputLocal(const PcodeOp* op) const
-
-{
+Datatype* TypeOpUnary::getOutputLocal(const PcodeOp* op) const {
     return tlst->getBase(op->getOut()->getSize(), metaout);
 }
 
-Datatype* TypeOpUnary::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpUnary::getInputLocal(const PcodeOp* op, int4 slot) const {
     return tlst->getBase(op->getIn(slot)->getSize(), metain);
 }
 
-void TypeOpUnary::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpUnary::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = " << getOperatorName(op) << ' ';
     Varnode::printRaw(s, op->getIn(0));
 }
 
-Datatype* TypeOpFunc::getOutputLocal(const PcodeOp* op) const
-
-{
+Datatype* TypeOpFunc::getOutputLocal(const PcodeOp* op) const {
     return tlst->getBase(op->getOut()->getSize(), metaout);
 }
 
-Datatype* TypeOpFunc::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpFunc::getInputLocal(const PcodeOp* op, int4 slot) const {
     return tlst->getBase(op->getIn(slot)->getSize(), metain);
 }
 
-void TypeOpFunc::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpFunc::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = " << getOperatorName(op) << '(';
     Varnode::printRaw(s, op->getIn(0));
@@ -393,17 +357,13 @@ TypeOpCopy::TypeOpCopy(TypeFactory* t)
     behave = new OpBehaviorCopy();
 }
 
-Datatype* TypeOpCopy::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpCopy::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     Datatype* reqtype = op->getOut()->getHighTypeDefFacing(); // Require input to be same type as output
     Datatype* curtype = op->getIn(0)->getHighTypeReadFacing(op);
     return castStrategy->castStandard(reqtype, curtype, false, true);
 }
 
-Datatype* TypeOpCopy::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpCopy::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return op->getIn(0)->getHighTypeReadFacing(op);
 }
 
@@ -420,9 +380,7 @@ Datatype* TypeOpCopy::propagateType(Datatype* alttype, PcodeOp* op, Varnode* inv
     return newtype;
 }
 
-void TypeOpCopy::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpCopy::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -436,9 +394,7 @@ TypeOpLoad::TypeOpLoad(TypeFactory* t)
     behave = new OpBehavior(CPUI_LOAD, false, true); // Dummy behavior
 }
 
-Datatype* TypeOpLoad::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpLoad::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     if (slot != 1)
         return (Datatype*)0;
     Datatype* reqtype = op->getOut()->getHighTypeDefFacing(); // Cast load pointer to match output
@@ -471,9 +427,7 @@ Datatype* TypeOpLoad::getInputCast(const PcodeOp* op, int4 slot, const CastStrat
     return tlst->getTypePointer(invn->getSize(), reqtype, spc->getWordSize());
 }
 
-Datatype* TypeOpLoad::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpLoad::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     Datatype* ct = op->getIn(1)->getHighTypeReadFacing(op);
     if ((ct->getMetatype() == TYPE_PTR) && (((TypePointer*)ct)->getPtrTo()->getSize() == op->getOut()->getSize()))
         return ((TypePointer*)ct)->getPtrTo();
@@ -501,9 +455,7 @@ Datatype* TypeOpLoad::propagateType(Datatype* alttype, PcodeOp* op, Varnode* inv
     return newtype;
 }
 
-void TypeOpLoad::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpLoad::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = *(";
     AddrSpace* spc = op->getIn(0)->getSpaceFromConst();
@@ -520,9 +472,7 @@ TypeOpStore::TypeOpStore(TypeFactory* t)
     behave = new OpBehavior(CPUI_STORE, false, true); // Dummy behavior
 }
 
-Datatype* TypeOpStore::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpStore::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     if (slot == 0)
         return (Datatype*)0;
     if (op->doesSpecialPrinting())
@@ -574,9 +524,7 @@ Datatype* TypeOpStore::propagateType(Datatype* alttype, PcodeOp* op, Varnode* in
     return newtype;
 }
 
-void TypeOpStore::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpStore::printRaw(ostream& s, const PcodeOp* op) {
     s << "*(";
     AddrSpace* spc = op->getIn(0)->getSpaceFromConst();
     s << spc->getName() << ',';
@@ -593,9 +541,7 @@ TypeOpBranch::TypeOpBranch(TypeFactory* t)
     behave = new OpBehavior(CPUI_BRANCH, false, true); // Dummy behavior
 }
 
-void TypeOpBranch::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpBranch::printRaw(ostream& s, const PcodeOp* op) {
     s << name << ' ';
     const BlockBasic* parent = op->getParent();
     if (parent != (const BlockBasic*)0 && parent->sizeOut() == 1) {
@@ -612,9 +558,7 @@ TypeOpCbranch::TypeOpCbranch(TypeFactory* t)
     behave = new OpBehavior(CPUI_CBRANCH, false, true); // Dummy behavior
 }
 
-Datatype* TypeOpCbranch::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpCbranch::getInputLocal(const PcodeOp* op, int4 slot) const {
     Datatype* td;
 
     if (slot == 1)
@@ -624,9 +568,7 @@ Datatype* TypeOpCbranch::getInputLocal(const PcodeOp* op, int4 slot) const
     return tlst->getTypePointer(op->getIn(0)->getSize(), td, spc->getWordSize()); // First parameter is code pointer
 }
 
-void TypeOpCbranch::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpCbranch::printRaw(ostream& s, const PcodeOp* op) {
     s << name << ' ';
     const BlockBasic* parent = op->getParent();
     FlowBlock* falseOut = (FlowBlock*)0;
@@ -656,9 +598,7 @@ TypeOpBranchind::TypeOpBranchind(TypeFactory* t)
     behave = new OpBehavior(CPUI_BRANCHIND, false, true); // Dummy behavior
 }
 
-void TypeOpBranchind::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpBranchind::printRaw(ostream& s, const PcodeOp* op) {
     s << name << ' ';
     Varnode::printRaw(s, op->getIn(0));
 }
@@ -671,9 +611,7 @@ TypeOpCall::TypeOpCall(TypeFactory* t)
     behave = new OpBehavior(CPUI_CALL, false, true); // Dummy behavior
 }
 
-void TypeOpCall::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpCall::printRaw(ostream& s, const PcodeOp* op) {
     if (op->getOut() != (Varnode*)0) {
         Varnode::printRaw(s, op->getOut());
         s << " = ";
@@ -691,9 +629,7 @@ void TypeOpCall::printRaw(ostream& s, const PcodeOp* op)
     }
 }
 
-Datatype* TypeOpCall::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpCall::getInputLocal(const PcodeOp* op, int4 slot) const {
     const FuncCallSpecs* fc;
     const Varnode* vn;
     Datatype* ct;
@@ -724,9 +660,7 @@ Datatype* TypeOpCall::getInputLocal(const PcodeOp* op, int4 slot) const
     return TypeOp::getInputLocal(op, slot);
 }
 
-Datatype* TypeOpCall::getOutputLocal(const PcodeOp* op) const
-
-{
+Datatype* TypeOpCall::getOutputLocal(const PcodeOp* op) const {
     const FuncCallSpecs* fc;
     const Varnode* vn;
     Datatype* ct;
@@ -752,9 +686,7 @@ TypeOpCallind::TypeOpCallind(TypeFactory* t)
     behave = new OpBehavior(CPUI_CALLIND, false, true); // Dummy behavior
 }
 
-Datatype* TypeOpCallind::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpCallind::getInputLocal(const PcodeOp* op, int4 slot) const {
     Datatype* td;
     const FuncCallSpecs* fc;
     Datatype* ct;
@@ -782,9 +714,7 @@ Datatype* TypeOpCallind::getInputLocal(const PcodeOp* op, int4 slot) const
     return TypeOp::getInputLocal(op, slot);
 }
 
-Datatype* TypeOpCallind::getOutputLocal(const PcodeOp* op) const
-
-{
+Datatype* TypeOpCallind::getOutputLocal(const PcodeOp* op) const {
     const FuncCallSpecs* fc;
     Datatype* ct;
 
@@ -799,9 +729,7 @@ Datatype* TypeOpCallind::getOutputLocal(const PcodeOp* op) const
     return ct;
 }
 
-void TypeOpCallind::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpCallind::printRaw(ostream& s, const PcodeOp* op) {
     if (op->getOut() != (Varnode*)0) {
         Varnode::printRaw(s, op->getOut());
         s << " = ";
@@ -827,9 +755,7 @@ TypeOpCallother::TypeOpCallother(TypeFactory* t)
     behave = new OpBehavior(CPUI_CALLOTHER, false, true); // Dummy behavior
 }
 
-void TypeOpCallother::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpCallother::printRaw(ostream& s, const PcodeOp* op) {
     if (op->getOut() != (Varnode*)0) {
         Varnode::printRaw(s, op->getOut());
         s << " = ";
@@ -846,9 +772,7 @@ void TypeOpCallother::printRaw(ostream& s, const PcodeOp* op)
     }
 }
 
-string TypeOpCallother::getOperatorName(const PcodeOp* op) const
-
-{
+string TypeOpCallother::getOperatorName(const PcodeOp* op) const {
     const BlockBasic* bb = op->getParent();
     if (bb != (BlockBasic*)0) {
         Architecture* glb = bb->getFuncdata()->getArch();
@@ -864,9 +788,7 @@ string TypeOpCallother::getOperatorName(const PcodeOp* op) const
     return res.str();
 }
 
-Datatype* TypeOpCallother::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpCallother::getInputLocal(const PcodeOp* op, int4 slot) const {
     UserPcodeOp* userOp = tlst->getArch()->userops.getOp(op->getIn(0)->getOffset());
     Datatype* res = userOp->getInputLocal(op, slot);
     if (res != (Datatype*)0)
@@ -874,9 +796,7 @@ Datatype* TypeOpCallother::getInputLocal(const PcodeOp* op, int4 slot) const
     return TypeOp::getInputLocal(op, slot);
 }
 
-Datatype* TypeOpCallother::getOutputLocal(const PcodeOp* op) const
-
-{
+Datatype* TypeOpCallother::getOutputLocal(const PcodeOp* op) const {
     UserPcodeOp* userOp = tlst->getArch()->userops.getOp(op->getIn(0)->getOffset());
     Datatype* res = userOp->getOutputLocal(op);
     if (res != (Datatype*)0)
@@ -892,9 +812,7 @@ TypeOpReturn::TypeOpReturn(TypeFactory* t)
     behave = new OpBehavior(CPUI_RETURN, false, true); // Dummy behavior
 }
 
-void TypeOpReturn::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpReturn::printRaw(ostream& s, const PcodeOp* op) {
     s << name;
     if (op->numInput() >= 1) {
         s << '(';
@@ -911,9 +829,7 @@ void TypeOpReturn::printRaw(ostream& s, const PcodeOp* op)
     }
 }
 
-Datatype* TypeOpReturn::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpReturn::getInputLocal(const PcodeOp* op, int4 slot) const {
     const FuncProto* fp;
     Datatype* ct;
 
@@ -940,9 +856,7 @@ TypeOpEqual::TypeOpEqual(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_EQUAL, "==",
     behave = new OpBehaviorEqual();
 }
 
-Datatype* TypeOpEqual::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpEqual::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     Datatype* reqtype = op->getIn(0)->getHighTypeReadFacing(op); // Input arguments should be the same type
     Datatype* othertype = op->getIn(1)->getHighTypeReadFacing(op);
     if (0 > othertype->typeOrder(*reqtype))
@@ -999,9 +913,7 @@ TypeOpNotEqual::TypeOpNotEqual(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_NOTEQU
     behave = new OpBehaviorNotEqual();
 }
 
-Datatype* TypeOpNotEqual::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpNotEqual::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     Datatype* reqtype = op->getIn(0)->getHighTypeReadFacing(op); // Input arguments should be the same type
     Datatype* othertype = op->getIn(1)->getHighTypeReadFacing(op);
     if (0 > othertype->typeOrder(*reqtype))
@@ -1023,9 +935,7 @@ TypeOpIntSless::TypeOpIntSless(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_SLESS,
     behave = new OpBehaviorIntSless();
 }
 
-void TypeOpIntSless::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpIntSless::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1033,9 +943,7 @@ void TypeOpIntSless::printRaw(ostream& s, const PcodeOp* op)
     Varnode::printRaw(s, op->getIn(1));
 }
 
-Datatype* TypeOpIntSless::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntSless::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     Datatype* reqtype = op->inputTypeLocal(slot);
     if (castStrategy->checkIntPromotionForCompare(op, slot))
         return reqtype;
@@ -1059,9 +967,7 @@ TypeOpIntSlessEqual::TypeOpIntSlessEqual(TypeFactory* t)
     behave = new OpBehaviorIntSlessEqual();
 }
 
-void TypeOpIntSlessEqual::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpIntSlessEqual::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1069,9 +975,7 @@ void TypeOpIntSlessEqual::printRaw(ostream& s, const PcodeOp* op)
     Varnode::printRaw(s, op->getIn(1));
 }
 
-Datatype* TypeOpIntSlessEqual::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntSlessEqual::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     Datatype* reqtype = op->inputTypeLocal(slot);
     if (castStrategy->checkIntPromotionForCompare(op, slot))
         return reqtype;
@@ -1094,9 +998,7 @@ TypeOpIntLess::TypeOpIntLess(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_LESS, "<
     behave = new OpBehaviorIntLess();
 }
 
-Datatype* TypeOpIntLess::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntLess::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     Datatype* reqtype = op->inputTypeLocal(slot);
     if (castStrategy->checkIntPromotionForCompare(op, slot))
         return reqtype;
@@ -1116,9 +1018,7 @@ TypeOpIntLessEqual::TypeOpIntLessEqual(TypeFactory* t)
     behave = new OpBehaviorIntLessEqual();
 }
 
-Datatype* TypeOpIntLessEqual::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntLessEqual::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     Datatype* reqtype = op->inputTypeLocal(slot);
     if (castStrategy->checkIntPromotionForCompare(op, slot))
         return reqtype;
@@ -1136,18 +1036,14 @@ TypeOpIntZext::TypeOpIntZext(TypeFactory* t) : TypeOpFunc(t, CPUI_INT_ZEXT, "ZEX
     behave = new OpBehaviorIntZext();
 }
 
-string TypeOpIntZext::getOperatorName(const PcodeOp* op) const
-
-{
+string TypeOpIntZext::getOperatorName(const PcodeOp* op) const {
     ostringstream s;
 
     s << name << dec << op->getIn(0)->getSize() << op->getOut()->getSize();
     return s.str();
 }
 
-Datatype* TypeOpIntZext::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntZext::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     Datatype* reqtype = op->inputTypeLocal(slot);
     if (castStrategy->checkIntPromotionForExtension(op))
         return reqtype;
@@ -1160,18 +1056,14 @@ TypeOpIntSext::TypeOpIntSext(TypeFactory* t) : TypeOpFunc(t, CPUI_INT_SEXT, "SEX
     behave = new OpBehaviorIntSext();
 }
 
-string TypeOpIntSext::getOperatorName(const PcodeOp* op) const
-
-{
+string TypeOpIntSext::getOperatorName(const PcodeOp* op) const {
     ostringstream s;
 
     s << name << dec << op->getIn(0)->getSize() << op->getOut()->getSize();
     return s.str();
 }
 
-Datatype* TypeOpIntSext::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntSext::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     Datatype* reqtype = op->inputTypeLocal(slot);
     if (castStrategy->checkIntPromotionForExtension(op))
         return reqtype;
@@ -1185,9 +1077,7 @@ TypeOpIntAdd::TypeOpIntAdd(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_ADD, "+", 
     behave = new OpBehaviorIntAdd();
 }
 
-Datatype* TypeOpIntAdd::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntAdd::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return castStrategy->arithmeticOutputStandard(op); // Use arithmetic typing rules
 }
 
@@ -1223,9 +1113,7 @@ Datatype* TypeOpIntAdd::propagateType(Datatype* alttype, PcodeOp* op, Varnode* i
 /// \param op is the ADD operation
 /// \param inslot is the edge to propagate along
 /// \return the transformed Datatype or the original output Datatype
-Datatype* TypeOpIntAdd::propagateAddIn2Out(Datatype* alttype, TypeFactory* typegrp, PcodeOp* op, int4 inslot)
-
-{
+Datatype* TypeOpIntAdd::propagateAddIn2Out(Datatype* alttype, TypeFactory* typegrp, PcodeOp* op, int4 inslot) {
     TypePointer* pointer = (TypePointer*)alttype;
     uintb offset;
     int4 command = propagateAddPointer(offset, op, inslot, pointer->getPtrTo()->getAlignSize());
@@ -1278,9 +1166,7 @@ Datatype* TypeOpIntAdd::propagateAddIn2Out(Datatype* alttype, TypeFactory* typeg
 /// \param slot is the input edge being propagated
 /// \param sz is the size of the data-type being pointed to
 /// \return a command indicating how the op should be treated
-int4 TypeOpIntAdd::propagateAddPointer(uintb& off, PcodeOp* op, int4 slot, int4 sz)
-
-{
+int4 TypeOpIntAdd::propagateAddPointer(uintb& off, PcodeOp* op, int4 slot, int4 sz) {
     if (op->code() == CPUI_PTRADD) {
         if (slot != 0)
             return 2;
@@ -1336,9 +1222,7 @@ TypeOpIntSub::TypeOpIntSub(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_SUB, "-", 
     behave = new OpBehaviorIntSub();
 }
 
-Datatype* TypeOpIntSub::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntSub::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return castStrategy->arithmeticOutputStandard(op); // Use arithmetic typing rules
 }
 
@@ -1348,9 +1232,7 @@ TypeOpIntCarry::TypeOpIntCarry(TypeFactory* t) : TypeOpFunc(t, CPUI_INT_CARRY, "
     behave = new OpBehaviorIntCarry();
 }
 
-string TypeOpIntCarry::getOperatorName(const PcodeOp* op) const
-
-{
+string TypeOpIntCarry::getOperatorName(const PcodeOp* op) const {
     ostringstream s;
     s << name << dec << op->getIn(0)->getSize();
     return s.str();
@@ -1362,9 +1244,7 @@ TypeOpIntScarry::TypeOpIntScarry(TypeFactory* t) : TypeOpFunc(t, CPUI_INT_SCARRY
     behave = new OpBehaviorIntScarry();
 }
 
-string TypeOpIntScarry::getOperatorName(const PcodeOp* op) const
-
-{
+string TypeOpIntScarry::getOperatorName(const PcodeOp* op) const {
     ostringstream s;
     s << name << dec << op->getIn(0)->getSize();
     return s.str();
@@ -1376,9 +1256,7 @@ TypeOpIntSborrow::TypeOpIntSborrow(TypeFactory* t) : TypeOpFunc(t, CPUI_INT_SBOR
     behave = new OpBehaviorIntSborrow();
 }
 
-string TypeOpIntSborrow::getOperatorName(const PcodeOp* op) const
-
-{
+string TypeOpIntSborrow::getOperatorName(const PcodeOp* op) const {
     ostringstream s;
     s << name << dec << op->getIn(0)->getSize();
     return s.str();
@@ -1390,9 +1268,7 @@ TypeOpInt2Comp::TypeOpInt2Comp(TypeFactory* t) : TypeOpUnary(t, CPUI_INT_2COMP, 
     behave = new OpBehaviorInt2Comp();
 }
 
-Datatype* TypeOpInt2Comp::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpInt2Comp::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return castStrategy->arithmeticOutputStandard(op);
 }
 
@@ -1402,9 +1278,7 @@ TypeOpIntNegate::TypeOpIntNegate(TypeFactory* t) : TypeOpUnary(t, CPUI_INT_NEGAT
     behave = new OpBehaviorIntNegate();
 }
 
-Datatype* TypeOpIntNegate::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntNegate::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return castStrategy->arithmeticOutputStandard(op);
 }
 
@@ -1414,9 +1288,7 @@ TypeOpIntXor::TypeOpIntXor(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_XOR, "^", 
     behave = new OpBehaviorIntXor();
 }
 
-Datatype* TypeOpIntXor::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntXor::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return castStrategy->arithmeticOutputStandard(op);
 }
 
@@ -1443,9 +1315,7 @@ TypeOpIntAnd::TypeOpIntAnd(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_AND, "&", 
     behave = new OpBehaviorIntAnd();
 }
 
-Datatype* TypeOpIntAnd::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntAnd::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return castStrategy->arithmeticOutputStandard(op);
 }
 
@@ -1472,9 +1342,7 @@ TypeOpIntOr::TypeOpIntOr(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_OR, "|", TYP
     behave = new OpBehaviorIntOr();
 }
 
-Datatype* TypeOpIntOr::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntOr::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return castStrategy->arithmeticOutputStandard(op);
 }
 
@@ -1497,17 +1365,13 @@ TypeOpIntLeft::TypeOpIntLeft(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_LEFT, "<
     behave = new OpBehaviorIntLeft();
 }
 
-Datatype* TypeOpIntLeft::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpIntLeft::getInputLocal(const PcodeOp* op, int4 slot) const {
     if (slot == 1)
         return tlst->getBaseNoChar(op->getIn(1)->getSize(), TYPE_INT);
     return TypeOpBinary::getInputLocal(op, slot);
 }
 
-Datatype* TypeOpIntLeft::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntLeft::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     Datatype* res1 = op->getIn(0)->getHighTypeReadFacing(op);
     if (res1->getMetatype() == TYPE_BOOL)
         res1 = tlst->getBase(res1->getSize(), TYPE_INT);
@@ -1520,17 +1384,13 @@ TypeOpIntRight::TypeOpIntRight(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_RIGHT,
     behave = new OpBehaviorIntRight();
 }
 
-Datatype* TypeOpIntRight::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpIntRight::getInputLocal(const PcodeOp* op, int4 slot) const {
     if (slot == 1)
         return tlst->getBaseNoChar(op->getIn(1)->getSize(), TYPE_INT);
     return TypeOpBinary::getInputLocal(op, slot);
 }
 
-Datatype* TypeOpIntRight::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntRight::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     if (slot == 0) {
         const Varnode* vn = op->getIn(0);
         Datatype* reqtype = op->inputTypeLocal(slot);
@@ -1543,9 +1403,7 @@ Datatype* TypeOpIntRight::getInputCast(const PcodeOp* op, int4 slot, const CastS
     return TypeOpBinary::getInputCast(op, slot, castStrategy);
 }
 
-Datatype* TypeOpIntRight::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntRight::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     Datatype* res1 = op->getIn(0)->getHighTypeReadFacing(op);
     if (res1->getMetatype() == TYPE_BOOL)
         res1 = tlst->getBase(res1->getSize(), TYPE_INT);
@@ -1558,9 +1416,7 @@ TypeOpIntSright::TypeOpIntSright(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_SRIG
     behave = new OpBehaviorIntSright();
 }
 
-void TypeOpIntSright::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpIntSright::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1568,9 +1424,7 @@ void TypeOpIntSright::printRaw(ostream& s, const PcodeOp* op)
     Varnode::printRaw(s, op->getIn(1));
 }
 
-Datatype* TypeOpIntSright::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntSright::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     if (slot == 0) {
         const Varnode* vn = op->getIn(0);
         Datatype* reqtype = op->inputTypeLocal(slot);
@@ -1583,17 +1437,13 @@ Datatype* TypeOpIntSright::getInputCast(const PcodeOp* op, int4 slot, const Cast
     return TypeOpBinary::getInputCast(op, slot, castStrategy);
 }
 
-Datatype* TypeOpIntSright::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpIntSright::getInputLocal(const PcodeOp* op, int4 slot) const {
     if (slot == 1)
         return tlst->getBaseNoChar(op->getIn(1)->getSize(), TYPE_INT);
     return TypeOpBinary::getInputLocal(op, slot);
 }
 
-Datatype* TypeOpIntSright::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntSright::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     Datatype* res1 = op->getIn(0)->getHighTypeReadFacing(op);
     if (res1->getMetatype() == TYPE_BOOL)
         res1 = tlst->getBase(res1->getSize(), TYPE_INT);
@@ -1606,9 +1456,7 @@ TypeOpIntMult::TypeOpIntMult(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_MULT, "*
     behave = new OpBehaviorIntMult();
 }
 
-Datatype* TypeOpIntMult::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntMult::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return castStrategy->arithmeticOutputStandard(op);
 }
 
@@ -1618,9 +1466,7 @@ TypeOpIntDiv::TypeOpIntDiv(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_DIV, "/", 
     behave = new OpBehaviorIntDiv();
 }
 
-Datatype* TypeOpIntDiv::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntDiv::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     const Varnode* vn = op->getIn(slot);
     Datatype* reqtype = op->inputTypeLocal(slot);
     Datatype* curtype = vn->getHighTypeReadFacing(op);
@@ -1636,9 +1482,7 @@ TypeOpIntSdiv::TypeOpIntSdiv(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_SDIV, "/
     behave = new OpBehaviorIntSdiv();
 }
 
-Datatype* TypeOpIntSdiv::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntSdiv::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     const Varnode* vn = op->getIn(slot);
     Datatype* reqtype = op->inputTypeLocal(slot);
     Datatype* curtype = vn->getHighTypeReadFacing(op);
@@ -1648,9 +1492,7 @@ Datatype* TypeOpIntSdiv::getInputCast(const PcodeOp* op, int4 slot, const CastSt
     return castStrategy->castStandard(reqtype, curtype, true, true);
 }
 
-void TypeOpIntSdiv::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpIntSdiv::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1664,9 +1506,7 @@ TypeOpIntRem::TypeOpIntRem(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_REM, "%", 
     behave = new OpBehaviorIntRem();
 }
 
-Datatype* TypeOpIntRem::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntRem::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     const Varnode* vn = op->getIn(slot);
     Datatype* reqtype = op->inputTypeLocal(slot);
     Datatype* curtype = vn->getHighTypeReadFacing(op);
@@ -1682,9 +1522,7 @@ TypeOpIntSrem::TypeOpIntSrem(TypeFactory* t) : TypeOpBinary(t, CPUI_INT_SREM, "%
     behave = new OpBehaviorIntSrem();
 }
 
-void TypeOpIntSrem::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpIntSrem::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1692,9 +1530,7 @@ void TypeOpIntSrem::printRaw(ostream& s, const PcodeOp* op)
     Varnode::printRaw(s, op->getIn(1));
 }
 
-Datatype* TypeOpIntSrem::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpIntSrem::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     const Varnode* vn = op->getIn(slot);
     Datatype* reqtype = op->inputTypeLocal(slot);
     Datatype* curtype = vn->getHighTypeReadFacing(op);
@@ -1735,9 +1571,7 @@ TypeOpFloatEqual::TypeOpFloatEqual(TypeFactory* t, const Translate* trans)
     behave = new OpBehaviorFloatEqual(trans);
 }
 
-void TypeOpFloatEqual::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpFloatEqual::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1752,9 +1586,7 @@ TypeOpFloatNotEqual::TypeOpFloatNotEqual(TypeFactory* t, const Translate* trans)
     behave = new OpBehaviorFloatNotEqual(trans);
 }
 
-void TypeOpFloatNotEqual::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpFloatNotEqual::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1769,9 +1601,7 @@ TypeOpFloatLess::TypeOpFloatLess(TypeFactory* t, const Translate* trans)
     behave = new OpBehaviorFloatLess(trans);
 }
 
-void TypeOpFloatLess::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpFloatLess::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1786,9 +1616,7 @@ TypeOpFloatLessEqual::TypeOpFloatLessEqual(TypeFactory* t, const Translate* tran
     behave = new OpBehaviorFloatLessEqual(trans);
 }
 
-void TypeOpFloatLessEqual::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpFloatLessEqual::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1810,9 +1638,7 @@ TypeOpFloatAdd::TypeOpFloatAdd(TypeFactory* t, const Translate* trans)
     behave = new OpBehaviorFloatAdd(trans);
 }
 
-void TypeOpFloatAdd::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpFloatAdd::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1827,9 +1653,7 @@ TypeOpFloatDiv::TypeOpFloatDiv(TypeFactory* t, const Translate* trans)
     behave = new OpBehaviorFloatDiv(trans);
 }
 
-void TypeOpFloatDiv::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpFloatDiv::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1844,9 +1668,7 @@ TypeOpFloatMult::TypeOpFloatMult(TypeFactory* t, const Translate* trans)
     behave = new OpBehaviorFloatMult(trans);
 }
 
-void TypeOpFloatMult::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpFloatMult::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1861,9 +1683,7 @@ TypeOpFloatSub::TypeOpFloatSub(TypeFactory* t, const Translate* trans)
     behave = new OpBehaviorFloatSub(trans);
 }
 
-void TypeOpFloatSub::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpFloatSub::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1878,9 +1698,7 @@ TypeOpFloatNeg::TypeOpFloatNeg(TypeFactory* t, const Translate* trans)
     behave = new OpBehaviorFloatNeg(trans);
 }
 
-void TypeOpFloatNeg::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpFloatNeg::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = f- ";
     Varnode::printRaw(s, op->getIn(0));
@@ -1907,9 +1725,7 @@ TypeOpFloatInt2Float::TypeOpFloatInt2Float(TypeFactory* t, const Translate* tran
     behave = new OpBehaviorFloatInt2Float(trans);
 }
 
-Datatype* TypeOpFloatInt2Float::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpFloatInt2Float::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     if (absorbZext(op) != (const PcodeOp*)0)
         return (Datatype*)0; // No cast if we are absorbing an INT_ZEXT
     const Varnode* vn = op->getIn(slot);
@@ -1932,9 +1748,7 @@ Datatype* TypeOpFloatInt2Float::getInputCast(const PcodeOp* op, int4 slot, const
 /// INT_ZEXT operation is returned, otherwise null is returned.
 /// \param op is the given FLOAT_INT2FLOAT
 /// \return the absorbed INT_ZEXT or null
-const PcodeOp* TypeOpFloatInt2Float::absorbZext(const PcodeOp* op)
-
-{
+const PcodeOp* TypeOpFloatInt2Float::absorbZext(const PcodeOp* op) {
     const Varnode* vn0 = op->getIn(0);
     if (vn0->isWritten() && vn0->isImplied()) {
         const PcodeOp* zextOp = vn0->getDef();
@@ -1951,9 +1765,7 @@ const PcodeOp* TypeOpFloatInt2Float::absorbZext(const PcodeOp* op)
 /// the value to be converted.  This method returns the preferred output size for this extension.
 /// \param inSize is the size in bytes of the value to be converted
 /// \return the preferred size of the INT_ZEXT output
-int4 TypeOpFloatInt2Float::preferredZextSize(int4 inSize)
-
-{
+int4 TypeOpFloatInt2Float::preferredZextSize(int4 inSize) {
     int4 outSize;
     if (inSize < 4)
         outSize = 4;
@@ -2021,9 +1833,7 @@ Datatype* TypeOpMulti::propagateType(Datatype* alttype, PcodeOp* op, Varnode* in
     return newtype;
 }
 
-void TypeOpMulti::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpMulti::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -2047,9 +1857,7 @@ TypeOpIndirect::TypeOpIndirect(TypeFactory* t)
     behave = new OpBehavior(CPUI_INDIRECT, false, true); // Dummy behavior
 }
 
-Datatype* TypeOpIndirect::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpIndirect::getInputLocal(const PcodeOp* op, int4 slot) const {
     Datatype* ct;
 
     if (slot == 0)
@@ -2078,9 +1886,7 @@ Datatype* TypeOpIndirect::propagateType(Datatype* alttype, PcodeOp* op, Varnode*
     return newtype;
 }
 
-void TypeOpIndirect::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpIndirect::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     if (op->isIndirectCreation()) {
@@ -2101,24 +1907,18 @@ TypeOpPiece::TypeOpPiece(TypeFactory* t) : TypeOpFunc(t, CPUI_PIECE, "CONCAT", T
         nearPointerSize = t->getSizeOfPointer();
 }
 
-string TypeOpPiece::getOperatorName(const PcodeOp* op) const
-
-{
+string TypeOpPiece::getOperatorName(const PcodeOp* op) const {
     ostringstream s;
 
     s << name << dec << op->getIn(0)->getSize() << op->getIn(1)->getSize();
     return s.str();
 }
 
-Datatype* TypeOpPiece::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpPiece::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     return (Datatype*)0; // Never need a cast into a PIECE
 }
 
-Datatype* TypeOpPiece::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpPiece::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     const Varnode* vn = op->getOut();
     Datatype* dt = vn->getHighTypeDefFacing();
     type_metatype meta = dt->getMetatype();
@@ -2156,9 +1956,7 @@ Datatype* TypeOpPiece::propagateType(Datatype* alttype, PcodeOp* op, Varnode* in
 /// \param op is the given CPUI_PIECE
 /// \param slot is the slot of the particular input
 /// \return the byte offset into the composite represented by the input of the PIECE
-int4 TypeOpPiece::computeByteOffsetForComposite(const PcodeOp* op, int4 slot)
-
-{
+int4 TypeOpPiece::computeByteOffsetForComposite(const PcodeOp* op, int4 slot) {
     const Varnode* inVn0 = op->getIn(0);
     int byteOff;
     if (inVn0->getSpace()->isBigEndian())
@@ -2177,24 +1975,18 @@ TypeOpSubpiece::TypeOpSubpiece(TypeFactory* t) : TypeOpFunc(t, CPUI_SUBPIECE, "S
         nearPointerSize = t->getSizeOfPointer();
 }
 
-string TypeOpSubpiece::getOperatorName(const PcodeOp* op) const
-
-{
+string TypeOpSubpiece::getOperatorName(const PcodeOp* op) const {
     ostringstream s;
 
     s << name << dec << op->getIn(0)->getSize() << op->getOut()->getSize();
     return s.str();
 }
 
-Datatype* TypeOpSubpiece::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpSubpiece::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     return (Datatype*)0; // Never need a cast into a SUBPIECE
 }
 
-Datatype* TypeOpSubpiece::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpSubpiece::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     const Varnode* outvn = op->getOut();
     const TypeField* field;
     Datatype* ct = op->getIn(0)->getHighTypeReadFacing(op);
@@ -2245,9 +2037,7 @@ Datatype* TypeOpSubpiece::propagateType(Datatype* alttype, PcodeOp* op, Varnode*
 /// depends on endianness of the input.
 /// \param op is the given CPUI_SUBPIECE
 /// \return the byte offset into the composite represented by the output of the SUBPIECE
-int4 TypeOpSubpiece::computeByteOffsetForComposite(const PcodeOp* op)
-
-{
+int4 TypeOpSubpiece::computeByteOffsetForComposite(const PcodeOp* op) {
     int4 outSize = op->getOut()->getSize();
     int4 lsb = (int4)op->getIn(1)->getOffset();
     const Varnode* vn = op->getIn(0);
@@ -2267,9 +2057,7 @@ TypeOpCast::TypeOpCast(TypeFactory* t)
     behave = new OpBehavior(CPUI_CAST, false, true); // Dummy behavior
 }
 
-void TypeOpCast::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpCast::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = " << name << ' ';
     Varnode::printRaw(s, op->getIn(0));
@@ -2284,27 +2072,19 @@ TypeOpPtradd::TypeOpPtradd(TypeFactory* t)
     behave = new OpBehaviorPtradd();
 }
 
-Datatype* TypeOpPtradd::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpPtradd::getInputLocal(const PcodeOp* op, int4 slot) const {
     return tlst->getBase(op->getIn(slot)->getSize(), TYPE_INT); // For type propagation, treat same as INT_ADD
 }
 
-Datatype* TypeOpPtradd::getOutputLocal(const PcodeOp* op) const
-
-{
+Datatype* TypeOpPtradd::getOutputLocal(const PcodeOp* op) const {
     return tlst->getBase(op->getOut()->getSize(), TYPE_INT); // For type propagation, treat same as INT_ADD
 }
 
-Datatype* TypeOpPtradd::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpPtradd::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return op->getIn(0)->getHighTypeReadFacing(op); // Cast to the input data-type
 }
 
-Datatype* TypeOpPtradd::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpPtradd::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     if (slot == 0) { // The operation expects the type of the VARNODE
                      // not the (possibly different) type of the HIGH
         Datatype* reqtype = op->getIn(0)->getTypeReadFacing(op);
@@ -2339,9 +2119,7 @@ Datatype* TypeOpPtradd::propagateType(Datatype* alttype, PcodeOp* op, Varnode* i
     return newtype;
 }
 
-void TypeOpPtradd::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpPtradd::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -2371,15 +2149,11 @@ Datatype* TypeOpPtrsub::getOutputLocal(const PcodeOp* op) const
     return tlst->getBase(op->getOut()->getSize(), TYPE_INT);
 }
 
-Datatype* TypeOpPtrsub::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpPtrsub::getInputLocal(const PcodeOp* op, int4 slot) const {
     return tlst->getBase(op->getIn(slot)->getSize(), TYPE_INT);
 }
 
-Datatype* TypeOpPtrsub::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpPtrsub::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     if (slot == 0) { // The operation expects the type of the VARNODE
                      // not the (possibly different) type of the HIGH
         Datatype* reqtype = op->getIn(0)->getTypeReadFacing(op);
@@ -2408,9 +2182,7 @@ Datatype* TypeOpPtrsub::getInputCast(const PcodeOp* op, int4 slot, const CastStr
     return TypeOp::getInputCast(op, slot, castStrategy);
 }
 
-Datatype* TypeOpPtrsub::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpPtrsub::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     TypePointer* ptype = (TypePointer*)op->getIn(0)->getHighTypeReadFacing(op);
     if (ptype->getMetatype() == TYPE_PTR) {
         int8 offset = AddrSpace::addressToByte((int8)op->getIn(1)->getOffset(), ptype->getWordSize());
@@ -2440,9 +2212,7 @@ Datatype* TypeOpPtrsub::propagateType(Datatype* alttype, PcodeOp* op, Varnode* i
     return newtype;
 }
 
-void TypeOpPtrsub::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpPtrsub::printRaw(ostream& s, const PcodeOp* op) {
     Varnode::printRaw(s, op->getOut());
     s << " = ";
     Varnode::printRaw(s, op->getIn(0));
@@ -2458,9 +2228,7 @@ TypeOpSegment::TypeOpSegment(TypeFactory* t)
     behave = new OpBehavior(CPUI_SEGMENTOP, false, true); // Dummy behavior
 }
 
-void TypeOpSegment::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpSegment::printRaw(ostream& s, const PcodeOp* op) {
     if (op->getOut() != (Varnode*)0) {
         Varnode::printRaw(s, op->getOut());
         s << " = ";
@@ -2475,15 +2243,11 @@ void TypeOpSegment::printRaw(ostream& s, const PcodeOp* op)
     s << ')';
 }
 
-Datatype* TypeOpSegment::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpSegment::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return op->getIn(2)->getHighTypeReadFacing(op); // Assume type of ptr portion
 }
 
-Datatype* TypeOpSegment::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpSegment::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     return (Datatype*)0; // Never need a cast for inputs
 }
 
@@ -2516,9 +2280,7 @@ TypeOpCpoolref::TypeOpCpoolref(TypeFactory* t)
     behave = new OpBehavior(CPUI_CPOOLREF, false, true); // Dummy behavior
 }
 
-Datatype* TypeOpCpoolref::getOutputLocal(const PcodeOp* op) const
-
-{
+Datatype* TypeOpCpoolref::getOutputLocal(const PcodeOp* op) const {
     vector<uintb> refs;
     for (int4 i = 1; i < op->numInput(); ++i)
         refs.push_back(op->getIn(i)->getOffset());
@@ -2530,15 +2292,11 @@ Datatype* TypeOpCpoolref::getOutputLocal(const PcodeOp* op) const
     return rec->getType();
 }
 
-Datatype* TypeOpCpoolref::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpCpoolref::getInputLocal(const PcodeOp* op, int4 slot) const {
     return tlst->getBase(op->getIn(slot)->getSize(), TYPE_INT);
 }
 
-void TypeOpCpoolref::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpCpoolref::printRaw(ostream& s, const PcodeOp* op) {
     if (op->getOut() != (Varnode*)0) {
         Varnode::printRaw(s, op->getOut());
         s << " = ";
@@ -2579,9 +2337,7 @@ Datatype* TypeOpNew::propagateType(Datatype* alttype, PcodeOp* op, Varnode* invn
     return alttype; // Propagate cpool result as result of new operator
 }
 
-void TypeOpNew::printRaw(ostream& s, const PcodeOp* op)
-
-{
+void TypeOpNew::printRaw(ostream& s, const PcodeOp* op) {
     if (op->getOut() != (Varnode*)0) {
         Varnode::printRaw(s, op->getOut());
         s << " = ";
@@ -2601,23 +2357,17 @@ TypeOpInsert::TypeOpInsert(TypeFactory* t) : TypeOpFunc(t, CPUI_INSERT, "INSERT"
     behave = new OpBehavior(CPUI_INSERT, false); // Dummy behavior
 }
 
-Datatype* TypeOpInsert::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpInsert::getInputLocal(const PcodeOp* op, int4 slot) const {
     if (slot <= 1)
         return tlst->getBase(op->getIn(slot)->getSize(), TYPE_UNKNOWN);
     return TypeOpFunc::getInputLocal(op, slot);
 }
 
-Datatype* TypeOpInsert::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpInsert::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     return (Datatype*)0; // Never need casts
 }
 
-Datatype* TypeOpInsert::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpInsert::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return op->getOut()->getHighTypeDefFacing();
 }
 
@@ -2626,23 +2376,17 @@ TypeOpZpull::TypeOpZpull(TypeFactory* t) : TypeOpFunc(t, CPUI_ZPULL, "ZPULL", TY
     behave = new OpBehavior(CPUI_ZPULL, false); // Dummy behavior
 }
 
-Datatype* TypeOpZpull::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpZpull::getInputLocal(const PcodeOp* op, int4 slot) const {
     if (slot == 0)
         return tlst->getBase(op->getIn(slot)->getSize(), TYPE_UNKNOWN);
     return TypeOpFunc::getInputLocal(op, slot);
 }
 
-Datatype* TypeOpZpull::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpZpull::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     return (Datatype*)0; // Never need casts
 }
 
-Datatype* TypeOpZpull::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpZpull::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return op->getOut()->getHighTypeDefFacing();
 }
 
@@ -2651,23 +2395,17 @@ TypeOpSpull::TypeOpSpull(TypeFactory* t) : TypeOpFunc(t, CPUI_SPULL, "SPULL", TY
     behave = new OpBehavior(CPUI_SPULL, false); // Dummy behavior
 }
 
-Datatype* TypeOpSpull::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* TypeOpSpull::getInputLocal(const PcodeOp* op, int4 slot) const {
     if (slot == 0)
         return tlst->getBase(op->getIn(slot)->getSize(), TYPE_UNKNOWN);
     return TypeOpFunc::getInputLocal(op, slot);
 }
 
-Datatype* TypeOpSpull::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpSpull::getInputCast(const PcodeOp* op, int4 slot, const CastStrategy* castStrategy) const {
     return (Datatype*)0; // Never need casts
 }
 
-Datatype* TypeOpSpull::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const
-
-{
+Datatype* TypeOpSpull::getOutputToken(const PcodeOp* op, CastStrategy* castStrategy) const {
     return op->getOut()->getHighTypeDefFacing();
 }
 

@@ -34,9 +34,7 @@ AttributeId ATTRIB_UNAFF = AttributeId("unaff", 34);
 /// \param a is the first Varnode to compare
 /// \param b is the second Varnode to compare
 /// \return true if \b a occurs earlier than \b b
-inline bool VarnodeCompareLocDef::operator()(const Varnode* a, const Varnode* b) const
-
-{
+inline bool VarnodeCompareLocDef::operator()(const Varnode* a, const Varnode* b) const {
     uint4 f1, f2;
 
     if (a->getAddr() != b->getAddr())
@@ -62,9 +60,7 @@ inline bool VarnodeCompareLocDef::operator()(const Varnode* a, const Varnode* b)
 /// \param a is the first Varnode to compare
 /// \param b is the second Varnode to compare
 /// \return true if \b a occurs earlier than \b b
-inline bool VarnodeCompareDefLoc::operator()(const Varnode* a, const Varnode* b) const
-
-{
+inline bool VarnodeCompareDefLoc::operator()(const Varnode* a, const Varnode* b) const {
     uint4 f1, f2;
 
     f1 = (a->getFlags() & (Varnode::input | Varnode::written));
@@ -93,9 +89,7 @@ inline bool VarnodeCompareDefLoc::operator()(const Varnode* a, const Varnode* b)
 /// of ones that are marked as \e annotations, is associated with some HighVariable
 /// and will return a non-null result.
 /// \return the associated HighVariable
-HighVariable* Varnode::getHigh(void) const
-
-{
+HighVariable* Varnode::getHigh(void) const {
     if (high == (HighVariable*)0)
         throw LowlevelError("Requesting non-existent high-level");
     return high;
@@ -110,9 +104,7 @@ HighVariable* Varnode::getHigh(void) const
 ///         -   3 if op and -this- are in non-comparable spaces
 /// \param op is the Varnode to test for containment
 /// \return the integer containment code
-int4 Varnode::contains(const Varnode& op) const
-
-{
+int4 Varnode::contains(const Varnode& op) const {
     if (loc.getSpace() != op.loc.getSpace())
         return 3;
     if (loc.getSpace()->getType() == IPTR_CONSTANT)
@@ -131,9 +123,7 @@ int4 Varnode::contains(const Varnode& op) const
 /// Check whether the storage locations of two varnodes intersect
 /// \param op is the Varnode to compare with \b this
 /// \return \b true if the locations intersect
-bool Varnode::intersects(const Varnode& op) const
-
-{
+bool Varnode::intersects(const Varnode& op) const {
     if (loc.getSpace() != op.loc.getSpace())
         return false;
     if (loc.getSpace()->getType() == IPTR_CONSTANT)
@@ -154,9 +144,7 @@ bool Varnode::intersects(const Varnode& op) const
 /// \param op2loc is the start of the range
 /// \param op2size is the size of the range in bytes
 /// \return \b true if \b this intersects the range
-bool Varnode::intersects(const Address& op2loc, int4 op2size) const
-
-{
+bool Varnode::intersects(const Address& op2loc, int4 op2size) const {
     if (loc.getSpace() != op2loc.getSpace())
         return false;
     if (loc.getSpace()->getType() == IPTR_CONSTANT)
@@ -173,9 +161,7 @@ bool Varnode::intersects(const Address& op2loc, int4 op2size) const
     return true;
 }
 
-int4 Varnode::characterizeOverlap(const Varnode& op) const
-
-{
+int4 Varnode::characterizeOverlap(const Varnode& op) const {
     if (loc.getSpace() != op.loc.getSpace())
         return 0;
     if (loc.getOffset() == op.loc.getOffset()) // Left sides match
@@ -195,9 +181,7 @@ int4 Varnode::characterizeOverlap(const Varnode& op) const
 ///     - 1 if it overlaps op's second lsb  and so on
 /// \param op is the Varnode to test for overlap
 /// \return the relative overlap point or -1
-int4 Varnode::overlap(const Varnode& op) const
-
-{
+int4 Varnode::overlap(const Varnode& op) const {
     if (!loc.isBigEndian()) // Little endian
         return loc.overlap(0, op.loc, op.size);
     else { // Big endian
@@ -214,9 +198,7 @@ int4 Varnode::overlap(const Varnode& op) const
 /// Otherwise, this method is equivalent to Varnode::overlap.
 /// \param op is the Varnode to test for overlap
 /// \return the relative overlap point or -1
-int4 Varnode::overlapJoin(const Varnode& op) const
-
-{
+int4 Varnode::overlapJoin(const Varnode& op) const {
     if (!loc.isBigEndian()) // Little endian
         return loc.overlapJoin(0, op.loc, op.size);
     else { // Big endian
@@ -234,9 +216,7 @@ int4 Varnode::overlapJoin(const Varnode& op) const
 /// \param op2loc is the starting Address of the range
 /// \param op2size is the size of the range in bytes
 /// \return the relative overlap point or -1
-int4 Varnode::overlap(const Address& op2loc, int4 op2size) const
-
-{
+int4 Varnode::overlap(const Address& op2loc, int4 op2size) const {
     if (!loc.isBigEndian()) // Little endian
         return loc.overlap(0, op2loc, op2size);
     else { // Big endian
@@ -250,9 +230,7 @@ int4 Varnode::overlap(const Address& op2loc, int4 op2size) const
 /// Rebuild variable cover based on where the Varnode
 /// is defined and read. This is \e only called by the
 /// Merge class which knows when to call it properly
-void Varnode::updateCover(void) const
-
-{
+void Varnode::updateCover(void) const {
     if ((flags & Varnode::coverdirty) != 0) {
         if (hasCover() && (cover != (Cover*)0))
             cover->rebuild(this);
@@ -261,9 +239,7 @@ void Varnode::updateCover(void) const
 }
 
 /// Delete the Cover object.  Used for dead Varnodes before full deletion.
-void Varnode::clearCover(void) const
-
-{
+void Varnode::clearCover(void) const {
     if (cover != (Cover*)0) {
         delete cover;
         cover = (Cover*)0;
@@ -271,9 +247,7 @@ void Varnode::clearCover(void) const
 }
 
 /// Initialize a new Cover and set dirty bit so that updateCover will rebuild
-void Varnode::calcCover(void) const
-
-{
+void Varnode::calcCover(void) const {
     if (hasCover()) {
         if (cover != (Cover*)0)
             delete cover;
@@ -286,9 +260,7 @@ void Varnode::calcCover(void) const
 /// particular Funcdata. This amounts to a list of address ranges bounding the writes and reads
 /// of the Varnode
 /// \param s is the output stream
-void Varnode::printCover(ostream& s) const
-
-{
+void Varnode::printCover(ostream& s) const {
     if (cover == (Cover*)0)
         throw LowlevelError("No cover to print");
     if ((flags & Varnode::coverdirty) != 0)
@@ -299,9 +271,7 @@ void Varnode::printCover(ostream& s) const
 
 /// Print boolean attribute information about \b this as keywords to a stream
 /// \param s is the output stream
-void Varnode::printInfo(ostream& s) const
-
-{
+void Varnode::printInfo(ostream& s) const {
     type->printRaw(s);
     s << " = ";
     printRaw(s);
@@ -333,9 +303,7 @@ void Varnode::printInfo(ostream& s) const
 
 /// Erase the operation from our descendant list and set the cover dirty flag
 /// \param op is the PcodeOp to remove
-void Varnode::eraseDescend(PcodeOp* op)
-
-{
+void Varnode::eraseDescend(PcodeOp* op) {
     list<PcodeOp*>::iterator iter;
 
     iter = descend.begin();
@@ -347,9 +315,7 @@ void Varnode::eraseDescend(PcodeOp* op)
 
 /// Put a new operator in the descendant list and set the cover dirty flag
 /// \param op is PcodeOp to add
-void Varnode::addDescend(PcodeOp* op)
-
-{
+void Varnode::addDescend(PcodeOp* op) {
     //  if (!heritageknown()) {
     if (isFree() && (!isSpacebase())) {
         if (!descend.empty())
@@ -361,18 +327,14 @@ void Varnode::addDescend(PcodeOp* op)
 
 /// Completely clear the descendant list
 /// Only called if Varnode is about to be irrevocably destroyed
-void Varnode::destroyDescend(void)
-
-{
+void Varnode::destroyDescend(void) {
     descend.clear();
 }
 
 /// We assume the replacement Varnode is initially a singleton in its own HighVariable.
 /// We swap \b this and the replacement between their respective HighVariables.
 /// \param replacevn is the replacement Varnode
-void Varnode::replaceInHigh(Varnode* replacevn)
-
-{
+void Varnode::replaceInHigh(Varnode* replacevn) {
 #ifdef CPUI_DEBUG
     if (replacevn->high->inst.size() != 1)
         throw LowlevelError("Attempting to replace with merged Varnode");
@@ -388,9 +350,7 @@ void Varnode::replaceInHigh(Varnode* replacevn)
 
 /// Set desired boolean attributes on this Varnode and then set dirty bits if appropriate
 /// \param fl is the mask containing the list of attributes to set
-void Varnode::setFlags(uint4 fl) const
-
-{
+void Varnode::setFlags(uint4 fl) const {
     flags |= fl;
     if (high != (HighVariable*)0) {
         high->flagsDirty();
@@ -401,9 +361,7 @@ void Varnode::setFlags(uint4 fl) const
 
 /// Clear desired boolean attributes on this Varnode and then set dirty bits if appropriate
 /// \param fl is the mask containing the list of attributes to clear
-void Varnode::clearFlags(uint4 fl) const
-
-{
+void Varnode::clearFlags(uint4 fl) const {
     flags &= ~fl;
     if (high != (HighVariable*)0) {
         high->flagsDirty();
@@ -414,9 +372,7 @@ void Varnode::clearFlags(uint4 fl) const
 
 /// For \b this Varnode and any others attached to the same HighVariable,
 /// remove any SymbolEntry reference and associated properties.
-void Varnode::clearSymbolLinks(void)
-
-{
+void Varnode::clearSymbolLinks(void) {
     if (high == (HighVariable*)0) {
         mapentry = (SymbolEntry*)0;
         clearFlags(Varnode::namelock | Varnode::typelock | Varnode::mapped);
@@ -450,9 +406,7 @@ void Varnode::setDef(PcodeOp* op)
 /// If the Symbol is \e type-locked, a reference to the Symbol is set on \b this Varnode.
 /// \param entry is a mapping to the given Symbol
 /// \return \b true if any properties have changed
-bool Varnode::setSymbolProperties(SymbolEntry* entry)
-
-{
+bool Varnode::setSymbolProperties(SymbolEntry* entry) {
     bool res = entry->updateType(this);
     if (entry->getSymbol()->isTypeLocked()) {
         if (mapentry != entry) {
@@ -469,9 +423,7 @@ bool Varnode::setSymbolProperties(SymbolEntry* entry)
 /// A reference to the given Symbol is set on \b this Varnode.
 /// The data-type on \b this Varnode is not changed.
 /// \param entry is a mapping to the given Symbol
-void Varnode::setSymbolEntry(SymbolEntry* entry)
-
-{
+void Varnode::setSymbolEntry(SymbolEntry* entry) {
     mapentry = entry;
     uint4 fl = Varnode::mapped; // Flags are generally not changed, but we do mark this as mapped
     if (entry->getSymbol()->isNameLocked())
@@ -486,9 +438,7 @@ void Varnode::setSymbolEntry(SymbolEntry* entry)
 /// reference, not the actual value of the Symbol.
 /// \param entry is a mapping to the given Symbol
 /// \param off is the byte offset into the Symbol of the reference
-void Varnode::setSymbolReference(SymbolEntry* entry, int4 off)
-
-{
+void Varnode::setSymbolReference(SymbolEntry* entry, int4 off) {
     if (high != (HighVariable*)0) {
         high->setSymbolReference(entry->getSymbol(), off);
     }
@@ -496,9 +446,7 @@ void Varnode::setSymbolReference(SymbolEntry* entry, int4 off)
 
 /// \param ct is the Datatype to change to
 /// \return \b true if the Datatype changed
-bool Varnode::updateType(Datatype* ct)
-
-{
+bool Varnode::updateType(Datatype* ct) {
     if (type == ct || isTypeLock())
         return false;
     type = ct;
@@ -515,9 +463,7 @@ bool Varnode::updateType(Datatype* ct)
 /// \param lock is \b true if the new Datatype should be locked
 /// \param override is \b true if an old lock should be overridden
 /// \return \b true if the Datatype or the lock setting was changed
-bool Varnode::updateType(Datatype* ct, bool lock, bool override)
-
-{
+bool Varnode::updateType(Datatype* ct, bool lock, bool override) {
     if (ct->getMetatype() == TYPE_UNKNOWN) // Unknown data type is ALWAYS unlocked
         lock = false;
 
@@ -536,9 +482,7 @@ bool Varnode::updateType(Datatype* ct, bool lock, bool override)
 
 /// Copy any symbol and type information from -vn- into this
 /// \param vn is the Varnode to copy from
-void Varnode::copySymbol(const Varnode* vn)
-
-{
+void Varnode::copySymbol(const Varnode* vn) {
     type = vn->type;         // Copy any type
     mapentry = vn->mapentry; // Copy any symbol
     flags &= ~(Varnode::typelock | Varnode::namelock);
@@ -553,9 +497,7 @@ void Varnode::copySymbol(const Varnode* vn)
 /// Symbol information (if present) is copied from the given constant Varnode into \b this,
 /// which also must be constant, but only if the two constants are \e close in the sense of an equate.
 /// \param vn is the given constant Varnode
-void Varnode::copySymbolIfValid(const Varnode* vn)
-
-{
+void Varnode::copySymbolIfValid(const Varnode* vn) {
     SymbolEntry* mapEntry = vn->getSymbolEntry();
     if (mapEntry == (SymbolEntry*)0)
         return;
@@ -576,9 +518,7 @@ void Varnode::copySymbolIfValid(const Varnode* vn)
 /// \e Free Varnodes come after everything else
 /// \param op2 is the Varnode to compare \b this to
 /// \return \b true if \b this is less than \b op2
-bool Varnode::operator<(const Varnode& op2) const
-
-{
+bool Varnode::operator<(const Varnode& op2) const {
     uint4 f1, f2;
 
     if (loc != op2.loc)
@@ -656,9 +596,7 @@ Varnode::Varnode(int4 s, const Address& m, Datatype* dt) : loc(m) { // Construct
 }
 
 /// Delete the Varnode object. This routine assumes all other cross-references have been removed.
-Varnode::~Varnode(void)
-
-{
+Varnode::~Varnode(void) {
     if (cover != (Cover*)0)
         delete cover;
     if (high != (HighVariable*)0) {
@@ -672,9 +610,7 @@ Varnode::~Varnode(void)
 /// In this case, the data-type of the resolved field of the \e union, associated with writing to the Varnode,
 /// is returned. The Varnode \b must be written to, to call this method.
 /// \return the resolved data-type
-Datatype* Varnode::getTypeDefFacing(void) const
-
-{
+Datatype* Varnode::getTypeDefFacing(void) const {
     if (!type->needsResolution())
         return type;
     return type->findResolve(def, -1);
@@ -685,9 +621,7 @@ Datatype* Varnode::getTypeDefFacing(void) const
 /// is returned.
 /// \param op is the PcodeOp reading \b this Varnode
 /// \return the resolved data-type
-Datatype* Varnode::getTypeReadFacing(const PcodeOp* op) const
-
-{
+Datatype* Varnode::getTypeReadFacing(const PcodeOp* op) const {
     if (!type->needsResolution())
         return type;
     return type->findResolve(op, op->getSlot(this));
@@ -697,9 +631,7 @@ Datatype* Varnode::getTypeReadFacing(const PcodeOp* op) const
 /// \e union data-type. In this case, the data-type of the resolved field of the \e union, associated with
 /// writing to the Varnode, is returned.
 /// \return the resolved data-type
-Datatype* Varnode::getHighTypeDefFacing(void) const
-
-{
+Datatype* Varnode::getHighTypeDefFacing(void) const {
     Datatype* ct = high->getType();
     if (!ct->needsResolution())
         return ct;
@@ -711,9 +643,7 @@ Datatype* Varnode::getHighTypeDefFacing(void) const
 /// reading the Varnode, is returned.
 /// \param op is the PcodeOp reading \b this Varnode
 /// \return the resolved data-type
-Datatype* Varnode::getHighTypeReadFacing(const PcodeOp* op) const
-
-{
+Datatype* Varnode::getHighTypeReadFacing(const PcodeOp* op) const {
     Datatype* ct = high->getType();
     if (!ct->needsResolution())
         return ct;
@@ -722,9 +652,7 @@ Datatype* Varnode::getHighTypeReadFacing(const PcodeOp* op) const
 
 /// This is a convenience method for quickly finding the unique PcodeOp that reads this Varnode
 /// \return only descendant (if there is 1 and ONLY 1) or \b null otherwise
-PcodeOp* Varnode::loneDescend(void) const
-
-{
+PcodeOp* Varnode::loneDescend(void) const {
     PcodeOp* op;
 
     if (descend.empty())
@@ -744,9 +672,7 @@ PcodeOp* Varnode::loneDescend(void) const
 /// is unique if we consider inputs to come into scope at the start Address of the function they are in
 /// \param fd is the Funcdata containing the tree
 /// \return the first-use Address
-Address Varnode::getUsePoint(const Funcdata& fd) const
-
-{
+Address Varnode::getUsePoint(const Funcdata& fd) const {
     if (isWritten())
         return def->getAddr();
     return fd.getAddress() + -1;
@@ -759,9 +685,7 @@ Address Varnode::getUsePoint(const Funcdata& fd) const
 /// to facilitate the printing of size modifiers by other print routines
 /// \param s is the output stream
 /// \return the expected size
-int4 Varnode::printRawNoMarkup(ostream& s) const
-
-{
+int4 Varnode::printRawNoMarkup(ostream& s) const {
     AddrSpace* spc = loc.getSpace();
     const Translate* trans = spc->getTrans();
     string name;
@@ -788,9 +712,7 @@ int4 Varnode::printRawNoMarkup(ostream& s) const
 /// In particular, the identifiers have either "i" or defining op SeqNum information appended
 /// to them in parantheses.
 /// \param s is the output stream
-void Varnode::printRaw(ostream& s) const
-
-{
+void Varnode::printRaw(ostream& s) const {
     int4 expect = printRawNoMarkup(s);
 
     if (expect != size)
@@ -808,9 +730,7 @@ void Varnode::printRaw(ostream& s) const
 /// Recursively print a terse textual representation of the data-flow (SSA) tree rooted at this Varnode
 /// \param s is the output stream
 /// \param depth is the current depth of the tree we are at
-void Varnode::printRawHeritage(ostream& s, int4 depth) const
-
-{
+void Varnode::printRawHeritage(ostream& s, int4 depth) const {
     for (int4 i = 0; i < depth; ++i)
         s << ' ';
 
@@ -845,9 +765,7 @@ void Varnode::printRawHeritage(ostream& s, int4 depth) const
 /// the \e value of the constant (currently up to 128 bits) is passed back and \b true is returned.
 /// \param val will hold the 128-bit constant value
 /// \return \b true if a constant was recovered
-bool Varnode::isConstantExtended(uint8* val) const
-
-{
+bool Varnode::isConstantExtended(uint8* val) const {
     if (isConstant()) {
         val[0] = getOffset();
         val[1] = 0;
@@ -900,9 +818,7 @@ bool Varnode::isConstantExtended(uint8* val) const
 /// \param maxBinary is the maximum depth of binary operations to inspect (before giving up)
 /// \param maxLoad is the maximum number of CPUI_LOAD operations to allow in a sequence
 /// \return \b true if the Varnode (might) collapse to a constant
-bool Varnode::isEventualConstant(int4 maxBinary, int4 maxLoad) const
-
-{
+bool Varnode::isEventualConstant(int4 maxBinary, int4 maxLoad) const {
     const Varnode* curVn = this;
     while (!curVn->isConstant()) {
         if (!curVn->isWritten())
@@ -950,9 +866,7 @@ bool Varnode::isEventualConstant(int4 maxBinary, int4 maxLoad) const
 /// to determine if the Varnode is getting used as an \b int, \b float, or \b pointer, etc.
 /// Throw an exception if no Datatype can be found at all.
 /// \return the determined Datatype
-Datatype* Varnode::getLocalType(bool& blockup) const
-
-{
+Datatype* Varnode::getLocalType(bool& blockup) const {
     Datatype* ct;
     Datatype* newct;
 
@@ -992,9 +906,7 @@ Datatype* Varnode::getLocalType(bool& blockup) const
 /// formally marked with a boolean data-type, return \b true. The parameter \b trustAnnotation
 /// toggles whether or not the formal data-type is trusted.
 /// \return \b true if \b this is a formal boolean, \b false otherwise
-bool Varnode::isBooleanValue(bool useAnnotation) const
-
-{
+bool Varnode::isBooleanValue(bool useAnnotation) const {
     if (isWritten())
         return def->isCalculatedBool();
     if (!useAnnotation)
@@ -1009,9 +921,7 @@ bool Varnode::isBooleanValue(bool useAnnotation) const
 /// If we can prove that the upper bits of \b this are zero, return \b true.
 /// \param baseSize is the maximum number of least significant bytes that are allowed to be non-zero
 /// \return \b true if all the most significant bytes are zero
-bool Varnode::isZeroExtended(int4 baseSize) const
-
-{
+bool Varnode::isZeroExtended(int4 baseSize) const {
     if (baseSize >= size)
         return false;
     if (size > sizeof(uintb)) {
@@ -1032,9 +942,7 @@ bool Varnode::isZeroExtended(int4 baseSize) const
 /// sequence of COPY operations. NOTE: This is a transitive relationship
 /// \param op2 is the Varnode to compare to \b this
 /// \return \b true if the Varnodes are copied from a common ancestor
-bool Varnode::copyShadow(const Varnode* op2) const
-
-{
+bool Varnode::copyShadow(const Varnode* op2) const {
     const Varnode* vn;
 
     if (this == op2)
@@ -1064,9 +972,7 @@ bool Varnode::copyShadow(const Varnode* op2) const
 /// \param whole is the given whole Varnode
 /// \param recurse is the current depth of recursion
 /// \return \b true if \b this and \b whole have the prescribed SUBPIECE relationship
-bool Varnode::findSubpieceShadow(int4 leastByte, const Varnode* whole, int4 recurse) const
-
-{
+bool Varnode::findSubpieceShadow(int4 leastByte, const Varnode* whole, int4 recurse) const {
     const Varnode* vn = this;
     while (vn->isWritten() && vn->getDef()->code() == CPUI_COPY)
         vn = vn->getDef()->getIn(0);
@@ -1126,9 +1032,7 @@ bool Varnode::findSubpieceShadow(int4 leastByte, const Varnode* whole, int4 recu
 /// more than one PIECE operations to verify that \b this is formed out of \b piece.
 /// \param piece is the given Varnode piece
 /// \return \b true if \b this and \b whole have the prescribed PIECE relationship
-bool Varnode::findPieceShadow(int4 leastByte, const Varnode* piece) const
-
-{
+bool Varnode::findPieceShadow(int4 leastByte, const Varnode* piece) const {
     const Varnode* vn = this;
     while (vn->isWritten() && vn->getDef()->code() == CPUI_COPY)
         vn = vn->getDef()->getIn(0);
@@ -1169,9 +1073,7 @@ bool Varnode::findPieceShadow(int4 leastByte, const Varnode* piece) const
 /// \param op2 is the Varnode to compare to \b this
 /// \param relOff is the putative relative byte offset of \b this to \b op2
 /// \return \b true if one Varnode is contained, as a value, in the other
-bool Varnode::partialCopyShadow(const Varnode* op2, int4 relOff) const
-
-{
+bool Varnode::partialCopyShadow(const Varnode* op2, int4 relOff) const {
     const Varnode* vn;
 
     if (size < op2->size) {
@@ -1202,9 +1104,7 @@ bool Varnode::partialCopyShadow(const Varnode* op2, int4 relOff) const
 /// If \b this is mapped as a partial to a symbol with one of these data-types, return it.
 /// Return null otherwise.
 /// \return the associated structured data-type or null
-Datatype* Varnode::getStructuredType(void) const
-
-{
+Datatype* Varnode::getStructuredType(void) const {
     Datatype* ct;
     if (mapentry != (SymbolEntry*)0)
         ct = mapentry->getSymbol()->getType();
@@ -1218,9 +1118,7 @@ Datatype* Varnode::getStructuredType(void) const
 /// Compare term order of two Varnodes. Used in Term Rewriting strategies to order operands of commutative ops
 /// \param op is the Varnode to order against \b this
 /// \return -1 if \b this comes before \b op, 1 if op before this, or 0
-int4 Varnode::termOrder(const Varnode* op) const
-
-{
+int4 Varnode::termOrder(const Varnode* op) const {
     if (isConstant()) {
         if (!op->isConstant())
             return 1;
@@ -1250,9 +1148,7 @@ int4 Varnode::termOrder(const Varnode* op) const
 ///
 /// Additionally the element will contain other optional attributes.
 /// \param encoder is the stream encoder
-void Varnode::encode(Encoder& encoder) const
-
-{
+void Varnode::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_ADDR);
     loc.getSpace()->encodeAttributes(encoder, loc.getOffset(), size);
     encoder.writeUnsignedInteger(ATTRIB_REF, getCreateIndex());
@@ -1275,9 +1171,7 @@ void Varnode::encode(Encoder& encoder) const
 /// might be null.
 /// \param s is the output stream to write to
 /// \param vn is the given Varnode pointer (may be null)
-void Varnode::printRaw(ostream& s, const Varnode* vn)
-
-{
+void Varnode::printRaw(ostream& s, const Varnode* vn) {
     if (vn == (const Varnode*)0) {
         s << "<null>";
         return;
@@ -1298,9 +1192,7 @@ VarnodeBank::VarnodeBank(AddrSpaceManager* m)
     create_index = 0;
 }
 
-void VarnodeBank::clear(void)
-
-{
+void VarnodeBank::clear(void) {
     VarnodeLocSet::iterator iter;
 
     for (iter = loc_tree.begin(); iter != loc_tree.end(); ++iter)
@@ -1318,9 +1210,7 @@ void VarnodeBank::clear(void)
 /// \param m is the starting address
 /// \param ct is the data-type of the new varnode (must not be NULL)
 /// \return the newly allocated Varnode object
-Varnode* VarnodeBank::create(int4 s, const Address& m, Datatype* ct)
-
-{
+Varnode* VarnodeBank::create(int4 s, const Address& m, Datatype* ct) {
     Varnode* vn = new Varnode(s, m, ct);
 
     vn->create_index = create_index++;
@@ -1333,9 +1223,7 @@ Varnode* VarnodeBank::create(int4 s, const Address& m, Datatype* ct)
 /// assigned an offset.  The Varnode is initially \e free.
 /// \param s is the size of the Varnode in bytes
 /// \param ct is the data-type to assign (must not be NULL)
-Varnode* VarnodeBank::createUnique(int4 s, Datatype* ct)
-
-{
+Varnode* VarnodeBank::createUnique(int4 s, Datatype* ct) {
     Address addr(uniq_space, uniqid); // Generate a unique address
     uniqid += s;                      // Update counter for next call
     return create(s, addr, ct);       // Build varnode with our generated address
@@ -1344,9 +1232,7 @@ Varnode* VarnodeBank::createUnique(int4 s, Datatype* ct)
 /// The Varnode object is removed from the sorted lists and
 /// its memory reclaimed
 /// \param vn is the Varnode to remove
-void VarnodeBank::destroy(Varnode* vn)
-
-{
+void VarnodeBank::destroy(Varnode* vn) {
     if ((vn->getDef() != (PcodeOp*)0) || (!vn->hasNoDescend()))
         throw LowlevelError("Deleting integrated varnode");
 
@@ -1359,9 +1245,7 @@ void VarnodeBank::destroy(Varnode* vn)
 /// Update the Varnode iterators and flags
 /// \param vn is the Varnode object to insert
 /// \return the inserted object, which may not be the same as the input Varnode
-Varnode* VarnodeBank::xref(Varnode* vn)
-
-{
+Varnode* VarnodeBank::xref(Varnode* vn) {
     pair<VarnodeLocSet::iterator, bool> check;
     Varnode* othervn;
 
@@ -1384,9 +1268,7 @@ Varnode* VarnodeBank::xref(Varnode* vn)
 /// as if it were not defined by any PcodeOp and not an input to the function.
 /// If the Varnode was originally a PcodeOp output, this must be explicitly cleared.
 /// \param vn is the Varnode to modify
-void VarnodeBank::makeFree(Varnode* vn)
-
-{
+void VarnodeBank::makeFree(Varnode* vn) {
     loc_tree.erase(vn->lociter);
     def_tree.erase(vn->defiter);
 
@@ -1400,9 +1282,7 @@ void VarnodeBank::makeFree(Varnode* vn)
 /// Any PcodeOps that read \b oldvn are changed to read \b newvn
 /// \param oldvn is the old Varnode
 /// \param newvn is the Varnode to replace it with
-void VarnodeBank::replace(Varnode* oldvn, Varnode* newvn)
-
-{
+void VarnodeBank::replace(Varnode* oldvn, Varnode* newvn) {
     list<PcodeOp*>::iterator iter, tmpiter;
     PcodeOp* op;
     int4 i;
@@ -1427,9 +1307,7 @@ void VarnodeBank::replace(Varnode* oldvn, Varnode* newvn)
 /// Its position in the cross-referencing lists will change
 /// \param vn is the Varnode to mark
 /// \return the modified Varnode, which be a different object than the original
-Varnode* VarnodeBank::setInput(Varnode* vn)
-
-{
+Varnode* VarnodeBank::setInput(Varnode* vn) {
     if (!vn->isFree())
         throw LowlevelError("Making input out of varnode which is not free");
     if (vn->isConstant())
@@ -1449,9 +1327,7 @@ Varnode* VarnodeBank::setInput(Varnode* vn)
 /// \param vn is the Varnode to modify
 /// \param op is the given PcodeOp
 /// \return the modified Varnode, which may be a different object than the original
-Varnode* VarnodeBank::setDef(Varnode* vn, PcodeOp* op)
-
-{
+Varnode* VarnodeBank::setDef(Varnode* vn, PcodeOp* op) {
     if (!vn->isFree()) {
         ostringstream s;
         const Address& addr(op->getAddr());
@@ -1480,9 +1356,7 @@ Varnode* VarnodeBank::setDef(Varnode* vn, PcodeOp* op)
 /// \param m is the starting address
 /// \param ct is the data-type to associate
 /// \param op is the given PcodeOp
-Varnode* VarnodeBank::createDef(int4 s, const Address& m, Datatype* ct, PcodeOp* op)
-
-{
+Varnode* VarnodeBank::createDef(int4 s, const Address& m, Datatype* ct, PcodeOp* op) {
     Varnode* vn = new Varnode(s, m, ct);
     vn->create_index = create_index++;
     vn->setDef(op);
@@ -1509,9 +1383,7 @@ Varnode* VarnodeBank::createDefUnique(int4 s, Datatype* ct, PcodeOp* op)
 /// \param pc is the address where it is defined
 /// \param uniq is the sequence number or -1 if not specified
 /// \return the matching Varnode or NULL
-Varnode* VarnodeBank::find(int4 s, const Address& loc, const Address& pc, uintm uniq) const
-
-{
+Varnode* VarnodeBank::find(int4 s, const Address& loc, const Address& pc, uintm uniq) const {
     VarnodeLocSet::const_iterator iter;
     Varnode* vn;
     PcodeOp* op;
@@ -1537,9 +1409,7 @@ Varnode* VarnodeBank::find(int4 s, const Address& loc, const Address& pc, uintm 
 /// \param s is the size
 /// \param loc is the starting address
 /// \return the match Varnode object or NULL
-Varnode* VarnodeBank::findInput(int4 s, const Address& loc) const
-
-{
+Varnode* VarnodeBank::findInput(int4 s, const Address& loc) const {
     VarnodeLocSet::const_iterator iter;
     Varnode* vn;
 
@@ -1557,9 +1427,7 @@ Varnode* VarnodeBank::findInput(int4 s, const Address& loc) const
 /// \param s is the size of the range
 /// \param loc is the starting address of the range
 /// \return the Varnode object or NULL if no Varnode met the conditions
-Varnode* VarnodeBank::findCoveredInput(int4 s, const Address& loc) const
-
-{
+Varnode* VarnodeBank::findCoveredInput(int4 s, const Address& loc) const {
     VarnodeDefSet::const_iterator iter, enditer;
     Varnode* vn;
     uintb highest = loc.getSpace()->getHighest();
@@ -1584,9 +1452,7 @@ Varnode* VarnodeBank::findCoveredInput(int4 s, const Address& loc) const
 /// as an input to the function. If it exists, it is unique.
 /// \param s is the size of the range
 /// \param loc is the starting address of the range
-Varnode* VarnodeBank::findCoveringInput(int4 s, const Address& loc) const
-
-{
+Varnode* VarnodeBank::findCoveringInput(int4 s, const Address& loc) const {
     VarnodeDefSet::const_iterator iter;
     Varnode* vn;
     iter = beginDef(Varnode::input, loc);
@@ -1606,9 +1472,7 @@ Varnode* VarnodeBank::findCoveringInput(int4 s, const Address& loc) const
 /// \param s is the number of bytes in the given range
 /// \param loc is the starting address of the given range
 /// \return \b true if there is an input Varnode that overlaps the range
-bool VarnodeBank::hasInputIntersection(int4 s, const Address& loc) const
-
-{
+bool VarnodeBank::hasInputIntersection(int4 s, const Address& loc) const {
     VarnodeDefSet::const_iterator iter;
     Varnode* vn;
     iter = beginDef(Varnode::input, loc);
@@ -1630,9 +1494,7 @@ bool VarnodeBank::hasInputIntersection(int4 s, const Address& loc) const
 ///
 /// \param spaceid is the given address space
 /// \return the beginning iterator
-VarnodeLocSet::const_iterator VarnodeBank::beginLoc(AddrSpace* spaceid) const
-
-{
+VarnodeLocSet::const_iterator VarnodeBank::beginLoc(AddrSpace* spaceid) const {
     searchvn.loc = Address(spaceid, 0);
     return loc_tree.lower_bound(&searchvn);
 }
@@ -1641,9 +1503,7 @@ VarnodeLocSet::const_iterator VarnodeBank::beginLoc(AddrSpace* spaceid) const
 ///
 /// \param spaceid is the given address space
 /// \return the ending iterator
-VarnodeLocSet::const_iterator VarnodeBank::endLoc(AddrSpace* spaceid) const
-
-{
+VarnodeLocSet::const_iterator VarnodeBank::endLoc(AddrSpace* spaceid) const {
     searchvn.loc = Address(manage->getNextSpaceInOrder(spaceid), 0);
     return loc_tree.lower_bound(&searchvn);
 }
@@ -1652,9 +1512,7 @@ VarnodeLocSet::const_iterator VarnodeBank::endLoc(AddrSpace* spaceid) const
 ///
 /// \param addr is the given starting address
 /// \return the beginning iterator
-VarnodeLocSet::const_iterator VarnodeBank::beginLoc(const Address& addr) const
-
-{
+VarnodeLocSet::const_iterator VarnodeBank::beginLoc(const Address& addr) const {
     searchvn.loc = addr;
     return loc_tree.lower_bound(&searchvn);
 }
@@ -1663,9 +1521,7 @@ VarnodeLocSet::const_iterator VarnodeBank::beginLoc(const Address& addr) const
 ///
 /// \param addr is the given starting address
 /// \return the ending iterator
-VarnodeLocSet::const_iterator VarnodeBank::endLoc(const Address& addr) const
-
-{
+VarnodeLocSet::const_iterator VarnodeBank::endLoc(const Address& addr) const {
     if (addr.getOffset() == addr.getSpace()->getHighest()) {
         AddrSpace* space = addr.getSpace();
         searchvn.loc = Address(manage->getNextSpaceInOrder(space), 0);
@@ -1679,9 +1535,7 @@ VarnodeLocSet::const_iterator VarnodeBank::endLoc(const Address& addr) const
 /// \param s is the given size
 /// \param addr is the given starting address
 /// \return the beginning iterator
-VarnodeLocSet::const_iterator VarnodeBank::beginLoc(int4 s, const Address& addr) const
-
-{
+VarnodeLocSet::const_iterator VarnodeBank::beginLoc(int4 s, const Address& addr) const {
     searchvn.size = s;
     searchvn.loc = addr;
     VarnodeLocSet::const_iterator iter = loc_tree.lower_bound(&searchvn);
@@ -1694,9 +1548,7 @@ VarnodeLocSet::const_iterator VarnodeBank::beginLoc(int4 s, const Address& addr)
 /// \param s is the given size
 /// \param addr is the given starting address
 /// \return the ending iterator
-VarnodeLocSet::const_iterator VarnodeBank::endLoc(int4 s, const Address& addr) const
-
-{
+VarnodeLocSet::const_iterator VarnodeBank::endLoc(int4 s, const Address& addr) const {
     searchvn.size = s + 1;
     searchvn.loc = addr;
     VarnodeLocSet::const_iterator iter = loc_tree.lower_bound(&searchvn);
@@ -1825,9 +1677,7 @@ VarnodeLocSet::const_iterator VarnodeBank::beginLoc(int4 s, const Address& addr,
 /// \param pc is the address of the PcodeOp defining the Varnode
 /// \param uniq is the sequence number of the PcodeOp or -1 for now sequence number restriction
 /// \return the ending iterator
-VarnodeLocSet::const_iterator VarnodeBank::endLoc(int4 s, const Address& addr, const Address& pc, uintm uniq) const
-
-{
+VarnodeLocSet::const_iterator VarnodeBank::endLoc(int4 s, const Address& addr, const Address& pc, uintm uniq) const {
     VarnodeLocSet::const_iterator iter;
     searchvn.size = s;
     searchvn.loc = addr;
@@ -1853,9 +1703,7 @@ VarnodeLocSet::const_iterator VarnodeBank::endLoc(int4 s, const Address& addr, c
 /// \param iter is an iterator to the given start Varnode
 /// \param bounds holds the array of iterator pairs passed back
 /// \return the union of Varnode flags across the range
-uint4 VarnodeBank::overlapLoc(VarnodeLocSet::const_iterator iter, vector<VarnodeLocSet::const_iterator>& bounds) const
-
-{
+uint4 VarnodeBank::overlapLoc(VarnodeLocSet::const_iterator iter, vector<VarnodeLocSet::const_iterator>& bounds) const {
     Varnode* vn = *iter;
     AddrSpace* spc = vn->getSpace();
     uintb off = vn->getOffset();
@@ -1893,9 +1741,7 @@ uint4 VarnodeBank::overlapLoc(VarnodeLocSet::const_iterator iter, vector<Varnode
 ///    - 0 for \e free Varnodes
 /// \param fl is the property restriction
 /// \return the beginning iterator
-VarnodeDefSet::const_iterator VarnodeBank::beginDef(uint4 fl) const
-
-{
+VarnodeDefSet::const_iterator VarnodeBank::beginDef(uint4 fl) const {
     VarnodeDefSet::const_iterator iter;
 
     if (fl == Varnode::input)
@@ -1931,9 +1777,7 @@ VarnodeDefSet::const_iterator VarnodeBank::beginDef(uint4 fl) const
 ///    - 0 for \e free Varnodes
 /// \param fl is the property restriction
 /// \return the ending iterator
-VarnodeDefSet::const_iterator VarnodeBank::endDef(uint4 fl) const
-
-{
+VarnodeDefSet::const_iterator VarnodeBank::endDef(uint4 fl) const {
     VarnodeDefSet::const_iterator iter;
 
     if (fl == Varnode::input) {                     // Highest input is lowest written
@@ -2003,9 +1847,7 @@ VarnodeDefSet::const_iterator VarnodeBank::beginDef(uint4 fl, const Address& add
 /// \param fl is the property restriction
 /// \param addr is the given starting address
 /// \return the ending iterator
-VarnodeDefSet::const_iterator VarnodeBank::endDef(uint4 fl, const Address& addr) const
-
-{
+VarnodeDefSet::const_iterator VarnodeBank::endDef(uint4 fl, const Address& addr) const {
     VarnodeDefSet::const_iterator iter;
 
     if (fl == Varnode::written)
@@ -2032,9 +1874,7 @@ VarnodeDefSet::const_iterator VarnodeBank::endDef(uint4 fl, const Address& addr)
 
 #ifdef VARBANK_DEBUG
 /// Check tree order is still accurate
-void VarnodeBank::verifyIntegrity(void) const
-
-{
+void VarnodeBank::verifyIntegrity(void) const {
     VarnodeLocSet::iterator iter;
     Varnode *vn, *lastvn;
 
@@ -2076,9 +1916,7 @@ void VarnodeBank::verifyIntegrity(void) const
 /// \param vn1 is the putative high Varnode
 /// \param vn2 is the putative low Varnode
 /// \return \b true if they are pieces of a whole
-bool contiguous_test(Varnode* vn1, Varnode* vn2)
-
-{
+bool contiguous_test(Varnode* vn1, Varnode* vn2) {
     if (vn1->isInput() || vn2->isInput()) {
         return false;
     }
@@ -2110,9 +1948,7 @@ bool contiguous_test(Varnode* vn1, Varnode* vn2)
 /// \param vn1 is the high Varnode
 /// \param vn2 is the low Varnode
 /// \return the whole Varnode
-Varnode* findContiguousWhole(Funcdata& data, Varnode* vn1, Varnode* vn2)
-
-{
+Varnode* findContiguousWhole(Funcdata& data, Varnode* vn1, Varnode* vn2) {
     if (vn1->isWritten())
         if (vn1->getDef()->code() == CPUI_SUBPIECE)
             return vn1->getDef()->getIn(0);

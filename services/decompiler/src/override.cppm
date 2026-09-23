@@ -29,9 +29,7 @@ ElementId ELEM_MULTISTAGEJUMP = ElementId("multistagejump", 222);
 ElementId ELEM_OVERRIDE = ElementId("override", 223);
 ElementId ELEM_PROTOOVERRIDE = ElementId("protooverride", 224);
 
-void Override::clear(void)
-
-{
+void Override::clear(void) {
     for (map<Address, FuncProto*>::iterator iter = protoover.begin(); iter != protoover.end(); ++iter)
         delete (*iter).second;
 
@@ -53,9 +51,7 @@ void Override::clear(void)
 /// \param index is the index of the address space
 /// \param glb is the Architecture object
 /// \return the generated message
-string Override::generateDeadcodeDelayMessage(int4 index, Architecture* glb)
-
-{
+string Override::generateDeadcodeDelayMessage(int4 index, Architecture* glb) {
     AddrSpace* spc = glb->getSpace(index);
     string res = "Restarted to delay deadcode elimination for space: " + spc->getName();
     return res;
@@ -68,9 +64,7 @@ string Override::generateDeadcodeDelayMessage(int4 index, Architecture* glb)
 /// mark this as a \e unstructured, when trying to structure the control-flow
 /// \param targetpc is the address of the branch instruction
 /// \param destpc is the destination address of the branch
-void Override::insertForceGoto(const Address& targetpc, const Address& destpc)
-
-{
+void Override::insertForceGoto(const Address& targetpc, const Address& destpc) {
     forcegoto[targetpc] = destpc;
 }
 
@@ -81,9 +75,7 @@ void Override::insertForceGoto(const Address& targetpc, const Address& destpc)
 /// delay for a specific address space to be increased so that new Varnode accesses can be discovered.
 /// \param spc is the address space to modify
 /// \param delay is the size of the delay (in passes)
-void Override::insertDeadcodeDelay(AddrSpace* spc, int4 delay)
-
-{
+void Override::insertDeadcodeDelay(AddrSpace* spc, int4 delay) {
     while (deadcodedelay.size() <= spc->getIndex())
         deadcodedelay.push_back(-1);
 
@@ -94,9 +86,7 @@ void Override::insertDeadcodeDelay(AddrSpace* spc, int4 delay)
 ///
 /// \param spc is the address space
 /// \return \b true if an override has already been installed
-bool Override::hasDeadcodeDelay(AddrSpace* spc) const
-
-{
+bool Override::hasDeadcodeDelay(AddrSpace* spc) const {
     int4 index = spc->getIndex();
     if (index >= deadcodedelay.size())
         return false;
@@ -112,9 +102,7 @@ bool Override::hasDeadcodeDelay(AddrSpace* spc) const
 /// the target address of the direct address
 /// \param callPoint is the address of the indirect call
 /// \param directAddr is the target address of the direct call
-void Override::insertDeindirect(const Address& callPoint, const Address& directAddr)
-
-{
+void Override::insertDeindirect(const Address& callPoint, const Address& directAddr) {
     deindirect[callPoint] = directAddr;
 }
 
@@ -124,9 +112,7 @@ void Override::insertDeindirect(const Address& callPoint, const Address& directA
 /// specific call instruction (direct or indirect).
 /// \param callpoint is the address of the call instruction
 /// \param p is the overriding function prototype
-void Override::insertProtoOverride(const Address& callpoint, FuncProto* p)
-
-{
+void Override::insertProtoOverride(const Address& callpoint, FuncProto* p) {
     map<Address, FuncProto*>::iterator iter;
 
     iter = protoover.find(callpoint);
@@ -140,9 +126,7 @@ void Override::insertProtoOverride(const Address& callpoint, FuncProto* p)
 /// \brief Flag an indirect jump for multistage analysis
 ///
 /// \param addr is the address of the indirect jump
-void Override::insertMultistageJump(const Address& addr)
-
-{
+void Override::insertMultistageJump(const Address& addr) {
     multistagejump.push_back(addr);
 }
 
@@ -151,9 +135,7 @@ void Override::insertMultistageJump(const Address& addr)
 /// Change the interpretation of a BRANCH, CALL, or RETURN
 /// \param addr is the address of the branch instruction
 /// \param type is the type of flow that should be forced
-void Override::insertFlowOverride(const Address& addr, const string& type)
-
-{
+void Override::insertFlowOverride(const Address& addr, const string& type) {
     Record* rec = Record::allocateFlow(type);
     pcodeover[addr] = rec;
 }
@@ -163,9 +145,7 @@ void Override::insertFlowOverride(const Address& addr, const string& type)
 /// \param addr is the address of the instruction
 /// \param dest is the new destination address
 /// \param type is the type of override to force
-void Override::insertDestinationOverride(const Address& addr, const Address& dest, const string& type)
-
-{
+void Override::insertDestinationOverride(const Address& addr, const Address& dest, const string& type) {
     Record* rec = Record::allocateCallDest(type, dest);
     pcodeover[addr] = rec;
 }
@@ -176,9 +156,7 @@ void Override::insertDestinationOverride(const Address& addr, const Address& des
 /// the call specification in
 /// \param data is the (calling) function
 /// \param fspecs is a reference to the call specification
-void Override::applyPrototype(Funcdata& data, FuncCallSpecs& fspecs) const
-
-{
+void Override::applyPrototype(Funcdata& data, FuncCallSpecs& fspecs) const {
     if (!protoover.empty()) {
         map<Address, FuncProto*>::const_iterator iter = protoover.find(fspecs.getOp()->getAddr());
         if (iter != protoover.end()) {
@@ -193,9 +171,7 @@ void Override::applyPrototype(Funcdata& data, FuncCallSpecs& fspecs) const
 /// the overriding target address of the direct call
 /// \param data is (calling) function
 /// \param fspecs is a reference to the call specification
-void Override::applyIndirect(Funcdata& data, FuncCallSpecs& fspecs) const
-
-{
+void Override::applyIndirect(Funcdata& data, FuncCallSpecs& fspecs) const {
     if (!deindirect.empty()) {
         map<Address, Address>::const_iterator iter = deindirect.find(fspecs.getOp()->getAddr());
         if (iter != deindirect.end())
@@ -207,9 +183,7 @@ void Override::applyIndirect(Funcdata& data, FuncCallSpecs& fspecs) const
 ///
 /// Given the address of an indirect jump, look for the multistate command
 /// \param addr is the address of the indirect jump
-bool Override::queryMultistageJumptable(const Address& addr) const
-
-{
+bool Override::queryMultistageJumptable(const Address& addr) const {
     for (int4 i = 0; i < multistagejump.size(); ++i) {
         if (multistagejump[i] == addr)
             return true;
@@ -220,9 +194,7 @@ bool Override::queryMultistageJumptable(const Address& addr) const
 /// \brief Push all the force-goto overrides into the function
 ///
 /// \param data is the function
-void Override::applyForceGoto(Funcdata& data) const
-
-{
+void Override::applyForceGoto(Funcdata& data) const {
     map<Address, Address>::const_iterator iter;
 
     for (iter = forcegoto.begin(); iter != forcegoto.end(); ++iter)
@@ -233,9 +205,7 @@ void Override::applyForceGoto(Funcdata& data) const
 ///
 /// Look for delays of each address space and apply them to the Heritage object
 /// \param data is the function
-void Override::applyDeadCodeDelay(Funcdata& data) const
-
-{
+void Override::applyDeadCodeDelay(Funcdata& data) const {
     Architecture* glb = data.getArch();
     for (int4 i = 0; i < deadcodedelay.size(); ++i) {
         int4 delay = deadcodedelay[i];
@@ -250,9 +220,7 @@ void Override::applyDeadCodeDelay(Funcdata& data) const
 ///
 /// \param addr is the address of a branch instruction
 /// \return the override record or null if there is no override
-const Override::Record* Override::getPCodeOverride(const Address& addr) const
-
-{
+const Override::Record* Override::getPCodeOverride(const Address& addr) const {
     map<Address, Record*>::const_iterator iter;
     iter = pcodeover.find(addr);
     if (iter == pcodeover.end())
@@ -265,9 +233,7 @@ const Override::Record* Override::getPCodeOverride(const Address& addr) const
 /// Give a description of each override, one per line, that is suitable for debug
 /// \param s is the output stream
 /// \param glb is the Architecture
-void Override::printRaw(ostream& s, Architecture* glb) const
-
-{
+void Override::printRaw(ostream& s, Architecture* glb) const {
     for (map<Address, Address>::const_iterator iter = forcegoto.begin(); iter != forcegoto.end(); ++iter)
         s << "force goto at " << (*iter).first << " jumping to " << (*iter).second << endl;
 
@@ -296,9 +262,7 @@ void Override::printRaw(ostream& s, Architecture* glb) const
 /// Message are designed to be displayed in the function header comment
 /// \param messagelist will hold the generated list of messages
 /// \param glb is the Architecture
-void Override::generateOverrideMessages(vector<string>& messagelist, Architecture* glb) const
-
-{
+void Override::generateOverrideMessages(vector<string>& messagelist, Architecture* glb) const {
     // Generate deadcode delay messages
     for (int4 i = 0; i < deadcodedelay.size(); ++i) {
         if (deadcodedelay[i] >= 0)
@@ -311,9 +275,7 @@ void Override::generateOverrideMessages(vector<string>& messagelist, Architectur
 /// All the commands are written as children of a root \<override> element.
 /// \param encoder is the stream encoder
 /// \param glb is the Architecture
-void Override::encode(Encoder& encoder, Architecture* glb) const
-
-{
+void Override::encode(Encoder& encoder, Architecture* glb) const {
     if (forcegoto.empty() && deadcodedelay.empty() && deindirect.empty() && protoover.empty() &&
         multistagejump.empty() && pcodeover.empty())
         return;
@@ -359,9 +321,7 @@ void Override::encode(Encoder& encoder, Architecture* glb) const
 ///
 /// \param decoder is the stream decoder
 /// \param glb is the Architecture
-void Override::decode(Decoder& decoder, Architecture* glb)
-
-{
+void Override::decode(Decoder& decoder, Architecture* glb) {
     uint4 elemId = decoder.openElement(ELEM_OVERRIDE);
     for (;;) {
         uint4 subId = decoder.openElement();
@@ -408,9 +368,7 @@ void Override::decode(Decoder& decoder, Architecture* glb)
 /// Flow records take no additional parameters to construct
 /// \param name is the particular flow override name
 /// \return a newly allocated flow override record
-Override::Record* Override::Record::allocateFlow(const string& name)
-
-{
+Override::Record* Override::Record::allocateFlow(const string& name) {
     if (name == Branch::NAME)
         return new Branch();
     else if (name == Call::NAME)
@@ -425,9 +383,7 @@ Override::Record* Override::Record::allocateFlow(const string& name)
 /// \param name is the particular call destination override name
 /// \param dest is the new destination address
 /// \return a newly allocated destination override record
-Override::Record* Override::Record::allocateCallDest(const string& name, const Address& dest)
-
-{
+Override::Record* Override::Record::allocateCallDest(const string& name, const Address& dest) {
     if (name == CallotherCall::NAME)
         return new CallotherCall(dest);
     else if (name == CallotherBranch::NAME)
@@ -443,9 +399,7 @@ Override::Record* Override::Record::allocateCallDest(const string& name, const A
 
 const string Override::Branch::NAME = "branch";
 
-void Override::Branch::performOverride(const Address& addr, Funcdata& data) const
-
-{
+void Override::Branch::performOverride(const Address& addr, Funcdata& data) const {
     PcodeOp* op = data.findPrimaryBranch(addr, false, true, false, true);
 
     if (op == (PcodeOp*)0 || !op->isDead())
@@ -459,26 +413,20 @@ void Override::Branch::performOverride(const Address& addr, Funcdata& data) cons
         data.opSetOpcode(op, CPUI_BRANCHIND);
 }
 
-void Override::Branch::encode(Encoder& encoder, const Address& addr) const
-
-{
+void Override::Branch::encode(Encoder& encoder, const Address& addr) const {
     encoder.openElement(ELEM_FLOW);
     encoder.writeString(ATTRIB_TYPE, NAME);
     addr.encode(encoder);
     encoder.closeElement(ELEM_FLOW);
 }
 
-void Override::Branch::printRaw(ostream& s, const Address& addr) const
-
-{
+void Override::Branch::printRaw(ostream& s, const Address& addr) const {
     s << "override CALL, CALLIND, or RETURN at " << addr << " to a BRANCH" << endl;
 }
 
 const string Override::Call::NAME = "call";
 
-void Override::Call::performOverride(const Address& addr, Funcdata& data) const
-
-{
+void Override::Call::performOverride(const Address& addr, Funcdata& data) const {
     PcodeOp* op = data.findPrimaryBranch(addr, true, false, false, true);
 
     if (op == (PcodeOp*)0 || !op->isDead())
@@ -494,26 +442,20 @@ void Override::Call::performOverride(const Address& addr, Funcdata& data) const
         data.opSetOpcode(op, CPUI_CALLIND);
 }
 
-void Override::Call::encode(Encoder& encoder, const Address& addr) const
-
-{
+void Override::Call::encode(Encoder& encoder, const Address& addr) const {
     encoder.openElement(ELEM_FLOW);
     encoder.writeString(ATTRIB_TYPE, NAME);
     addr.encode(encoder);
     encoder.closeElement(ELEM_FLOW);
 }
 
-void Override::Call::printRaw(ostream& s, const Address& addr) const
-
-{
+void Override::Call::printRaw(ostream& s, const Address& addr) const {
     s << "override BRANCH, BRANCHIND, or RETURN at " << addr << " to a CALL" << endl;
 }
 
 const string Override::CallReturn::NAME = "callreturn";
 
-void Override::CallReturn::performOverride(const Address& addr, Funcdata& data) const
-
-{
+void Override::CallReturn::performOverride(const Address& addr, Funcdata& data) const {
     PcodeOp* op = data.findPrimaryBranch(addr, true, true, false, true);
 
     if (op == (PcodeOp*)0 || !op->isDead())
@@ -533,26 +475,20 @@ void Override::CallReturn::performOverride(const Address& addr, Funcdata& data) 
     data.opDeadInsertAfter(newReturn, op);
 }
 
-void Override::CallReturn::encode(Encoder& encoder, const Address& addr) const
-
-{
+void Override::CallReturn::encode(Encoder& encoder, const Address& addr) const {
     encoder.openElement(ELEM_FLOW);
     encoder.writeString(ATTRIB_TYPE, NAME);
     addr.encode(encoder);
     encoder.closeElement(ELEM_FLOW);
 }
 
-void Override::CallReturn::printRaw(ostream& s, const Address& addr) const
-
-{
+void Override::CallReturn::printRaw(ostream& s, const Address& addr) const {
     s << "override BRANCH, BRANCHIND, or RETURN at " << addr << " to a CALL followed by a RETURN" << endl;
 }
 
 const string Override::Return::NAME = "return";
 
-void Override::Return::performOverride(const Address& addr, Funcdata& data) const
-
-{
+void Override::Return::performOverride(const Address& addr, Funcdata& data) const {
     PcodeOp* op = data.findPrimaryBranch(addr, true, true, false, false);
     if (op == (PcodeOp*)0 || !op->isDead())
         throw LowlevelError("Could not apply RETURN override");
@@ -565,26 +501,20 @@ void Override::Return::performOverride(const Address& addr, Funcdata& data) cons
         data.opSetOpcode(op, CPUI_RETURN);
 }
 
-void Override::Return::encode(Encoder& encoder, const Address& addr) const
-
-{
+void Override::Return::encode(Encoder& encoder, const Address& addr) const {
     encoder.openElement(ELEM_FLOW);
     encoder.writeString(ATTRIB_TYPE, NAME);
     addr.encode(encoder);
     encoder.closeElement(ELEM_FLOW);
 }
 
-void Override::Return::printRaw(ostream& s, const Address& addr) const
-
-{
+void Override::Return::printRaw(ostream& s, const Address& addr) const {
     s << "override BRANCHIND or CALLIND at " << addr << " to a RETURN" << endl;
 }
 
 const string Override::CallotherCall::NAME = "callother_call";
 
-void Override::CallotherCall::performOverride(const Address& addr, Funcdata& data) const
-
-{
+void Override::CallotherCall::performOverride(const Address& addr, Funcdata& data) const {
     PcodeOp* op = data.findPrimaryBranch(addr, false, false, true, false);
     if (op == (PcodeOp*)0 || !op->isDead())
         throw LowlevelError("Could not apply CALLOTHER->CALL override");
@@ -592,9 +522,7 @@ void Override::CallotherCall::performOverride(const Address& addr, Funcdata& dat
     data.opSetInput(op, data.newCodeRef(callAddress), 0);
 }
 
-void Override::CallotherCall::encode(Encoder& encoder, const Address& addr) const
-
-{
+void Override::CallotherCall::encode(Encoder& encoder, const Address& addr) const {
     encoder.openElement(ELEM_CALLDEST);
     encoder.writeString(ATTRIB_TYPE, NAME);
     addr.encode(encoder);
@@ -602,17 +530,13 @@ void Override::CallotherCall::encode(Encoder& encoder, const Address& addr) cons
     encoder.closeElement(ELEM_CALLDEST);
 }
 
-void Override::CallotherCall::printRaw(ostream& s, const Address& addr) const
-
-{
+void Override::CallotherCall::printRaw(ostream& s, const Address& addr) const {
     s << "override CALLOTHER at " << addr << " to CALL directly to " << callAddress << endl;
 }
 
 const string Override::CallotherBranch::NAME = "callother_branch";
 
-void Override::CallotherBranch::performOverride(const Address& addr, Funcdata& data) const
-
-{
+void Override::CallotherBranch::performOverride(const Address& addr, Funcdata& data) const {
     PcodeOp* op = data.findPrimaryBranch(addr, false, false, true, false);
     if (op == (PcodeOp*)0 || !op->isDead())
         throw LowlevelError("Could not apply CALLOTHER->BRANCH override");
@@ -620,9 +544,7 @@ void Override::CallotherBranch::performOverride(const Address& addr, Funcdata& d
     data.opSetInput(op, data.newCodeRef(branchAddress), 0);
 }
 
-void Override::CallotherBranch::encode(Encoder& encoder, const Address& addr) const
-
-{
+void Override::CallotherBranch::encode(Encoder& encoder, const Address& addr) const {
     encoder.openElement(ELEM_CALLDEST);
     encoder.writeString(ATTRIB_TYPE, NAME);
     addr.encode(encoder);
@@ -630,17 +552,13 @@ void Override::CallotherBranch::encode(Encoder& encoder, const Address& addr) co
     encoder.closeElement(ELEM_CALLDEST);
 }
 
-void Override::CallotherBranch::printRaw(ostream& s, const Address& addr) const
-
-{
+void Override::CallotherBranch::printRaw(ostream& s, const Address& addr) const {
     s << "override CALLOTHER at " << addr << " to BRANCH directly to " << branchAddress << endl;
 }
 
 const string Override::CallCall::NAME = "call_call";
 
-void Override::CallCall::performOverride(const Address& addr, Funcdata& data) const
-
-{
+void Override::CallCall::performOverride(const Address& addr, Funcdata& data) const {
     PcodeOp* op = data.findPrimaryBranch(addr, false, true, false, false);
     if (op == (PcodeOp*)0 || !op->isDead())
         throw LowlevelError("Could not apply CALL destination override");
@@ -648,9 +566,7 @@ void Override::CallCall::performOverride(const Address& addr, Funcdata& data) co
     data.opSetInput(op, data.newCodeRef(callAddress), 0);
 }
 
-void Override::CallCall::encode(Encoder& encoder, const Address& addr) const
-
-{
+void Override::CallCall::encode(Encoder& encoder, const Address& addr) const {
     encoder.openElement(ELEM_CALLDEST);
     encoder.writeString(ATTRIB_TYPE, NAME);
     addr.encode(encoder);
@@ -658,9 +574,7 @@ void Override::CallCall::encode(Encoder& encoder, const Address& addr) const
     encoder.closeElement(ELEM_CALLDEST);
 }
 
-void Override::CallCall::printRaw(ostream& s, const Address& addr) const
-
-{
+void Override::CallCall::printRaw(ostream& s, const Address& addr) const {
     s << "override CALL at " << addr << " to call to a new address " << callAddress << endl;
 }
 

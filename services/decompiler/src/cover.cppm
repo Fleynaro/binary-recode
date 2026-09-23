@@ -29,9 +29,7 @@ const CoverBlock Cover::emptyBlock;
 /// Ordering is determined by comparing the values returned by this method.
 /// \param op is the PcodeOp and/or boundary point
 /// \return a value for comparison
-uintm CoverBlock::getUIndex(const PcodeOp* op)
-
-{
+uintm CoverBlock::getUIndex(const PcodeOp* op) {
     uintp switchval = (uintp)op;
     switch (switchval) {
         case 0: // Special marker for very beginning of block
@@ -59,9 +57,7 @@ uintm CoverBlock::getUIndex(const PcodeOp* op)
 ///
 /// \param op2 is the other CoverBlock to compare
 /// \return the intersection characterization
-int4 CoverBlock::intersect(const CoverBlock& op2) const
-
-{
+int4 CoverBlock::intersect(const CoverBlock& op2) const {
     uintm ustart, ustop;
     uintm u2start, u2stop;
 
@@ -107,9 +103,7 @@ int4 CoverBlock::intersect(const CoverBlock& op2) const
 /// If the given PcodeOp or boundary point is contained in \b this range, return true.
 /// \param point is the given PcodeOp
 /// \return \b true if the point is contained
-bool CoverBlock::contain(const PcodeOp* point) const
-
-{
+bool CoverBlock::contain(const PcodeOp* point) const {
     uintm ustart, ustop, upoint;
 
     if (empty())
@@ -130,9 +124,7 @@ bool CoverBlock::contain(const PcodeOp* point) const
 ///
 /// \param point is the given PcodeOp point
 /// \return the characterization
-int4 CoverBlock::boundary(const PcodeOp* point) const
-
-{
+int4 CoverBlock::boundary(const PcodeOp* point) const {
     uintm val;
 
     if (empty())
@@ -150,9 +142,7 @@ int4 CoverBlock::boundary(const PcodeOp* point) const
 /// Compute the union of \b this with the other given CoverBlock,
 /// replacing \b this in place.
 /// \param op2 is the other given CoverBlock
-void CoverBlock::merge(const CoverBlock& op2)
-
-{
+void CoverBlock::merge(const CoverBlock& op2) {
     bool internal1, internal2, internal3, internal4;
     uintm ustart, u2start;
 
@@ -192,9 +182,7 @@ void CoverBlock::merge(const CoverBlock& op2)
 
 /// Print a description of the covered range of ops in this block
 /// \param s is the output stream
-void CoverBlock::print(ostream& s) const
-
-{
+void CoverBlock::print(ostream& s) const {
     uintm ustart, ustop;
 
     if (empty()) {
@@ -227,9 +215,7 @@ void CoverBlock::print(ostream& s) const
 /// smaller, equal, or bigger index than the other Cover's first block.
 /// \param op2 is the other Cover
 /// \return the comparison value
-int4 Cover::compareTo(const Cover& op2) const
-
-{
+int4 Cover::compareTo(const Cover& op2) const {
     int4 a, b;
 
     map<int4, CoverBlock>::const_iterator iter;
@@ -256,9 +242,7 @@ int4 Cover::compareTo(const Cover& op2) const
 /// is covered by \b this
 /// \param i is the index of the given block
 /// \return a reference to the corresponding CoverBlock
-const CoverBlock& Cover::getCoverBlock(int4 i) const
-
-{
+const CoverBlock& Cover::getCoverBlock(int4 i) const {
     map<int4, CoverBlock>::const_iterator iter = cover.find(i);
     if (iter == cover.end())
         return emptyBlock;
@@ -272,9 +256,7 @@ const CoverBlock& Cover::getCoverBlock(int4 i) const
 ///
 /// \param op2 is the other Cover
 /// \return the intersection characterization
-int4 Cover::intersect(const Cover& op2) const
-
-{
+int4 Cover::intersect(const Cover& op2) const {
     map<int4, CoverBlock>::const_iterator iter, iter2;
     int4 res, newres;
 
@@ -313,9 +295,7 @@ int4 Cover::intersect(const Cover& op2) const
 /// \param listout will hold the list of intersecting block indices
 /// \param op2 is the other Cover
 /// \param level is the characterization threshold which must be exceeded
-void Cover::intersectList(vector<int4>& listout, const Cover& op2, int4 level) const
-
-{
+void Cover::intersectList(vector<int4>& listout, const Cover& op2, int4 level) const {
     map<int4, CoverBlock>::const_iterator iter, iter2;
     int4 val;
 
@@ -350,9 +330,7 @@ void Cover::intersectList(vector<int4>& listout, const Cover& op2, int4 level) c
 /// \param opSet is the given set of PcodeOps
 /// \param rep is the representative Varnode to use for secondary testing
 /// \return \b true is there is an intersection with \b this
-bool Cover::intersect(const PcodeOpSet& opSet, Varnode* rep) const
-
-{
+bool Cover::intersect(const PcodeOpSet& opSet, Varnode* rep) const {
     if (opSet.opList.empty())
         return false;
     int4 setBlock = 0;
@@ -401,9 +379,7 @@ bool Cover::intersect(const PcodeOpSet& opSet, Varnode* rep) const
 /// \param blk is the index of the given block
 /// \param op2 is the other Cover
 /// \return the characterization
-int4 Cover::intersectByBlock(int4 blk, const Cover& op2) const
-
-{
+int4 Cover::intersectByBlock(int4 blk, const Cover& op2) const {
     map<int4, CoverBlock>::const_iterator iter;
 
     iter = cover.find(blk);
@@ -424,9 +400,7 @@ int4 Cover::intersectByBlock(int4 blk, const Cover& op2) const
 /// \param op is the given PcodeOp
 /// \param max is 1 to test for any containment, 2 to force interior containment
 /// \return true if there is containment
-bool Cover::contain(const PcodeOp* op, int4 max) const
-
-{
+bool Cover::contain(const PcodeOp* op, int4 max) const {
     map<int4, CoverBlock>::const_iterator iter;
 
     iter = cover.find(op->getParent()->getIndex());
@@ -455,9 +429,7 @@ bool Cover::contain(const PcodeOp* op, int4 max) const
 ///
 /// \param vn is the given Varnode
 /// \return the containment characterization
-int4 Cover::containVarnodeDef(const Varnode* vn) const
-
-{
+int4 Cover::containVarnodeDef(const Varnode* vn) const {
     const PcodeOp* op = vn->getDef();
     int4 blk;
 
@@ -481,9 +453,7 @@ int4 Cover::containVarnodeDef(const Varnode* vn) const
 }
 
 /// \param op2 is the other Cover
-void Cover::merge(const Cover& op2)
-
-{
+void Cover::merge(const Cover& op2) {
     map<int4, CoverBlock>::const_iterator iter;
 
     for (iter = op2.cover.begin(); iter != op2.cover.end(); ++iter)
@@ -493,9 +463,7 @@ void Cover::merge(const Cover& op2)
 /// The cover is set to all p-code ops between the point where
 /// the Varnode is defined and all the points where it is read
 /// \param vn is the single Varnode
-void Cover::rebuild(const Varnode* vn)
-
-{
+void Cover::rebuild(const Varnode* vn) {
     vector<const Varnode*> path(1, vn);
     int4 pos = 0;
 
@@ -517,9 +485,7 @@ void Cover::rebuild(const Varnode* vn)
 /// Any previous cover is removed. Calling this with an
 /// input Varnode still produces a valid Cover.
 /// \param vn is the Varnode
-void Cover::addDefPoint(const Varnode* vn)
-
-{
+void Cover::addDefPoint(const Varnode* vn) {
     const PcodeOp* def;
 
     cover.clear();
@@ -539,9 +505,7 @@ void Cover::addDefPoint(const Varnode* vn)
 /// Add to \b this Cover recursively, starting at bottom of the given block
 /// and filling in backward until we run into existing cover.
 /// \param bl is the starting block to add
-void Cover::addRefRecurse(const FlowBlock* bl)
-
-{
+void Cover::addRefRecurse(const FlowBlock* bl) {
     int4 j;
     uintm ustart, ustop;
 
@@ -576,9 +540,7 @@ void Cover::addRefRecurse(const FlowBlock* bl)
 /// we run into existing cover.
 /// \param ref is the reading PcodeOp
 /// \param vn is the Varnode being read
-void Cover::addRefPoint(const PcodeOp* ref, const Varnode* vn)
-
-{
+void Cover::addRefPoint(const PcodeOp* ref, const Varnode* vn) {
     int4 j;
     const FlowBlock* bl;
     uintm ustop;
@@ -624,9 +586,7 @@ void Cover::addRefPoint(const PcodeOp* ref, const Varnode* vn)
 }
 
 /// \param s is the output stream
-void Cover::print(ostream& s) const
-
-{
+void Cover::print(ostream& s) const {
     map<int4, CoverBlock>::const_iterator iter;
 
     for (iter = cover.begin(); iter != cover.end(); ++iter) {
@@ -636,9 +596,7 @@ void Cover::print(ostream& s) const
     }
 }
 
-void PcodeOpSet::finalize(void)
-
-{
+void PcodeOpSet::finalize(void) {
     sort(opList.begin(), opList.end(), compareByBlock);
     int4 blockNum = -1;
     for (int4 i = 0; i < opList.size(); ++i) {
@@ -655,9 +613,7 @@ void PcodeOpSet::finalize(void)
 /// \param a is the first PcodeOp to compare
 /// \param b is the second PcodeOp to compare
 /// \return \b true if the first PcodeOp should be ordered before the second
-bool PcodeOpSet::compareByBlock(const PcodeOp* a, const PcodeOp* b)
-
-{
+bool PcodeOpSet::compareByBlock(const PcodeOp* a, const PcodeOp* b) {
     if (a->getParent() != b->getParent())
         return (a->getParent()->getIndex() < b->getParent()->getIndex());
     return a->getSeqNum().getOrder() < b->getSeqNum().getOrder();

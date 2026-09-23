@@ -35,9 +35,7 @@ Comment::Comment(uint4 tp, const Address& fad, const Address& ad, int4 uq, const
 
 /// The single comment is encoded as a \<comment> element.
 /// \param encoder is the stream encoder
-void Comment::encode(Encoder& encoder) const
-
-{
+void Comment::encode(Encoder& encoder) const {
     string tpname = Comment::decodeCommentType(type);
     encoder.openElement(ELEM_COMMENT);
     encoder.writeString(ATTRIB_TYPE, tpname);
@@ -55,9 +53,7 @@ void Comment::encode(Encoder& encoder) const
 
 /// Parse a \<comment> element from the given stream decoder
 /// \param decoder is the given stream decoder
-void Comment::decode(Decoder& decoder)
-
-{
+void Comment::decode(Decoder& decoder) {
     emitted = false;
     type = 0;
     uint4 elemId = decoder.openElement(ELEM_COMMENT);
@@ -75,9 +71,7 @@ void Comment::decode(Decoder& decoder)
 
 /// \param name is a string representation of a single comment property
 /// \return the enumerated property type
-uint4 Comment::encodeCommentType(const string& name)
-
-{
+uint4 Comment::encodeCommentType(const string& name) {
     if (name == "user1")
         return Comment::user1;
     if (name == "user2")
@@ -95,9 +89,7 @@ uint4 Comment::encodeCommentType(const string& name)
 
 /// \param val is a single comment property
 /// \return the string representation of the property
-string Comment::decodeCommentType(uint4 val)
-
-{
+string Comment::decodeCommentType(uint4 val) {
     switch (val) {
         case user1:
             return "user1";
@@ -120,9 +112,7 @@ string Comment::decodeCommentType(uint4 val)
 /// \param a is the first Comment to compare
 /// \param b is the second
 /// \return \b true is the first is ordered before the second
-bool CommentOrder::operator()(const Comment* a, const Comment* b) const
-
-{
+bool CommentOrder::operator()(const Comment* a, const Comment* b) const {
     if (a->getFuncAddr() != b->getFuncAddr())
         return (a->getFuncAddr() < b->getFuncAddr());
     if (a->getAddr() != b->getAddr())
@@ -134,18 +124,14 @@ bool CommentOrder::operator()(const Comment* a, const Comment* b) const
 
 CommentDatabaseInternal::CommentDatabaseInternal(void) : CommentDatabase() {}
 
-CommentDatabaseInternal::~CommentDatabaseInternal(void)
-
-{
+CommentDatabaseInternal::~CommentDatabaseInternal(void) {
     CommentSet::iterator iter;
 
     for (iter = commentset.begin(); iter != commentset.end(); ++iter)
         delete *iter;
 }
 
-void CommentDatabaseInternal::clear(void)
-
-{
+void CommentDatabaseInternal::clear(void) {
     CommentSet::iterator iter;
 
     for (iter = commentset.begin(); iter != commentset.end(); ++iter)
@@ -153,9 +139,7 @@ void CommentDatabaseInternal::clear(void)
     commentset.clear();
 }
 
-void CommentDatabaseInternal::clearType(const Address& fad, uint4 tp)
-
-{
+void CommentDatabaseInternal::clearType(const Address& fad, uint4 tp) {
     Comment testcommbeg(0, fad, Address(Address::m_minimal), 0, "");
     Comment testcommend(0, fad, Address(Address::m_maximal), 65535, "");
 
@@ -211,30 +195,22 @@ bool CommentDatabaseInternal::addCommentNoDuplicate(uint4 tp, const Address& fad
     return true;
 }
 
-void CommentDatabaseInternal::deleteComment(Comment* com)
-
-{
+void CommentDatabaseInternal::deleteComment(Comment* com) {
     commentset.erase(com);
     delete com;
 }
 
-CommentSet::const_iterator CommentDatabaseInternal::beginComment(const Address& fad) const
-
-{
+CommentSet::const_iterator CommentDatabaseInternal::beginComment(const Address& fad) const {
     Comment testcomm(0, fad, Address(Address::m_minimal), 0, "");
     return commentset.lower_bound(&testcomm);
 }
 
-CommentSet::const_iterator CommentDatabaseInternal::endComment(const Address& fad) const
-
-{
+CommentSet::const_iterator CommentDatabaseInternal::endComment(const Address& fad) const {
     Comment testcomm(0, fad, Address(Address::m_maximal), 65535, "");
     return commentset.lower_bound(&testcomm);
 }
 
-void CommentDatabaseInternal::encode(Encoder& encoder) const
-
-{
+void CommentDatabaseInternal::encode(Encoder& encoder) const {
     CommentSet::const_iterator iter;
 
     encoder.openElement(ELEM_COMMENTDB);
@@ -243,9 +219,7 @@ void CommentDatabaseInternal::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_COMMENTDB);
 }
 
-void CommentDatabaseInternal::decode(Decoder& decoder)
-
-{
+void CommentDatabaseInternal::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_COMMENTDB);
     while (decoder.peekElement() != 0) {
         Comment com;
@@ -260,9 +234,7 @@ void CommentDatabaseInternal::decode(Decoder& decoder)
 /// \param comm is the given Comment
 /// \param fd is the function owning the Comment
 /// \return \b true if the Comment could be positioned at all
-bool CommentSorter::findPosition(Subsort& subsort, Comment* comm, const Funcdata* fd)
-
-{
+bool CommentSorter::findPosition(Subsort& subsort, Comment* comm, const Funcdata* fd) {
     if (comm->getType() == 0)
         return false;
     const Address& fad(fd->getAddress());
@@ -353,9 +325,7 @@ void CommentSorter::setupFunctionList(uint4 tp, const Funcdata* fd, const Commen
 /// basic block, so it is known where to stop emitting comments within the
 /// block for emitting the statement.
 /// \param op is the p-code representing the root of a statement
-void CommentSorter::setupOpList(const PcodeOp* op)
-
-{
+void CommentSorter::setupOpList(const PcodeOp* op) {
     if (op == (const PcodeOp*)0) { // If NULL op
         opstop = stop;             // pick up any remaining comments in this basic block
         return;
@@ -370,9 +340,7 @@ void CommentSorter::setupOpList(const PcodeOp* op)
 /// Find iterators that bound everything in the basic block
 ///
 /// \param bl is the basic block
-void CommentSorter::setupBlockList(const FlowBlock* bl)
-
-{
+void CommentSorter::setupBlockList(const FlowBlock* bl) {
     Subsort subsort;
     subsort.index = bl->getIndex();
     subsort.order = 0;
@@ -385,9 +353,7 @@ void CommentSorter::setupBlockList(const FlowBlock* bl)
 
 /// Header comments are grouped together. Set up iterators.
 /// \param headerType selects either \b header_basic or \b header_unplaced comments
-void CommentSorter::setupHeader(uint4 headerType)
-
-{
+void CommentSorter::setupHeader(uint4 headerType) {
     Subsort subsort;
     subsort.index = -1;
     subsort.order = headerType;

@@ -47,9 +47,7 @@ uint8 Symbol::ID_BASE = 0x4000000000000000L;
 
 /// Get data used to sub-sort entries (in a rangemap) at the same address
 /// \return the sub-sort object
-SymbolRange::subsorttype SymbolRange::getSubsort(void) const
-
-{
+SymbolRange::subsorttype SymbolRange::getSubsort(void) const {
     subsorttype res; // Minimal subsort
     if ((entry->getSymbol()->getFlags() & Varnode::addrtied) == 0) {
         const Range* range = entry->getUseLimit().getFirstRange();
@@ -76,9 +74,7 @@ SymbolEntry::SymbolEntry(Symbol* sym) : symbol(sym) {
 /// \param sz is the number of bytes needed to store the Symbol (or \b this part of the Symbol) in memory
 /// \param off is the byte offset into the Symbol, if \b this represents a piece
 /// \param use is the range of code addresses where \b this mapping applies
-SymbolEntry::SymbolEntry(Symbol* sym, uint4 exflags, int4 sz, int4 off, const RangeList& use)
-
-{
+SymbolEntry::SymbolEntry(Symbol* sym, uint4 exflags, int4 sz, int4 off, const RangeList& use) {
     size = sz;
     symbol = sym;
     extraflags = exflags;
@@ -91,9 +87,7 @@ SymbolEntry::SymbolEntry(Symbol* sym, uint4 exflags, int4 sz, int4 off, const Ra
 /// This storage location may only hold the Symbol value for a limited portion of the code.
 /// \param usepoint is the given code address to test
 /// \return \b true if \b this storage is valid at the given address
-bool SymbolEntry::inUse(const Address& usepoint) const
-
-{
+bool SymbolEntry::inUse(const Address& usepoint) const {
     if (isAddrTied())
         return true; // Valid throughout scope
     if (usepoint.isInvalid())
@@ -101,9 +95,7 @@ bool SymbolEntry::inUse(const Address& usepoint) const
     return uselimit.inRange(usepoint, 1);
 }
 
-Address SymbolEntry::getFirstUseAddress(void) const
-
-{
+Address SymbolEntry::getFirstUseAddress(void) const {
     const Range* rng = uselimit.getFirstRange();
     if (rng == (const Range*)0)
         return Address();
@@ -114,9 +106,7 @@ Address SymbolEntry::getFirstUseAddress(void) const
 /// Varnode's attached data-type to match the Symbol
 /// \param vn is the Varnode to modify
 /// \return true if the data-type was changed
-bool SymbolEntry::updateType(Varnode* vn) const
-
-{
+bool SymbolEntry::updateType(Varnode* vn) const {
     if ((symbol->getFlags() & Varnode::typelock) != 0) { // Type will just get replaced if not locked
         Datatype* dt = getSizedType(vn->getAddr(), vn->getSize());
         if (dt != (Datatype*)0)
@@ -134,17 +124,13 @@ bool SymbolEntry::updateType(Varnode* vn) const
 MapEntry::MapEntry(Symbol* sym, uint4 exflags, const Address& ad, int4 sz, int4 off, const RangeList& use)
     : SymbolEntry(sym, exflags, sz, off, use), addr(ad) {}
 
-Datatype* MapEntry::getSizedType(const Address& inaddr, int4 sz) const
-
-{
+Datatype* MapEntry::getSizedType(const Address& inaddr, int4 sz) const {
     int4 off = (int4)(inaddr.getOffset() - addr.getOffset()) + offset;
     Datatype* cur = symbol->getType();
     return symbol->getScope()->getArch()->types->getExactPiece(cur, off, sz);
 }
 
-void MapEntry::printEntry(ostream& s) const
-
-{
+void MapEntry::printEntry(ostream& s) const {
     s << symbol->getName() << " : ";
     s << addr.getShortcut();
     addr.printRaw(s);
@@ -155,18 +141,14 @@ void MapEntry::printEntry(ostream& s) const
     uselimit.printBounds(s);
 }
 
-void MapEntry::encode(Encoder& encoder) const
-
-{
+void MapEntry::encode(Encoder& encoder) const {
     if (isPiece())
         return; // Don't save a piece
     addr.encode(encoder);
     uselimit.encode(encoder);
 }
 
-void MapEntry::decode(Decoder& decoder)
-
-{
+void MapEntry::decode(Decoder& decoder) {
     addr = Address::decode(decoder);
     if (addr.isInvalid())
         throw LowlevelError("Invalid address decoding MapEntry");
@@ -185,16 +167,12 @@ MapEntryConflict::MapEntryConflict(Symbol* sym, Varnode* vn) : MapEntry(sym) {
     entrytype = conflict_entry;
 }
 
-void MapEntryConflict::printEntry(ostream& s) const
-
-{
+void MapEntryConflict::printEntry(ostream& s) const {
     MapEntry::printEntry(s);
     s << " (conflicts)";
 }
 
-void MapEntryConflict::encode(Encoder& encoder) const
-
-{
+void MapEntryConflict::encode(Encoder& encoder) const {
     if (isPiece())
         return; // Don't save a piece
     encoder.openElement(ELEM_HASH);
@@ -203,9 +181,7 @@ void MapEntryConflict::encode(Encoder& encoder) const
     uselimit.encode(encoder);
 }
 
-void MapEntryConflict::decode(Decoder& decoder)
-
-{
+void MapEntryConflict::decode(Decoder& decoder) {
     throw LowlevelError("Cannot decode MapEntryConflict");
 }
 
@@ -224,16 +200,12 @@ DynamicEntry::DynamicEntry(Symbol* sym, uint4 exfl, uint8 h, int4 off, int4 sz, 
     entrytype = dynamic_entry;
 }
 
-Datatype* DynamicEntry::getSizedType(const Address& inaddr, int4 sz) const
-
-{
+Datatype* DynamicEntry::getSizedType(const Address& inaddr, int4 sz) const {
     Datatype* cur = symbol->getType();
     return symbol->getScope()->getArch()->types->getExactPiece(cur, offset, sz);
 }
 
-void DynamicEntry::printEntry(ostream& s) const
-
-{
+void DynamicEntry::printEntry(ostream& s) const {
     s << symbol->getName() << " : <dynamic>:";
     s << dec << (uint4)symbol->getType()->getSize();
     s << ' ';
@@ -242,9 +214,7 @@ void DynamicEntry::printEntry(ostream& s) const
     uselimit.printBounds(s);
 }
 
-void DynamicEntry::encode(Encoder& encoder) const
-
-{
+void DynamicEntry::encode(Encoder& encoder) const {
     if (isPiece())
         return; // Don't save a piece
     encoder.openElement(ELEM_HASH);
@@ -253,18 +223,14 @@ void DynamicEntry::encode(Encoder& encoder) const
     uselimit.encode(encoder);
 }
 
-void DynamicEntry::decode(Decoder& decoder)
-
-{
+void DynamicEntry::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_HASH);
     hash = decoder.readUnsignedInteger(ATTRIB_VAL);
     decoder.closeElement(elemId);
     uselimit.decode(decoder);
 }
 
-Symbol::~Symbol(void)
-
-{
+Symbol::~Symbol(void) {
     for (vector<SymbolEntry*>::iterator iter = mapentry.begin(); iter != mapentry.end(); ++iter)
         delete *iter;
 }
@@ -272,30 +238,18 @@ Symbol::~Symbol(void)
 /// Examine the data-type to decide if the Symbol has the special property
 /// called \b size_typelock, which indicates the \e size of the Symbol
 /// is locked, but the data-type is not locked (and can float)
-void Symbol::checkSizeTypeLock(void)
-
-{
+void Symbol::checkSizeTypeLock(void) {
     dispflags &= ~((uint4)size_typelock);
     if (isTypeLocked() && (type->getMetatype() == TYPE_UNKNOWN))
         dispflags |= size_typelock;
 }
 
 /// \param val is \b true if we are the "this" pointer
-void Symbol::setThisPointer(bool val)
-
-{
+void Symbol::setThisPointer(bool val) {
     if (val)
         dispflags |= is_this_ptr;
     else
         dispflags &= ~((uint4)is_this_ptr);
-}
-
-/// The name for a Symbol can be unspecified.  See ScopeInternal::buildUndefinedName
-/// \return \b true if the name of \b this is undefined
-bool Symbol::isNameUndefined(void) const
-
-{
-    return ((name.size() == 15) && (0 == name.compare(0, 7, "$$undef")));
 }
 
 /// Apply provider-owned local naming, typing, and optional stable identity after
@@ -303,9 +257,7 @@ bool Symbol::isNameUndefined(void) const
 /// variables by the printer. A non-zero provider id is persisted so later
 /// database recommendations refer to the same logical variable even when
 /// native map insertion order changes.
-void Symbol::setProviderInfo(const string& nm, Datatype* ct, uint8 providerId)
-
-{
+void Symbol::setProviderInfo(const string& nm, Datatype* ct, uint8 providerId) {
     name = nm;
     displayName = nm;
     type = ct;
@@ -317,9 +269,7 @@ void Symbol::setProviderInfo(const string& nm, Datatype* ct, uint8 providerId)
 /// If the given value is \b true, any Varnodes that map directly to \b this Symbol,
 /// will not be speculatively merged with other Varnodes.  (Required merges will still happen).
 /// \param val is the given boolean value
-void Symbol::setIsolated(bool val)
-
-{
+void Symbol::setIsolated(bool val) {
     if (val) {
         dispflags |= isolate;
         flags |= Varnode::typelock; // Isolated Symbol must be typelocked
@@ -329,9 +279,7 @@ void Symbol::setIsolated(bool val)
 }
 
 /// \return the first SymbolEntry
-SymbolEntry* Symbol::getFirstWholeMap(void) const
-
-{
+SymbolEntry* Symbol::getFirstWholeMap(void) const {
     if (mapentry.empty())
         throw LowlevelError("No mapping for symbol: " + name);
     return mapentry[0];
@@ -341,9 +289,7 @@ SymbolEntry* Symbol::getFirstWholeMap(void) const
 /// part of the whole Symbol.
 /// \param addr is an address within the desired storage location of the Symbol
 /// \return the first matching SymbolEntry
-MapEntry* Symbol::getMapEntry(const Address& addr) const
-
-{
+MapEntry* Symbol::getMapEntry(const Address& addr) const {
     for (int4 i = 0; i < mapentry.size(); ++i) {
         SymbolEntry* tmp = mapentry[i];
         if (tmp->isDynamic())
@@ -367,9 +313,7 @@ MapEntry* Symbol::getMapEntry(const Address& addr) const
 /// the position of the given SymbolEntry within the list.
 /// \param entry is the given SymbolEntry
 /// \return its position within the list or -1 if it is not in the list
-int4 Symbol::getMapEntryPosition(const SymbolEntry* entry) const
-
-{
+int4 Symbol::getMapEntryPosition(const SymbolEntry* entry) const {
     int4 pos = 0;
     for (int4 i = 0; i < mapentry.size(); ++i) {
         const SymbolEntry* tmp = mapentry[i];
@@ -389,9 +333,7 @@ int4 Symbol::getMapEntryPosition(const SymbolEntry* entry) const
 /// use scope is returned.
 /// \param useScope is the given scope where the symbol is being used
 /// \return the number of (extra) names needed to distinguish the symbol
-int4 Symbol::getResolutionDepth(const Scope* useScope) const
-
-{
+int4 Symbol::getResolutionDepth(const Scope* useScope) const {
     if (scope == useScope)
         return 0;                      // Symbol is in scope where it is used
     if (useScope == (const Scope*)0) { // Treat null useScope as resolving the full path
@@ -429,9 +371,7 @@ int4 Symbol::getResolutionDepth(const Scope* useScope) const
 }
 
 /// \param encoder is the stream encoder
-void Symbol::encodeHeader(Encoder& encoder) const
-
-{
+void Symbol::encodeHeader(Encoder& encoder) const {
     encoder.writeString(ATTRIB_NAME, name);
     encoder.writeUnsignedInteger(ATTRIB_ID, getId());
     if ((flags & Varnode::namelock) != 0)
@@ -460,9 +400,7 @@ void Symbol::encodeHeader(Encoder& encoder) const
 }
 
 /// \param decoder is the stream decoder
-void Symbol::decodeHeader(Decoder& decoder)
-
-{
+void Symbol::decodeHeader(Decoder& decoder) {
     name.clear();
     displayName.clear();
     category = no_category;
@@ -521,24 +459,18 @@ void Symbol::decodeHeader(Decoder& decoder)
 
 /// Encode the data-type for the Symbol
 /// \param encoder is the stream encoder
-void Symbol::encodeBody(Encoder& encoder) const
-
-{
+void Symbol::encodeBody(Encoder& encoder) const {
     type->encodeRef(encoder);
 }
 
 /// \param decoder is the stream decoder
-void Symbol::decodeBody(Decoder& decoder)
-
-{
+void Symbol::decodeBody(Decoder& decoder) {
     type = scope->getArch()->types->decodeType(decoder);
     checkSizeTypeLock();
 }
 
 /// \param encoder is the stream encoder
-void Symbol::encode(Encoder& encoder) const
-
-{
+void Symbol::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_SYMBOL);
     encodeHeader(encoder);
     encodeBody(encoder);
@@ -547,9 +479,7 @@ void Symbol::encode(Encoder& encoder) const
 
 /// Parse a Symbol from the next element in the stream
 /// \param decoder is the stream decoder
-void Symbol::decode(Decoder& decoder)
-
-{
+void Symbol::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_SYMBOL);
     decodeHeader(decoder);
 
@@ -563,15 +493,11 @@ void Symbol::decode(Decoder& decoder)
 /// the exact address of the Symbol. With functions, the bytes consumed by a SymbolEntry
 /// may not match the data-type size.
 /// \return the number of bytes in a default SymbolEntry
-int4 Symbol::getBytesConsumed(void) const
-
-{
+int4 Symbol::getBytesConsumed(void) const {
     return type->getSize();
 }
 
-void FunctionSymbol::buildType(void)
-
-{
+void FunctionSymbol::buildType(void) {
     TypeFactory* types = scope->getArch()->types;
     type = types->getTypeCode();
     flags |= Varnode::namelock | Varnode::typelock;
@@ -608,9 +534,7 @@ FunctionSymbol::~FunctionSymbol(void) {
         delete fd;
 }
 
-Funcdata* FunctionSymbol::getFunction(void)
-
-{
+Funcdata* FunctionSymbol::getFunction(void) {
     if (fd != (Funcdata*)0)
         return fd;
     MapEntry* entry = (MapEntry*)getFirstWholeMap();
@@ -618,9 +542,7 @@ Funcdata* FunctionSymbol::getFunction(void)
     return fd;
 }
 
-void FunctionSymbol::encode(Encoder& encoder) const
-
-{
+void FunctionSymbol::encode(Encoder& encoder) const {
     if (fd != (Funcdata*)0)
         fd->encode(encoder, symbolId, false, true); // Save the function itself
     else {
@@ -632,9 +554,7 @@ void FunctionSymbol::encode(Encoder& encoder) const
     }
 }
 
-void FunctionSymbol::decode(Decoder& decoder)
-
-{
+void FunctionSymbol::decode(Decoder& decoder) {
     uint4 elemId = decoder.peekElement();
     if (elemId == ELEM_FUNCTION) {
         fd = new Funcdata("", "", scope, Address(), this);
@@ -689,9 +609,7 @@ EquateSymbol::EquateSymbol(Scope* sc, const string& nm, uint4 format, uintb val)
 /// \param op2Value is the given value
 /// \param size is the number of bytes of precision
 /// \return \b true if it is a transformed form
-bool EquateSymbol::isValueClose(uintb op2Value, int4 size) const
-
-{
+bool EquateSymbol::isValueClose(uintb op2Value, int4 size) const {
     if (value == op2Value)
         return true;
     uintb mask = calc_mask(size);
@@ -714,9 +632,7 @@ bool EquateSymbol::isValueClose(uintb op2Value, int4 size) const
     return false;
 }
 
-void EquateSymbol::encode(Encoder& encoder) const
-
-{
+void EquateSymbol::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_EQUATESYMBOL);
     encodeHeader(encoder);
     encoder.openElement(ELEM_VALUE);
@@ -725,9 +641,7 @@ void EquateSymbol::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_EQUATESYMBOL);
 }
 
-void EquateSymbol::decode(Decoder& decoder)
-
-{
+void EquateSymbol::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_EQUATESYMBOL);
     decodeHeader(decoder);
 
@@ -754,9 +668,7 @@ UnionFacetSymbol::UnionFacetSymbol(Scope* sc, const string& nm, Datatype* unionD
     addrBased = isAddr;
 }
 
-void UnionFacetSymbol::encode(Encoder& encoder) const
-
-{
+void UnionFacetSymbol::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_FACETSYMBOL);
     encodeHeader(encoder);
     encoder.writeSignedInteger(ATTRIB_FIELD, fieldNum);
@@ -765,9 +677,7 @@ void UnionFacetSymbol::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_FACETSYMBOL);
 }
 
-void UnionFacetSymbol::decode(Decoder& decoder)
-
-{
+void UnionFacetSymbol::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_FACETSYMBOL);
     decodeHeader(decoder);
     fieldNum = decoder.readSignedInteger(ATTRIB_FIELD);
@@ -786,9 +696,7 @@ void UnionFacetSymbol::decode(Decoder& decoder)
 
 /// Label symbols don't really have a data-type, so we just put
 /// a size 1 placeholder.
-void LabSymbol::buildType(void)
-
-{
+void LabSymbol::buildType(void) {
     type = scope->getArch()->types->getBase(1, TYPE_UNKNOWN);
 }
 
@@ -805,26 +713,20 @@ LabSymbol::LabSymbol(Scope* sc) : Symbol(sc) {
     buildType();
 }
 
-void LabSymbol::encode(Encoder& encoder) const
-
-{
+void LabSymbol::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_LABELSYM);
     encodeHeader(encoder); // We never set category
     encoder.closeElement(ELEM_LABELSYM);
 }
 
-void LabSymbol::decode(Decoder& decoder)
-
-{
+void LabSymbol::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_LABELSYM);
     decodeHeader(decoder);
     decoder.closeElement(elemId);
 }
 
 /// Build name, type, and flags based on the placeholder address
-void ExternRefSymbol::buildNameType(void)
-
-{
+void ExternRefSymbol::buildNameType(void) {
     TypeFactory* typegrp = scope->getArch()->types;
     type = typegrp->getTypeCode();
     type = typegrp->getTypePointer(refaddr.getAddrSize(), type, refaddr.getSpace()->getWordSize());
@@ -848,18 +750,14 @@ ExternRefSymbol::ExternRefSymbol(Scope* sc, const Address& ref, const string& nm
     buildNameType();
 }
 
-void ExternRefSymbol::encode(Encoder& encoder) const
-
-{
+void ExternRefSymbol::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_EXTERNREFSYMBOL);
     encoder.writeString(ATTRIB_NAME, name);
     refaddr.encode(encoder);
     encoder.closeElement(ELEM_EXTERNREFSYMBOL);
 }
 
-void ExternRefSymbol::decode(Decoder& decoder)
-
-{
+void ExternRefSymbol::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_EXTERNREFSYMBOL);
     name.clear(); // Name is empty
     displayName.clear();
@@ -910,18 +808,14 @@ MapIterator MapIterator::operator++(int4 i) {
 /// Attach the child as an immediate sub-scope of \b this.
 /// Take responsibility of the child's memory: the child will be freed when this is freed.
 /// \param child is the Scope to make a child
-void Scope::attachScope(Scope* child)
-
-{
+void Scope::attachScope(Scope* child) {
     child->parent = this;
     children[child->uniqueId] = child; // uniqueId is guaranteed to be unique by Database
 }
 
 /// The indicated child Scope is deleted
 /// \param iter points to the Scope to delete
-void Scope::detachScope(ScopeMap::iterator iter)
-
-{
+void Scope::detachScope(ScopeMap::iterator iter) {
     Scope* child = (*iter).second;
     children.erase(iter);
     delete child;
@@ -933,9 +827,7 @@ void Scope::detachScope(ScopeMap::iterator iter)
 /// \param baseId is the scope id of the parent scope
 /// \param nm is the name of scope
 /// \return the hash of the parent id and name
-uint8 Scope::hashScopeName(uint8 baseId, const string& nm)
-
-{
+uint8 Scope::hashScopeName(uint8 baseId, const string& nm) {
     uint4 reg1 = (uint4)(baseId >> 32);
     uint4 reg2 = (uint4)baseId;
     reg1 = crc_update(reg1, 0xa9);
@@ -1131,29 +1023,17 @@ const Scope* Scope::stackCodeLabel(const Scope* scope1, const Scope* scope2, con
     return (const Scope*)0;
 }
 
-/// Attach \b this to the given function, which makes \b this the local scope for the function
-/// \param f is the given function to attach to
-void Scope::restrictScope(Funcdata* f)
-
-{
-    fd = f;
-}
-
 /// \param spc is the address space of the range
 /// \param first is the offset of the first byte in the range
 /// \param last is the offset of the last byte in the range
-void Scope::addRange(AddrSpace* spc, uintb first, uintb last)
-
-{
+void Scope::addRange(AddrSpace* spc, uintb first, uintb last) {
     rangetree.insertRange(spc, first, last);
 }
 
 /// \param spc is the address space of the range
 /// \param first is the offset of the first byte in the range
 /// \param last is the offset of the last byte in the range
-void Scope::removeRange(AddrSpace* spc, uintb first, uintb last)
-
-{
+void Scope::removeRange(AddrSpace* spc, uintb first, uintb last) {
     rangetree.removeRange(spc, first, last);
 }
 
@@ -1161,9 +1041,7 @@ void Scope::removeRange(AddrSpace* spc, uintb first, uintb last)
 /// The \e offset, \e size, and \e flags are filled in.
 /// Memory may be specified in terms of join addresses, which this method must unravel.
 /// \param entry is the given SymbolEntry
-void Scope::addMap(MapEntry* entry)
-
-{
+void Scope::addMap(MapEntry* entry) {
     // First set properties of this symbol based on scope
     //  entry.symbol->flags |= Varnode::mapped;
     if (isGlobal())
@@ -1217,9 +1095,7 @@ void Scope::addMap(MapEntry* entry)
 
 /// The \e offset, \e size, and \e flags are filled in.
 /// \param entry is the given SymbolEntry
-void Scope::addDynamic(DynamicEntry* entry)
-
-{
+void Scope::addDynamic(DynamicEntry* entry) {
     // First set properties of this symbol based on scope
     //  entry.symbol->flags |= Varnode::mapped;
     if (isGlobal())
@@ -1231,9 +1107,7 @@ void Scope::addDynamic(DynamicEntry* entry)
     addDynamicMapInternal(entry->symbol, entry);
 }
 
-Scope::~Scope(void)
-
-{
+Scope::~Scope(void) {
     ScopeMap::iterator iter = children.begin();
     while (iter != children.end()) {
         delete (*iter).second;
@@ -1247,9 +1121,7 @@ Scope::~Scope(void)
 /// the result list
 /// \param nm is the name to search for
 /// \param res is the result list
-void Scope::queryByName(const string& nm, vector<Symbol*>& res) const
-
-{
+void Scope::queryByName(const string& nm, vector<Symbol*>& res) const {
     findByName(nm, res);
     if (!res.empty())
         return;
@@ -1261,9 +1133,7 @@ void Scope::queryByName(const string& nm, vector<Symbol*>& res) const
 /// If there are no Symbols with that name in \b this Scope at all, recurse into the parent Scope.
 /// \param nm if the name to search for
 /// \return the Funcdata object of the matching function, or NULL if it doesn't exist
-Funcdata* Scope::queryFunction(const string& nm) const
-
-{
+Funcdata* Scope::queryFunction(const string& nm) const {
     vector<Symbol*> symList;
     queryByName(nm, symList);
     for (int4 i = 0; i < symList.size(); ++i) {
@@ -1280,9 +1150,7 @@ Funcdata* Scope::queryFunction(const string& nm) const
 /// \param addr is the given address
 /// \param usepoint is the point at which code accesses that address (may be \e invalid)
 /// \return the matching SymbolEntry
-MapEntry* Scope::queryByAddr(const Address& addr, const Address& usepoint) const
-
-{
+MapEntry* Scope::queryByAddr(const Address& addr, const Address& usepoint) const {
     MapEntry* res = (MapEntry*)0;
     const Scope* basescope = glb->symboltab->mapScope(this, addr, usepoint);
     stackAddr(basescope, (const Scope*)0, addr, usepoint, &res);
@@ -1295,9 +1163,7 @@ MapEntry* Scope::queryByAddr(const Address& addr, const Address& usepoint) const
 /// \param size is the number of bytes in the range
 /// \param usepoint is a point at which the Symbol is accessed (may be \e invalid)
 /// \return the matching SymbolEntry or NULL
-MapEntry* Scope::queryContainer(const Address& addr, int4 size, const Address& usepoint) const
-
-{
+MapEntry* Scope::queryContainer(const Address& addr, int4 size, const Address& usepoint) const {
     MapEntry* res = (MapEntry*)0;
     const Scope* basescope = glb->symboltab->mapScope(this, addr, usepoint);
     stackContainer(basescope, (const Scope*)0, addr, size, usepoint, &res);
@@ -1312,9 +1178,7 @@ MapEntry* Scope::queryContainer(const Address& addr, int4 size, const Address& u
 /// \param usepoint is a point at which the memory range is accessed (may be \e invalid)
 /// \param flags is a reference used to pass back the boolean properties of the memory range
 /// \return the smallest SymbolEntry containing the range, or NULL
-MapEntry* Scope::queryProperties(const Address& addr, int4 size, const Address& usepoint, uint4& flags) const
-
-{
+MapEntry* Scope::queryProperties(const Address& addr, int4 size, const Address& usepoint, uint4& flags) const {
     MapEntry* res = (MapEntry*)0;
     const Scope* basescope = glb->symboltab->mapScope(this, addr, usepoint);
     const Scope* finalscope = stackContainer(basescope, (const Scope*)0, addr, size, usepoint, &res);
@@ -1335,9 +1199,7 @@ MapEntry* Scope::queryProperties(const Address& addr, int4 size, const Address& 
 /// at the given address.
 /// \param addr is the starting address of the function
 /// \return the Funcdata object of the matching function, or NULL if it doesn't exist
-Funcdata* Scope::queryFunction(const Address& addr) const
-
-{
+Funcdata* Scope::queryFunction(const Address& addr) const {
     Funcdata* res = (Funcdata*)0;
     // We have no usepoint, so try to map from addr
     const Scope* basescope = glb->symboltab->mapScope(this, addr, Address());
@@ -1349,9 +1211,7 @@ Funcdata* Scope::queryFunction(const Address& addr) const
 /// at the given address.
 /// \param addr is the given address
 /// \return the LabSymbol object, or NULL if it doesn't exist
-LabSymbol* Scope::queryCodeLabel(const Address& addr) const
-
-{
+LabSymbol* Scope::queryCodeLabel(const Address& addr) const {
     LabSymbol* res = (LabSymbol*)0;
     // We have no usepoint, so try to map from addr
     const Scope* basescope = glb->symboltab->mapScope(this, addr, Address());
@@ -1363,9 +1223,7 @@ LabSymbol* Scope::queryCodeLabel(const Address& addr) const
 /// \param nm is the child's name
 /// \param strategy is \b true if hash of the name determines id
 /// \return the child Scope or NULL if there is no child with that name
-Scope* Scope::resolveScope(const string& nm, bool strategy) const
-
-{
+Scope* Scope::resolveScope(const string& nm, bool strategy) const {
     if (strategy) {
         uint8 key = hashScopeName(uniqueId, nm);
         ScopeMap::const_iterator iter = children.find(key);
@@ -1419,9 +1277,7 @@ Scope* Scope::discoverScope(const Address& addr, int4 sz, const Address& usepoin
 /// in post order.  For each Scope, the encode() method is invoked.
 /// \param encoder is the stream encoder
 /// \param onlyGlobal is \b true if only non-local Scopes should be saved
-void Scope::encodeRecursive(Encoder& encoder, bool onlyGlobal) const
-
-{
+void Scope::encodeRecursive(Encoder& encoder, bool onlyGlobal) const {
     if (onlyGlobal && (!isGlobal()))
         return; // Only save global scopes
     encode(encoder);
@@ -1436,9 +1292,7 @@ void Scope::encodeRecursive(Encoder& encoder, bool onlyGlobal) const
 /// An exception is thrown if the new data-type doesn't fit the size.
 /// \param sym is the locked Symbol
 /// \param ct is the data-type to change the Symbol to
-void Scope::overrideSizeLockType(Symbol* sym, Datatype* ct)
-
-{
+void Scope::overrideSizeLockType(Symbol* sym, Datatype* ct) {
     if (sym->type->getSize() == ct->getSize()) {
         if (!sym->isSizeTypeLocked())
             throw LowlevelError("Overriding symbol that is not size locked");
@@ -1451,9 +1305,7 @@ void Scope::overrideSizeLockType(Symbol* sym, Datatype* ct)
 /// Replace any overriding data-type type with the locked UNKNOWN type
 /// of the correct size. The data-type is \e cleared, but the lock is preserved.
 /// \param sym is the Symbol to clear
-void Scope::resetSizeLockType(Symbol* sym)
-
-{
+void Scope::resetSizeLockType(Symbol* sym) {
     if (sym->type->getMetatype() == TYPE_UNKNOWN)
         return; // Nothing to do
     int4 size = sym->type->getSize();
@@ -1466,9 +1318,7 @@ void Scope::resetSizeLockType(Symbol* sym)
 /// and return it.
 /// \param addr is the given address where an \e external \e reference might be
 /// \return the referred to Funcdata object or NULL if not found
-Funcdata* Scope::queryExternalRefFunction(const Address& addr) const
-
-{
+Funcdata* Scope::queryExternalRefFunction(const Address& addr) const {
     ExternRefSymbol* sym = (ExternRefSymbol*)0;
     // We have no usepoint, so try to map from addr
     const Scope* basescope = glb->symboltab->mapScope(this, addr, Address());
@@ -1482,9 +1332,7 @@ Funcdata* Scope::queryExternalRefFunction(const Address& addr) const
 /// Does the given Scope contain \b this as a sub-scope.
 /// \param scp is the given Scope
 /// \return \b true if \b this is a sub-scope
-bool Scope::isSubScope(const Scope* scp) const
-
-{
+bool Scope::isSubScope(const Scope* scp) const {
     const Scope* tmp = this;
     do {
         if (tmp == scp)
@@ -1494,9 +1342,7 @@ bool Scope::isSubScope(const Scope* scp) const
     return false;
 }
 
-string Scope::getFullName(void) const
-
-{
+string Scope::getFullName(void) const {
     if (parent == (Scope*)0)
         return "";
     string fname = name;
@@ -1510,9 +1356,7 @@ string Scope::getFullName(void) const
 
 /// Put the parent scopes of \b this into an array in order, starting with the global scope.
 /// \param vec is storage for the array of scopes
-void Scope::getScopePath(vector<const Scope*>& vec) const
-
-{
+void Scope::getScopePath(vector<const Scope*>& vec) const {
     int4 count = 0;
     const Scope* cur = this;
     while (cur != (const Scope*)0) { // Count number of elements in path
@@ -1533,9 +1377,7 @@ void Scope::getScopePath(vector<const Scope*>& vec) const
 /// If \b this is an ancestor of the other given scope, then null is returned.
 /// \param op2 is the other given Scope
 /// \return the first ancestor Scope that is not in common or null
-const Scope* Scope::findDistinguishingScope(const Scope* op2) const
-
-{
+const Scope* Scope::findDistinguishingScope(const Scope* op2) const {
     if (this == op2)
         return (const Scope*)0; // Quickly check most common cases
     if (parent == op2)
@@ -1566,9 +1408,7 @@ const Scope* Scope::findDistinguishingScope(const Scope* op2) const
 /// \param nm is the name of the new Symbol
 /// \param ct is a data-type to assign to the new Symbol
 /// \return the new Symbol object
-Symbol* Scope::addSymbol(const string& nm, Datatype* ct)
-
-{
+Symbol* Scope::addSymbol(const string& nm, Datatype* ct) {
     Symbol* sym;
 
     sym = new Symbol(owner, nm, ct);
@@ -1586,9 +1426,7 @@ Symbol* Scope::addSymbol(const string& nm, Datatype* ct)
 /// \param addr is the starting address of the Symbol storage
 /// \param usepoint is the point accessing that storage (may be \e invalid)
 /// \return the SymbolEntry matching the new mapping
-MapEntry* Scope::addSymbol(const string& nm, Datatype* ct, const Address& addr, const Address& usepoint)
-
-{
+MapEntry* Scope::addSymbol(const string& nm, Datatype* ct, const Address& addr, const Address& usepoint) {
     Symbol* sym;
 
     if (ct->hasStripped())
@@ -1603,9 +1441,7 @@ MapEntry* Scope::addSymbol(const string& nm, Datatype* ct, const Address& addr, 
 /// \param addr is the given address to map to
 /// \param usepoint is a point at which the Symbol is accessed at that address
 /// \return the SymbolEntry representing the new mapping
-MapEntry* Scope::addMapPoint(Symbol* sym, const Address& addr, const Address& usepoint)
-
-{
+MapEntry* Scope::addMapPoint(Symbol* sym, const Address& addr, const Address& usepoint) {
     MapEntry* entry = new MapEntry(sym);
     entry->addr = addr;
     if (!usepoint.isInvalid()) // Restrict maps use if necessary
@@ -1619,9 +1455,7 @@ MapEntry* Scope::addMapPoint(Symbol* sym, const Address& addr, const Address& us
 /// The new Symbol and SymbolEntry mappings are integrated into \b this Scope.
 /// \param decoder is the stream decoder
 /// \return the new Symbol
-Symbol* Scope::addMapSym(Decoder& decoder)
-
-{
+Symbol* Scope::addMapSym(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_MAPSYM);
     uint4 subId = decoder.peekElement();
     Symbol* sym;
@@ -1679,9 +1513,7 @@ Symbol* Scope::addMapSym(Decoder& decoder)
 /// \param addr is the entry address of the function
 /// \param nm is the name of the function, within \b this Scope
 /// \return the new FunctionSymbol object
-FunctionSymbol* Scope::addFunction(const Address& addr, const string& nm)
-
-{
+FunctionSymbol* Scope::addFunction(const Address& addr, const string& nm) {
     FunctionSymbol* sym;
 
     SymbolEntry* overlap = queryContainer(addr, 1, Address());
@@ -1706,9 +1538,7 @@ FunctionSymbol* Scope::addFunction(const Address& addr, const string& nm)
 /// \param refaddr is the reference address
 /// \param nm is the name of the symbol/function
 /// \return the new ExternRefSymbol
-ExternRefSymbol* Scope::addExternalRef(const Address& addr, const Address& refaddr, const string& nm)
-
-{
+ExternRefSymbol* Scope::addExternalRef(const Address& addr, const Address& refaddr, const string& nm) {
     ExternRefSymbol* sym;
 
     sym = new ExternRefSymbol(owner, refaddr, nm);
@@ -1728,9 +1558,7 @@ ExternRefSymbol* Scope::addExternalRef(const Address& addr, const Address& refad
 /// \param addr is the given address to map to
 /// \param nm is the name of the symbol/label
 /// \return the new LabSymbol
-LabSymbol* Scope::addCodeLabel(const Address& addr, const string& nm)
-
-{
+LabSymbol* Scope::addCodeLabel(const Address& addr, const string& nm) {
     LabSymbol* sym;
 
     SymbolEntry* overlap = queryContainer(addr, 1, addr);
@@ -1757,9 +1585,7 @@ LabSymbol* Scope::addCodeLabel(const Address& addr, const string& nm)
 /// \param caddr is the code address where the Symbol is being used
 /// \param hash is the dynamic hash
 /// \return the new Symbol
-Symbol* Scope::addDynamicSymbol(const string& nm, Datatype* ct, const Address& caddr, uint8 hash)
-
-{
+Symbol* Scope::addDynamicSymbol(const string& nm, Datatype* ct, const Address& caddr, uint8 hash) {
     Symbol* sym;
 
     sym = new Symbol(owner, nm, ct);
@@ -1780,9 +1606,7 @@ Symbol* Scope::addDynamicSymbol(const string& nm, Datatype* ct, const Address& c
 /// \param addr is the address of the p-code op reading the constant
 /// \param hash is the dynamic hash identifying the constant
 /// \return the new EquateSymbol
-Symbol* Scope::addEquateSymbol(const string& nm, uint4 format, uintb value, const Address& addr, uint8 hash)
-
-{
+Symbol* Scope::addEquateSymbol(const string& nm, uint4 format, uintb value, const Address& addr, uint8 hash) {
     Symbol* sym;
 
     sym = new EquateSymbol(owner, nm, format, value);
@@ -1806,9 +1630,7 @@ Symbol* Scope::addEquateSymbol(const string& nm, uint4 format, uintb value, cons
 /// \param addr is the address of the p-code op reading/writing the Varnode
 /// \param hash is the dynamic hash identifying the Varnode
 /// \return the new UnionFacetSymbol
-Symbol* Scope::addUnionFacetSymbol(const string& nm, Datatype* dt, int4 fieldNum, const Address& addr, uint8 hash)
-
-{
+Symbol* Scope::addUnionFacetSymbol(const string& nm, Datatype* dt, int4 fieldNum, const Address& addr, uint8 hash) {
     Symbol* sym = new UnionFacetSymbol(owner, nm, dt, fieldNum);
     addSymbolInternal(sym);
     RangeList rnglist;
@@ -1824,9 +1646,7 @@ Symbol* Scope::addUnionFacetSymbol(const string& nm, Datatype* dt, int4 fieldNum
 /// \param ct is the data-type of the new Symbol
 /// \param vn is the Varnode to map the Symbol onto (must be written to)
 /// \return the new MapEntryConflict
-SymbolEntry* Scope::addSymbolWithConflict(const string& nm, Datatype* ct, Varnode* vn)
-
-{
+SymbolEntry* Scope::addSymbolWithConflict(const string& nm, Datatype* ct, Varnode* vn) {
     if (!vn->isWritten())
         throw LowlevelError("Conflict symbol created on illegal Varnode");
     if (ct->hasStripped())
@@ -1845,9 +1665,7 @@ SymbolEntry* Scope::addSymbolWithConflict(const string& nm, Datatype* ct, Varnod
 /// \param base is an index (which may get updated) used to uniquify the name
 /// \param vn is an optional (may be null) Varnode representative of the Symbol
 /// \return the default name
-string Scope::buildDefaultName(Symbol* sym, int4& base, Varnode* vn) const
-
-{
+string Scope::buildDefaultName(Symbol* sym, int4& base, Varnode* vn) const {
     if (vn != (Varnode*)0 && !vn->isConstant()) {
         Address usepoint;
         if (!vn->isAddrTied() && fd != (Funcdata*)0)
@@ -1887,23 +1705,17 @@ string Scope::buildDefaultName(Symbol* sym, int4& base, Varnode* vn) const
 /// \param size is the number of bytes in the range
 /// \param usepoint is a point where the range is getting accessed
 /// \return \b true if the memory is marked as \e read-only
-bool Scope::isReadOnly(const Address& addr, int4 size, const Address& usepoint) const
-
-{
+bool Scope::isReadOnly(const Address& addr, int4 size, const Address& usepoint) const {
     uint4 flags;
     queryProperties(addr, size, usepoint, flags);
     return ((flags & Varnode::readonly) != 0);
 }
 
-Scope* ScopeInternal::buildSubScope(uint8 id, const string& nm)
-
-{
+Scope* ScopeInternal::buildSubScope(uint8 id, const string& nm) {
     return new ScopeInternal(id, nm, glb);
 }
 
-void ScopeInternal::addSymbolInternal(Symbol* sym)
-
-{
+void ScopeInternal::addSymbolInternal(Symbol* sym) {
     if (sym->symbolId == 0) {
         sym->symbolId = Symbol::ID_BASE + ((uniqueId & 0xffff) << 40) + nextUniqueId;
         nextUniqueId += 1;
@@ -1972,9 +1784,7 @@ void ScopeInternal::addDynamicMapInternal(Symbol* sym, DynamicEntry* entry) {
     }
 }
 
-MapIterator ScopeInternal::begin(void) const
-
-{
+MapIterator ScopeInternal::begin(void) const {
     // The symbols are ordered via their mapping address
     vector<EntryMap*>::const_iterator iter;
     iter = maptable.begin();
@@ -1996,34 +1806,24 @@ MapIterator ScopeInternal::begin(void) const
     return MapIterator(&maptable, iter, curiter);
 }
 
-MapIterator ScopeInternal::end(void) const
-
-{
+MapIterator ScopeInternal::end(void) const {
     list<SymbolRange>::const_iterator curiter;
     return MapIterator(&maptable, maptable.end(), curiter);
 }
 
-list<DynamicEntry*>::const_iterator ScopeInternal::beginDynamic(void) const
-
-{
+list<DynamicEntry*>::const_iterator ScopeInternal::beginDynamic(void) const {
     return dynamicentry.begin();
 }
 
-list<DynamicEntry*>::const_iterator ScopeInternal::endDynamic(void) const
-
-{
+list<DynamicEntry*>::const_iterator ScopeInternal::endDynamic(void) const {
     return dynamicentry.end();
 }
 
-list<DynamicEntry*>::iterator ScopeInternal::beginDynamic(void)
-
-{
+list<DynamicEntry*>::iterator ScopeInternal::beginDynamic(void) {
     return dynamicentry.begin();
 }
 
-list<DynamicEntry*>::iterator ScopeInternal::endDynamic(void)
-
-{
+list<DynamicEntry*>::iterator ScopeInternal::endDynamic(void) {
     return dynamicentry.end();
 }
 
@@ -2040,9 +1840,7 @@ ScopeInternal::ScopeInternal(uint8 id, const string& nm, Architecture* g, Scope*
     maptable.resize(g->numSpaces(), (EntryMap*)0);
 }
 
-ScopeInternal::~ScopeInternal(void)
-
-{
+ScopeInternal::~ScopeInternal(void) {
     vector<EntryMap*>::iterator iter1;
 
     for (iter1 = maptable.begin(); iter1 != maptable.end(); ++iter1)
@@ -2055,9 +1853,7 @@ ScopeInternal::~ScopeInternal(void)
         delete *iter2;
 }
 
-void ScopeInternal::clear(void)
-
-{
+void ScopeInternal::clear(void) {
     SymbolNameTree::iterator iter;
 
     iter = nametree.begin();
@@ -2070,9 +1866,7 @@ void ScopeInternal::clear(void)
 
 /// Look for NULL entries in the category tables. If there are,
 /// clear out the entire category, marking all symbols as uncategorized
-void ScopeInternal::categorySanity(void)
-
-{
+void ScopeInternal::categorySanity(void) {
     for (int4 i = 0; i < category.size(); ++i) {
         int4 num = category[i].size();
         if (num == 0)
@@ -2099,9 +1893,7 @@ void ScopeInternal::categorySanity(void)
     }
 }
 
-void ScopeInternal::clearCategory(int4 cat)
-
-{
+void ScopeInternal::clearCategory(int4 cat) {
     if (cat >= 0) {
         if (cat >= category.size())
             return; // Category doesn't exist
@@ -2122,9 +1914,7 @@ void ScopeInternal::clearCategory(int4 cat)
     }
 }
 
-void ScopeInternal::clearUnlocked(void)
-
-{
+void ScopeInternal::clearUnlocked(void) {
     SymbolNameTree::iterator iter;
 
     iter = nametree.begin();
@@ -2149,9 +1939,7 @@ void ScopeInternal::clearUnlocked(void)
     }
 }
 
-void ScopeInternal::clearUnlockedCategory(int4 cat)
-
-{
+void ScopeInternal::clearUnlockedCategory(int4 cat) {
     if (cat >= 0) {
         if (cat >= category.size())
             return; // Category doesn't exist
@@ -2188,15 +1976,11 @@ void ScopeInternal::clearUnlockedCategory(int4 cat)
     }
 }
 
-void ScopeInternal::adjustCaches(void)
-
-{
+void ScopeInternal::adjustCaches(void) {
     maptable.resize(glb->numSpaces(), (EntryMap*)0);
 }
 
-void ScopeInternal::removeSymbolMappings(Symbol* symbol)
-
-{
+void ScopeInternal::removeSymbolMappings(Symbol* symbol) {
     vector<SymbolEntry*>::iterator iter;
 
     if (symbol->wholeCount > 1)
@@ -2216,9 +2000,7 @@ void ScopeInternal::removeSymbolMappings(Symbol* symbol)
     symbol->mapentry.clear();
 }
 
-void ScopeInternal::removeSymbol(Symbol* symbol)
-
-{
+void ScopeInternal::removeSymbol(Symbol* symbol) {
     if (symbol->category >= 0) {
         vector<Symbol*>& list(category[symbol->category]);
         list[symbol->catindex] = (Symbol*)0;
@@ -2230,9 +2012,7 @@ void ScopeInternal::removeSymbol(Symbol* symbol)
     delete symbol;
 }
 
-void ScopeInternal::renameSymbol(Symbol* sym, const string& newname)
-
-{
+void ScopeInternal::renameSymbol(Symbol* sym, const string& newname) {
     nametree.erase(sym); // Erase under old name
     if (sym->wholeCount > 1)
         multiEntrySet.erase(sym); // The multi-entry set is sorted by name, remove
@@ -2244,9 +2024,7 @@ void ScopeInternal::renameSymbol(Symbol* sym, const string& newname)
         multiEntrySet.insert(sym); // Reenter into the multi-entry set now that name is changed
 }
 
-void ScopeInternal::retypeSymbol(Symbol* sym, Datatype* ct)
-
-{
+void ScopeInternal::retypeSymbol(Symbol* sym, Datatype* ct) {
     if (ct->hasStripped())
         ct = ct->getStripped();
     if ((sym->type->getSize() == ct->getSize()) || (sym->mapentry.empty())) {
@@ -2276,33 +2054,25 @@ void ScopeInternal::retypeSymbol(Symbol* sym, Datatype* ct)
     throw RecovError("Unable to retype symbol: " + sym->name);
 }
 
-void ScopeInternal::setAttribute(Symbol* sym, uint4 attr)
-
-{
+void ScopeInternal::setAttribute(Symbol* sym, uint4 attr) {
     attr &= (Varnode::typelock | Varnode::namelock | Varnode::readonly | Varnode::incidental_copy |
              Varnode::nolocalalias | Varnode::volatil | Varnode::indirectstorage | Varnode::hiddenretparm);
     sym->flags |= attr;
     sym->checkSizeTypeLock();
 }
 
-void ScopeInternal::clearAttribute(Symbol* sym, uint4 attr)
-
-{
+void ScopeInternal::clearAttribute(Symbol* sym, uint4 attr) {
     attr &= (Varnode::typelock | Varnode::namelock | Varnode::readonly | Varnode::incidental_copy |
              Varnode::nolocalalias | Varnode::volatil | Varnode::indirectstorage | Varnode::hiddenretparm);
     sym->flags &= ~attr;
     sym->checkSizeTypeLock();
 }
 
-void ScopeInternal::setDisplayFormat(Symbol* sym, uint4 attr)
-
-{
+void ScopeInternal::setDisplayFormat(Symbol* sym, uint4 attr) {
     sym->setDisplayFormat(attr);
 }
 
-MapEntry* ScopeInternal::findAddr(const Address& addr, const Address& usepoint) const
-
-{
+MapEntry* ScopeInternal::findAddr(const Address& addr, const Address& usepoint) const {
     EntryMap* rangemap = maptable[addr.getSpace()->getIndex()];
     if (rangemap != (EntryMap*)0) {
         pair<EntryMap::const_iterator, EntryMap::const_iterator> res;
@@ -2322,9 +2092,7 @@ MapEntry* ScopeInternal::findAddr(const Address& addr, const Address& usepoint) 
     return (MapEntry*)0;
 }
 
-MapEntry* ScopeInternal::findContainer(const Address& addr, int4 size, const Address& usepoint) const
-
-{
+MapEntry* ScopeInternal::findContainer(const Address& addr, int4 size, const Address& usepoint) const {
     MapEntry* bestentry = (MapEntry*)0;
     EntryMap* rangemap = maptable[addr.getSpace()->getIndex()];
     if (rangemap != (EntryMap*)0) {
@@ -2353,9 +2121,7 @@ MapEntry* ScopeInternal::findContainer(const Address& addr, int4 size, const Add
     return bestentry;
 }
 
-MapEntry* ScopeInternal::findClosestFit(const Address& addr, int4 size, const Address& usepoint) const
-
-{
+MapEntry* ScopeInternal::findClosestFit(const Address& addr, int4 size, const Address& usepoint) const {
     MapEntry* bestentry = (MapEntry*)0;
     EntryMap* rangemap = maptable[addr.getSpace()->getIndex()];
     if (rangemap != (EntryMap*)0) {
@@ -2387,9 +2153,7 @@ MapEntry* ScopeInternal::findClosestFit(const Address& addr, int4 size, const Ad
     return bestentry;
 }
 
-Funcdata* ScopeInternal::findFunction(const Address& addr) const
-
-{
+Funcdata* ScopeInternal::findFunction(const Address& addr) const {
     FunctionSymbol* sym;
     EntryMap* rangemap = maptable[addr.getSpace()->getIndex()];
     if (rangemap != (EntryMap*)0) {
@@ -2408,9 +2172,7 @@ Funcdata* ScopeInternal::findFunction(const Address& addr) const
     return (Funcdata*)0;
 }
 
-ExternRefSymbol* ScopeInternal::findExternalRef(const Address& addr) const
-
-{
+ExternRefSymbol* ScopeInternal::findExternalRef(const Address& addr) const {
     ExternRefSymbol* sym = (ExternRefSymbol*)0;
     EntryMap* rangemap = maptable[addr.getSpace()->getIndex()];
     if (rangemap != (EntryMap*)0) {
@@ -2428,15 +2190,11 @@ ExternRefSymbol* ScopeInternal::findExternalRef(const Address& addr) const
     return sym;
 }
 
-Funcdata* ScopeInternal::resolveExternalRefFunction(ExternRefSymbol* sym) const
-
-{
+Funcdata* ScopeInternal::resolveExternalRefFunction(ExternRefSymbol* sym) const {
     return queryFunction(sym->getRefAddr());
 }
 
-LabSymbol* ScopeInternal::findCodeLabel(const Address& addr) const
-
-{
+LabSymbol* ScopeInternal::findCodeLabel(const Address& addr) const {
     LabSymbol* sym = (LabSymbol*)0;
     EntryMap* rangemap = maptable[addr.getSpace()->getIndex()];
     if (rangemap != (EntryMap*)0) {
@@ -2456,9 +2214,7 @@ LabSymbol* ScopeInternal::findCodeLabel(const Address& addr) const
     return sym;
 }
 
-MapEntry* ScopeInternal::findOverlap(const Address& addr, int4 size) const
-
-{
+MapEntry* ScopeInternal::findOverlap(const Address& addr, int4 size) const {
     EntryMap* rangemap = maptable[addr.getSpace()->getIndex()];
     if (rangemap != (EntryMap*)0) {
         EntryMap::const_iterator iter;
@@ -2469,9 +2225,7 @@ MapEntry* ScopeInternal::findOverlap(const Address& addr, int4 size) const
     return (MapEntry*)0;
 }
 
-MapEntry* ScopeInternal::findSymbolBefore(const Address& addr, const Address& usepoint) const
-
-{
+MapEntry* ScopeInternal::findSymbolBefore(const Address& addr, const Address& usepoint) const {
     EntryMap* rangemap = maptable[addr.getSpace()->getIndex()];
     if (rangemap != (EntryMap*)0) {
         EntryMap::const_iterator iter = rangemap->find_last_before(addr.getOffset());
@@ -2488,9 +2242,7 @@ MapEntry* ScopeInternal::findSymbolBefore(const Address& addr, const Address& us
     return (MapEntry*)0;
 }
 
-MapEntry* ScopeInternal::findSymbolAfter(const Address& addr, const Address& usepoint) const
-
-{
+MapEntry* ScopeInternal::findSymbolAfter(const Address& addr, const Address& usepoint) const {
     EntryMap* rangemap = maptable[addr.getSpace()->getIndex()];
     if (rangemap != (EntryMap*)0) {
         EntryMap::const_iterator iter = rangemap->find_first_after(addr.getOffset());
@@ -2503,9 +2255,7 @@ MapEntry* ScopeInternal::findSymbolAfter(const Address& addr, const Address& use
     return (MapEntry*)0;
 }
 
-void ScopeInternal::findByName(const string& nm, vector<Symbol*>& res) const
-
-{
+void ScopeInternal::findByName(const string& nm, vector<Symbol*>& res) const {
     SymbolNameTree::const_iterator iter = findFirstByName(nm);
     while (iter != nametree.end()) {
         Symbol* sym = *iter;
@@ -2516,9 +2266,7 @@ void ScopeInternal::findByName(const string& nm, vector<Symbol*>& res) const
     }
 }
 
-bool ScopeInternal::isNameUsed(const string& nm, const Scope* op2) const
-
-{
+bool ScopeInternal::isNameUsed(const string& nm, const Scope* op2) const {
     Symbol sym((Scope*)0, nm, (Datatype*)0);
     SymbolNameTree::const_iterator iter = nametree.lower_bound(&sym);
     if (iter != nametree.end()) {
@@ -2642,9 +2390,7 @@ string ScopeInternal::buildUndefinedName(void) const
     return "$$undef00000000";
 }
 
-string ScopeInternal::makeNameUnique(const string& nm) const
-
-{
+string ScopeInternal::makeNameUnique(const string& nm) const {
     SymbolNameTree::const_iterator iter = findFirstByName(nm);
     if (iter == nametree.end())
         return nm; // nm is already unique
@@ -2706,9 +2452,7 @@ string ScopeInternal::makeNameUnique(const string& nm) const
     return resString;
 }
 
-void ScopeInternal::encode(Encoder& encoder) const
-
-{
+void ScopeInternal::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_SCOPE);
     encoder.writeString(ATTRIB_NAME, name);
     encoder.writeUnsignedInteger(ATTRIB_ID, uniqueId);
@@ -2745,9 +2489,7 @@ void ScopeInternal::encode(Encoder& encoder) const
 /// of memory globally. This method parses them and passes the info to the Database
 /// object.
 /// \param decoder is the stream decoder
-void ScopeInternal::decodeHole(Decoder& decoder)
-
-{
+void ScopeInternal::decodeHole(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_HOLE);
     uint4 flags = 0;
     Range range;
@@ -2774,9 +2516,7 @@ void ScopeInternal::decodeHole(Decoder& decoder)
 /// specifying storage and data-type information about the symbol.  This is modeled currently by
 /// creating an unmapped symbol.
 /// \param decoder is the stream decoder
-void ScopeInternal::decodeCollision(Decoder& decoder)
-
-{
+void ScopeInternal::decodeCollision(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_COLLISION);
     string nm = decoder.readString(ATTRIB_NAME);
     decoder.closeElement(elemId);
@@ -2791,9 +2531,7 @@ void ScopeInternal::decodeCollision(Decoder& decoder)
 ///
 /// Duplicate symbol names are allowed for by establishing a deduplication id for the Symbol.
 /// \param sym is the Symbol to insert
-void ScopeInternal::insertNameTree(Symbol* sym)
-
-{
+void ScopeInternal::insertNameTree(Symbol* sym) {
     sym->nameDedup = 0;
     pair<SymbolNameTree::iterator, bool> nameres;
     nameres = nametree.insert(sym);
@@ -2812,9 +2550,7 @@ void ScopeInternal::insertNameTree(Symbol* sym)
 ///
 /// \param nm is the name to search for
 /// \return iterator pointing to the first Symbol or nametree.end() if there is no matching Symbol
-SymbolNameTree::const_iterator ScopeInternal::findFirstByName(const string& nm) const
-
-{
+SymbolNameTree::const_iterator ScopeInternal::findFirstByName(const string& nm) const {
     Symbol sym((Scope*)0, nm, (Datatype*)0);
     SymbolNameTree::const_iterator iter = nametree.lower_bound(&sym);
     if (iter == nametree.end())
@@ -2824,9 +2560,7 @@ SymbolNameTree::const_iterator ScopeInternal::findFirstByName(const string& nm) 
     return iter;
 }
 
-void ScopeInternal::decode(Decoder& decoder)
-
-{
+void ScopeInternal::decode(Decoder& decoder) {
     //  uint4 elemId = decoder.openElement(ELEM_SCOPE);
     //  name = el->getAttributeValue("name");	// Name must already be set in the constructor
     bool rangeequalssymbols = false;
@@ -2882,9 +2616,7 @@ void ScopeInternal::decode(Decoder& decoder)
     categorySanity();
 }
 
-void ScopeInternal::printEntries(ostream& s) const
-
-{
+void ScopeInternal::printEntries(ostream& s) const {
     s << "Scope " << name << endl;
     for (int4 i = 0; i < maptable.size(); ++i) {
         EntryMap* rangemap = maptable[i];
@@ -2898,17 +2630,13 @@ void ScopeInternal::printEntries(ostream& s) const
     }
 }
 
-int4 ScopeInternal::getCategorySize(int4 cat) const
-
-{
+int4 ScopeInternal::getCategorySize(int4 cat) const {
     if ((cat >= category.size()) || (cat < 0))
         return 0;
     return category[cat].size();
 }
 
-Symbol* ScopeInternal::getCategorySymbol(int4 cat, int4 ind) const
-
-{
+Symbol* ScopeInternal::getCategorySymbol(int4 cat, int4 ind) const {
     if ((cat >= category.size()) || (cat < 0))
         return (Symbol*)0;
     if ((ind < 0) || (ind >= category[cat].size()))
@@ -2916,9 +2644,7 @@ Symbol* ScopeInternal::getCategorySymbol(int4 cat, int4 ind) const
     return category[cat][ind];
 }
 
-void ScopeInternal::setCategory(Symbol* sym, int4 cat, int4 ind)
-
-{
+void ScopeInternal::setCategory(Symbol* sym, int4 cat, int4 ind) {
     if (sym->category >= 0) {
         vector<Symbol*>& list(category[sym->category]);
         list[sym->catindex] = (Symbol*)0;
@@ -2943,9 +2669,7 @@ void ScopeInternal::setCategory(Symbol* sym, int4 cat, int4 ind)
 /// Run through all the symbols whose name is undefined. Build a variable name, uniquify it, and
 /// rename the variable.
 /// \param base is the base index to start at for generating generic names
-void ScopeInternal::assignDefaultNames(int4& base)
-
-{
+void ScopeInternal::assignDefaultNames(int4& base) {
     SymbolNameTree::const_iterator iter;
 
     Symbol testsym((Scope*)0, "$$undef", (Datatype*)0);
@@ -2964,9 +2688,7 @@ void ScopeInternal::assignDefaultNames(int4& base)
 /// Check to make sure the Scope is a \e namespace then remove all
 /// its address ranges from the map.
 /// \param scope is the given Scope
-void Database::clearResolve(Scope* scope)
-
-{
+void Database::clearResolve(Scope* scope) {
     if (scope == globalscope)
         return; // Does not apply to the global scope
     if (scope->fd != (Funcdata*)0)
@@ -2990,9 +2712,7 @@ void Database::clearResolve(Scope* scope)
 
 /// This recursively clears references in idmap or in resolvemap.
 /// \param scope is the given Scope to clear
-void Database::clearReferences(Scope* scope)
-
-{
+void Database::clearReferences(Scope* scope) {
     ScopeMap::const_iterator iter = scope->children.begin();
     ScopeMap::const_iterator enditer = scope->children.end();
     while (iter != enditer) {
@@ -3005,9 +2725,7 @@ void Database::clearReferences(Scope* scope)
 
 /// If the Scope is a \e namespace, iterate through all its ranges, adding each to the map
 /// \param scope is the given Scope to add
-void Database::fillResolve(Scope* scope)
-
-{
+void Database::fillResolve(Scope* scope) {
     if (scope == globalscope)
         return; // Does not apply to the global scope
     if (scope->fd != (Funcdata*)0)
@@ -3023,18 +2741,14 @@ void Database::fillResolve(Scope* scope)
 /// Initialize a new symbol table, with no initial scopes or symbols.
 /// \param g is the Architecture that owns the symbol table
 /// \param idByName is \b true if scope ids are calculated as a hash of the scope name.
-Database::Database(Architecture* g, bool idByName)
-
-{
+Database::Database(Architecture* g, bool idByName) {
     glb = g;
     globalscope = (Scope*)0;
     flagbase.defaultValue() = 0;
     idByNameHash = idByName;
 }
 
-Database::~Database(void)
-
-{
+Database::~Database(void) {
     if (globalscope != (Scope*)0)
         deleteScope(globalscope);
 }
@@ -3045,9 +2759,7 @@ Database::~Database(void)
 /// NULL can be passed to register the global Scope.
 /// \param newscope is the new Scope being registered
 /// \param parent is the parent Scope or NULL
-void Database::attachScope(Scope* newscope, Scope* parent)
-
-{
+void Database::attachScope(Scope* newscope, Scope* parent) {
     unique_ptr<Scope> owner(newscope);
     if (parent == (Scope*)0) {
         if (globalscope != (Scope*)0)
@@ -3070,9 +2782,7 @@ void Database::attachScope(Scope* newscope, Scope* parent)
 
 /// Give \b this database the chance to inform existing scopes of any change to the
 /// configuration, which may have changed since the initial scopes were created.
-void Database::adjustCaches(void)
-
-{
+void Database::adjustCaches(void) {
     ScopeMap::iterator iter;
     for (iter = idmap.begin(); iter != idmap.end(); ++iter) {
         (*iter).second->adjustCaches();
@@ -3080,9 +2790,7 @@ void Database::adjustCaches(void)
 }
 
 /// \param scope is the given Scope
-void Database::deleteScope(Scope* scope)
-
-{
+void Database::deleteScope(Scope* scope) {
     clearReferences(scope);
     if (globalscope == scope) {
         globalscope = (Scope*)0;
@@ -3097,9 +2805,7 @@ void Database::deleteScope(Scope* scope)
 
 /// The given Scope is not deleted, only its children.
 /// \param scope is the given Scope
-void Database::deleteSubScopes(Scope* scope)
-
-{
+void Database::deleteSubScopes(Scope* scope) {
     ScopeMap::iterator iter = scope->children.begin();
     ScopeMap::iterator enditer = scope->children.end();
     ScopeMap::iterator curiter;
@@ -3114,9 +2820,7 @@ void Database::deleteSubScopes(Scope* scope)
 /// All unlocked symbols in \b this Scope, and recursively into its sub-scopes,
 /// are removed.
 /// \param scope is the given Scope
-void Database::clearUnlocked(Scope* scope)
-
-{
+void Database::clearUnlocked(Scope* scope) {
     ScopeMap::iterator iter = scope->children.begin();
     ScopeMap::iterator enditer = scope->children.end();
     while (iter != enditer) {
@@ -3130,9 +2834,7 @@ void Database::clearUnlocked(Scope* scope)
 /// Any existing \e ownership is completely replaced.  The address to Scope map is updated.
 /// \param scope is the given Scope
 /// \param rlist is the set of addresses to mark as owned
-void Database::setRange(Scope* scope, const RangeList& rlist)
-
-{
+void Database::setRange(Scope* scope, const RangeList& rlist) {
     clearResolve(scope);
     scope->rangetree = rlist; // Overwrite whole tree
     fillResolve(scope);
@@ -3144,9 +2846,7 @@ void Database::setRange(Scope* scope, const RangeList& rlist)
 /// \param spc is the address space of the memory range being added
 /// \param first is the offset of the first byte in the array
 /// \param last is the offset of the last byte
-void Database::addRange(Scope* scope, AddrSpace* spc, uintb first, uintb last)
-
-{
+void Database::addRange(Scope* scope, AddrSpace* spc, uintb first, uintb last) {
     clearResolve(scope);
     scope->addRange(spc, first, last);
     fillResolve(scope);
@@ -3158,9 +2858,7 @@ void Database::addRange(Scope* scope, AddrSpace* spc, uintb first, uintb last)
 /// \param spc is the address space of the memory range being removed
 /// \param first is the offset of the first byte in the array
 /// \param last is the offset of the last byte
-void Database::removeRange(Scope* scope, AddrSpace* spc, uintb first, uintb last)
-
-{
+void Database::removeRange(Scope* scope, AddrSpace* spc, uintb first, uintb last) {
     clearResolve(scope);
     scope->removeRange(spc, first, last);
     fillResolve(scope);
@@ -3172,9 +2870,7 @@ void Database::removeRange(Scope* scope, AddrSpace* spc, uintb first, uintb last
 /// \param nm is the given name of the Scope
 /// \param parent is the given parent scope to search
 /// \return the subscope object either found or created
-Scope* Database::findCreateScope(uint8 id, const string& nm, Scope* parent)
-
-{
+Scope* Database::findCreateScope(uint8 id, const string& nm, Scope* parent) {
     Scope* res = resolveScope(id);
     if (res != (Scope*)0)
         return res;
@@ -3186,9 +2882,7 @@ Scope* Database::findCreateScope(uint8 id, const string& nm, Scope* parent)
 /// Find a Scope object, given its global id.  Return null if id is not mapped to a Scope.
 /// \param id is the global id
 /// \return the matching Scope or null
-Scope* Database::resolveScope(uint8 id) const
-
-{
+Scope* Database::resolveScope(uint8 id) const {
     ScopeMap::const_iterator iter = idmap.find(id);
     if (iter != idmap.end())
         return (*iter).second;
@@ -3206,9 +2900,7 @@ Scope* Database::resolveScope(uint8 id) const
 /// \param basename will hold the passed back base Symbol name
 /// \param start is the Scope to start drilling down from, or NULL for the global scope
 /// \return the Scope being referred to by the name
-Scope* Database::resolveScopeFromSymbolName(const string& fullname, string& basename, Scope* start) const
-
-{
+Scope* Database::resolveScopeFromSymbolName(const string& fullname, string& basename, Scope* start) const {
     if (start == (Scope*)0)
         start = globalscope;
 
@@ -3247,9 +2939,7 @@ Scope* Database::resolveScopeFromSymbolName(const string& fullname, string& base
 /// \param basename will hold the passed back base Symbol name
 /// \param start is the Scope to start drilling down from, or NULL for the global scope
 /// \return the Scope being referred to by the name
-Scope* Database::findCreateScopeFromSymbolName(const string& fullname, string& basename, Scope* start)
-
-{
+Scope* Database::findCreateScopeFromSymbolName(const string& fullname, string& basename, Scope* start) {
     if (start == (Scope*)0)
         start = globalscope;
 
@@ -3318,9 +3008,7 @@ Scope* Database::mapScope(Scope* qpoint, const Address& addr, const Address& use
 /// Scope::queryProperties() method in particular.
 /// \param flags is the set of boolean properties
 /// \param range is the memory range to label
-void Database::setPropertyRange(uint4 flags, const Range& range)
-
-{
+void Database::setPropertyRange(uint4 flags, const Range& range) {
     Address addr1 = range.getFirstAddr();
     Address addr2 = range.getLastAddrOpen(glb);
     flagbase.split(addr1);
@@ -3342,9 +3030,7 @@ void Database::setPropertyRange(uint4 flags, const Range& range)
 /// No other properties are altered.
 /// \param flags is the set of properties to clear
 /// \param range is the memory range to clear
-void Database::clearPropertyRange(uint4 flags, const Range& range)
-
-{
+void Database::clearPropertyRange(uint4 flags, const Range& range) {
     Address addr1 = range.getFirstAddr();
     Address addr2 = range.getLastAddrOpen(glb);
     flagbase.split(addr1);
@@ -3366,9 +3052,7 @@ void Database::clearPropertyRange(uint4 flags, const Range& range)
 /// Encode a single \<db> element to the stream, which contains child elements
 /// for each Scope (which contain Symbol children in turn).
 /// \param encoder is the stream encoder
-void Database::encode(Encoder& encoder) const
-
-{
+void Database::encode(Encoder& encoder) const {
     partmap<Address, uint4>::const_iterator piter, penditer;
 
     encoder.openElement(ELEM_DB);
@@ -3396,9 +3080,7 @@ void Database::encode(Encoder& encoder) const
 /// Throw an error if there is no matching scope
 /// \param decoder is the stream decoder
 /// \return the matching scope
-Scope* Database::parseParentTag(Decoder& decoder)
-
-{
+Scope* Database::parseParentTag(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_PARENT);
     uint8 id = decoder.readUnsignedInteger(ATTRIB_ID);
     Scope* res = resolveScope(id);
@@ -3410,9 +3092,7 @@ Scope* Database::parseParentTag(Decoder& decoder)
 
 /// Parse a \<db> element to recover Scope and Symbol objects.
 /// \param decoder is the stream decoder
-void Database::decode(Decoder& decoder)
-
-{
+void Database::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_DB);
     idByNameHash = false; // Default
     for (;;) {
@@ -3474,9 +3154,7 @@ void Database::decode(Decoder& decoder)
 /// element as its first child.
 /// \param decoder is the stream decoder
 /// \param newScope is the empty Scope
-void Database::decodeScope(Decoder& decoder, Scope* newScope)
-
-{
+void Database::decodeScope(Decoder& decoder, Scope* newScope) {
     unique_ptr<Scope> owner(newScope);
     uint4 elemId = decoder.openElement();
     if (elemId == ELEM_SCOPE) {
@@ -3497,9 +3175,7 @@ void Database::decodeScope(Decoder& decoder, Scope* newScope)
 /// Some namespace objects may already exist.  Create those that don't.
 /// \param decoder is the stream to decode the path from
 /// \return the namespace described by the path
-Scope* Database::decodeScopePath(Decoder& decoder)
-
-{
+Scope* Database::decodeScopePath(Decoder& decoder) {
     Scope* curscope = getGlobalScope();
     uint4 elemId = decoder.openElement(ELEM_PARENT);
     uint4 subId = decoder.openElement();

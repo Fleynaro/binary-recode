@@ -32,9 +32,7 @@ ElementId ELEM_REGISTER = ElementId("register", 14);
 ElementId ELEM_SEQNUM = ElementId("seqnum", 15);
 ElementId ELEM_VARNODE = ElementId("varnode", 16);
 
-ostream& operator<<(ostream& s, const SeqNum& sq)
-
-{
+ostream& operator<<(ostream& s, const SeqNum& sq) {
     sq.pc.printRaw(s);
     s << ':' << sq.uniq;
     return s;
@@ -47,9 +45,7 @@ ostream& operator<<(ostream& s, const SeqNum& sq)
 /// \param s is the stream being written to
 /// \param addr is the Address to write
 /// \return the output stream
-ostream& operator<<(ostream& s, const Address& addr)
-
-{
+ostream& operator<<(ostream& s, const Address& addr) {
     addr.printRaw(s);
     return s;
 }
@@ -61,18 +57,14 @@ SeqNum::SeqNum(Address::mach_extreme ex)
     uniq = (ex == Address::m_minimal) ? 0 : ~((uintm)0);
 }
 
-void SeqNum::encode(Encoder& encoder) const
-
-{
+void SeqNum::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_SEQNUM);
     pc.getSpace()->encodeAttributes(encoder, pc.getOffset());
     encoder.writeUnsignedInteger(ATTRIB_UNIQ, uniq);
     encoder.closeElement(ELEM_SEQNUM);
 }
 
-SeqNum SeqNum::decode(Decoder& decoder)
-
-{
+SeqNum SeqNum::decode(Decoder& decoder) {
     uintm uniq = ~((uintm)0);
     uint4 elemId = decoder.openElement(ELEM_SEQNUM);
     Address pc = Address::decode(decoder); // Recover address
@@ -93,9 +85,7 @@ SeqNum SeqNum::decode(Decoder& decoder)
 /// to be able to create an Address that is either bigger than
 /// or smaller than all other Addresses.
 /// \param ex is either \e m_minimal or \e m_maximal
-Address::Address(mach_extreme ex)
-
-{
+Address::Address(mach_extreme ex) {
     if (ex == m_minimal) {
         base = (AddrSpace*)0;
         offset = 0;
@@ -111,9 +101,7 @@ Address::Address(mach_extreme ex)
 /// \param op2 is the start of the second given range
 /// \param sz2 is the number of bytes in the second given range
 /// \return \b true if the second given range contains \b this range
-bool Address::containedBy(int4 sz, const Address& op2, int4 sz2) const
-
-{
+bool Address::containedBy(int4 sz, const Address& op2, int4 sz2) const {
     if (base != op2.base)
         return false;
     if (op2.offset > offset)
@@ -134,9 +122,7 @@ bool Address::containedBy(int4 sz, const Address& op2, int4 sz2) const
 /// \param sz2 is the size of the second range
 /// \param forceleft is \b true if containments is forced to be on the left even for big endian
 /// \return the endian aware offset, or -1
-int4 Address::justifiedContain(int4 sz, const Address& op2, int4 sz2, bool forceleft) const
-
-{
+int4 Address::justifiedContain(int4 sz, const Address& op2, int4 sz2, bool forceleft) const {
     if (base != op2.base)
         return -1;
     if (op2.offset < offset)
@@ -160,9 +146,7 @@ int4 Address::justifiedContain(int4 sz, const Address& op2, int4 sz2, bool force
 /// \param op is the start of the range to check
 /// \param size is the size of the range
 /// \return an integer indicating how overlap occurs
-int4 Address::overlap(int4 skip, const Address& op, int4 size) const
-
-{
+int4 Address::overlap(int4 skip, const Address& op, int4 size) const {
     uintb dist;
 
     if (base != op.base)
@@ -183,9 +167,7 @@ int4 Address::overlap(int4 skip, const Address& op, int4 size) const
 /// \param loaddr is the starting address of the low region
 /// \param losz is the size of the low region
 /// \return \b true if the pieces form a contiguous whole
-bool Address::isContiguous(int4 sz, const Address& loaddr, int4 losz) const
-
-{
+bool Address::isContiguous(int4 sz, const Address& loaddr, int4 losz) const {
     if (base != loaddr.base)
         return false;
     if (base->isBigEndian()) {
@@ -203,9 +185,7 @@ bool Address::isContiguous(int4 sz, const Address& loaddr, int4 losz) const
 /// If pointers are possible anywhere within the \b size byte region return \b true, \b false otherwise.
 /// \param size is the number bytes in the region
 /// \return \b true if pointers into the region are possible
-bool Address::highPtrPossible(int4 size) const
-
-{
+bool Address::highPtrPossible(int4 size) const {
     return base->manage->highPtrPossible(*this, size);
 }
 
@@ -226,9 +206,7 @@ void Address::renormalize(int4 size) {
 /// based on a register name.
 /// \param decoder is the stream decoder
 /// \return the resulting Address
-Address Address::decode(Decoder& decoder)
-
-{
+Address Address::decode(Decoder& decoder) {
     VarnodeData var;
 
     var.decode(decoder);
@@ -247,9 +225,7 @@ Address Address::decode(Decoder& decoder)
 /// \param decoder is the stream decoder
 /// \param size is the reference to any recovered size
 /// \return the resulting Address
-Address Address::decode(Decoder& decoder, int4& size)
-
-{
+Address Address::decode(Decoder& decoder, int4& size) {
     VarnodeData var;
 
     var.decode(decoder);
@@ -257,9 +233,7 @@ Address Address::decode(Decoder& decoder, int4& size)
     return Address(var.space, var.offset);
 }
 
-Range::Range(const RangeProperties& properties, const AddrSpaceManager* manage)
-
-{
+Range::Range(const RangeProperties& properties, const AddrSpaceManager* manage) {
     if (properties.isRegister) {
         const Translate* trans = manage->getDefaultCodeSpace()->getTrans();
         const VarnodeData& point(trans->getRegister(properties.spaceName));
@@ -286,9 +260,7 @@ Range::Range(const RangeProperties& properties, const AddrSpaceManager* manage)
 /// Get the last address +1, updating the space, or returning
 /// the extremal address if necessary
 /// \param manage is used to fetch the next address space
-Address Range::getLastAddrOpen(const AddrSpaceManager* manage) const
-
-{
+Address Range::getLastAddrOpen(const AddrSpaceManager* manage) const {
     AddrSpace* curspc = spc;
     uintb curlast = last;
     if (curlast == curspc->getHighest()) {
@@ -303,18 +275,14 @@ Address Range::getLastAddrOpen(const AddrSpaceManager* manage) const
 
 /// Output a description of this Range like:  ram: 7f-9c
 /// \param s is the output stream
-void Range::printBounds(ostream& s) const
-
-{
+void Range::printBounds(ostream& s) const {
     s << spc->getName() << ": ";
     s << hex << first << '-' << last;
 }
 
 /// Encode \b this to a stream as a \<range> element.
 /// \param encoder is the stream encoder
-void Range::encode(Encoder& encoder) const
-
-{
+void Range::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_RANGE);
     encoder.writeSpace(ATTRIB_SPACE, spc);
     encoder.writeUnsignedInteger(ATTRIB_FIRST, first);
@@ -324,9 +292,7 @@ void Range::encode(Encoder& encoder) const
 
 /// Reconstruct this object from a \<range> or \<register> element
 /// \param decoder is the stream decoder
-void Range::decode(Decoder& decoder)
-
-{
+void Range::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement();
     if (elemId != ELEM_RANGE && elemId != ELEM_REGISTER)
         throw DecoderError("Expecting <range> or <register> element");
@@ -336,9 +302,7 @@ void Range::decode(Decoder& decoder)
 
 /// Reconstruct from attributes that may not be part of a \<range> element.
 /// \param decoder is the stream decoder
-void Range::decodeFromAttributes(Decoder& decoder)
-
-{
+void Range::decodeFromAttributes(Decoder& decoder) {
     spc = (AddrSpace*)0;
     bool seenLast = false;
     first = 0;
@@ -372,9 +336,7 @@ void Range::decodeFromAttributes(Decoder& decoder)
         throw LowlevelError("Illegal range tag");
 }
 
-void RangeProperties::decode(Decoder& decoder)
-
-{
+void RangeProperties::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement();
     if (elemId != ELEM_RANGE && elemId != ELEM_REGISTER)
         throw DecoderError("Expecting <range> or <register> element");
@@ -401,9 +363,7 @@ void RangeProperties::decode(Decoder& decoder)
 /// \param spc is the address space containing the new range
 /// \param first is the offset of the first byte in the new range
 /// \param last is the offset of the last byte in the new range
-void RangeList::insertRange(AddrSpace* spc, uintb first, uintb last)
-
-{
+void RangeList::insertRange(AddrSpace* spc, uintb first, uintb last) {
     set<Range>::iterator iter1, iter2;
 
     // we must have iter1.first > first
@@ -487,9 +447,7 @@ void RangeList::merge(const RangeList& op2)
 /// \param addr is the first Address in the target range
 /// \param size is the number of bytes in the target range
 /// \return \b true if the range is fully contained by this RangeList
-bool RangeList::inRange(const Address& addr, uintb size) const
-
-{
+bool RangeList::inRange(const Address& addr, uintb size) const {
     set<Range>::const_iterator iter;
 
     if (addr.isInvalid())
@@ -517,9 +475,7 @@ bool RangeList::inRange(const Address& addr, uintb size) const
 
 /// \param rng is the target range
 /// \return \b true if the range is fully contained by this RangeList
-bool RangeList::inRange(const Range& rng) const
-
-{
+bool RangeList::inRange(const Range& rng) const {
     set<Range>::const_iterator iter;
 
     if (tree.empty())
@@ -538,9 +494,7 @@ bool RangeList::inRange(const Range& rng) const
 
 /// If \b this RangeList contains the specific address (spaceid,offset), return it
 /// \return the containing Range or NULL
-const Range* RangeList::getRange(AddrSpace* spaceid, uintb offset) const
-
-{
+const Range* RangeList::getRange(AddrSpace* spaceid, uintb offset) const {
     if (tree.empty())
         return (const Range*)0;
 
@@ -564,9 +518,7 @@ const Range* RangeList::getRange(AddrSpace* spaceid, uintb offset) const
 /// \param spaceid is the given address space
 /// \param offset is the given offset
 /// \return the nearest Range in the same address space or null
-const Range* RangeList::getNearestRange(AddrSpace* spaceid, uintb offset) const
-
-{
+const Range* RangeList::getNearestRange(AddrSpace* spaceid, uintb offset) const {
     if (tree.empty())
         return (const Range*)0;
 
@@ -598,9 +550,7 @@ const Range* RangeList::getNearestRange(AddrSpace* spaceid, uintb offset) const
 /// \param addr is the given address
 /// \param maxsize is the large range to consider before giving up
 /// \return the size (in bytes) of the biggest range
-uintb RangeList::longestFit(const Address& addr, uintb maxsize) const
-
-{
+uintb RangeList::longestFit(const Address& addr, uintb maxsize) const {
     set<Range>::const_iterator iter;
 
     if (addr.isInvalid())
@@ -633,18 +583,14 @@ uintb RangeList::longestFit(const Address& addr, uintb maxsize) const
 }
 
 /// \return the first contiguous range of addresses or NULL if empty
-const Range* RangeList::getFirstRange(void) const
-
-{
+const Range* RangeList::getFirstRange(void) const {
     if (tree.empty())
         return (const Range*)0;
     return &(*tree.begin());
 }
 
 /// \return the last contiguous range of addresses or NULL if empty
-const Range* RangeList::getLastRange(void) const
-
-{
+const Range* RangeList::getLastRange(void) const {
     if (tree.empty())
         return (const Range*)0;
     set<Range>::const_iterator iter = tree.end();
@@ -657,9 +603,7 @@ const Range* RangeList::getLastRange(void) const
 /// Range within the given address space
 /// \param spaceid is the given address space
 /// \return indicated Range or NULL if empty
-const Range* RangeList::getLastSignedRange(AddrSpace* spaceid) const
-
-{
+const Range* RangeList::getLastSignedRange(AddrSpace* spaceid) const {
     uintb midway = spaceid->getHighest() / 2; // Maximal signed value
     Range range(spaceid, midway, midway);
     set<Range>::const_iterator iter =
@@ -684,9 +628,7 @@ const Range* RangeList::getLastSignedRange(AddrSpace* spaceid) const
 
 /// Print a one line description of each disjoint Range making up \b this RangeList
 /// \param s is the output stream
-void RangeList::printBounds(ostream& s) const
-
-{
+void RangeList::printBounds(ostream& s) const {
     if (tree.empty())
         s << "all" << endl;
     else {
@@ -700,9 +642,7 @@ void RangeList::printBounds(ostream& s) const
 
 /// Encode \b this as a \<rangelist> element
 /// \param encoder is the stream encoder
-void RangeList::encode(Encoder& encoder) const
-
-{
+void RangeList::encode(Encoder& encoder) const {
     set<Range>::const_iterator iter;
 
     encoder.openElement(ELEM_RANGELIST);
@@ -714,9 +654,7 @@ void RangeList::encode(Encoder& encoder) const
 
 /// Recover each individual disjoint Range for \b this RangeList.
 /// \param decoder is the stream decoder
-void RangeList::decode(Decoder& decoder)
-
-{
+void RangeList::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_RANGELIST);
     while (decoder.peekElement() != 0) {
         Range range;
@@ -726,9 +664,7 @@ void RangeList::decode(Decoder& decoder)
     decoder.closeElement(elemId);
 }
 
-BitRange::BitRange(const BitRange& op2, int4 off, int4 sz)
-
-{
+BitRange::BitRange(const BitRange& op2, int4 off, int4 sz) {
     byteOffset = off;
     byteSize = sz;
     numBits = op2.numBits;
@@ -739,9 +675,7 @@ BitRange::BitRange(const BitRange& op2, int4 off, int4 sz)
 /// Both the byte container and the bit range are compared and must be equal to return 0.
 /// \param op2 is the other bit range to compare with
 /// \return -1, 0, or 1 to establish ordering the two ranges
-int4 BitRange::compare(const BitRange& op2) const
-
-{
+int4 BitRange::compare(const BitRange& op2) const {
     if (byteOffset != op2.byteOffset)
         return (byteOffset < op2.byteOffset) ? -1 : 1;
     if (byteSize != op2.byteSize)
@@ -756,9 +690,7 @@ int4 BitRange::compare(const BitRange& op2) const
 /// The returned result is directly comparable with \b leastSigBit for determining order/overlap.
 /// \param op2 is the other BitRange to translate into \b this frame
 /// \return the translated value of op2.leastSigBit
-int4 BitRange::translateLSB(const BitRange& op2) const
-
-{
+int4 BitRange::translateLSB(const BitRange& op2) const {
     int4 op2Sig = op2.leastSigBit;
     if (isBigEndian) {
         int4 thisPos = byteOffset + byteSize;
@@ -780,9 +712,7 @@ int4 BitRange::translateLSB(const BitRange& op2) const
 ///
 /// \param op2 is the other range to compare
 /// \return the intersection code
-int4 BitRange::overlapTest(const BitRange& op2) const
-
-{
+int4 BitRange::overlapTest(const BitRange& op2) const {
     int4 op2Sig = translateLSB(op2);
     int4 thisMost = leastSigBit + numBits;
     int4 op2Most = op2Sig + op2.numBits;
@@ -810,9 +740,7 @@ int4 BitRange::overlapTest(const BitRange& op2) const
 /// The byte container for \b this does not change only \b leastSigBit and \b numBits.
 /// If the intersection is empty, \b numBits is set to 0.
 /// \param op2 is the bit range to intersect with \b this.
-void BitRange::intersection(const BitRange& op2)
-
-{
+void BitRange::intersection(const BitRange& op2) {
     int4 op2Sig = translateLSB(op2);
     int4 op2Most = op2Sig + op2.numBits;
     int4 thisMost = leastSigBit + numBits;
@@ -832,9 +760,7 @@ void BitRange::intersection(const BitRange& op2)
 /// The range of bits is intersected with the 1-bits of the mask.  The resulting
 /// range is the minimal cover of the bits in the intersection.
 /// \param mask is the mask to intersect with
-void BitRange::intersectMask(uintb mask)
-
-{
+void BitRange::intersectMask(uintb mask) {
     mask &= getMask();
     if (mask == 0) {
         leastSigBit = 0;
@@ -855,9 +781,7 @@ void BitRange::intersectMask(uintb mask)
 
 /// The bit range is shifted to the left by the given amount.
 /// \param leftShiftAmount is the amount to shift the range by
-void BitRange::shift(int4 leftShiftAmount)
-
-{
+void BitRange::shift(int4 leftShiftAmount) {
     leastSigBit += leftShiftAmount;
     int4 most = leastSigBit + numBits;
     if (leastSigBit < 0) {
@@ -874,9 +798,7 @@ void BitRange::shift(int4 leftShiftAmount)
 
 /// The number of bits may be affected.
 /// \param num is the number of bytes to truncate
-void BitRange::truncateMostSigBytes(int4 num)
-
-{
+void BitRange::truncateMostSigBytes(int4 num) {
     if (isBigEndian) {
         byteOffset += num;
     }
@@ -889,9 +811,7 @@ void BitRange::truncateMostSigBytes(int4 num)
 }
 
 /// \param num is the number of bytes to truncate
-void BitRange::truncateLeastSigBytes(int4 num)
-
-{
+void BitRange::truncateLeastSigBytes(int4 num) {
     if (!isBigEndian)
         byteOffset += num;
     byteSize -= num;
@@ -906,9 +826,7 @@ void BitRange::truncateLeastSigBytes(int4 num)
 
 /// Only the container is affected, the bit range itself does not change.
 /// \param num is the number of bytes to add
-void BitRange::extendBytes(int4 num)
-
-{
+void BitRange::extendBytes(int4 num) {
     if (isBigEndian)
         byteOffset -= num;
     byteSize += num;
@@ -916,9 +834,7 @@ void BitRange::extendBytes(int4 num)
 
 /// The bit-mask is aligned with the byte container.
 /// \return the bit-mask describing \b this range
-uintb BitRange::getMask(void) const
-
-{
+uintb BitRange::getMask(void) const {
     uintb res;
     if (numBits >= sizeof(uintb) * 8)
         res = 0;
@@ -932,9 +848,7 @@ uintb BitRange::getMask(void) const
 }
 
 /// \return \b true if the beginning and end of the range fall on byte boundaries
-bool BitRange::isByteRange(void) const
-
-{
+bool BitRange::isByteRange(void) const {
     if ((numBits & 7) != 0)
         return false;
     if ((leastSigBit & 7) != 0)
@@ -943,15 +857,11 @@ bool BitRange::isByteRange(void) const
 }
 
 /// \return \b true if the most significant bit of the field and the container are the same
-bool BitRange::isMostSignificant(void) const
-
-{
+bool BitRange::isMostSignificant(void) const {
     return 8 * byteSize == leastSigBit + numBits;
 }
 
-void BitRange::minimizeContainer(void)
-
-{
+void BitRange::minimizeContainer(void) {
     int4 trunc = leastSigBit / 8;
     if (isBigEndian)
         byteSize -= trunc;
@@ -966,9 +876,7 @@ void BitRange::minimizeContainer(void)
     }
 }
 
-void BitRange::expandToMost(void)
-
-{
+void BitRange::expandToMost(void) {
     numBits = 8 * byteSize - leastSigBit; // Increase number of bits to maximum that still fits
 }
 
@@ -1009,9 +917,7 @@ uintb uintb_negate(uintb in, int4 size)
 /// \param sizein is the size to treat that value as an input
 /// \param sizeout is the size to sign-extend the value to
 /// \return the sign-extended value
-uintb sign_extend(uintb in, int4 sizein, int4 sizeout)
-
-{
+uintb sign_extend(uintb in, int4 sizein, int4 sizeout) {
     sizein = (sizein < sizeof(uintb)) ? sizein : sizeof(uintb);
     sizeout = (sizeout < sizeof(uintb)) ? sizeout : sizeof(uintb);
     intb sval = in;
@@ -1025,9 +931,7 @@ uintb sign_extend(uintb in, int4 sizein, int4 sizeout)
 /// \param numbits is the number of bits in the value
 /// \param size is the integer size in bytes
 /// \return the extended value
-uintb extend_signbit(uintb val, int4 numbits, int4 size)
-
-{
+uintb extend_signbit(uintb val, int4 numbits, int4 size) {
     if (numbits < size * 8) {
         int4 sa = 8 * sizeof(intb) - numbits;
         intb sval = val;
@@ -1040,9 +944,7 @@ uintb extend_signbit(uintb val, int4 numbits, int4 size)
 /// Swap the least significant \b size bytes in \b val
 /// \param val is a reference to the value to swap
 /// \param size is the number of bytes to swap
-void byte_swap(intb& val, int4 size)
-
-{
+void byte_swap(intb& val, int4 size) {
     intb res = 0;
     while (size > 0) {
         res <<= 8;
@@ -1057,9 +959,7 @@ void byte_swap(intb& val, int4 size)
 /// \param val is the value to swap
 /// \param size is the number of bytes to swap
 /// \return the swapped value
-uintb byte_swap(uintb val, int4 size)
-
-{
+uintb byte_swap(uintb val, int4 size) {
     uintb res = 0;
     while (size > 0) {
         res <<= 8;
@@ -1073,9 +973,7 @@ uintb byte_swap(uintb val, int4 size)
 /// The least significant bit is index 0.
 /// \param val is the given value
 /// \return the index of the least significant set bit, or -1 if none are set
-int4 leastsigbit_set(uintb val)
-
-{
+int4 leastsigbit_set(uintb val) {
     if (val == 0)
         return -1;
     int4 res = 0;
@@ -1095,9 +993,7 @@ int4 leastsigbit_set(uintb val)
 /// The least significant bit is index 0.
 /// \param val is the given value
 /// \return the index of the most significant set bit, or -1 if none are set
-int4 mostsigbit_set(uintb val)
-
-{
+int4 mostsigbit_set(uintb val) {
     if (val == 0)
         return -1;
     int4 res = 8 * sizeof(uintb) - 1;
@@ -1117,9 +1013,7 @@ int4 mostsigbit_set(uintb val)
 /// Count the number (population) bits set.
 /// \param val is the given value
 /// \return the number of one bits
-int4 popcount(uintb val)
-
-{
+int4 popcount(uintb val) {
     val = (val & 0x5555555555555555L) + ((val >> 1) & 0x5555555555555555L);
     val = (val & 0x3333333333333333L) + ((val >> 2) & 0x3333333333333333L);
     val = (val & 0x0f0f0f0f0f0f0f0fL) + ((val >> 4) & 0x0f0f0f0f0f0f0f0fL);
@@ -1134,9 +1028,7 @@ int4 popcount(uintb val)
 /// one bit in the representation of the given value;
 /// \param val is the given value
 /// \return the number of zero bits
-int4 count_leading_zeros(uintb val)
-
-{
+int4 count_leading_zeros(uintb val) {
     if (val == 0)
         return 8 * sizeof(uintb);
     uintb mask = ~((uintb)0);
@@ -1160,9 +1052,7 @@ int4 count_leading_zeros(uintb val)
 /// Return smallest number of form 2^n-1, bigger or equal to the given value
 /// \param val is the given value
 /// \return the mask
-uintb coveringmask(uintb val)
-
-{
+uintb coveringmask(uintb val) {
     uintb res = val;
     int4 sz = 1;
     while (sz < 8 * sizeof(uintb)) {
@@ -1178,9 +1068,7 @@ uintb coveringmask(uintb val)
 /// \param val is the given value
 /// \param sz is the size to treat the value as
 /// \return the number of transitions
-int4 bit_transitions(uintb val, int4 sz)
-
-{
+int4 bit_transitions(uintb val, int4 sz) {
     int4 res = 0;
     int4 last = val & 1;
     int4 cur;

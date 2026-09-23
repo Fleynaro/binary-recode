@@ -35,18 +35,14 @@ PcodeEmitCache::PcodeEmitCache(vector<PcodeOpRaw*>& ocache, vector<VarnodeData*>
 /// Create an internal copy of the VarnodeData and cache it.
 /// \param var is the incoming VarnodeData being dumped
 /// \return the cloned VarnodeData
-VarnodeData* PcodeEmitCache::createVarnode(const VarnodeData* var)
-
-{
+VarnodeData* PcodeEmitCache::createVarnode(const VarnodeData* var) {
     VarnodeData* res = new VarnodeData();
     *res = *var;
     varcache.push_back(res);
     return res;
 }
 
-void PcodeEmitCache::dump(const Address& addr, OpCode opc, VarnodeData* outvar, VarnodeData* vars, int4 isize)
-
-{
+void PcodeEmitCache::dump(const Address& addr, OpCode opc, VarnodeData* outvar, VarnodeData* vars, int4 isize) {
     PcodeOpRaw* op = new PcodeOpRaw();
     op->setSeqNum(addr, uniq);
     opcache.push_back(op);
@@ -64,9 +60,7 @@ void PcodeEmitCache::dump(const Address& addr, OpCode opc, VarnodeData* outvar, 
 
 /// This method executes a single pcode operation, the current one (returned by getCurrentOp()).
 /// The MemoryState of the emulator is queried and changed as needed to accomplish this.
-void Emulate::executeCurrentOp(void)
-
-{
+void Emulate::executeCurrentOp(void) {
     if (currentBehave == (OpBehavior*)0) { // Presumably a NO-OP
         fallthruOp();
         return;

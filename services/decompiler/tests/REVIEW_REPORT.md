@@ -77,3 +77,64 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 
 - [ ] Implement the listed missing tests before treating this directory coverage as complete.
 - [ ] No source or test implementation changes were authorized.
+
+## Review: Decompiler Module Refactor Test Changes
+
+### Scope Confirmation
+
+- [x] Reviewed the test changes against base commit `11c929a9e1d676e9747a948f5771fc5a593da6df` on branch `re/refactor-decompiler-20260923`, including staged and unstaged test files.
+- [x] Scope is the new CPool XML round-trip case and the updated CircleRange implementation-source reference.
+- [x] **Date:** 2026-09-23.
+- [x] **Reviewer:** Kilo Code, self-review of the refactor regression tests.
+- [x] **Assumptions:** Native type tests run in the existing registered decompiler test executable; the fresh test architecture supplies initialized type/marshal registries.
+- [x] **Areas not inspected:** Unmodified provider/frontend tests and original Ghidra unit tests were not part of this refactor test diff.
+
+### Source Inspection
+
+- [x] Inspected [`native_type_tests.cppm`](native_type_tests.cppm) and [`native_circlerange_tests.cppm`](native_circlerange_tests.cppm), plus the test CMake registration in [`CMakeLists.txt`](CMakeLists.txt).
+- [x] The CPool test covers reference/tag/token/type round-trip, zero-valued/default flags, and duplicate-reference rejection using a real `TypeFactory`.
+- [x] The CircleRange comment now links ownership to `interface_analysis.cppm` and OpBehavior to `interface_pcode.cppm`.
+
+### Critical
+
+- [x] No findings.
+
+### High
+
+- [x] No findings.
+
+### Medium
+
+- [x] No new finding in the current test diff. Historical `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` remains open for broader component failure/cancellation/durability contracts.
+
+### Low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No findings were introduced by these test changes; the historical coverage finding above was not in scope for this implementation.
+
+### Verified Strengths
+
+- [x] The CPool test exercises the newly co-located encode/decode methods through the public `ConstantPoolInternal` API.
+- [x] The duplicate key assertion exercises the existing `LowlevelError` contract instead of only checking serialized output.
+
+### Reviewed Areas With No Findings
+
+- [x] Test naming, setup lifetime, public API usage, assertion specificity, and English scenario comments.
+- [x] CTest ownership remains in the existing native type test target; no new fixture or target was required.
+
+### Validation
+
+- [x] Final `build.bat decompiler`: 7/7 tests passed, including the new test.
+- [x] Final `build.bat all`: 56/56 CTest entries passed.
+
+### Unresolved Questions And Residual Risks
+
+- [x] Direct tests remain absent for ValueSetSolver, TypeCode prototype decoding, switch printing/structuring, and universal action registration; the full end-to-end suite passes but does not replace those targeted assertions.
+- [x] Historical `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` remains open and separate from this refactor.
+
+### Final Follow-Up Decision
+
+- [x] No test finding from this refactor requires remediation. Broader coverage work should be handled as a separate scoped change.

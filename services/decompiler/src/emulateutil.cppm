@@ -22,17 +22,13 @@ import std;
 namespace ghidra {
 
 /// \param g is the Architecture providing the LoadImage
-EmulatePcodeOp::EmulatePcodeOp(Architecture* g)
-
-{
+EmulatePcodeOp::EmulatePcodeOp(Architecture* g) {
     glb = g;
     currentOp = (PcodeOp*)0;
     lastOp = (PcodeOp*)0;
 }
 
-uintb EmulatePcodeOp::getLoadImageValue(AddrSpace* spc, uintb off, int4 sz) const
-
-{
+uintb EmulatePcodeOp::getLoadImageValue(AddrSpace* spc, uintb off, int4 sz) const {
     LoadImage* loadimage = glb->loader;
     uintb res;
 
@@ -47,26 +43,20 @@ uintb EmulatePcodeOp::getLoadImageValue(AddrSpace* spc, uintb off, int4 sz) cons
     return res;
 }
 
-void EmulatePcodeOp::executeUnary(void)
-
-{
+void EmulatePcodeOp::executeUnary(void) {
     uintb in1 = getVarnodeValue(currentOp->getIn(0));
     uintb out = currentBehave->evaluateUnary(currentOp->getOut()->getSize(), currentOp->getIn(0)->getSize(), in1);
     setVarnodeValue(currentOp->getOut(), out);
 }
 
-void EmulatePcodeOp::executeBinary(void)
-
-{
+void EmulatePcodeOp::executeBinary(void) {
     uintb in1 = getVarnodeValue(currentOp->getIn(0));
     uintb in2 = getVarnodeValue(currentOp->getIn(1));
     uintb out = currentBehave->evaluateBinary(currentOp->getOut()->getSize(), currentOp->getIn(0)->getSize(), in1, in2);
     setVarnodeValue(currentOp->getOut(), out);
 }
 
-void EmulatePcodeOp::executeLoad(void)
-
-{
+void EmulatePcodeOp::executeLoad(void) {
     // op will be null, use current_op
     uintb off = getVarnodeValue(currentOp->getIn(1));
     AddrSpace* spc = currentOp->getIn(0)->getSpaceFromConst();
@@ -76,27 +66,21 @@ void EmulatePcodeOp::executeLoad(void)
     setVarnodeValue(currentOp->getOut(), res);
 }
 
-void EmulatePcodeOp::executeStore(void)
-
-{
+void EmulatePcodeOp::executeStore(void) {
     // There is currently nowhere to store anything since the memstate is null
     //  uintb val = getVarnodeValue(current_op->getIn(2)); // Value being stored
     //  uintb off = getVarnodeValue(current_op->getIn(1));
     //  AddrSpace *spc = current_op->getIn(0)->getSpaceFromConst();
 }
 
-bool EmulatePcodeOp::executeCbranch(void)
-
-{
+bool EmulatePcodeOp::executeCbranch(void) {
     // op will be null, use current_op
     uintb cond = getVarnodeValue(currentOp->getIn(1));
     // We must take into account the booleanflip bit with pcode from the syntax tree
     return ((cond != 0) != currentOp->isBooleanFlip());
 }
 
-void EmulatePcodeOp::executeMultiequal(void)
-
-{
+void EmulatePcodeOp::executeMultiequal(void) {
     // op will be null, use current_op
     int4 i;
     FlowBlock* bl = currentOp->getParent();
@@ -111,9 +95,7 @@ void EmulatePcodeOp::executeMultiequal(void)
     setVarnodeValue(currentOp->getOut(), val);
 }
 
-void EmulatePcodeOp::executeIndirect(void)
-
-{
+void EmulatePcodeOp::executeIndirect(void) {
     // We could probably safely ignore this in the
     // context we are using it (jumptable recovery)
     // But we go ahead and assume it is equivalent to copy
@@ -121,9 +103,7 @@ void EmulatePcodeOp::executeIndirect(void)
     setVarnodeValue(currentOp->getOut(), val);
 }
 
-void EmulatePcodeOp::executeSegmentOp(void)
-
-{
+void EmulatePcodeOp::executeSegmentOp(void) {
     SegmentOp* segdef = glb->userops.getSegmentOp(currentOp->getIn(0)->getSpaceFromConst()->getIndex());
     if (segdef == (SegmentOp*)0)
         throw LowlevelError("Segment operand missing definition");
@@ -137,21 +117,15 @@ void EmulatePcodeOp::executeSegmentOp(void)
     setVarnodeValue(currentOp->getOut(), res);
 }
 
-void EmulatePcodeOp::executeCpoolRef(void)
-
-{
+void EmulatePcodeOp::executeCpoolRef(void) {
     // Ignore references to constant pool
 }
 
-void EmulatePcodeOp::executeNew(void)
-
-{
+void EmulatePcodeOp::executeNew(void) {
     // Ignore new operations
 }
 
-uintb EmulateSnippet::getLoadImageValue(AddrSpace* spc, uintb off, int4 sz) const
-
-{
+uintb EmulateSnippet::getLoadImageValue(AddrSpace* spc, uintb off, int4 sz) const {
     LoadImage* loadimage = glb->loader;
     uintb res;
 
@@ -166,26 +140,20 @@ uintb EmulateSnippet::getLoadImageValue(AddrSpace* spc, uintb off, int4 sz) cons
     return res;
 }
 
-void EmulateSnippet::executeUnary(void)
-
-{
+void EmulateSnippet::executeUnary(void) {
     uintb in1 = getVarnodeValue(currentOp->getInput(0));
     uintb out = currentBehave->evaluateUnary(currentOp->getOutput()->size, currentOp->getInput(0)->size, in1);
     setVarnodeValue(currentOp->getOutput()->offset, out);
 }
 
-void EmulateSnippet::executeBinary(void)
-
-{
+void EmulateSnippet::executeBinary(void) {
     uintb in1 = getVarnodeValue(currentOp->getInput(0));
     uintb in2 = getVarnodeValue(currentOp->getInput(1));
     uintb out = currentBehave->evaluateBinary(currentOp->getOutput()->size, currentOp->getInput(0)->size, in1, in2);
     setVarnodeValue(currentOp->getOutput()->offset, out);
 }
 
-void EmulateSnippet::executeLoad(void)
-
-{
+void EmulateSnippet::executeLoad(void) {
     // op will be null, use current_op
     uintb off = getVarnodeValue(currentOp->getInput(1));
     AddrSpace* spc = currentOp->getInput(0)->getSpaceFromConst();
@@ -195,15 +163,11 @@ void EmulateSnippet::executeLoad(void)
     setVarnodeValue(currentOp->getOutput()->offset, res);
 }
 
-void EmulateSnippet::executeStore(void)
-
-{
+void EmulateSnippet::executeStore(void) {
     throw LowlevelError("Illegal p-code operation in snippet: " + (string)get_opname(currentOp->getOpcode()));
 }
 
-void EmulateSnippet::executeBranch(void)
-
-{
+void EmulateSnippet::executeBranch(void) {
     VarnodeData* vn = currentOp->getInput(0);
     if (vn->space->getType() != IPTR_CONSTANT)
         throw LowlevelError("Tried to emulate absolute branch in snippet code");
@@ -218,72 +182,50 @@ void EmulateSnippet::executeBranch(void)
     setCurrentOp(pos);
 }
 
-bool EmulateSnippet::executeCbranch(void)
-
-{
+bool EmulateSnippet::executeCbranch(void) {
     // op will be null, use current_op
     uintb cond = getVarnodeValue(currentOp->getInput(1));
     // We must take into account the booleanflip bit with pcode from the syntax tree
     return (cond != 0);
 }
 
-void EmulateSnippet::executeBranchind(void)
-
-{
+void EmulateSnippet::executeBranchind(void) {
     throw LowlevelError("Illegal p-code operation in snippet: " + (string)get_opname(currentOp->getOpcode()));
 }
 
-void EmulateSnippet::executeCall(void)
-
-{
+void EmulateSnippet::executeCall(void) {
     throw LowlevelError("Illegal p-code operation in snippet: " + (string)get_opname(currentOp->getOpcode()));
 }
 
-void EmulateSnippet::executeCallind(void)
-
-{
+void EmulateSnippet::executeCallind(void) {
     throw LowlevelError("Illegal p-code operation in snippet: " + (string)get_opname(currentOp->getOpcode()));
 }
 
-void EmulateSnippet::executeCallother(void)
-
-{
+void EmulateSnippet::executeCallother(void) {
     throw LowlevelError("Illegal p-code operation in snippet: " + (string)get_opname(currentOp->getOpcode()));
 }
 
-void EmulateSnippet::executeMultiequal(void)
-
-{
+void EmulateSnippet::executeMultiequal(void) {
     throw LowlevelError("Illegal p-code operation in snippet: " + (string)get_opname(currentOp->getOpcode()));
 }
 
-void EmulateSnippet::executeIndirect(void)
-
-{
+void EmulateSnippet::executeIndirect(void) {
     throw LowlevelError("Illegal p-code operation in snippet: " + (string)get_opname(currentOp->getOpcode()));
 }
 
-void EmulateSnippet::executeSegmentOp(void)
-
-{
+void EmulateSnippet::executeSegmentOp(void) {
     throw LowlevelError("Illegal p-code operation in snippet: " + (string)get_opname(currentOp->getOpcode()));
 }
 
-void EmulateSnippet::executeCpoolRef(void)
-
-{
+void EmulateSnippet::executeCpoolRef(void) {
     throw LowlevelError("Illegal p-code operation in snippet: " + (string)get_opname(currentOp->getOpcode()));
 }
 
-void EmulateSnippet::executeNew(void)
-
-{
+void EmulateSnippet::executeNew(void) {
     throw LowlevelError("Illegal p-code operation in snippet: " + (string)get_opname(currentOp->getOpcode()));
 }
 
-void EmulateSnippet::fallthruOp(void)
-
-{
+void EmulateSnippet::fallthruOp(void) {
     pos += 1;
     if (pos == opList.size()) {
         emu_halted = true;
@@ -292,9 +234,7 @@ void EmulateSnippet::fallthruOp(void)
     setCurrentOp(pos);
 }
 
-EmulateSnippet::~EmulateSnippet(void)
-
-{
+EmulateSnippet::~EmulateSnippet(void) {
     for (int4 i = 0; i < opList.size(); ++i)
         delete opList[i];
     for (int4 i = 0; i < varList.size(); ++i)
@@ -309,9 +249,7 @@ EmulateSnippet::~EmulateSnippet(void)
 /// \param inst is the \e opcode to \e behavior map the emitter will use
 /// \param uniqReserve is the starting offset within the \e unique address space for any temporary registers
 /// \return the newly constructed emitter
-PcodeEmit* EmulateSnippet::buildEmitter(const vector<OpBehavior*>& inst, uintb uniqReserve)
-
-{
+PcodeEmit* EmulateSnippet::buildEmitter(const vector<OpBehavior*>& inst, uintb uniqReserve) {
     return new PcodeEmitCache(opList, varList, inst, uniqReserve);
 }
 
@@ -324,9 +262,7 @@ PcodeEmit* EmulateSnippet::buildEmitter(const vector<OpBehavior*>& inst, uintb u
 ///              NEW, MULTIEQUAL, or INDIRECT
 ///
 /// \return \b true if the current snippet is legal
-bool EmulateSnippet::checkForLegalCode(void) const
-
-{
+bool EmulateSnippet::checkForLegalCode(void) const {
     for (int4 i = 0; i < opList.size(); ++i) {
         PcodeOpRaw* op = opList[i];
         VarnodeData* vn;
@@ -362,9 +298,7 @@ bool EmulateSnippet::checkForLegalCode(void) const
 /// If the value does not exist, a "Read before write" exception is thrown.
 /// \param vn is the Varnode to read
 /// \return the retrieved value
-uintb EmulateSnippet::getVarnodeValue(VarnodeData* vn) const
-
-{
+uintb EmulateSnippet::getVarnodeValue(VarnodeData* vn) const {
     AddrSpace* spc = vn->space;
     if (spc->getType() == IPTR_CONSTANT)
         return vn->offset;
@@ -385,9 +319,7 @@ uintb EmulateSnippet::getVarnodeValue(VarnodeData* vn) const
 /// having to have the Varnode object in hand.
 /// \param offset is the offset of the temporary register to retrieve
 /// \return the calculated value or 0 if the register was never written
-uintb EmulateSnippet::getTempValue(uintb offset) const
-
-{
+uintb EmulateSnippet::getTempValue(uintb offset) const {
     map<uintb, uintb>::const_iterator iter = tempValues.find(offset);
     if (iter == tempValues.end())
         return 0;

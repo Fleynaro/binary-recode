@@ -83,9 +83,7 @@ ElementId ELEM_BITFIELD = ElementId("bitfield", 289);
 /// \param buffer is a pointer to the bytes
 /// \param size is the number of bytes
 /// \param baseaddr is the address of the first byte in the buffer
-void print_data(ostream& s, uint1* buffer, int4 size, const Address& baseaddr)
-
-{
+void print_data(ostream& s, uint1* buffer, int4 size, const Address& baseaddr) {
     int4 i;
     uintb start, addr, endaddr;
 
@@ -126,9 +124,7 @@ void print_data(ostream& s, uint1* buffer, int4 size, const Address& baseaddr)
 /// \param s is the size in bytes
 /// \param align is the byte alignment required for \b this
 /// \param m is the meta-type
-Datatype::Datatype(int4 s, int4 align, type_metatype m)
-
-{
+Datatype::Datatype(int4 s, int4 align, type_metatype m) {
     if (s < 0)
         throw LowlevelError("Bad data-type size");
     size = s;
@@ -145,9 +141,7 @@ Datatype::Datatype(int4 s, int4 align, type_metatype m)
 /// the same base data-type, return \b true.
 /// \param ct is the other given data-type to compare with \b this
 /// \return \b true if they are the same variable length data-type.
-bool Datatype::hasSameVariableBase(const Datatype* ct) const
-
-{
+bool Datatype::hasSameVariableBase(const Datatype* ct) const {
     if (!isVariableLength())
         return false;
     if (!ct->isVariableLength())
@@ -160,9 +154,7 @@ bool Datatype::hasSameVariableBase(const Datatype* ct) const
 /// Print a raw description of the type to stream. Intended for debugging.
 /// Not intended to produce parsable C.
 /// \param s is the output stream
-void Datatype::printRaw(ostream& s) const
-
-{
+void Datatype::printRaw(ostream& s) const {
     if (name.size() > 0)
         s << name;
     else
@@ -181,9 +173,7 @@ void Datatype::printRaw(ostream& s) const
 /// \param slot is the index of the Varnode being accessed, -1 for the output, >=0 for an input
 /// \param newoff points to the renormalized offset to pass back
 /// \return the containing field or NULL if the range is not contained
-const TypeField* Datatype::findTruncation(int8 off, int4 sz, const PcodeOp* op, int4 slot, int8& newoff) const
-
-{
+const TypeField* Datatype::findTruncation(int8 off, int4 sz, const PcodeOp* op, int4 slot, int8& newoff) const {
     return (const TypeField*)0;
 }
 
@@ -207,9 +197,7 @@ Datatype* Datatype::getSubType(int8 off, int8* newoff) const
 /// \param off is the given offset into \b this data-type
 /// \param res is filled in with component and distance info
 /// \return \b true if a component is found
-bool Datatype::nearestArrayedComponentForward(int8 off, Nearest& res) const
-
-{
+bool Datatype::nearestArrayedComponentForward(int8 off, Nearest& res) const {
     return false;
 }
 
@@ -218,9 +206,7 @@ bool Datatype::nearestArrayedComponentForward(int8 off, Nearest& res) const
 /// \param off is the given offset into \b this data-type
 /// \param res is filled in with component and distance info
 /// \return \b true if a component is found
-bool Datatype::nearestArrayedComponentBackward(int8 off, Nearest& res) const
-
-{
+bool Datatype::nearestArrayedComponentBackward(int8 off, Nearest& res) const {
     return false;
 }
 
@@ -229,9 +215,7 @@ bool Datatype::nearestArrayedComponentBackward(int8 off, Nearest& res) const
 /// \param op is the data-type to compare with \b this
 /// \param level is maximum level to descend when recursively comparing
 /// \return negative, 0, positive depending on ordering of types
-int4 Datatype::compare(const Datatype& op, int4 level) const
-
-{
+int4 Datatype::compare(const Datatype& op, int4 level) const {
     if (submeta != op.submeta)
         return (submeta < op.submeta) ? -1 : 1;
     if (size != op.size)
@@ -246,9 +230,7 @@ int4 Datatype::compare(const Datatype& op, int4 level) const
 /// to go down one level in the component structure before just comparing component pointers.
 /// \param op is the data-type to compare with \b this
 /// \return negative, 0, positive depending on ordering of types
-int4 Datatype::compareDependency(const Datatype& op) const
-
-{
+int4 Datatype::compareDependency(const Datatype& op) const {
     if (submeta != op.submeta)
         return (submeta < op.submeta) ? -1 : 1;
     if (size != op.size)
@@ -259,9 +241,7 @@ int4 Datatype::compareDependency(const Datatype& op) const
 /// Convert a type \b meta-type into the string name of the meta-type
 /// \param metatype is the encoded type meta-type
 /// \param res will hold the resulting string
-void metatype2string(type_metatype metatype, string& res)
-
-{
+void metatype2string(type_metatype metatype, string& res) {
     switch (metatype) {
         case TYPE_VOID:
             res = "void";
@@ -325,9 +305,7 @@ void metatype2string(type_metatype metatype, string& res)
 /// Given a string description of a type \b meta-type. Return the meta-type.
 /// \param metastring is the description of the meta-type
 /// \return the encoded type meta-type
-type_metatype string2metatype(const string& metastring)
-
-{
+type_metatype string2metatype(const string& metastring) {
     switch (metastring[0]) {
         case 'p':
             if (metastring == "ptr")
@@ -392,9 +370,7 @@ type_metatype string2metatype(const string& metastring)
 /// Given a description of a data-type \e class, return the \b type_class.
 /// \param classstring is the description of the class
 /// \return the encoded type_class
-type_class string2typeclass(const string& classstring)
-
-{
+type_class string2typeclass(const string& classstring) {
     switch (classstring[0]) {
         case 'c':
             if (classstring == "class1")
@@ -441,9 +417,7 @@ type_class string2typeclass(const string& classstring)
 /// Everything else returns the general purpose TYPECLASS_GENERAL
 /// \param meta is the metatype
 /// \return the storage class
-type_class metatype2typeclass(type_metatype meta)
-
-{
+type_class metatype2typeclass(type_metatype meta) {
     switch (meta) {
         case TYPE_FLOAT:
             return TYPECLASS_FLOAT;
@@ -459,9 +433,7 @@ type_class metatype2typeclass(type_metatype meta)
 /// For composite data-types, the description goes down one level, describing
 /// the component types only by reference.
 /// \param encoder is the stream encoder
-void Datatype::encode(Encoder& encoder) const
-
-{
+void Datatype::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_TYPE);
     encodeBasic(metatype, -1, encoder);
     encoder.closeElement(ELEM_TYPE);
@@ -472,9 +444,7 @@ void Datatype::encode(Encoder& encoder) const
 /// \param meta is the metatype attribute to encode
 /// \param align is the byte alignment to encode (-1 to not encode alignment)
 /// \param encoder is the stream encoder
-void Datatype::encodeBasic(type_metatype meta, int4 align, Encoder& encoder) const
-
-{
+void Datatype::encodeBasic(type_metatype meta, int4 align, Encoder& encoder) const {
     encoder.writeString(ATTRIB_NAME, name);
     uint8 saveId = getUnsizedId();
     if (saveId != 0) {
@@ -520,9 +490,7 @@ void Datatype::encodeRef(Encoder& encoder) const
 /// If \b this has no component data-types, return \b true.
 /// If \b this has only a single primitive component filling the whole data-type, also return \b true.
 /// \return \b true if \b this data-type is made up of a single primitive
-bool Datatype::isPrimitiveWhole(void) const
-
-{
+bool Datatype::isPrimitiveWhole(void) const {
     if (!isPieceStructured())
         return true;
     if (metatype == TYPE_ARRAY || metatype == TYPE_STRUCT) {
@@ -544,9 +512,7 @@ bool Datatype::isPrimitiveWhole(void) const
 /// \param arrayHint if non-zero indicates the preferred element size
 /// \param newoff is used to pass back the actual offset of the selected component
 /// \return \b true if a good component match was found
-bool Datatype::nearestArrayedComponent(int8 off, uint4 arrayHint, int8* newoff) const
-
-{
+bool Datatype::nearestArrayedComponent(int8 off, uint4 arrayHint, int8* newoff) const {
     Nearest before;
     Nearest after;
     bool typeBefore = nearestArrayedComponentBackward(off, before);
@@ -584,9 +550,7 @@ bool Datatype::nearestArrayedComponent(int8 off, uint4 arrayHint, int8* newoff) 
 /// If \b this data-type is an array, or has an arrayed component, return \b true.
 /// \param off is the out-of-bounds offset
 /// \return \b true if an array is present
-bool Datatype::testForArraySlack(int8 off)
-
-{
+bool Datatype::testForArraySlack(int8 off) {
     if (metatype == TYPE_ARRAY)
         return true;
     Nearest comp;
@@ -602,9 +566,7 @@ bool Datatype::testForArraySlack(int8 off)
 /// \param sz is the number of bytes in the range
 /// \param newoff is used to pass back the relative offset into the returned component
 /// \return the component data-type contain the range
-Datatype* Datatype::findSmallestContainer(int8 off, int8 sz, int8* newoff)
-
-{
+Datatype* Datatype::findSmallestContainer(int8 off, int8 sz, int8* newoff) {
     Datatype* res = this;
     Datatype* next = res;
     int8 curOff = off;
@@ -625,9 +587,7 @@ Datatype* Datatype::findSmallestContainer(int8 off, int8 sz, int8* newoff)
 /// stream as a simple \<typedef> element including only the names and ids of \b this and
 /// the data-type it typedefs.
 /// \param encoder is the stream encoder
-void Datatype::encodeTypedef(Encoder& encoder) const
-
-{
+void Datatype::encodeTypedef(Encoder& encoder) const {
     encoder.openElement(ELEM_DEF);
     encoder.writeString(ATTRIB_NAME, name);
     encoder.writeUnsignedInteger(ATTRIB_ID, id);
@@ -642,9 +602,7 @@ void Datatype::encodeTypedef(Encoder& encoder) const
 /// \param sz is the number of bytes in the data-type before padding
 /// \param align is the alignment of the data-type
 /// \return the aligned size
-int4 Datatype::calcAlignSize(int4 sz, int4 align)
-
-{
+int4 Datatype::calcAlignSize(int4 sz, int4 align) {
     int4 mod = sz % align;
     if (mod != 0)
         return sz + (align - mod);
@@ -659,9 +617,7 @@ int4 Datatype::calcAlignSize(int4 sz, int4 align)
 /// \param extra is any additional constant being added to the pointer
 /// \param multiplier is the size of any index multiplier being added to the pointer
 /// \return \b true if \b this is a suitable PTRSUB data-type
-bool Datatype::isPtrsubMatching(int8 off, int8 extra, int8 multiplier) const
-
-{
+bool Datatype::isPtrsubMatching(int8 off, int8 extra, int8 multiplier) const {
     return false;
 }
 
@@ -670,9 +626,7 @@ bool Datatype::isPtrsubMatching(int8 off, int8 extra, int8 multiplier) const
 /// \param extra is a sub-offset into the component reached by the main offset
 /// \param multiplier is the size of any index multiplier to reach into the component
 /// \return \b true if the offset is considered valid
-bool Datatype::isOffsetValid(int8 off, int8 extra, int8 multiplier) const
-
-{
+bool Datatype::isOffsetValid(int8 off, int8 extra, int8 multiplier) const {
     return false; // By default assume no sub-components
 }
 
@@ -680,9 +634,7 @@ bool Datatype::isOffsetValid(int8 off, int8 extra, int8 multiplier) const
 /// that is a stripped down version of the original.  This method returns this stripped down version, if it
 /// exists, or null otherwise.  A non-null return should correspond with hasStripped returning \b true.
 /// \return the stripped version or null
-Datatype* Datatype::getStripped(void) const
-
-{
+Datatype* Datatype::getStripped(void) const {
     return (Datatype*)0;
 }
 
@@ -693,9 +645,7 @@ Datatype* Datatype::getStripped(void) const
 /// \param op is the specific PcodeOp
 /// \param slot indicates the input operand, or the output
 /// \return the resolved sub-type
-Datatype* Datatype::resolveInFlow(PcodeOp* op, int4 slot)
-
-{
+Datatype* Datatype::resolveInFlow(PcodeOp* op, int4 slot) {
     return this;
 }
 
@@ -705,9 +655,7 @@ Datatype* Datatype::resolveInFlow(PcodeOp* op, int4 slot)
 /// \param op is the PcodeOp using the Varnode assigned with \b this data-type
 /// \param slot is the slot reading or writing the Varnode
 /// \return the resolved subtype or the original data-type
-Datatype* Datatype::findResolve(const PcodeOp* op, int4 slot)
-
-{
+Datatype* Datatype::findResolve(const PcodeOp* op, int4 slot) {
     return this;
 }
 
@@ -715,9 +663,7 @@ Datatype* Datatype::findResolve(const PcodeOp* op, int4 slot)
 /// return an index indicating this form, otherwise return -1.
 /// \param ct is the given data-type
 /// \return the index of the matching form or -1
-int4 Datatype::findCompatibleResolve(Datatype* ct) const
-
-{
+int4 Datatype::findCompatibleResolve(Datatype* ct) const {
     return -1;
 }
 
@@ -733,18 +679,14 @@ int4 Datatype::findCompatibleResolve(Datatype* ct) const
 /// \param slot is either the input slot of the reading PcodeOp or the artificial SUBPIECE slot: 1
 /// \param newoff is used to pass back how much offset is left to resolve
 /// \return the field of the union best associated with the truncation or null
-const TypeField* Datatype::resolveTruncation(int8 offset, PcodeOp* op, int4 slot, int8& newoff)
-
-{
+const TypeField* Datatype::resolveTruncation(int8 offset, PcodeOp* op, int4 slot, int8& newoff) {
     return (const TypeField*)0;
 }
 
 /// Restore the basic properties (name,size,id) of a data-type from a stream.
 /// Properties are read from the attributes of the element.
 /// \param decoder is the stream decoder
-void Datatype::decodeBasic(Decoder& decoder)
-
-{
+void Datatype::decodeBasic(Decoder& decoder) {
     size = -1;
     metatype = TYPE_VOID;
     id = 0;
@@ -799,9 +741,7 @@ void Datatype::decodeBasic(Decoder& decoder)
 /// to produce an id based on a hash of the name.  IDs produced this way will
 /// have their sign-bit set to distinguish it from other IDs.
 /// \param nm is the type name to be hashed
-uint8 Datatype::hashName(const string& nm)
-
-{
+uint8 Datatype::hashName(const string& nm) {
     uint8 res = 123;
     for (uint4 i = 0; i < nm.size(); ++i) {
         res = (res << 8) | (res >> 56);
@@ -819,9 +759,7 @@ uint8 Datatype::hashName(const string& nm)
 /// \param id is the given ID to (de)uniquify
 /// \param size is the instance size of the structure
 /// \return the (de)uniquified id
-uint8 Datatype::hashSize(uint8 id, int4 size)
-
-{
+uint8 Datatype::hashSize(uint8 id, int4 size) {
     uint8 sizeHash = size;
     sizeHash *= 0x98251033aecbabaf; // Hash the size
     id ^= sizeHash;
@@ -838,9 +776,7 @@ uint8 Datatype::hashSize(uint8 id, int4 size)
 ///
 /// \param val is the string to encode
 /// \return the encoded value
-uint4 Datatype::encodeIntegerFormat(const string& val)
-
-{
+uint4 Datatype::encodeIntegerFormat(const string& val) {
     if (val == "hex")
         return 1;
     else if (val == "dec")
@@ -859,9 +795,7 @@ uint4 Datatype::encodeIntegerFormat(const string& val)
 /// Possible encoded values are 1-5 corresponding to "hex", "dec", "oct", "bin", "char"
 /// \param val is the value to decode
 /// \return the decoded string
-string Datatype::decodeIntegerFormat(uint4 val)
-
-{
+string Datatype::decodeIntegerFormat(uint4 val) {
     if (val == 1)
         return "hex";
     else if (val == 2)
@@ -878,9 +812,7 @@ string Datatype::decodeIntegerFormat(uint4 val)
 /// Construct from a \<field> element.
 /// \param decoder is the stream decoder
 /// \param typegrp is the TypeFactory for parsing data-type info
-TypeField::TypeField(Decoder& decoder, TypeFactory& typegrp)
-
-{
+TypeField::TypeField(Decoder& decoder, TypeFactory& typegrp) {
     uint4 elemId = decoder.openElement(ELEM_FIELD);
     ident = -1;
     offset = -1;
@@ -909,9 +841,7 @@ TypeField::TypeField(Decoder& decoder, TypeFactory& typegrp)
 /// Compare meta-data of the two fields for use with TypeStruct::compare
 /// \param op2 is the other TypeField to compare with \b this
 /// \return -1, 0, or 1 for less than, equal, or greater than ordering
-int4 TypeField::compare(const TypeField& op2) const
-
-{
+int4 TypeField::compare(const TypeField& op2) const {
     if (offset != op2.offset)
         return (offset < op2.offset) ? -1 : 1;
     if (name != op2.name)
@@ -924,9 +854,7 @@ int4 TypeField::compare(const TypeField& op2) const
 /// Compare structure of the two fields for use with TypeStruct::compareDependency.
 /// \param op2 is the other TypeField to compare with \b this
 /// \return -1, 0, or 1 for less than, equal, or greater than ordering
-int4 TypeField::compareDependency(const TypeField& op2) const
-
-{
+int4 TypeField::compareDependency(const TypeField& op2) const {
     if (offset != op2.offset)
         return (offset < op2.offset) ? -1 : 1;
     if (name != op2.name)
@@ -938,9 +866,7 @@ int4 TypeField::compareDependency(const TypeField& op2) const
 
 /// Encode a formal description of \b this as a \<field> element.
 /// \param encoder is the stream encoder
-void TypeField::encode(Encoder& encoder) const
-
-{
+void TypeField::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_FIELD);
     encoder.writeString(ATTRIB_NAME, name);
     encoder.writeSignedInteger(ATTRIB_OFFSET, offset);
@@ -950,9 +876,7 @@ void TypeField::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_FIELD);
 }
 
-TypeBitField::TypeBitField(Decoder& decoder, TypeFactory& typegrp)
-
-{
+TypeBitField::TypeBitField(Decoder& decoder, TypeFactory& typegrp) {
     ident = -1;
     uint4 elemId = decoder.openElement(ELEM_BITFIELD);
     for (;;) {
@@ -999,9 +923,7 @@ TypeBitField::TypeBitField(int4 id, int4 numBits, bool isBigEndian, const string
 /// Compare meta-data of the two bit-fields for use with TypeStruct::compare
 /// \param op2 is the other TypeBitField to compare with \b this
 /// \return -1, 0, or 1 for less than, equal, or greater than ordering
-int4 TypeBitField::compare(const TypeBitField& op2) const
-
-{
+int4 TypeBitField::compare(const TypeBitField& op2) const {
     int4 res = bits.compare(op2.bits);
     if (res != 0)
         return res;
@@ -1015,9 +937,7 @@ int4 TypeBitField::compare(const TypeBitField& op2) const
 /// Compare structure of the two bit-fields for use with TypeStruct::compareDependency.
 /// \param op2 is the other TypeBitField to compare with \b this
 /// \return -1, 0, or 1 for less than, equal, or greater than ordering
-int4 TypeBitField::compareDependency(const TypeBitField& op2) const
-
-{
+int4 TypeBitField::compareDependency(const TypeBitField& op2) const {
     int4 res = bits.compare(op2.bits);
     if (res != 0)
         return res;
@@ -1028,9 +948,7 @@ int4 TypeBitField::compareDependency(const TypeBitField& op2) const
     return 0;
 }
 
-void TypeBitField::encode(Encoder& encoder) const
-
-{
+void TypeBitField::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_BITFIELD);
     encoder.writeString(ATTRIB_NAME, name);
     encoder.writeSignedInteger(ATTRIB_OFFSET, bits.byteOffset);
@@ -1040,9 +958,7 @@ void TypeBitField::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_BITFIELD);
 }
 
-bool BitFieldTriple::compare(const BitFieldTriple& op1, const BitFieldTriple& op2)
-
-{
+bool BitFieldTriple::compare(const BitFieldTriple& op1, const BitFieldTriple& op2) {
     bool isBigEndian = op1.bitfield->bits.isBigEndian;
     int4 byteOff1 = op1.offset + op1.bitfield->bits.byteOffset;
     int4 byteOff2 = op2.offset + op2.bitfield->bits.byteOffset;
@@ -1062,18 +978,14 @@ bool BitFieldTriple::compare(const BitFieldTriple& op1, const BitFieldTriple& op
 /// Parse a \<type> element for attributes of the character data-type
 /// \param decoder is the stream decoder
 /// \param typegrp is the factory owning \b this data-type
-void TypeChar::decode(Decoder& decoder, TypeFactory& typegrp)
-
-{
+void TypeChar::decode(Decoder& decoder, TypeFactory& typegrp) {
     //  uint4 elemId = decoder.openElement();
     decodeBasic(decoder);
     submeta = (metatype == TYPE_INT) ? SUB_INT_CHAR : SUB_UINT_CHAR;
     //  decoder.closeElement(elemId);
 }
 
-void TypeChar::encode(Encoder& encoder) const
-
-{
+void TypeChar::encode(Encoder& encoder) const {
     if (typedefImm != (Datatype*)0) {
         encodeTypedef(encoder);
         return;
@@ -1086,9 +998,7 @@ void TypeChar::encode(Encoder& encoder) const
 
 /// Properties that specify which encoding this type uses are set based
 /// on the size of the data-type. I.e. select UTF8, UTF16, or UTF32
-void TypeUnicode::setflags(void)
-
-{
+void TypeUnicode::setflags(void) {
     if (size == 2)
         flags |= Datatype::utf16; // 16-bit UTF16 encoding of unicode character
     else if (size == 4)
@@ -1100,9 +1010,7 @@ void TypeUnicode::setflags(void)
 /// Parse a \<type> tag for properties of the data-type.
 /// \param decoder is the stream decoder
 /// \param typegrp is the factory owning \b this data-type
-void TypeUnicode::decode(Decoder& decoder, TypeFactory& typegrp)
-
-{
+void TypeUnicode::decode(Decoder& decoder, TypeFactory& typegrp) {
     //  uint4 elemId = decoder.openElement();
     decodeBasic(decoder);
     // Get endianness flag from architecture, rather than specific type encoding
@@ -1116,9 +1024,7 @@ TypeUnicode::TypeUnicode(const string& nm, int4 sz, type_metatype m) : TypeBase(
     submeta = (m == TYPE_INT) ? SUB_INT_UNICODE : SUB_UINT_UNICODE;
 }
 
-void TypeUnicode::encode(Encoder& encoder) const
-
-{
+void TypeUnicode::encode(Encoder& encoder) const {
     if (typedefImm != (Datatype*)0) {
         encodeTypedef(encoder);
         return;
@@ -1134,9 +1040,7 @@ void TypeUnicode::encode(Encoder& encoder) const
 /// encoding that allows a specific id to be associated with the data-type when core data-types are specified.
 /// \param decoder is the stream decoder
 /// \param typegrp is the factory owning \b this data-type
-void TypeVoid::decode(Decoder& decoder, TypeFactory& typegrp)
-
-{
+void TypeVoid::decode(Decoder& decoder, TypeFactory& typegrp) {
     for (;;) {
         uint4 attrib = decoder.getNextAttributeId();
         if (attrib == 0)
@@ -1147,9 +1051,7 @@ void TypeVoid::decode(Decoder& decoder, TypeFactory& typegrp)
     }
 }
 
-void TypeVoid::encode(Encoder& encoder) const
-
-{
+void TypeVoid::encode(Encoder& encoder) const {
     if (typedefImm != (Datatype*)0) {
         encodeTypedef(encoder);
         return;
@@ -1158,9 +1060,7 @@ void TypeVoid::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_VOID);
 }
 
-void TypePointer::printRaw(ostream& s) const
-
-{
+void TypePointer::printRaw(ostream& s) const {
     ptrto->printRaw(s);
     s << " *";
     if (spaceid != (AddrSpace*)0) {
@@ -1168,9 +1068,7 @@ void TypePointer::printRaw(ostream& s) const
     }
 }
 
-Datatype* TypePointer::getSubType(int8 off, int8* newoff) const
-
-{
+Datatype* TypePointer::getSubType(int8 off, int8* newoff) const {
     if (truncate != (TypePointer*)0) {
         int8 min = ((flags & truncate_bigendian) != 0) ? size - truncate->getSize() : 0;
         if (off >= min && off < min + truncate->getSize()) {
@@ -1181,9 +1079,7 @@ Datatype* TypePointer::getSubType(int8 off, int8* newoff) const
     return Datatype::getSubType(off, newoff);
 }
 
-int4 TypePointer::compare(const Datatype& op, int4 level) const
-
-{
+int4 TypePointer::compare(const Datatype& op, int4 level) const {
     int4 res = Datatype::compare(op, level);
     if (res != 0)
         return res;
@@ -1207,9 +1103,7 @@ int4 TypePointer::compare(const Datatype& op, int4 level) const
     return ptrto->compare(*tp->ptrto, level); // Compare whats pointed to
 }
 
-int4 TypePointer::compareDependency(const Datatype& op) const
-
-{
+int4 TypePointer::compareDependency(const Datatype& op) const {
     if (submeta != op.getSubMeta())
         return (submeta < op.getSubMeta()) ? -1 : 1;
     TypePointer* tp = (TypePointer*)&op; // Both must be pointers
@@ -1227,9 +1121,7 @@ int4 TypePointer::compareDependency(const Datatype& op) const
     return (op.getSize() - size);
 }
 
-void TypePointer::encode(Encoder& encoder) const
-
-{
+void TypePointer::encode(Encoder& encoder) const {
     if (typedefImm != (Datatype*)0) {
         encodeTypedef(encoder);
         return;
@@ -1247,9 +1139,7 @@ void TypePointer::encode(Encoder& encoder) const
 /// Parse a \<type> element with a child describing the data-type being pointed to
 /// \param decoder is the stream decoder
 /// \param typegrp is the factory owning \b this data-type
-void TypePointer::decode(Decoder& decoder, TypeFactory& typegrp)
-
-{
+void TypePointer::decode(Decoder& decoder, TypeFactory& typegrp) {
     //  uint4 elemId = decoder.openElement();
     decodeBasic(decoder);
     ;
@@ -1273,9 +1163,7 @@ void TypePointer::decode(Decoder& decoder, TypeFactory& typegrp)
 }
 
 /// Pointers to structures may require a specific \b submeta
-void TypePointer::calcSubmeta(void)
-
-{
+void TypePointer::calcSubmeta(void) {
     type_metatype ptrtoMeta = ptrto->getMetatype();
     if (ptrtoMeta == TYPE_STRUCT) {
         if (ptrto->needsResolution())
@@ -1294,9 +1182,7 @@ void TypePointer::calcSubmeta(void)
 /// If \b this pointer has a size of \b sizeOfAltPointer, a smaller (\b sizeOfPointer) pointer
 /// data-type is created and assigned to \b this as a subcomponent.
 /// \param typegrp is the factory \b this belongs to
-void TypePointer::calcTruncate(TypeFactory& typegrp)
-
-{
+void TypePointer::calcTruncate(TypeFactory& typegrp) {
     if (truncate != (TypePointer*)0 || size != typegrp.getSizeOfAltPointer())
         return;
 
@@ -1321,9 +1207,7 @@ void TypePointer::calcTruncate(TypeFactory& typegrp)
 /// \param typegrp is the factory producing the (possibly new) data-type
 /// \return a pointer datatype for the component or NULL
 TypePointer* TypePointer::downChain(int8& off, TypePointer*& par, int8& parOff, bool allowArrayWrap,
-                                    TypeFactory& typegrp)
-
-{
+                                    TypeFactory& typegrp) {
     int4 ptrtoSize = ptrto->getAlignSize();
     if (off < 0 || off >= ptrtoSize) {                      // Check if we are wrapping
         if (ptrtoSize != 0 && !ptrto->isVariableLength()) { // Check if pointed-to is wrappable
@@ -1360,18 +1244,14 @@ TypePointer* TypePointer::downChain(int8& off, TypePointer*& par, int8& parOff, 
     return typegrp.getTypePointer(size, pt, wordsize);
 }
 
-bool TypePointer::isPtrsubMatching(int8 off, int8 extra, int8 multiplier) const
-
-{
+bool TypePointer::isPtrsubMatching(int8 off, int8 extra, int8 multiplier) const {
     off = AddrSpace::addressToByteInt(off, wordsize);
     extra = AddrSpace::addressToByteInt(extra, wordsize);
     multiplier = AddrSpace::addressToByteInt(multiplier, wordsize);
     return ptrto->isOffsetValid(off, extra, multiplier);
 }
 
-Datatype* TypePointer::resolveInFlow(PcodeOp* op, int4 slot)
-
-{
+Datatype* TypePointer::resolveInFlow(PcodeOp* op, int4 slot) {
     if (ptrto->getMetatype() == TYPE_UNION) {
         Funcdata* fd = op->getParent()->getFuncdata();
         const ResolvedUnion* res = fd->getUnionField(this, op, slot);
@@ -1390,9 +1270,7 @@ Datatype* TypePointer::resolveInFlow(PcodeOp* op, int4 slot)
     return this;
 }
 
-Datatype* TypePointer::findResolve(const PcodeOp* op, int4 slot)
-
-{
+Datatype* TypePointer::findResolve(const PcodeOp* op, int4 slot) {
     if (ptrto->getMetatype() == TYPE_UNION) {
         const Funcdata* fd = op->getParent()->getFuncdata();
         const ResolvedUnion* res = fd->getUnionField(this, op, slot);
@@ -1402,25 +1280,19 @@ Datatype* TypePointer::findResolve(const PcodeOp* op, int4 slot)
     return this;
 }
 
-int4 TypePointer::findCompatibleResolve(Datatype* ct) const
-
-{
+int4 TypePointer::findCompatibleResolve(Datatype* ct) const {
     if (ct->getMetatype() == TYPE_PTR) {
         return ptrto->findCompatibleResolve(((TypePointer*)ct)->ptrto);
     }
     return -1;
 }
 
-void TypeArray::printRaw(ostream& s) const
-
-{
+void TypeArray::printRaw(ostream& s) const {
     arrayof->printRaw(s);
     s << " [" << dec << arraysize << ']';
 }
 
-int4 TypeArray::compare(const Datatype& op, int4 level) const
-
-{
+int4 TypeArray::compare(const Datatype& op, int4 level) const {
     int4 res = Datatype::compare(op, level);
     if (res != 0)
         return res;
@@ -1434,9 +1306,7 @@ int4 TypeArray::compare(const Datatype& op, int4 level) const
     return arrayof->compare(*ta->arrayof, level); // Compare array elements
 }
 
-int4 TypeArray::compareDependency(const Datatype& op) const
-
-{
+int4 TypeArray::compareDependency(const Datatype& op) const {
     if (submeta != op.getSubMeta())
         return (submeta < op.getSubMeta()) ? -1 : 1;
     TypeArray* ta = (TypeArray*)&op; // Both must be arrays
@@ -1454,9 +1324,7 @@ Datatype* TypeArray::getSubType(int8 off, int8* newoff) const
     return arrayof;
 }
 
-bool TypeArray::nearestArrayedComponentForward(int8 off, Nearest& res) const
-
-{
+bool TypeArray::nearestArrayedComponentForward(int8 off, Nearest& res) const {
     if (off > 0)
         return false; // Skip if we are in the middle of array
     res.offset = off;
@@ -1465,9 +1333,7 @@ bool TypeArray::nearestArrayedComponentForward(int8 off, Nearest& res) const
     return true;
 }
 
-bool TypeArray::nearestArrayedComponentBackward(int8 off, Nearest& res) const
-
-{
+bool TypeArray::nearestArrayedComponentBackward(int8 off, Nearest& res) const {
     if (off < 0)
         return false; // Skip if we are before array
     res.offset = off;
@@ -1479,9 +1345,7 @@ bool TypeArray::nearestArrayedComponentBackward(int8 off, Nearest& res) const
     return true;
 }
 
-int4 TypeArray::getHoleSize(int4 off) const
-
-{
+int4 TypeArray::getHoleSize(int4 off) const {
     int4 newOff = off % arrayof->getAlignSize();
     return arrayof->getHoleSize(newOff);
 }
@@ -1493,9 +1357,7 @@ int4 TypeArray::getHoleSize(int4 off) const
 /// \param newoff is a pointer to the renormalized offset to pass back
 /// \param el is a pointer to the array index to pass back
 /// \return the element data-type or NULL if the piece overlaps more than one
-Datatype* TypeArray::getSubEntry(int4 off, int4 sz, int4* newoff, int4* el) const
-
-{
+Datatype* TypeArray::getSubEntry(int4 off, int4 sz, int4* newoff, int4* el) const {
     int4 noff = off % arrayof->getAlignSize();
     int4 nel = off / arrayof->getAlignSize();
     if (noff + sz > arrayof->getAlignSize()) // Requesting parts of more then one element
@@ -1505,9 +1367,7 @@ Datatype* TypeArray::getSubEntry(int4 off, int4 sz, int4* newoff, int4* el) cons
     return arrayof;
 }
 
-void TypeArray::encode(Encoder& encoder) const
-
-{
+void TypeArray::encode(Encoder& encoder) const {
     if (typedefImm != (Datatype*)0) {
         encodeTypedef(encoder);
         return;
@@ -1519,9 +1379,7 @@ void TypeArray::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_TYPE);
 }
 
-Datatype* TypeArray::resolveInFlow(PcodeOp* op, int4 slot)
-
-{
+Datatype* TypeArray::resolveInFlow(PcodeOp* op, int4 slot) {
     Funcdata* fd = op->getParent()->getFuncdata();
     const ResolvedUnion* res = fd->getUnionField(this, op, slot);
     if (res != (ResolvedUnion*)0)
@@ -1534,9 +1392,7 @@ Datatype* TypeArray::resolveInFlow(PcodeOp* op, int4 slot)
     return compFill.getDatatype();
 }
 
-bool TypeArray::isOffsetValid(int8 off, int8 extra, int8 multiplier) const
-
-{
+bool TypeArray::isOffsetValid(int8 off, int8 extra, int8 multiplier) const {
     if (off != 0)
         return false;
     if (multiplier >= getAlignSize())
@@ -1544,9 +1400,7 @@ bool TypeArray::isOffsetValid(int8 off, int8 extra, int8 multiplier) const
     return true;
 }
 
-Datatype* TypeArray::findResolve(const PcodeOp* op, int4 slot)
-
-{
+Datatype* TypeArray::findResolve(const PcodeOp* op, int4 slot) {
     const Funcdata* fd = op->getParent()->getFuncdata();
     const ResolvedUnion* res = fd->getUnionField(this, op, slot);
     if (res != (ResolvedUnion*)0)
@@ -1554,9 +1408,7 @@ Datatype* TypeArray::findResolve(const PcodeOp* op, int4 slot)
     return arrayof; // If not calculated before, assume referring to the element
 }
 
-int4 TypeArray::findCompatibleResolve(Datatype* ct) const
-
-{
+int4 TypeArray::findCompatibleResolve(Datatype* ct) const {
     if (ct->needsResolution() && !arrayof->needsResolution()) {
         if (ct->findCompatibleResolve(arrayof) >= 0)
             return 0;
@@ -1569,9 +1421,7 @@ int4 TypeArray::findCompatibleResolve(Datatype* ct) const
 /// Parse a \<type> element with a child describing the array element data-type.
 /// \param decoder is the stream decoder
 /// \param typegrp is the factory owning \b this data-type
-void TypeArray::decode(Decoder& decoder, TypeFactory& typegrp)
-
-{
+void TypeArray::decode(Decoder& decoder, TypeFactory& typegrp) {
     //  uint4 elemId = decoder.openElement();
     decodeBasic(decoder);
     arraysize = -1;
@@ -1602,9 +1452,7 @@ TypeEnum::TypeEnum(const TypeEnum& op)
 
 /// \param val is the given value to test
 /// \return \b true if \b this enumeration has a name with the value
-bool TypeEnum::hasNamedValue(uintb val) const
-
-{
+bool TypeEnum::hasNamedValue(uintb val) const {
     return (namemap.find(val) != namemap.end());
 }
 
@@ -1613,9 +1461,7 @@ bool TypeEnum::hasNamedValue(uintb val) const
 /// If no representation is possible, no names will be returned.
 /// \param val is the value to find the representation for
 /// \param rep will contain the individual names in the representation and other transforms
-void TypeEnum::getMatches(uintb val, Representation& rep) const
-
-{
+void TypeEnum::getMatches(uintb val, Representation& rep) const {
     map<uintb, string>::const_iterator iter;
     int4 count;
 
@@ -1664,15 +1510,11 @@ void TypeEnum::getMatches(uintb val, Representation& rep) const
     // If we reach here, no representation was possible, -matchname- is empty
 }
 
-int4 TypeEnum::compare(const Datatype& op, int4 level) const
-
-{
+int4 TypeEnum::compare(const Datatype& op, int4 level) const {
     return compareDependency(op);
 }
 
-int4 TypeEnum::compareDependency(const Datatype& op) const
-
-{
+int4 TypeEnum::compareDependency(const Datatype& op) const {
     int4 res = TypeBase::compareDependency(op); // Compare as basic types first
     if (res != 0)
         return res;
@@ -1696,9 +1538,7 @@ int4 TypeEnum::compareDependency(const Datatype& op) const
     return 0;
 }
 
-void TypeEnum::encode(Encoder& encoder) const
-
-{
+void TypeEnum::encode(Encoder& encoder) const {
     if (typedefImm != (Datatype*)0) {
         encodeTypedef(encoder);
         return;
@@ -1719,9 +1559,7 @@ void TypeEnum::encode(Encoder& encoder) const
 /// \param decoder is the stream decoder
 /// \param typegrp is the factory owning \b this data-type
 /// \return any warning associated with the enum
-string TypeEnum::decode(Decoder& decoder, TypeFactory& typegrp)
-
-{
+string TypeEnum::decode(Decoder& decoder, TypeFactory& typegrp) {
     //  uint4 elemId = decoder.openElement();
     decodeBasic(decoder);
     metatype = (metatype == TYPE_ENUM_INT) ? TYPE_INT : TYPE_UINT; // Use TYPE_INT or TYPE_UINT internally
@@ -1810,9 +1648,7 @@ TypeStruct::TypeStruct(const TypeStruct& op) : Datatype(op) {
 /// \param bit is the list of fields, not aligned/sized to byte boundaries, to copy in
 /// \param newSize is the final size of the structure in bytes
 /// \param newAlign is the final alignment of the structure
-void TypeStruct::setFields(const vector<TypeField>& fd, const vector<TypeBitField>& bit, int4 newSize, int4 newAlign)
-
-{
+void TypeStruct::setFields(const vector<TypeField>& fd, const vector<TypeBitField>& bit, int4 newSize, int4 newAlign) {
     field = fd;
     bitfield = bit;
     size = newSize;
@@ -1828,9 +1664,7 @@ void TypeStruct::setFields(const vector<TypeField>& fd, const vector<TypeBitFiel
 /// or -1 if the offset is not inside a field.
 /// \param off is the offset into the structure
 /// \return the index into the field list or -1
-int4 TypeStruct::getFieldIter(int4 off) const
-
-{
+int4 TypeStruct::getFieldIter(int4 off) const {
     int4 min = 0;
     int4 max = field.size() - 1;
 
@@ -1851,9 +1685,7 @@ int4 TypeStruct::getFieldIter(int4 off) const
 /// If the bitfield matches the given range exactly it is returned, otherwise null is returned.
 /// \param range is the given range to match
 /// \return the matching bitfield or null
-const TypeBitField* TypeStruct::findMatchingBitField(const BitRange& range) const
-
-{
+const TypeBitField* TypeStruct::findMatchingBitField(const BitRange& range) const {
     int4 min = 0;
     int4 max = bitfield.size() - 1;
 
@@ -1878,9 +1710,7 @@ const TypeBitField* TypeStruct::findMatchingBitField(const BitRange& range) cons
 /// \param res stores references to the overlapping bitfields
 /// \param offset is the byte offset of the given range to find overlaps in
 /// \param sz is the number of bytes in the given range
-void TypeStruct::collectBitFields(int4 baseOffset, vector<BitFieldTriple>& res, int4 offset, int4 sz) const
-
-{
+void TypeStruct::collectBitFields(int4 baseOffset, vector<BitFieldTriple>& res, int4 offset, int4 sz) const {
     vector<TypeBitField>::const_iterator iter =
         upper_bound(bitfield.begin(), bitfield.end(), offset, TypeBitField::compareMaxByte);
     if (iter != bitfield.end()) {
@@ -1911,9 +1741,7 @@ void TypeStruct::collectBitFields(int4 baseOffset, vector<BitFieldTriple>& res, 
     }
 }
 
-bool TypeStruct::hasBitFieldsInRange(int4 offset, int4 sz) const
-
-{
+bool TypeStruct::hasBitFieldsInRange(int4 offset, int4 sz) const {
     vector<TypeBitField>::const_iterator iter =
         upper_bound(bitfield.begin(), bitfield.end(), offset, TypeBitField::compareMaxByte);
     if (iter != bitfield.end()) {
@@ -1949,9 +1777,7 @@ bool TypeStruct::hasBitFieldsInRange(int4 offset, int4 sz) const
 /// that occur earlier than the offset, return -1.
 /// \param off is the given offset
 /// \return the index of the nearest field or -1
-int4 TypeStruct::getLowerBoundField(int4 off) const
-
-{
+int4 TypeStruct::getLowerBoundField(int4 off) const {
     if (field.empty())
         return -1;
     int4 min = 0;
@@ -1970,9 +1796,7 @@ int4 TypeStruct::getLowerBoundField(int4 off) const
     return -1;
 }
 
-const TypeField* TypeStruct::findTruncation(int8 off, int4 sz, const PcodeOp* op, int4 slot, int8& newoff) const
-
-{
+const TypeField* TypeStruct::findTruncation(int8 off, int4 sz, const PcodeOp* op, int4 slot, int8& newoff) const {
     int4 i;
     int4 noff;
 
@@ -2000,9 +1824,7 @@ Datatype* TypeStruct::getSubType(int8 off, int8* newoff) const
     return curfield.type;
 }
 
-int4 TypeStruct::getHoleSize(int4 off) const
-
-{
+int4 TypeStruct::getHoleSize(int4 off) const {
     int4 i = getLowerBoundField(off);
     if (i >= 0) {
         const TypeField& curfield(field[i]);
@@ -2017,9 +1839,7 @@ int4 TypeStruct::getHoleSize(int4 off) const
     return getSize() - off; // Distance to end of structure
 }
 
-bool TypeStruct::nearestArrayedComponentBackward(int8 off, Nearest& res) const
-
-{
+bool TypeStruct::nearestArrayedComponentBackward(int8 off, Nearest& res) const {
     int4 firstIndex = getLowerBoundField(off);
     int4 i = firstIndex;
     while (i >= 0) {
@@ -2037,9 +1857,7 @@ bool TypeStruct::nearestArrayedComponentBackward(int8 off, Nearest& res) const
     return false;
 }
 
-bool TypeStruct::nearestArrayedComponentForward(int8 off, Nearest& res) const
-
-{
+bool TypeStruct::nearestArrayedComponentForward(int8 off, Nearest& res) const {
     int4 i = getLowerBoundField(off);
     int8 remain;
     if (i < 0) { // No component starting before off
@@ -2125,9 +1943,7 @@ int4 TypeStruct::compare(const Datatype& op, int4 level) const {
     return 0;
 }
 
-int4 TypeStruct::compareDependency(const Datatype& op) const
-
-{
+int4 TypeStruct::compareDependency(const Datatype& op) const {
     int4 res = Datatype::compareDependency(op);
     if (res != 0)
         return res;
@@ -2161,9 +1977,7 @@ int4 TypeStruct::compareDependency(const Datatype& op) const
     return 0;
 }
 
-void TypeStruct::encode(Encoder& encoder) const
-
-{
+void TypeStruct::encode(Encoder& encoder) const {
     if (typedefImm != (Datatype*)0) {
         encodeTypedef(encoder);
         return;
@@ -2188,9 +2002,7 @@ void TypeStruct::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_TYPE);
 }
 
-bool TypeStruct::isOffsetValid(int8 off, int8 extra, int8 multiplier) const
-
-{
+bool TypeStruct::isOffsetValid(int8 off, int8 extra, int8 multiplier) const {
     if (multiplier >= getAlignSize())
         return false;
     int8 newoff;
@@ -2216,9 +2028,7 @@ bool TypeStruct::isOffsetValid(int8 off, int8 extra, int8 multiplier) const
 /// \param decoder is the stream decoder
 /// \param typegrp is the TypeFactory to decode field data-types
 /// \param accum contains the accumulated size and alignment seen over multiple fields
-void TypeStruct::decodeField(Decoder& decoder, TypeFactory& typegrp, FieldAccum& accum)
-
-{
+void TypeStruct::decodeField(Decoder& decoder, TypeFactory& typegrp, FieldAccum& accum) {
     field.emplace_back(decoder, typegrp);
     TypeField& curField(field.back());
     if (curField.type == (Datatype*)0 || curField.type->getMetatype() == TYPE_VOID)
@@ -2258,9 +2068,7 @@ void TypeStruct::decodeField(Decoder& decoder, TypeFactory& typegrp, FieldAccum&
 /// \param decoder is the stream decoder
 /// \param typegrp is the TypeFactory to decode field data-types
 /// \param accum contains the accumulated size and alignment seen over multiple fields
-void TypeStruct::decodeBitField(Decoder& decoder, TypeFactory& typegrp, FieldAccum& accum)
-
-{
+void TypeStruct::decodeBitField(Decoder& decoder, TypeFactory& typegrp, FieldAccum& accum) {
     bitfield.emplace_back(decoder, typegrp);
     TypeBitField& curBitField(bitfield.back());
     if (curBitField.name.size() == 0)
@@ -2315,9 +2123,7 @@ void TypeStruct::decodeBitField(Decoder& decoder, TypeFactory& typegrp, FieldAcc
 /// \param decoder is the stream decoder
 /// \param typegrp is the factory owning the new structure
 /// \return any warning associated with the structure
-string TypeStruct::decodeFields(Decoder& decoder, TypeFactory& typegrp)
-
-{
+string TypeStruct::decodeFields(Decoder& decoder, TypeFactory& typegrp) {
     FieldAccum accum;
     accum.calcAlign = 1;
     accum.calcSize = 0;
@@ -2357,9 +2163,7 @@ string TypeStruct::decodeFields(Decoder& decoder, TypeFactory& typegrp)
 /// \param op is the given PcodeOp using the Varnode
 /// \param slot is -1 if the Varnode is an output or >=0 indicating the input slot
 /// \return either 0 to indicate the field or -1 to indicate the structure
-int4 TypeStruct::scoreSingleComponent(Datatype* parent, PcodeOp* op, int4 slot)
-
-{
+int4 TypeStruct::scoreSingleComponent(Datatype* parent, PcodeOp* op, int4 slot) {
     if (op->code() == CPUI_COPY || op->code() == CPUI_INDIRECT) {
         Varnode* vn;
         if (slot == 0)
@@ -2391,9 +2195,7 @@ int4 TypeStruct::scoreSingleComponent(Datatype* parent, PcodeOp* op, int4 slot)
     return 0; // In all other cases resolve to the component
 }
 
-Datatype* TypeStruct::resolveInFlow(PcodeOp* op, int4 slot)
-
-{
+Datatype* TypeStruct::resolveInFlow(PcodeOp* op, int4 slot) {
     Funcdata* fd = op->getParent()->getFuncdata();
     const ResolvedUnion* res = fd->getUnionField(this, op, slot);
     if (res != (ResolvedUnion*)0)
@@ -2406,9 +2208,7 @@ Datatype* TypeStruct::resolveInFlow(PcodeOp* op, int4 slot)
     return compFill.getDatatype();
 }
 
-Datatype* TypeStruct::findResolve(const PcodeOp* op, int4 slot)
-
-{
+Datatype* TypeStruct::findResolve(const PcodeOp* op, int4 slot) {
     const Funcdata* fd = op->getParent()->getFuncdata();
     const ResolvedUnion* res = fd->getUnionField(this, op, slot);
     if (res != (ResolvedUnion*)0)
@@ -2416,9 +2216,7 @@ Datatype* TypeStruct::findResolve(const PcodeOp* op, int4 slot)
     return field[0].type; // If not calculated before, assume referring to field
 }
 
-int4 TypeStruct::findCompatibleResolve(Datatype* ct) const
-
-{
+int4 TypeStruct::findCompatibleResolve(Datatype* ct) const {
     Datatype* fieldType = field[0].type;
     if (ct->needsResolution() && !fieldType->needsResolution()) {
         if (ct->findCompatibleResolve(fieldType) >= 0)
@@ -2438,9 +2236,7 @@ int4 TypeStruct::findCompatibleResolve(Datatype* ct) const
 /// \param pos is the first unassigned bitfield and is updated when the subset gets assigned positions
 /// \param offset is the starting byte offset assigned to the subset and is updated when the subset gets assigned
 /// \param newAlign is the alignment for the structure up to the current offset and is updated
-void TypeStruct::assignContiguousBitfields(vector<TypeBitField>& bitlist, int4& pos, int4& offset, int4& newAlign)
-
-{
+void TypeStruct::assignContiguousBitfields(vector<TypeBitField>& bitlist, int4& pos, int4& offset, int4& newAlign) {
     int4 totalSize = 0;
     int4 startInd = pos;
     int4 nextBitPos = bitlist[pos].ident;
@@ -2483,9 +2279,7 @@ void TypeStruct::assignContiguousBitfields(vector<TypeBitField>& bitlist, int4& 
 /// \param flags passes back any additional flags that should be set on the structure
 /// \param st is the structure to be populated
 void TypeStruct::assignFieldOffsets(vector<TypeField>& list, vector<TypeBitField>& bitlist, int4& newSize,
-                                    int4& newAlign, uint4& flags, const TypeStruct* st)
-
-{
+                                    int4& newAlign, uint4& flags, const TypeStruct* st) {
     int4 nextBitPos = -1;
     int4 curBitInd = -1;
     if (!bitlist.empty()) {
@@ -2537,9 +2331,7 @@ void TypeStruct::assignFieldOffsets(vector<TypeField>& list, vector<TypeBitField
 /// \param fd is the list of fields to copy in
 /// \param newSize is new size in bytes of the union
 /// \param newAlign is the new alignment
-void TypeUnion::setFields(const vector<TypeField>& fd, int4 newSize, int4 newAlign)
-
-{
+void TypeUnion::setFields(const vector<TypeField>& fd, int4 newSize, int4 newAlign) {
     field = fd;
     size = newSize;
     alignment = newAlign;
@@ -2549,9 +2341,7 @@ void TypeUnion::setFields(const vector<TypeField>& fd, int4 newSize, int4 newAli
 /// Parse children of the \<type> element describing each field.
 /// \param decoder is the stream decoder
 /// \param typegrp is the factory owning the new union
-void TypeUnion::decodeFields(Decoder& decoder, TypeFactory& typegrp)
-
-{
+void TypeUnion::decodeFields(Decoder& decoder, TypeFactory& typegrp) {
     int4 calcAlign = 1;
     while (decoder.peekElement() != 0) {
         field.emplace_back(decoder, typegrp);
@@ -2578,9 +2368,7 @@ TypeUnion::TypeUnion(const TypeUnion& op) : Datatype(op) {
     alignSize = op.alignSize;
 }
 
-int4 TypeUnion::compare(const Datatype& op, int4 level) const
-
-{
+int4 TypeUnion::compare(const Datatype& op, int4 level) const {
     int4 res = Datatype::compare(op, level);
     if (res != 0)
         return res;
@@ -2621,9 +2409,7 @@ int4 TypeUnion::compare(const Datatype& op, int4 level) const
     return 0;
 }
 
-int4 TypeUnion::compareDependency(const Datatype& op) const
-
-{
+int4 TypeUnion::compareDependency(const Datatype& op) const {
     int4 res = Datatype::compareDependency(op);
     if (res != 0)
         return res;
@@ -2648,9 +2434,7 @@ int4 TypeUnion::compareDependency(const Datatype& op) const
     return 0;
 }
 
-void TypeUnion::encode(Encoder& encoder) const
-
-{
+void TypeUnion::encode(Encoder& encoder) const {
     if (typedefImm != (Datatype*)0) {
         encodeTypedef(encoder);
         return;
@@ -2664,9 +2448,7 @@ void TypeUnion::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_TYPE);
 }
 
-Datatype* TypeUnion::resolveInFlow(PcodeOp* op, int4 slot)
-
-{
+Datatype* TypeUnion::resolveInFlow(PcodeOp* op, int4 slot) {
     Funcdata* fd = op->getParent()->getFuncdata();
     const ResolvedUnion* res = fd->getUnionField(this, op, slot);
     if (res != (ResolvedUnion*)0)
@@ -2682,9 +2464,7 @@ Datatype* TypeUnion::resolveInFlow(PcodeOp* op, int4 slot)
     return scoreFields.getResult().getDatatype();
 }
 
-Datatype* TypeUnion::findResolve(const PcodeOp* op, int4 slot)
-
-{
+Datatype* TypeUnion::findResolve(const PcodeOp* op, int4 slot) {
     const Funcdata* fd = op->getParent()->getFuncdata();
     const ResolvedUnion* res = fd->getUnionField(this, op, slot);
     if (res != (ResolvedUnion*)0)
@@ -2692,9 +2472,7 @@ Datatype* TypeUnion::findResolve(const PcodeOp* op, int4 slot)
     return this;
 }
 
-const TypeField* TypeUnion::resolveTruncation(int8 offset, PcodeOp* op, int4 slot, int8& newoff)
-
-{
+const TypeField* TypeUnion::resolveTruncation(int8 offset, PcodeOp* op, int4 slot, int8& newoff) {
     Funcdata* fd = op->getParent()->getFuncdata();
     const ResolvedUnion* res = fd->getUnionResolution(this, op, slot);
     if (res == (ResolvedUnion*)0) {
@@ -2734,9 +2512,7 @@ const TypeField* TypeUnion::resolveTruncation(int8 offset, PcodeOp* op, int4 slo
 /// \param slot is the input slot being read
 /// \param newoff is used to pass back any remaining offset into the field which still must be resolved
 /// \return the field to use with truncation or null if there is no appropriate field
-const TypeField* TypeUnion::findTruncation(int8 offset, int4 sz, const PcodeOp* op, int4 slot, int8& newoff) const
-
-{
+const TypeField* TypeUnion::findTruncation(int8 offset, int4 sz, const PcodeOp* op, int4 slot, int8& newoff) const {
     // No new scoring is done, but if a cached result is available, return it.
     const Funcdata* fd = op->getParent()->getFuncdata();
     const ResolvedUnion* res = fd->getUnionResolution(this, op, slot);
@@ -2750,9 +2526,7 @@ const TypeField* TypeUnion::findTruncation(int8 offset, int4 sz, const PcodeOp* 
     return (const TypeField*)0;
 }
 
-bool TypeUnion::nearestArrayedComponentForward(int8 off, Nearest& res) const
-
-{
+bool TypeUnion::nearestArrayedComponentForward(int8 off, Nearest& res) const {
     for (int4 i = 0; i < field.size(); ++i) {
         if (field[i].type->nearestArrayedComponentForward(off, res))
             return true;
@@ -2760,9 +2534,7 @@ bool TypeUnion::nearestArrayedComponentForward(int8 off, Nearest& res) const
     return false;
 }
 
-bool TypeUnion::nearestArrayedComponentBackward(int8 off, Nearest& res) const
-
-{
+bool TypeUnion::nearestArrayedComponentBackward(int8 off, Nearest& res) const {
     for (int4 i = 0; i < field.size(); ++i) {
         if (field[i].type->nearestArrayedComponentBackward(off, res))
             return true;
@@ -2770,9 +2542,7 @@ bool TypeUnion::nearestArrayedComponentBackward(int8 off, Nearest& res) const
     return false;
 }
 
-int4 TypeUnion::findCompatibleResolve(Datatype* ct) const
-
-{
+int4 TypeUnion::findCompatibleResolve(Datatype* ct) const {
     if (!ct->needsResolution()) {
         for (int4 i = 0; i < field.size(); ++i) {
             if (field[i].type == ct && field[i].offset == 0)
@@ -2795,9 +2565,7 @@ int4 TypeUnion::findCompatibleResolve(Datatype* ct) const
 }
 
 void TypeUnion::assignFieldOffsets(vector<TypeField>& list, int4& newSize, int4& newAlign, uint4& flags,
-                                   const TypeUnion* tu)
-
-{
+                                   const TypeUnion* tu) {
     vector<TypeField>::iterator iter;
 
     newSize = 0;
@@ -2834,31 +2602,23 @@ TypePartialEnum::TypePartialEnum(TypeEnum* par, int4 off, int4 sz, Datatype* str
     offset = off;
 }
 
-void TypePartialEnum::printRaw(ostream& s) const
-
-{
+void TypePartialEnum::printRaw(ostream& s) const {
     parent->printRaw(s);
     s << "[off=" << dec << offset << ",sz=" << size << ']';
 }
 
-bool TypePartialEnum::hasNamedValue(uintb val) const
-
-{
+bool TypePartialEnum::hasNamedValue(uintb val) const {
     val <<= 8 * offset;
     return parent->hasNamedValue(val);
 }
 
-void TypePartialEnum::getMatches(uintb val, Representation& rep) const
-
-{
+void TypePartialEnum::getMatches(uintb val, Representation& rep) const {
     val <<= 8 * offset;
     rep.shiftAmount = offset * 8;
     parent->getMatches(val, rep);
 }
 
-int4 TypePartialEnum::compare(const Datatype& op, int4 level) const
-
-{
+int4 TypePartialEnum::compare(const Datatype& op, int4 level) const {
     int4 res = Datatype::compare(op, level);
     if (res != 0)
         return res;
@@ -2875,9 +2635,7 @@ int4 TypePartialEnum::compare(const Datatype& op, int4 level) const
     return parent->compare(*tp->parent, level); // Compare the underlying union
 }
 
-int4 TypePartialEnum::compareDependency(const Datatype& op) const
-
-{
+int4 TypePartialEnum::compareDependency(const Datatype& op) const {
     if (submeta != op.getSubMeta())
         return (submeta < op.getSubMeta()) ? -1 : 1;
     TypePartialEnum* tp = (TypePartialEnum*)&op; // Both must be partial
@@ -2888,9 +2646,7 @@ int4 TypePartialEnum::compareDependency(const Datatype& op) const
     return (op.getSize() - size);
 }
 
-void TypePartialEnum::encode(Encoder& encoder) const
-
-{
+void TypePartialEnum::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_TYPE);
     encodeBasic(TYPE_PARTIALENUM, -1, encoder);
     encoder.writeSignedInteger(ATTRIB_OFFSET, offset);
@@ -2928,9 +2684,7 @@ TypePartialStruct::TypePartialStruct(Datatype* contain, int4 off, int4 sz, Datat
 
 /// If the parent is an array, return the element data-type. Otherwise return the \b stripped data-type.
 /// \return the array element data-type or the \b stripped data-type.
-Datatype* TypePartialStruct::getComponentForPtr(void) const
-
-{
+Datatype* TypePartialStruct::getComponentForPtr(void) const {
     if (container->getMetatype() == TYPE_ARRAY) {
         Datatype* eltype = ((TypeArray*)container)->getBase();
         if (eltype->getMetatype() != TYPE_UNKNOWN && (offset % eltype->getAlignSize()) == 0)
@@ -2939,16 +2693,12 @@ Datatype* TypePartialStruct::getComponentForPtr(void) const
     return stripped;
 }
 
-void TypePartialStruct::printRaw(ostream& s) const
-
-{
+void TypePartialStruct::printRaw(ostream& s) const {
     container->printRaw(s);
     s << "[off=" << dec << offset << ",sz=" << size << ']';
 }
 
-Datatype* TypePartialStruct::getSubType(int8 off, int8* newoff) const
-
-{
+Datatype* TypePartialStruct::getSubType(int8 off, int8* newoff) const {
     int8 sizeLeft = size - off;
     off += offset;
     Datatype* ct = container;
@@ -2962,9 +2712,7 @@ Datatype* TypePartialStruct::getSubType(int8 off, int8* newoff) const
     return ct;
 }
 
-int4 TypePartialStruct::getHoleSize(int4 off) const
-
-{
+int4 TypePartialStruct::getHoleSize(int4 off) const {
     int4 sizeLeft = size - off;
     off += offset;
     int4 res = container->getHoleSize(off);
@@ -2973,9 +2721,7 @@ int4 TypePartialStruct::getHoleSize(int4 off) const
     return res;
 }
 
-int4 TypePartialStruct::compare(const Datatype& op, int4 level) const
-
-{
+int4 TypePartialStruct::compare(const Datatype& op, int4 level) const {
     int4 res = Datatype::compare(op, level);
     if (res != 0)
         return res;
@@ -2992,9 +2738,7 @@ int4 TypePartialStruct::compare(const Datatype& op, int4 level) const
     return container->compare(*tp->container, level); // Compare the underlying union
 }
 
-int4 TypePartialStruct::compareDependency(const Datatype& op) const
-
-{
+int4 TypePartialStruct::compareDependency(const Datatype& op) const {
     if (submeta != op.getSubMeta())
         return (submeta < op.getSubMeta()) ? -1 : 1;
     TypePartialStruct* tp = (TypePartialStruct*)&op; // Both must be partial
@@ -3020,28 +2764,20 @@ TypePartialUnion::TypePartialUnion(TypeUnion* contain, int4 off, int4 sz, Dataty
     offset = off;
 }
 
-void TypePartialUnion::printRaw(ostream& s) const
-
-{
+void TypePartialUnion::printRaw(ostream& s) const {
     container->printRaw(s);
     s << "[off=" << dec << offset << ",sz=" << size << ']';
 }
 
-const TypeField* TypePartialUnion::findTruncation(int8 off, int4 sz, const PcodeOp* op, int4 slot, int8& newoff) const
-
-{
+const TypeField* TypePartialUnion::findTruncation(int8 off, int4 sz, const PcodeOp* op, int4 slot, int8& newoff) const {
     return container->findTruncation(off + offset, sz, op, slot, newoff);
 }
 
-int4 TypePartialUnion::numDepend(void) const
-
-{
+int4 TypePartialUnion::numDepend(void) const {
     return container->numDepend();
 }
 
-Datatype* TypePartialUnion::getDepend(int4 index) const
-
-{
+Datatype* TypePartialUnion::getDepend(int4 index) const {
     // Treat dependents as coming from the underlying union
     Datatype* res = container->getDepend(index);
     if (res->getSize() != size) // But if the size doesn't match
@@ -3049,9 +2785,7 @@ Datatype* TypePartialUnion::getDepend(int4 index) const
     return res;
 }
 
-int4 TypePartialUnion::compare(const Datatype& op, int4 level) const
-
-{
+int4 TypePartialUnion::compare(const Datatype& op, int4 level) const {
     int4 res = Datatype::compare(op, level);
     if (res != 0)
         return res;
@@ -3068,9 +2802,7 @@ int4 TypePartialUnion::compare(const Datatype& op, int4 level) const
     return container->compare(*tp->container, level); // Compare the underlying union
 }
 
-int4 TypePartialUnion::compareDependency(const Datatype& op) const
-
-{
+int4 TypePartialUnion::compareDependency(const Datatype& op) const {
     if (submeta != op.getSubMeta())
         return (submeta < op.getSubMeta()) ? -1 : 1;
     TypePartialUnion* tp = (TypePartialUnion*)&op; // Both must be partial unions
@@ -3081,9 +2813,7 @@ int4 TypePartialUnion::compareDependency(const Datatype& op) const
     return (op.getSize() - size);
 }
 
-void TypePartialUnion::encode(Encoder& encoder) const
-
-{
+void TypePartialUnion::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_TYPE);
     encodeBasic(metatype, -1, encoder);
     encoder.writeSignedInteger(ATTRIB_OFFSET, offset);
@@ -3091,9 +2821,7 @@ void TypePartialUnion::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_TYPE);
 }
 
-Datatype* TypePartialUnion::resolveInFlow(PcodeOp* op, int4 slot)
-
-{
+Datatype* TypePartialUnion::resolveInFlow(PcodeOp* op, int4 slot) {
     Funcdata* fd = op->getParent()->getFuncdata();
     const ResolvedUnion* res = fd->getUnionField(this, op, slot);
     if (res != (ResolvedUnion*)0)
@@ -3129,9 +2857,7 @@ Datatype* TypePartialUnion::resolveInFlow(PcodeOp* op, int4 slot)
     return curType;
 }
 
-Datatype* TypePartialUnion::findResolve(const PcodeOp* op, int4 slot)
-
-{
+Datatype* TypePartialUnion::findResolve(const PcodeOp* op, int4 slot) {
     const Funcdata* fd = op->getParent()->getFuncdata();
     const ResolvedUnion* res = fd->getUnionField(this, op, slot);
     if (res != (ResolvedUnion*)0)
@@ -3139,15 +2865,11 @@ Datatype* TypePartialUnion::findResolve(const PcodeOp* op, int4 slot)
     return stripped;
 }
 
-int4 TypePartialUnion::findCompatibleResolve(Datatype* ct) const
-
-{
+int4 TypePartialUnion::findCompatibleResolve(Datatype* ct) const {
     return container->findCompatibleResolve(ct);
 }
 
-const TypeField* TypePartialUnion::resolveTruncation(int8 off, PcodeOp* op, int4 slot, int8& newoff)
-
-{
+const TypeField* TypePartialUnion::resolveTruncation(int8 off, PcodeOp* op, int4 slot, int8& newoff) {
     return container->resolveTruncation(off + offset, op, slot, newoff);
 }
 
@@ -3155,9 +2877,7 @@ const TypeField* TypePartialUnion::resolveTruncation(int8 off, PcodeOp* op, int4
 /// and the parent data-type.
 /// \param decoder is the stream decoder
 /// \param typegrp is the factory owning \b this data-type
-void TypePointerRel::decode(Decoder& decoder, TypeFactory& typegrp)
-
-{
+void TypePointerRel::decode(Decoder& decoder, TypeFactory& typegrp) {
     //  uint4 elemId = decoder.openElement();
     flags |= is_ptrrel;
     decodeBasic(decoder);
@@ -3190,9 +2910,7 @@ void TypePointerRel::decode(Decoder& decoder, TypeFactory& typegrp)
 /// displayed either as coming from the variable itself or from the parent object.
 /// \param addrOff is the given offset in address units
 /// \return \b true if the variable should be displayed as coming from the parent
-bool TypePointerRel::evaluateThruParent(uintb addrOff) const
-
-{
+bool TypePointerRel::evaluateThruParent(uintb addrOff) const {
     uintb byteOff = AddrSpace::addressToByte(addrOff, wordsize);
     if (ptrto->getMetatype() == TYPE_STRUCT && byteOff < ptrto->getSize())
         return false;
@@ -3200,9 +2918,7 @@ bool TypePointerRel::evaluateThruParent(uintb addrOff) const
     return (byteOff < parent->getSize());
 }
 
-void TypePointerRel::printRaw(ostream& s) const
-
-{
+void TypePointerRel::printRaw(ostream& s) const {
     ptrto->printRaw(s);
     s << " *+";
     s << dec << offset;
@@ -3211,9 +2927,7 @@ void TypePointerRel::printRaw(ostream& s) const
     s << ']';
 }
 
-Datatype* TypePointerRel::getPtrInto(int4& off) const
-
-{
+Datatype* TypePointerRel::getPtrInto(int4& off) const {
     type_metatype meta = ptrto->getMetatype();
     if (meta == TYPE_STRUCT || meta == TYPE_UNION) {
         off = 0;
@@ -3223,9 +2937,7 @@ Datatype* TypePointerRel::getPtrInto(int4& off) const
     return parent;
 }
 
-int4 TypePointerRel::compare(const Datatype& op, int4 level) const
-
-{
+int4 TypePointerRel::compare(const Datatype& op, int4 level) const {
     int4 res = TypePointer::compare(op, level); // Compare as plain pointers first
     if (res != 0)
         return res;
@@ -3243,9 +2955,7 @@ int4 TypePointerRel::compare(const Datatype& op, int4 level) const
     return 0;
 }
 
-int4 TypePointerRel::compareDependency(const Datatype& op) const
-
-{
+int4 TypePointerRel::compareDependency(const Datatype& op) const {
     if (submeta != op.getSubMeta())
         return (submeta < op.getSubMeta()) ? -1 : 1;
     const TypePointerRel* tp = (const TypePointerRel*)&op; // Both must be TypePointerRel
@@ -3261,9 +2971,7 @@ int4 TypePointerRel::compareDependency(const Datatype& op) const
     return (op.getSize() - size);
 }
 
-void TypePointerRel::encode(Encoder& encoder) const
-
-{
+void TypePointerRel::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_TYPE);
     encodeBasic(TYPE_PTRREL, -1, encoder); // Override the metatype for XML
     if (wordsize != 1)
@@ -3295,9 +3003,7 @@ TypePointer* TypePointerRel::downChain(int8& off, TypePointer*& par, int8& parOf
     return origPointer->downChain(off, par, parOff, allowArrayWrap, typegrp);
 }
 
-bool TypePointerRel::isPtrsubMatching(int8 off, int8 extra, int8 multiplier) const
-
-{
+bool TypePointerRel::isPtrsubMatching(int8 off, int8 extra, int8 multiplier) const {
     if (stripped != (TypePointer*)0)
         return TypePointer::isPtrsubMatching(off, extra, multiplier);
     int4 iOff = AddrSpace::addressToByteInt(off, wordsize);
@@ -3314,9 +3020,7 @@ bool TypePointerRel::isPtrsubMatching(int8 off, int8 extra, int8 multiplier) con
 /// \param off is the offset relative to the start of the container
 /// \param typegrp is the factory owning the data-types
 /// \return the "pointed to" data-type
-Datatype* TypePointerRel::getPtrToFromParent(Datatype* base, int4 off, TypeFactory& typegrp)
-
-{
+Datatype* TypePointerRel::getPtrToFromParent(Datatype* base, int4 off, TypeFactory& typegrp) {
     if (off > 0) {
         int8 curoff = off;
         do {
@@ -3333,9 +3037,7 @@ Datatype* TypePointerRel::getPtrToFromParent(Datatype* base, int4 off, TypeFacto
 /// \param tfact is the factory that owns \b this
 /// \param sig is the list of names and data-types making up the prototype
 /// \param voidtype is the reference "void" data-type
-void TypeCode::setPrototype(TypeFactory* tfact, const PrototypePieces& sig, Datatype* voidtype)
-
-{
+void TypeCode::setPrototype(TypeFactory* tfact, const PrototypePieces& sig, Datatype* voidtype) {
     factory = tfact;
     flags |= variable_length;
     if (proto != (FuncProto*)0)
@@ -3351,9 +3053,7 @@ void TypeCode::setPrototype(TypeFactory* tfact, const PrototypePieces& sig, Data
 /// The prototype is copied in.
 /// \param typegrp is the factory owning \b this
 /// \param fp is the prototype to set (may be null)
-void TypeCode::setPrototype(TypeFactory* typegrp, const FuncProto* fp)
-
-{
+void TypeCode::setPrototype(TypeFactory* typegrp, const FuncProto* fp) {
     if (proto != (FuncProto*)0) {
         delete proto;
         proto = (FuncProto*)0;
@@ -3387,16 +3087,12 @@ TypeCode::TypeCode(void)
     flags |= type_incomplete;
 }
 
-TypeCode::~TypeCode(void)
-
-{
+TypeCode::~TypeCode(void) {
     if (proto != (FuncProto*)0)
         delete proto;
 }
 
-void TypeCode::printRaw(ostream& s) const
-
-{
+void TypeCode::printRaw(ostream& s) const {
     if (name.size() > 0)
         s << name;
     else
@@ -3410,9 +3106,7 @@ void TypeCode::printRaw(ostream& s) const
 ///    -   2 if they are equal on the surface, but additional comparisons must be made on parameters
 /// \param op is the other data-type to compare to
 /// \return the comparison value
-int4 TypeCode::compareBasic(const TypeCode* op) const
-
-{
+int4 TypeCode::compareBasic(const TypeCode* op) const {
     if (proto == (FuncProto*)0) {
         if (op->proto == (FuncProto*)0)
             return 0;
@@ -3444,18 +3138,14 @@ int4 TypeCode::compareBasic(const TypeCode* op) const
     return 2; // Carry on with comparison of parameters
 }
 
-Datatype* TypeCode::getSubType(int8 off, int8* newoff) const
-
-{
+Datatype* TypeCode::getSubType(int8 off, int8* newoff) const {
     if (factory == (TypeFactory*)0)
         return (Datatype*)0;
     *newoff = 0;
     return factory->getBase(1, TYPE_CODE); // Return code byte unattached to function prototype
 }
 
-int4 TypeCode::compare(const Datatype& op, int4 level) const
-
-{
+int4 TypeCode::compare(const Datatype& op, int4 level) const {
     int4 res = Datatype::compare(op, level);
     if (res != 0)
         return res;
@@ -3490,9 +3180,7 @@ int4 TypeCode::compare(const Datatype& op, int4 level) const
     return otype->compare(*opotype, level);
 }
 
-int4 TypeCode::compareDependency(const Datatype& op) const
-
-{
+int4 TypeCode::compareDependency(const Datatype& op) const {
     int4 res = Datatype::compareDependency(op);
     if (res != 0)
         return res;
@@ -3522,9 +3210,7 @@ int4 TypeCode::compareDependency(const Datatype& op) const
     return 0;
 }
 
-void TypeCode::encode(Encoder& encoder) const
-
-{
+void TypeCode::encode(Encoder& encoder) const {
     if (typedefImm != (Datatype*)0) {
         encodeTypedef(encoder);
         return;
@@ -3536,16 +3222,12 @@ void TypeCode::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_TYPE);
 }
 
-bool TypeCode::isOffsetValid(int8 off, int8 extra, int8 multiplier) const
-
-{
+bool TypeCode::isOffsetValid(int8 off, int8 extra, int8 multiplier) const {
     return (extra >= 0); // Valid for any non-negative offset
 }
 
 /// \param decoder is the stream decoder
-void TypeCode::decodeStub(Decoder& decoder)
-
-{
+void TypeCode::decodeStub(Decoder& decoder) {
     if (decoder.peekElement() != 0) {
         // Traditionally a <prototype> tag implies variable length, without a "varlength" attribute
         flags |= variable_length;
@@ -3558,9 +3240,7 @@ void TypeCode::decodeStub(Decoder& decoder)
 /// \param isConstructor is \b true if the prototype is a constructor
 /// \param isDestructor is \b true if the prototype is a destructor
 /// \param typegrp is the factory owning the code object
-void TypeCode::decodePrototype(Decoder& decoder, bool isConstructor, bool isDestructor, TypeFactory& typegrp)
-
-{
+void TypeCode::decodePrototype(Decoder& decoder, bool isConstructor, bool isDestructor, TypeFactory& typegrp) {
     if (decoder.peekElement() != 0) {
         Architecture* glb = typegrp.getArch();
         factory = &typegrp;
@@ -3575,18 +3255,14 @@ void TypeCode::decodePrototype(Decoder& decoder, bool isConstructor, bool isDest
 
 /// This data-type can index either a local or the global scope
 /// \return the symbol table Scope
-Scope* TypeSpacebase::getMap(void) const
-
-{
+Scope* TypeSpacebase::getMap(void) const {
     Scope* scope = glb->symboltab->resolveScope(scopeId);
     if (scope == (Scope*)0)
         throw LowlevelError("Trying to get scope from unattached Typespacebase");
     return scope;
 }
 
-Datatype* TypeSpacebase::getSubType(int8 off, int8* newoff) const
-
-{
+Datatype* TypeSpacebase::getSubType(int8 off, int8* newoff) const {
     Scope* scope = getMap();
     uintb addrOff = AddrSpace::byteToAddress(off, spaceid->getWordSize()); // Convert from byte offset to address unit
     // It should always be the case that the given offset represents a full encoding of the
@@ -3610,9 +3286,7 @@ Datatype* TypeSpacebase::getSubType(int8 off, int8* newoff) const
     return smallest->getSymbol()->getType();
 }
 
-bool TypeSpacebase::nearestArrayedComponentForward(int8 off, Nearest& res) const
-
-{
+bool TypeSpacebase::nearestArrayedComponentForward(int8 off, Nearest& res) const {
     Scope* scope = getMap();
     uintb addrOff = AddrSpace::byteToAddress(off, spaceid->getWordSize()); // Convert from byte offset to address unit
     // It should always be the case that the given offset represents a full encoding of the
@@ -3656,9 +3330,7 @@ bool TypeSpacebase::nearestArrayedComponentForward(int8 off, Nearest& res) const
     return false;
 }
 
-bool TypeSpacebase::nearestArrayedComponentBackward(int8 off, Nearest& res) const
-
-{
+bool TypeSpacebase::nearestArrayedComponentBackward(int8 off, Nearest& res) const {
     Scope* scope = getMap();
     uintb addrOff = AddrSpace::byteToAddress(off, spaceid->getWordSize()); // Convert from byte offset to address unit
     // It should always be the case that the given offset represents a full encoding of the
@@ -3703,15 +3375,11 @@ bool TypeSpacebase::nearestArrayedComponentBackward(int8 off, Nearest& res) cons
     return false;
 }
 
-int4 TypeSpacebase::compare(const Datatype& op, int4 level) const
-
-{
+int4 TypeSpacebase::compare(const Datatype& op, int4 level) const {
     return compareDependency(op);
 }
 
-int4 TypeSpacebase::compareDependency(const Datatype& op) const
-
-{
+int4 TypeSpacebase::compareDependency(const Datatype& op) const {
     int4 res = Datatype::compareDependency(op);
     if (res != 0)
         return res;
@@ -3723,9 +3391,7 @@ int4 TypeSpacebase::compareDependency(const Datatype& op) const
     return 0;
 }
 
-bool TypeSpacebase::isOffsetValid(int8 off, int8 extra, int8 multiplier) const
-
-{
+bool TypeSpacebase::isOffsetValid(int8 off, int8 extra, int8 multiplier) const {
     int8 newoff;
     Datatype* subType = getSubType(off, &newoff);
     if (subType == (Datatype*)0 || newoff != 0)
@@ -3750,9 +3416,7 @@ bool TypeSpacebase::isOffsetValid(int8 off, int8 extra, int8 multiplier) const
 /// \param sz is the size of offset (as a pointer)
 /// \param point is a "context" reference for the request
 /// \return the referred to Address
-Address TypeSpacebase::getAddress(uintb off, int4 sz, const Address& point) const
-
-{
+Address TypeSpacebase::getAddress(uintb off, int4 sz, const Address& point) const {
     uintb fullEncoding;
     // Currently a constant off of a global spacebase must be a full pointer encoding
     if (scopeId == 0)
@@ -3760,9 +3424,7 @@ Address TypeSpacebase::getAddress(uintb off, int4 sz, const Address& point) cons
     return glb->resolveConstant(spaceid, off, sz, point, fullEncoding);
 }
 
-void TypeSpacebase::encode(Encoder& encoder) const
-
-{
+void TypeSpacebase::encode(Encoder& encoder) const {
     if (typedefImm != (Datatype*)0) {
         encodeTypedef(encoder);
         return;
@@ -3781,9 +3443,7 @@ void TypeSpacebase::encode(Encoder& encoder) const
 /// Parse the \<type> tag.
 /// \param decoder is the stream decoder
 /// \param typegrp is the factory owning \b this data-type
-void TypeSpacebase::decode(Decoder& decoder, TypeFactory& typegrp)
-
-{
+void TypeSpacebase::decode(Decoder& decoder, TypeFactory& typegrp) {
     //  uint4 elemId = decoder.openElement();
     decodeBasic(decoder);
     spaceid = decoder.readSpace(ATTRIB_SPACE);
@@ -3804,9 +3464,7 @@ bool TypeFactory::propagatedbg_on = false;
 
 /// Initialize an empty container
 /// \param g is the owning Architecture
-TypeFactory::TypeFactory(Architecture* g)
-
-{
+TypeFactory::TypeFactory(Architecture* g) {
     glb = g;
     sizeOfInt = 0;
     sizeOfLong = 0;
@@ -3820,9 +3478,7 @@ TypeFactory::TypeFactory(Architecture* g)
 }
 
 /// Clear the matrix of commonly used atomic types
-void TypeFactory::clearCache(void)
-
-{
+void TypeFactory::clearCache(void) {
     int4 i, j;
     for (i = 0; i < 9; ++i)
         for (j = 0; j < 8; ++j)
@@ -3835,9 +3491,7 @@ void TypeFactory::clearCache(void)
 }
 
 /// Set up default values for size of "int", structure alignment, and enums
-void TypeFactory::setupSizes(void)
-
-{
+void TypeFactory::setupSizes(void) {
     if (sizeOfInt == 0) {
         sizeOfInt = 1; // Default if we can't find a better value
         AddrSpace* spc = glb->getStackSpace();
@@ -3895,9 +3549,7 @@ void TypeFactory::setCoreType(const string& name, int4 size, type_metatype meta,
 /// Run through the list of "core" data-types and cache the most commonly
 /// accessed ones for quick access (avoiding the tree lookup).
 /// The "core" data-types must have been previously initialized.
-void TypeFactory::cacheCoreTypes(void)
-
-{
+void TypeFactory::cacheCoreTypes(void) {
     DatatypeSet::iterator iter;
 
     for (iter = tree.begin(); iter != tree.end(); ++iter) {
@@ -3949,9 +3601,7 @@ void TypeFactory::cacheCoreTypes(void)
 
 /// \param dt is the data-type to search for
 /// \return any associated warning string or the empty string otherwise
-string TypeFactory::findWarning(Datatype* dt) const
-
-{
+string TypeFactory::findWarning(Datatype* dt) const {
     while (dt->getMetatype() == TYPE_PTR)
         dt = ((TypePointer*)dt)->getPtrTo();
     while (dt->getTypedef() != (Datatype*)0)
@@ -3967,9 +3617,7 @@ string TypeFactory::findWarning(Datatype* dt) const
 }
 
 /// Remove all Datatype objects owned by this TypeFactory
-void TypeFactory::clear(void)
-
-{
+void TypeFactory::clear(void) {
     DatatypeSet::iterator iter;
 
     for (iter = tree.begin(); iter != tree.end(); ++iter)
@@ -3982,9 +3630,7 @@ void TypeFactory::clear(void)
 }
 
 /// Delete anything that isn't a core type
-void TypeFactory::clearNoncore(void)
-
-{
+void TypeFactory::clearNoncore(void) {
     DatatypeSet::iterator iter;
     Datatype* ct;
 
@@ -4003,18 +3649,14 @@ void TypeFactory::clearNoncore(void)
     incompleteTypedef.clear();
 }
 
-TypeFactory::~TypeFactory(void)
-
-{
+TypeFactory::~TypeFactory(void) {
     clear();
 }
 
 /// Return the alignment associated with a primitive data-type of the given size
 /// \param size is the aligned size in bytes of the primitive
 /// \return the expected alignment in bytes
-int4 TypeFactory::getAlignment(uint4 size) const
-
-{
+int4 TypeFactory::getAlignment(uint4 size) const {
     if (size >= alignMap.size()) {
         if (alignMap.empty())
             throw LowlevelError("TypeFactory alignment map not initialized");
@@ -4028,9 +3670,7 @@ int4 TypeFactory::getAlignment(uint4 size) const
 /// in C.
 /// \param size is the raw number of bytes in the data-type
 /// \return the aligned size
-int4 TypeFactory::getPrimitiveAlignSize(uint4 size) const
-
-{
+int4 TypeFactory::getPrimitiveAlignSize(uint4 size) const {
     int4 align = getAlignment(size);
     uint4 mod = size % align;
     if (mod != 0)
@@ -4072,9 +3712,7 @@ Datatype* TypeFactory::findByIdLocal(const string& n, uint8 id) const
 /// \param id is the type id of the data-type
 /// \param sz is the given distinguishing size if non-zero
 /// \return the matching Datatype object
-Datatype* TypeFactory::findById(const string& n, uint8 id, int4 sz)
-
-{
+Datatype* TypeFactory::findById(const string& n, uint8 id, int4 sz) {
     if (sz > 0) {                        // If the id is for a "variable length" base data-type
         id = Datatype::hashSize(id, sz); // Construct the id for the "sized" variant
     }
@@ -4084,9 +3722,7 @@ Datatype* TypeFactory::findById(const string& n, uint8 id, int4 sz)
 /// Find type with given name. If there are more than, return first.
 /// \param n is the name to search for
 /// \return a Datatype object with the name or NULL
-Datatype* TypeFactory::findByName(const string& n)
-
-{
+Datatype* TypeFactory::findByName(const string& n) {
     return findById(n, 0, 0);
 }
 
@@ -4095,9 +3731,7 @@ Datatype* TypeFactory::findByName(const string& n)
 /// present in \b this type factory
 /// \param ct is the data-type to match
 /// \return the matching Datatype or NULL
-Datatype* TypeFactory::findNoName(Datatype& ct)
-
-{
+Datatype* TypeFactory::findNoName(Datatype& ct) {
     DatatypeSet::const_iterator iter;
     Datatype* res = (Datatype*)0;
     iter = tree.find(&ct);
@@ -4108,9 +3742,7 @@ Datatype* TypeFactory::findNoName(Datatype& ct)
 
 /// Internal method for finally inserting a new Datatype pointer
 /// \param newtype is the new pointer
-void TypeFactory::insert(Datatype* newtype)
-
-{
+void TypeFactory::insert(Datatype* newtype) {
     pair<DatatypeSet::iterator, bool> insres = tree.insert(newtype);
     if (!insres.second) {
         ostringstream s;
@@ -4130,9 +3762,7 @@ void TypeFactory::insert(Datatype* newtype)
 /// If its not currently in \b this container, clone the data-type and add it to the container.
 /// \param ct is the data-type to match
 /// \return the matching Datatype object in this container
-Datatype* TypeFactory::findAdd(Datatype& ct)
-
-{
+Datatype* TypeFactory::findAdd(Datatype& ct) {
     Datatype *newtype, *res;
 
     if (ct.name.size() != 0) { // If there is a name
@@ -4163,9 +3793,7 @@ Datatype* TypeFactory::findAdd(Datatype& ct)
 /// \param ct is the data-type to rename
 /// \param n is the new name
 /// \return the renamed Datatype object
-Datatype* TypeFactory::setName(Datatype* ct, const string& n)
-
-{
+Datatype* TypeFactory::setName(Datatype* ct, const string& n) {
     if (ct->id != 0)
         nametree.erase(ct); // Erase any name reference
     tree.erase(ct);         // Remove new type completely from trees
@@ -4177,17 +3805,6 @@ Datatype* TypeFactory::setName(Datatype* ct, const string& n)
     tree.insert(ct);
     nametree.insert(ct); // Re-insert name reference
     return ct;
-}
-
-/// The display format for the data-type is changed based on the given format.  A value of
-/// zero clears any preexisting format.  Otherwise the value can be one of:
-/// 1=\b hex, 2=\b dec, 4=\b oct, 8=\b bin, 16=\b char
-/// \param ct is the given data-type to change
-/// \param format is the given format
-void TypeFactory::setDisplayFormat(Datatype* ct, uint4 format)
-
-{
-    ct->setDisplayFormat(format);
 }
 
 /// \brief Set fields on a TypeStruct
@@ -4221,9 +3838,7 @@ void TypeFactory::setFields(const vector<TypeField>& fd, const vector<TypeBitFie
 /// \param newSize is the size to associate with the union in bytes
 /// \param newAlign is the alignment to set
 /// \param flags are other flags to set on the union
-void TypeFactory::setFields(const vector<TypeField>& fd, TypeUnion* ot, int4 newSize, int4 newAlign, uint4 flags)
-
-{
+void TypeFactory::setFields(const vector<TypeField>& fd, TypeUnion* ot, int4 newSize, int4 newAlign, uint4 flags) {
     if (!ot->isIncomplete())
         throw LowlevelError("Can only set fields on an incomplete union");
 
@@ -4234,28 +3849,9 @@ void TypeFactory::setFields(const vector<TypeField>& fd, TypeUnion* ot, int4 new
     tree.insert(ot);
 }
 
-/// The given prototype is copied into the given code data-type
-/// This method should only be used on an incomplete TypeCode. It will mark the TypeCode as complete.
-/// \param fp is the given prototype to copy
-/// \param newCode is the given code data-type
-/// \param flags are additional flags to transfer into the code data-type
-void TypeFactory::setPrototype(const FuncProto* fp, TypeCode* newCode, uint4 flags)
-
-{
-    if (!newCode->isIncomplete())
-        throw LowlevelError("Can only set prototype on incomplete data-type");
-    tree.erase(newCode);
-    newCode->setPrototype(this, fp);
-    newCode->flags &= ~(uint4)Datatype::type_incomplete;
-    newCode->flags |= (flags & (Datatype::variable_length | Datatype::type_incomplete));
-    tree.insert(newCode);
-}
-
 /// \param nmap is the mapping from integer value to name string
 /// \param te is the enumeration whose values/names are set
-void TypeFactory::setEnumValues(const map<uintb, string>& nmap, TypeEnum* te)
-
-{
+void TypeFactory::setEnumValues(const map<uintb, string>& nmap, TypeEnum* te) {
     tree.erase(te);
     te->setNameMap(nmap);
     tree.insert(te);
@@ -4285,9 +3881,7 @@ void TypeFactory::orderRecurse(vector<Datatype*>& deporder, DatatypeSet& mark,
 /// definition of data-type "a" depends on the definition of
 /// data-type "b", then "b" occurs earlier in the order
 /// \param deporder will hold the generated dependency list of data-types
-void TypeFactory::dependentOrder(vector<Datatype*>& deporder) const
-
-{
+void TypeFactory::dependentOrder(vector<Datatype*>& deporder) const {
     DatatypeSet mark;
     DatatypeSet::const_iterator iter;
 
@@ -4297,9 +3891,7 @@ void TypeFactory::dependentOrder(vector<Datatype*>& deporder) const
 
 /// There should be exactly one instance of the "void" Datatype object, which this fetches
 /// \return the "void" data-type
-TypeVoid* TypeFactory::getTypeVoid(void)
-
-{
+TypeVoid* TypeFactory::getTypeVoid(void) {
     TypeVoid* ct = (TypeVoid*)typecache[0][TYPE_VOID - TYPE_FLOAT];
     if (ct != (TypeVoid*)0)
         return ct;
@@ -4315,9 +3907,7 @@ TypeVoid* TypeFactory::getTypeVoid(void)
 /// This creates a 1-byte character datatype (assumed to use UTF8 encoding)
 /// \param n is the name to give the data-type
 /// \return the new character Datatype object
-TypeChar* TypeFactory::getTypeChar(const string& n)
-
-{
+TypeChar* TypeFactory::getTypeChar(const string& n) {
     TypeChar tc(n);
     tc.id = Datatype::hashName(n);
     return (TypeChar*)findAdd(tc);
@@ -4328,9 +3918,7 @@ TypeChar* TypeFactory::getTypeChar(const string& n)
 /// \param sz is the size of the data-type in bytes
 /// \param m is the presumed \b meta-type when treating the character as an integer
 /// \return the new character Datatype object
-TypeUnicode* TypeFactory::getTypeUnicode(const string& nm, int4 sz, type_metatype m)
-
-{
+TypeUnicode* TypeFactory::getTypeUnicode(const string& nm, int4 sz, type_metatype m) {
     TypeUnicode tu(nm, sz, m);
     tu.id = Datatype::hashName(nm);
     return (TypeUnicode*)findAdd(tu);
@@ -4341,9 +3929,7 @@ TypeUnicode* TypeFactory::getTypeUnicode(const string& nm, int4 sz, type_metatyp
 /// \param s is the size of the data-type
 /// \param m is the meta-type of the data-type
 /// \return the Datatype object
-Datatype* TypeFactory::getBaseNoChar(int4 s, type_metatype m)
-
-{
+Datatype* TypeFactory::getBaseNoChar(int4 s, type_metatype m) {
     if ((s == 1) && (m == TYPE_INT) && (type_nochar != (Datatype*)0)) // Jump in and return
         return type_nochar; // the non character based type (as the main getBase would return char)
     return getBase(s, m);   // otherwise do the main getBase
@@ -4353,9 +3939,7 @@ Datatype* TypeFactory::getBaseNoChar(int4 s, type_metatype m)
 /// \param s is the desired size
 /// \param m is the desired meta-type
 /// \return the Datatype object
-Datatype* TypeFactory::getBase(int4 s, type_metatype m)
-
-{
+Datatype* TypeFactory::getBase(int4 s, type_metatype m) {
     Datatype* ct;
     if ((uint4)s < 9) {
         if (m >= TYPE_FLOAT) {
@@ -4384,9 +3968,7 @@ Datatype* TypeFactory::getBase(int4 s, type_metatype m)
 /// \param m is the desired meta-type
 /// \param n is the desired name
 /// \return the Database object
-Datatype* TypeFactory::getBase(int4 s, type_metatype m, const string& n)
-
-{
+Datatype* TypeFactory::getBase(int4 s, type_metatype m, const string& n) {
     TypeBase tmp(s, m, n);
     tmp.id = Datatype::hashName(n);
     return findAdd(tmp);
@@ -4395,9 +3977,7 @@ Datatype* TypeFactory::getBase(int4 s, type_metatype m, const string& n)
 /// If a \e core character data-type of the given size exists, it is returned.
 /// Otherwise an exception is thrown
 /// \param s is the size in bytes of the desired character data-type
-Datatype* TypeFactory::getTypeChar(int4 s)
-
-{
+Datatype* TypeFactory::getTypeChar(int4 s) {
     if ((uint4)s < 5) {
         Datatype* res = charcache[s];
         if (res != (Datatype*)0)
@@ -4409,9 +3989,7 @@ Datatype* TypeFactory::getTypeChar(int4 s)
 /// Retrieve or create the core "code" Datatype object
 /// This has no prototype attached to it and is appropriate for anonymous function pointers.
 /// \return the TypeCode object
-TypeCode* TypeFactory::getTypeCode(void)
-
-{
+TypeCode* TypeFactory::getTypeCode(void) {
     Datatype* ct = typecache[1][TYPE_CODE - TYPE_FLOAT];
     if (ct != (Datatype*)0)
         return (TypeCode*)ct;
@@ -4424,9 +4002,7 @@ TypeCode* TypeFactory::getTypeCode(void)
 /// This is used for anonymous function pointers with no prototype
 /// \param nm is the name of the data-type
 /// \return the new Datatype object
-TypeCode* TypeFactory::getTypeCode(const string& nm)
-
-{
+TypeCode* TypeFactory::getTypeCode(const string& nm) {
     if (nm.size() == 0)
         return getTypeCode();
     TypeCode tmp;  // Generic code data-type
@@ -4442,9 +4018,7 @@ TypeCode* TypeFactory::getTypeCode(const string& nm)
 /// A change in the sub-metatype may involve reinserting the pointer data-type in the functional tree.
 /// \param base is the given base data-type
 /// \param sub is the type of pointer to search for
-void TypeFactory::recalcPointerSubmeta(Datatype* base, sub_metatype sub)
-
-{
+void TypeFactory::recalcPointerSubmeta(Datatype* base, sub_metatype sub) {
     DatatypeSet::const_iterator iter;
     TypePointer top(1, base, 0); // This will calculate the current proper sub-meta for pointers to base
     sub_metatype curSub = top.submeta;
@@ -4471,9 +4045,7 @@ void TypeFactory::recalcPointerSubmeta(Datatype* base, sub_metatype sub)
 /// Add the data-type and string to the \b warnings container.
 /// \param dt is the data-type associated with the warning
 /// \param warn is the warning string to be displayed to the user
-void TypeFactory::insertWarning(Datatype* dt, string warn)
-
-{
+void TypeFactory::insertWarning(Datatype* dt, string warn) {
     if (dt->getId() == 0)
         throw LowlevelError("Can only issue warnings for named data-types");
     dt->flags |= Datatype::warning_issued;
@@ -4482,17 +4054,13 @@ void TypeFactory::insertWarning(Datatype* dt, string warn)
 
 /// Delete any warning matching the given data-type
 /// \param dt is the given data-type
-void TypeFactory::removeWarning(Datatype* dt)
-
-{
+void TypeFactory::removeWarning(Datatype* dt) {
     warnings.erase(dt);
 }
 
 /// Run through typedefs that were initially defined on incomplete data-types.  If the data-type is now complete,
 /// copy the fields or prototype into the typedef and remove it from the list.
-void TypeFactory::resolveIncompleteTypedefs(void)
-
-{
+void TypeFactory::resolveIncompleteTypedefs(void) {
     list<Datatype*>::iterator iter = incompleteTypedef.begin();
     while (iter != incompleteTypedef.end()) {
         Datatype* dt = *iter;
@@ -4528,9 +4096,7 @@ void TypeFactory::resolveIncompleteTypedefs(void)
 /// \param id is the new id for the clone (or 0)
 /// \param format is a particular format to force when printing (or zero)
 /// \return the (found or created) \e typedef data-type
-Datatype* TypeFactory::getTypedef(Datatype* ct, const string& name, uint8 id, uint4 format)
-
-{
+Datatype* TypeFactory::getTypedef(Datatype* ct, const string& name, uint8 id, uint4 format) {
     if (id == 0)
         id = Datatype::hashName(name);
     Datatype* res = findByIdLocal(name, id);
@@ -4559,9 +4125,7 @@ Datatype* TypeFactory::getTypedef(Datatype* ct, const string& name, uint8 id, ui
 /// \param pt is the pointed-to data-type
 /// \param ws is the wordsize associated with the pointer
 /// \return the TypePointer object
-TypePointer* TypeFactory::getTypePointerStripArray(int4 s, Datatype* pt, uint4 ws)
-
-{
+TypePointer* TypeFactory::getTypePointerStripArray(int4 s, Datatype* pt, uint4 ws) {
     if (pt->hasStripped())
         pt = pt->getStripped();
     if (pt->getMetatype() == TYPE_ARRAY)
@@ -4577,9 +4141,7 @@ TypePointer* TypeFactory::getTypePointerStripArray(int4 s, Datatype* pt, uint4 w
 /// \param pt is the pointed-to data-type
 /// \param ws is the wordsize associated with the pointer
 /// \return the TypePointer object
-TypePointer* TypeFactory::getTypePointer(int4 s, Datatype* pt, uint4 ws)
-
-{
+TypePointer* TypeFactory::getTypePointer(int4 s, Datatype* pt, uint4 ws) {
     if (pt->hasStripped())
         pt = pt->getStripped();
     TypePointer tmp(s, pt, ws);
@@ -4595,9 +4157,7 @@ TypePointer* TypeFactory::getTypePointer(int4 s, Datatype* pt, uint4 ws)
 /// \param ws is the wordsize associated with the pointer
 /// \param n is the given name to attach to the pointer
 /// \return the TypePointer object
-TypePointer* TypeFactory::getTypePointer(int4 s, Datatype* pt, uint4 ws, const string& n)
-
-{
+TypePointer* TypeFactory::getTypePointer(int4 s, Datatype* pt, uint4 ws, const string& n) {
     if (pt->hasStripped())
         pt = pt->getStripped();
     TypePointer tmp(s, pt, ws);
@@ -4612,9 +4172,7 @@ TypePointer* TypeFactory::getTypePointer(int4 s, Datatype* pt, uint4 ws, const s
 /// \param as is the number of elements in the desired array
 /// \param ao is the data-type of the array element
 /// \return the TypeArray object
-TypeArray* TypeFactory::getTypeArray(int4 as, Datatype* ao)
-
-{
+TypeArray* TypeFactory::getTypeArray(int4 as, Datatype* ao) {
     if (ao->hasStripped())
         ao = ao->getStripped();
     TypeArray tmp(as, ao);
@@ -4624,9 +4182,7 @@ TypeArray* TypeFactory::getTypeArray(int4 as, Datatype* ao)
 /// The created structure will be incomplete and have no fields. They must be added later.
 /// \param n is the name of the structure
 /// \return the TypeStruct object
-TypeStruct* TypeFactory::getTypeStruct(const string& n)
-
-{
+TypeStruct* TypeFactory::getTypeStruct(const string& n) {
     TypeStruct tmp;
     tmp.name = n;
     tmp.displayName = n;
@@ -4639,9 +4195,7 @@ TypeStruct* TypeFactory::getTypeStruct(const string& n)
 /// \param off is the offset (in bytes) within the parent that the partial data-type starts at
 /// \param sz is the number of bytes in the partial data-type
 /// \return the TypePartialStruct object
-TypePartialStruct* TypeFactory::getTypePartialStruct(Datatype* contain, int4 off, int4 sz)
-
-{
+TypePartialStruct* TypeFactory::getTypePartialStruct(Datatype* contain, int4 off, int4 sz) {
     Datatype* strip = getBase(sz, TYPE_UNKNOWN);
     TypePartialStruct tps(contain, off, sz, strip);
     return (TypePartialStruct*)findAdd(tps);
@@ -4650,9 +4204,7 @@ TypePartialStruct* TypeFactory::getTypePartialStruct(Datatype* contain, int4 off
 /// The created union will be incomplete and have no fields. They must be added later.
 /// \param n is the name of the union
 /// \return the TypeUnion object
-TypeUnion* TypeFactory::getTypeUnion(const string& n)
-
-{
+TypeUnion* TypeFactory::getTypeUnion(const string& n) {
     TypeUnion tmp;
     tmp.name = n;
     tmp.displayName = n;
@@ -4665,9 +4217,7 @@ TypeUnion* TypeFactory::getTypeUnion(const string& n)
 /// \param off is the offset (in bytes) within the parent that the partial data-type starts at
 /// \param sz is the number of bytes in the partial data-type
 /// \return the TypePartialUnion object
-TypePartialUnion* TypeFactory::getTypePartialUnion(TypeUnion* contain, int4 off, int4 sz)
-
-{
+TypePartialUnion* TypeFactory::getTypePartialUnion(TypeUnion* contain, int4 off, int4 sz) {
     Datatype* strip = getBase(sz, TYPE_UNKNOWN);
     TypePartialUnion tpu(contain, off, sz, strip);
     return (TypePartialUnion*)findAdd(tpu);
@@ -4677,9 +4227,7 @@ TypePartialUnion* TypeFactory::getTypePartialUnion(TypeUnion* contain, int4 off,
 /// Named values must be added later.
 /// \param n is the name of the enumeration
 /// \return the TypeEnum object
-TypeEnum* TypeFactory::getTypeEnum(const string& n)
-
-{
+TypeEnum* TypeFactory::getTypeEnum(const string& n) {
     TypeEnum tmp(enumsize, enumtype, n);
     tmp.id = Datatype::hashName(n);
     return (TypeEnum*)findAdd(tmp);
@@ -4694,9 +4242,7 @@ TypeEnum* TypeFactory::getTypeEnum(const string& n)
 /// \param s is the storage size in bytes
 /// \param isSigned selects signed or unsigned enumeration semantics
 /// \return the canonical enumeration owned by this factory
-TypeEnum* TypeFactory::getTypeEnum(const string& n, int4 s, bool isSigned)
-
-{
+TypeEnum* TypeFactory::getTypeEnum(const string& n, int4 s, bool isSigned) {
     TypeEnum tmp(s, isSigned ? TYPE_ENUM_INT : TYPE_ENUM_UINT, n);
     tmp.id = Datatype::hashName(n);
     return (TypeEnum*)findAdd(tmp);
@@ -4707,9 +4253,7 @@ TypeEnum* TypeFactory::getTypeEnum(const string& n, int4 s, bool isSigned)
 /// \param off is the offset (in bytes) within the parent that the partial data-type starts at
 /// \param sz is the number of bytes in the partial data-type
 /// \return the TypePartialEnum object
-TypePartialEnum* TypeFactory::getTypePartialEnum(TypeEnum* contain, int4 off, int4 sz)
-
-{
+TypePartialEnum* TypeFactory::getTypePartialEnum(TypeEnum* contain, int4 off, int4 sz) {
     Datatype* strip = getBase(sz, TYPE_UNKNOWN);
     TypePartialEnum tpe(contain, off, sz, strip);
     return (TypePartialEnum*)findAdd(tpe);
@@ -4719,9 +4263,7 @@ TypePartialEnum* TypeFactory::getTypePartialEnum(TypeEnum* contain, int4 off, in
 /// \param spc is the address space
 /// \param scope is the id of the Scope
 /// \return the TypeSpacebase object
-TypeSpacebase* TypeFactory::getTypeSpacebase(AddrSpace* spc, uint8 scope)
-
-{
+TypeSpacebase* TypeFactory::getTypeSpacebase(AddrSpace* spc, uint8 scope) {
     TypeSpacebase tsb(spc, scope, glb);
     return (TypeSpacebase*)findAdd(tsb);
 }
@@ -4742,9 +4284,7 @@ TypeCode* TypeFactory::getTypeCode(const PrototypePieces& proto) {
 /// \param ptrTo is the data-type being pointed directly to
 /// \param off is the offset of the pointed-to data-type relative to the \e container
 /// \return the new/matching pointer
-TypePointerRel* TypeFactory::getTypePointerRel(TypePointer* parentPtr, Datatype* ptrTo, int4 off)
-
-{
+TypePointerRel* TypeFactory::getTypePointerRel(TypePointer* parentPtr, Datatype* ptrTo, int4 off) {
     TypePointerRel tp(parentPtr->size, ptrTo, parentPtr->wordsize, parentPtr->ptrto, off);
     tp.markEphemeral(*this); // Mark as ephemeral
     TypePointerRel* res = (TypePointerRel*)findAdd(tp);
@@ -4763,9 +4303,7 @@ TypePointerRel* TypeFactory::getTypePointerRel(TypePointer* parentPtr, Datatype*
 /// \param nm is the name to associate with the pointer
 /// \return the new/matching pointer
 TypePointerRel* TypeFactory::getTypePointerRel(int4 sz, Datatype* parent, Datatype* ptrTo, int4 ws, int4 off,
-                                               const string& nm)
-
-{
+                                               const string& nm) {
     TypePointerRel tp(sz, ptrTo, ws, parent, off);
     tp.name = nm;
     tp.displayName = nm;
@@ -4782,9 +4320,7 @@ TypePointerRel* TypeFactory::getTypePointerRel(int4 sz, Datatype* parent, Dataty
 /// \param spc is the address space to associate with the pointer
 /// \param nm is the name to associate with the pointer
 /// \return the new/matching pointer
-TypePointer* TypeFactory::getTypePointerWithSpace(Datatype* ptrTo, AddrSpace* spc, const string& nm)
-
-{
+TypePointer* TypeFactory::getTypePointerWithSpace(Datatype* ptrTo, AddrSpace* spc, const string& nm) {
     TypePointer tp(ptrTo, spc);
     tp.name = nm;
     tp.displayName = nm;
@@ -4798,9 +4334,7 @@ TypePointer* TypeFactory::getTypePointerWithSpace(Datatype* ptrTo, AddrSpace* sp
 /// \param ptr is the original pointer
 /// \param newSize is the size of the new pointer in bytes
 /// \return the resized pointer
-TypePointer* TypeFactory::resizePointer(TypePointer* ptr, int4 newSize)
-
-{
+TypePointer* TypeFactory::resizePointer(TypePointer* ptr, int4 newSize) {
     Datatype* pt = ptr->ptrto;
     if (pt->hasStripped())
         pt = pt->getStripped();
@@ -4811,9 +4345,7 @@ TypePointer* TypeFactory::resizePointer(TypePointer* ptr, int4 newSize)
 /// \param ct is the integer data-type
 /// \param newSize is the size needed
 /// \return the correctly sized variant of the data-type
-Datatype* TypeFactory::resizeInteger(Datatype* ct, int4 newSize)
-
-{
+Datatype* TypeFactory::resizeInteger(Datatype* ct, int4 newSize) {
     if (newSize == ct->getSize())
         return ct;
     type_metatype meta = ct->getMetatype();
@@ -4833,9 +4365,7 @@ Datatype* TypeFactory::resizeInteger(Datatype* ct, int4 newSize)
 /// \param offset is the starting byte offset for the piece
 /// \param size is the number of bytes in the piece
 /// \return the data-type of the piece or null
-Datatype* TypeFactory::getExactPiece(Datatype* ct, int4 offset, int4 size)
-
-{
+Datatype* TypeFactory::getExactPiece(Datatype* ct, int4 offset, int4 size) {
     Datatype* lastType = (Datatype*)0;
     int8 lastOff = 0;
     int8 curOff = offset;
@@ -4871,9 +4401,7 @@ Datatype* TypeFactory::getExactPiece(Datatype* ct, int4 offset, int4 size)
 /// \param ct is the struct data-type
 /// \param fd is the list of fields
 /// \param bit is the list of bitfields
-void TypeFactory::assignRawFields(TypeStruct* ct, vector<TypeField>& fd, vector<TypeBitField>& bit)
-
-{
+void TypeFactory::assignRawFields(TypeStruct* ct, vector<TypeField>& fd, vector<TypeBitField>& bit) {
     int4 newSize;
     int4 newAlign;
     uint4 flags;
@@ -4886,9 +4414,7 @@ void TypeFactory::assignRawFields(TypeStruct* ct, vector<TypeField>& fd, vector<
 /// Field offsets are assigned.  Size and alignment are calculated.
 /// \param ct is the union data-type
 /// \param fd is the list of fields
-void TypeFactory::assignRawFields(TypeUnion* ct, vector<TypeField>& fd)
-
-{
+void TypeFactory::assignRawFields(TypeUnion* ct, vector<TypeField>& fd) {
     int4 newSize;
     int4 newAlign;
     uint4 flags;
@@ -4899,9 +4425,7 @@ void TypeFactory::assignRawFields(TypeUnion* ct, vector<TypeField>& fd)
 /// The indicated Datatype object is removed from this container.
 /// Indirect references (via TypeArray TypeStruct etc.) are not affected
 /// \param ct is the data-type to destroy
-void TypeFactory::destroyType(Datatype* ct)
-
-{
+void TypeFactory::destroyType(Datatype* ct) {
     if (ct->isCoreType())
         throw LowlevelError("Cannot destroy core type");
     if (ct->hasWarning())
@@ -4917,9 +4441,7 @@ void TypeFactory::destroyType(Datatype* ct)
 /// Its important that the returned data-type have the same size as the original data-type regardless.
 /// \param ct is the given data-type
 /// \return the concrete data-type
-Datatype* TypeFactory::concretize(Datatype* ct)
-
-{
+Datatype* TypeFactory::concretize(Datatype* ct) {
     type_metatype metatype = ct->getMetatype();
     if (metatype == TYPE_CODE) {
         if (ct->getSize() != 1)
@@ -4932,9 +4454,7 @@ Datatype* TypeFactory::concretize(Datatype* ct)
 /// Restore a Datatype object from an element: either \<type>, \<typeref>, or \<void>
 /// \param decoder is the stream decoder
 /// \return the decoded Datatype object
-Datatype* TypeFactory::decodeType(Decoder& decoder)
-
-{
+Datatype* TypeFactory::decodeType(Decoder& decoder) {
     Datatype* ct;
     uint4 elemId = decoder.peekElement();
     if (ELEM_TYPEREF == elemId) {
@@ -4970,9 +4490,7 @@ Datatype* TypeFactory::decodeType(Decoder& decoder)
 /// \param isConstructor toggles "constructor" property on "function" datatypes
 /// \param isDestructor toggles "destructor" property on "function" datatypes
 /// \return the decoded Datatype object
-Datatype* TypeFactory::decodeTypeWithCodeFlags(Decoder& decoder, bool isConstructor, bool isDestructor)
-
-{
+Datatype* TypeFactory::decodeTypeWithCodeFlags(Decoder& decoder, bool isConstructor, bool isDestructor) {
     TypePointer tp;
     uint4 elemId = decoder.openElement();
     tp.decodeBasic(decoder);
@@ -4994,9 +4512,7 @@ Datatype* TypeFactory::decodeTypeWithCodeFlags(Decoder& decoder, bool isConstruc
 
 /// All data-types, in dependency order, are encoded to a stream
 /// \param encoder is the stream encoder
-void TypeFactory::encode(Encoder& encoder) const
-
-{
+void TypeFactory::encode(Encoder& encoder) const {
     vector<Datatype*> deporder;
     vector<Datatype*>::iterator iter;
 
@@ -5018,9 +4534,7 @@ void TypeFactory::encode(Encoder& encoder) const
 /// Any data-type within this container marked as \e core will
 /// be encodeded as a \<coretypes> element.
 /// \param encoder is the stream encoder
-void TypeFactory::encodeCoreTypes(Encoder& encoder) const
-
-{
+void TypeFactory::encodeCoreTypes(Encoder& encoder) const {
     DatatypeSet::const_iterator iter;
     Datatype* ct;
 
@@ -5041,9 +4555,7 @@ void TypeFactory::encodeCoreTypes(Encoder& encoder) const
 /// Construct the new data-type based on the referenced data-type but with new name and id.
 /// \param decoder is the stream decoder
 /// \return the constructed typedef data-type
-Datatype* TypeFactory::decodeTypedef(Decoder& decoder)
-
-{
+Datatype* TypeFactory::decodeTypedef(Decoder& decoder) {
     uint8 id = 0;
     string nm;
     uint4 format = 0; // No forced display format by default
@@ -5095,9 +4607,7 @@ Datatype* TypeFactory::decodeTypedef(Decoder& decoder)
 /// \param decoder is the stream decoder
 /// \param forcecore is \b true if the data-type is considered core
 /// \return the newly minted enumeration data-type
-Datatype* TypeFactory::decodeEnum(Decoder& decoder, bool forcecore)
-
-{
+Datatype* TypeFactory::decodeEnum(Decoder& decoder, bool forcecore) {
     TypeEnum te(1, TYPE_ENUM_INT); // metatype and size are replaced
     string warning = te.decode(decoder, *this);
     if (forcecore)
@@ -5112,9 +4622,7 @@ Datatype* TypeFactory::decodeEnum(Decoder& decoder, bool forcecore)
 /// \param decoder is the stream decoder
 /// \param forcecore is \b true if the data-type is considered core
 /// \return the newly minted structure data-type
-Datatype* TypeFactory::decodeStruct(Decoder& decoder, bool forcecore)
-
-{
+Datatype* TypeFactory::decodeStruct(Decoder& decoder, bool forcecore) {
     TypeStruct ts;
     //  uint4 elemId = decoder.openElement();
     ts.decodeBasic(decoder);
@@ -5144,9 +4652,7 @@ Datatype* TypeFactory::decodeStruct(Decoder& decoder, bool forcecore)
 /// \param decoder is the stream decoder
 /// \param forcecore is \b true if the data-type is considered core
 /// \return the newly minted union data-type
-Datatype* TypeFactory::decodeUnion(Decoder& decoder, bool forcecore)
-
-{
+Datatype* TypeFactory::decodeUnion(Decoder& decoder, bool forcecore) {
     TypeUnion tu;
     //  uint4 elemId = decoder.openElement();
     tu.decodeBasic(decoder);
@@ -5175,9 +4681,7 @@ Datatype* TypeFactory::decodeUnion(Decoder& decoder, bool forcecore)
 /// \param isDestructor is \b true if any prototype should be treated as a destructor
 /// \param forcecore is \b true if the data-type is considered core
 /// \return the newly minted code data-type
-Datatype* TypeFactory::decodeCode(Decoder& decoder, bool isConstructor, bool isDestructor, bool forcecore)
-
-{
+Datatype* TypeFactory::decodeCode(Decoder& decoder, bool isConstructor, bool isDestructor, bool forcecore) {
     TypeCode tc;
     //  uint4 elemId = decoder.openElement();
     tc.decodeStub(decoder);
@@ -5208,9 +4712,7 @@ Datatype* TypeFactory::decodeCode(Decoder& decoder, bool isConstructor, bool isD
 /// \param decoder is the stream decoder
 /// \param forcecore is true if the new type should be labeled as a core type
 /// \return the new Datatype object
-Datatype* TypeFactory::decodeTypeNoRef(Decoder& decoder, bool forcecore)
-
-{
+Datatype* TypeFactory::decodeTypeNoRef(Decoder& decoder, bool forcecore) {
     string metastring;
     Datatype* ct;
 
@@ -5315,9 +4817,7 @@ Datatype* TypeFactory::decodeTypeNoRef(Decoder& decoder, bool forcecore)
 /// Scan configuration parameters of the factory and parse elements describing data-types
 /// into this container.
 /// \param decoder is the stream decoder
-void TypeFactory::decode(Decoder& decoder)
-
-{
+void TypeFactory::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_TYPEGRP);
 
     while (decoder.peekElement() != 0)
@@ -5329,9 +4829,7 @@ void TypeFactory::decode(Decoder& decoder)
 /// This stream is presumed to contain "core" datatypes and the
 /// cached matrix will be populated from this set.
 /// \param decoder is the stream decoder
-void TypeFactory::decodeCoreTypes(Decoder& decoder)
-
-{
+void TypeFactory::decodeCoreTypes(Decoder& decoder) {
     clear(); // Make sure this routine flushes
 
     uint4 elemId = decoder.openElement(ELEM_CORETYPES);
@@ -5345,9 +4843,7 @@ void TypeFactory::decodeCoreTypes(Decoder& decoder)
 /// the default size of "int" and structure alignment, by parsing
 /// a \<data_organization> element.
 /// \param decoder is the stream decoder
-void TypeFactory::decodeDataOrganization(Decoder& decoder)
-
-{
+void TypeFactory::decodeDataOrganization(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_DATA_ORGANIZATION);
     for (;;) {
         uint4 subId = decoder.openElement();
@@ -5376,9 +4872,7 @@ void TypeFactory::decodeDataOrganization(Decoder& decoder)
 
 /// Recover the map from data-type size to preferred alignment.
 /// \param decoder is the stream decoder
-void TypeFactory::decodeAlignmentMap(Decoder& decoder)
-
-{
+void TypeFactory::decodeAlignmentMap(Decoder& decoder) {
     alignMap.clear();
     for (;;) {
         uint4 mapId = decoder.openElement();
@@ -5405,9 +4899,7 @@ void TypeFactory::decodeAlignmentMap(Decoder& decoder)
 }
 
 /// The default is used if the compiler spec does not contain a \<size_alignment_map> element.
-void TypeFactory::setDefaultAlignmentMap(void)
-
-{
+void TypeFactory::setDefaultAlignmentMap(void) {
     alignMap.resize(9, 1);
     alignMap[1] = 1;
     alignMap[2] = 2;
@@ -5423,9 +4915,7 @@ void TypeFactory::setDefaultAlignmentMap(void)
 /// an \<enum> XML tag.  Should probably consider this deprecated. These
 /// values are only used by the internal C parser.
 /// param el is the XML element
-void TypeFactory::parseEnumConfig(Decoder& decoder)
-
-{
+void TypeFactory::parseEnumConfig(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_ENUM);
     enumsize = decoder.readSignedInteger(ATTRIB_SIZE);
     if (decoder.readBool(ATTRIB_SIGNED))

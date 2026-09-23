@@ -9,9 +9,9 @@ import std;
 
 // Port provenance: the scenario vectors and behavioral contracts originate in
 // Ghidra/Features/Decompiler/src/decompile/unittests/testcirclerange.cc.
-// This test uses the exported CircleRange implementation from
-// services/decompiler/src/rangeutil.cppm and the exported OpBehavior
-// implementations from services/decompiler/src/opbehavior.cppm directly.
+// CircleRange implementation is co-located with its interface in
+// services/decompiler/src/interface_analysis.cppm; OpBehavior is in
+// services/decompiler/src/interface_pcode.cppm.
 
 namespace recode::decompiler::tests {
 

@@ -34,9 +34,7 @@ void dump_dom_graph(const string& name, const BlockGraph& graph, ostream& s);
 
 namespace ghidra {
 
-static void print_varnode_vertex(Varnode* vn, ostream& s)
-
-{
+static void print_varnode_vertex(Varnode* vn, ostream& s) {
     PcodeOp* op;
 
     if (vn == (Varnode*)0)
@@ -64,9 +62,7 @@ static void print_varnode_vertex(Varnode* vn, ostream& s)
     vn->setMark();
 }
 
-static void print_op_vertex(PcodeOp* op, ostream& s)
-
-{
+static void print_op_vertex(PcodeOp* op, ostream& s) {
     s << dec << 'o' << op->getTime() << ' ';
     if (op->isBranch())
         s << "branch";
@@ -85,9 +81,7 @@ static void print_op_vertex(PcodeOp* op, ostream& s)
     s << endl;
 }
 
-static void dump_varnode_vertex(Funcdata& data, ostream& s)
-
-{
+static void dump_varnode_vertex(Funcdata& data, ostream& s) {
     list<PcodeOp*>::const_iterator oiter;
     PcodeOp* op;
     int4 i, start, stop;
@@ -134,9 +128,7 @@ static void dump_varnode_vertex(Funcdata& data, ostream& s)
     }
 }
 
-static void dump_op_vertex(Funcdata& data, ostream& s)
-
-{
+static void dump_op_vertex(Funcdata& data, ostream& s) {
     list<PcodeOp*>::const_iterator oiter;
     PcodeOp* op;
 
@@ -158,9 +150,7 @@ static void dump_op_vertex(Funcdata& data, ostream& s)
     s << "*END_COLUMNS\n";
 }
 
-static void print_edges(PcodeOp* op, ostream& s)
-
-{
+static void print_edges(PcodeOp* op, ostream& s) {
     Varnode* vn;
     int4 i, start, stop;
 
@@ -190,9 +180,7 @@ static void print_edges(PcodeOp* op, ostream& s)
     }
 }
 
-static void dump_edges(Funcdata& data, ostream& s)
-
-{
+static void dump_edges(Funcdata& data, ostream& s) {
     list<PcodeOp*>::const_iterator oiter;
     PcodeOp* op;
 
@@ -212,9 +200,7 @@ static void dump_edges(Funcdata& data, ostream& s)
     s << "*END_COLUMNS\n";
 }
 
-void dump_dataflow_graph(Funcdata& data, ostream& s)
-
-{
+void dump_dataflow_graph(Funcdata& data, ostream& s) {
     s << "*CMD=NewGraphWindow, WindowName=" << data.getName() << "-dataflow;\n";
     s << "*CMD=*NEXUS,Name=" << data.getName() << "-dataflow;\n";
 
@@ -320,9 +306,7 @@ void dump_dataflow_graph(Funcdata& data, ostream& s)
     dump_edges(data, s);
 }
 
-static void print_block_vertex(FlowBlock* bl, ostream& s)
-
-{
+static void print_block_vertex(FlowBlock* bl, ostream& s) {
     s << ' ' << dec << bl->sizeOut();
     s << ' ' << dec << bl->sizeIn();
     s << ' ' << dec << bl->getIndex();
@@ -331,16 +315,12 @@ static void print_block_vertex(FlowBlock* bl, ostream& s)
     s << endl;
 }
 
-static void print_block_edge(FlowBlock* bl, ostream& s)
-
-{
+static void print_block_edge(FlowBlock* bl, ostream& s) {
     for (int4 i = 0; i < bl->sizeIn(); ++i)
         s << dec << bl->getIn(i)->getIndex() << ' ' << bl->getIndex() << endl;
 }
 
-static void dump_block_vertex(const BlockGraph& graph, ostream& s, bool falsenode)
-
-{
+static void dump_block_vertex(const BlockGraph& graph, ostream& s, bool falsenode) {
     s << "\n\n// Add Vertices\n";
     s << "*CMD=*COLUMNAR_INPUT,\n";
     s << "  Command=AddVertices,\n";
@@ -359,9 +339,7 @@ static void dump_block_vertex(const BlockGraph& graph, ostream& s, bool falsenod
     s << "*END_COLUMNS\n";
 }
 
-static void dump_block_edges(const BlockGraph& graph, ostream& s)
-
-{
+static void dump_block_edges(const BlockGraph& graph, ostream& s) {
     s << "\n\n// Add Edges\n";
     s << "*CMD=*COLUMNAR_INPUT,\n";
     s << "  Command=AddEdges,\n";
@@ -374,9 +352,7 @@ static void dump_block_edges(const BlockGraph& graph, ostream& s)
     s << "*END_COLUMNS\n";
 }
 
-static void print_dom_edge(FlowBlock* bl, ostream& s, bool falsenode)
-
-{
+static void print_dom_edge(FlowBlock* bl, ostream& s, bool falsenode) {
     FlowBlock* dom = bl->getImmedDom();
 
     if (dom != (FlowBlock*)0)
@@ -385,9 +361,7 @@ static void print_dom_edge(FlowBlock* bl, ostream& s, bool falsenode)
         s << "-1 " << dec << bl->getIndex() << endl;
 }
 
-static void dump_dom_edges(const BlockGraph& graph, ostream& s, bool falsenode)
-
-{
+static void dump_dom_edges(const BlockGraph& graph, ostream& s, bool falsenode) {
     s << "\n\n// Add Edges\n";
     s << "*CMD=*COLUMNAR_INPUT,\n";
     s << "  Command=AddEdges,\n";
@@ -400,9 +374,7 @@ static void dump_dom_edges(const BlockGraph& graph, ostream& s, bool falsenode)
     s << "*END_COLUMNS\n";
 }
 
-static void dump_block_attributes(ostream& s)
-
-{
+static void dump_block_attributes(ostream& s) {
     s << "\n// Attributes\n";
     s << "*CMD=DefineAttribute,\n";
     s << "        Name=SizeOut,\n";
@@ -434,9 +406,7 @@ static void dump_block_attributes(ostream& s)
     s << "        Name=Index;\n\n";
 }
 
-static void dump_block_properties(ostream& s)
-
-{
+static void dump_block_properties(ostream& s) {
     s << "\n// AutomaticArrangement\n";
     s << "  *CMD = AlterLocalPreferences, Name = AutomaticArrangement,\n";
     s << "  ~ReplaceAllParams = TRUE,\n";
@@ -501,9 +471,7 @@ static void dump_block_properties(ostream& s)
     s << "  NorthWest=();\n";
 }
 
-void dump_controlflow_graph(const string& name, const BlockGraph& graph, ostream& s)
-
-{
+void dump_controlflow_graph(const string& name, const BlockGraph& graph, ostream& s) {
     s << "*CMD=NewGraphWindow, WindowName=" << name << "-controlflow;\n";
     s << "*CMD=*NEXUS,Name=" << name << "-controlflow;\n";
     dump_block_properties(s);
@@ -512,9 +480,7 @@ void dump_controlflow_graph(const string& name, const BlockGraph& graph, ostream
     dump_block_edges(graph, s);
 }
 
-void dump_dom_graph(const string& name, const BlockGraph& graph, ostream& s)
-
-{
+void dump_dom_graph(const string& name, const BlockGraph& graph, ostream& s) {
     int4 count = 0;
 
     for (int4 i = 0; i < graph.getSize(); ++i)

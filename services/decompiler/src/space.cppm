@@ -34,9 +34,7 @@ AttributeId ATTRIB_PIECE = AttributeId("piece", 94); // Open slots 94-102
 
 /// Calculate \e highest based on \e addressSize, and \e wordsize.
 /// This also calculates the default pointerLowerBound
-void AddrSpace::calcScaleMask(void)
-
-{
+void AddrSpace::calcScaleMask(void) {
     highest = calc_mask(addressSize);              // Maximum address
     highest = highest * wordsize + (wordsize - 1); // Maximum byte address
     pointerLowerBound = 0;
@@ -88,9 +86,7 @@ AddrSpace::AddrSpace(AddrSpaceManager* m, const Translate* t, spacetype tp, cons
 /// \param m the associated address space manager
 /// \param t is the processor translator
 /// \param tp the basic type of the space
-AddrSpace::AddrSpace(AddrSpaceManager* m, const Translate* t, spacetype tp)
-
-{
+AddrSpace::AddrSpace(AddrSpaceManager* m, const Translate* t, spacetype tp) {
     refcount = 0;
     manage = m;
     trans = t;
@@ -105,9 +101,7 @@ AddrSpace::AddrSpace(AddrSpaceManager* m, const Translate* t, spacetype tp)
 /// The logical form of the space is truncated from its actual size
 /// Pointers may refer to this original size put the most significant bytes are ignored
 /// \param newsize is the size (in bytes) of the truncated (logical) space
-void AddrSpace::truncateSpace(uint4 newsize)
-
-{
+void AddrSpace::truncateSpace(uint4 newsize) {
     setFlags(truncated);
     addressSize = newsize;
     minimumPointerSize = newsize;
@@ -126,9 +120,7 @@ void AddrSpace::truncateSpace(uint4 newsize)
 /// \param pointOff is the offset of the given point
 /// \param pointSkip is the additional bytes to skip
 /// \return a non-negative value indicating where the point falls in the range, or -1
-int4 AddrSpace::overlapJoin(uintb offset, int4 size, AddrSpace* pointSpace, uintb pointOff, int4 pointSkip) const
-
-{
+int4 AddrSpace::overlapJoin(uintb offset, int4 size, AddrSpace* pointSpace, uintb pointOff, int4 pointSkip) const {
     if (this != pointSpace)
         return -1;
 
@@ -144,9 +136,7 @@ int4 AddrSpace::overlapJoin(uintb offset, int4 size, AddrSpace* pointSpace, uint
 /// in other details pertaining to this particular space.
 /// \param encoder is the stream encoder
 /// \param offset is the offset of the address
-void AddrSpace::encodeAttributes(Encoder& encoder, uintb offset) const
-
-{
+void AddrSpace::encodeAttributes(Encoder& encoder, uintb offset) const {
     encoder.writeSpace(ATTRIB_SPACE, this);
     encoder.writeUnsignedInteger(ATTRIB_OFFSET, offset);
 }
@@ -157,9 +147,7 @@ void AddrSpace::encodeAttributes(Encoder& encoder, uintb offset) const
 /// \param encoder is the stream encoder
 /// \param offset is the offset of the address
 /// \param size is the size of the memory location
-void AddrSpace::encodeAttributes(Encoder& encoder, uintb offset, int4 size) const
-
-{
+void AddrSpace::encodeAttributes(Encoder& encoder, uintb offset, int4 size) const {
     encoder.writeSpace(ATTRIB_SPACE, this);
     encoder.writeUnsignedInteger(ATTRIB_OFFSET, offset);
     encoder.writeSignedInteger(ATTRIB_SIZE, size);
@@ -170,9 +158,7 @@ void AddrSpace::encodeAttributes(Encoder& encoder, uintb offset, int4 size) cons
 /// \param decoder is the stream decoder
 /// \param size is a reference where the recovered size should be stored
 /// \return the recovered offset
-uintb AddrSpace::decodeAttributes(Decoder& decoder, uint4& size) const
-
-{
+uintb AddrSpace::decodeAttributes(Decoder& decoder, uint4& size) const {
     uintb offset;
     bool foundoffset = false;
     for (;;) {
@@ -195,9 +181,7 @@ uintb AddrSpace::decodeAttributes(Decoder& decoder, uint4& size) const
 /// Print the \e offset as hexidecimal digits.
 /// \param s is the stream to write to
 /// \param offset is the offset to be printed
-void AddrSpace::printOffset(ostream& s, uintb offset) const
-
-{
+void AddrSpace::printOffset(ostream& s, uintb offset) const {
     s << "0x" << hex << offset;
 }
 
@@ -205,9 +189,7 @@ void AddrSpace::printOffset(ostream& s, uintb offset) const
 /// associated with the given offset.
 /// \param offset is the given offset
 /// \return the record or null
-JoinRecord* AddrSpace::findJoin(uintb offset) const
-
-{
+JoinRecord* AddrSpace::findJoin(uintb offset) const {
     if (type != IPTR_JOIN)
         return (JoinRecord*)0;
     return manage->findJoin(offset);
@@ -219,9 +201,7 @@ JoinRecord* AddrSpace::findJoin(uintb offset) const
 /// returns the expected/typical size of values from this space.
 /// \param s is the stream being written
 /// \param offset is the offset to be printed
-void AddrSpace::printRaw(ostream& s, uintb offset) const
-
-{
+void AddrSpace::printRaw(ostream& s, uintb offset) const {
     int4 sz = getAddrSize();
     if (sz > 4) {
         if ((offset >> 32) == 0)
@@ -268,9 +248,7 @@ static int4 get_offset_size(const char* ptr, uintb& offset)
 /// \param s is the string to be parsed
 /// \param size is a reference to the size being returned
 /// \return the parsed offset
-uintb AddrSpace::read(const string& s, int4& size) const
-
-{
+uintb AddrSpace::read(const string& s, int4& size) const {
     const char* enddata;
     char* tmpdata;
     int4 expsize;
@@ -315,9 +293,7 @@ uintb AddrSpace::read(const string& s, int4& size) const
 /// this space.  The processor translator, \e trans, and the
 /// \e type must already be filled in.
 /// \param decoder is the stream decoder
-void AddrSpace::decodeBasicAttributes(Decoder& decoder)
-
-{
+void AddrSpace::decodeBasicAttributes(Decoder& decoder) {
     deadcodedelay = -1;
     for (;;) {
         uint4 attribId = decoder.getNextAttributeId();
@@ -349,9 +325,7 @@ void AddrSpace::decodeBasicAttributes(Decoder& decoder)
     calcScaleMask();
 }
 
-void AddrSpace::decode(Decoder& decoder)
-
-{
+void AddrSpace::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(); // Multiple tags: <space>, <space_other>, <space_unique>
     decodeBasicAttributes(decoder);
     decoder.closeElement(elemId);
@@ -373,25 +347,19 @@ ConstantSpace::ConstantSpace(AddrSpaceManager* m, const Translate* t)
         setFlags(big_endian);
 }
 
-int4 ConstantSpace::overlapJoin(uintb offset, int4 size, AddrSpace* pointSpace, uintb pointOff, int4 pointSkip) const
-
-{
+int4 ConstantSpace::overlapJoin(uintb offset, int4 size, AddrSpace* pointSpace, uintb pointOff, int4 pointSkip) const {
     return -1;
 }
 
 /// Constants are always printed as hexidecimal values in
 /// the debugger and console dumps
-void ConstantSpace::printRaw(ostream& s, uintb offset) const
-
-{
+void ConstantSpace::printRaw(ostream& s, uintb offset) const {
     s << "0x" << hex << offset;
 }
 
 /// As the ConstantSpace is never saved, it should never get
 /// decoded either.
-void ConstantSpace::decode(Decoder& decoder)
-
-{
+void ConstantSpace::decode(Decoder& decoder) {
     throw LowlevelError("Should never decode the constant space");
 }
 
@@ -416,9 +384,7 @@ OtherSpace::OtherSpace(AddrSpaceManager* m, const Translate* t) : AddrSpace(m, t
     setFlags(is_otherspace);
 }
 
-void OtherSpace::printRaw(ostream& s, uintb offset) const
-
-{
+void OtherSpace::printRaw(ostream& s, uintb offset) const {
     s << "0x" << hex << offset;
 }
 
@@ -456,9 +422,7 @@ JoinSpace::JoinSpace(AddrSpaceManager* m, const Translate* t, int4 ind)
     clearFlags(heritaged); // This space is never heritaged, but does dead-code analysis
 }
 
-int4 JoinSpace::overlapJoin(uintb offset, int4 size, AddrSpace* pointSpace, uintb pointOffset, int4 pointSkip) const
-
-{
+int4 JoinSpace::overlapJoin(uintb offset, int4 size, AddrSpace* pointSpace, uintb pointOffset, int4 pointSkip) const {
     if (this == pointSpace) {
         // If the point is in the join space, translate the point into the piece address space
         JoinRecord* pieceRecord = manage->findJoin(pointOffset);
@@ -503,9 +467,7 @@ int4 JoinSpace::overlapJoin(uintb offset, int4 size, AddrSpace* pointSpace, uint
 /// be recursive elements into an attribute.
 /// \param encoder is the stream encoder
 /// \param offset is the offset within the address space to encode
-void JoinSpace::encodeAttributes(Encoder& encoder, uintb offset) const
-
-{
+void JoinSpace::encodeAttributes(Encoder& encoder, uintb offset) const {
     JoinRecord* rec = manage->findJoin(offset); // Record must already exist
     encoder.writeSpace(ATTRIB_SPACE, this);
     int4 num = rec->numPieces();
@@ -528,9 +490,7 @@ void JoinSpace::encodeAttributes(Encoder& encoder, uintb offset) const
 /// \param encoder is the stream encoder
 /// \param offset is the offset within the address space to encode
 /// \param size is the size of the memory location being encoded
-void JoinSpace::encodeAttributes(Encoder& encoder, uintb offset, int4 size) const
-
-{
+void JoinSpace::encodeAttributes(Encoder& encoder, uintb offset, int4 size) const {
     encodeAttributes(encoder, offset); // Ignore size
 }
 
@@ -540,9 +500,7 @@ void JoinSpace::encodeAttributes(Encoder& encoder, uintb offset, int4 size) cons
 /// \param decoder is the stream decoder
 /// \param size is a reference to be filled in as the size encoded by the tag
 /// \return the offset of the final address encoded by the tag
-uintb JoinSpace::decodeAttributes(Decoder& decoder, uint4& size) const
-
-{
+uintb JoinSpace::decodeAttributes(Decoder& decoder, uint4& size) const {
     vector<VarnodeData> pieces;
     uint4 sizesum = 0;
     uint4 logicalsize = 0;
@@ -590,9 +548,7 @@ uintb JoinSpace::decodeAttributes(Decoder& decoder, uint4& size) const
     return rec->getUnified().offset;
 }
 
-void JoinSpace::printRaw(ostream& s, uintb offset) const
-
-{
+void JoinSpace::printRaw(ostream& s, uintb offset) const {
     JoinRecord* rec = manage->findJoin(offset);
     int4 szsum = 0;
     int4 num = rec->numPieces();
@@ -611,9 +567,7 @@ void JoinSpace::printRaw(ostream& s, uintb offset) const
     s << '}';
 }
 
-uintb JoinSpace::read(const string& s, int4& size) const
-
-{
+uintb JoinSpace::read(const string& s, int4& size) const {
     vector<VarnodeData> pieces;
     int4 szsum = 0;
     int4 i = 0;
@@ -645,9 +599,7 @@ uintb JoinSpace::read(const string& s, int4& size) const
     return rec->getUnified().offset;
 }
 
-void JoinSpace::decode(Decoder& decoder)
-
-{
+void JoinSpace::decode(Decoder& decoder) {
     throw LowlevelError("Should never decode join space");
 }
 
@@ -680,9 +632,7 @@ OverlaySpace::OverlaySpace(AddrSpaceManager* m, const Translate* t, const string
         setFlags(hasphysical);
 }
 
-void OverlaySpace::decode(Decoder& decoder)
-
-{
+void OverlaySpace::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_SPACE_OVERLAY);
     name = decoder.readString(ATTRIB_NAME);
     index = decoder.readSignedInteger(ATTRIB_INDEX);

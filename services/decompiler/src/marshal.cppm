@@ -33,9 +33,7 @@ const int4 XmlEncode::MAX_SPACES = 24 + 1;
 /// Access static vector of AttributeId objects that are registered during static initialization
 /// The list itself is created once on the first call to this method.
 /// \return a reference to the vector
-vector<AttributeId*>& AttributeId::getList(void)
-
-{
+vector<AttributeId*>& AttributeId::getList(void) {
     static vector<AttributeId*> thelist;
     return thelist;
 }
@@ -52,9 +50,7 @@ AttributeId::AttributeId(const string& nm, uint4 i, int4 scope) : name(nm) {
 }
 
 /// Fill the hashtable mapping attribute names to their id, from registered attribute objects
-void AttributeId::initialize(void)
-
-{
+void AttributeId::initialize(void) {
     vector<AttributeId*>& thelist(getList());
     for (int4 i = 0; i < thelist.size(); ++i) {
         AttributeId* attrib = thelist[i];
@@ -73,9 +69,7 @@ unordered_map<string, uint4> ElementId::lookupElementId;
 /// Access static vector of ElementId objects that are registered during static initialization
 /// The list itself is created once on the first call to this method.
 /// \return a reference to the vector
-vector<ElementId*>& ElementId::getList(void)
-
-{
+vector<ElementId*>& ElementId::getList(void) {
     static vector<ElementId*> thelist;
     return thelist;
 }
@@ -92,9 +86,7 @@ ElementId::ElementId(const string& nm, uint4 i, int4 scope) : name(nm) {
 }
 
 /// Fill the hashtable mapping element names to their id, from registered element objects
-void ElementId::initialize(void)
-
-{
+void ElementId::initialize(void) {
     vector<ElementId*>& thelist(getList());
     for (int4 i = 0; i < thelist.size(); ++i) {
         ElementId* elem = thelist[i];
@@ -108,23 +100,17 @@ void ElementId::initialize(void)
     thelist.shrink_to_fit();
 }
 
-XmlDecode::~XmlDecode(void)
-
-{
+XmlDecode::~XmlDecode(void) {
     if (document != (Document*)0)
         delete document;
 }
 
-void XmlDecode::ingestStream(istream& s)
-
-{
+void XmlDecode::ingestStream(istream& s) {
     document = xml_tree(s);
     rootElement = document->getRoot();
 }
 
-uint4 XmlDecode::peekElement(void)
-
-{
+uint4 XmlDecode::peekElement(void) {
     const Element* el;
     if (elStack.empty()) {
         if (rootElement == (const Element*)0)
@@ -140,9 +126,7 @@ uint4 XmlDecode::peekElement(void)
     return ElementId::find(el->getName(), scope);
 }
 
-uint4 XmlDecode::openElement(void)
-
-{
+uint4 XmlDecode::openElement(void) {
     const Element* el;
     if (elStack.empty()) {
         if (rootElement == (const Element*)0)
@@ -163,9 +147,7 @@ uint4 XmlDecode::openElement(void)
     return ElementId::find(el->getName(), scope);
 }
 
-uint4 XmlDecode::openElement(const ElementId& elemId)
-
-{
+uint4 XmlDecode::openElement(const ElementId& elemId) {
     const Element* el;
     if (elStack.empty()) {
         if (rootElement == (const Element*)0)
@@ -189,9 +171,7 @@ uint4 XmlDecode::openElement(const ElementId& elemId)
     return elemId.getId();
 }
 
-void XmlDecode::closeElement(uint4 id)
-
-{
+void XmlDecode::closeElement(uint4 id) {
 #ifdef CPUI_DEBUG
     const Element* el = elStack.back();
     if (iterStack.back() != el->getChildren().end())
@@ -204,9 +184,7 @@ void XmlDecode::closeElement(uint4 id)
     attributeIndex = 1000; // Cannot read any additional attributes
 }
 
-void XmlDecode::closeElementSkipping(uint4 id)
-
-{
+void XmlDecode::closeElementSkipping(uint4 id) {
 #ifdef CPUI_DEBUG
     const Element* el = elStack.back();
     if (ElementId::find(el->getName(), scope) != id)
@@ -217,15 +195,11 @@ void XmlDecode::closeElementSkipping(uint4 id)
     attributeIndex = 1000; // We could check that id matches current element
 }
 
-void XmlDecode::rewindAttributes(void)
-
-{
+void XmlDecode::rewindAttributes(void) {
     attributeIndex = -1;
 }
 
-uint4 XmlDecode::getNextAttributeId(void)
-
-{
+uint4 XmlDecode::getNextAttributeId(void) {
     const Element* el = elStack.back();
     int4 nextIndex = attributeIndex + 1;
     if (nextIndex < el->getNumAttributes()) {
@@ -235,9 +209,7 @@ uint4 XmlDecode::getNextAttributeId(void)
     return 0;
 }
 
-uint4 XmlDecode::getIndexedAttributeId(const AttributeId& attribId)
-
-{
+uint4 XmlDecode::getIndexedAttributeId(const AttributeId& attribId) {
     const Element* el = elStack.back();
     if (attributeIndex < 0 || attributeIndex >= el->getNumAttributes())
         return ATTRIB_UNKNOWN.getId();
@@ -261,9 +233,7 @@ uint4 XmlDecode::getIndexedAttributeId(const AttributeId& attribId)
 /// \param el is the given element to search
 /// \param attribName is the attribute name to search for
 /// \return the matching attribute index
-int4 XmlDecode::findMatchingAttribute(const Element* el, const string& attribName)
-
-{
+int4 XmlDecode::findMatchingAttribute(const Element* el, const string& attribName) {
     for (int4 i = 0; i < el->getNumAttributes(); ++i) {
         if (el->getAttributeName(i) == attribName)
             return i;
@@ -271,16 +241,12 @@ int4 XmlDecode::findMatchingAttribute(const Element* el, const string& attribNam
     throw DecoderError("Attribute missing: " + attribName);
 }
 
-bool XmlDecode::readBool(void)
-
-{
+bool XmlDecode::readBool(void) {
     const Element* el = elStack.back();
     return xml_readbool(el->getAttributeValue(attributeIndex));
 }
 
-bool XmlDecode::readBool(const AttributeId& attribId)
-
-{
+bool XmlDecode::readBool(const AttributeId& attribId) {
     const Element* el = elStack.back();
     if (attribId == ATTRIB_CONTENT)
         return xml_readbool(el->getContent());
@@ -288,9 +254,7 @@ bool XmlDecode::readBool(const AttributeId& attribId)
     return xml_readbool(el->getAttributeValue(index));
 }
 
-intb XmlDecode::readSignedInteger(void)
-
-{
+intb XmlDecode::readSignedInteger(void) {
     const Element* el = elStack.back();
     intb res = 0;
     istringstream s2(el->getAttributeValue(attributeIndex));
@@ -299,9 +263,7 @@ intb XmlDecode::readSignedInteger(void)
     return res;
 }
 
-intb XmlDecode::readSignedInteger(const AttributeId& attribId)
-
-{
+intb XmlDecode::readSignedInteger(const AttributeId& attribId) {
     const Element* el = elStack.back();
     intb res = 0;
     if (attribId == ATTRIB_CONTENT) {
@@ -317,9 +279,7 @@ intb XmlDecode::readSignedInteger(const AttributeId& attribId)
     return res;
 }
 
-intb XmlDecode::readSignedIntegerExpectString(const string& expect, intb expectval)
-
-{
+intb XmlDecode::readSignedIntegerExpectString(const string& expect, intb expectval) {
     const Element* el = elStack.back();
     const string& value(el->getAttributeValue(attributeIndex));
     if (value == expect)
@@ -331,9 +291,7 @@ intb XmlDecode::readSignedIntegerExpectString(const string& expect, intb expectv
     return res;
 }
 
-intb XmlDecode::readSignedIntegerExpectString(const AttributeId& attribId, const string& expect, intb expectval)
-
-{
+intb XmlDecode::readSignedIntegerExpectString(const AttributeId& attribId, const string& expect, intb expectval) {
     string value = readString(attribId);
     if (value == expect)
         return expectval;
@@ -344,9 +302,7 @@ intb XmlDecode::readSignedIntegerExpectString(const AttributeId& attribId, const
     return res;
 }
 
-uintb XmlDecode::readUnsignedInteger(void)
-
-{
+uintb XmlDecode::readUnsignedInteger(void) {
     const Element* el = elStack.back();
     uintb res = 0;
     istringstream s2(el->getAttributeValue(attributeIndex));
@@ -355,9 +311,7 @@ uintb XmlDecode::readUnsignedInteger(void)
     return res;
 }
 
-uintb XmlDecode::readUnsignedInteger(const AttributeId& attribId)
-
-{
+uintb XmlDecode::readUnsignedInteger(const AttributeId& attribId) {
     const Element* el = elStack.back();
     uintb res = 0;
     if (attribId == ATTRIB_CONTENT) {
@@ -373,16 +327,12 @@ uintb XmlDecode::readUnsignedInteger(const AttributeId& attribId)
     return res;
 }
 
-string XmlDecode::readString(void)
-
-{
+string XmlDecode::readString(void) {
     const Element* el = elStack.back();
     return el->getAttributeValue(attributeIndex);
 }
 
-string XmlDecode::readString(const AttributeId& attribId)
-
-{
+string XmlDecode::readString(const AttributeId& attribId) {
     const Element* el = elStack.back();
     if (attribId == ATTRIB_CONTENT)
         return el->getContent();
@@ -390,9 +340,7 @@ string XmlDecode::readString(const AttributeId& attribId)
     return el->getAttributeValue(index);
 }
 
-AddrSpace* XmlDecode::readSpace(void)
-
-{
+AddrSpace* XmlDecode::readSpace(void) {
     const Element* el = elStack.back();
     string nm = el->getAttributeValue(attributeIndex);
     AddrSpace* res = spcManager->getSpaceByName(nm);
@@ -401,9 +349,7 @@ AddrSpace* XmlDecode::readSpace(void)
     return res;
 }
 
-AddrSpace* XmlDecode::readSpace(const AttributeId& attribId)
-
-{
+AddrSpace* XmlDecode::readSpace(const AttributeId& attribId) {
     const Element* el = elStack.back();
     string nm;
     if (attribId == ATTRIB_CONTENT) {
@@ -418,9 +364,7 @@ AddrSpace* XmlDecode::readSpace(const AttributeId& attribId)
     return res;
 }
 
-OpCode XmlDecode::readOpcode(void)
-
-{
+OpCode XmlDecode::readOpcode(void) {
     const Element* el = elStack.back();
     string nm = el->getAttributeValue(attributeIndex);
     OpCode opc = get_opcode(nm);
@@ -429,9 +373,7 @@ OpCode XmlDecode::readOpcode(void)
     return opc;
 }
 
-OpCode XmlDecode::readOpcode(AttributeId& attribId)
-
-{
+OpCode XmlDecode::readOpcode(AttributeId& attribId) {
     const Element* el = elStack.back();
     string nm;
     if (attribId == ATTRIB_CONTENT) {
@@ -446,9 +388,7 @@ OpCode XmlDecode::readOpcode(AttributeId& attribId)
     return opc;
 }
 
-void XmlEncode::newLine(void)
-
-{
+void XmlEncode::newLine(void) {
     if (!doFormatting)
         return;
 
@@ -459,9 +399,7 @@ void XmlEncode::newLine(void)
     outStream.write(spaces, numSpaces);
 }
 
-void XmlEncode::openElement(const ElementId& elemId)
-
-{
+void XmlEncode::openElement(const ElementId& elemId) {
     if (tagStatus == tag_start)
         outStream << '>';
     else
@@ -471,9 +409,7 @@ void XmlEncode::openElement(const ElementId& elemId)
     depth += 1;
 }
 
-void XmlEncode::closeElement(const ElementId& elemId)
-
-{
+void XmlEncode::closeElement(const ElementId& elemId) {
     depth -= 1;
     if (tagStatus == tag_start) {
         outStream << "/>";
@@ -488,9 +424,7 @@ void XmlEncode::closeElement(const ElementId& elemId)
     outStream << "</" << elemId.getName() << '>';
 }
 
-void XmlEncode::writeBool(const AttributeId& attribId, bool val)
-
-{
+void XmlEncode::writeBool(const AttributeId& attribId, bool val) {
     if (attribId == ATTRIB_CONTENT) { // Special id indicating, text value
         if (tagStatus == tag_start) {
             outStream << '>';
@@ -505,9 +439,7 @@ void XmlEncode::writeBool(const AttributeId& attribId, bool val)
     a_v_b(outStream, attribId.getName(), val);
 }
 
-void XmlEncode::writeSignedInteger(const AttributeId& attribId, intb val)
-
-{
+void XmlEncode::writeSignedInteger(const AttributeId& attribId, intb val) {
     if (attribId == ATTRIB_CONTENT) { // Special id indicating, text value
         if (tagStatus == tag_start) {
             outStream << '>';
@@ -519,9 +451,7 @@ void XmlEncode::writeSignedInteger(const AttributeId& attribId, intb val)
     a_v_i(outStream, attribId.getName(), val);
 }
 
-void XmlEncode::writeUnsignedInteger(const AttributeId& attribId, uintb val)
-
-{
+void XmlEncode::writeUnsignedInteger(const AttributeId& attribId, uintb val) {
     if (attribId == ATTRIB_CONTENT) { // Special id indicating, text value
         if (tagStatus == tag_start) {
             outStream << '>';
@@ -533,9 +463,7 @@ void XmlEncode::writeUnsignedInteger(const AttributeId& attribId, uintb val)
     a_v_u(outStream, attribId.getName(), val);
 }
 
-void XmlEncode::writeString(const AttributeId& attribId, const string& val)
-
-{
+void XmlEncode::writeString(const AttributeId& attribId, const string& val) {
     if (attribId == ATTRIB_CONTENT) { // Special id indicating, text value
         if (tagStatus == tag_start) {
             outStream << '>';
@@ -547,18 +475,14 @@ void XmlEncode::writeString(const AttributeId& attribId, const string& val)
     a_v(outStream, attribId.getName(), val);
 }
 
-void XmlEncode::writeStringIndexed(const AttributeId& attribId, uint4 index, const string& val)
-
-{
+void XmlEncode::writeStringIndexed(const AttributeId& attribId, uint4 index, const string& val) {
     outStream << ' ' << attribId.getName() << dec << index + 1;
     outStream << "=\"";
     xml_escape(outStream, val.c_str());
     outStream << "\"";
 }
 
-void XmlEncode::writeSpace(const AttributeId& attribId, const AddrSpace* spc)
-
-{
+void XmlEncode::writeSpace(const AttributeId& attribId, const AddrSpace* spc) {
     if (attribId == ATTRIB_CONTENT) { // Special id indicating, text value
         if (tagStatus == tag_start) {
             outStream << '>';
@@ -570,9 +494,7 @@ void XmlEncode::writeSpace(const AttributeId& attribId, const AddrSpace* spc)
     a_v(outStream, attribId.getName(), spc->getName());
 }
 
-void XmlEncode::writeOpcode(const AttributeId& attribId, OpCode opc)
-
-{
+void XmlEncode::writeOpcode(const AttributeId& attribId, OpCode opc) {
     const char* name = get_opname(opc);
     if (attribId == ATTRIB_CONTENT) { // Special id indicating, text value
         if (tagStatus == tag_start) {
@@ -590,9 +512,7 @@ void XmlEncode::writeOpcode(const AttributeId& attribId, OpCode opc)
 /// The integer is encoded, 7-bits per byte, starting with the most significant 7-bits.
 /// The integer is decode from the \e current position, and the position is advanced.
 /// \param len is the number of bytes to extract
-uint8 PackedDecode::readInteger(int4 len)
-
-{
+uint8 PackedDecode::readInteger(int4 len) {
     uint8 res = 0;
     while (len > 0) {
         res <<= RAWDATA_BITSPERBYTE;
@@ -607,9 +527,7 @@ uint8 PackedDecode::readInteger(int4 len)
 /// start of the matching attribute, in preparation for one of the read*() methods.
 /// If the id is not found an exception is thrown.
 /// \param attribId is the attribute id to scan for.
-void PackedDecode::findMatchingAttribute(const AttributeId& attribId)
-
-{
+void PackedDecode::findMatchingAttribute(const AttributeId& attribId) {
     curPos = startPos;
     for (;;) {
         uint1 header1 = getByte(curPos);
@@ -629,9 +547,7 @@ void PackedDecode::findMatchingAttribute(const AttributeId& attribId)
 
 /// The attribute at the \e current position is scanned enough to determine its length, and the position
 /// is advanced to the following byte.
-void PackedDecode::skipAttribute(void)
-
-{
+void PackedDecode::skipAttribute(void) {
     uint1 header1 = getNextByte(curPos); // Attribute header
     if ((header1 & HEADEREXTEND_MASK) != 0)
         getNextByte(curPos);              // Extra byte for extended id
@@ -649,9 +565,7 @@ void PackedDecode::skipAttribute(void)
 /// This assumes the header and \b type \b byte have been read.  Decode type and length info and finish
 /// skipping over the attribute so that the next call to getNextAttributeId() is on cut.
 /// \param typeByte is the previously scanned type byte
-void PackedDecode::skipAttributeRemaining(uint1 typeByte)
-
-{
+void PackedDecode::skipAttributeRemaining(uint1 typeByte) {
     uint1 attribType = typeByte >> TYPECODE_SHIFT;
     if (attribType == TYPECODE_BOOLEAN || attribType == TYPECODE_SPECIALSPACE)
         return;                              // has no additional data
@@ -664,9 +578,7 @@ void PackedDecode::skipAttributeRemaining(uint1 typeByte)
 
 /// Set decoder to beginning of the stream.  Add padding to end of the stream.
 /// \param bufPos is the number of bytes used by the last input buffer
-void PackedDecode::endIngest(int4 bufPos)
-
-{
+void PackedDecode::endIngest(int4 bufPos) {
     endPos.seqIter = inStream.begin(); // Set position to beginning of stream
     if (endPos.seqIter != inStream.end()) {
         endPos.current = (*endPos.seqIter).start;
@@ -685,18 +597,14 @@ void PackedDecode::endIngest(int4 bufPos)
     }
 }
 
-PackedDecode::~PackedDecode(void)
-
-{
+PackedDecode::~PackedDecode(void) {
     list<ByteChunk>::const_iterator iter;
     for (iter = inStream.begin(); iter != inStream.end(); ++iter) {
         delete[] (*iter).start;
     }
 }
 
-void PackedDecode::ingestStream(istream& s)
-
-{
+void PackedDecode::ingestStream(istream& s) {
     int4 gcount = 0;
     while (s.peek() > 0) {
         uint1* buf = allocateNextInputBuffer(1);
@@ -706,9 +614,7 @@ void PackedDecode::ingestStream(istream& s)
     endIngest(gcount);
 }
 
-uint4 PackedDecode::peekElement(void)
-
-{
+uint4 PackedDecode::peekElement(void) {
     uint1 header1 = getByte(endPos);
     if ((header1 & HEADER_MASK) != ELEMENT_START)
         return 0;
@@ -720,9 +626,7 @@ uint4 PackedDecode::peekElement(void)
     return id;
 }
 
-uint4 PackedDecode::openElement(void)
-
-{
+uint4 PackedDecode::openElement(void) {
     uint1 header1 = getByte(endPos);
     if ((header1 & HEADER_MASK) != ELEMENT_START)
         return 0;
@@ -745,9 +649,7 @@ uint4 PackedDecode::openElement(void)
     return id;
 }
 
-uint4 PackedDecode::openElement(const ElementId& elemId)
-
-{
+uint4 PackedDecode::openElement(const ElementId& elemId) {
     uint4 id = openElement();
     if (id != elemId.getId()) {
         if (id == 0)
@@ -757,9 +659,7 @@ uint4 PackedDecode::openElement(const ElementId& elemId)
     return id;
 }
 
-void PackedDecode::closeElement(uint4 id)
-
-{
+void PackedDecode::closeElement(uint4 id) {
     uint1 header1 = getNextByte(endPos);
     if ((header1 & HEADER_MASK) != ELEMENT_END)
         throw DecoderError("Expecting element close");
@@ -772,9 +672,7 @@ void PackedDecode::closeElement(uint4 id)
         throw DecoderError("Did not see expected closing element");
 }
 
-void PackedDecode::closeElementSkipping(uint4 id)
-
-{
+void PackedDecode::closeElementSkipping(uint4 id) {
     vector<uint4> idstack;
     idstack.push_back(id);
     do {
@@ -789,16 +687,12 @@ void PackedDecode::closeElementSkipping(uint4 id)
     } while (!idstack.empty());
 }
 
-void PackedDecode::rewindAttributes(void)
-
-{
+void PackedDecode::rewindAttributes(void) {
     curPos = startPos;
     attributeRead = true;
 }
 
-uint4 PackedDecode::getNextAttributeId(void)
-
-{
+uint4 PackedDecode::getNextAttributeId(void) {
     if (!attributeRead)
         skipAttribute();
     uint1 header1 = getByte(curPos);
@@ -813,15 +707,11 @@ uint4 PackedDecode::getNextAttributeId(void)
     return id;
 }
 
-uint4 PackedDecode::getIndexedAttributeId(const AttributeId& attribId)
-
-{
+uint4 PackedDecode::getIndexedAttributeId(const AttributeId& attribId) {
     return ATTRIB_UNKNOWN.getId(); // PackedDecode never needs to reinterpret an attribute
 }
 
-bool PackedDecode::readBool(void)
-
-{
+bool PackedDecode::readBool(void) {
     uint1 header1 = getNextByte(curPos);
     if ((header1 & HEADEREXTEND_MASK) != 0)
         getNextByte(curPos);
@@ -832,18 +722,14 @@ bool PackedDecode::readBool(void)
     return ((typeByte & LENGTHCODE_MASK) != 0);
 }
 
-bool PackedDecode::readBool(const AttributeId& attribId)
-
-{
+bool PackedDecode::readBool(const AttributeId& attribId) {
     findMatchingAttribute(attribId);
     bool res = readBool();
     curPos = startPos;
     return res;
 }
 
-intb PackedDecode::readSignedInteger(void)
-
-{
+intb PackedDecode::readSignedInteger(void) {
     uint1 header1 = getNextByte(curPos);
     if ((header1 & HEADEREXTEND_MASK) != 0)
         getNextByte(curPos);
@@ -864,18 +750,14 @@ intb PackedDecode::readSignedInteger(void)
     return res;
 }
 
-intb PackedDecode::readSignedInteger(const AttributeId& attribId)
-
-{
+intb PackedDecode::readSignedInteger(const AttributeId& attribId) {
     findMatchingAttribute(attribId);
     intb res = readSignedInteger();
     curPos = startPos;
     return res;
 }
 
-intb PackedDecode::readSignedIntegerExpectString(const string& expect, intb expectval)
-
-{
+intb PackedDecode::readSignedIntegerExpectString(const string& expect, intb expectval) {
     intb res;
     Position tmpPos = curPos;
     uint1 header1 = getNextByte(tmpPos);
@@ -897,18 +779,14 @@ intb PackedDecode::readSignedIntegerExpectString(const string& expect, intb expe
     return res;
 }
 
-intb PackedDecode::readSignedIntegerExpectString(const AttributeId& attribId, const string& expect, intb expectval)
-
-{
+intb PackedDecode::readSignedIntegerExpectString(const AttributeId& attribId, const string& expect, intb expectval) {
     findMatchingAttribute(attribId);
     intb res = readSignedIntegerExpectString(expect, expectval);
     curPos = startPos;
     return res;
 }
 
-uintb PackedDecode::readUnsignedInteger(void)
-
-{
+uintb PackedDecode::readUnsignedInteger(void) {
     uint1 header1 = getNextByte(curPos);
     if ((header1 & HEADEREXTEND_MASK) != 0)
         getNextByte(curPos);
@@ -926,18 +804,14 @@ uintb PackedDecode::readUnsignedInteger(void)
     return res;
 }
 
-uintb PackedDecode::readUnsignedInteger(const AttributeId& attribId)
-
-{
+uintb PackedDecode::readUnsignedInteger(const AttributeId& attribId) {
     findMatchingAttribute(attribId);
     uintb res = readUnsignedInteger();
     curPos = startPos;
     return res;
 }
 
-string PackedDecode::readString(void)
-
-{
+string PackedDecode::readString(void) {
     uint1 header1 = getNextByte(curPos);
     if ((header1 & HEADEREXTEND_MASK) != 0)
         getNextByte(curPos);
@@ -971,18 +845,14 @@ string PackedDecode::readString(void)
     return res;
 }
 
-string PackedDecode::readString(const AttributeId& attribId)
-
-{
+string PackedDecode::readString(const AttributeId& attribId) {
     findMatchingAttribute(attribId);
     string res = readString();
     curPos = startPos;
     return res;
 }
 
-AddrSpace* PackedDecode::readSpace(void)
-
-{
+AddrSpace* PackedDecode::readSpace(void) {
     uint1 header1 = getNextByte(curPos);
     if ((header1 & HEADEREXTEND_MASK) != 0)
         getNextByte(curPos);
@@ -1015,27 +885,21 @@ AddrSpace* PackedDecode::readSpace(void)
     return spc;
 }
 
-AddrSpace* PackedDecode::readSpace(const AttributeId& attribId)
-
-{
+AddrSpace* PackedDecode::readSpace(const AttributeId& attribId) {
     findMatchingAttribute(attribId);
     AddrSpace* res = readSpace();
     curPos = startPos;
     return res;
 }
 
-OpCode PackedDecode::readOpcode(void)
-
-{
+OpCode PackedDecode::readOpcode(void) {
     int4 val = (int4)readSignedInteger();
     if (val < 0 || val >= CPUI_MAX)
         throw DecoderError("Bad encoded OpCode");
     return (OpCode)val;
 }
 
-OpCode PackedDecode::readOpcode(AttributeId& attribId)
-
-{
+OpCode PackedDecode::readOpcode(AttributeId& attribId) {
     findMatchingAttribute(attribId);
     OpCode opc = readOpcode();
     curPos = startPos;
@@ -1047,9 +911,7 @@ OpCode PackedDecode::readOpcode(AttributeId& attribId)
 /// This method then fills in the length code, outputs the full type header and the encoded bytes of the integer.
 /// \param typeByte is the type header
 /// \param val is the integer value
-void PackedEncode::writeInteger(uint1 typeByte, uint8 val)
-
-{
+void PackedEncode::writeInteger(uint1 typeByte, uint8 val) {
     uint1 lenCode;
     int4 sa;
     if (val == 0) {
@@ -1103,29 +965,21 @@ void PackedEncode::writeInteger(uint1 typeByte, uint8 val)
     }
 }
 
-void PackedEncode::openElement(const ElementId& elemId)
-
-{
+void PackedEncode::openElement(const ElementId& elemId) {
     writeHeader(ELEMENT_START, elemId.getId());
 }
 
-void PackedEncode::closeElement(const ElementId& elemId)
-
-{
+void PackedEncode::closeElement(const ElementId& elemId) {
     writeHeader(ELEMENT_END, elemId.getId());
 }
 
-void PackedEncode::writeBool(const AttributeId& attribId, bool val)
-
-{
+void PackedEncode::writeBool(const AttributeId& attribId, bool val) {
     writeHeader(ATTRIBUTE, attribId.getId());
     uint1 typeByte = val ? ((TYPECODE_BOOLEAN << TYPECODE_SHIFT) | 1) : (TYPECODE_BOOLEAN << TYPECODE_SHIFT);
     outStream.put(typeByte);
 }
 
-void PackedEncode::writeSignedInteger(const AttributeId& attribId, intb val)
-
-{
+void PackedEncode::writeSignedInteger(const AttributeId& attribId, intb val) {
     writeHeader(ATTRIBUTE, attribId.getId());
     uint1 typeByte;
     uint8 num;
@@ -1139,34 +993,26 @@ void PackedEncode::writeSignedInteger(const AttributeId& attribId, intb val)
     writeInteger(typeByte, num);
 }
 
-void PackedEncode::writeUnsignedInteger(const AttributeId& attribId, uintb val)
-
-{
+void PackedEncode::writeUnsignedInteger(const AttributeId& attribId, uintb val) {
     writeHeader(ATTRIBUTE, attribId.getId());
     writeInteger((TYPECODE_UNSIGNEDINT << TYPECODE_SHIFT), val);
 }
 
-void PackedEncode::writeString(const AttributeId& attribId, const string& val)
-
-{
+void PackedEncode::writeString(const AttributeId& attribId, const string& val) {
     uint8 length = val.length();
     writeHeader(ATTRIBUTE, attribId.getId());
     writeInteger((TYPECODE_STRING << TYPECODE_SHIFT), length);
     outStream.write(val.c_str(), length);
 }
 
-void PackedEncode::writeStringIndexed(const AttributeId& attribId, uint4 index, const string& val)
-
-{
+void PackedEncode::writeStringIndexed(const AttributeId& attribId, uint4 index, const string& val) {
     uint8 length = val.length();
     writeHeader(ATTRIBUTE, attribId.getId() + index);
     writeInteger((TYPECODE_STRING << TYPECODE_SHIFT), length);
     outStream.write(val.c_str(), length);
 }
 
-void PackedEncode::writeSpace(const AttributeId& attribId, const AddrSpace* spc)
-
-{
+void PackedEncode::writeSpace(const AttributeId& attribId, const AddrSpace* spc) {
     writeHeader(ATTRIBUTE, attribId.getId());
     switch (spc->getType()) {
         case IPTR_FSPEC:
@@ -1192,9 +1038,7 @@ void PackedEncode::writeSpace(const AttributeId& attribId, const AddrSpace* spc)
     }
 }
 
-void PackedEncode::writeOpcode(const AttributeId& attribId, OpCode opc)
-
-{
+void PackedEncode::writeOpcode(const AttributeId& attribId, OpCode opc) {
     writeHeader(ATTRIBUTE, attribId.getId());
     writeInteger((TYPECODE_SIGNEDINT_POSITIVE << TYPECODE_SHIFT), opc);
 }

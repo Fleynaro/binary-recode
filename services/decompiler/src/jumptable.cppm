@@ -35,9 +35,7 @@ ElementId ELEM_STARTVAL = ElementId("startval", 217);
 const uint8 JumpValues::NO_LABEL = 0xBAD1ABE1BAD1ABE1;
 
 /// \param encoder is the stream encoder
-void LoadTable::encode(Encoder& encoder) const
-
-{
+void LoadTable::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_LOADTABLE);
     encoder.writeSignedInteger(ATTRIB_SIZE, size);
     encoder.writeSignedInteger(ATTRIB_NUM, num);
@@ -46,9 +44,7 @@ void LoadTable::encode(Encoder& encoder) const
 }
 
 /// \param decoder is the stream decoder
-void LoadTable::decode(Decoder& decoder)
-
-{
+void LoadTable::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_LOADTABLE);
     size = decoder.readSignedInteger(ATTRIB_SIZE);
     num = decoder.readSignedInteger(ATTRIB_NUM);
@@ -58,9 +54,7 @@ void LoadTable::decode(Decoder& decoder)
 
 /// Sort the entries and collapse any contiguous sequences into a single LoadTable entry.
 /// \param table is the list of entries to collapse
-void LoadTable::collapseTable(vector<LoadTable>& table)
-
-{
+void LoadTable::collapseTable(vector<LoadTable>& table) {
     if (table.empty())
         return;
 
@@ -110,9 +104,7 @@ void LoadTable::collapseTable(vector<LoadTable>& table)
     table.resize(count, LoadTable(nextaddr, 0));
 }
 
-void EmulateFunction::executeLoad(void)
-
-{
+void EmulateFunction::executeLoad(void) {
     if (loadpoints != (vector<LoadTable>*)0) {
         uintb off = getVarnodeValue(currentOp->getIn(1));
         AddrSpace* spc = currentOp->getIn(0)->getSpaceFromConst();
@@ -123,35 +115,25 @@ void EmulateFunction::executeLoad(void)
     EmulatePcodeOp::executeLoad();
 }
 
-void EmulateFunction::executeBranch(void)
-
-{
+void EmulateFunction::executeBranch(void) {
     throw LowlevelError("Branch encountered emulating jumptable calculation");
 }
 
-void EmulateFunction::executeBranchind(void)
-
-{
+void EmulateFunction::executeBranchind(void) {
     throw LowlevelError("Indirect branch encountered emulating jumptable calculation");
 }
 
-void EmulateFunction::executeCall(void)
-
-{
+void EmulateFunction::executeCall(void) {
     // Ignore calls, as presumably they have nothing to do with final address
     fallthruOp();
 }
 
-void EmulateFunction::executeCallind(void)
-
-{
+void EmulateFunction::executeCallind(void) {
     // Ignore calls, as presumably they have nothing to do with final address
     fallthruOp();
 }
 
-void EmulateFunction::executeCallother(void)
-
-{
+void EmulateFunction::executeCallother(void) {
     // Ignore callothers
     fallthruOp();
 }
@@ -162,9 +144,7 @@ EmulateFunction::EmulateFunction(Funcdata* f) : EmulatePcodeOp(f->getArch()) {
     loadpoints = (vector<LoadTable>*)0;
 }
 
-void EmulateFunction::setExecuteAddress(const Address& addr)
-
-{
+void EmulateFunction::setExecuteAddress(const Address& addr) {
     if (!addr.getSpace()->hasPhysical())
         throw LowlevelError("Bad execute address");
 
@@ -189,15 +169,11 @@ uintb EmulateFunction::getVarnodeValue(Varnode* vn) const
     return getLoadImageValue(vn->getSpace(), vn->getOffset(), vn->getSize());
 }
 
-void EmulateFunction::setVarnodeValue(Varnode* vn, uintb val)
-
-{
+void EmulateFunction::setVarnodeValue(Varnode* vn, uintb val) {
     varnodeMap[vn] = val;
 }
 
-void EmulateFunction::fallthruOp(void)
-
-{
+void EmulateFunction::fallthruOp(void) {
     lastOp = currentOp; // Keep track of lastOp for MULTIEQUAL
                         // Otherwise do nothing: outer loop is controlling execution flow
 }
@@ -254,9 +230,7 @@ uintb EmulateFunction::emulatePath(uintb val, const PathMeld& pathMeld, PcodeOp*
 /// ending value is set so there are exactly the given number of elements
 /// in the range.
 /// \param nm is the given number
-void JumpValuesRange::truncate(int4 nm)
-
-{
+void JumpValuesRange::truncate(int4 nm) {
     int4 rangeSize = 8 * sizeof(uintb) - count_leading_zeros(range.getMask());
     rangeSize >>= 3;
     uintb left = range.getMin();
@@ -265,54 +239,38 @@ void JumpValuesRange::truncate(int4 nm)
     range.setRange(left, right, rangeSize, step);
 }
 
-uintb JumpValuesRange::getSize(void) const
-
-{
+uintb JumpValuesRange::getSize(void) const {
     return range.getSize();
 }
 
-bool JumpValuesRange::contains(uintb val) const
-
-{
+bool JumpValuesRange::contains(uintb val) const {
     return range.contains(val);
 }
 
-bool JumpValuesRange::initializeForReading(void) const
-
-{
+bool JumpValuesRange::initializeForReading(void) const {
     if (range.getSize() == 0)
         return false;
     curval = range.getMin();
     return true;
 }
 
-bool JumpValuesRange::next(void) const
-
-{
+bool JumpValuesRange::next(void) const {
     return range.getNext(curval);
 }
 
-uintb JumpValuesRange::getValue(void) const
-
-{
+uintb JumpValuesRange::getValue(void) const {
     return curval;
 }
 
-Varnode* JumpValuesRange::getStartVarnode(void) const
-
-{
+Varnode* JumpValuesRange::getStartVarnode(void) const {
     return normqvn;
 }
 
-PcodeOp* JumpValuesRange::getStartOp(void) const
-
-{
+PcodeOp* JumpValuesRange::getStartOp(void) const {
     return startop;
 }
 
-JumpValues* JumpValuesRange::clone(void) const
-
-{
+JumpValues* JumpValuesRange::clone(void) const {
     JumpValuesRange* res = new JumpValuesRange();
     res->range = range;
     res->normqvn = normqvn;
@@ -320,23 +278,17 @@ JumpValues* JumpValuesRange::clone(void) const
     return res;
 }
 
-uintb JumpValuesRangeDefault::getSize(void) const
-
-{
+uintb JumpValuesRangeDefault::getSize(void) const {
     return range.getSize() + 1;
 }
 
-bool JumpValuesRangeDefault::contains(uintb val) const
-
-{
+bool JumpValuesRangeDefault::contains(uintb val) const {
     if (extravalue == val)
         return true;
     return range.contains(val);
 }
 
-bool JumpValuesRangeDefault::initializeForReading(void) const
-
-{
+bool JumpValuesRangeDefault::initializeForReading(void) const {
     if (range.getSize() == 0) {
         curval = extravalue;
         lastvalue = true;
@@ -347,9 +299,7 @@ bool JumpValuesRangeDefault::initializeForReading(void) const
     return true;
 }
 
-bool JumpValuesRangeDefault::next(void) const
-
-{
+bool JumpValuesRangeDefault::next(void) const {
     if (lastvalue)
         return false;
     if (range.getNext(curval))
@@ -359,21 +309,15 @@ bool JumpValuesRangeDefault::next(void) const
     return true;
 }
 
-Varnode* JumpValuesRangeDefault::getStartVarnode(void) const
-
-{
+Varnode* JumpValuesRangeDefault::getStartVarnode(void) const {
     return lastvalue ? extravn : normqvn;
 }
 
-PcodeOp* JumpValuesRangeDefault::getStartOp(void) const
-
-{
+PcodeOp* JumpValuesRangeDefault::getStartOp(void) const {
     return lastvalue ? extraop : startop;
 }
 
-JumpValues* JumpValuesRangeDefault::clone(void) const
-
-{
+JumpValues* JumpValuesRangeDefault::clone(void) const {
     JumpValuesRangeDefault* res = new JumpValuesRangeDefault();
     res->range = range;
     res->normqvn = normqvn;
@@ -384,9 +328,7 @@ JumpValues* JumpValuesRangeDefault::clone(void) const
     return res;
 }
 
-bool JumpModelTrivial::recoverModel(Funcdata* fd, PcodeOp* indop, const JumpModel* previous, uint4 maxtablesize)
-
-{
+bool JumpModelTrivial::recoverModel(Funcdata* fd, PcodeOp* indop, const JumpModel* previous, uint4 maxtablesize) {
     size = indop->getParent()->sizeOut();
     return ((size != 0) && (size <= jumptable->numEntries()));
 }
@@ -402,16 +344,12 @@ void JumpModelTrivial::buildAddresses(Funcdata* fd, PcodeOp* indop, vector<Addre
 }
 
 void JumpModelTrivial::buildLabels(Funcdata* fd, vector<Address>& addresstable, vector<uintb>& label,
-                                   const JumpModel* orig) const
-
-{
+                                   const JumpModel* orig) const {
     for (uint4 i = 0; i < addresstable.size(); ++i)
         label.push_back(addresstable[i].getOffset()); // Address itself is the label
 }
 
-JumpModel* JumpModelTrivial::clone(JumpTable* jt) const
-
-{
+JumpModel* JumpModelTrivial::clone(JumpTable* jt) const {
     JumpModelTrivial* res = new JumpModelTrivial(jt);
     res->size = size;
     return res;
@@ -419,9 +357,7 @@ JumpModel* JumpModelTrivial::clone(JumpTable* jt) const
 
 /// \param vn is the Varnode we are testing for pruning
 /// \return \b true if the search should be pruned here
-bool JumpBasic::isprune(Varnode* vn)
-
-{
+bool JumpBasic::isprune(Varnode* vn) {
     if (!vn->isWritten())
         return true;
     PcodeOp* op = vn->getDef();
@@ -434,9 +370,7 @@ bool JumpBasic::isprune(Varnode* vn)
 
 /// \param vn is the given Varnode to test
 /// \return \b false if it is impossible for the Varnode to be the switch variable
-bool JumpBasic::ispoint(Varnode* vn)
-
-{
+bool JumpBasic::ispoint(Varnode* vn) {
     if (vn->isConstant())
         return false;
     if (vn->isAnnotation())
@@ -450,9 +384,7 @@ bool JumpBasic::ispoint(Varnode* vn)
 /// be zero, translate this into a stride for the jumptable range.
 /// \param vn is the given Varnode
 /// \return the calculated stride = 1,2,4,...
-int4 JumpBasic::getStride(Varnode* vn)
-
-{
+int4 JumpBasic::getStride(Varnode* vn) {
     uintb mask = vn->getNZMask();
     if ((mask & 0x3f) == 0) // Limit the maximum stride we can return
         return 32;
@@ -473,9 +405,7 @@ int4 JumpBasic::getStride(Varnode* vn)
 /// \param outvn is the output Varnode of the data-flow
 /// \param invn is the input Varnode to back up to
 /// \return the recovered value associated with the input Varnode
-uintb JumpBasic::backup2Switch(Funcdata* fd, uintb output, Varnode* outvn, Varnode* invn)
-
-{
+uintb JumpBasic::backup2Switch(Funcdata* fd, uintb output, Varnode* outvn, Varnode* invn) {
     Varnode* curvn = outvn;
     PcodeOp* op;
     TypeOp* top;
@@ -509,9 +439,7 @@ uintb JumpBasic::backup2Switch(Funcdata* fd, uintb output, Varnode* outvn, Varno
 
 /// \param vn is the given Varnode
 /// \param rng passes back the initial range
-void JumpBasic::getInitialRange(Varnode* vn, CircleRange& rng) const
-
-{
+void JumpBasic::getInitialRange(Varnode* vn, CircleRange& rng) const {
     if (vn->isConstant()) {
         rng = CircleRange(vn->getOffset(), vn->getSize());
         return;
@@ -566,9 +494,7 @@ void JumpBasic::getInitialRange(Varnode* vn, CircleRange& rng) const
 /// in a PathMeld object that determines Varnodes that are common to all the paths.
 /// \param op is the given PcodeOp
 /// \param slot is input slot to the PcodeOp all paths must terminate at
-void JumpBasic::findDeterminingVarnodes(PcodeOp* op, int4 slot)
-
-{
+void JumpBasic::findDeterminingVarnodes(PcodeOp* op, int4 slot) {
     vector<PcodeOpNode> path;
     bool firstpoint = false; // Have not seen likely switch variable yet
 
@@ -609,9 +535,7 @@ void JumpBasic::findDeterminingVarnodes(PcodeOp* op, int4 slot)
 /// \param vn1 is the first given Varnode
 /// \param vn2 is the second given Varnode
 /// \return \b true if the Varnodes are both constants with the same value
-static bool matching_constants(Varnode* vn1, Varnode* vn2)
-
-{
+static bool matching_constants(Varnode* vn1, Varnode* vn2) {
     if (!vn1->isConstant())
         return false;
     if (!vn2->isConstant())
@@ -627,9 +551,7 @@ static bool matching_constants(Varnode* vn1, Varnode* vn2)
 /// \param rng is the range of values causing the switch path to be taken
 /// \param v is the Varnode holding the value controlling the CBRANCH
 /// \param unr is \b true if the guard is duplicated across multiple blocks
-GuardRecord::GuardRecord(PcodeOp* bOp, PcodeOp* rOp, int4 path, const CircleRange& rng, Varnode* v, bool unr)
-
-{
+GuardRecord::GuardRecord(PcodeOp* bOp, PcodeOp* rOp, int4 path, const CircleRange& rng, Varnode* v, bool unr) {
     cbranch = bOp;
     readOp = rOp;
     indpath = path;
@@ -651,9 +573,7 @@ GuardRecord::GuardRecord(PcodeOp* bOp, PcodeOp* rOp, int4 path, const CircleRang
 /// \param baseVn2 is the earliest Varnode from which the given Varnode is quasi-copied.
 /// \param bitsPreserved2 is the number of potentially non-zero bits in the given Varnode
 /// \return the matching code 0, 1, or 2
-int4 GuardRecord::valueMatch(Varnode* vn2, Varnode* baseVn2, int4 bitsPreserved2) const
-
-{
+int4 GuardRecord::valueMatch(Varnode* vn2, Varnode* baseVn2, int4 bitsPreserved2) const {
     if (vn == vn2)
         return 1; // Same varnode, same value
     PcodeOp *loadOp, *loadOp2;
@@ -712,9 +632,7 @@ int4 GuardRecord::valueMatch(Varnode* vn2, Varnode* baseVn2, int4 bitsPreserved2
 /// \param op1 is the first given PcodeOp to test
 /// \param op2 is the second given PcodeOp
 /// \return 1 if the same value is produced, 0 otherwise
-int4 GuardRecord::oneOffMatch(PcodeOp* op1, PcodeOp* op2)
-
-{
+int4 GuardRecord::oneOffMatch(PcodeOp* op1, PcodeOp* op2) {
     if (op1->code() != op2->code())
         return 0;
     switch (op1->code()) {
@@ -748,9 +666,7 @@ int4 GuardRecord::oneOffMatch(PcodeOp* op1, PcodeOp* op2)
 /// \param vn is the given Varnode
 /// \param bitsPreserved will hold the number of least significant bits preserved by the sequence
 /// \return the earliest source of the quasi-copy, which may just be the given Varnode
-Varnode* GuardRecord::quasiCopy(Varnode* vn, int4& bitsPreserved)
-
-{
+Varnode* GuardRecord::quasiCopy(Varnode* vn, int4& bitsPreserved) {
     bitsPreserved = mostsigbit_set(vn->getNZMask()) + 1;
     if (bitsPreserved == 0)
         return vn;
@@ -819,9 +735,7 @@ Varnode* GuardRecord::quasiCopy(Varnode* vn, int4& bitsPreserved)
 /// Varnode in the old path with its index in the new path.  If the Varnode is
 /// not in the intersection, its index is mapped to -1.
 /// \param parentMap will hold the new index map
-void PathMeld::internalIntersect(vector<int4>& parentMap)
-
-{
+void PathMeld::internalIntersect(vector<int4>& parentMap) {
     vector<Varnode*> newVn;
     int4 lastIntersect = -1;
     for (int4 i = 0; i < commonVn.size(); ++i) {
@@ -856,9 +770,7 @@ void PathMeld::internalIntersect(vector<int4>& parentMap)
 /// \param cutOff is the number of PcodeOps with an input in the common path
 /// \param parentMap is the map from old common Varnodes to the new common Varnodes
 /// \return the index of the last (earliest) Varnode in the common path or -1
-int4 PathMeld::meldOps(const vector<PcodeOpNode>& path, int4 cutOff, const vector<int4>& parentMap)
-
-{
+int4 PathMeld::meldOps(const vector<PcodeOpNode>& path, int4 cutOff, const vector<int4>& parentMap) {
     // First update opMeld.rootVn with new intersection information
     for (int4 i = 0; i < opMeld.size(); ++i) {
         int4 pos = parentMap[opMeld[i].rootVn];
@@ -921,9 +833,7 @@ int4 PathMeld::meldOps(const vector<PcodeOpNode>& path, int4 cutOff, const vecto
 /// The given Varnode is provided as an index into the current common Varnode list.
 /// All Varnodes and PcodeOps involved in execution before this new cut point are removed.
 /// \param cutPoint is the given new Varnode
-void PathMeld::truncatePaths(int4 cutPoint)
-
-{
+void PathMeld::truncatePaths(int4 cutPoint) {
     while (opMeld.size() > 1) {
         if (opMeld.back().rootVn < cutPoint) // If we see op using varnode earlier than cut point
             break;                           // Keep that and all subsequent ops
@@ -933,18 +843,14 @@ void PathMeld::truncatePaths(int4 cutPoint)
 }
 
 /// \param op2 is the path container to copy from
-void PathMeld::set(const PathMeld& op2)
-
-{
+void PathMeld::set(const PathMeld& op2) {
     commonVn = op2.commonVn;
     opMeld = op2.opMeld;
 }
 
 /// This container is initialized to hold a single data-flow path.
 /// \param path is the list of PcodeOpNode edges in the path (in reverse execution order)
-void PathMeld::set(const vector<PcodeOpNode>& path)
-
-{
+void PathMeld::set(const vector<PcodeOpNode>& path) {
     for (int4 i = 0; i < path.size(); ++i) {
         const PcodeOpNode& node(path[i]);
         Varnode* vn = node.op->getIn(node.slot);
@@ -955,9 +861,7 @@ void PathMeld::set(const vector<PcodeOpNode>& path)
 
 /// \param op is the one PcodeOp in the path
 /// \param vn is the one Varnode (input to the PcodeOp) in the path
-void PathMeld::set(PcodeOp* op, Varnode* vn)
-
-{
+void PathMeld::set(PcodeOp* op, Varnode* vn) {
     commonVn.push_back(vn);
     opMeld.push_back(RootedOp(op, 0));
 }
@@ -967,9 +871,7 @@ void PathMeld::set(PcodeOp* op, Varnode* vn)
 /// point for \b this container, flow through this old common end-point, and end at
 /// the new common end-point.
 /// \param op2 is the set of paths to be appended
-void PathMeld::append(const PathMeld& op2)
-
-{
+void PathMeld::append(const PathMeld& op2) {
     commonVn.insert(commonVn.begin(), op2.commonVn.begin(), op2.commonVn.end());
     opMeld.insert(opMeld.begin(), op2.opMeld.begin(), op2.opMeld.end());
     // Renumber all the rootVn refs to varnodes we have moved
@@ -977,9 +879,7 @@ void PathMeld::append(const PathMeld& op2)
         opMeld[i].rootVn += op2.commonVn.size();
 }
 
-void PathMeld::clear(void)
-
-{
+void PathMeld::clear(void) {
     commonVn.clear();
     opMeld.clear();
 }
@@ -988,9 +888,7 @@ void PathMeld::clear(void)
 /// Paths are trimmed to ensure that any path that splits from the common intersection
 /// must eventually rejoin.
 /// \param path is the new path of PcodeOpNode edges to meld, in reverse execution order
-void PathMeld::meld(vector<PcodeOpNode>& path)
-
-{
+void PathMeld::meld(vector<PcodeOpNode>& path) {
     vector<int4> parentMap;
 
     for (int4 i = 0; i < path.size(); ++i) {
@@ -1019,9 +917,7 @@ void PathMeld::meld(vector<PcodeOpNode>& path)
 /// All PcodeOps up to the final BRANCHIND are (un)marked.
 /// \param val is \b true for marking, \b false for unmarking
 /// \param startVarnode is the index of the starting PcodeOp
-void PathMeld::markPaths(bool val, int4 startVarnode)
-
-{
+void PathMeld::markPaths(bool val, int4 startVarnode) {
     int4 startOp;
     for (startOp = opMeld.size() - 1; startOp >= 0; --startOp) {
         if (opMeld[startOp].rootVn == startVarnode)
@@ -1042,9 +938,7 @@ void PathMeld::markPaths(bool val, int4 startVarnode)
 /// We find the earliest (as in executed first) PcodeOp, within \b this PathMeld that uses the Varnode as input.
 /// \param pos is the index of the Varnode
 /// \return the earliest PcodeOp using the Varnode
-PcodeOp* PathMeld::getEarliestOp(int4 pos) const
-
-{
+PcodeOp* PathMeld::getEarliestOp(int4 pos) const {
     for (int4 i = opMeld.size() - 1; i >= 0; --i) {
         if (opMeld[i].rootVn == pos)
             return opMeld[i].op;
@@ -1055,9 +949,7 @@ PcodeOp* PathMeld::getEarliestOp(int4 pos) const
 /// Search for a Varnode in the common path, prior to the given point, defined by a LOAD operation.
 /// \param i is the given point in the path
 /// \return \b true if a LOAD is present
-bool PathMeld::isLoadInPath(int4 i) const
-
-{
+bool PathMeld::isLoadInPath(int4 i) const {
     while (i > 0) {
         i -= 1;
         Varnode* vn = commonVn[i];
@@ -1082,9 +974,7 @@ bool PathMeld::isLoadInPath(int4 i) const
 /// A GuardRecord is created for each of these restrictions.
 /// \param bl is the given basic-block
 /// \param pathout is an optional path from the basic-block to the switch or -1
-void JumpBasic::analyzeGuards(BlockBasic* bl, int4 pathout)
-
-{
+void JumpBasic::analyzeGuards(BlockBasic* bl, int4 pathout) {
     int4 i, j, indpath;
     int4 maxbranch = 2; // Maximum number of CBRANCHs to consider
     int4 maxpullback = 2;
@@ -1159,9 +1049,7 @@ void JumpBasic::analyzeGuards(BlockBasic* bl, int4 pathout)
 /// can be restricted. Multiple guards may provide different restrictions.
 /// \param vn is the given Varnode
 /// \param rng will hold resulting range of values the Varnode can hold at the switch
-void JumpBasic::calcRange(Varnode* vn, CircleRange& rng) const
-
-{
+void JumpBasic::calcRange(Varnode* vn, CircleRange& rng) const {
     getInitialRange(vn, rng);
 
     // Intersect any guard ranges which apply to -vn-
@@ -1195,9 +1083,7 @@ void JumpBasic::calcRange(Varnode* vn, CircleRange& rng) const
 /// \param pos is the position of Varnode associated with the \b newRange
 /// \param newRange is the new range
 /// \return \b true if the new range is preferred
-bool JumpBasic::isPreferredRange(int4 pos, const CircleRange& newRange)
-
-{
+bool JumpBasic::isPreferredRange(int4 pos, const CircleRange& newRange) {
     const CircleRange& oldRange(jrange->getRange());
     if (oldRange.getStep() != newRange.getStep())
         return (newRange.getStep() < oldRange.getStep());
@@ -1215,9 +1101,7 @@ bool JumpBasic::isPreferredRange(int4 pos, const CircleRange& newRange)
 /// Varnode as the switch variable.  Whatever Varnode is selected,
 /// the JumpValue object is set up to iterator over its range.
 /// \param previous (if not NULL) is a previously recovered model for the same switch
-void JumpBasic::findSmallestNormal(const JumpBasic* previous)
-
-{
+void JumpBasic::findSmallestNormal(const JumpBasic* previous) {
     CircleRange rng;
     CircleRange expectedRange;
     uintb sz, maxsize;
@@ -1263,9 +1147,7 @@ void JumpBasic::findSmallestNormal(const JumpBasic* previous)
 /// \param previous is an (optional) previous model to compare with (or NULL)
 /// \param maxtablesize is the maximum size expected for the normalized switch variable range
 void JumpBasic::findNormalized(Funcdata* fd, BlockBasic* rootbl, int4 pathout, const JumpModel* previous,
-                               uint4 maxtablesize)
-
-{
+                               uint4 maxtablesize) {
     uintb sz;
 
     analyzeGuards(rootbl, pathout);
@@ -1296,9 +1178,7 @@ void JumpBasic::findNormalized(Funcdata* fd, BlockBasic* rootbl, int4 pathout, c
 ///
 /// These CBRANCHs will be removed from the active control-flow graph, their
 /// function \e folded into the action of the model, as represented by BRANCHIND.
-void JumpBasic::markFoldableGuards(void)
-
-{
+void JumpBasic::markFoldableGuards(void) {
     Varnode* vn = pathMeld.getVarnode(varnodeIndex);
     int4 bitsPreserved;
     Varnode* baseVn = GuardRecord::quasiCopy(vn, bitsPreserved);
@@ -1311,9 +1191,7 @@ void JumpBasic::markFoldableGuards(void)
 }
 
 /// \param val is \b true to set marks, \b false to clear marks
-void JumpBasic::markModel(bool val)
-
-{
+void JumpBasic::markModel(bool val) {
     pathMeld.markPaths(val, varnodeIndex);
     for (int4 i = 0; i < selectguards.size(); ++i) {
         PcodeOp* op = selectguards[i].getBranch();
@@ -1332,9 +1210,7 @@ void JumpBasic::markModel(bool val)
 /// \param vn is the given Varnode
 /// \param trailOp is an optional known PcodeOp that leads to the model
 /// \return \b true if the only flow is into \b this model
-bool JumpBasic::flowsOnlyToModel(Varnode* vn, PcodeOp* trailOp)
-
-{
+bool JumpBasic::flowsOnlyToModel(Varnode* vn, PcodeOp* trailOp) {
     list<PcodeOp*>::const_iterator iter;
     for (iter = vn->beginDescend(); iter != vn->endDescend(); ++iter) {
         PcodeOp* op = *iter;
@@ -1348,9 +1224,7 @@ bool JumpBasic::flowsOnlyToModel(Varnode* vn, PcodeOp* trailOp)
 
 /// \param arr is the array of Varnodes
 /// \return \b true if all elements are the same
-bool JumpBasic::duplicateVarnodes(const vector<Varnode*>& arr)
-
-{
+bool JumpBasic::duplicateVarnodes(const vector<Varnode*>& arr) {
     Varnode* vn = arr[0];
     for (int4 i = 1; i < arr.size(); ++i) {
         if (arr[i] != vn)
@@ -1365,9 +1239,7 @@ bool JumpBasic::duplicateVarnodes(const vector<Varnode*>& arr)
 /// \param varArray will hold the input Varnodes being passed back
 /// \param bl is the given block
 /// \return \b true if the common CBRANCH flow exists across all incoming blocks
-bool JumpBasic::checkCommonCbranch(vector<Varnode*>& varArray, BlockBasic* bl)
-
-{
+bool JumpBasic::checkCommonCbranch(vector<Varnode*>& varArray, BlockBasic* bl) {
     BlockBasic* curBlock = (BlockBasic*)bl->getIn(0);
     PcodeOp* op = curBlock->lastOp();
     if (op == (PcodeOp*)0 || op->code() != CPUI_CBRANCH)
@@ -1399,9 +1271,7 @@ bool JumpBasic::checkCommonCbranch(vector<Varnode*>& varArray, BlockBasic* bl)
 /// \param maxpullback is the maximum number of times to pull back from the guard CBRANCH to the putative switch
 /// variable
 /// \param usenzmask is \b true if the NZMASK should be used as part of the pull-back operation
-void JumpBasic::checkUnrolledGuard(BlockBasic* bl, int4 maxpullback, bool usenzmask)
-
-{
+void JumpBasic::checkUnrolledGuard(BlockBasic* bl, int4 maxpullback, bool usenzmask) {
     vector<Varnode*> varArray;
     if (!checkCommonCbranch(varArray, bl))
         return;
@@ -1437,9 +1307,7 @@ void JumpBasic::checkUnrolledGuard(BlockBasic* bl, int4 maxpullback, bool usenzm
     }
 }
 
-bool JumpBasic::foldInOneGuard(Funcdata* fd, GuardRecord& guard, JumpTable* jump)
-
-{
+bool JumpBasic::foldInOneGuard(Funcdata* fd, GuardRecord& guard, JumpTable* jump) {
     PcodeOp* cbranch = guard.getBranch();
     BlockBasic* cbranchblock = cbranch->getParent();
     // Its possible the guard branch has been converted between the switch recovery and now
@@ -1476,16 +1344,12 @@ bool JumpBasic::foldInOneGuard(Funcdata* fd, GuardRecord& guard, JumpTable* jump
     return true;
 }
 
-JumpBasic::~JumpBasic(void)
-
-{
+JumpBasic::~JumpBasic(void) {
     if (jrange != (JumpValuesRange*)0)
         delete jrange;
 }
 
-bool JumpBasic::recoverModel(Funcdata* fd, PcodeOp* indop, const JumpModel* previous, uint4 maxtablesize)
-
-{
+bool JumpBasic::recoverModel(Funcdata* fd, PcodeOp* indop, const JumpModel* previous, uint4 maxtablesize) {
     // Basically there needs to be a straight line calculation from a switch variable to the final
     // address used for the BRANCHIND.  The switch variable is restricted to a small range by one
     // or more "guard" instructions that, if the switch variable is not in range, branch to a default
@@ -1526,9 +1390,7 @@ void JumpBasic::buildAddresses(Funcdata* fd, PcodeOp* indop, vector<Address>& ad
     }
 }
 
-void JumpBasic::findUnnormalized(uint4 maxaddsub, uint4 maxleftright, uint4 maxext)
-
-{
+void JumpBasic::findUnnormalized(uint4 maxaddsub, uint4 maxleftright, uint4 maxext) {
     int4 i, j;
 
     i = varnodeIndex;
@@ -1579,9 +1441,7 @@ void JumpBasic::findUnnormalized(uint4 maxaddsub, uint4 maxleftright, uint4 maxe
 }
 
 void JumpBasic::buildLabels(Funcdata* fd, vector<Address>& addresstable, vector<uintb>& label,
-                            const JumpModel* orig) const
-
-{
+                            const JumpModel* orig) const {
     uintb val, switchval;
     const JumpValuesRange* origrange = ((const JumpBasic*)orig)->getValueRange();
 
@@ -1620,18 +1480,14 @@ void JumpBasic::buildLabels(Funcdata* fd, vector<Address>& addresstable, vector<
     }
 }
 
-Varnode* JumpBasic::foldInNormalization(Funcdata* fd, PcodeOp* indop)
-
-{
+Varnode* JumpBasic::foldInNormalization(Funcdata* fd, PcodeOp* indop) {
     // Set the BRANCHIND input to be the unnormalized switch variable, so
     // all the intervening code to calculate the final address is eliminated as dead.
     fd->opSetInput(indop, switchvn, 0);
     return switchvn;
 }
 
-bool JumpBasic::foldInGuards(Funcdata* fd, JumpTable* jump)
-
-{
+bool JumpBasic::foldInGuards(Funcdata* fd, JumpTable* jump) {
     bool change = false;
     for (int4 i = 0; i < selectguards.size(); ++i) {
         PcodeOp* cbranch = selectguards[i].getBranch();
@@ -1689,17 +1545,13 @@ bool JumpBasic::sanityCheck(Funcdata* fd, PcodeOp* indop, vector<Address>& addre
     return true;
 }
 
-JumpModel* JumpBasic::clone(JumpTable* jt) const
-
-{
+JumpModel* JumpBasic::clone(JumpTable* jt) const {
     JumpBasic* res = new JumpBasic(jt);
     res->jrange = (JumpValuesRange*)jrange->clone(); // We only need to clone the JumpValues
     return res;
 }
 
-void JumpBasic::clear(void)
-
-{
+void JumpBasic::clear(void) {
     if (jrange != (JumpValuesRange*)0) {
         delete jrange;
         jrange = (JumpValuesRange*)0;
@@ -1727,9 +1579,7 @@ bool JumpBasic2::foldInOneGuard(Funcdata* fd, GuardRecord& guard, JumpTable* jum
     return true;
 }
 
-void JumpBasic2::initializeStart(const PathMeld& pMeld)
-
-{
+void JumpBasic2::initializeStart(const PathMeld& pMeld) {
     if (pMeld.empty()) {
         extravn = (Varnode*)0;
         return;
@@ -1801,9 +1651,7 @@ bool JumpBasic2::recoverModel(Funcdata* fd, PcodeOp* indop, const JumpModel* pre
 /// \brief Check if the block that defines the normalized switch variable dominates the block containing the switch
 ///
 /// \return \b true if the switch block is dominated
-bool JumpBasic2::checkNormalDominance(void) const
-
-{
+bool JumpBasic2::checkNormalDominance(void) const {
     if (normalvn->isInput())
         return true;
     FlowBlock* defblock = normalvn->getDef()->getParent();
@@ -1816,9 +1664,7 @@ bool JumpBasic2::checkNormalDominance(void) const
     return false;
 }
 
-void JumpBasic2::findUnnormalized(uint4 maxaddsub, uint4 maxleftright, uint4 maxext)
-
-{
+void JumpBasic2::findUnnormalized(uint4 maxaddsub, uint4 maxleftright, uint4 maxext) {
     normalvn = pathMeld.getVarnode(varnodeIndex); // Normalized switch variable
     if (checkNormalDominance()) {                 // If the normal switch variable dominates the switch itself
         JumpBasic::findUnnormalized(maxaddsub, maxleftright,
@@ -1836,17 +1682,13 @@ void JumpBasic2::findUnnormalized(uint4 maxaddsub, uint4 maxleftright, uint4 max
         throw LowlevelError("Backward normalization not implemented");
 }
 
-JumpModel* JumpBasic2::clone(JumpTable* jt) const
-
-{
+JumpModel* JumpBasic2::clone(JumpTable* jt) const {
     JumpBasic2* res = new JumpBasic2(jt);
     res->jrange = (JumpValuesRange*)jrange->clone(); // We only need to clone the JumpValues
     return res;
 }
 
-void JumpBasic2::clear(void)
-
-{
+void JumpBasic2::clear(void) {
     extravn = (Varnode*)0;
     origPathMeld.clear();
     JumpBasic::clear();
@@ -1860,9 +1702,7 @@ JumpBasicOverride::JumpBasicOverride(JumpTable* jt) : JumpBasic(jt) {
 }
 
 /// \param adtable is the list of externally provided addresses, which will be deduped
-void JumpBasicOverride::setAddresses(const vector<Address>& adtable)
-
-{
+void JumpBasicOverride::setAddresses(const vector<Address>& adtable) {
     for (int4 i = 0; i < adtable.size(); ++i)
         adset.insert(adtable[i]);
 }
@@ -1872,9 +1712,7 @@ void JumpBasicOverride::setAddresses(const vector<Address>& adtable)
 /// If there no PcodeOp in the set reading the Varnode, null is returned
 /// \param vn is the given Varnode
 /// \return the PcodeOp or null
-int4 JumpBasicOverride::findStartOp(Varnode* vn)
-
-{
+int4 JumpBasicOverride::findStartOp(Varnode* vn) {
     list<PcodeOp*>::const_iterator iter, enditer;
     iter = vn->beginDescend();
     enditer = vn->endDescend();
@@ -1904,9 +1742,7 @@ int4 JumpBasicOverride::findStartOp(Varnode* vn)
 /// \param trialvn is the given trial normalized switch variable
 /// \param tolerance is the number of misses that will be tolerated
 /// \return the index of the starting PcodeOp within the PathMeld or -1
-int4 JumpBasicOverride::trialNorm(Funcdata* fd, Varnode* trialvn, uint4 tolerance)
-
-{
+int4 JumpBasicOverride::trialNorm(Funcdata* fd, Varnode* trialvn, uint4 tolerance) {
     int4 opi = findStartOp(trialvn);
     if (opi < 0)
         return -1;
@@ -1965,9 +1801,7 @@ int4 JumpBasicOverride::trialNorm(Funcdata* fd, Varnode* trialvn, uint4 toleranc
 ///
 /// Since we have an absolute set of addresses, if all else fails we can use the indirect variable
 /// as the normalized switch and the addresses as the values, similar to JumpModelTrivial
-void JumpBasicOverride::setupTrivial(void)
-
-{
+void JumpBasicOverride::setupTrivial(void) {
     set<Address>::const_iterator iter;
     if (addrtable.empty()) {
         for (iter = adset.begin(); iter != adset.end(); ++iter) {
@@ -1989,9 +1823,7 @@ void JumpBasicOverride::setupTrivial(void)
 /// It looks for the normalized Varnode in the most common jump-table constructions,
 /// otherwise it returns null.
 /// \return the potential normalized switch variable or null
-Varnode* JumpBasicOverride::findLikelyNorm(void)
-
-{
+Varnode* JumpBasicOverride::findLikelyNorm(void) {
     Varnode* res = (Varnode*)0;
     PcodeOp* op;
     uint4 i;
@@ -2027,18 +1859,14 @@ Varnode* JumpBasicOverride::findLikelyNorm(void)
 }
 
 /// \brief Clear varnodes and ops that are specific to one instance of a function
-void JumpBasicOverride::clearCopySpecific(void)
-
-{
+void JumpBasicOverride::clearCopySpecific(void) {
     selectguards.clear();
     pathMeld.clear();
     normalvn = (Varnode*)0;
     switchvn = (Varnode*)0;
 }
 
-bool JumpBasicOverride::recoverModel(Funcdata* fd, PcodeOp* indop, const JumpModel* previous, uint4 maxtablesize)
-
-{
+bool JumpBasicOverride::recoverModel(Funcdata* fd, PcodeOp* indop, const JumpModel* previous, uint4 maxtablesize) {
     clearCopySpecific();
     findDeterminingVarnodes(indop, 0);
     if (!istrivial) { // If we haven't previously decided to use trivial model
@@ -2070,9 +1898,7 @@ void JumpBasicOverride::buildAddresses(Funcdata* fd, PcodeOp* indop, vector<Addr
 }
 
 void JumpBasicOverride::buildLabels(Funcdata* fd, vector<Address>& addresstable, vector<uintb>& label,
-                                    const JumpModel* orig) const
-
-{
+                                    const JumpModel* orig) const {
     uintb addr;
 
     for (uint4 i = 0; i < values.size(); ++i) {
@@ -2092,9 +1918,7 @@ void JumpBasicOverride::buildLabels(Funcdata* fd, vector<Address>& addresstable,
     }
 }
 
-JumpModel* JumpBasicOverride::clone(JumpTable* jt) const
-
-{
+JumpModel* JumpBasicOverride::clone(JumpTable* jt) const {
     JumpBasicOverride* res = new JumpBasicOverride(jt);
     res->adset = adset;
     res->values = values;
@@ -2105,9 +1929,7 @@ JumpModel* JumpBasicOverride::clone(JumpTable* jt) const
     return res;
 }
 
-void JumpBasicOverride::clear(void)
-
-{
+void JumpBasicOverride::clear(void) {
     // -adset- is a permanent feature, do no clear
     // -startingvalue- is permanent
     // -normaddress- is permanent
@@ -2117,9 +1939,7 @@ void JumpBasicOverride::clear(void)
     istrivial = false;
 }
 
-void JumpBasicOverride::encode(Encoder& encoder) const
-
-{
+void JumpBasicOverride::encode(Encoder& encoder) const {
     set<Address>::const_iterator iter;
 
     encoder.openElement(ELEM_BASICOVERRIDE);
@@ -2146,9 +1966,7 @@ void JumpBasicOverride::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_BASICOVERRIDE);
 }
 
-void JumpBasicOverride::decode(Decoder& decoder)
-
-{
+void JumpBasicOverride::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_BASICOVERRIDE);
     for (;;) {
         uint4 subId = decoder.openElement();
@@ -2174,9 +1992,7 @@ void JumpBasicOverride::decode(Decoder& decoder)
         throw LowlevelError("Empty jumptable override");
 }
 
-bool JumpAssisted::recoverModel(Funcdata* fd, PcodeOp* indop, const JumpModel* previous, uint4 maxtablesize)
-
-{
+bool JumpAssisted::recoverModel(Funcdata* fd, PcodeOp* indop, const JumpModel* previous, uint4 maxtablesize) {
     // Look for the special "jumpassist" pseudo-op
     Varnode* addrVn = indop->getIn(0);
     if (!addrVn->isWritten())
@@ -2256,9 +2072,7 @@ void JumpAssisted::buildAddresses(Funcdata* fd, PcodeOp* indop, vector<Address>&
 }
 
 void JumpAssisted::buildLabels(Funcdata* fd, vector<Address>& addresstable, vector<uintb>& label,
-                               const JumpModel* orig) const
-
-{
+                               const JumpModel* orig) const {
     if (((const JumpAssisted*)orig)->sizeIndices != sizeIndices)
         throw LowlevelError("JumpAssisted table size changed during recovery");
     if (userop->getIndex2Case() == -1) {
@@ -2283,9 +2097,7 @@ void JumpAssisted::buildLabels(Funcdata* fd, vector<Address>& addresstable, vect
     label.push_back(JumpValues::NO_LABEL); // Add fake label to match the defaultAddress
 }
 
-Varnode* JumpAssisted::foldInNormalization(Funcdata* fd, PcodeOp* indop)
-
-{
+Varnode* JumpAssisted::foldInNormalization(Funcdata* fd, PcodeOp* indop) {
     // Replace all outputs of jumpassist op with switchvn (including BRANCHIND)
     Varnode* outvn = assistOp->getOut();
     list<PcodeOp*>::const_iterator iter = outvn->beginDescend();
@@ -2298,44 +2110,34 @@ Varnode* JumpAssisted::foldInNormalization(Funcdata* fd, PcodeOp* indop)
     return switchvn;
 }
 
-bool JumpAssisted::foldInGuards(Funcdata* fd, JumpTable* jump)
-
-{
+bool JumpAssisted::foldInGuards(Funcdata* fd, JumpTable* jump) {
     int4 origVal = jump->getDefaultBlock();
     jump->setLastAsDefault(); // Default case is always the last block
     return (origVal != jump->getDefaultBlock());
 }
 
-JumpModel* JumpAssisted::clone(JumpTable* jt) const
-
-{
+JumpModel* JumpAssisted::clone(JumpTable* jt) const {
     JumpAssisted* clone = new JumpAssisted(jt);
     clone->userop = userop;
     clone->sizeIndices = sizeIndices;
     return clone;
 }
 
-void JumpTable::saveModel(void)
-
-{
+void JumpTable::saveModel(void) {
     if (origmodel != (JumpModel*)0)
         delete origmodel;
     origmodel = jmodel;
     jmodel = (JumpModel*)0;
 }
 
-void JumpTable::restoreSavedModel(void)
-
-{
+void JumpTable::restoreSavedModel(void) {
     if (jmodel != (JumpModel*)0)
         delete jmodel;
     jmodel = origmodel;
     origmodel = (JumpModel*)0;
 }
 
-void JumpTable::clearSavedModel(void)
-
-{
+void JumpTable::clearSavedModel(void) {
     if (origmodel != (JumpModel*)0) {
         delete origmodel;
         origmodel = (JumpModel*)0;
@@ -2345,9 +2147,7 @@ void JumpTable::clearSavedModel(void)
 /// Try to recover each model in turn, until we find one that matches data-flow around the specific BRANCHIND.
 /// \param fd is the function containing the switch
 /// \param matchModel (if not NULL) is a previously calculated model that we are trying to match
-void JumpTable::recoverModel(Funcdata* fd, const JumpModel* matchModel)
-
-{
+void JumpTable::recoverModel(Funcdata* fd, const JumpModel* matchModel) {
     uint4 maxTableSize = fd->getArch()->max_jumptable_size;
     if (jmodel != (JumpModel*)0) {
         if (jmodel->isOverride()) { // If preexisting model is override
@@ -2383,9 +2183,7 @@ void JumpTable::recoverModel(Funcdata* fd, const JumpModel* matchModel)
 /// to a single address, return \b true.
 /// \param fd is the function to test
 /// \return \b true if the function looks like a thunk
-bool JumpTable::isThunk(Funcdata* fd) const
-
-{
+bool JumpTable::isThunk(Funcdata* fd) const {
     if (addresstable.size() != 1)
         return false;
     Address addr = addresstable[0];
@@ -2408,9 +2206,7 @@ bool JumpTable::isThunk(Funcdata* fd) const
 /// need to be truncated as well.
 /// \param fd is the function containing the switch
 /// \param loadcounts (if non-null) associates each switch value with the number of LOADs it needed
-void JumpTable::sanityCheck(Funcdata* fd, vector<int4>* loadcounts)
-
-{
+void JumpTable::sanityCheck(Funcdata* fd, vector<int4>* loadcounts) {
     if (jmodel->isOverride())
         return; // Don't perform sanity check on an override
     uint4 sz = addresstable.size();
@@ -2434,9 +2230,7 @@ void JumpTable::sanityCheck(Funcdata* fd, vector<int4>* loadcounts)
 /// If no edge hits it, throw an exception.
 /// \param bl is the specific basic-block
 /// \return the position of the basic-block
-int4 JumpTable::block2Position(const FlowBlock* bl) const
-
-{
+int4 JumpTable::block2Position(const FlowBlock* bl) const {
     FlowBlock* parent;
     int4 position;
 
@@ -2452,9 +2246,7 @@ int4 JumpTable::block2Position(const FlowBlock* bl) const
 /// We are not doing a complete check, we are looking for a guard that has collapsed to "if (false)"
 /// \param op is the given PcodeOp to check
 /// \return \b true is the PcodeOp is reachable
-bool JumpTable::isReachable(PcodeOp* op)
-
-{
+bool JumpTable::isReachable(PcodeOp* op) {
     BlockBasic* parent = op->getParent();
 
     for (int4 i = 0; i < 2; ++i) { // Only check two levels
@@ -2497,9 +2289,7 @@ JumpTable::JumpTable(Address ad) : opaddress(ad) {
 /// This is a partial clone of another jump-table. Objects that are specific
 /// to the particular Funcdata instance must be recalculated.
 /// \param op2 is the jump-table to clone
-JumpTable::JumpTable(const JumpTable* op2)
-
-{
+JumpTable::JumpTable(const JumpTable* op2) {
     jmodel = (JumpModel*)0;
     origmodel = (JumpModel*)0;
     indirect = (PcodeOp*)0;
@@ -2519,9 +2309,7 @@ JumpTable::JumpTable(const JumpTable* op2)
         jmodel = op2->jmodel->clone(this);
 }
 
-JumpTable::~JumpTable(void)
-
-{
+JumpTable::~JumpTable(void) {
     if (jmodel != (JumpModel*)0)
         delete jmodel;
     if (origmodel != (JumpModel*)0)
@@ -2532,21 +2320,11 @@ JumpTable::~JumpTable(void)
 ///
 /// \param bl is the given basic-block
 /// \return the count of entries
-int4 JumpTable::numIndicesByBlock(const FlowBlock* bl) const
-
-{
+int4 JumpTable::numIndicesByBlock(const FlowBlock* bl) const {
     IndexPair val(block2Position(bl), 0);
     pair<vector<IndexPair>::const_iterator, vector<IndexPair>::const_iterator> range;
     range = equal_range(block2addr.begin(), block2addr.end(), val, IndexPair::compareByPosition);
     return range.second - range.first;
-}
-
-bool JumpTable::isOverride(void) const
-
-{
-    if (jmodel == (JumpModel*)0)
-        return false;
-    return jmodel->isOverride();
 }
 
 /// \brief Force manual override information on \b this jump-table.
@@ -2560,9 +2338,7 @@ bool JumpTable::isOverride(void) const
 /// \param naddr is the address where the normalized switch variable is defined
 /// \param h is a hash identifying the normalized switch variable (or 0)
 /// \param sv is the starting value for the range of possible normalized switch variable values (usually 0)
-void JumpTable::setOverride(const vector<Address>& addrtable, const Address& naddr, uintb h, uintb sv)
-
-{
+void JumpTable::setOverride(const vector<Address>& addrtable, const Address& naddr, uintb h, uintb sv) {
     if (jmodel != (JumpModel*)0)
         delete jmodel;
 
@@ -2579,9 +2355,7 @@ void JumpTable::setOverride(const vector<Address>& addrtable, const Address& nad
 /// \param bl is the given basic-block
 /// \param i requests a specific position within the duplicate entries
 /// \return the address table index
-int4 JumpTable::getIndexByBlock(const FlowBlock* bl, int4 i) const
-
-{
+int4 JumpTable::getIndexByBlock(const FlowBlock* bl, int4 i) const {
     IndexPair val(block2Position(bl), 0);
     int4 count = 0;
     vector<IndexPair>::const_iterator iter =
@@ -2597,9 +2371,7 @@ int4 JumpTable::getIndexByBlock(const FlowBlock* bl, int4 i) const
     throw LowlevelError("Could not get jumptable index for block");
 }
 
-void JumpTable::setLastAsDefault(void)
-
-{
+void JumpTable::setLastAsDefault(void) {
     defaultBlock = lastBlock;
 }
 
@@ -2608,9 +2380,7 @@ void JumpTable::setLastAsDefault(void)
 /// can also be provided. The new target is appended directly to the end of the table.
 /// \param bl is the given basic-block
 /// \param lab is the case label for the block
-void JumpTable::addBlockToSwitch(BlockBasic* bl, uintb lab)
-
-{
+void JumpTable::addBlockToSwitch(BlockBasic* bl, uintb lab) {
     addresstable.push_back(bl->getStart());
     lastBlock = indirect->getParent()->sizeOut(); // The block WILL be added to the end of the out-edges
     block2addr.push_back(IndexPair(lastBlock, addresstable.size() - 1));
@@ -2623,9 +2393,7 @@ void JumpTable::addBlockToSwitch(BlockBasic* bl, uintb lab)
 /// to addresses in the table targetting that out-block. The most common
 /// address table entry is also calculated here.
 /// \param flow is used to resolve address targets
-void JumpTable::switchOver(const FlowInfo& flow)
-
-{
+void JumpTable::switchOver(const FlowInfo& flow) {
     FlowBlock *parent, *tmpbl;
     int4 pos;
     PcodeOp* op;
@@ -2670,9 +2438,7 @@ void JumpTable::switchOver(const FlowInfo& flow)
 /// Eliminate any code involved in actually computing the destination address so
 /// it looks like the CPUI_BRANCHIND operation does it all internally.
 /// \param fd is the function containing \b this switch
-void JumpTable::foldInNormalization(Funcdata* fd)
-
-{
+void JumpTable::foldInNormalization(Funcdata* fd) {
     Varnode* switchvn = jmodel->foldInNormalization(fd, indirect);
     if (switchvn != (Varnode*)0) {
         // If possible, mark up the switch variable as not fully consumed so that
@@ -2690,9 +2456,7 @@ void JumpTable::foldInNormalization(Funcdata* fd)
 }
 
 /// Make exactly one case for each output edge of the switch block.
-void JumpTable::trivialSwitchOver(void)
-
-{
+void JumpTable::trivialSwitchOver(void) {
     FlowBlock* parent;
 
     block2addr.clear();
@@ -2719,9 +2483,7 @@ void JumpTable::trivialSwitchOver(void)
 ///
 /// A sanity check is also run, which might truncate the original set of addresses.
 /// \param fd is the function containing the switch
-void JumpTable::recoverAddresses(Funcdata* fd)
-
-{
+void JumpTable::recoverAddresses(Funcdata* fd) {
     recoverModel(fd, (const JumpModel*)0);
     if (jmodel == (JumpModel*)0) {
         ostringstream err;
@@ -2748,9 +2510,7 @@ void JumpTable::recoverAddresses(Funcdata* fd)
 
 /// Do a normal recoverAddresses, but save off the old JumpModel, and if we fail recovery, put back the old model.
 /// \param fd is the function containing the switch
-void JumpTable::recoverMultistage(Funcdata* fd)
-
-{
+void JumpTable::recoverMultistage(Funcdata* fd) {
     saveModel();
 
     vector<Address> oldaddresstable = addresstable;
@@ -2776,9 +2536,7 @@ void JumpTable::recoverMultistage(Funcdata* fd)
 /// does not match the original address table size, we may be missing control-flow. In this case,
 /// if it looks like we have a \e multistage jumptable, we generate a multistage restart, otherwise
 /// we generate a warning of the mismatch.
-void JumpTable::matchModel(Funcdata* fd)
-
-{
+void JumpTable::matchModel(Funcdata* fd) {
     if (!isRecovered())
         throw LowlevelError("Trying to recover jumptable labels without addresses");
 
@@ -2806,9 +2564,7 @@ void JumpTable::matchModel(Funcdata* fd)
 /// The unnormalized switch variable is recovered, and for each possible address table entry, the variable
 /// value that produces it is calculated and stored as the formal \e case label for the associated code block.
 /// \param fd is the (final instance of the) function containing the switch
-void JumpTable::recoverLabels(Funcdata* fd)
-
-{
+void JumpTable::recoverLabels(Funcdata* fd) {
     if (jmodel != (JumpModel*)0) {
         if ((origmodel == (JumpModel*)0) || (origmodel->getTableSize() == 0)) {
             jmodel->findUnnormalized(maxaddsub, maxleftright, maxext);
@@ -2829,9 +2585,7 @@ void JumpTable::recoverLabels(Funcdata* fd)
 
 /// Clear out any data that is specific to a Funcdata instance.
 /// Right now this is only getting called, when the jumptable is an override in order to clear out derived data.
-void JumpTable::clear(void)
-
-{
+void JumpTable::clear(void) {
     clearSavedModel();
     if (jmodel->isOverride())
         jmodel->clear();
@@ -2855,9 +2609,7 @@ void JumpTable::clear(void)
 /// The recovered addresses and case labels are encode to the stream.
 /// If override information is present, this is also incorporated into the element.
 /// \param encoder is the stream encoder
-void JumpTable::encode(Encoder& encoder) const
-
-{
+void JumpTable::encode(Encoder& encoder) const {
     if (!isRecovered())
         throw LowlevelError("Trying to save unrecovered jumptable");
 
@@ -2889,9 +2641,7 @@ void JumpTable::encode(Encoder& encoder) const
 /// Parse addresses, \e case labels, and any override information from a \<jumptable> element.
 /// Other parts of the model and jump-table will still need to be recovered.
 /// \param decoder is the stream decoder
-void JumpTable::decode(Decoder& decoder)
-
-{
+void JumpTable::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_JUMPTABLE);
     if (decoder.getNextAttributeId() == ATTRIB_FORMAT)
         displayFormat = decoder.readUnsignedInteger();
@@ -2942,9 +2692,7 @@ void JumpTable::decode(Decoder& decoder)
 /// \b this jump-table.
 /// \param fd is the function containing the switch
 /// \return \b true if an additional recovery stage is required.
-bool JumpTable::checkForMultistage(Funcdata* fd)
-
-{
+bool JumpTable::checkForMultistage(Funcdata* fd) {
     if (addresstable.size() != 1)
         return false;
     if (partialTable)

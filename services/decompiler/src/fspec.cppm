@@ -60,9 +60,7 @@ ElementId ELEM_INTERNAL_STORAGE = ElementId("internal_storage", 286);
 /// \param entryList is the list of ParamEntry to search through
 /// \param vn is the storage to search for
 /// \return the matching ParamEntry or null
-const ParamEntry* ParamEntry::findEntryByStorage(const list<ParamEntry>& entryList, const VarnodeData& vn)
-
-{
+const ParamEntry* ParamEntry::findEntryByStorage(const list<ParamEntry>& entryList, const VarnodeData& vn) {
     list<ParamEntry>::const_reverse_iterator iter = entryList.rbegin();
     for (; iter != entryList.rend(); ++iter) {
         const ParamEntry& entry(*iter);
@@ -76,9 +74,7 @@ const ParamEntry* ParamEntry::findEntryByStorage(const list<ParamEntry>& entryLi
 /// Check previous ParamEntry, if it exists, and compare storage class.
 /// If it is different, this is the first, and its flag gets set.
 /// \param curList is the list of previous ParamEntry
-void ParamEntry::resolveFirst(list<ParamEntry>& curList)
-
-{
+void ParamEntry::resolveFirst(list<ParamEntry>& curList) {
     list<ParamEntry>::const_iterator iter = curList.end();
     --iter;
     if (iter == curList.begin()) {
@@ -94,9 +90,7 @@ void ParamEntry::resolveFirst(list<ParamEntry>& curList)
 /// If the ParamEntry is initialized with a \e join address, cache the join record and
 /// adjust the group and groupsize based on the ParamEntrys being overlapped
 /// \param curList is the current list of ParamEntry
-void ParamEntry::resolveJoin(list<ParamEntry>& curList)
-
-{
+void ParamEntry::resolveJoin(list<ParamEntry>& curList) {
     joinrec = spaceid->findJoin(addressbase);
     if (joinrec == (JoinRecord*)0)
         return;
@@ -120,9 +114,7 @@ void ParamEntry::resolveJoin(list<ParamEntry>& curList)
 /// verify the form is correct for the different ParamEntry to share \e group slots and
 /// reassign \b this group.
 /// \param curList is the list of previous entries
-void ParamEntry::resolveOverlap(list<ParamEntry>& curList)
-
-{
+void ParamEntry::resolveOverlap(list<ParamEntry>& curList) {
     if (joinrec != (JoinRecord*)0)
         return; // Overlaps with join records dealt with in resolveJoin
     vector<int4> overlapSet;
@@ -157,9 +149,7 @@ void ParamEntry::resolveOverlap(list<ParamEntry>& curList)
 
 /// \param op2 is the other entry to compare
 /// \return \b true if the group sets associated with each ParamEntry intersect at all
-bool ParamEntry::groupOverlap(const ParamEntry& op2) const
-
-{
+bool ParamEntry::groupOverlap(const ParamEntry& op2) const {
     int4 i = 0;
     int4 j = 0;
     int4 valThis = groupSet[i];
@@ -185,9 +175,7 @@ bool ParamEntry::groupOverlap(const ParamEntry& op2) const
 /// subsume another \e join ParamEntry, but we expect the addressbase to be identical.
 /// \param op2 is the given entry to compare with \b this
 /// \return \b true if the given entry is subsumed
-bool ParamEntry::subsumesDefinition(const ParamEntry& op2) const
-
-{
+bool ParamEntry::subsumesDefinition(const ParamEntry& op2) const {
     if ((type != TYPECLASS_GENERAL) && (op2.type != type))
         return false;
     if (spaceid != op2.spaceid)
@@ -205,9 +193,7 @@ bool ParamEntry::subsumesDefinition(const ParamEntry& op2) const
 /// \param addr is the starting address of the potential containing range
 /// \param sz is the number of bytes in the range
 /// \return \b true if the entire ParamEntry fits inside the range
-bool ParamEntry::containedBy(const Address& addr, int4 sz) const
-
-{
+bool ParamEntry::containedBy(const Address& addr, int4 sz) const {
     if (spaceid != addr.getSpace())
         return false;
     if (addressbase < addr.getOffset())
@@ -222,9 +208,7 @@ bool ParamEntry::containedBy(const Address& addr, int4 sz) const
 /// \param addr is the starting address of the given memory range to test against
 /// \param sz is the number of bytes in the given memory range
 /// \return \b true if there is any kind of intersection
-bool ParamEntry::intersects(const Address& addr, int4 sz) const
-
-{
+bool ParamEntry::intersects(const Address& addr, int4 sz) const {
     uintb rangeend;
     if (joinrec != (JoinRecord*)0) {
         rangeend = addr.getOffset() + sz - 1;
@@ -258,9 +242,7 @@ bool ParamEntry::intersects(const Address& addr, int4 sz) const
 /// \param addr is the starting address of the given memory range
 /// \param sz is the size of the given memory range in bytes
 /// \return the endian aware alignment or -1 if the given range isn't contained
-int4 ParamEntry::justifiedContain(const Address& addr, int4 sz) const
-
-{
+int4 ParamEntry::justifiedContain(const Address& addr, int4 sz) const {
     if (joinrec != (JoinRecord*)0) {
         int4 res = 0;
         for (int4 i = joinrec->numPieces() - 1; i >= 0; --i) { // Move from least significant to most
@@ -310,9 +292,7 @@ int4 ParamEntry::justifiedContain(const Address& addr, int4 sz) const
 /// \param sz is the size of the given range in bytes
 /// \param res is the reference to VarnodeData that will be passed back
 /// \return \b true if the given range is contained at all
-bool ParamEntry::getContainer(const Address& addr, int4 sz, VarnodeData& res) const
-
-{
+bool ParamEntry::getContainer(const Address& addr, int4 sz, VarnodeData& res) const {
     Address endaddr = addr + (sz - 1);
     if (joinrec != (JoinRecord*)0) {
         for (int4 i = joinrec->numPieces() - 1; i >= 0; --i) { // Move from least significant to most
@@ -352,9 +332,7 @@ bool ParamEntry::getContainer(const Address& addr, int4 sz, VarnodeData& res) co
 /// of its pieces.
 /// \param op2 is the given ParamEntry to test for containment
 /// \return \b true if the given ParamEntry is contained
-bool ParamEntry::contains(const ParamEntry& op2) const
-
-{
+bool ParamEntry::contains(const ParamEntry& op2) const {
     if (op2.joinrec != (JoinRecord*)0)
         return false; // Assume a join entry cannot be contained
     if (joinrec == (JoinRecord*)0) {
@@ -384,9 +362,7 @@ bool ParamEntry::contains(const ParamEntry& op2) const
 /// \param sz is the size of the logical value in bytes
 /// \param res will hold the passed back containing range
 /// \return the type of extension
-OpCode ParamEntry::assumedExtension(const Address& addr, int4 sz, VarnodeData& res) const
-
-{
+OpCode ParamEntry::assumedExtension(const Address& addr, int4 sz, VarnodeData& res) const {
     if ((flags & (smallsize_zext | smallsize_sext | smallsize_inttype)) == 0)
         return CPUI_COPY;
     if (alignment != 0) {
@@ -426,9 +402,7 @@ OpCode ParamEntry::assumedExtension(const Address& addr, int4 sz, VarnodeData& r
 /// \param addr is the given address
 /// \param skip is the number of bytes to skip ahead
 /// \return the slot index
-int4 ParamEntry::getSlot(const Address& addr, int4 skip) const
-
-{
+int4 ParamEntry::getSlot(const Address& addr, int4 skip) const {
     int4 res = groupSet[0];
     if (alignment != 0) {
         uintb diff = addr.getOffset() + skip - addressbase;
@@ -453,9 +427,7 @@ int4 ParamEntry::getSlot(const Address& addr, int4 skip) const
 /// \param typeAlign is the required byte alignment for the parameter
 /// \param m is the space manager
 /// \return the address of the new parameter (or an invalid address)
-Address ParamEntry::getAddrBySlot(int4& slotnum, int4 sz, int4 typeAlign, const AddrSpaceManager* m) const
-
-{
+Address ParamEntry::getAddrBySlot(int4& slotnum, int4 sz, int4 typeAlign, const AddrSpaceManager* m) const {
     return getAddrBySlot(slotnum, sz, typeAlign, !isLeftJustified(), m);
 }
 
@@ -471,9 +443,7 @@ Address ParamEntry::getAddrBySlot(int4& slotnum, int4 sz, int4 typeAlign, const 
 /// \param m is the space manager
 /// \return the address of the new parameter (or an invalid address)
 Address ParamEntry::getAddrBySlot(int4& slotnum, int4 sz, int4 typeAlign, bool justifyRight,
-                                  const AddrSpaceManager* m) const
-
-{
+                                  const AddrSpaceManager* m) const {
     Address res; // Start with an invalid result
     int4 spaceused;
     if (sz < minsize)
@@ -522,9 +492,7 @@ Address ParamEntry::getAddrBySlot(int4& slotnum, int4 sz, int4 typeAlign, bool j
 /// \param normalstack is \b true if the parameters should be allocated from the front of the range
 /// \param grouped is \b true if \b this will be grouped with other entries
 /// \param curList is the list of ParamEntry defined up to this point
-void ParamEntry::decode(Decoder& decoder, bool normalstack, bool grouped, list<ParamEntry>& curList)
-
-{
+void ParamEntry::decode(Decoder& decoder, bool normalstack, bool grouped, list<ParamEntry>& curList) {
     flags = 0;
     type = TYPECLASS_GENERAL;
     size = minsize = -1; // Must be filled in
@@ -600,9 +568,7 @@ void ParamEntry::decode(Decoder& decoder, bool normalstack, bool grouped, list<P
 /// Throw an exception if the entries aren't distinguishable
 /// \param entry1 is the first ParamEntry to compare
 /// \param entry2 is the second ParamEntry to compare
-void ParamEntry::orderWithinGroup(const ParamEntry& entry1, const ParamEntry& entry2)
-
-{
+void ParamEntry::orderWithinGroup(const ParamEntry& entry1, const ParamEntry& entry2) {
     if (entry2.minsize > entry1.size || entry1.minsize > entry2.size)
         return;
     if (entry1.type != entry2.type) {
@@ -614,9 +580,7 @@ void ParamEntry::orderWithinGroup(const ParamEntry& entry1, const ParamEntry& en
     throw LowlevelError("<pentry> tags within a group must be distinguished by size or type");
 }
 
-ParamListStandard::ParamListStandard(const ParamListStandard& op2)
-
-{
+ParamListStandard::ParamListStandard(const ParamListStandard& op2) {
     numgroup = op2.numgroup;
     entry = op2.entry;
     spacebase = op2.spacebase;
@@ -631,9 +595,7 @@ ParamListStandard::ParamListStandard(const ParamListStandard& op2)
     populateResolver();
 }
 
-ParamListStandard::~ParamListStandard(void)
-
-{
+ParamListStandard::~ParamListStandard(void) {
     for (int4 i = 0; i < resolverMap.size(); ++i) {
         ParamEntryResolver* resolver = resolverMap[i];
         if (resolver != (ParamEntryResolver*)0)
@@ -644,9 +606,7 @@ ParamListStandard::~ParamListStandard(void)
 /// \param tiles will contain the set of matching entries
 /// \param type is the storage class
 /// \return the first matching iterator
-void ParamListStandard::extractTiles(vector<const ParamEntry*>& tiles, type_class type) const
-
-{
+void ParamListStandard::extractTiles(vector<const ParamEntry*>& tiles, type_class type) const {
     list<ParamEntry>::const_iterator iter;
     for (iter = entry.begin(); iter != entry.end(); ++iter) {
         const ParamEntry& curEntry(*iter);
@@ -660,9 +620,7 @@ void ParamListStandard::extractTiles(vector<const ParamEntry*>& tiles, type_clas
 
 /// If the stack entry is not present, null is returned
 /// \return the stack entry or null
-const ParamEntry* ParamListStandard::getStackEntry(void) const
-
-{
+const ParamEntry* ParamListStandard::getStackEntry(void) const {
     list<ParamEntry>::const_iterator iter = entry.end();
     if (iter != entry.begin()) {
         --iter; // Stack entry necessarily must be the last entry
@@ -679,9 +637,7 @@ const ParamEntry* ParamListStandard::getStackEntry(void) const
 /// \param size is the number of bytes in the range
 /// \param just is \b true if the search enforces a justified match
 /// \return the pointer to the matching ParamEntry or null if no match exists
-const ParamEntry* ParamListStandard::findEntry(const Address& loc, int4 size, bool just) const
-
-{
+const ParamEntry* ParamListStandard::findEntry(const Address& loc, int4 size, bool just) const {
     int4 index = loc.getSpace()->getIndex();
     if (index >= resolverMap.size())
         return (const ParamEntry*)0;
@@ -701,9 +657,7 @@ const ParamEntry* ParamListStandard::findEntry(const Address& loc, int4 size, bo
     return (const ParamEntry*)0;
 }
 
-int4 ParamListStandard::characterizeAsParam(const Address& loc, int4 size) const
-
-{
+int4 ParamListStandard::characterizeAsParam(const Address& loc, int4 size) const {
     int4 index = loc.getSpace()->getIndex();
     if (index >= resolverMap.size())
         return ParamEntry::no_containment;
@@ -795,9 +749,7 @@ uint4 ParamListStandard::assignAddressFallback(type_class resource, Datatype* tp
 /// \param res is parameter description to be filled in
 /// \return the response code
 uint4 ParamListStandard::assignAddress(Datatype* dt, const PrototypePieces& proto, int4 pos, TypeFactory& tlist,
-                                       vector<int4>& status, ParameterPieces& res) const
-
-{
+                                       vector<int4>& status, ParameterPieces& res) const {
     for (list<ModelRule>::const_iterator iter = modelRules.begin(); iter != modelRules.end(); ++iter) {
         uint4 responseCode = (*iter).assignAddress(dt, proto, pos, tlist, status, res);
         if (responseCode != AssignAction::fail)
@@ -808,9 +760,7 @@ uint4 ParamListStandard::assignAddress(Datatype* dt, const PrototypePieces& prot
 }
 
 void ParamListStandard::assignMap(const PrototypePieces& proto, TypeFactory& typefactory,
-                                  vector<ParameterPieces>& res) const
-
-{
+                                  vector<ParameterPieces>& res) const {
     vector<int4> status(numgroup, 0);
 
     if (res.size() == 2) { // Check for hidden parameters defined by the output list
@@ -842,9 +792,7 @@ void ParamListStandard::assignMap(const PrototypePieces& proto, TypeFactory& typ
 /// the given \e metatype attribute. If there are no ParamEntrys in the group, null is returned.
 /// \param grp is the given \e group number
 /// \param prefType is the preferred \e storage \e class attribute to match
-const ParamEntry* ParamListStandard::selectUnreferenceEntry(int4 grp, type_class prefType) const
-
-{
+const ParamEntry* ParamListStandard::selectUnreferenceEntry(int4 grp, type_class prefType) const {
     int4 bestScore = -1;
     const ParamEntry* bestEntry = (const ParamEntry*)0;
     list<ParamEntry>::const_iterator iter;
@@ -872,9 +820,7 @@ const ParamEntry* ParamListStandard::selectUnreferenceEntry(int4 grp, type_class
 /// for which there are no matching entries are marked as unused. Any holes
 /// in the resource list are filled with \e unreferenced trials. The trial list is sorted.
 /// \param active is the set of \b trials to map and organize
-void ParamListStandard::buildTrialMap(ParamActive* active) const
-
-{
+void ParamListStandard::buildTrialMap(ParamActive* active) const {
     vector<const ParamEntry*> hitlist; // List of groups for which we have a representative
     int4 floatCount = 0;
     int4 intCount = 0;
@@ -970,9 +916,7 @@ void ParamListStandard::buildTrialMap(ParamActive* active) const
 /// each range of trials.
 /// \param active is the given set of parameter trials
 /// \param trialStart will hold the starting index for each range of trials
-void ParamListStandard::separateSections(ParamActive* active, vector<int4>& trialStart) const
-
-{
+void ParamListStandard::separateSections(ParamActive* active, vector<int4>& trialStart) const {
     int4 numtrials = active->getNumTrials();
     int4 currentTrial = 0;
     int4 nextGroup = resourceStart[1];
@@ -999,9 +943,7 @@ void ParamListStandard::separateSections(ParamActive* active, vector<int4>& tria
 /// \param active is the set of trials, which must be sorted on group
 /// \param activeTrial is the index of the trial whose groups are to be considered active
 /// \param trialStart is the index of the first trial to mark
-void ParamListStandard::markGroupNoUse(ParamActive* active, int4 activeTrial, int4 trialStart)
-
-{
+void ParamListStandard::markGroupNoUse(ParamActive* active, int4 activeTrial, int4 trialStart) {
     int4 numTrials = active->getNumTrials();
     const ParamEntry* activeEntry = active->getTrial(activeTrial).getEntry();
     for (int4 i = trialStart; i < numTrials; ++i) { // Mark entries intersecting the group set as definitely not used
@@ -1025,9 +967,7 @@ void ParamListStandard::markGroupNoUse(ParamActive* active, int4 activeTrial, in
 /// \param group is the group number
 /// \param groupStart is the index of the first trial in the group
 /// \param prefType is a preferred entry to type to use in scoring
-void ParamListStandard::markBestInactive(ParamActive* active, int4 group, int4 groupStart, type_class prefType)
-
-{
+void ParamListStandard::markBestInactive(ParamActive* active, int4 group, int4 groupStart, type_class prefType) {
     int4 numTrials = active->getNumTrials();
     int4 bestTrial = -1;
     int4 bestScore = -1;
@@ -1063,9 +1003,7 @@ void ParamListStandard::markBestInactive(ParamActive* active, int4 group, int4 g
 /// If there are more than one active trials in a single group,
 /// and if that group is an exclusion group, mark all but the first trial to \e defnouse.
 /// \param active is the set of trials
-void ParamListStandard::forceExclusionGroup(ParamActive* active)
-
-{
+void ParamListStandard::forceExclusionGroup(ParamActive* active) {
     int4 numTrials = active->getNumTrials();
     int4 curGroup = -1;
     int4 groupStart = -1;
@@ -1099,9 +1037,7 @@ void ParamListStandard::forceExclusionGroup(ParamActive* active)
 /// \param active is the set of trials, which must already be ordered
 /// \param start is the index of the first trial in the range to consider
 /// \param stop is the index (+1) of the last trial in the range to consider
-void ParamListStandard::forceNoUse(ParamActive* active, int4 start, int4 stop)
-
-{
+void ParamListStandard::forceNoUse(ParamActive* active, int4 start, int4 stop) {
     bool seendefnouse = false;
     int4 curgroup = -1;
     bool exclusion = false;
@@ -1140,9 +1076,7 @@ void ParamListStandard::forceNoUse(ParamActive* active, int4 start, int4 stop)
 /// \param start is the first index in the range of trials to consider
 /// \param stop is the last index (+1) in the range of trials to consider
 /// \param groupstart is the smallest group id in the particular section
-void ParamListStandard::forceInactiveChain(ParamActive* active, int4 maxchain, int4 start, int4 stop, int4 groupstart)
-
-{
+void ParamListStandard::forceInactiveChain(ParamActive* active, int4 maxchain, int4 start, int4 stop, int4 groupstart) {
     bool seenchain = false;
     int4 chainlength = 0;
     int4 max = -1;
@@ -1182,9 +1116,7 @@ void ParamListStandard::forceInactiveChain(ParamActive* active, int4 maxchain, i
     }
 }
 
-void ParamListStandard::calcDelay(void)
-
-{
+void ParamListStandard::calcDelay(void) {
     maxdelay = 0;
     list<ParamEntry>::const_iterator iter;
     for (iter = entry.begin(); iter != entry.end(); ++iter) {
@@ -1203,9 +1135,8 @@ void ParamListStandard::calcDelay(void)
 /// \param last is the ending offset of the memory range
 /// \param paramEntry is the ParamEntry to associate with the memory range
 /// \param position is the ordering position
-void ParamListStandard::addResolverRange(AddrSpace* spc, uintb first, uintb last, ParamEntry* paramEntry, int4 position)
-
-{
+void ParamListStandard::addResolverRange(AddrSpace* spc, uintb first, uintb last, ParamEntry* paramEntry,
+                                         int4 position) {
     int4 index = spc->getIndex();
     while (resolverMap.size() <= index) {
         resolverMap.push_back((ParamEntryResolver*)0);
@@ -1220,9 +1151,7 @@ void ParamListStandard::addResolverRange(AddrSpace* spc, uintb first, uintb last
 }
 
 /// Enter all the ParamEntry objects into an interval map (based on address space)
-void ParamListStandard::populateResolver(void)
-
-{
+void ParamListStandard::populateResolver(void) {
     list<ParamEntry>::iterator iter;
     int4 position = 0;
     for (iter = entry.begin(); iter != entry.end(); ++iter) {
@@ -1311,9 +1240,7 @@ void ParamListStandard::parseGroup(Decoder& decoder, vector<EffectRecord>& effec
     decoder.closeElement(elemId);
 }
 
-void ParamListStandard::fillinMap(ParamActive* active) const
-
-{
+void ParamListStandard::fillinMap(ParamActive* active) const {
     if (active->getNumTrials() == 0)
         return; // No trials to check
     if (entry.empty())
@@ -1342,9 +1269,7 @@ void ParamListStandard::fillinMap(ParamActive* active) const
     }
 }
 
-bool ParamListStandard::checkJoin(const Address& hiaddr, int4 hisize, const Address& loaddr, int4 losize) const
-
-{
+bool ParamListStandard::checkJoin(const Address& hiaddr, int4 hisize, const Address& loaddr, int4 losize) const {
     const ParamEntry* entryHi = findEntry(hiaddr, hisize, true);
     if (entryHi == (const ParamEntry*)0)
         return false;
@@ -1377,9 +1302,7 @@ bool ParamListStandard::checkJoin(const Address& hiaddr, int4 hisize, const Addr
     return false;
 }
 
-bool ParamListStandard::checkSplit(const Address& loc, int4 size, int4 splitpoint) const
-
-{
+bool ParamListStandard::checkSplit(const Address& loc, int4 size, int4 splitpoint) const {
     Address loc2 = loc + splitpoint;
     int4 size2 = size - splitpoint;
     const ParamEntry* entryNum = findEntry(loc, splitpoint, true);
@@ -1391,15 +1314,11 @@ bool ParamListStandard::checkSplit(const Address& loc, int4 size, int4 splitpoin
     return true;
 }
 
-bool ParamListStandard::possibleParam(const Address& loc, int4 size) const
-
-{
+bool ParamListStandard::possibleParam(const Address& loc, int4 size) const {
     return ((const ParamEntry*)0 != findEntry(loc, size, true));
 }
 
-bool ParamListStandard::possibleParamWithSlot(const Address& loc, int4 size, int4& slot, int4& slotsize) const
-
-{
+bool ParamListStandard::possibleParamWithSlot(const Address& loc, int4 size, int4& slot, int4& slotsize) const {
     const ParamEntry* entryNum = findEntry(loc, size, true);
     if (entryNum == (const ParamEntry*)0)
         return false;
@@ -1412,9 +1331,7 @@ bool ParamListStandard::possibleParamWithSlot(const Address& loc, int4 size, int
     return true;
 }
 
-bool ParamListStandard::getBiggestContainedParam(const Address& loc, int4 size, VarnodeData& res) const
-
-{
+bool ParamListStandard::getBiggestContainedParam(const Address& loc, int4 size, VarnodeData& res) const {
     int4 index = loc.getSpace()->getIndex();
     if (index >= resolverMap.size())
         return false;
@@ -1448,9 +1365,7 @@ bool ParamListStandard::getBiggestContainedParam(const Address& loc, int4 size, 
     return false;
 }
 
-bool ParamListStandard::unjustifiedContainer(const Address& loc, int4 size, VarnodeData& res) const
-
-{
+bool ParamListStandard::unjustifiedContainer(const Address& loc, int4 size, VarnodeData& res) const {
     list<ParamEntry>::const_iterator iter;
     for (iter = entry.begin(); iter != entry.end(); ++iter) {
         if ((*iter).getMinSize() > size)
@@ -1466,9 +1381,7 @@ bool ParamListStandard::unjustifiedContainer(const Address& loc, int4 size, Varn
     return false;
 }
 
-OpCode ParamListStandard::assumedExtension(const Address& addr, int4 size, VarnodeData& res) const
-
-{
+OpCode ParamListStandard::assumedExtension(const Address& addr, int4 size, VarnodeData& res) const {
     list<ParamEntry>::const_iterator iter;
     for (iter = entry.begin(); iter != entry.end(); ++iter) {
         if ((*iter).getMinSize() > size)
@@ -1480,9 +1393,7 @@ OpCode ParamListStandard::assumedExtension(const Address& addr, int4 size, Varno
     return CPUI_COPY;
 }
 
-void ParamListStandard::getRangeList(AddrSpace* spc, RangeList& res) const
-
-{
+void ParamListStandard::getRangeList(AddrSpace* spc, RangeList& res) const {
     list<ParamEntry>::const_iterator iter;
     for (iter = entry.begin(); iter != entry.end(); ++iter) {
         if ((*iter).getSpace() != spc)
@@ -1493,9 +1404,7 @@ void ParamListStandard::getRangeList(AddrSpace* spc, RangeList& res) const
     }
 }
 
-void ParamListStandard::decode(Decoder& decoder, vector<EffectRecord>& effectlist, bool normalstack)
-
-{
+void ParamListStandard::decode(Decoder& decoder, vector<EffectRecord>& effectlist, bool normalstack) {
     glb = decoder.getAddrSpaceManager();
     numgroup = 0;
     spacebase = (AddrSpace*)0;
@@ -1552,17 +1461,13 @@ void ParamListStandard::decode(Decoder& decoder, vector<EffectRecord>& effectlis
     }
 }
 
-ParamList* ParamListStandard::clone(void) const
-
-{
+ParamList* ParamListStandard::clone(void) const {
     ParamList* res = new ParamListStandard(*this);
     return res;
 }
 
 void ParamListRegisterOut::assignMap(const PrototypePieces& proto, TypeFactory& typefactory,
-                                     vector<ParameterPieces>& res) const
-
-{
+                                     vector<ParameterPieces>& res) const {
     vector<int4> status(numgroup, 0);
     res.emplace_back();
     if (proto.outtype->getMetatype() != TYPE_VOID) {
@@ -1575,16 +1480,12 @@ void ParamListRegisterOut::assignMap(const PrototypePieces& proto, TypeFactory& 
     }
 }
 
-ParamList* ParamListRegisterOut::clone(void) const
-
-{
+ParamList* ParamListRegisterOut::clone(void) const {
     ParamList* res = new ParamListRegisterOut(*this);
     return res;
 }
 
-void ParamListRegister::fillinMap(ParamActive* active) const
-
-{
+void ParamListRegister::fillinMap(ParamActive* active) const {
     if (active->getNumTrials() == 0)
         return; // No trials to check
 
@@ -1603,17 +1504,13 @@ void ParamListRegister::fillinMap(ParamActive* active) const
     active->sortTrials();
 }
 
-ParamList* ParamListRegister::clone(void) const
-
-{
+ParamList* ParamListRegister::clone(void) const {
     ParamList* res = new ParamListRegister(*this);
     return res;
 }
 
 void ParamListStandardOut::assignMap(const PrototypePieces& proto, TypeFactory& typefactory,
-                                     vector<ParameterPieces>& res) const
-
-{
+                                     vector<ParameterPieces>& res) const {
     vector<int4> status(numgroup, 0);
 
     res.emplace_back();
@@ -1655,9 +1552,7 @@ void ParamListStandardOut::assignMap(const PrototypePieces& proto, TypeFactory& 
     }
 }
 
-void ParamListStandardOut::initialize(void)
-
-{
+void ParamListStandardOut::initialize(void) {
     useFillinFallback = true;
     list<ModelRule>::const_iterator iter;
     for (iter = modelRules.begin(); iter != modelRules.end(); ++iter) {
@@ -1679,9 +1574,7 @@ void ParamListStandardOut::initialize(void)
 /// only the first ParamEntry in a storage class is allowed to match.
 /// \param active is the set of active trials
 /// \param firstOnly is \b true if only the first entry in a storage class can match
-void ParamListStandardOut::fillinMapFallback(ParamActive* active, bool firstOnly) const
-
-{
+void ParamListStandardOut::fillinMapFallback(ParamActive* active, bool firstOnly) const {
     const ParamEntry* bestentry = (const ParamEntry*)0;
     int4 bestcover = 0;
     type_class bestclass = TYPECLASS_PTR;
@@ -1763,9 +1656,7 @@ void ParamListStandardOut::fillinMapFallback(ParamActive* active, bool firstOnly
     }
 }
 
-void ParamListStandardOut::fillinMap(ParamActive* active) const
-
-{
+void ParamListStandardOut::fillinMap(ParamActive* active) const {
     if (active->getNumTrials() == 0)
         return; // No trials to check
     if (useFillinFallback) {
@@ -1808,9 +1699,7 @@ void ParamListStandardOut::fillinMap(ParamActive* active) const
     fillinMapFallback(active, true);
 }
 
-bool ParamListStandardOut::possibleParam(const Address& loc, int4 size) const
-
-{
+bool ParamListStandardOut::possibleParam(const Address& loc, int4 size) const {
     list<ParamEntry>::const_iterator iter;
     for (iter = entry.begin(); iter != entry.end(); ++iter) {
         if ((*iter).justifiedContain(loc, size) >= 0)
@@ -1819,16 +1708,12 @@ bool ParamListStandardOut::possibleParam(const Address& loc, int4 size) const
     return false;
 }
 
-void ParamListStandardOut::decode(Decoder& decoder, vector<EffectRecord>& effectlist, bool normalstack)
-
-{
+void ParamListStandardOut::decode(Decoder& decoder, vector<EffectRecord>& effectlist, bool normalstack) {
     ParamListStandard::decode(decoder, effectlist, normalstack);
     initialize();
 }
 
-ParamList* ParamListStandardOut::clone(void) const
-
-{
+ParamList* ParamListStandardOut::clone(void) const {
     ParamList* res = new ParamListStandardOut(*this);
     return res;
 }
@@ -1837,9 +1722,7 @@ ParamList* ParamListStandardOut::clone(void) const
 /// Duplicate entries are eliminated. Containing entries subsume what
 /// they contain.
 /// \param op2 is the list model to fold into \b this
-void ParamListMerged::foldIn(const ParamListStandard& op2)
-
-{
+void ParamListMerged::foldIn(const ParamListStandard& op2) {
     if (entry.empty()) {
         spacebase = op2.getSpacebase();
         entry = op2.getEntry();
@@ -1877,9 +1760,7 @@ void ParamListMerged::foldIn(const ParamListStandard& op2)
     }
 }
 
-ParamList* ParamListMerged::clone(void) const
-
-{
+ParamList* ParamListMerged::clone(void) const {
     ParamList* res = new ParamListMerged(*this);
     return res;
 }
@@ -1887,9 +1768,7 @@ ParamList* ParamListMerged::clone(void) const
 /// Create a new ParamTrial based on the first bytes of the memory range.
 /// \param sz is the number of bytes to include in the new trial
 /// \return the new trial
-ParamTrial ParamTrial::splitHi(int4 sz) const
-
-{
+ParamTrial ParamTrial::splitHi(int4 sz) const {
     ParamTrial res(addr, sz, slot);
     res.flags = flags;
     return res;
@@ -1898,9 +1777,7 @@ ParamTrial ParamTrial::splitHi(int4 sz) const
 /// Create a new ParamTrial based on the last bytes of the memory range.
 /// \param sz is the number of bytes to include in the new trial
 /// \return the new trial
-ParamTrial ParamTrial::splitLo(int4 sz) const
-
-{
+ParamTrial ParamTrial::splitLo(int4 sz) const {
     Address newaddr = addr + (size - sz);
     ParamTrial res(newaddr, sz, slot + 1);
     res.flags = flags;
@@ -1913,9 +1790,7 @@ ParamTrial ParamTrial::splitLo(int4 sz) const
 /// \param newaddr is the new address
 /// \param sz is the new size
 /// \return true if the trial can be shrunk to the new range
-bool ParamTrial::testShrink(const Address& newaddr, int4 sz) const
-
-{
+bool ParamTrial::testShrink(const Address& newaddr, int4 sz) const {
     Address testaddr;
     if (addr.isBigEndian())
         testaddr = addr + (size - sz);
@@ -1936,9 +1811,7 @@ bool ParamTrial::testShrink(const Address& newaddr, int4 sz) const
 /// Trials within the same group are sorted in address order (or its reverse)
 /// \param b is the other trial to compare with \b this
 /// \return \b true if \b this should be ordered before the other trial
-bool ParamTrial::operator<(const ParamTrial& b) const
-
-{
+bool ParamTrial::operator<(const ParamTrial& b) const {
     if (entry == (const ParamEntry*)0)
         return false;
     if (b.entry == (const ParamEntry*)0)
@@ -1965,9 +1838,7 @@ bool ParamTrial::operator<(const ParamTrial& b) const
 /// \param a trial
 /// \param b trial
 /// \return \b true if \b a should be ordered before \b b
-bool ParamTrial::fixedPositionCompare(const ParamTrial& a, const ParamTrial& b)
-
-{
+bool ParamTrial::fixedPositionCompare(const ParamTrial& a, const ParamTrial& b) {
     if (a.fixedPosition == -1 && b.fixedPosition == -1) {
         return a < b;
     }
@@ -1981,9 +1852,7 @@ bool ParamTrial::fixedPositionCompare(const ParamTrial& a, const ParamTrial& b)
 }
 
 /// \param recoversub selects whether a sub-function or the active function is being tested
-ParamActive::ParamActive(bool recoversub)
-
-{
+ParamActive::ParamActive(bool recoversub) {
     slotbase = 1;
     stackplaceholder = -1;
     numpasses = 0;
@@ -1994,9 +1863,7 @@ ParamActive::ParamActive(bool recoversub)
     joinReverse = false;
 }
 
-void ParamActive::clear(void)
-
-{
+void ParamActive::clear(void) {
     trial.clear();
     slotbase = 1;
     stackplaceholder = -1;
@@ -2008,9 +1875,7 @@ void ParamActive::clear(void)
 /// A ParamTrial object is created and a slot is assigned.
 /// \param addr is the starting address of the memory range
 /// \param sz is the number of bytes in the range
-void ParamActive::registerTrial(const Address& addr, int4 sz)
-
-{
+void ParamActive::registerTrial(const Address& addr, int4 sz) {
     trial.push_back(ParamTrial(addr, sz, slotbase));
     // It would require too much work to calculate whether a specific data location is changed
     // by a subfunction, but a fairly strong assumption is that (unless it is explicitly saved) a
@@ -2027,9 +1892,7 @@ void ParamActive::registerTrial(const Address& addr, int4 sz)
 /// \param addr is the starting address of the given range
 /// \param sz is the number of bytes in the range
 /// \return the index of the overlapping trial, or -1 if no trial overlaps
-int4 ParamActive::whichTrial(const Address& addr, int4 sz) const
-
-{
+int4 ParamActive::whichTrial(const Address& addr, int4 sz) const {
     for (int4 i = 0; i < trial.size(); ++i) {
         if (addr.overlap(0, trial[i].getAddress(), trial[i].getSize()) >= 0)
             return i;
@@ -2043,9 +1906,7 @@ int4 ParamActive::whichTrial(const Address& addr, int4 sz) const
 }
 
 /// Free up the stack placeholder slot, which may cause trial slots to get adjusted
-void ParamActive::freePlaceholderSlot(void)
-
-{
+void ParamActive::freePlaceholderSlot(void) {
     for (int4 i = 0; i < trial.size(); ++i) {
         if (trial[i].getSlot() > stackplaceholder)
             trial[i].setSlot(trial[i].getSlot() - 1);
@@ -2061,9 +1922,7 @@ void ParamActive::freePlaceholderSlot(void)
 /// Delete any trial for which isUsed() returns \b false.
 /// This is used in conjunction with setting the active Varnodes on a call, so the slot number is
 /// reordered too.
-void ParamActive::deleteUnusedTrials(void)
-
-{
+void ParamActive::deleteUnusedTrials(void) {
     vector<ParamTrial> newtrials;
     int4 slot = 1;
 
@@ -2081,9 +1940,7 @@ void ParamActive::deleteUnusedTrials(void)
 /// Split the trial into two trials, where the first piece has the given size.
 /// \param i is the index of the given trial
 /// \param sz is the given size
-void ParamActive::splitTrial(int4 i, int4 sz)
-
-{
+void ParamActive::splitTrial(int4 i, int4 sz) {
     if (stackplaceholder >= 0)
         throw LowlevelError("Cannot split parameter when the placeholder has not been recovered");
     vector<ParamTrial> newtrials;
@@ -2111,9 +1968,7 @@ void ParamActive::splitTrial(int4 i, int4 sz)
 /// \param slot is the given slot
 /// \param addr is the address of the new joined memory range
 /// \param sz is the size of the new memory range
-void ParamActive::joinTrial(int4 slot, const Address& addr, int4 sz)
-
-{
+void ParamActive::joinTrial(int4 slot, const Address& addr, int4 sz) {
     if (stackplaceholder >= 0)
         throw LowlevelError("Cannot join parameters when the placeholder has not been removed");
     vector<ParamTrial> newtrials;
@@ -2143,9 +1998,7 @@ void ParamActive::joinTrial(int4 slot, const Address& addr, int4 sz)
 
 /// This assumes the trials have been sorted. So \e used trials are first.
 /// \return the number of formally used trials
-int4 ParamActive::getNumUsed(void) const
-
-{
+int4 ParamActive::getNumUsed(void) const {
     int4 count;
     for (count = 0; count < trial.size(); ++count) {
         if (!trial[count].isUsed())
@@ -2170,9 +2023,7 @@ FspecSpace::FspecSpace(AddrSpaceManager* m, const Translate* t, int4 ind)
         setFlags(big_endian);
 }
 
-void FspecSpace::encodeAttributes(Encoder& encoder, uintb offset) const
-
-{
+void FspecSpace::encodeAttributes(Encoder& encoder, uintb offset) const {
     FuncCallSpecs* fc = (FuncCallSpecs*)(uintp)offset;
 
     if (fc->getEntryAddress().isInvalid())
@@ -2184,9 +2035,7 @@ void FspecSpace::encodeAttributes(Encoder& encoder, uintb offset) const
     }
 }
 
-void FspecSpace::encodeAttributes(Encoder& encoder, uintb offset, int4 size) const
-
-{
+void FspecSpace::encodeAttributes(Encoder& encoder, uintb offset, int4 size) const {
     FuncCallSpecs* fc = (FuncCallSpecs*)(uintp)offset;
 
     if (fc->getEntryAddress().isInvalid())
@@ -2199,9 +2048,7 @@ void FspecSpace::encodeAttributes(Encoder& encoder, uintb offset, int4 size) con
     }
 }
 
-void FspecSpace::printRaw(ostream& s, uintb offset) const
-
-{
+void FspecSpace::printRaw(ostream& s, uintb offset) const {
     FuncCallSpecs* fc = (FuncCallSpecs*)(uintp)offset;
 
     if (fc->getName().size() != 0)
@@ -2212,18 +2059,14 @@ void FspecSpace::printRaw(ostream& s, uintb offset) const
     }
 }
 
-void FspecSpace::decode(Decoder& decoder)
-
-{
+void FspecSpace::decode(Decoder& decoder) {
     throw LowlevelError("Should never decode fspec space from stream");
 }
 
 /// Swap any data-type and flags, but leave the storage address intact.
 /// This assumes the two parameters are the same size.
 /// \param op is the other parameter to swap with \b this.
-void ParameterPieces::swapMarkup(ParameterPieces& op)
-
-{
+void ParameterPieces::swapMarkup(ParameterPieces& op) {
     uint4 tmpFlags = flags;
     Datatype* tmpType = type;
     flags = op.flags;
@@ -2237,9 +2080,7 @@ void ParameterPieces::swapMarkup(ParameterPieces& op)
 /// \param pieces is the given list of Varnodes
 /// \param mostToLeast is \b true if the list is ordered \e most significant to \e least
 /// \param glb is the Architecture
-void ParameterPieces::assignAddressFromPieces(vector<VarnodeData>& pieces, bool mostToLeast, Architecture* glb)
-
-{
+void ParameterPieces::assignAddressFromPieces(vector<VarnodeData>& pieces, bool mostToLeast, Architecture* glb) {
     if (!mostToLeast && pieces.size() > 1) {
         vector<VarnodeData> reverse;
         for (int4 i = pieces.size() - 1; i >= 0; --i)
@@ -2258,9 +2099,7 @@ void ParameterPieces::assignAddressFromPieces(vector<VarnodeData>& pieces, bool 
 /// The type is set to \e unknown_effect
 /// \param addr is the start of the memory range
 /// \param size is the number of bytes in the memory range
-EffectRecord::EffectRecord(const Address& addr, int4 size)
-
-{
+EffectRecord::EffectRecord(const Address& addr, int4 size) {
     range.space = addr.getSpace();
     range.offset = addr.getOffset();
     range.size = size;
@@ -2269,9 +2108,7 @@ EffectRecord::EffectRecord(const Address& addr, int4 size)
 
 /// \param entry is a model of the parameter storage
 /// \param t is the effect type
-EffectRecord::EffectRecord(const ParamEntry& entry, uint4 t)
-
-{
+EffectRecord::EffectRecord(const ParamEntry& entry, uint4 t) {
     range.space = entry.getSpace();
     range.offset = entry.getBase();
     range.size = entry.getSize();
@@ -2280,18 +2117,14 @@ EffectRecord::EffectRecord(const ParamEntry& entry, uint4 t)
 
 /// \param data is the memory range affected
 /// \param t is the effect type
-EffectRecord::EffectRecord(const VarnodeData& data, uint4 t)
-
-{
+EffectRecord::EffectRecord(const VarnodeData& data, uint4 t) {
     range = data;
     type = t;
 }
 
 /// Encode just an \<addr> element.  The effect type is indicated by the parent element.
 /// \param encoder is the stream encoder
-void EffectRecord::encode(Encoder& encoder) const
-
-{
+void EffectRecord::encode(Encoder& encoder) const {
     Address addr(range.space, range.offset);
     if ((type == unaffected) || (type == killedbycall) || (type == return_address))
         addr.encode(encoder, range.size);
@@ -2302,16 +2135,12 @@ void EffectRecord::encode(Encoder& encoder) const
 /// Parse an \<addr> element to get the memory range. The effect type is inherited from the parent.
 /// \param grouptype is the effect inherited from the parent
 /// \param decoder is the stream decoder
-void EffectRecord::decode(uint4 grouptype, Decoder& decoder)
-
-{
+void EffectRecord::decode(uint4 grouptype, Decoder& decoder) {
     type = grouptype;
     range.decode(decoder);
 }
 
-void ProtoModel::defaultLocalRange(void)
-
-{
+void ProtoModel::defaultLocalRange(void) {
     AddrSpace* spc = glb->getStackSpace();
     uintb first, last;
 
@@ -2332,9 +2161,7 @@ void ProtoModel::defaultLocalRange(void)
     }
 }
 
-void ProtoModel::defaultParamRange(void)
-
-{
+void ProtoModel::defaultParamRange(void) {
     AddrSpace* spc = glb->getStackSpace();
     uintb first, last;
 
@@ -2357,9 +2184,7 @@ void ProtoModel::defaultParamRange(void)
 
 /// Generate derived ParamList objects based on a given strategy
 /// \param strategy is the resource \e strategy: currently "standard" or "register"
-void ProtoModel::buildParamList(const string& strategy)
-
-{
+void ProtoModel::buildParamList(const string& strategy) {
     if ((strategy == "") || (strategy == "standard")) {
         input = new ParamListStandard();
         output = new ParamListStandardOut();
@@ -2371,9 +2196,7 @@ void ProtoModel::buildParamList(const string& strategy)
 }
 
 /// \param g is the Architecture that will own the new prototype model
-ProtoModel::ProtoModel(Architecture* g)
-
-{
+ProtoModel::ProtoModel(Architecture* g) {
     glb = g;
     input = (ParamList*)0;
     output = (ParamList*)0;
@@ -2392,9 +2215,7 @@ ProtoModel::ProtoModel(Architecture* g)
 /// Everything is copied from the given prototype model except the name
 /// \param nm is the new name for \b this copy
 /// \param op2 is the prototype model to copy
-ProtoModel::ProtoModel(const string& nm, const ProtoModel& op2)
-
-{
+ProtoModel::ProtoModel(const string& nm, const ProtoModel& op2) {
     glb = op2.glb;
     name = nm;
     isPrinted = true; // Don't inherit. Always print unless setPrintInDecl called explicitly
@@ -2424,9 +2245,7 @@ ProtoModel::ProtoModel(const string& nm, const ProtoModel& op2)
     compatModel = &op2;
 }
 
-ProtoModel::~ProtoModel(void)
-
-{
+ProtoModel::~ProtoModel(void) {
     if (input != (ParamList*)0)
         delete input;
     if (output != (ParamList*)0)
@@ -2438,9 +2257,7 @@ ProtoModel::~ProtoModel(void)
 /// hasThis boolean property.
 /// \param op2 is the other ProtoModel to compare with \b this
 /// \return \b true if the two models are compatible
-bool ProtoModel::isCompatible(const ProtoModel* op2) const
-
-{
+bool ProtoModel::isCompatible(const ProtoModel* op2) const {
     if (this == op2 || compatModel == op2 || op2->compatModel == this)
         return true;
     return false;
@@ -2462,9 +2279,7 @@ bool ProtoModel::isCompatible(const ProtoModel* op2) const
 /// \param res will hold the storage locations for each parameter
 /// \param ignoreOutputError is \b true if problems assigning the output parameter are ignored
 void ProtoModel::assignParameterStorage(const PrototypePieces& proto, vector<ParameterPieces>& res,
-                                        bool ignoreOutputError)
-
-{
+                                        bool ignoreOutputError) {
     if (ignoreOutputError) {
         try {
             output->assignMap(proto, *glb->types, res);
@@ -2502,9 +2317,7 @@ void ProtoModel::assignParameterStorage(const PrototypePieces& proto, vector<Par
 /// \param addr is the starting address of the given memory range
 /// \param size is the number of bytes in the memory range
 /// \return the EffectRecord type
-uint4 ProtoModel::lookupEffect(const vector<EffectRecord>& efflist, const Address& addr, int4 size)
-
-{
+uint4 ProtoModel::lookupEffect(const vector<EffectRecord>& efflist, const Address& addr, int4 size) {
     // Unique is always local to function
     if (addr.getSpace()->getType() == IPTR_INTERNAL)
         return EffectRecord::unaffected;
@@ -2572,17 +2385,13 @@ int4 ProtoModel::lookupRecord(const vector<EffectRecord>& efflist, int4 listSize
 /// \param addr is the starting address of the given memory range
 /// \param size is the number of bytes in the given range
 /// \return the EffectRecord type
-uint4 ProtoModel::hasEffect(const Address& addr, int4 size) const
-
-{
+uint4 ProtoModel::hasEffect(const Address& addr, int4 size) const {
     return lookupEffect(effectlist, addr, size);
 }
 
 /// Parse details about \b this model from a \<prototype> element
 /// \param decoder is the stream decoder
-void ProtoModel::decode(Decoder& decoder)
-
-{
+void ProtoModel::decode(Decoder& decoder) {
     bool sawlocalrange = false;
     bool sawparamrange = false;
     bool sawretaddr = false;
@@ -2723,9 +2532,7 @@ void ProtoModel::decode(Decoder& decoder)
 /// \param isinput is set to \b true to compute scores against the input part of the model
 /// \param mod is the prototype model to score against
 /// \param numparam is the presumed number of trials that will constitute the score
-ScoreProtoModel::ScoreProtoModel(bool isinput, const ProtoModel* mod, int4 numparam)
-
-{
+ScoreProtoModel::ScoreProtoModel(bool isinput, const ProtoModel* mod, int4 numparam) {
     isinputscore = isinput;
     model = mod;
     entry.reserve(numparam);
@@ -2735,9 +2542,7 @@ ScoreProtoModel::ScoreProtoModel(bool isinput, const ProtoModel* mod, int4 numpa
 
 /// \param addr is the starting address of the trial
 /// \param sz is the number of bytes in the trial
-void ScoreProtoModel::addParameter(const Address& addr, int4 sz)
-
-{
+void ScoreProtoModel::addParameter(const Address& addr, int4 sz) {
     int4 orig = entry.size();
     int4 slot, slotsize;
     bool isparam;
@@ -2755,9 +2560,7 @@ void ScoreProtoModel::addParameter(const Address& addr, int4 sz)
     }
 }
 
-void ScoreProtoModel::doScore(void)
-
-{
+void ScoreProtoModel::doScore(void) {
     sort(entry.begin(), entry.end()); // Sort our entries via slot
 
     int4 nextfree = 0; // Next slot we expect to see
@@ -2795,9 +2598,7 @@ void ScoreProtoModel::doScore(void)
 /// The EffectRecord lists are intersected. Anything in \b this that is not also in the
 /// given EffectRecord list is removed.
 /// \param efflist is the given EffectRecord list
-void ProtoModelMerged::intersectEffects(const vector<EffectRecord>& efflist)
-
-{
+void ProtoModelMerged::intersectEffects(const vector<EffectRecord>& efflist) {
     vector<EffectRecord> newlist;
 
     int4 i = 0;
@@ -2824,9 +2625,7 @@ void ProtoModelMerged::intersectEffects(const vector<EffectRecord>& efflist)
 /// placed in the first container, replacing the original contents.  The containers must already be sorted.
 /// \param regList1 is the first container
 /// \param regList2 is the second container
-void ProtoModelMerged::intersectRegisters(vector<VarnodeData>& regList1, const vector<VarnodeData>& regList2)
-
-{
+void ProtoModelMerged::intersectRegisters(vector<VarnodeData>& regList1, const vector<VarnodeData>& regList2) {
     vector<VarnodeData> newlist;
 
     int4 i = 0;
@@ -2849,9 +2648,7 @@ void ProtoModelMerged::intersectRegisters(vector<VarnodeData>& regList1, const v
 }
 
 /// \param model is the new prototype model to add to the merge
-void ProtoModelMerged::foldIn(ProtoModel* model)
-
-{
+void ProtoModelMerged::foldIn(ProtoModel* model) {
     if (model->glb != glb)
         throw LowlevelError("Mismatched architecture");
     if ((model->input->getType() != ParamList::p_standard) && (model->input->getType() != ParamList::p_register))
@@ -2891,9 +2688,7 @@ void ProtoModelMerged::foldIn(ProtoModel* model)
 /// score the different prototype models.
 /// \param active is the set of parameter trials
 /// \return the prototype model that scores the best
-ProtoModel* ProtoModelMerged::selectModel(ParamActive* active) const
-
-{
+ProtoModel* ProtoModelMerged::selectModel(ParamActive* active) const {
     int4 bestscore = 500;
     int4 bestindex = -1;
     for (int4 i = 0; i < modellist.size(); ++i) {
@@ -2918,9 +2713,7 @@ ProtoModel* ProtoModelMerged::selectModel(ParamActive* active) const
     throw LowlevelError("No model matches : missing default");
 }
 
-void ProtoModelMerged::decode(Decoder& decoder)
-
-{
+void ProtoModelMerged::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_RESOLVEPROTOTYPE);
     name = decoder.readString(ATTRIB_NAME);
     for (;;) { // A tag for each merged prototype
@@ -2939,9 +2732,7 @@ void ProtoModelMerged::decode(Decoder& decoder)
     ((ParamListMerged*)input)->finalize();
 }
 
-void ParameterBasic::setTypeLock(bool val)
-
-{
+void ParameterBasic::setTypeLock(bool val) {
     if (val) {
         flags |= ParameterPieces::typelock;
         if (type->getMetatype() == TYPE_UNKNOWN) // Check if we are locking TYPE_UNKNOWN
@@ -2950,27 +2741,21 @@ void ParameterBasic::setTypeLock(bool val)
         flags &= ~((uint4)(ParameterPieces::typelock | ParameterPieces::sizelock));
 }
 
-void ParameterBasic::setNameLock(bool val)
-
-{
+void ParameterBasic::setNameLock(bool val) {
     if (val)
         flags |= ParameterPieces::namelock;
     else
         flags &= ~((uint4)ParameterPieces::namelock);
 }
 
-void ParameterBasic::setThisPointer(bool val)
-
-{
+void ParameterBasic::setThisPointer(bool val) {
     if (val)
         flags |= ParameterPieces::isthis;
     else
         flags &= ~((uint4)ParameterPieces::isthis);
 }
 
-void ParameterBasic::overrideSizeLockType(Datatype* ct)
-
-{
+void ParameterBasic::overrideSizeLockType(Datatype* ct) {
     if (type->getSize() == ct->getSize()) {
         if (!isSizeTypeLocked())
             throw LowlevelError("Overriding parameter that is not size locked");
@@ -2980,94 +2765,58 @@ void ParameterBasic::overrideSizeLockType(Datatype* ct)
     throw LowlevelError("Overriding parameter with different type size");
 }
 
-void ParameterBasic::resetSizeLockType(TypeFactory* factory)
-
-{
+void ParameterBasic::resetSizeLockType(TypeFactory* factory) {
     if (type->getMetatype() == TYPE_UNKNOWN)
         return; // Nothing to do
     int4 size = type->getSize();
     type = factory->getBase(size, TYPE_UNKNOWN);
 }
 
-ProtoParameter* ParameterBasic::clone(void) const
-
-{
+ProtoParameter* ParameterBasic::clone(void) const {
     ParameterBasic* res = new ParameterBasic(name, addr, type, flags);
     return res;
 }
 
-const string& ParameterSymbol::getName(void) const
-
-{
+const string& ParameterSymbol::getName(void) const {
     return sym->getName();
 }
 
-Datatype* ParameterSymbol::getType(void) const
-
-{
+Datatype* ParameterSymbol::getType(void) const {
     return sym->getType();
 }
 
-Address ParameterSymbol::getAddress(void) const
-
-{
+Address ParameterSymbol::getAddress(void) const {
     SymbolEntry* entry = sym->getFirstWholeMap();
     if (entry->isDynamic())
         return Address();
     return ((MapEntry*)entry)->getAddr();
 }
 
-int4 ParameterSymbol::getSize(void) const
-
-{
+int4 ParameterSymbol::getSize(void) const {
     return sym->getFirstWholeMap()->getSize();
 }
 
-bool ParameterSymbol::isTypeLocked(void) const
-
-{
+bool ParameterSymbol::isTypeLocked(void) const {
     return sym->isTypeLocked();
 }
 
-bool ParameterSymbol::isNameLocked(void) const
-
-{
+bool ParameterSymbol::isNameLocked(void) const {
     return sym->isNameLocked();
 }
 
-bool ParameterSymbol::isSizeTypeLocked(void) const
-
-{
+bool ParameterSymbol::isSizeTypeLocked(void) const {
     return sym->isSizeTypeLocked();
 }
 
-bool ParameterSymbol::isThisPointer(void) const
-
-{
+bool ParameterSymbol::isThisPointer(void) const {
     return sym->isThisPointer();
 }
 
-bool ParameterSymbol::isIndirectStorage(void) const
-
-{
+bool ParameterSymbol::isIndirectStorage(void) const {
     return sym->isIndirectStorage();
 }
 
-bool ParameterSymbol::isHiddenReturn(void) const
-
-{
-    return sym->isHiddenReturn();
-}
-
-bool ParameterSymbol::isNameUndefined(void) const
-
-{
-    return sym->isNameUndefined();
-}
-
-void ParameterSymbol::setTypeLock(bool val)
-
-{
+void ParameterSymbol::setTypeLock(bool val) {
     Scope* scope = sym->getScope();
     uint4 attrs = Varnode::typelock;
     if (!sym->isNameUndefined())
@@ -3078,9 +2827,7 @@ void ParameterSymbol::setTypeLock(bool val)
         scope->clearAttribute(sym, attrs);
 }
 
-void ParameterSymbol::setNameLock(bool val)
-
-{
+void ParameterSymbol::setNameLock(bool val) {
     Scope* scope = sym->getScope();
     if (val)
         scope->setAttribute(sym, Varnode::namelock);
@@ -3088,42 +2835,30 @@ void ParameterSymbol::setNameLock(bool val)
         scope->clearAttribute(sym, Varnode::namelock);
 }
 
-void ParameterSymbol::setThisPointer(bool val)
-
-{
+void ParameterSymbol::setThisPointer(bool val) {
     Scope* scope = sym->getScope();
     scope->setThisPointer(sym, val);
 }
 
-void ParameterSymbol::overrideSizeLockType(Datatype* ct)
-
-{
+void ParameterSymbol::overrideSizeLockType(Datatype* ct) {
     sym->getScope()->overrideSizeLockType(sym, ct);
 }
 
-void ParameterSymbol::resetSizeLockType(TypeFactory* factory)
-
-{
+void ParameterSymbol::resetSizeLockType(TypeFactory* factory) {
     sym->getScope()->resetSizeLockType(sym);
 }
 
-ProtoParameter* ParameterSymbol::clone(void) const
-
-{
+ProtoParameter* ParameterSymbol::clone(void) const {
     throw LowlevelError("Should not be cloning ParameterSymbol");
 }
 
-Symbol* ParameterSymbol::getSymbol(void) const
-
-{
+Symbol* ParameterSymbol::getSymbol(void) const {
     return sym;
 }
 
 /// \param sc is the function Scope that will back \b this store
 /// \param usepoint is the starting address of the function (-1)
-ProtoStoreSymbol::ProtoStoreSymbol(Scope* sc, const Address& usepoint)
-
-{
+ProtoStoreSymbol::ProtoStoreSymbol(Scope* sc, const Address& usepoint) {
     scope = sc;
     restricted_usepoint = usepoint;
     outparam = (ProtoParameter*)0;
@@ -3133,9 +2868,7 @@ ProtoStoreSymbol::ProtoStoreSymbol(Scope* sc, const Address& usepoint)
     ProtoStoreSymbol::setOutput(pieces);
 }
 
-ProtoStoreSymbol::~ProtoStoreSymbol(void)
-
-{
+ProtoStoreSymbol::~ProtoStoreSymbol(void) {
     for (int4 i = 0; i < inparam.size(); ++i) {
         ProtoParameter* param = inparam[i];
         if (param != (ProtoParameter*)0)
@@ -3150,9 +2883,7 @@ ProtoStoreSymbol::~ProtoStoreSymbol(void)
 /// allocate an (uninitialized) parameter.
 /// \param i is the specified input slot
 /// \return the corresponding parameter
-ParameterSymbol* ProtoStoreSymbol::getSymbolBacked(int4 i)
-
-{
+ParameterSymbol* ProtoStoreSymbol::getSymbolBacked(int4 i) {
     while (inparam.size() <= i)
         inparam.push_back((ProtoParameter*)0);
     ParameterSymbol* res = dynamic_cast<ParameterSymbol*>(inparam[i]);
@@ -3165,9 +2896,7 @@ ParameterSymbol* ProtoStoreSymbol::getSymbolBacked(int4 i)
     return res;
 }
 
-ProtoParameter* ProtoStoreSymbol::setInput(int4 i, const string& nm, const ParameterPieces& pieces)
-
-{
+ProtoParameter* ProtoStoreSymbol::setInput(int4 i, const string& nm, const ParameterPieces& pieces) {
     ParameterSymbol* res = getSymbolBacked(i);
     res->sym = scope->getCategorySymbol(Symbol::function_parameter, i);
     Address usepoint;
@@ -3233,9 +2962,7 @@ ProtoParameter* ProtoStoreSymbol::setInput(int4 i, const string& nm, const Param
     return res;
 }
 
-void ProtoStoreSymbol::clearInput(int4 i)
-
-{
+void ProtoStoreSymbol::clearInput(int4 i) {
     Symbol* sym = scope->getCategorySymbol(Symbol::function_parameter, i);
     if (sym != (Symbol*)0) {
         scope->setCategory(sym, Symbol::no_category, 0); // Remove it from category list
@@ -3250,21 +2977,15 @@ void ProtoStoreSymbol::clearInput(int4 i)
     }
 }
 
-void ProtoStoreSymbol::clearAllInputs(void)
-
-{
+void ProtoStoreSymbol::clearAllInputs(void) {
     scope->clearCategory(0);
 }
 
-int4 ProtoStoreSymbol::getNumInputs(void) const
-
-{
+int4 ProtoStoreSymbol::getNumInputs(void) const {
     return scope->getCategorySize(Symbol::function_parameter);
 }
 
-ProtoParameter* ProtoStoreSymbol::getInput(int4 i)
-
-{
+ProtoParameter* ProtoStoreSymbol::getInput(int4 i) {
     Symbol* sym = scope->getCategorySymbol(Symbol::function_parameter, i);
     if (sym == (Symbol*)0)
         return (ProtoParameter*)0;
@@ -3273,33 +2994,25 @@ ProtoParameter* ProtoStoreSymbol::getInput(int4 i)
     return res;
 }
 
-ProtoParameter* ProtoStoreSymbol::setOutput(const ParameterPieces& piece)
-
-{
+ProtoParameter* ProtoStoreSymbol::setOutput(const ParameterPieces& piece) {
     if (outparam != (ProtoParameter*)0)
         delete outparam;
     outparam = new ParameterBasic("", piece.addr, piece.type, piece.flags);
     return outparam;
 }
 
-void ProtoStoreSymbol::clearOutput(void)
-
-{
+void ProtoStoreSymbol::clearOutput(void) {
     ParameterPieces pieces;
     pieces.type = scope->getArch()->types->getTypeVoid();
     pieces.flags = 0;
     setOutput(pieces);
 }
 
-ProtoParameter* ProtoStoreSymbol::getOutput(void)
-
-{
+ProtoParameter* ProtoStoreSymbol::getOutput(void) {
     return outparam;
 }
 
-ProtoStore* ProtoStoreSymbol::clone(void) const
-
-{
+ProtoStore* ProtoStoreSymbol::clone(void) const {
     ProtoStoreSymbol* res;
     res = new ProtoStoreSymbol(scope, restricted_usepoint);
     delete res->outparam;
@@ -3316,16 +3029,12 @@ void ProtoStoreSymbol::encode(Encoder& encoder) const
   // as the symboltable will be stored separately
 }
 
-void ProtoStoreSymbol::decode(Decoder& decoder, ProtoModel* model)
-
-{
+void ProtoStoreSymbol::decode(Decoder& decoder, ProtoModel* model) {
     throw LowlevelError("Do not decode symbol-backed prototype through this interface");
 }
 
 /// \param vt is the \b void data-type used for an unspecified return value
-ProtoStoreInternal::ProtoStoreInternal(Datatype* vt)
-
-{
+ProtoStoreInternal::ProtoStoreInternal(Datatype* vt) {
     voidtype = vt;
     outparam = (ProtoParameter*)0;
     ParameterPieces pieces;
@@ -3334,9 +3043,7 @@ ProtoStoreInternal::ProtoStoreInternal(Datatype* vt)
     ProtoStoreInternal::setOutput(pieces);
 }
 
-ProtoStoreInternal::~ProtoStoreInternal(void)
-
-{
+ProtoStoreInternal::~ProtoStoreInternal(void) {
     if (outparam != (ProtoParameter*)0)
         delete outparam;
     for (int4 i = 0; i < inparam.size(); ++i) {
@@ -3346,9 +3053,7 @@ ProtoStoreInternal::~ProtoStoreInternal(void)
     }
 }
 
-ProtoParameter* ProtoStoreInternal::setInput(int4 i, const string& nm, const ParameterPieces& pieces)
-
-{
+ProtoParameter* ProtoStoreInternal::setInput(int4 i, const string& nm, const ParameterPieces& pieces) {
     while (inparam.size() <= i)
         inparam.push_back((ProtoParameter*)0);
     if (inparam[i] != (ProtoParameter*)0)
@@ -3357,9 +3062,7 @@ ProtoParameter* ProtoStoreInternal::setInput(int4 i, const string& nm, const Par
     return inparam[i];
 }
 
-void ProtoStoreInternal::clearInput(int4 i)
-
-{
+void ProtoStoreInternal::clearInput(int4 i) {
     int4 sz = inparam.size();
     if (i >= sz)
         return;
@@ -3374,9 +3077,7 @@ void ProtoStoreInternal::clearInput(int4 i)
         inparam.pop_back();
 }
 
-void ProtoStoreInternal::clearAllInputs(void)
-
-{
+void ProtoStoreInternal::clearAllInputs(void) {
     for (int4 i = 0; i < inparam.size(); ++i) {
         if (inparam[i] != (ProtoParameter*)0)
             delete inparam[i];
@@ -3384,46 +3085,34 @@ void ProtoStoreInternal::clearAllInputs(void)
     inparam.clear();
 }
 
-int4 ProtoStoreInternal::getNumInputs(void) const
-
-{
+int4 ProtoStoreInternal::getNumInputs(void) const {
     return inparam.size();
 }
 
-ProtoParameter* ProtoStoreInternal::getInput(int4 i)
-
-{
+ProtoParameter* ProtoStoreInternal::getInput(int4 i) {
     if (i >= inparam.size())
         return (ProtoParameter*)0;
     return inparam[i];
 }
 
-ProtoParameter* ProtoStoreInternal::setOutput(const ParameterPieces& piece)
-
-{
+ProtoParameter* ProtoStoreInternal::setOutput(const ParameterPieces& piece) {
     if (outparam != (ProtoParameter*)0)
         delete outparam;
     outparam = new ParameterBasic("", piece.addr, piece.type, piece.flags);
     return outparam;
 }
 
-void ProtoStoreInternal::clearOutput(void)
-
-{
+void ProtoStoreInternal::clearOutput(void) {
     if (outparam != (ProtoParameter*)0)
         delete outparam;
     outparam = new ParameterBasic(voidtype);
 }
 
-ProtoParameter* ProtoStoreInternal::getOutput(void)
-
-{
+ProtoParameter* ProtoStoreInternal::getOutput(void) {
     return outparam;
 }
 
-ProtoStore* ProtoStoreInternal::clone(void) const
-
-{
+ProtoStore* ProtoStoreInternal::clone(void) const {
     ProtoStoreInternal* res = new ProtoStoreInternal(voidtype);
     delete res->outparam;
     if (outparam != (ProtoParameter*)0)
@@ -3439,9 +3128,7 @@ ProtoStore* ProtoStoreInternal::clone(void) const
     return res;
 }
 
-void ProtoStoreInternal::encode(Encoder& encoder) const
-
-{
+void ProtoStoreInternal::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_INTERNALLIST);
     if (outparam != (ProtoParameter*)0) {
         encoder.openElement(ELEM_RETPARAM);
@@ -3481,9 +3168,7 @@ void ProtoStoreInternal::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_INTERNALLIST);
 }
 
-void ProtoStoreInternal::decode(Decoder& decoder, ProtoModel* model)
-
-{
+void ProtoStoreInternal::decode(Decoder& decoder, ProtoModel* model) {
     Architecture* glb = model->getArch();
     vector<ParameterPieces> pieces;
     PrototypePieces proto;
@@ -3587,9 +3272,7 @@ void ProtoStoreInternal::decode(Decoder& decoder, ProtoModel* model)
 /// This is called after a new prototype is established (via decode or updateAllTypes)
 /// It makes sure that if the ProtoModel calls for a "this" parameter, then the appropriate parameter
 /// is explicitly marked as the "this".
-void FuncProto::updateThisPointer(void)
-
-{
+void FuncProto::updateThisPointer(void) {
     if (!model->hasThisPointer())
         return;
     int4 numInputs = store->getNumInputs();
@@ -3607,9 +3290,7 @@ void FuncProto::updateThisPointer(void)
 /// If the \e effectlist for \b this is non-empty, it contains the complete set of
 /// EffectRecords.  Save just those that override the underlying list from ProtoModel
 /// \param encoder is the stream encoder
-void FuncProto::encodeEffect(Encoder& encoder) const
-
-{
+void FuncProto::encodeEffect(Encoder& encoder) const {
     if (effectlist.empty())
         return;
     vector<const EffectRecord*> unaffectedList;
@@ -3651,9 +3332,7 @@ void FuncProto::encodeEffect(Encoder& encoder) const
 /// If the \b likelytrash list is not empty it overrides the underlying ProtoModel's list.
 /// Encode any VarnodeData that does not appear in the ProtoModel to the stream.
 /// \param encoder is the stream encoder
-void FuncProto::encodeLikelyTrash(Encoder& encoder) const
-
-{
+void FuncProto::encodeLikelyTrash(Encoder& encoder) const {
     if (likelytrash.empty())
         return;
     vector<VarnodeData>::const_iterator iter1, iter2;
@@ -3674,9 +3353,7 @@ void FuncProto::encodeLikelyTrash(Encoder& encoder) const
 /// EffectRecords read into \e effectlist by decode() override the list from ProtoModel.
 /// If this list is not empty, set up \e effectlist as a complete override containing
 /// all EffectRecords from ProtoModel plus all the overrides.
-void FuncProto::decodeEffect(void)
-
-{
+void FuncProto::decodeEffect(void) {
     if (effectlist.empty())
         return;
     vector<EffectRecord> tmpList;
@@ -3706,9 +3383,7 @@ void FuncProto::decodeEffect(void)
 /// VarnodeData read into \e likelytrash by decode() are additional registers over
 /// what is already in ProtoModel.  Make \e likelytrash in \b this a complete list by
 /// merging in everything from ProtoModel.
-void FuncProto::decodeLikelyTrash(void)
-
-{
+void FuncProto::decodeLikelyTrash(void) {
     if (likelytrash.empty())
         return;
     vector<VarnodeData> tmpList;
@@ -3729,9 +3404,7 @@ void FuncProto::decodeLikelyTrash(void)
 /// The new parameters have a data-type of undefined4. If they were
 /// originally locked, the existing parameters are preserved.
 /// \param paramshift is the number of parameters to add (must be >0)
-void FuncProto::paramShift(int4 paramshift)
-
-{
+void FuncProto::paramShift(int4 paramshift) {
     if ((model == (ProtoModel*)0) || (store == (ProtoStore*)0))
         throw LowlevelError("Cannot parameter shift without a model");
 
@@ -3789,9 +3462,7 @@ void FuncProto::paramShift(int4 paramshift)
 /// The given parameter trials are used to pick from among the merged ProtoModels and
 /// \b this prototype is changed (specialized) to the pick
 /// \param active is the set of parameter trials to evaluate with
-void FuncProto::resolveModel(ParamActive* active)
-
-{
+void FuncProto::resolveModel(ParamActive* active) {
     if (model == (ProtoModel*)0)
         return;
     if (!model->isMerged())
@@ -3802,9 +3473,7 @@ void FuncProto::resolveModel(ParamActive* active)
     // we don't need to remark the trials, as this is accomplished by the ParamList::fillinMap method
 }
 
-FuncProto::FuncProto(void)
-
-{
+FuncProto::FuncProto(void) {
     model = (ProtoModel*)0;
     store = (ProtoStore*)0;
     flags = 0;
@@ -3813,9 +3482,7 @@ FuncProto::FuncProto(void)
 }
 
 /// \param op2 is the other function prototype to copy into \b this
-void FuncProto::copy(const FuncProto& op2)
-
-{
+void FuncProto::copy(const FuncProto& op2) {
     model = op2.model;
     extrapop = op2.extrapop;
     flags = op2.flags;
@@ -3830,9 +3497,7 @@ void FuncProto::copy(const FuncProto& op2)
     injectid = op2.injectid;
 }
 
-void FuncProto::copyFlowEffects(const FuncProto& op2)
-
-{
+void FuncProto::copyFlowEffects(const FuncProto& op2) {
     flags &= ~((uint4)(is_inline | no_return));
     flags |= op2.flags & (is_inline | no_return);
     injectid = op2.injectid;
@@ -3842,9 +3507,7 @@ void FuncProto::copyFlowEffects(const FuncProto& op2)
 /// Some basic properties are inherited from the model, otherwise parameters
 /// are unchanged.
 /// \param m is the new prototype model to set
-void FuncProto::setModel(ProtoModel* m)
-
-{
+void FuncProto::setModel(ProtoModel* m) {
     if (m != (ProtoModel*)0) {
         int4 expop = m->getExtraPop();
         // If a model previously existed don't overwrite extrapop with unknown
@@ -3866,9 +3529,7 @@ void FuncProto::setModel(ProtoModel* m)
 /// The full function prototype is (re)set from a model, names, and data-types
 /// The new input and output parameters are both assumed to be locked.
 /// \param pieces is the raw collection of names and data-types
-void FuncProto::setPieces(const PrototypePieces& pieces)
-
-{
+void FuncProto::setPieces(const PrototypePieces& pieces) {
     try {
         if (pieces.model != (ProtoModel*)0)
             setModel(pieces.model);
@@ -3887,9 +3548,7 @@ void FuncProto::setPieces(const PrototypePieces& pieces)
 /// external program database. The normal model assignment path is skipped so
 /// architectures with a provider-defined ABI do not report false parameter
 /// placement errors when their model is intentionally minimal.
-void FuncProto::setCustomPieces(const PrototypePieces& pieces, const vector<ParameterPieces>& storage)
-
-{
+void FuncProto::setCustomPieces(const PrototypePieces& pieces, const vector<ParameterPieces>& storage) {
     if (storage.empty() || store == (ProtoStore*)0)
         throw LowlevelError("Provider prototype has no storage entries");
     if (pieces.model != (ProtoModel*)0)
@@ -3912,9 +3571,7 @@ void FuncProto::setCustomPieces(const PrototypePieces& pieces, const vector<Para
 /// Copy out the raw pieces of \b this prototype as stand-alone objects,
 /// includings model, names, and data-types
 /// \param pieces will hold the raw pieces
-void FuncProto::getPieces(PrototypePieces& pieces) const
-
-{
+void FuncProto::getPieces(PrototypePieces& pieces) const {
     pieces.model = model;
     if (store == (ProtoStore*)0)
         return;
@@ -3935,9 +3592,7 @@ void FuncProto::getPieces(PrototypePieces& pieces) const
 /// This should only be called during initialization of \b this prototype.
 /// \param s is the Scope to set
 /// \param startpoint is a usepoint to associate with the parameters
-void FuncProto::setScope(Scope* s, const Address& startpoint)
-
-{
+void FuncProto::setScope(Scope* s, const Address& startpoint) {
     store = new ProtoStoreSymbol(s, startpoint);
     if (model == (ProtoModel*)0)
         setModel(s->getArch()->defaultfp);
@@ -3947,24 +3602,18 @@ void FuncProto::setScope(Scope* s, const Address& startpoint)
 /// will be backed internally.
 /// \param m is the prototype model to set
 /// \param vt is the default \e void data-type to use if the return-value remains unassigned
-void FuncProto::setInternal(ProtoModel* m, Datatype* vt)
-
-{
+void FuncProto::setInternal(ProtoModel* m, Datatype* vt) {
     store = new ProtoStoreInternal(vt);
     if (model == (ProtoModel*)0)
         setModel(m);
 }
 
-FuncProto::~FuncProto(void)
-
-{
+FuncProto::~FuncProto(void) {
     if (store != (ProtoStore*)0)
         delete store;
 }
 
-bool FuncProto::isInputLocked(void) const
-
-{
+bool FuncProto::isInputLocked(void) const {
     if ((flags & voidinputlock) != 0)
         return true;
     if (numParams() == 0)
@@ -3980,9 +3629,7 @@ bool FuncProto::isInputLocked(void) const
 /// number of input parameters or their data-type.  Zero parameters
 /// or \e void can be locked.
 /// \param val is \b true to indicate a lock, \b false for unlocked
-void FuncProto::setInputLock(bool val)
-
-{
+void FuncProto::setInputLock(bool val) {
     if (val)
         flags |= modellock; // Locking input locks the model
     int4 num = numParams();
@@ -4001,9 +3648,7 @@ void FuncProto::setInputLock(bool val)
 /// presence of or the data-type of the return value. A \e void return
 /// value can be locked.
 /// \param val is \b true to indicate a lock, \b false for unlocked
-void FuncProto::setOutputLock(bool val)
-
-{
+void FuncProto::setOutputLock(bool val) {
     if (val)
         flags |= modellock; // Locking output locks the model
     store->getOutput()->setTypeLock(val);
@@ -4013,9 +3658,7 @@ void FuncProto::setOutputLock(bool val)
 /// The smallest hint is used to inform the dead-code removal algorithm.
 /// \param val is the hint (number of bytes or 0 for all bytes)
 /// \return \b true if the smallest hint has changed
-bool FuncProto::setReturnBytesConsumed(int4 val)
-
-{
+bool FuncProto::setReturnBytesConsumed(int4 val) {
     if (val == 0)
         return false;
     if (returnBytesConsumed == 0 || val < returnBytesConsumed) {
@@ -4030,9 +3673,7 @@ bool FuncProto::setReturnBytesConsumed(int4 val)
 /// If \e extrapop is unknown and \b this prototype is locked, try to directly
 /// calculate what the \e extrapop should be.  This is really only designed to work with
 /// 32-bit x86 binaries.
-void FuncProto::resolveExtraPop(void)
-
-{
+void FuncProto::resolveExtraPop(void) {
     if (!isInputLocked())
         return;
     int4 numparams = numParams();
@@ -4055,17 +3696,13 @@ void FuncProto::resolveExtraPop(void)
     setExtraPop(expop);
 }
 
-void FuncProto::clearUnlockedInput(void)
-
-{
+void FuncProto::clearUnlockedInput(void) {
     if (isInputLocked())
         return;
     store->clearAllInputs();
 }
 
-void FuncProto::clearUnlockedOutput(void)
-
-{
+void FuncProto::clearUnlockedOutput(void) {
     ProtoParameter* outparam = getOutput();
     if (outparam->isTypeLocked()) {
         if (outparam->isSizeTypeLocked()) {
@@ -4077,18 +3714,14 @@ void FuncProto::clearUnlockedOutput(void)
     returnBytesConsumed = 0;
 }
 
-void FuncProto::clearInput(void)
-
-{
+void FuncProto::clearInput(void) {
     store->clearAllInputs();
     flags &= ~((uint4)voidinputlock); // If a void was locked in clear it
 }
 
 /// Set the id directly.
 /// \param id is the new id
-void FuncProto::setInjectId(int4 id)
-
-{
+void FuncProto::setInjectId(int4 id) {
     if (id < 0)
         cancelInjectId();
     else {
@@ -4097,9 +3730,7 @@ void FuncProto::setInjectId(int4 id)
     }
 }
 
-void FuncProto::cancelInjectId(void)
-
-{
+void FuncProto::cancelInjectId(void) {
     injectid = -1;
     flags &= ~((uint4)is_inline);
 }
@@ -4111,9 +3742,7 @@ void FuncProto::cancelInjectId(void)
 /// \param data is the function containing the trial Varnodes
 /// \param typeList is the list of data-types
 /// \param activeinput is the trial container
-void FuncProto::updateInputTypes(Funcdata& data, const vector<Datatype*>& typeList, ParamActive* activeinput)
-
-{
+void FuncProto::updateInputTypes(Funcdata& data, const vector<Datatype*>& typeList, ParamActive* activeinput) {
     store->clearAllInputs();
     int4 count = 0;
     int4 numtrials = activeinput->getNumTrials();
@@ -4137,9 +3766,7 @@ void FuncProto::updateInputTypes(Funcdata& data, const vector<Datatype*>& typeLi
 /// given a list of (at most 1) Varnode, create a return value, grabbing
 /// data-type information from the Varnode. Any old return value is removed.
 /// \param triallist is the list of Varnodes
-void FuncProto::updateOutputTypes(const vector<Varnode*>& triallist)
-
-{
+void FuncProto::updateOutputTypes(const vector<Varnode*>& triallist) {
     ProtoParameter* outparm = getOutput();
     if (!outparm->isTypeLocked()) {
         if (triallist.empty()) {
@@ -4173,9 +3800,7 @@ void FuncProto::updateOutputTypes(const vector<Varnode*>& triallist)
 /// given TypeFactory. Any old return value is removed.
 /// \param triallist is the list of Varnodes
 /// \param factory is the given TypeFactory
-void FuncProto::updateOutputNoTypes(const vector<Varnode*>& triallist, TypeFactory* factory)
-
-{
+void FuncProto::updateOutputNoTypes(const vector<Varnode*>& triallist, TypeFactory* factory) {
     if (isOutputLocked())
         return;
     if (triallist.empty()) {
@@ -4196,9 +3821,7 @@ void FuncProto::updateOutputNoTypes(const vector<Varnode*>& triallist, TypeFacto
 /// entries correspond to input parameters. Storage locations and hidden return parameters are
 /// calculated, creating a complete function protototype. Existing locks are overridden.
 /// \param proto is the list of names, data-types, and other attributes
-void FuncProto::updateAllTypes(const PrototypePieces& proto)
-
-{
+void FuncProto::updateAllTypes(const PrototypePieces& proto) {
     setModel(model); // This resets extrapop
     store->clearAllInputs();
     store->clearOutput();
@@ -4235,44 +3858,34 @@ void FuncProto::updateAllTypes(const PrototypePieces& proto)
 /// \param addr is the starting address of the storage location
 /// \param size is the number of bytes in the storage
 /// \return the type of side-effect: EffectRecord::unaffected, EffectRecord::killedbycall, etc.
-uint4 FuncProto::hasEffect(const Address& addr, int4 size) const
-
-{
+uint4 FuncProto::hasEffect(const Address& addr, int4 size) const {
     if (effectlist.empty())
         return model->hasEffect(addr, size);
 
     return ProtoModel::lookupEffect(effectlist, addr, size);
 }
 
-vector<EffectRecord>::const_iterator FuncProto::effectBegin(void) const
-
-{
+vector<EffectRecord>::const_iterator FuncProto::effectBegin(void) const {
     if (effectlist.empty())
         return model->effectBegin();
     return effectlist.begin();
 }
 
-vector<EffectRecord>::const_iterator FuncProto::effectEnd(void) const
-
-{
+vector<EffectRecord>::const_iterator FuncProto::effectEnd(void) const {
     if (effectlist.empty())
         return model->effectEnd();
     return effectlist.end();
 }
 
 /// \return the iterator to the start of the list
-vector<VarnodeData>::const_iterator FuncProto::trashBegin(void) const
-
-{
+vector<VarnodeData>::const_iterator FuncProto::trashBegin(void) const {
     if (likelytrash.empty())
         return model->trashBegin();
     return likelytrash.begin();
 }
 
 /// \return the iterator to the end of the list
-vector<VarnodeData>::const_iterator FuncProto::trashEnd(void) const
-
-{
+vector<VarnodeData>::const_iterator FuncProto::trashEnd(void) const {
     if (likelytrash.empty())
         return model->trashEnd();
     return likelytrash.end();
@@ -4290,9 +3903,7 @@ vector<VarnodeData>::const_iterator FuncProto::trashEnd(void) const
 /// \param addr is the starting address of the given storage location
 /// \param size is the number of bytes in the storage
 /// \return the characterization code
-int4 FuncProto::characterizeAsInputParam(const Address& addr, int4 size) const
-
-{
+int4 FuncProto::characterizeAsInputParam(const Address& addr, int4 size) const {
     if (!isDotdotdot()) { // If the proto is varargs, go straight to the model
         if ((flags & voidinputlock) != 0)
             return 0;
@@ -4341,9 +3952,7 @@ int4 FuncProto::characterizeAsInputParam(const Address& addr, int4 size) const
 /// \param addr is the starting address of the given storage location
 /// \param size is the number of bytes in the storage
 /// \return the characterization code
-int4 FuncProto::characterizeAsOutput(const Address& addr, int4 size) const
-
-{
+int4 FuncProto::characterizeAsOutput(const Address& addr, int4 size) const {
     if (isOutputLocked()) {
         ProtoParameter* outparam = getOutput();
         if (outparam->getType()->getMetatype() == TYPE_VOID)
@@ -4371,9 +3980,7 @@ int4 FuncProto::characterizeAsOutput(const Address& addr, int4 size) const
 /// \param addr is the starting address of the given storage location
 /// \param size is the number of bytes in the storage
 /// \return \b false if the location is definitely not an input parameter
-bool FuncProto::possibleInputParam(const Address& addr, int4 size) const
-
-{
+bool FuncProto::possibleInputParam(const Address& addr, int4 size) const {
     if (!isDotdotdot()) { // If the proto is varargs, go straight to the model
         if ((flags & voidinputlock) != 0)
             return false;
@@ -4406,9 +4013,7 @@ bool FuncProto::possibleInputParam(const Address& addr, int4 size) const
 /// \param addr is the starting address of the given storage location
 /// \param size is the number of bytes in the storage
 /// \return \b false if the location is definitely not the return value
-bool FuncProto::possibleOutputParam(const Address& addr, int4 size) const
-
-{
+bool FuncProto::possibleOutputParam(const Address& addr, int4 size) const {
     if (isOutputLocked()) {
         ProtoParameter* outparam = getOutput();
         if (outparam->getType()->getMetatype() == TYPE_VOID)
@@ -4434,9 +4039,7 @@ bool FuncProto::possibleOutputParam(const Address& addr, int4 size) const
 /// \param size is the number of bytes in the given storage
 /// \param res is the full parameter storage to pass back
 /// \return \b true if the given storage is unjustified within its parameter container
-bool FuncProto::unjustifiedInputParam(const Address& addr, int4 size, VarnodeData& res) const
-
-{
+bool FuncProto::unjustifiedInputParam(const Address& addr, int4 size, VarnodeData& res) const {
     if (!isDotdotdot()) { // If the proto is varargs, go straight to the model
         if ((flags & voidinputlock) != 0)
             return false;
@@ -4471,9 +4074,7 @@ bool FuncProto::unjustifiedInputParam(const Address& addr, int4 size, VarnodeDat
 /// \param size is the number of bytes in the range
 /// \param res will hold the parameter storage description being passed back
 /// \return \b true if there is at least one parameter contained in the range
-bool FuncProto::getBiggestContainedInputParam(const Address& loc, int4 size, VarnodeData& res) const
-
-{
+bool FuncProto::getBiggestContainedInputParam(const Address& loc, int4 size, VarnodeData& res) const {
     if (!isDotdotdot()) { // If the proto is varargs, go straight to the model
         if ((flags & voidinputlock) != 0)
             return false;
@@ -4506,9 +4107,7 @@ bool FuncProto::getBiggestContainedInputParam(const Address& loc, int4 size, Var
 /// \param size is the number of bytes in the range
 /// \param res will hold the output storage description being passed back
 /// \return \b true if there is at least one possible output contained in the range
-bool FuncProto::getBiggestContainedOutput(const Address& loc, int4 size, VarnodeData& res) const
-
-{
+bool FuncProto::getBiggestContainedOutput(const Address& loc, int4 size, VarnodeData& res) const {
     if (isOutputLocked()) {
         ProtoParameter* outparam = getOutput();
         if (outparam->getType()->getMetatype() == TYPE_VOID)
@@ -4530,9 +4129,7 @@ bool FuncProto::getBiggestContainedOutput(const Address& loc, int4 size, Varnode
 /// assume the prototype returns void and takes the given data-type as the single input parameter.
 /// \param dt is the given input data-type
 /// \return the starting address of storage for the "this" pointer
-Address FuncProto::getThisPointerStorage(Datatype* dt)
-
-{
+Address FuncProto::getThisPointerStorage(Datatype* dt) {
     if (!model->hasThisPointer())
         return Address();
     PrototypePieces proto;
@@ -4557,9 +4154,7 @@ Address FuncProto::getThisPointerStorage(Datatype* dt)
 /// we won't miss data-flow.
 /// \param op2 is the other restricting prototype
 /// \return \b true if the two prototypes are compatible enough to restrict
-bool FuncProto::isCompatible(const FuncProto& op2) const
-
-{
+bool FuncProto::isCompatible(const FuncProto& op2) const {
     if (!model->isCompatible(op2.model))
         return false;
     if (op2.isOutputLocked()) {
@@ -4605,9 +4200,7 @@ bool FuncProto::isCompatible(const FuncProto& op2) const
 ///
 /// \param funcname is an identifier of the function using \b this prototype
 /// \param s is the output stream
-void FuncProto::printRaw(const string& funcname, ostream& s) const
-
-{
+void FuncProto::printRaw(const string& funcname, ostream& s) const {
     if (model != (ProtoModel*)0)
         s << model->getName() << ' ';
     else
@@ -4631,9 +4224,7 @@ void FuncProto::printRaw(const string& funcname, ostream& s) const
 /// This assumes the storage location has already been determined to be contained
 /// in standard return value location.
 /// \return \b true if the location should be considered killed by call
-bool FuncProto::isAutoKilledByCall(void) const
-
-{
+bool FuncProto::isAutoKilledByCall(void) const {
     if ((flags & auto_killedbycall) != 0)
         return true; // The ProtoModel always does killedbycall
     if (isOutputLocked())
@@ -4647,9 +4238,7 @@ bool FuncProto::isAutoKilledByCall(void) const
 /// may \e not include input parameters, as these are typically
 /// controlled by the function's symbol table scope.
 /// \param encoder is the stream encoder
-void FuncProto::encode(Encoder& encoder) const
-
-{
+void FuncProto::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_PROTOTYPE);
     encoder.writeString(ATTRIB_MODEL, model->getName());
     if (extrapop == ProtoModel::extrapop_unknown)
@@ -4697,9 +4286,7 @@ void FuncProto::encode(Encoder& encoder) const
 /// setStore() or setInternal().
 /// \param decoder is the given stream decoder
 /// \param glb is the Architecture owning the prototype
-void FuncProto::decode(Decoder& decoder, Architecture* glb)
-
-{
+void FuncProto::decode(Decoder& decoder, Architecture* glb) {
     // Model must be set first
     if (store == (ProtoStore*)0)
         throw LowlevelError("Prototype storage must be set before restoring FuncProto");
@@ -4857,9 +4444,7 @@ void FuncProto::decode(Decoder& decoder, Architecture* glb)
 /// a Varnode in the AddrSpace, whose offset is then the current offset.
 /// \param data is the function where the LOAD is created
 /// \param spacebase is the given (stack) AddrSpace
-void FuncCallSpecs::createPlaceholder(Funcdata& data, AddrSpace* spacebase)
-
-{
+void FuncCallSpecs::createPlaceholder(Funcdata& data, AddrSpace* spacebase) {
     int4 slot = op->numInput();
     Varnode* loadval = data.opStackLoad(spacebase, 0, 1, op, (Varnode*)0, false);
     data.opInsertInput(op, loadval, slot);
@@ -4878,9 +4463,7 @@ void FuncCallSpecs::createPlaceholder(Funcdata& data, AddrSpace* spacebase)
 /// If the \e placeholder has no other purpose, remove it.
 /// \param data is the calling function
 /// \param phvn is the Varnode in the \e placeholder slot for \b this CALL
-void FuncCallSpecs::resolveSpacebaseRelative(Funcdata& data, Varnode* phvn)
-
-{
+void FuncCallSpecs::resolveSpacebaseRelative(Funcdata& data, Varnode* phvn) {
     Varnode* refvn = phvn->getDef()->getIn(0);
     AddrSpace* spacebase = refvn->getSpace();
     if (spacebase->getType() != IPTR_SPACEBASE) {
@@ -4918,9 +4501,7 @@ void FuncCallSpecs::resolveSpacebaseRelative(Funcdata& data, Varnode* phvn)
 ///
 /// Any stack-pointer \e placeholder is removed.
 /// \param data is the calling function
-void FuncCallSpecs::abortSpacebaseRelative(Funcdata& data)
-
-{
+void FuncCallSpecs::abortSpacebaseRelative(Funcdata& data) {
     if (stackPlaceholderSlot >= 0) {
         Varnode* vn = op->getIn(stackPlaceholderSlot);
         data.opRemoveInput(op, stackPlaceholderSlot);
@@ -4955,9 +4536,7 @@ FuncCallSpecs::FuncCallSpecs(PcodeOp* call_op) : FuncProto(), activeinput(true),
     isstackoutputlock = false;
 }
 
-void FuncCallSpecs::setFuncdata(Funcdata* f)
-
-{
+void FuncCallSpecs::setFuncdata(Funcdata* f) {
     if (fd != (Funcdata*)0)
         throw LowlevelError("Setting call spec function multiple times");
     fd = f;
@@ -4970,9 +4549,7 @@ void FuncCallSpecs::setFuncdata(Funcdata* f)
 
 /// \param newop replaces the CALL or CALLIND op in the clone
 /// \return the cloned FuncCallSpecs
-FuncCallSpecs* FuncCallSpecs::clone(PcodeOp* newop) const
-
-{
+FuncCallSpecs* FuncCallSpecs::clone(PcodeOp* newop) const {
     FuncCallSpecs* res = new FuncCallSpecs(newop);
     res->setFuncdata(fd);
     // This sets op, name, address, fd
@@ -4988,9 +4565,7 @@ FuncCallSpecs* FuncCallSpecs::clone(PcodeOp* newop) const
 /// Find an instance of the stack-pointer (spacebase register) that is active at the
 /// point of \b this CALL, by examining the \e stack-pointer \e placeholder slot.
 /// \return the stack-pointer Varnode
-Varnode* FuncCallSpecs::getSpacebaseRelative(void) const
-
-{
+Varnode* FuncCallSpecs::getSpacebaseRelative(void) const {
     if (stackPlaceholderSlot < 0)
         return (Varnode*)0;
     Varnode* tmpvn = op->getIn(stackPlaceholderSlot);
@@ -5015,9 +4590,7 @@ Varnode* FuncCallSpecs::getSpacebaseRelative(void) const
 /// \param param is the actual parameter description
 /// \param stackref is the stack-pointer placeholder for \b this function
 /// \return the Varnode that exactly matches the parameter
-Varnode* FuncCallSpecs::buildParam(Funcdata& data, Varnode* vn, ProtoParameter* param, Varnode* stackref)
-
-{
+Varnode* FuncCallSpecs::buildParam(Funcdata& data, Varnode* vn, ProtoParameter* param, Varnode* stackref) {
     if (vn == (Varnode*)0) { // Need to build a spacebase relative varnode
         AddrSpace* spc = param->getAddress().getSpace();
         uintb off = param->getAddress().getOffset();
@@ -5049,9 +4622,7 @@ Varnode* FuncCallSpecs::buildParam(Funcdata& data, Varnode* vn, ProtoParameter* 
 ///   - -1     if the parameter needs to be built from the stack
 /// \param param is the given parameter to match
 /// \return the encoded slot
-int4 FuncCallSpecs::transferLockedInputParam(ProtoParameter* param)
-
-{
+int4 FuncCallSpecs::transferLockedInputParam(ProtoParameter* param) {
     int4 numtrials = activeinput.getNumTrials();
     Address startaddr = param->getAddress();
     int4 sz = param->getSize();
@@ -5082,9 +4653,7 @@ int4 FuncCallSpecs::transferLockedInputParam(ProtoParameter* param)
 /// \param param is the given paramter (return value)
 /// \param newoutput will hold any overlapping output Varnodes
 /// \return the matching PcodeOp or NULL
-void FuncCallSpecs::transferLockedOutputParam(ProtoParameter* param, vector<Varnode*>& newoutput)
-
-{
+void FuncCallSpecs::transferLockedOutputParam(ProtoParameter* param, vector<Varnode*>& newoutput) {
     Varnode* vn = op->getOut();
     if (vn != (Varnode*)0) {
         if (param->getAddress().justifiedContain(param->getSize(), vn->getAddr(), vn->getSize(), false) >= 0)
@@ -5114,9 +4683,7 @@ void FuncCallSpecs::transferLockedOutputParam(ProtoParameter* param, vector<Varn
 /// \param newinput will hold the resulting list of Varnodes
 /// \param source is the source prototype
 /// \return \b false only if the list needs to indicate stack variables and there is no stack-pointer placeholder
-bool FuncCallSpecs::transferLockedInput(vector<Varnode*>& newinput, const FuncProto& source)
-
-{
+bool FuncCallSpecs::transferLockedInput(vector<Varnode*>& newinput, const FuncProto& source) {
     newinput.push_back(op->getIn(0)); // Always keep the call destination address
     int4 numparams = source.numParams();
     Varnode* stackref = (Varnode*)0;
@@ -5145,9 +4712,7 @@ bool FuncCallSpecs::transferLockedInput(vector<Varnode*>& newinput, const FuncPr
 /// \param newoutput will hold the passed back Varnode
 /// \param source is the source prototype
 /// \return \b true if the passed back value is accurate
-bool FuncCallSpecs::transferLockedOutput(vector<Varnode*>& newoutput, const FuncProto& source)
-
-{
+bool FuncCallSpecs::transferLockedOutput(vector<Varnode*>& newoutput, const FuncProto& source) {
     ProtoParameter* param = source.getOutput();
     if (param->getType()->getMetatype() == TYPE_VOID) {
         return true;
@@ -5165,9 +4730,7 @@ bool FuncCallSpecs::transferLockedOutput(vector<Varnode*>& newoutput, const Func
 /// placeholder is updated, and the new Varnodes are set as the CALL input.
 /// \param data is the calling function
 /// \param newinput holds old input Varnodes and will hold new input Varnodes
-void FuncCallSpecs::commitNewInputs(Funcdata& data, vector<Varnode*>& newinput)
-
-{
+void FuncCallSpecs::commitNewInputs(Funcdata& data, vector<Varnode*>& newinput) {
     if (!isInputLocked())
         return;
     Varnode* stackref = getSpacebaseRelative();
@@ -5217,9 +4780,7 @@ void FuncCallSpecs::commitNewInputs(Funcdata& data, vector<Varnode*>& newinput)
 /// Any active trials are updated,
 /// \param data is the calling function
 /// \param newoutput is the list of intersecting outputs
-void FuncCallSpecs::commitNewOutputs(Funcdata& data, vector<Varnode*>& newoutput)
-
-{
+void FuncCallSpecs::commitNewOutputs(Funcdata& data, vector<Varnode*>& newoutput) {
     if (!isOutputLocked())
         return;
     activeoutput.clear();
@@ -5345,9 +4906,7 @@ void FuncCallSpecs::commitNewOutputs(Funcdata& data, vector<Varnode*>& newoutput
     clearActiveOutput();
 }
 
-void FuncCallSpecs::initActiveInput(void)
-
-{
+void FuncCallSpecs::initActiveInput(void) {
     isinputactive = true;
     int4 maxdelay = getMaxInputDelay();
     if (maxdelay > 0)
@@ -5363,9 +4922,7 @@ void FuncCallSpecs::initActiveInput(void)
 /// \param vn1 is the Varnode corresponding to the first trial
 /// \param vn2 is the Varnode corresponding to the second trial
 /// \return \b true if the trials can be combined
-bool FuncCallSpecs::checkInputJoin(int4 slot1, bool ishislot, Varnode* vn1, Varnode* vn2) const
-
-{
+bool FuncCallSpecs::checkInputJoin(int4 slot1, bool ishislot, Varnode* vn1, Varnode* vn2) const {
     if (isInputActive())
         return false;
     if (slot1 >= activeinput.getNumTrials())
@@ -5395,9 +4952,7 @@ bool FuncCallSpecs::checkInputJoin(int4 slot1, bool ishislot, Varnode* vn1, Varn
 /// the given adjacent trials with a single merged parameter.
 /// \param slot1 is the trial slot of the first trial
 /// \param ishislot is \b true if the first slot will be the most significant piece
-void FuncCallSpecs::doInputJoin(int4 slot1, bool ishislot)
-
-{
+void FuncCallSpecs::doInputJoin(int4 slot1, bool ishislot) {
     if (isInputLocked())
         throw LowlevelError("Trying to join parameters on locked function prototype");
 
@@ -5428,9 +4983,7 @@ void FuncCallSpecs::doInputJoin(int4 slot1, bool ishislot)
 /// \param newoutput will hold the new output Varnode or NULL
 /// \return \b true if \b this can be fully converted
 bool FuncCallSpecs::lateRestriction(const FuncProto& restrictedProto, vector<Varnode*>& newinput,
-                                    vector<Varnode*>& newoutput)
-
-{
+                                    vector<Varnode*>& newoutput) {
     if (!hasModel()) {
         copy(restrictedProto);
         return true;
@@ -5464,9 +5017,7 @@ bool FuncCallSpecs::lateRestriction(const FuncProto& restrictedProto, vector<Var
 /// force decompilation to restart from scratch (now with the direct function in hand)
 /// \param data is the calling function
 /// \param newfd is the Funcdata object that we know is the destination of \b this CALLIND
-void FuncCallSpecs::deindirect(Funcdata& data, Funcdata* newfd)
-
-{
+void FuncCallSpecs::deindirect(Funcdata& data, Funcdata* newfd) {
     entryaddress = newfd->getAddress();
     name = newfd->getDisplayName();
     fd = newfd;
@@ -5506,9 +5057,7 @@ void FuncCallSpecs::deindirect(Funcdata& data, Funcdata* newfd)
 /// force decompilation to restart from scratch (now with the new prototype in hand)
 /// \param data is the calling function
 /// \param fp is the new (more restrictive) function prototype
-void FuncCallSpecs::forceSet(Funcdata& data, const FuncProto& fp)
-
-{
+void FuncCallSpecs::forceSet(Funcdata& data, const FuncProto& fp) {
     vector<Varnode*> newinput;
     vector<Varnode*> newoutput;
 
@@ -5537,9 +5086,7 @@ void FuncCallSpecs::forceSet(Funcdata& data, const FuncProto& fp)
 /// the CALL or CALLIND to mimic a portion of the callee that decompilation
 /// of the caller otherwise wouldn't see.
 /// \param data is the calling function
-void FuncCallSpecs::insertPcode(Funcdata& data)
-
-{
+void FuncCallSpecs::insertPcode(Funcdata& data) {
     int4 id = getInjectUponReturn();
     if (id < 0)
         return; // Nothing to inject
@@ -5557,9 +5104,7 @@ void FuncCallSpecs::insertPcode(Funcdata& data)
 /// preceding INDIRECTs. They are passed back in a list matching the
 /// order of the trials.
 /// \param trialvn holds the resulting list of Varnodes
-void FuncCallSpecs::collectOutputTrialVarnodes(vector<Varnode*>& trialvn)
-
-{
+void FuncCallSpecs::collectOutputTrialVarnodes(vector<Varnode*>& trialvn) {
     if (op->getOut() != (Varnode*)0)
         throw LowlevelError("Output of call was determined prematurely");
     while (trialvn.size() < activeoutput.getNumTrials()) // Size of array should match number of trials
@@ -5586,9 +5131,7 @@ void FuncCallSpecs::collectOutputTrialVarnodes(vector<Varnode*>& trialvn)
 /// The activity level a trial may change once conditional execution has been analyzed.
 /// This routine (re)checks trials that might be affected by this, which may then
 /// be converted to \e not \e used.
-void FuncCallSpecs::finalInputCheck(void)
-
-{
+void FuncCallSpecs::finalInputCheck(void) {
     AncestorRealistic ancestorReal;
     for (int4 i = 0; i < activeinput.getNumTrials(); ++i) {
         ParamTrial& trial(activeinput.getTrial(i));
@@ -5609,9 +5152,7 @@ void FuncCallSpecs::finalInputCheck(void)
 /// the write and the call.
 /// \param data is the calling function
 /// \param aliascheck holds local aliasing information about the function
-void FuncCallSpecs::checkInputTrialUse(Funcdata& data, AliasChecker& aliascheck)
-
-{
+void FuncCallSpecs::checkInputTrialUse(Funcdata& data, AliasChecker& aliascheck) {
     if (op->isDead())
         throw LowlevelError("Function call in dead code");
 
@@ -5681,9 +5222,7 @@ void FuncCallSpecs::checkInputTrialUse(Funcdata& data, AliasChecker& aliascheck)
 /// meaning basically that the first occurrence of a trial after the call is a read.
 /// \param data is the calling function
 /// \param trialvn will hold Varnodes corresponding to the trials
-void FuncCallSpecs::checkOutputTrialUse(Funcdata& data, vector<Varnode*>& trialvn)
-
-{
+void FuncCallSpecs::checkOutputTrialUse(Funcdata& data, vector<Varnode*>& trialvn) {
     collectOutputTrialVarnodes(trialvn);
     // The location is either used or not.  If it is used it can either be the official output
     // or a killedbycall, so whether the trial is present as a varnode (as determined by dataflow
@@ -5705,9 +5244,7 @@ void FuncCallSpecs::checkOutputTrialUse(Funcdata& data, vector<Varnode*>& trialv
 /// are filled in. Other Varnode inputs may be truncated or extended.  This prototype
 /// itself is unchanged.
 /// \param data is the calling function
-void FuncCallSpecs::buildInputFromTrials(Funcdata& data)
-
-{
+void FuncCallSpecs::buildInputFromTrials(Funcdata& data) {
     AddrSpace* spc;
     uintb off;
     int4 sz;
@@ -5770,9 +5307,7 @@ void FuncCallSpecs::buildInputFromTrials(Funcdata& data)
 /// \param vn1 is the first given Varnode
 /// \param vn2 is the second given Varnode
 /// \return the combined Varnode or NULL
-Varnode* FuncCallSpecs::findPreexistingWhole(Varnode* vn1, Varnode* vn2)
-
-{
+Varnode* FuncCallSpecs::findPreexistingWhole(Varnode* vn1, Varnode* vn2) {
     PcodeOp* op1 = vn1->loneDescend();
     if (op1 == (PcodeOp*)0)
         return (Varnode*)0;
@@ -5794,9 +5329,7 @@ Varnode* FuncCallSpecs::findPreexistingWhole(Varnode* vn1, Varnode* vn2)
 /// This prototype itself is unchanged.
 /// \param data is the calling function
 /// \param trialvn is the list of Varnodes associated with trials
-void FuncCallSpecs::buildOutputFromTrials(Funcdata& data, vector<Varnode*>& trialvn)
-
-{
+void FuncCallSpecs::buildOutputFromTrials(Funcdata& data, vector<Varnode*>& trialvn) {
     Varnode* finaloutvn;
     vector<Varnode*> finalvn;
 
@@ -5884,48 +5417,8 @@ void FuncCallSpecs::buildOutputFromTrials(Funcdata& data, vector<Varnode*>& tria
     }
 }
 
-/// \brief Get the estimated number of bytes within the given parameter that are consumed
-///
-/// As a function is decompiled, there may hints about how many of the bytes, within the
-/// storage location used to pass the parameter, are used by \b this sub-function. A non-zero
-/// value means that that many least significant bytes of the storage location are used. A value
-/// of zero means all bytes are presumed used.
-/// \param slot is the slot of the given input parameter
-/// \return the number of bytes used (or 0)
-int4 FuncCallSpecs::getInputBytesConsumed(int4 slot) const
-
-{
-    if (slot >= inputConsume.size())
-        return 0;
-    return inputConsume[slot];
-}
-
-/// \brief Set the estimated number of bytes within the given parameter that are consumed
-///
-/// This provides a hint to the dead code \e consume algorithm, while examining the calling
-/// function, about how the given parameter within the subfunction is used.
-/// A non-zero value means that that many least significant bytes of the storage location
-/// are used. A value of zero means all bytes are presumed used.
-/// \param slot is the slot of the given input parameter
-/// \param val is the number of bytes consumed (or 0)
-/// \return \b true if there was a change in the estimate
-bool FuncCallSpecs::setInputBytesConsumed(int4 slot, int4 val) const
-
-{
-    while (inputConsume.size() <= slot)
-        inputConsume.push_back(0);
-    int4 oldVal = inputConsume[slot];
-    if (oldVal == 0 || val < oldVal) { // Only let the value get smaller
-        inputConsume[slot] = val;
-        return true;
-    }
-    return false;
-}
-
 /// \brief Prepend any extra parameters if a paramshift is required
-void FuncCallSpecs::paramshiftModifyStart(void)
-
-{
+void FuncCallSpecs::paramshiftModifyStart(void) {
     if (paramshift == 0)
         return;
     paramShift(paramshift);
@@ -5934,9 +5427,7 @@ void FuncCallSpecs::paramshiftModifyStart(void)
 /// \brief Throw out any paramshift parameters
 /// \param data is the calling function
 /// \return \b true if a change was made
-bool FuncCallSpecs::paramshiftModifyStop(Funcdata& data)
-
-{
+bool FuncCallSpecs::paramshiftModifyStop(Funcdata& data) {
     if (paramshift == 0)
         return false;
     if (isParamshiftApplied())
@@ -5959,9 +5450,7 @@ bool FuncCallSpecs::paramshiftModifyStop(Funcdata& data)
 /// \param addr is the starting address of the storage location
 /// \param size is the number of bytes in the storage
 /// \return the effect type
-uint4 FuncCallSpecs::hasEffectTranslate(const Address& addr, int4 size) const
-
-{
+uint4 FuncCallSpecs::hasEffectTranslate(const Address& addr, int4 size) const {
     AddrSpace* spc = addr.getSpace();
     if (spc->getType() != IPTR_SPACEBASE)
         return hasEffect(addr, size);
@@ -5976,9 +5465,7 @@ uint4 FuncCallSpecs::hasEffectTranslate(const Address& addr, int4 size) const
 /// Provided a list of all call sites for a calling function, tally the number of calls
 /// to the same sub-function.  Update the \b matchCallCount field of each FuncCallSpecs
 /// \param qlst is the list of call sites (FuncCallSpecs) for the calling function
-void FuncCallSpecs::countMatchingCalls(const vector<FuncCallSpecs*>& qlst)
-
-{
+void FuncCallSpecs::countMatchingCalls(const vector<FuncCallSpecs*>& qlst) {
     vector<FuncCallSpecs*> copyList(qlst);
     sort(copyList.begin(), copyList.end(), compareByEntryAddress);
     int4 i;
