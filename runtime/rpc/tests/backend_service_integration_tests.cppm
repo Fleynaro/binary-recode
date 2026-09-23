@@ -1232,6 +1232,37 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePa
     EXPECT_EQ(function_source.find("../"), std::string::npos) << function_source;
 }
 
+/// Verifies decompiled primitive aliases such as int4 import the seeded primitives header in function declarations.
+TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiveAliases) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto snapshot = service().handle("workspace/load", object({}));
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
+        return candidate.at("entry").string() == "0x140001A00";
+    });
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "damage function 0x140001A00 is not projected";
+    const auto function_id = function->at("id").string();
+    static_cast<void>(service().handle("source/setSymbolType", object({{"symbolId", function_id + ".parameter.0"},
+                                                                       {"targetKind", "parameter"},
+                                                                       {"ownerTypeId", function_id},
+                                                                       {"newTypeId", "type.int4"}})));
+
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto function_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-header" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_header, source_tree.at("files").array().end()) << "generated function header is missing";
+    const auto primitive_header = std::ranges::find_if(source_tree.at("files").array(), [](const auto& candidate) {
+        return candidate.at("relativePath").string() == "types/primitives.h";
+    });
+    ASSERT_NE(primitive_header, source_tree.at("files").array().end()) << "generated primitives header is missing";
+
+    std::ifstream file(function_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(file) << "Unable to read generated function header";
+    const std::string header((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("int4 param_1"), std::string::npos) << header;
+}
+
 /// Verifies custom structure-pointer headers are imported by the function header, not duplicated in its source.
 TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsHeaderAndRegeneratesSource) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

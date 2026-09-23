@@ -1527,8 +1527,9 @@ private:
                        {"files", std::move(files)}});
     }
 
-    /// Resolves function signature and local types to root-relative generated header dependencies.
-    [[nodiscard]] std::vector<std::string> function_type_header_includes(const core::FunctionSnapshot& function) const {
+    /// Resolves function signature and decompiled declaration names to root-relative generated header dependencies.
+    [[nodiscard]] std::vector<std::string> function_type_header_includes(const core::FunctionSnapshot& function,
+                                                                         std::string_view source) const {
         if (!facade_)
             return {};
 
@@ -1543,6 +1544,27 @@ private:
 
         const auto bindings = facade_->query()->data_type_files();
         std::set<std::string> include_paths;
+        const auto source_declaration = source.substr(0, source.find('{'));
+        /// Matches a primitive alias as a complete C++ identifier, not as part of a longer name.
+        const auto contains_identifier = [](std::string_view text, std::string_view identifier) {
+            if (identifier.empty())
+                return false;
+            /// Recognizes the character class used by C++ identifiers for exact token-boundary checks.
+            const auto is_identifier_character = [](char character) {
+                const auto value = static_cast<unsigned char>(character);
+                return std::isalnum(value) != 0 || character == '_';
+            };
+            auto offset = text.find(identifier);
+            while (offset != std::string_view::npos) {
+                const auto end = offset + identifier.size();
+                const bool left_boundary = offset == 0 || !is_identifier_character(text[offset - 1U]);
+                const bool right_boundary = end == text.size() || !is_identifier_character(text[end]);
+                if (left_boundary && right_boundary)
+                    return true;
+                offset = text.find(identifier, end);
+            }
+            return false;
+        };
         for (const auto& referenced_id : referenced_types) {
             std::set<std::string> visited;
             auto type_id = referenced_id;
@@ -1559,12 +1581,22 @@ private:
                 continue;
 
             for (const auto& binding : bindings) {
-                if (binding.id != type->file_id ||
-                    std::ranges::find(binding.type_ids, type->id) == binding.type_ids.end())
+                if (std::ranges::find(binding.type_ids, type->id) == binding.type_ids.end())
                     continue;
                 include_paths.insert(std::filesystem::path(binding.relative_path).generic_string());
                 break;
             }
+        }
+
+        for (const auto& binding : bindings) {
+            if (binding.id != "type-file.primitives")
+                continue;
+            const bool used_in_declaration = std::ranges::any_of(binding.type_ids, [&](const auto& type_id) {
+                const auto type = facade_->query()->data_type(type_id);
+                return type && contains_identifier(source_declaration, type->name);
+            });
+            if (used_in_declaration)
+                include_paths.insert(std::filesystem::path(binding.relative_path).generic_string());
         }
 
         return {include_paths.begin(), include_paths.end()};
@@ -2288,7 +2320,7 @@ private:
     /// Produces the matching readonly function declaration header.
     [[nodiscard]] std::string generated_function_header(const core::FunctionSnapshot& function,
                                                         std::string_view source) const {
-        const auto type_includes = function_type_header_includes(function);
+        const auto type_includes = function_type_header_includes(function, source);
         std::string header = "#pragma once\n\n";
         for (const auto& include_path : type_includes)
             header += "#include \"" + include_path + "\"\n";
