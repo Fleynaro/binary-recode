@@ -7,10 +7,17 @@ import recode.core.identifiers;
 
 export namespace recode::core::events {
 
-/// Creates a function snapshot upsert event.
+/// Creates a function snapshot upsert event with either stable snapshot or command-scoped deduplication.
+/// @param project Project that owns the function snapshot.
+/// @param function Current function state serialized into the event payload.
+/// @param correlation Trace identifier associated with the command or analysis operation.
+/// @param source Name of the producer responsible for the snapshot.
+/// @param idempotency_key Optional unique command ID; an empty value uses the stable snapshot key.
+/// @return Durable function-state event draft for append-only event storage.
 [[nodiscard]] inline EventDraft function_state_changed(const ProjectId& project, const FunctionSnapshot& function,
                                                        const CorrelationId& correlation,
-                                                       std::string source = "analysis") {
+                                                       std::string source = "analysis",
+                                                       std::string idempotency_key = {}) {
     std::string end = "0";
     if (!function.body.ranges().empty()) {
         // CFG decoding can insert a backward branch target before the entry
@@ -43,16 +50,10 @@ export namespace recode::core::events {
             fields.emplace(prefix + "ordinal", std::to_string(parameter.ordinal));
         }
     }
-    return EventDraft{project,
-                      "function",
-                      function.key.entity.value(),
-                      "FunctionStateChanged",
-                      1,
-                      correlation,
-                      std::nullopt,
-                      source,
-                      "function-" + function.key.entity.value() + "-" + function.name + "-" + source,
-                      encode_fields(fields)};
+    if (idempotency_key.empty())
+        idempotency_key = "function-" + function.key.entity.value() + "-" + function.name + "-" + source;
+    return EventDraft{project,      "function", function.key.entity.value(), "FunctionStateChanged", 1, correlation,
+                      std::nullopt, source,     std::move(idempotency_key),  encode_fields(fields)};
 }
 
 } // namespace recode::core::events

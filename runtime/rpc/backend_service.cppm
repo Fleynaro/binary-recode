@@ -691,11 +691,13 @@ private:
             run_native_analysis();
     }
 
-    /// Seeds a deterministic native type projection when an analyzed image has no provider records yet.
-    /// The seed is persisted as ordinary TypeStateChanged events and is replaced by higher-priority analyzer data.
+    /// Seeds demo types for empty projects and migrates missing native primitive aliases in existing projects.
+    /// All types and file bindings are persisted as ordinary projection events.
     void ensure_builtin_type_projection() {
-        if (!facade_ || !facade_->query()->data_types().empty())
+        if (!facade_)
             return;
+        const auto existing_types = facade_->query()->data_types();
+        const bool seed_default_types = existing_types.empty();
         const auto make_type = [](std::string id, std::string name, core::DataTypeKind kind, std::uint32_t size,
                                   std::string file_id) {
             core::DataTypeDescriptor type;
@@ -708,6 +710,20 @@ private:
             return type;
         };
         std::vector<core::DataTypeDescriptor> types;
+        /// Adds a native integer alias with its signedness retained by generated headers.
+        const auto add_integer = [&](std::string id, std::string name, core::DataTypeKind kind, std::uint32_t size) {
+            auto type = make_type(std::move(id), std::move(name), kind, size, "type-file.primitives");
+            type.signed_value = kind == core::DataTypeKind::signed_integer;
+            types.push_back(std::move(type));
+        };
+        add_integer("type.int1", "int1", core::DataTypeKind::signed_integer, 1);
+        add_integer("type.uint1", "uint1", core::DataTypeKind::unsigned_integer, 1);
+        add_integer("type.int2", "int2", core::DataTypeKind::signed_integer, 2);
+        add_integer("type.uint2", "uint2", core::DataTypeKind::unsigned_integer, 2);
+        add_integer("type.int4", "int4", core::DataTypeKind::signed_integer, 4);
+        add_integer("type.uint4", "uint4", core::DataTypeKind::unsigned_integer, 4);
+        add_integer("type.int8", "int8", core::DataTypeKind::signed_integer, 8);
+        add_integer("type.uint8", "uint8", core::DataTypeKind::unsigned_integer, 8);
         types.push_back(
             make_type("type.uint32", "uint32_t", core::DataTypeKind::unsigned_integer, 4, "type-file.primitives"));
         types.push_back(
@@ -736,12 +752,42 @@ private:
             false,       ""};
         types.push_back(std::move(callback));
         for (const auto& type : types) {
+            if (!seed_default_types && type.file_id != "type-file.primitives")
+                continue;
+            if (std::ranges::any_of(existing_types, [&](const auto& existing) { return existing.id == type.id; }))
+                continue;
             const auto result = facade_->upsert_data_type(type);
             if (!result)
                 throw RpcError{-32001, "Unable to seed native data type: " + result.error().message};
         }
-        const auto primitives = facade_->upsert_data_type_file(core::DataTypeFileBinding{
-            "type-file.primitives", "types/primitives.h", {"type.uint32", "type.uint64", "type.void"}, true});
+        if (!seed_default_types) {
+            auto type_files = facade_->query()->data_type_files();
+            auto primitive_file =
+                std::ranges::find_if(type_files, [](const auto& file) { return file.id == "type-file.primitives"; });
+            const bool create_binding = primitive_file == type_files.end();
+            core::DataTypeFileBinding binding =
+                create_binding ? core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {}, true}
+                               : *primitive_file;
+            const auto migrated_types = facade_->query()->data_types();
+            // Keep persisted header membership/order and append only newly seeded primitive aliases.
+            for (const auto& type : migrated_types) {
+                if (type.file_id == binding.id &&
+                    std::ranges::find(binding.type_ids, type.id) == binding.type_ids.end())
+                    binding.type_ids.push_back(type.id);
+            }
+            if (create_binding || binding.type_ids != primitive_file->type_ids) {
+                const auto result = facade_->upsert_data_type_file(binding);
+                if (!result)
+                    throw RpcError{-32001, "Unable to migrate primitive type file: " + result.error().message};
+            }
+            return;
+        }
+        const auto primitives = facade_->upsert_data_type_file(
+            core::DataTypeFileBinding{"type-file.primitives",
+                                      "types/primitives.h",
+                                      {"type.int1", "type.uint1", "type.int2", "type.uint2", "type.int4", "type.uint4",
+                                       "type.int8", "type.uint8", "type.uint32", "type.uint64", "type.void"},
+                                      true});
         if (!primitives)
             throw RpcError{-32001, "Unable to seed primitive type file: " + primitives.error().message};
         const auto player_file = facade_->upsert_data_type_file(
@@ -1591,7 +1637,8 @@ private:
                         result += "using " + type.name + " = float;\n";
                     else {
                         const auto width = std::min<std::uint32_t>(64, std::max<std::uint32_t>(8, type.size * 8));
-                        result += "using " + type.name + " = std::uint" + std::to_string(width) + "_t;\n";
+                        const auto integer_type = type.kind == core::DataTypeKind::signed_integer ? "int" : "uint";
+                        result += "using " + type.name + " = std::" + integer_type + std::to_string(width) + "_t;\n";
                     }
                     break;
             }
@@ -2656,6 +2703,7 @@ private:
                         core::FunctionSignature signature;
                         signature.return_type = core::DataTypeId{"type.void"};
                         const auto parameter_text = decompiled->c_source.substr(open + 1, close - open - 1);
+                        const auto available_types = facade_->query()->data_types();
                         std::size_t cursor = 0;
                         while (cursor < parameter_text.size()) {
                             const auto comma = parameter_text.find(',', cursor);
@@ -2668,9 +2716,23 @@ private:
                                 const auto name = name_start == std::string::npos
                                                       ? "param_" + std::to_string(signature.parameters.size() + 1)
                                                       : parameter.substr(name_start + 1);
+                                auto declared_type =
+                                    name_start == std::string::npos ? std::string{} : parameter.substr(0, name_start);
+                                while (!declared_type.empty() &&
+                                       (declared_type.back() == ' ' || declared_type.back() == '\t'))
+                                    declared_type.pop_back();
+                                // Resolve each original spelling independently to preserve untouched parameters.
+                                const auto registered_type =
+                                    std::ranges::find_if(available_types, [&](const auto& candidate) {
+                                        return source_type_spelling_for_id(candidate.id) == declared_type;
+                                    });
+                                if (registered_type == available_types.end())
+                                    throw RpcError{-32602, "Function parameter type is not registered in the recovered "
+                                                           "signature: " +
+                                                               declared_type};
                                 signature.parameters.push_back(
                                     core::FunctionParameter{name,
-                                                            core::DataTypeId{"type.uint64"},
+                                                            core::DataTypeId{registered_type->id},
                                                             {},
                                                             static_cast<std::uint32_t>(signature.parameters.size()),
                                                             false});

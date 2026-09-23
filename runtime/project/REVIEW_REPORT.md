@@ -1,117 +1,60 @@
-# Runtime Project Logic Review
+# Review Report: Function Signature Commands
 
-## Scope And Validation
+## Review Scope
 
-- [x] Reviewed [`project_session.cppm`](project_session.cppm) against [`../../tests/integration/reports/FullPeRuntimePipelineProducesProjectionAndReport.md`](../../tests/integration/reports/FullPeRuntimePipelineProducesProjectionAndReport.md).
-- [x] Reviewed analyzer registration, PE function seeding, bounded decode, analysis lifecycle, and decompiler request construction.
-- [x] **Date:** 2026-09-18.
-- [x] **Reviewer:** Kilo, independent read-only business-logic review.
-- [x] **Reviewed diff:** current working-tree source, remediation changes, and checked-in golden report.
-- [x] **Assumptions:** The aggregate analyzer fixture's checked-in Ghidra oracle is the expected full-analysis behavior; the facade report is expected to state accurately which profile it executes.
-- [x] Baseline validation before remediation: `NEW\build.bat all`, 53/53 passed.
+- [x] Scope confirmed: reviewed the uncommitted changes in [`project_session.cppm`](project_session.cppm) that pass the originating command ID into function state events for rename, signature assignment, and user-created functions.
+- [x] Reviewed diff/base recorded: branch `re/param-type-fix`, reviewed against `80f1e12669e295485cffdbab4ec5b28767d9808f` on 2026-09-23.
+- [x] Source inspection completed for the three modified command handlers and their event helper in [`function_events.cppm`](../../core/events/function_events.cppm).
+- [x] Test inspection completed in [`backend_service_integration_tests.cppm`](../rpc/tests/backend_service_integration_tests.cppm), including repeated signature changes on the real `FUN_140001A00` fixture.
+- Reviewer: Kilo Code AI assistant.
+- Assumptions: each command request ID identifies one command attempt; event-store deduplication is scoped by project and idempotency key.
+- Not inspected: unrelated project command handlers and persistence workflows.
 
-## Critical
+## Findings
 
-- No additional critical finding local to this module. The false-green decompilation finding is recorded in [`../../tests/integration/REVIEW_REPORT.md`](../../tests/integration/REVIEW_REPORT.md) under `CRITICAL-001`.
+### Critical
 
-## High
+- [x] No findings.
 
-### HIGH-001: Native branch-target resolution is complete for the fixture sample
+### High
 
-- [x] Remediated for the selected fixture sample.
-- **Reference:** [`project_session.cppm:306-340`](project_session.cppm#L306-L340), report function rows at `:81-84`.
-- **Evidence:** The bounded CFG and root flow provider eliminate the overlap; all selected report decompilations, including `update_entity_pointer`, are complete.
-- **Expected behavior:** Each function body should contain its own reachable instructions and stop before the next known function seed; direct branch targets must be represented in the body.
-- **Actual behavior:** The baseline loader advances linearly and imposes a fixed cap, so it consumes later exported functions and omits branch-target blocks.
-- **Impact:** Incorrect function ownership and invalid native decompilation ranges.
-- **Reproduction:** Compare the overlapping baseline report rows and decompile `recursive_score`/`switch_mode`; the report records native target-op failures.
-- **Root cause:** Missing direct-callee provider and native override spelling.
-- **Recommended fix:** Preserve direct tail-call regression coverage.
-- **Regression risks:** Indirect branches and terminal calls need explicit unresolved-target semantics; a read-ahead range must not cross the next function.
-- **Regression validation:** Assert no body contains a later function entry and that direct branch targets have materialized instructions.
+- [x] No findings.
 
-### HIGH-002: The complete built-in analyzer profile now runs in facade analyze
+### Medium
 
-- [x] Remediated: the report lists 35 unique executed analyzers (34 built-ins plus the runtime adapter).
-- **Reference:** [`project_session.cppm:55-56`](project_session.cppm#L55-L56), report `Executed Analyzers`.
-- **Evidence:** The facade analysis report lists the 34 aggregate built-in analyzer names plus `runtime.entry_materialization`.
-- **Expected behavior:** The configured facade profile must register and execute every supported analyzer, or identify itself as an intentionally partial profile.
-- **Actual behavior:** `analyze()` executes the full legacy profile and records a full analyzer profile; artifact event adapters remain a separate gap.
-- **Impact:** The user-facing facade does not run the full supported analyzer pipeline.
-- **Reproduction:** Compare report `Executed Analyzers` with `analyzer_global_integration_tests.cppm:270-281`, which expects 34 registered builtin analyzers and checks that each executes.
-- **Root cause:** The session previously never invoked the aggregate analyzer registration unit.
-- **Recommended fix:** Continue adapting legacy mutation artifacts into domain events while preserving full-profile execution.
-- **Regression risks:** Full registration requires deterministic dependency ordering and mutation-conflict handling.
-- **Regression validation:** Assert analyzer IDs and known fixture entity counts.
+- [x] No findings.
 
-### HIGH-003: References and data objects are never materialized
+### Low
 
-- [ ] Remediated.
-- **Reference:** [`project_session.cppm:105-208`](project_session.cppm#L105-L208), report `SQLite References` and `SQLite Data Objects` sections.
-- **Evidence:** The fixture contains calls, branches, `.data`, `.rdata`, and resources, but both durable tables contain zero rows.
-- **Expected behavior:** References and data objects required by the configured analysis profile must be emitted as events, projected in memory, and persisted in SQLite.
-- **Actual behavior:** The load path emits no reference/data events and the runtime has no active analyzer/command path that can add those entities; empty tables are accepted as PASS.
-- **Impact:** Navigation and downstream analysis cannot consume cross-references or data facts.
-- **Reproduction:** Inspect report `SQLite References`/`SQLite Data Objects` (both zero) while the same report's instruction table contains direct calls and memory operands.
-- **Root cause:** Reference/data event producers and projection handlers are not wired into the facade path.
-- **Recommended fix:** Add reference/data event contracts and direct control-flow/data-operand materializers before wiring higher-level analyzers.
-- **Regression risks:** Entity IDs, duplicate suppression, and replay order must be deterministic across analyzer reruns.
-- **Regression validation:** Assert known direct calls and data addresses in memory and SQLite projections.
-
-## Medium
-
-### MEDIUM-001: Function-session replay loses instruction p-code and flow facts
-
-- [ ] Remediated.
-- **Reference:** [`../../core/events/code_events.cppm:50-70`](../../core/events/code_events.cppm#L50-L70), [`../projections/software_model_projection.cppm:284-320`](../projections/software_model_projection.cppm#L284-L320).
-- **Affected component:** Loaded project query and decompiler request providers.
-- **Evidence:** The session emits listing events that omit flow/p-code; replay initializes only the instruction address, matching report metadata `pcode=0`/`target=<none>`.
-- **Expected behavior:** The query used by later analysis/decompilation must preserve decoded flow and p-code facts at the committed revision.
-- **Actual behavior:** The live projection is already the lossy replay representation, so decompilation receives a listing that cannot explain branch targets independently.
-- **Impact:** Reopen and analysis behavior can differ from the decoder's original facts.
-- **Reproduction:** Inspect any sampled branch/CALL row in the report and its metadata fields.
-- **Root cause:** Listing event payload and projection do not carry the complete `core::Instruction` model.
-- **Recommended fix:** Version and round-trip flow/p-code fields, or explicitly re-decode during projection rebuild with tests.
-- **Regression risks:** Existing event frames require migration/default handling.
-- **Relevant validation:** Round-trip a branch and a p-code-bearing memory instruction.
-
-### MEDIUM-002: Function-session events cannot preserve signatures or variables
-
-- [ ] Remediated.
-- **Reference:** [`../../core/events/function_events.cppm:11-38`](../../core/events/function_events.cppm#L11-L38), [`../projections/software_model_projection.cppm:321-336`](../projections/software_model_projection.cppm#L321-L336).
-- **Affected component:** Function query model and analyzer/decompiler handoff.
-- **Evidence:** Function events carry only identity, name, range end, and status; replay creates no signature, variable, namespace, no-return, or instruction-start facts. The report's structured signature/variable fields remain empty.
-- **Expected behavior:** Function facts returned by analysis/decompilation must be durable and queryable without reparsing presentation C text.
-- **Actual behavior:** The session projects a minimal function snapshot and the report supplies a C-source heuristic as a display substitute.
-- **Impact:** ABI/signature consumers and later analyzers cannot use recovered facts after replay.
-- **Reproduction:** Inspect `Functions and Signatures` plus `Recovered Variables` in the report for sampled successful functions.
-- **Root cause:** Function event schema and projection omit the structured fields.
-- **Recommended fix:** Add versioned signature/variable event fields and map native results into the domain model.
-- **Regression risks:** Storage locations and type IDs need stable serialization.
-- **Relevant validation:** Assert parameter storage, calling convention, and variable counts through close/reopen.
+- [x] No findings.
 
 ## Verified Strengths
 
-- [x] The session owns project lifecycle, event history, projection, and provider construction behind the facade.
-- [x] PE regions and imported/exported symbols are emitted with stable project-scoped event identities.
+- User function state changes now use request-scoped keys, so later commands with updated signatures are not mistaken for replayed events.
+- Analysis event callers retain their stable-key behavior through the default argument.
 
 ## Reviewed Areas With No Findings
 
-- [x] Project identity and event-log opening on the happy path.
-- [x] Normal close path and worker-pool ownership were not found to lose resources in the inspected fixture run.
+- [x] Missing-function error paths remain unchanged.
+- [x] Commit revision checks and response revisions are unchanged.
+- [x] Rename, signature assignment, and function creation consistently provide the command ID.
 
-## Validation Results
+## Validation
 
-- [x] Checked-in golden report and source symbols were inspected read-only.
-- [x] Baseline `NEW\build.bat all` result recorded as 53/53 before concurrent remediation.
-- [x] Post-remediation `NEW\build.bat project` and `NEW\build.bat integration` passed.
+- [x] `format.bat runtime` completed successfully; the changed project-session calls are formatted.
+- [x] `tidy.bat runtime --check` exited 0. It skipped 101 C++ module consumers because clang-tidy cannot parse the MSVC `.ifc` imports.
+- [x] Full RPC integration CTest passed after the final backend changes: `ctest --test-dir build --output-on-failure -R recode_runtime_rpc_tests`.
+- [x] `git diff --check` passed.
 
-## Unresolved Questions And Residual Risks
+## Unresolved Questions
 
-- [ ] The supported runtime analyzer profile and event schema ownership remain unspecified.
-- [ ] Concurrent CFG remediation must be regenerated and checked for adjacent-function isolation.
+- [x] None affecting the reviewed command handlers.
 
-## Follow-Up
+## Residual Risks
 
-- [x] Fix `HIGH-001` and `HIGH-002`; [ ] continue `HIGH-003`.
-- [ ] Repeat the full review after remediation.
+- Command event uniqueness relies on request IDs not being reused for a distinct command; this matches the existing `CommandId` contract.
+- Static analysis could not parse module interface files; compilation and runtime integration tests passed.
+
+## Final Follow-Up Decision
+
+- [x] No critical, high, or medium findings require remediation; no follow-up fix IDs are outstanding.

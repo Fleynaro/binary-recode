@@ -659,8 +659,8 @@ private:
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument, "Cannot rename an unknown function"));
         current->name = command.name;
-        const auto draft =
-            core::events::function_state_changed(config_.id, *current, request.correlation, command.source);
+        const auto draft = core::events::function_state_changed(config_.id, *current, request.correlation,
+                                                                command.source, request.id.value());
         const auto committed = commit(std::span{&draft, 1}, request.expected_revision);
         if (!committed)
             return std::unexpected(committed.error());
@@ -681,7 +681,8 @@ private:
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument, "Cannot update an unknown function"));
         current->signature = command.signature;
-        const auto draft = core::events::function_state_changed(config_.id, *current, request.correlation, "user");
+        const auto draft =
+            core::events::function_state_changed(config_.id, *current, request.correlation, "user", request.id.value());
         const auto committed = commit(std::span{&draft, 1}, request.expected_revision);
         if (!committed)
             return std::unexpected(committed.error());
@@ -696,8 +697,8 @@ private:
     /// Routes a user-created function through the same function projection event as analysis output.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     handle_command(const core::contracts::CreateFunction& command, const core::contracts::CommandRequest& request) {
-        const auto draft =
-            core::events::function_state_changed(config_.id, command.function, request.correlation, "user");
+        const auto draft = core::events::function_state_changed(config_.id, command.function, request.correlation,
+                                                                "user", request.id.value());
         const auto committed = commit(std::span{&draft, 1}, request.expected_revision);
         if (!committed)
             return std::unexpected(committed.error());

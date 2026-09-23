@@ -1117,7 +1117,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
               "type.uint64");
 }
 
-/// Verifies the real damage function can receive a structure pointer and that field renames regenerate its C source.
+/// Verifies repeated type changes affect only the selected damage parameter before pointer-field renames regenerate C.
 TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerFieldRenameRegeneratesSource) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
@@ -1132,6 +1132,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerFieldRenameR
     });
     ASSERT_NE(source_file, source_tree.at("files").array().end()) << "damage source file is not generated";
     const auto source_path = std::filesystem::path(source_file->at("absolutePath").string());
+    /// Reads the regenerated damage function for each mutation assertion.
     const auto read_source = [&source_path]() {
         std::ifstream file(source_path, std::ios::binary);
         if (!file)
@@ -1140,6 +1141,49 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerFieldRenameR
         content << file.rdbuf();
         return content.str();
     };
+
+    /// Extracts a parameter declaration from the generated prototype, throwing when its source mapping is malformed.
+    const auto parameter_declaration = [](const std::string& source, std::string_view parameter_name) {
+        const auto signature_start = source.find("FUN_140001A00(");
+        if (signature_start == std::string::npos)
+            throw std::runtime_error("Generated damage source has no function signature");
+        const auto open = source.find('(', signature_start);
+        const auto close = source.find(')', open);
+        const auto name = source.find(parameter_name, open + 1U);
+        if (close == std::string::npos || name == std::string::npos || name >= close)
+            throw std::runtime_error("Generated damage signature is missing parameter: " + std::string(parameter_name));
+        const auto comma = source.rfind(',', name);
+        auto begin = comma != std::string::npos && comma > open ? comma + 1U : open + 1U;
+        while (begin < name && (source[begin] == ' ' || source[begin] == '\t'))
+            ++begin;
+        auto end = name;
+        while (end > begin && (source[end - 1U] == ' ' || source[end - 1U] == '\t'))
+            --end;
+        return source.substr(begin, end - begin) + std::string(parameter_name);
+    };
+
+    const auto original_source = read_source();
+    const auto original_param_1 = parameter_declaration(original_source, "param_1");
+    const auto parameter_2_id = function_id + ".parameter.1";
+    const auto first_parameter_2_type =
+        service().handle("source/setSymbolType", object({{"symbolId", parameter_2_id},
+                                                         {"targetKind", "parameter"},
+                                                         {"ownerTypeId", function_id},
+                                                         {"newTypeId", "type.uint64"}}));
+    EXPECT_EQ(first_parameter_2_type.at("entityId").string(), parameter_2_id);
+    const auto first_typed_source = read_source();
+    EXPECT_NE(first_typed_source.find("uint64_t param_2"), std::string::npos) << first_typed_source;
+    EXPECT_EQ(parameter_declaration(first_typed_source, "param_1"), original_param_1) << first_typed_source;
+
+    const auto second_parameter_2_type =
+        service().handle("source/setSymbolType", object({{"symbolId", parameter_2_id},
+                                                         {"targetKind", "parameter"},
+                                                         {"ownerTypeId", function_id},
+                                                         {"newTypeId", "type.uint32"}}));
+    EXPECT_EQ(second_parameter_2_type.at("entityId").string(), parameter_2_id);
+    const auto second_typed_source = read_source();
+    EXPECT_NE(second_typed_source.find("uint32_t param_2"), std::string::npos) << second_typed_source;
+    EXPECT_EQ(parameter_declaration(second_typed_source, "param_1"), original_param_1) << second_typed_source;
 
     const auto structure = object({
         {"id", "type.rpc.damage.ped"},
@@ -1175,6 +1219,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerFieldRenameR
     EXPECT_EQ(assigned.at("entityId").string(), parameter_id);
     const auto typed_source = read_source();
     EXPECT_NE(typed_source.find("field_0x18"), std::string::npos) << typed_source;
+    EXPECT_NE(typed_source.find("uint32_t param_2"), std::string::npos) << typed_source;
 
     const auto function_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
     const auto field_entry = std::ranges::find_if(function_map.at("entries").array(), [](const auto& entry) {
@@ -1196,6 +1241,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerFieldRenameR
     const auto renamed_source = read_source();
     EXPECT_NE(renamed_source.find("index"), std::string::npos) << renamed_source;
     EXPECT_EQ(renamed_source.find("field_0x18"), std::string::npos) << renamed_source;
+    EXPECT_NE(renamed_source.find("uint32_t param_2"), std::string::npos) << renamed_source;
 }
 
 /// Verifies global search correlation, function/type/field categories, empty queries, and immutable deletion errors.
