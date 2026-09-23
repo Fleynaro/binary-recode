@@ -329,3 +329,63 @@
 
 - [ ] No implementation fixes were authorized or applied.
 - [ ] Proposed remediation order: `CRITICAL-001`, then `HIGH-001` through `HIGH-006`, followed by `MEDIUM-001` through `MEDIUM-009`.
+
+## Review Addendum: RPC Build Publication Guard
+
+### Review Metadata
+
+- [x] Scope confirmed: uncommitted change to [`build.bat`](build.bat), specifically the RPC backend publish step at lines 445-465, reviewed against `97e0bd243fcfbc09b8483696ef370efeeae83652` on 2026-09-23.
+- [x] Reviewer: Kilo Code AI assistant.
+- [x] Assumption: `BUILD_DIR` and `RECODE_SOURCE_ROOT\build` identify the source and intended published executable directories.
+- [x] Source inspected; no test source applies because this is a Windows batch build-wrapper change.
+- [x] Validation performed with the prescribed RPC no-test build and diff whitespace check.
+- [x] Areas not exercised: publication to a directory different from the build directory.
+
+### Review Status
+
+- [x] Scope and changed lines confirmed.
+- [x] Source behavior inspected for same-path and distinct-path branches.
+- [x] Test coverage/inspection status recorded; the build wrapper has no dedicated unit test.
+- [x] Validation status recorded below.
+
+### Findings: Critical
+
+- [x] No findings.
+
+### Findings: High
+
+- [x] No findings.
+
+### Findings: Medium
+
+- [x] No findings.
+
+### Findings: Low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] Fully qualified paths are compared case-insensitively before attempting to copy the executable.
+- [x] When the executable is already in its publication directory, the publisher reports that condition and returns success; distinct-directory copies retain the prior behavior.
+
+### Reviewed Areas With No Findings
+
+- [x] Build and publication directory derivation.
+- [x] Same-directory no-op behavior and caller-visible exit status.
+- [x] Error handling remains active for a missing executable and a failed required copy.
+
+### Validation Results
+
+- [x] `cmd /c "build.bat rpc --no-test"` passed in 13.53 seconds with exit code 0.
+- [x] The output showed `RPC backend is already in its publication directory` followed by `Build completed successfully`.
+- [x] `git diff --check` passed for the build-script change.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No unresolved questions affecting the same-directory regression.
+- [x] The distinct-directory copy path was not exercised; this guard leaves its existing copy behavior unchanged.
+
+### Follow-Up Decision
+
+- [x] No critical, high, or medium findings require remediation; no follow-up fix IDs are outstanding.

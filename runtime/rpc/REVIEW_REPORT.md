@@ -44,7 +44,7 @@
 
 ## Validation
 
-- [x] `build.bat rpc --no-test` compiled the backend and integration binary. The wrapper exited 1 during its backend publication step; the script defaults `RECODE_SOURCE_ROOT` to the script directory and publishes the executable to that same build path.
+- [x] `build.bat rpc --no-test` compiled the backend and integration binary. Its initial same-path publication returned 1; the follow-up guard in [`build.bat`](../../build.bat) was verified to skip the redundant copy and return 0.
 - [x] Full RPC integration CTest passed after the final backend changes: `ctest --test-dir build --output-on-failure -R recode_runtime_rpc_tests` (1 CTest target; all embedded RPC tests passed).
 - [x] `format.bat runtime` completed successfully.
 - [x] `tidy.bat runtime --check` exited 0; all 101 module consumers in this directory were skipped because clang-tidy cannot parse the MSVC `.ifc` imports.
@@ -58,8 +58,16 @@
 
 - Existing-project migration is implemented but is not isolated in a dedicated legacy-project fixture; the RPC suite and fresh-project E2E cover the function mutation behavior.
 - clang-tidy skipped C++ module consumers due the current MSVC module limitation; compiler and full RPC integration validation passed.
-- The project `build.bat rpc --no-test` wrapper returned 1 after producing the build because its default publication source/destination resolve to the same path; direct CTest and the real backend E2E passed using the produced executable.
+- The distinct-directory copy branch in `build.bat` was not separately exercised; the default same-directory path now succeeds and the copy behavior for separate paths remains unchanged.
 
 ## Final Follow-Up Decision
 
 - [x] No critical, high, or medium findings require remediation; no follow-up fix IDs are outstanding.
+
+## Follow-Up Review: Build Publication Guard
+
+- [x] Scope confirmed: reviewed the `:publish_backend` path comparison and copy behavior in [`build.bat`](../../build.bat), uncommitted diff against `97e0bd243fcfbc09b8483696ef370efeeae83652` on 2026-09-23.
+- [x] Source and behavior inspection completed; the guard compares fully qualified build and publication directories case-insensitively before copying.
+- [x] Validation status recorded: `cmd /c "build.bat rpc --no-test"` exited 0 after successful build and printed that the executable already resides in the publication directory.
+- [x] No findings in the follow-up scope.
+- [x] Residual validation limitation: the distinct-directory publication branch was not run in this follow-up.

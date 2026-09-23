@@ -451,11 +451,17 @@ if not exist "%BUILD_DIR%\recode-backend.exe" (
     echo ERROR: The RPC backend executable was not produced at "%BUILD_DIR%\recode-backend.exe".
     exit /b 1
 )
-if not exist "%RECODE_SOURCE_ROOT%\build" mkdir "%RECODE_SOURCE_ROOT%\build"
-copy /y "%BUILD_DIR%\recode-backend.exe" "%RECODE_SOURCE_ROOT%\build\recode-backend.exe" >nul
+for %%I in ("%BUILD_DIR%") do set "BUILD_DIR_FULL=%%~fI"
+for %%I in ("%RECODE_SOURCE_ROOT%\build") do set "PUBLISH_DIR_FULL=%%~fI"
+if /I "%BUILD_DIR_FULL%"=="%PUBLISH_DIR_FULL%" (
+    echo RPC backend is already in its publication directory: "%PUBLISH_DIR_FULL%"
+    exit /b 0
+)
+if not exist "%PUBLISH_DIR_FULL%" mkdir "%PUBLISH_DIR_FULL%"
+copy /y "%BUILD_DIR%\recode-backend.exe" "%PUBLISH_DIR_FULL%\recode-backend.exe" >nul
 if errorlevel 1 exit /b 1
-for %%D in (sqlite3.dll pugixml.dll zd.dll) do if exist "%BUILD_DIR%\%%D" copy /y "%BUILD_DIR%\%%D" "%RECODE_SOURCE_ROOT%\build\%%D" >nul
-echo Published RPC backend: "%RECODE_SOURCE_ROOT%\build\recode-backend.exe"
+for %%D in (sqlite3.dll pugixml.dll zd.dll) do if exist "%BUILD_DIR%\%%D" copy /y "%BUILD_DIR%\%%D" "%PUBLISH_DIR_FULL%\%%D" >nul
+echo Published RPC backend: "%PUBLISH_DIR_FULL%\recode-backend.exe"
 exit /b 0
 
 :run_from_short_path

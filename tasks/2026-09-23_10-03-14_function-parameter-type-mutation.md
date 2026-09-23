@@ -23,6 +23,7 @@ The user supplied two screenshots. The first shows generated `FUN_140001A50.cpp`
 - 2026-09-23 10:49-10:52 UTC: Re-ran the full RPC integration target after the legacy-project migration change; CTest passed in 185.27 seconds. Both required read-only clang-tidy wrappers exited successfully but skipped module consumers because MSVC `.ifc` imports are unsupported by the configured clang-tidy workflow.
 - 2026-09-23 10:53:29-10:55:19 UTC: Re-ran the real damage E2E against the rebuilt backend; the selected scenario passed, including both `param_2` changes, pointer assignment, and `index` field rename.
 - 2026-09-23 10:56-10:58 UTC: Completed final diff/comment/validation review and created module-local review reports for core events, project runtime, RPC, and frontend E2E.
+- 2026-09-23 12:41-12:44 UTC: Follow-up fix for the RPC build publisher. Added a same-directory guard, then verified `build.bat rpc --no-test` now exits 0.
 
 ## Implementation Details
 
@@ -38,6 +39,7 @@ Implementation and tests are being made only in the paired worktree at `C:\RE\wt
 - Frontend real-backend damage E2E now performs the same two `param_2` changes using the UI type picker and asserts `param_1` remains unchanged.
 - Corrected the E2E `Ped` fixture setup: it now targets the accessible `Offset` text input, not the first numeric field property (`Length`), so its field is actually placed at byte offset `0x18` as the scenario requires.
 - Added the required self-review reports: [`core/events/REVIEW_REPORT.md`](../core/events/REVIEW_REPORT.md), [`runtime/project/REVIEW_REPORT.md`](../runtime/project/REVIEW_REPORT.md), [`runtime/rpc/REVIEW_REPORT.md`](../runtime/rpc/REVIEW_REPORT.md), and [`frontend e2e/REVIEW_REPORT.md`](../../re-vscode/e2e/REVIEW_REPORT.md).
+- Updated the [root review report](../REVIEW_REPORT.md) and RPC review report with a follow-up review of the build publisher guard.
 
 ## Problems and Resolutions
 
@@ -47,7 +49,7 @@ Implementation and tests are being made only in the paired worktree at `C:\RE\wt
 - The third focused RPC CTest passed in 44.73 seconds (63.23 seconds total command duration), but the surrounding `build.bat rpc` invocation returned exit code 1. Direct CTest runs later passed; the wrapper status is explained by the publication step copying `build/recode-backend.exe` onto the same path because `RECODE_SOURCE_ROOT` defaults to the script root.
 - The first real damage E2E run took 3 minutes 41 seconds and reached the `Ped*` mutation after both new `param_2` changes passed. It failed because the pre-existing fixture code selected `input[type="number"]` inside a field (the `Length` control) instead of the `Offset` control; generated `Ped` therefore had `field_0x18` at offset 0 and the decompiler correctly emitted provider padding for byte offset 0x18. Changed the test to select `input[aria-label="Offset"]` and enter `0x18`; the corrected E2E passed twice, including after the final backend rebuild.
 - A second E2E attempt was externally interrupted after approximately 3 minutes 17 seconds while the pointer mutation was active; the corrected field offset and parameter changes were already present in its preserved artifact.
-- `build.bat rpc --no-test` after the migration change compiled all required targets in 23.58 seconds and produced `build/recode-backend.exe` but returned exit code 1 at publication. `RECODE_SOURCE_ROOT` was unset and defaults to `SCRIPT_DIR`; the publisher then copies the build executable to the same `SCRIPT_DIR\build` location. Direct CTest and the E2E run using that executable passed.
+- `build.bat rpc --no-test` initially compiled all required targets in 23.58 seconds and produced `build/recode-backend.exe` but returned exit code 1 at publication. The follow-up change below skips that self-copy; the same command now exits 0.
 
 ## Validation
 
@@ -75,9 +77,39 @@ Implementation and tests are being made only in the paired worktree at `C:\RE\wt
 - Expensive validations were intentionally run twice only where backend code changed between runs: full RPC CTest took 296.17 seconds before the legacy-project migration and 185.27 seconds after it. Four real damage E2E invocations produced two passes, one fixture-setup failure, and one external interruption; the final runner took 109.282 seconds. The two measured failed focused attempts took 60.49 and 71.38 seconds; the failed first E2E took 3 minutes 41 seconds and the interrupted run 3 minutes 17 seconds.
 - The first focused build performed a broad dependency/build graph refresh in the newly created worktree; subsequent incremental builds still scanned many module directories. Selecting the RPC target and using direct CTest avoided building unrelated targets during final validation.
 - Worktree setup required a cleanup/retry after its first invocation stopped mid-creation. There were no agent conflicts, rebases, blocked source files, or duplicated implementation.
-- The project's build wrapper returned exit 1 after successful compilation because its default publication source and destination resolve to the same `build/recode-backend.exe`; direct CTest and the real-backend E2E passed. The clang-tidy wrapper skipped module sources because of the configured MSVC `.ifc` limitation.
+- The project's build wrapper initially returned exit 1 after successful compilation because its default publication source and destination resolve to the same `build/recode-backend.exe`; the follow-up guard fixes this and the no-test build now exits 0. The clang-tidy wrapper skipped module sources because of the configured MSVC `.ifc` limitation.
 - For a similar task, inspect the actual generated prototype before choosing primitive aliases, and run the final real fixture through the UI before spending time on broader E2E suites.
 
 ## Final Outcome
 
-All requested changes and tests are complete in the paired worktree. The RPC integration test verifies `param_2` can be changed twice without changing `param_1`, while retaining the existing `Ped*` and `index` assertions. The final real-backend damage E2E passes. The only validation limitations are four unrelated E2E scenarios skipped by the focused selector, clang-tidy's documented inability to parse the module interfaces, and the build wrapper's nonzero same-path publication status despite a successful compile. No implementation requirement was intentionally omitted.
+All requested changes and tests are complete in the paired worktree. The RPC integration test verifies `param_2` can be changed twice without changing `param_1`, while retaining the existing `Ped*` and `index` assertions. The final real-backend damage E2E passes, and `build.bat rpc --no-test` now exits 0 when publication is a same-directory no-op. The remaining validation limitations are four unrelated E2E scenarios skipped by the focused selector, clang-tidy's documented inability to parse the module interfaces, and the distinct-directory publication branch not being separately exercised. No implementation requirement was intentionally omitted.
+
+## Follow-Up Execution: Build Publisher Exit Status
+
+### Task Statement
+
+Correct `build.bat rpc --no-test` so a successful build returns exit code 0 when the RPC executable already resides in the configured publication directory. Preserve normal executable and DLL copying when the directories differ.
+
+### Implementation Details
+
+- Updated [`build.bat`](../build.bat) to resolve the full build and publish directory paths, compare them case-insensitively, and skip redundant executable/DLL publication when the directories match.
+- Kept the existing copy/error path for distinct publication directories.
+
+### Problems and Resolutions
+
+- The prior publisher attempted to copy `build/recode-backend.exe` onto itself and propagated the copy failure. The new directory guard returns success for this valid no-op case.
+
+### Validation
+
+- `cmd /c "build.bat rpc --no-test"` completed in 13.53 seconds with exit code 0. Output confirmed `RPC backend is already in its publication directory` and `Build completed successfully`.
+- `git diff --check` passed.
+- The distinct-directory publication branch was not separately exercised; its copy commands are unchanged except that they use the resolved target directory.
+
+### Performance and Process Reflection
+
+- Follow-up elapsed time: approximately 3 minutes from the user's 12:41:34 UTC request through the final 12:44 UTC report update.
+- One edit and one focused build invocation were required; the build was incremental and completed in 13.53 seconds. No retries, worktree conflicts, or test failures occurred.
+
+### Final Outcome
+
+The build wrapper now returns success when the executable is already in the target directory and retains normal publication for a separate target. The focused command was verified to exit 0.
