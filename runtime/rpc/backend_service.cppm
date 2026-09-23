@@ -1527,6 +1527,53 @@ private:
                        {"files", std::move(files)}});
     }
 
+    /// Resolves function signature and local types to the generated function header dependencies.
+    [[nodiscard]] std::vector<std::string>
+    function_type_header_includes(const core::FunctionSnapshot& function,
+                                  const std::filesystem::path& target_path) const {
+        if (!facade_)
+            return {};
+
+        std::set<std::string> referenced_types;
+        if (function.signature) {
+            referenced_types.insert(function.signature->return_type.value());
+            for (const auto& parameter : function.signature->parameters)
+                referenced_types.insert(parameter.type.value());
+        }
+        for (const auto& variable : function.variables)
+            referenced_types.insert(variable.type.value());
+
+        const auto bindings = facade_->query()->data_type_files();
+        std::set<std::string> include_paths;
+        for (const auto& referenced_id : referenced_types) {
+            std::set<std::string> visited;
+            auto type_id = referenced_id;
+            std::optional<core::DataTypeDescriptor> type;
+            // Pointer and array wrapper descriptors have no emitted header; resolve them to the declaration they use.
+            while (!type_id.empty() && visited.insert(type_id).second) {
+                type = facade_->query()->data_type(type_id);
+                if (!type || (type->kind != core::DataTypeKind::pointer && type->kind != core::DataTypeKind::array))
+                    break;
+                type_id = type->element_type;
+            }
+            if (!type || type->kind == core::DataTypeKind::void_type || type->kind == core::DataTypeKind::pointer ||
+                type->kind == core::DataTypeKind::array)
+                continue;
+
+            for (const auto& binding : bindings) {
+                if (binding.id != type->file_id ||
+                    std::ranges::find(binding.type_ids, type->id) == binding.type_ids.end())
+                    continue;
+                include_paths.insert(
+                    std::filesystem::relative(std::filesystem::path(binding.relative_path), target_path.parent_path())
+                        .generic_string());
+                break;
+            }
+        }
+
+        return {include_paths.begin(), include_paths.end()};
+    }
+
     /// Renders all types bound to one readonly header in stable binding order.
     [[nodiscard]] std::string generated_type_file(const std::vector<core::DataTypeDescriptor>& types,
                                                   std::string_view relative_path) const {
@@ -1841,17 +1888,18 @@ private:
             artifact.source =
                 replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
 
-        // Keep generated translation units self-contained like the mock
-        // backend: the own declaration comes first, followed by stable
-        // headers for every directly called projected function.
+        // The own declaration header carries the function's type dependencies.
+        // Add only directly called function headers to avoid duplicate type includes.
         const auto source_relative_path = function_source_relative_path(function, ".cpp");
         const auto source_parent = source_relative_path.parent_path();
         const auto callees = called_functions(function);
         std::string includes = "#include \"" + function_source_name(function) + ".h\"\n";
+        std::set<std::string> included_headers{function_source_name(function) + ".h"};
         for (const auto* callee : callees) {
             const auto callee_header = function_source_relative_path(*callee, ".h");
-            includes +=
-                "#include \"" + std::filesystem::relative(callee_header, source_parent).generic_string() + "\"\n";
+            const auto include_path = std::filesystem::relative(callee_header, source_parent).generic_string();
+            if (included_headers.insert(include_path).second)
+                includes += "#include \"" + include_path + "\"\n";
         }
         includes.push_back('\n');
         artifact.source = includes + artifact.source;
@@ -2245,8 +2293,16 @@ private:
     }
 
     /// Produces the matching readonly function declaration header.
-    [[nodiscard]] static std::string generated_function_header(const core::FunctionSnapshot& function,
-                                                               std::string_view source) {
+    [[nodiscard]] std::string generated_function_header(const core::FunctionSnapshot& function,
+                                                        std::string_view source) const {
+        const auto relative_header = function_source_relative_path(function, ".h");
+        const auto type_includes = function_type_header_includes(function, relative_header);
+        std::string header = "#pragma once\n\n";
+        for (const auto& include_path : type_includes)
+            header += "#include \"" + include_path + "\"\n";
+        if (!type_includes.empty())
+            header.push_back('\n');
+
         const auto open_brace = source.find('{');
         if (open_brace != std::string::npos) {
             auto line_end = open_brace;
@@ -2259,13 +2315,13 @@ private:
                 while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.back())))
                     declaration.pop_back();
                 if (!declaration.empty())
-                    return "#pragma once\n\n" + declaration + ";\n";
+                    return header + declaration + ";\n";
                 if (line_start == std::string::npos)
                     break;
                 line_end = line_start;
             }
         }
-        return "#pragma once\n\nvoid " + function.name + "();\n";
+        return header + "void " + function.name + "();\n";
     }
 
     /// Returns a source map for one generated function document.
