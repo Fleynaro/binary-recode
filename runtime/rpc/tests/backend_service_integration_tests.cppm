@@ -1155,6 +1155,83 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
               "type.uint64");
 }
 
+/// Verifies root-relative function includes resolve by stable generated source paths.
+TEST_F(BackendServiceIntegrationTest, GeneratedFunctionIncludesUseRootRelativePaths) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto snapshot = service().handle("workspace/load", object({}));
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
+        return candidate.at("entry").string() == "0x1400011B0";
+    });
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "generated caller 0x1400011B0 is not projected";
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" &&
+               candidate.at("entityId").string() == function->at("id").string();
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end()) << "generated caller source is missing";
+    std::ifstream file(source_file->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(file) << "Unable to read generated caller source";
+    const std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    EXPECT_NE(source.find("#include \"functions/FUN_1400011B0/FUN_1400011B0.h\""), std::string::npos) << source;
+    EXPECT_NE(source.find("#include \"functions/FUN_140001180/FUN_140001180.h\""), std::string::npos) << source;
+    EXPECT_EQ(source.find("../"), std::string::npos) << source;
+}
+
+/// Verifies generated type and function headers share the recode-root include namespace.
+TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePaths) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto snapshot = service().handle("workspace/load", object({}));
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
+        return candidate.at("entry").string() == "0x140001A00";
+    });
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "damage function 0x140001A00 is not projected";
+
+    const auto structure = object({
+        {"id", "type.rpc.rooted"},
+        {"name", "RootedType"},
+        {"kind", "struct"},
+        {"size", std::int64_t{4}},
+        {"alignment", std::int64_t{4}},
+        {"fileId", "type-file.rpc.rooted"},
+        {"fields", JsonValue{JsonValue::Array{object({{"id", "field.rpc.rooted.value"},
+                                                      {"name", "value"},
+                                                      {"typeId", "type.uint32"},
+                                                      {"offset", std::int64_t{0}},
+                                                      {"length", std::int64_t{4}},
+                                                      {"ordinal", std::int64_t{0}}})}}},
+    });
+    static_cast<void>(
+        service().handle("type/create", object({{"type", structure}, {"relativePath", "types/rpc-rooted.h"}})));
+    static_cast<void>(
+        service().handle("source/setSymbolType", object({{"symbolId", function->at("id").string() + ".parameter.0"},
+                                                         {"targetKind", "parameter"},
+                                                         {"ownerTypeId", function->at("id").string()},
+                                                         {"newTypeId", "type.rpc.rooted"}})));
+
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto type_file = std::ranges::find_if(source_tree.at("files").array(), [](const auto& candidate) {
+        return candidate.at("relativePath").string() == "types/rpc-rooted.h";
+    });
+    const auto function_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-header" &&
+               candidate.at("entityId").string() == function->at("id").string();
+    });
+    ASSERT_NE(type_file, source_tree.at("files").array().end()) << "generated custom type header is missing";
+    ASSERT_NE(function_header, source_tree.at("files").array().end()) << "generated function header is missing";
+
+    std::ifstream type_input(type_file->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(type_input) << "Unable to read generated custom type header";
+    const std::string type_source((std::istreambuf_iterator<char>(type_input)), std::istreambuf_iterator<char>());
+    EXPECT_NE(type_source.find("#include \"types/primitives.h\""), std::string::npos) << type_source;
+
+    std::ifstream function_input(function_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(function_input) << "Unable to read generated function header";
+    const std::string function_source((std::istreambuf_iterator<char>(function_input)),
+                                      std::istreambuf_iterator<char>());
+    EXPECT_NE(function_source.find("#include \"types/rpc-rooted.h\""), std::string::npos) << function_source;
+    EXPECT_EQ(function_source.find("../"), std::string::npos) << function_source;
+}
+
 /// Verifies custom structure-pointer headers are imported by the function header, not duplicated in its source.
 TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsHeaderAndRegeneratesSource) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
@@ -1258,10 +1335,12 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     const auto typed_source = read_source();
     EXPECT_NE(typed_source.find("field_0x18"), std::string::npos) << typed_source;
     EXPECT_NE(typed_source.find("uint32_t param_2"), std::string::npos) << typed_source;
-    const std::string type_include = "#include \"../../types/rpc-damage-ped.h\"";
-    const std::string primitives_include = "#include \"../../types/primitives.h\"";
+    const std::string type_include = "#include \"types/rpc-damage-ped.h\"";
+    const std::string primitives_include = "#include \"types/primitives.h\"";
     EXPECT_EQ(typed_source.find(type_include), std::string::npos) << typed_source;
     EXPECT_EQ(typed_source.find(primitives_include), std::string::npos) << typed_source;
+    EXPECT_NE(typed_source.find("#include \"functions/FUN_140001A00/FUN_140001A00.h\""), std::string::npos)
+        << typed_source;
 
     auto header_path = source_path;
     header_path.replace_extension(".h");
@@ -1272,6 +1351,11 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     header_file.close();
     EXPECT_NE(header_content.str().find(type_include), std::string::npos) << header_content.str();
     EXPECT_NE(header_content.str().find(primitives_include), std::string::npos) << header_content.str();
+    const auto type_path = std::filesystem::path(source_tree.at("rootPath").string()) / "types" / "rpc-damage-ped.h";
+    std::ifstream type_file(type_path, std::ios::binary);
+    ASSERT_TRUE(type_file) << "Unable to read generated custom type header: " << type_path;
+    const std::string type_content((std::istreambuf_iterator<char>(type_file)), std::istreambuf_iterator<char>());
+    EXPECT_NE(type_content.find(primitives_include), std::string::npos) << type_content;
 
     const auto function_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
     const auto field_entry = std::ranges::find_if(function_map.at("entries").array(), [](const auto& entry) {

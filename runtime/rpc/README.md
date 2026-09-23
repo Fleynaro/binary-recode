@@ -22,12 +22,15 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - [`backend_service.cppm`](backend_service.cppm) materializes readonly function
    sources under `recode/functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` and the matching
    `.h`, where `<ENTRY>` is the uppercase hexadecimal entry offset without the
-   `0x` prefix. Each source includes its own header first and then headers of
-   directly called projected functions using stable relative paths. The function
-   header includes the canonical signature and local-variable type headers, so
-   the source inherits those dependencies without duplicate direct type includes.
-   Source-map matching uses address-derived paths rather than mutable entity IDs,
-   and call-site entries retain the callee entity for F12 navigation.
+   `0x` prefix. Generated-to-generated includes are rooted at `recode`, for
+   example `functions/FUN_<ENTRY>/FUN_<ENTRY>.h` and `types/primitives.h`, rather
+   than depending on the including file's directory. Each source includes its
+   own header first and then headers of directly called projected functions.
+   The function header includes the canonical signature and local-variable type
+   headers, so the source inherits those dependencies without duplicate direct
+   type includes. Source-map matching uses address-derived paths rather than
+   mutable entity IDs, and call-site entries retain the callee entity for F12
+   navigation.
 - Project and binary paths are normalized to absolute generic paths at the RPC
   boundary. Closing a project removes backend-owned generated sources and clears
   markers, source artifacts, rename overlays, and listing indexes while retaining
