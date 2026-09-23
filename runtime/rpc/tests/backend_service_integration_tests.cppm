@@ -949,6 +949,44 @@ TEST_F(BackendServiceIntegrationTest, TypeFileBindingsAreOrderedAndSafe) {
                      "Unknown type file");
 }
 
+/// Verifies path-based type moves reuse existing headers and remove each emptied generated header.
+TEST_F(BackendServiceIntegrationTest, TypeUpdateCreatesOrReusesHeaderAndRemovesEmptyOldHeader) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto created = service().handle(
+        "type/create",
+        object({{"type", structure_descriptor("type.rpc.header.move", "RpcHeaderMove", "type-file.rpc.header.move")},
+                {"relativePath", "types/rpc-header-move-old.h"}}));
+    const auto initial_revision = created.at("type").at("revision").integer();
+
+    // A custom path creates the destination binding in the same type update, without a separate file-create request.
+    const auto custom_move =
+        service().handle("type/update", object({{"typeId", "type.rpc.header.move"},
+                                                {"expectedRevision", initial_revision},
+                                                {"relativePath", "types/rpc-header-move-custom.h"}}));
+    EXPECT_EQ(custom_move.at("type").at("fileBinding").at("relativePath").string(), "types/rpc-header-move-custom.h");
+    EXPECT_NE(std::ranges::find(custom_move.at("removedFiles").array(), "types/rpc-header-move-old.h",
+                                [](const auto& value) { return value.string(); }),
+              custom_move.at("removedFiles").array().end());
+    EXPECT_TRUE(service().handle("type/file/list", object({{"fileId", "type-file.rpc.header.move"}})).array().empty());
+
+    // Matching an existing path joins its binding and removes the newly empty custom header.
+    static_cast<void>(service().handle("type/file/create", object({{"fileId", "type-file.rpc.header.target"},
+                                                                   {"relativePath", "types/rpc-header-target.h"}})));
+    const auto target_revision = custom_move.at("type").at("revision").integer();
+    const auto existing_move = service().handle("type/update", object({{"typeId", "type.rpc.header.move"},
+                                                                       {"expectedRevision", target_revision},
+                                                                       {"relativePath", "types/rpc-header-target.h"}}));
+    EXPECT_EQ(existing_move.at("type").at("fileBinding").at("fileId").string(), "type-file.rpc.header.target");
+    EXPECT_NE(std::ranges::find(existing_move.at("removedFiles").array(), "types/rpc-header-move-custom.h",
+                                [](const auto& value) { return value.string(); }),
+              existing_move.at("removedFiles").array().end());
+    const auto target_files = service().handle("type/file/list", object({{"fileId", "type-file.rpc.header.target"}}));
+    ASSERT_EQ(target_files.array().size(), 1U);
+    EXPECT_NE(std::ranges::find(target_files.array().front().at("typeIds").array(), "type.rpc.header.move",
+                                [](const auto& value) { return value.string(); }),
+              target_files.array().front().at("typeIds").array().end());
+}
+
 /// Verifies rename, type assignment, enum-value, comment, refresh, and optimistic source mutations.
 TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTypes) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
