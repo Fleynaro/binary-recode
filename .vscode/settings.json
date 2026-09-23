@@ -6,5 +6,6 @@
     },
     "clangd.arguments": [
         "--experimental-modules-support",
-    ]
+    ],
+    "cmake.sourceDirectory": "${workspaceFolder}"
 }
