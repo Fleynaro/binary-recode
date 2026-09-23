@@ -1117,7 +1117,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
               "type.uint64");
 }
 
-/// Verifies custom structure-pointer headers are imported in both generated function files and survive field renames.
+/// Verifies custom structure-pointer headers are imported by the function header, not duplicated in its source.
 TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsHeaderAndRegeneratesSource) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
@@ -1221,7 +1221,9 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     EXPECT_NE(typed_source.find("field_0x18"), std::string::npos) << typed_source;
     EXPECT_NE(typed_source.find("uint32_t param_2"), std::string::npos) << typed_source;
     const std::string type_include = "#include \"../../types/rpc-damage-ped.h\"";
-    EXPECT_NE(typed_source.find(type_include), std::string::npos) << typed_source;
+    const std::string primitives_include = "#include \"../../types/primitives.h\"";
+    EXPECT_EQ(typed_source.find(type_include), std::string::npos) << typed_source;
+    EXPECT_EQ(typed_source.find(primitives_include), std::string::npos) << typed_source;
 
     auto header_path = source_path;
     header_path.replace_extension(".h");
@@ -1231,6 +1233,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     header_content << header_file.rdbuf();
     header_file.close();
     EXPECT_NE(header_content.str().find(type_include), std::string::npos) << header_content.str();
+    EXPECT_NE(header_content.str().find(primitives_include), std::string::npos) << header_content.str();
 
     const auto function_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
     const auto field_entry = std::ranges::find_if(function_map.at("entries").array(), [](const auto& entry) {

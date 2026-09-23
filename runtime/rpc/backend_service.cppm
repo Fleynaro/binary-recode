@@ -1527,10 +1527,10 @@ private:
                        {"files", std::move(files)}});
     }
 
-    /// Resolves function signature and local types to the generated headers required by one function file.
-    [[nodiscard]] std::vector<std::string> function_type_header_includes(const core::FunctionSnapshot& function,
-                                                                         const std::filesystem::path& target_path,
-                                                                         bool include_local_variables) const {
+    /// Resolves function signature and local types to the generated function header dependencies.
+    [[nodiscard]] std::vector<std::string>
+    function_type_header_includes(const core::FunctionSnapshot& function,
+                                  const std::filesystem::path& target_path) const {
         if (!facade_)
             return {};
 
@@ -1540,9 +1540,8 @@ private:
             for (const auto& parameter : function.signature->parameters)
                 referenced_types.insert(parameter.type.value());
         }
-        if (include_local_variables)
-            for (const auto& variable : function.variables)
-                referenced_types.insert(variable.type.value());
+        for (const auto& variable : function.variables)
+            referenced_types.insert(variable.type.value());
 
         const auto bindings = facade_->query()->data_type_files();
         std::set<std::string> include_paths;
@@ -1889,9 +1888,8 @@ private:
             artifact.source =
                 replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
 
-        // Keep generated translation units self-contained like the mock
-        // backend: include the own declaration, called functions, and every
-        // referenced signature or local-variable type.
+        // The own declaration header carries the function's type dependencies.
+        // Add only directly called function headers to avoid duplicate type includes.
         const auto source_relative_path = function_source_relative_path(function, ".cpp");
         const auto source_parent = source_relative_path.parent_path();
         const auto callees = called_functions(function);
@@ -1903,9 +1901,6 @@ private:
             if (included_headers.insert(include_path).second)
                 includes += "#include \"" + include_path + "\"\n";
         }
-        for (const auto& include_path : function_type_header_includes(function, source_relative_path, true))
-            if (included_headers.insert(include_path).second)
-                includes += "#include \"" + include_path + "\"\n";
         includes.push_back('\n');
         artifact.source = includes + artifact.source;
 
@@ -2301,7 +2296,7 @@ private:
     [[nodiscard]] std::string generated_function_header(const core::FunctionSnapshot& function,
                                                         std::string_view source) const {
         const auto relative_header = function_source_relative_path(function, ".h");
-        const auto type_includes = function_type_header_includes(function, relative_header, false);
+        const auto type_includes = function_type_header_includes(function, relative_header);
         std::string header = "#pragma once\n\n";
         for (const auto& include_path : type_includes)
             header += "#include \"" + include_path + "\"\n";
