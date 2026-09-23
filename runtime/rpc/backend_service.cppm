@@ -1771,6 +1771,7 @@ private:
     struct GeneratedFunctionArtifact final {
         std::string source;
         std::string high_pcode;
+        std::optional<core::FunctionSignature> signature;
         JsonValue::Array high_pcode_operations;
         JsonValue::Array high_pcode_values;
         JsonValue::Array high_pcode_instructions;
@@ -1832,6 +1833,7 @@ private:
                            "Decompiler failed for " + function.key.entity.value() + ": " + result.error().message};
         GeneratedFunctionArtifact artifact;
         artifact.source = result->c_source;
+        artifact.signature = function_signature_for_source(function, result->c_source);
         artifact.high_pcode = result->high_pcode;
         std::map<std::uint32_t, std::string> value_labels;
         std::map<std::uint32_t, std::vector<std::string>> value_uses;
@@ -2026,7 +2028,7 @@ private:
                  }()},
             }));
         }
-        const auto function_name_offset = artifact.source.find(function.name);
+        const auto function_name_offset = artifact.source.find(function.name, includes.size());
         if (function_name_offset != std::string::npos) {
             const auto [start_line, start_character] = position(function_name_offset);
             const auto [end_line, end_character] = position(function_name_offset + function.name.size());
@@ -2036,6 +2038,8 @@ private:
                         {"entityId", function.key.entity.value()},
                         {"name", function.name}}));
         }
+        append_function_signature_type_entries(artifact.entries, function, artifact.source, artifact.signature,
+                                               includes.size());
         // Preserve call-site identity in the same source-map entries used by
         // the mock backend.  The decompiler's `funcname` nodes carry the
         // rendered token and the originating call address, while the projected
@@ -2463,6 +2467,7 @@ private:
                         {"name", function.name},
                     }));
                 }
+                append_function_signature_type_entries(entries, function, header, artifact.signature);
             } else {
                 entries = artifact.entries;
                 mappings = artifact.instruction_mappings;
@@ -2732,6 +2737,189 @@ private:
         return JsonValue{};
     }
 
+    /// Recovers the mutable function signature from generated C when analysis has not projected one yet.
+    [[nodiscard]] std::optional<core::FunctionSignature>
+    function_signature_for_source(const core::FunctionSnapshot& function, std::string_view source) const {
+        if (function.signature)
+            return function.signature;
+        if (!facade_ || source.empty())
+            return std::nullopt;
+
+        const auto open = source.find('(');
+        const auto name_offset =
+            open == std::string_view::npos ? std::string_view::npos : source.rfind(function.name, open);
+        if (name_offset == std::string_view::npos)
+            return std::nullopt;
+        const auto line_start = source.rfind('\n', name_offset);
+        auto return_type =
+            std::string(source.substr(line_start == std::string_view::npos ? 0U : line_start + 1U,
+                                      name_offset - (line_start == std::string_view::npos ? 0U : line_start + 1U)));
+        const auto trim = [](std::string& text) {
+            const auto first = text.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) {
+                text.clear();
+                return;
+            }
+            const auto last = text.find_last_not_of(" \t\r\n");
+            text = text.substr(first, last - first + 1U);
+        };
+        trim(return_type);
+        const auto normalize = [](std::string_view spelling) {
+            std::string normalized;
+            for (const auto character : spelling)
+                if (!std::isspace(static_cast<unsigned char>(character)))
+                    normalized.push_back(character);
+            return normalized;
+        };
+        std::map<std::string, core::DataTypeId> type_ids_by_spelling;
+        for (const auto& candidate : facade_->query()->data_types())
+            type_ids_by_spelling.try_emplace(normalize(source_type_spelling_for_id(candidate.id)),
+                                             core::DataTypeId{candidate.id});
+        const auto resolve_type = [&](std::string_view spelling) -> std::optional<core::DataTypeId> {
+            const auto resolved = type_ids_by_spelling.find(normalize(spelling));
+            return resolved == type_ids_by_spelling.end() ? std::nullopt
+                                                          : std::optional<core::DataTypeId>{resolved->second};
+        };
+        const auto resolve_return_type = [&](std::string spelling) -> std::optional<core::DataTypeId> {
+            while (!spelling.empty()) {
+                if (const auto type_id = resolve_type(spelling))
+                    return *type_id;
+                if (spelling == "void")
+                    return core::DataTypeId{"type.void"};
+                const auto separator = spelling.find_last_of(" \t");
+                if (separator == std::string::npos)
+                    break;
+                spelling.resize(separator);
+                trim(spelling);
+            }
+            return std::nullopt;
+        };
+        const auto return_type_id = resolve_return_type(return_type);
+        if (!return_type_id)
+            return std::nullopt;
+        const auto close = source.find(')', open + 1U);
+        if (open == std::string_view::npos || close == std::string_view::npos)
+            return std::nullopt;
+
+        core::FunctionSignature signature;
+        signature.return_type = *return_type_id;
+        auto cursor = open + 1U;
+        std::uint32_t ordinal = 0;
+        while (cursor < close) {
+            const auto comma = source.find(',', cursor);
+            const auto segment_end = comma == std::string_view::npos || comma > close ? close : comma;
+            std::string parameter(source.substr(cursor, segment_end - cursor));
+            trim(parameter);
+            if (!parameter.empty() && parameter != "void") {
+                const auto separator = parameter.find_last_of(" \t");
+                const auto parameter_name = separator == std::string::npos ? "param_" + std::to_string(ordinal + 1U)
+                                                                           : parameter.substr(separator + 1U);
+                auto parameter_type = separator == std::string::npos ? parameter : parameter.substr(0, separator);
+                trim(parameter_type);
+                const auto parameter_type_id = resolve_type(parameter_type);
+                if (!parameter_type_id)
+                    return std::nullopt;
+                signature.parameters.push_back(
+                    core::FunctionParameter{parameter_name, *parameter_type_id, {}, ordinal, false});
+                ++ordinal;
+            }
+            if (segment_end == close)
+                break;
+            cursor = segment_end + 1U;
+        }
+        return signature;
+    }
+
+    /// Maps generated function return and parameter type tokens to their owning editable symbols.
+    void append_function_signature_type_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
+                                                std::string_view source,
+                                                const std::optional<core::FunctionSignature>& signature,
+                                                std::size_t search_start = 0U) const {
+        if (!facade_ || !signature)
+            return;
+        const auto function_id = function.key.entity.value();
+        const auto name_offset = source.find(function.name, search_start);
+        if (name_offset == std::string_view::npos)
+            return;
+        const auto open = source.find('(', name_offset + function.name.size());
+        const auto close = open == std::string_view::npos ? std::string_view::npos : source.find(')', open + 1U);
+        if (open == std::string_view::npos || close == std::string_view::npos)
+            return;
+
+        std::vector<std::size_t> line_starts{0U};
+        for (std::size_t offset = 0; offset < source.size(); ++offset)
+            if (source[offset] == '\n')
+                line_starts.push_back(offset + 1U);
+        const auto position = [&line_starts](std::size_t offset) {
+            const auto iterator = std::upper_bound(line_starts.begin(), line_starts.end(), offset);
+            const auto line = static_cast<std::uint32_t>(std::distance(line_starts.begin(), iterator) - 1);
+            return std::pair{line, static_cast<std::uint32_t>(offset - line_starts[line])};
+        };
+        const auto range_for = [&](std::size_t start, std::size_t end) {
+            const auto [start_line, start_character] = position(start);
+            const auto [end_line, end_character] = position(end);
+            return source_range(start_line, start_character, end_line, end_character);
+        };
+        const auto type_token = [&](std::string_view type_id) -> std::optional<std::string> {
+            if (type_id == "type.void")
+                return "void";
+            std::set<std::string> visited;
+            auto type = facade_->query()->data_type(type_id);
+            while (type && (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) &&
+                   visited.insert(type->id).second)
+                type = facade_->query()->data_type(type->element_type);
+            if (!type)
+                return std::nullopt;
+            return type->name;
+        };
+        const auto make_entry = [&](std::size_t start, std::size_t end, std::string_view type_id,
+                                    std::string_view owner_id, std::string_view parameter_id = {},
+                                    std::string_view symbol_name = {}) {
+            const auto token = type_token(type_id);
+            if (!token)
+                return;
+            auto entry = object({{"range", range_for(start, end)},
+                                 {"entityType", "type"},
+                                 {"entityId", std::string{type_id}},
+                                 {"name", symbol_name.empty() ? *token : std::string{symbol_name}},
+                                 {"typeId", std::string{type_id}},
+                                 {"ownerTypeId", std::string{owner_id}},
+                                 {"editTarget", "type"}})
+                             .object();
+            if (!parameter_id.empty())
+                entry.emplace("fieldId", std::string{parameter_id});
+            entries.emplace_back(JsonValue{std::move(entry)});
+        };
+
+        const auto declaration_start = source.rfind('\n', name_offset);
+        const auto return_start = declaration_start == std::string_view::npos ? 0U : declaration_start + 1U;
+        const auto return_type = type_token(signature->return_type.value());
+        if (return_type) {
+            const auto declaration_prefix = source.substr(return_start, name_offset - return_start);
+            if (const auto token_start = find_identifier(declaration_prefix, *return_type))
+                make_entry(return_start + *token_start, return_start + *token_start + return_type->size(),
+                           signature->return_type.value(), function_id, {}, *return_type);
+        }
+
+        auto segment_start = open + 1U;
+        for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
+            const auto& parameter = signature->parameters[index];
+            const auto comma = source.find(',', segment_start);
+            const auto segment_end = comma == std::string_view::npos || comma > close ? close : comma;
+            const auto segment = source.substr(segment_start, segment_end - segment_start);
+            const auto name_position = find_identifier(segment, parameter.name);
+            const auto token = type_token(parameter.type.value());
+            if (name_position && token) {
+                if (const auto type_position = find_identifier(segment.substr(0, *name_position), *token)) {
+                    const auto parameter_id = function_id + ".parameter." + std::to_string(index);
+                    make_entry(segment_start + *type_position, segment_start + *type_position + token->size(),
+                               parameter.type.value(), function_id, parameter_id, parameter.name);
+                }
+            }
+            segment_start = segment_end + 1U;
+        }
+    }
+
     /// Returns a mutation response for supported generated-source operations.
     [[nodiscard]] JsonValue source_mutation(const JsonValue& params, std::string_view operation) {
         const auto id =
@@ -2756,6 +2944,35 @@ private:
                 params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
             if (!facade_ || !facade_->query()->data_type(target))
                 throw RpcError{-32602, "Unknown assigned data type: " + target};
+            if (target_kind == "return-type") {
+                for (const auto& function : functions_) {
+                    if (function.key.entity.value() != owner_type_id)
+                        continue;
+                    const auto artifact = generated_function_artifact(function);
+                    if (!artifact.signature)
+                        throw RpcError{-32602, "Function return type has no recoverable signature: " + owner_type_id};
+                    auto signature = *artifact.signature;
+                    signature.return_type = core::DataTypeId{target};
+                    const core::contracts::CommandRequest request{
+                        core::CommandId{"rpc-set-return-type-" + id + "-" + std::to_string(source_version())},
+                        core::ProjectId{descriptor_.id},
+                        core::CorrelationId{"rpc-set-return-type-correlation-" + id},
+                        std::nullopt,
+                        facade_->query()->current_revision(),
+                        core::contracts::ExecutionMode::inline_mode,
+                        core::contracts::WorkPriority::interactive,
+                        core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
+                    const auto committed = facade_->execute(request);
+                    if (!committed)
+                        throw RpcError{-32602, committed.error().message};
+                    if (committed->status != core::contracts::CommandStatus::completed)
+                        throw RpcError{-32001, "Function return type assignment did not complete"};
+                    refresh_model();
+                    ++source_revision_;
+                    const auto revision = committed->committed_revision.value_or(core::Revision{source_version()});
+                    return type_mutation_result(id, revision.value, owner_type_id);
+                }
+            }
             if (target_kind == "parameter") {
                 const auto separator = id.find(".parameter.");
                 if (separator == std::string::npos)
@@ -2776,52 +2993,9 @@ private:
                         const auto decompiled = facade_->decompile(function.key).get();
                         if (!decompiled || decompiled->c_source.empty())
                             throw RpcError{-32602, "Function parameter has no recoverable signature: " + id};
-                        const auto open = decompiled->c_source.find('(');
-                        const auto close = decompiled->c_source.find(')', open == std::string::npos ? 0 : open + 1);
-                        if (open == std::string::npos || close == std::string::npos || close <= open + 1)
+                        recovered_signature = function_signature_for_source(function, decompiled->c_source);
+                        if (!recovered_signature)
                             throw RpcError{-32602, "Function parameter signature could not be recovered: " + id};
-                        core::FunctionSignature signature;
-                        signature.return_type = core::DataTypeId{"type.void"};
-                        const auto parameter_text = decompiled->c_source.substr(open + 1, close - open - 1);
-                        const auto available_types = facade_->query()->data_types();
-                        std::size_t cursor = 0;
-                        while (cursor < parameter_text.size()) {
-                            const auto comma = parameter_text.find(',', cursor);
-                            const auto end = comma == std::string::npos ? parameter_text.size() : comma;
-                            const auto first = parameter_text.find_first_not_of(" \t\r\n", cursor);
-                            const auto last = parameter_text.find_last_not_of(" \t\r\n", end == 0 ? 0 : end - 1);
-                            if (first != std::string::npos && last >= first) {
-                                const auto parameter = parameter_text.substr(first, last - first + 1);
-                                const auto name_start = parameter.find_last_of(" \t");
-                                const auto name = name_start == std::string::npos
-                                                      ? "param_" + std::to_string(signature.parameters.size() + 1)
-                                                      : parameter.substr(name_start + 1);
-                                auto declared_type =
-                                    name_start == std::string::npos ? std::string{} : parameter.substr(0, name_start);
-                                while (!declared_type.empty() &&
-                                       (declared_type.back() == ' ' || declared_type.back() == '\t'))
-                                    declared_type.pop_back();
-                                // Resolve each original spelling independently to preserve untouched parameters.
-                                const auto registered_type =
-                                    std::ranges::find_if(available_types, [&](const auto& candidate) {
-                                        return source_type_spelling_for_id(candidate.id) == declared_type;
-                                    });
-                                if (registered_type == available_types.end())
-                                    throw RpcError{-32602, "Function parameter type is not registered in the recovered "
-                                                           "signature: " +
-                                                               declared_type};
-                                signature.parameters.push_back(
-                                    core::FunctionParameter{name,
-                                                            core::DataTypeId{registered_type->id},
-                                                            {},
-                                                            static_cast<std::uint32_t>(signature.parameters.size()),
-                                                            false});
-                            }
-                            if (comma == std::string::npos)
-                                break;
-                            cursor = comma + 1;
-                        }
-                        recovered_signature = std::move(signature);
                     }
                     if (index >= recovered_signature->parameters.size())
                         throw RpcError{-32602, "Function parameter ordinal is outside the recovered signature: " + id};

@@ -1,103 +1,72 @@
-# RPC Type Include Review
-# Review Report
+# RPC Module Review Report
 
-## Scope And Assumptions
+## Review Scope
 
-- [x] Scope confirmed: follow-up diff on `re/rpc-type-import-20260923`, based on `8000037`.
-- [x] Review date: 2026-09-23.
-- [x] Reviewer: Kilo coding agent.
-- [x] Reviewed [`backend_service.cppm`](backend_service.cppm), [`backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm), and [`README.md`](README.md).
-- [x] Assumption: generated type declarations and their owning file paths are represented by canonical `DataTypeDescriptor` and `DataTypeFileBinding` records.
-- [x] The frontend checkout was not reviewed or changed; the reported defect and requested fix are within backend RPC source materialization.
-- [x] Confirmed the uncommitted `header-file-picker` backend diff against its worktree base on 2026-09-23; reviewer: Kilo.
-- [x] Inspected [backend_service.cppm](backend_service.cppm), [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm), and [README.md](README.md).
-- [x] Assumption: selectable existing headers are generated type-file bindings; custom paths follow the backend's existing normalized `types/*.h` validation.
-- [x] Inspected tests and validation results for custom-path creation, exact-path reuse, binding transfer, and empty-header deletion.
-- [x] Validation status: focused RPC build/integration tests passed; clang-tidy limitation is recorded below.
-- [x] Areas not inspected: unrelated runtime services and full-project `NEW` integration targets.
+- [x] Scope confirmed: reviewed the uncommitted diff in `runtime/rpc` against baseline commit `91a5fc9`.
+- [x] Source inspected: [`backend_service.cppm`](backend_service.cppm), including generated-function source maps, signature recovery, return-type mutation, parameter-type mutation, and function-name ranges.
+- [x] Tests inspected: [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm), especially `DamageFunctionStructurePointerTypeImportsHeaderAndRegeneratesSource`.
+- [x] Assumptions recorded: source tokens are generated from the function declarator; stable synthetic parameter IDs use `<function-id>.parameter.<ordinal>`.
+- [x] Areas not inspected: unrelated RPC methods and non-RPC services.
+- Reviewer: Kilo.
+- Review date: 2026-09-24.
+- Reviewed diff: uncommitted changes against `91a5fc9`; no commit was created.
 
-## Findings
-
-### critical
+## Critical
 
 No findings.
+- [x] No critical remediation is outstanding.
 
-### high
-
-No findings.
-
-### medium
+## High
 
 No findings.
+- [x] No high remediation is outstanding.
 
-### low
+## Medium
 
 No findings.
+- [x] No medium remediation is outstanding.
+
+## Low
+
+No findings.
+- [x] No low remediation is outstanding.
 
 ## Verified Strengths
 
-- [x] Function headers derive includes from canonical signature and local-variable types; function sources receive these types through their own header.
-- [x] Pointer and array type wrappers resolve to the element declaration because wrappers do not materialize standalone headers.
-- [x] Include paths are relative to each generated function file, sorted deterministically, and duplicate source includes are suppressed.
-- [x] The regression test assigns a custom structure-pointer type over RPC and verifies its owning header is included in `.h` but not repeated directly in `.cpp`.
+- Function-name ranges in `.cpp` are searched after generated includes, avoiding accidental mapping to the function's own header path.
+- Return and parameter type entries carry their exact source range, current `typeId`, `editTarget`, function owner, and parameter ID where applicable.
+- The integration test resolves the current function name from both `.cpp` and `.h` maps as well as resolving return and parameter types.
+- Return-type mutation uses `AssignFunctionSignature` and rejects an unrecoverable signature rather than silently changing a function.
+- Signature recovery strips trailing calling-convention text when matching registered return types and accepts the explicit `void` case.
+- Added integration assertions cover type resolution in both generated files and verify return-type regeneration.
 
 ## Reviewed Areas With No Findings
 
-- [x] Type dependency selection in [`backend_service.cppm`](backend_service.cppm) and the contract that `.cpp` imports types through its own header.
-- [x] Function declaration header generation and include de-duplication in [`backend_service.cppm`](backend_service.cppm).
-- [x] Real-PE regression setup, assertions, and generated file stream lifetime in [`backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm).
-- [x] RPC module documentation describing the new generated include behavior in [`README.md`](README.md).
-
-- [x] Finding remediation tracking: no findings require remediation.
-
-## Verified Strengths
-
-- A path-only update resolves an exact existing binding or allocates a collision-checked binding ID for a new path.
-- Type and destination binding are committed together when ownership changes; the previous binding is removed when its last type moves.
-- Runtime coverage asserts both removed paths and destination membership for custom and existing destinations.
-
-## Reviewed Areas With No Findings
-
-- Type update input validation, optimistic revision handling, destination membership, and response construction.
-- Integration coverage for old-header removal and exact relative-path reuse.
+- [`backend_service.cppm`](backend_service.cppm): return-token ownership and parameter-token ordinal mapping align with the extension's existing source mutation route.
+- [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm): stream handles are closed before generated files are rewritten on Windows.
 
 ## Validation Results
 
-- [x] `build.bat rpc` with the focused regression filter: isolated RPC targets compiled and the test passed (CTest `1/1`, 51.74 seconds).
-- [x] `& .\format.bat rpc`: passed; 13 RPC C++ files processed.
-- [x] `& .\tidy.bat rpc --check`: wrapper passed; clang-tidy skipped all 13 MSVC `.ifc` module consumers.
-- [x] `git diff --check`: passed; final worktree inspection confirmed only RPC source, test, documentation, and task/review reports changed.
+- [x] `cmd /c "build.bat rpc"`: full RPC integration suite passed, 25 test cases, 351.27 seconds.
+- [x] Focused `DamageFunctionStructurePointerTypeImportsHeaderAndRegeneratesSource` rerun after final source-map assertions and signature lookup changes: passed, 64.57 seconds.
+- [x] Repository RPC format wrapper completed successfully and formatted 13 files.
+- [x] RPC tidy check completed but processed 0 files and skipped all 13 module consumers because clang-tidy cannot parse the MSVC module interfaces in this configuration.
+- [x] `git diff --check`: passed.
 
 ## Unresolved Questions
 
-- [x] None requiring user confirmation.
+- [x] No unresolved design decision blocks the reviewed scope.
 
 ## Residual Risks
 
-- [x] clang-tidy did not analyze C++ module consumers; compiler build and focused RPC integration test provide available validation.
-- [x] `build.bat all` is not planned because the change is confined to RPC include placement; focused RPC integration validation is appropriate.
+- [x] Signature recovery intentionally supports the emitted one-line declaration and simple comma-separated parameters; nested function-pointer declarators and other unusual C declarators were not exercised.
+- [x] If a non-void return spelling cannot be resolved to a registered data type, recovery fails without mutating the function. No incorrect fallback mutation is performed.
+- [x] clang-tidy provided no source analysis because every `.cppm` translation unit was skipped for the documented MSVC `.ifc` limitation.
 
-## Remediation Tracking And Follow-Up
+## Previous Review History
 
-- [x] Critical findings remediation: not applicable; no findings.
-- [x] High findings remediation: not applicable; no findings.
-- [x] Medium findings remediation: not applicable; no findings.
-- [x] Low findings remediation: not applicable; no findings.
-- [x] Final follow-up decision: no findings; the duplicate direct includes were removed from generated `.cpp` files and the focused regression passes.
-- `build.bat rpc`: passed; 247-second cold build including registered RPC integration tests.
-- `tidy.bat rpc --check`: wrapper completed but skipped all 13 module-consumer translation units because the configured clang-tidy workflow cannot consume MSVC `.ifc` files; zero files were analyzed.
-- `git diff --check`: passed.
+- [x] Earlier 2026-09-23 RPC reviews remain preserved in Git revision `91a5fc9` at `runtime/rpc/REVIEW_REPORT.md`; those reviews covered generated type includes and type-header path moves.
 
-## Unresolved Questions
+## Final Follow-Up Decision
 
-- None affecting this module's implemented contract.
-
-## Residual Risks
-
-- clang-tidy could not analyze C++ module consumers in this environment. Focused MSVC compilation and runtime tests passed.
-- Header paths remain constrained by the existing `types/` ownership model; unrelated function/common headers are not type-file bindings.
-
-## Follow-Up Decision
-
-- [x] No critical, high, or medium findings remain; no remediation follow-up is required.
-- [x] Keep the focused RPC integration test as the regression gate for path-based moves.
+- [x] No critical, high, or medium findings were identified; no remediation is requested by this review.

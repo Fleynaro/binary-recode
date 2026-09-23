@@ -1387,12 +1387,69 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     ASSERT_TRUE(type_file) << "Unable to read generated custom type header: " << type_path;
     const std::string type_content((std::istreambuf_iterator<char>(type_file)), std::istreambuf_iterator<char>());
     EXPECT_NE(type_content.find(primitives_include), std::string::npos) << type_content;
+    type_file.close();
 
     const auto function_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
-    const auto field_entry = std::ranges::find_if(function_map.at("entries").array(), [](const auto& entry) {
+    // Generated tokens preserve function identity plus return and parameter type owners in readonly files.
+    const auto function_name_entry = std::ranges::find_if(function_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "function" && entry.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_name_entry, function_map.at("entries").array().end())
+        << "generated function definition did not map its own name";
+    const auto resolved_function = service().handle(
+        "source/resolveSymbol", object({{"documentPath", source_path.string()},
+                                        {"line", function_name_entry->at("range").at("startLine")},
+                                        {"character", function_name_entry->at("range").at("startCharacter")}}));
+    ASSERT_FALSE(resolved_function.is_null());
+    EXPECT_EQ(resolved_function.at("entityType").string(), "function");
+    EXPECT_EQ(resolved_function.at("entityId").string(), function_id);
+    const auto return_type_entry = std::ranges::find_if(function_map.at("entries").array(), [&](const auto& entry) {
+        return entry.find("ownerTypeId") != nullptr && entry.at("ownerTypeId").string() == function_id &&
+               entry.find("fieldId") == nullptr && entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(return_type_entry, function_map.at("entries").array().end())
+        << "generated function source did not map its return type";
+    const auto resolved_return_type = service().handle(
+        "source/resolveSymbol", object({{"documentPath", source_path.string()},
+                                        {"line", return_type_entry->at("range").at("startLine")},
+                                        {"character", return_type_entry->at("range").at("startCharacter")}}));
+    ASSERT_FALSE(resolved_return_type.is_null());
+    EXPECT_EQ(resolved_return_type.at("editTarget").string(), "type");
+    EXPECT_EQ(resolved_return_type.at("ownerTypeId").string(), function_id);
+    const auto parameter_type_entry = std::ranges::find_if(function_map.at("entries").array(), [&](const auto& entry) {
+        return entry.find("fieldId") != nullptr && entry.at("fieldId").string() == parameter_2_id &&
+               entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(parameter_type_entry, function_map.at("entries").array().end())
+        << "generated function source did not map its parameter type";
+    EXPECT_EQ(parameter_type_entry->at("typeId").string(), "type.uint32");
+
+    const auto header_map = service().handle("source/map", object({{"documentPath", header_path.string()}}));
+    EXPECT_TRUE(std::ranges::any_of(header_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "function" && entry.at("entityId").string() == function_id;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(header_map.at("entries").array(), [&](const auto& entry) {
+        return entry.find("ownerTypeId") != nullptr && entry.at("ownerTypeId").string() == function_id &&
+               entry.at("editTarget").string() == "type";
+    }));
+    const auto return_type_assigned = service().handle("source/setSymbolType", object({{"symbolId", function_id},
+                                                                                       {"targetKind", "return-type"},
+                                                                                       {"ownerTypeId", function_id},
+                                                                                       {"newTypeId", "type.uint32"}}));
+    EXPECT_EQ(return_type_assigned.at("entityId").string(), function_id);
+    EXPECT_NE(read_source().find("uint32_t default FUN_140001A00("), std::string::npos) << read_source();
+    std::ifstream changed_header_file(header_path, std::ios::binary);
+    ASSERT_TRUE(changed_header_file) << "Unable to read generated damage header: " << header_path;
+    const std::string changed_header((std::istreambuf_iterator<char>(changed_header_file)),
+                                     std::istreambuf_iterator<char>());
+    changed_header_file.close();
+    EXPECT_NE(changed_header.find("uint32_t default FUN_140001A00("), std::string::npos) << changed_header;
+
+    const auto updated_function_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
+    const auto field_entry = std::ranges::find_if(updated_function_map.at("entries").array(), [](const auto& entry) {
         return entry.at("entityType").string() == "field" && entry.at("entityId").string() == "field.rpc.damage.ped.18";
     });
-    ASSERT_NE(field_entry, function_map.at("entries").array().end())
+    ASSERT_NE(field_entry, updated_function_map.at("entries").array().end())
         << "generated function source did not map its structure field occurrence";
     const auto field_symbol = service().handle("source/resolveSymbol",
                                                object({{"documentPath", source_path.string()},
