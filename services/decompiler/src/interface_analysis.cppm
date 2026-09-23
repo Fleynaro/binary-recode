@@ -74,9 +74,7 @@ public:
 /// terminate and restart the main emulator loop as needed. The emulator itself makes no use
 /// of this routine or the associated state variable \b emu_halted.
 /// \param val is what the halt state of the emulator should be set to
-inline void Emulate::setHalt(bool val)
-
-{
+inline void Emulate::setHalt(bool val) {
     emu_halted = val;
 }
 
@@ -84,9 +82,7 @@ inline void Emulate::setHalt(bool val)
 /// terminate and restart the main emulator loop as needed.  The emulator itself makes no use
 /// of this routine or the associated state variable \b emu_halted.
 /// \return \b true if the emulator is in a "halted" state.
-inline bool Emulate::getHalt(void) const
-
-{
+inline bool Emulate::getHalt(void) const {
     return emu_halted;
 }
 
@@ -198,7 +194,6 @@ public:
     };
 
     bool PutsCallBack::addressCallback(const Address &addr)
-
     {
       MemoryState *mem = emulate->getMemoryState();
       uint1 buffer[256];
@@ -837,9 +832,7 @@ public:
 
 /// \param op2 is the range to compare \b this to
 /// \return \b true if the two ranges are equal
-inline bool CircleRange::operator==(const CircleRange& op2) const
-
-{
+inline bool CircleRange::operator==(const CircleRange& op2) const {
     if (isempty != op2.isempty)
         return false;
     if (isempty)
@@ -866,9 +859,7 @@ inline bool CircleRange::operator==(const CircleRange& op2) const
 /// \param op2left is the left boundary of the second range
 /// \param op2right is the right boundary of the second range
 /// \return the character code of the normalized overlap category
-inline char CircleRange::encodeRangeOverlaps(uintb op1left, uintb op1right, uintb op2left, uintb op2right)
-
-{
+inline char CircleRange::encodeRangeOverlaps(uintb op1left, uintb op1right, uintb op2left, uintb op2right) {
     int4 val = (op1left <= op1right) ? 0x20 : 0;
     val |= (op1left <= op2left) ? 0x10 : 0;
     val |= (op1left <= op2right) ? 0x8 : 0;
@@ -883,9 +874,7 @@ inline char CircleRange::encodeRangeOverlaps(uintb op1left, uintb op1right, uint
 /// \param num is the index selecting an Equation
 /// \param slot is the indicated slot
 /// \return \b true if the Equation exists and applies
-inline bool ValueSet::doesEquationApply(int4 num, int4 slot) const
-
-{
+inline bool ValueSet::doesEquationApply(int4 num, int4 slot) const {
     if (num < equations.size()) {
         if (equations[num].slot == slot) {
             if (equations[num].typeCode == typeCode)
@@ -897,9 +886,7 @@ inline bool ValueSet::doesEquationApply(int4 num, int4 slot) const
 
 /// \param vertex is the node that will be prepended
 /// \param part is the Partition being modified
-inline void ValueSetSolver::partitionPrepend(ValueSet* vertex, Partition& part)
-
-{
+inline void ValueSetSolver::partitionPrepend(ValueSet* vertex, Partition& part) {
     vertex->next = part.startNode; // Attach new vertex to beginning of list
     part.startNode = vertex;       // Change the first value set to be the new vertex
     if (part.stopNode == (ValueSet*)0)
@@ -908,9 +895,7 @@ inline void ValueSetSolver::partitionPrepend(ValueSet* vertex, Partition& part)
 
 /// \param head is the partition to be prepended
 /// \param part is the given partition being modified (prepended to)
-inline void ValueSetSolver::partitionPrepend(const Partition& head, Partition& part)
-
-{
+inline void ValueSetSolver::partitionPrepend(const Partition& head, Partition& part) {
     head.stopNode->next = part.startNode;
     part.startNode = head.startNode;
     if (part.stopNode == (ValueSet*)0)
@@ -1696,9 +1681,7 @@ public:
 
 /// \param op2 is the other IndexPair to compare with \b this
 /// \return \b true if \b this is ordered before the other IndexPair
-inline bool JumpTable::IndexPair::operator<(const IndexPair& op2) const
-
-{
+inline bool JumpTable::IndexPair::operator<(const IndexPair& op2) const {
     if (blockPosition != op2.blockPosition)
         return (blockPosition < op2.blockPosition);
     return (addressIndex < op2.addressIndex);
@@ -1707,9 +1690,7 @@ inline bool JumpTable::IndexPair::operator<(const IndexPair& op2) const
 /// \param op1 is the first IndexPair to compare
 /// \param op2 is the second IndexPair to compare
 /// \return \b true if op1 is ordered before op2
-inline bool JumpTable::IndexPair::compareByPosition(const IndexPair& op1, const IndexPair& op2)
-
-{
+inline bool JumpTable::IndexPair::compareByPosition(const IndexPair& op1, const IndexPair& op2) {
     return (op1.blockPosition < op2.blockPosition);
 }
 
@@ -1739,9 +1720,7 @@ const char CircleRange::arrange[] = "gcgbegdagggggggeggggcgbggggggggcdfgggggggeg
 
 /// All the instantiations where left == right represent the same set. We
 /// normalize the representation so we can compare sets easily.
-void CircleRange::normalize(void)
-
-{
+void CircleRange::normalize(void) {
     if (left == right) {
         if (step != 1)
             left = left % step;
@@ -1752,9 +1731,7 @@ void CircleRange::normalize(void)
 }
 
 /// This method \b only works if \b step is 1
-void CircleRange::complement(void)
-
-{
+void CircleRange::complement(void) {
     if (isempty) {
         left = 0;
         right = 0;
@@ -1777,9 +1754,7 @@ void CircleRange::complement(void)
 ///   - neither 0 or 1  =>  the new range is empty
 ///
 /// \return \b true if the range contains both 0 and 1
-bool CircleRange::convertToBoolean(void)
-
-{
+bool CircleRange::convertToBoolean(void) {
     if (isempty)
         return false;
     bool contains_zero = contains(0);
@@ -1815,9 +1790,7 @@ bool CircleRange::convertToBoolean(void)
 /// \param myleft is a reference to the left boundary of the specified range
 /// \param myright is a reference to the right boundary of the specified range
 /// \return \b true if result is empty
-bool CircleRange::newStride(uintb mask, int4 step, int4 oldStep, uint4 rem, uintb& myleft, uintb& myright)
-
-{
+bool CircleRange::newStride(uintb mask, int4 step, int4 oldStep, uint4 rem, uintb& myleft, uintb& myright) {
     if (oldStep != 1) {
         uint4 oldRem = (uint4)(myleft % oldStep);
         if (oldRem != (rem % oldStep))
@@ -1855,9 +1828,7 @@ bool CircleRange::newStride(uintb mask, int4 step, int4 oldStep, uint4 rem, uint
 /// \param myleft is a reference to the left edge of the range to fit
 /// \param myright is a reference to the right edge of the range to fit
 /// \return \b true if the truncated domain is empty
-bool CircleRange::newDomain(uintb newMask, int4 newStep, uintb& myleft, uintb& myright)
-
-{
+bool CircleRange::newDomain(uintb newMask, int4 newStep, uintb& myleft, uintb& myright) {
     uintb rem;
     if (newStep != 1)
         rem = myleft % newStep;
@@ -1892,9 +1863,7 @@ bool CircleRange::newDomain(uintb newMask, int4 newStep, uintb& myleft, uintb& m
 /// \param rgt is the right boundary of the range
 /// \param size is the domain size in bytes (1,2,4,8,..)
 /// \param stp is the desired step (1,2,4,8,..)
-CircleRange::CircleRange(uintb lft, uintb rgt, int4 size, int4 stp)
-
-{
+CircleRange::CircleRange(uintb lft, uintb rgt, int4 size, int4 stp) {
     mask = calc_mask(size);
     step = stp;
     left = lft & mask;
@@ -1904,9 +1873,7 @@ CircleRange::CircleRange(uintb lft, uintb rgt, int4 size, int4 stp)
 
 /// The range contains only a single integer, 0 or 1, depending on the boolean parameter.
 /// \param val is the boolean parameter
-CircleRange::CircleRange(bool val)
-
-{
+CircleRange::CircleRange(bool val) {
     mask = 0xff;
     step = 1;
     left = val ? 1 : 0;
@@ -1918,9 +1885,7 @@ CircleRange::CircleRange(bool val)
 /// The stride is assumed to be 1.
 /// \param val is the single value
 /// \param size is the size of the mask in bytes
-CircleRange::CircleRange(uintb val, int4 size)
-
-{
+CircleRange::CircleRange(uintb val, int4 size) {
     mask = calc_mask(size);
     step = 1;
     left = val;
@@ -1932,9 +1897,7 @@ CircleRange::CircleRange(uintb val, int4 size)
 /// \param rgt is the right boundary of the range
 /// \param size is the size of the range domain in bytes
 /// \param stp is the step/stride of the range
-void CircleRange::setRange(uintb lft, uintb rgt, int4 size, int4 stp)
-
-{
+void CircleRange::setRange(uintb lft, uintb rgt, int4 size, int4 stp) {
     mask = calc_mask(size);
     left = lft & mask;
     right = rgt & mask;
@@ -1946,9 +1909,7 @@ void CircleRange::setRange(uintb lft, uintb rgt, int4 size, int4 stp)
 /// The stride is assumed to be 1.
 /// \param val is the single value
 /// \param size is the size of the mask in bytes
-void CircleRange::setRange(uintb val, int4 size)
-
-{
+void CircleRange::setRange(uintb val, int4 size) {
     mask = calc_mask(size);
     step = 1;
     left = val;
@@ -1958,9 +1919,7 @@ void CircleRange::setRange(uintb val, int4 size)
 
 /// Make a range of values that holds everything.
 /// \param size is the size (in bytes) of the range
-void CircleRange::setFull(int4 size)
-
-{
+void CircleRange::setFull(int4 size) {
     mask = calc_mask(size);
     step = 1;
     left = 0;
@@ -1969,9 +1928,7 @@ void CircleRange::setFull(int4 size)
 }
 
 /// \return the number of integers contained in this range
-uintb CircleRange::getSize(void) const
-
-{
+uintb CircleRange::getSize(void) const {
     if (isempty)
         return 0;
     uintb val;
@@ -1994,9 +1951,7 @@ uintb CircleRange::getSize(void) const
 /// most significant non-zero bit (of the absolute value). This routine returns
 /// the maximum information across all values in the range.
 /// \return the maximum information
-int4 CircleRange::getMaxInfo(void) const
-
-{
+int4 CircleRange::getMaxInfo(void) const {
     uintb halfPoint = mask ^ (mask >> 1);
     if (contains(halfPoint))
         return 8 * sizeof(uintb) - count_leading_zeros(halfPoint);
@@ -2015,9 +1970,7 @@ int4 CircleRange::getMaxInfo(void) const
 
 /// \param op2 is the specific range to test for containment.
 /// \return \b true if \b this contains the interval \b op2
-bool CircleRange::contains(const CircleRange& op2) const
-
-{
+bool CircleRange::contains(const CircleRange& op2) const {
     if (isempty)
         return op2.isempty;
     if (op2.isempty)
@@ -2052,9 +2005,7 @@ bool CircleRange::contains(const CircleRange& op2) const
 /// Check if a specific integer is a member of \b this range.
 /// \param val is the specific integer
 /// \return \b true if it is contained in \b this
-bool CircleRange::contains(uintb val) const
-
-{
+bool CircleRange::contains(uintb val) const {
     if (isempty)
         return false;
     if (step != 1) {
@@ -2082,9 +2033,7 @@ bool CircleRange::contains(uintb val) const
 /// If result is not zero, \b this is not modified.
 /// \param op2 is the range to union with
 /// \return the result code
-int4 CircleRange::circleUnion(const CircleRange& op2)
-
-{
+int4 CircleRange::circleUnion(const CircleRange& op2) {
     if (op2.isempty)
         return 0;
     if (isempty) {
@@ -2174,9 +2123,7 @@ int4 CircleRange::circleUnion(const CircleRange& op2)
 /// \param op2 is the other given range to combine with \b this
 /// \param maxStep is the step bound that can be induced for a container with two singles
 /// \return \b true if the container is everything (full)
-bool CircleRange::minimalContainer(const CircleRange& op2, int4 maxStep)
-
-{
+bool CircleRange::minimalContainer(const CircleRange& op2, int4 maxStep) {
     if (isSingle() && op2.isSingle()) {
         uintb min, max;
         if (getMin() < op2.getMin()) {
@@ -2250,9 +2197,7 @@ bool CircleRange::minimalContainer(const CircleRange& op2, int4 maxStep)
 
 /// Convert range to its complement.  The step is automatically converted to 1 first.
 /// \return the original step size
-int4 CircleRange::invert(void)
-
-{
+int4 CircleRange::invert(void) {
     int4 res = step;
     step = 1;
     complement();
@@ -2266,9 +2211,7 @@ int4 CircleRange::invert(void)
 /// If result is not zero, \b this is not modified
 /// \param op2 is the second range
 /// \return the intersection code
-int4 CircleRange::intersect(const CircleRange& op2)
-
-{
+int4 CircleRange::intersect(const CircleRange& op2) {
     int4 retval, newStep;
     uintb newMask, myleft, myright, op2left, op2right;
 
@@ -2384,9 +2327,7 @@ int4 CircleRange::intersect(const CircleRange& op2)
 /// \param nzmask is the putative mask
 /// \param size is a maximum size (in bytes) for the mask
 /// \return \b true if the mask is valid
-bool CircleRange::setNZMask(uintb nzmask, int4 size)
-
-{
+bool CircleRange::setNZMask(uintb nzmask, int4 size) {
     int4 trans = bit_transitions(nzmask, size);
     if (trans > 2)
         return false; // Too many transitions to form a valid range
@@ -2420,9 +2361,7 @@ bool CircleRange::setNZMask(uintb nzmask, int4 size)
 /// The boundaries of the range do not change except for the remainder modulo the new step.
 /// \param newStep is the new step amount
 /// \param rem is the desired phase (remainder of the values modulo the step)
-void CircleRange::setStride(int4 newStep, uintb rem)
-
-{
+void CircleRange::setStride(int4 newStep, uintb rem) {
     bool iseverything = (!isempty) && (left == right);
     if (newStep == step)
         return;
@@ -2443,9 +2382,7 @@ void CircleRange::setStride(int4 newStep, uintb rem)
 /// \param inSize is the storage size in bytes of the resulting input
 /// \param outSize is the storage size in bytes of the range to pull-back
 /// \return \b true if a valid range is formed in the pull-back
-bool CircleRange::pullBackUnary(OpCode opc, int4 inSize, int4 outSize)
-
-{
+bool CircleRange::pullBackUnary(OpCode opc, int4 inSize, int4 outSize) {
     uintb val;
     // If there is nothing in the output set, no input will map to it
     if (isempty)
@@ -2521,9 +2458,7 @@ bool CircleRange::pullBackUnary(OpCode opc, int4 inSize, int4 outSize)
 /// \param inSize is the storage size in bytes of the resulting input
 /// \param outSize is the storage size in bytes of the range to pull-back
 /// \return \b true if a valid range is formed in the pull-back
-bool CircleRange::pullBackBinary(OpCode opc, uintb val, int4 slot, int4 inSize, int4 outSize)
-
-{
+bool CircleRange::pullBackBinary(OpCode opc, uintb val, int4 slot, int4 inSize, int4 outSize) {
     bool yescomplement;
     bool bothTrueFalse;
 
@@ -2732,9 +2667,7 @@ bool CircleRange::pullBackBinary(OpCode opc, uintb val, int4 slot, int4 inSize, 
 /// \param constMarkup is the reference for passing back the constant relevant to the pull-back
 /// \param usenzmask specifies whether to use the NZMASK
 /// \return the input Varnode or NULL
-Varnode* CircleRange::pullBack(PcodeOp* op, Varnode** constMarkup, bool usenzmask)
-
-{
+Varnode* CircleRange::pullBack(PcodeOp* op, Varnode** constMarkup, bool usenzmask) {
     Varnode* res;
 
     if (op->numInput() == 1) {
@@ -2800,9 +2733,7 @@ Varnode* CircleRange::pullBack(PcodeOp* op, Varnode** constMarkup, bool usenzmas
 /// \param inSize is the storage space in bytes for the input
 /// \param outSize is the storage space in bytes for the output
 /// \return \b true if the result is known and forms a range
-bool CircleRange::pushForwardUnary(OpCode opc, const CircleRange& in1, int4 inSize, int4 outSize)
-
-{
+bool CircleRange::pushForwardUnary(OpCode opc, const CircleRange& in1, int4 inSize, int4 outSize) {
     if (in1.isempty) {
         isempty = true;
         return true;
@@ -2886,9 +2817,7 @@ bool CircleRange::pushForwardUnary(OpCode opc, const CircleRange& in1, int4 inSi
 /// \param maxStep is the maximum to allow step to grow via multiplication
 /// \return \b true if the result is known and forms a range
 bool CircleRange::pushForwardBinary(OpCode opc, const CircleRange& in1, const CircleRange& in2, int4 inSize,
-                                    int4 outSize, int4 maxStep)
-
-{
+                                    int4 outSize, int4 maxStep) {
     if (in1.isempty || in2.isempty) {
         isempty = true;
         return true;
@@ -3094,9 +3023,7 @@ bool CircleRange::pushForwardTrinary(OpCode opc, const CircleRange& in1, const C
 /// range, which must contain \b this.
 /// \param op2 is the given containing range
 /// \param leftIsStable is \b true if we want to match right boundaries
-void CircleRange::widen(const CircleRange& op2, bool leftIsStable)
-
-{
+void CircleRange::widen(const CircleRange& op2, bool leftIsStable) {
     if (leftIsStable) {
         uintb lmod = left % step;
         uintb mod = op2.right % step;
@@ -3122,9 +3049,7 @@ void CircleRange::widen(const CircleRange& op2, bool leftIsStable)
 /// \param c will contain the constant input to the op
 /// \param cslot will indicate the slot holding the constant
 /// \return the success code
-int4 CircleRange::translate2Op(OpCode& opc, uintb& c, int4& cslot) const
-
-{
+int4 CircleRange::translate2Op(OpCode& opc, uintb& c, int4& cslot) const {
     if (isempty)
         return 3;
     if (step != 1)
@@ -3171,9 +3096,7 @@ int4 CircleRange::translate2Op(OpCode& opc, uintb& c, int4& cslot) const
 }
 
 /// \param s is the stream to write to
-void CircleRange::printRaw(ostream& s) const
-
-{
+void CircleRange::printRaw(ostream& s) const {
     if (isempty) {
         s << "(empty)";
         return;
@@ -3202,9 +3125,7 @@ const int4 ValueSet::MAX_STEP = 32;
 ///
 /// \param v is the given Varnode to attach to
 /// \param tCode indicates whether to treat values as constants are relative offsets
-void ValueSet::setVarnode(Varnode* v, int4 tCode)
-
-{
+void ValueSet::setVarnode(Varnode* v, int4 tCode) {
     typeCode = tCode;
     vn = v;
     vn->setValueSet(this);
@@ -3244,9 +3165,7 @@ void ValueSet::setVarnode(Varnode* v, int4 tCode)
 /// \param slot is the given slot
 /// \param type is the constraint characteristic
 /// \param constraint is the given range
-void ValueSet::addEquation(int4 slot, int4 type, const CircleRange& constraint)
-
-{
+void ValueSet::addEquation(int4 slot, int4 type, const CircleRange& constraint) {
     vector<Equation>::iterator iter;
     iter = equations.begin();
     while (iter != equations.end()) {
@@ -3262,9 +3181,7 @@ void ValueSet::addEquation(int4 slot, int4 type, const CircleRange& constraint)
 /// Certain combinations are indeterminate, which this method flags by
 /// returning \b true. The Varnode attached to \b this must have a defining op.
 /// \return \b true if there is an indeterminate combination
-bool ValueSet::computeTypeCode(void)
-
-{
+bool ValueSet::computeTypeCode(void) {
     int4 relCount = 0;
     int4 lastTypeCode = 0;
     PcodeOp* op = vn->getDef();
@@ -3306,9 +3223,7 @@ bool ValueSet::computeTypeCode(void)
 /// operator defining the Varnode attached to \b this value set and pushing them
 /// forward through the operator.
 /// \return \b true if there was a change to \b this value set
-bool ValueSet::iterate(Widener& widener)
-
-{
+bool ValueSet::iterate(Widener& widener) {
     if (!vn->isWritten())
         return false;
     if (widener.checkFreeze(*this))
@@ -3433,9 +3348,7 @@ bool ValueSet::iterate(Widener& widener)
 /// If a landmark was associated with \b this value set, return its range,
 /// otherwise return null.
 /// \return the landmark range or null
-const CircleRange* ValueSet::getLandMark(void) const
-
-{
+const CircleRange* ValueSet::getLandMark(void) const {
     // Any equation can serve as a landmark.  We prefer the one restricting the
     // value of an input branch, as these usually give a tighter approximation
     // of the stable point.
@@ -3447,9 +3360,7 @@ const CircleRange* ValueSet::getLandMark(void) const
 }
 
 /// \param s is the stream to print to
-void ValueSet::printRaw(ostream& s) const
-
-{
+void ValueSet::printRaw(ostream& s) const {
     if (vn == (Varnode*)0)
         s << "root";
     else
@@ -3471,9 +3382,7 @@ void ValueSet::printRaw(ostream& s) const
 
 /// \param o is the PcodeOp reading the value set
 /// \param slt is the input slot the values are coming in from
-void ValueSetRead::setPcodeOp(PcodeOp* o, int4 slt)
-
-{
+void ValueSetRead::setPcodeOp(PcodeOp* o, int4 slt) {
     typeCode = 0;
     op = o;
     slot = slt;
@@ -3483,9 +3392,7 @@ void ValueSetRead::setPcodeOp(PcodeOp* o, int4 slt)
 /// \param slt is the given slot
 /// \param type is the constraint characteristic
 /// \param constraint is the given range
-void ValueSetRead::addEquation(int4 slt, int4 type, const CircleRange& constraint)
-
-{
+void ValueSetRead::addEquation(int4 slt, int4 type, const CircleRange& constraint) {
     if (slot == slt) {
         equationTypeCode = type;
         equationConstraint = constraint;
@@ -3494,9 +3401,7 @@ void ValueSetRead::addEquation(int4 slt, int4 type, const CircleRange& constrain
 
 /// This value set will be the same as the ValueSet of the Varnode being read but may
 /// be modified due to additional control-flow constraints
-void ValueSetRead::compute(void)
-
-{
+void ValueSetRead::compute(void) {
     Varnode* vn = op->getIn(slot);
     ValueSet* valueSet = vn->getValueSet();
     typeCode = valueSet->getTypeCode();
@@ -3511,9 +3416,7 @@ void ValueSetRead::compute(void)
 }
 
 /// \param s is the stream to print to
-void ValueSetRead::printRaw(ostream& s) const
-
-{
+void ValueSetRead::printRaw(ostream& s) const {
     s << "Read: " << get_opname(op->code());
     s << '(' << op->getSeqNum() << ')';
     if (typeCode == 0)
@@ -3523,23 +3426,17 @@ void ValueSetRead::printRaw(ostream& s) const
     range.printRaw(s);
 }
 
-int4 WidenerFull::determineIterationReset(const ValueSet& valueSet)
-
-{
+int4 WidenerFull::determineIterationReset(const ValueSet& valueSet) {
     if (valueSet.getCount() >= widenIteration)
         return widenIteration; // Reset to point just after any widening
     return 0;                  // Delay widening, if we haven't performed it yet
 }
 
-bool WidenerFull::checkFreeze(const ValueSet& valueSet)
-
-{
+bool WidenerFull::checkFreeze(const ValueSet& valueSet) {
     return valueSet.getRange().isFull();
 }
 
-bool WidenerFull::doWidening(const ValueSet& valueSet, CircleRange& range, const CircleRange& newRange)
-
-{
+bool WidenerFull::doWidening(const ValueSet& valueSet, CircleRange& range, const CircleRange& newRange) {
     if (valueSet.getCount() < widenIteration) {
         range = newRange;
         return true;
@@ -3567,25 +3464,19 @@ bool WidenerFull::doWidening(const ValueSet& valueSet, CircleRange& range, const
     return false; // Indicate that constrained widening failed (set to full)
 }
 
-int4 WidenerNone::determineIterationReset(const ValueSet& valueSet)
-
-{
+int4 WidenerNone::determineIterationReset(const ValueSet& valueSet) {
     if (valueSet.getCount() >= freezeIteration)
         return freezeIteration; // Reset to point just after any widening
     return valueSet.getCount();
 }
 
-bool WidenerNone::checkFreeze(const ValueSet& valueSet)
-
-{
+bool WidenerNone::checkFreeze(const ValueSet& valueSet) {
     if (valueSet.getRange().isFull())
         return true;
     return (valueSet.getCount() >= freezeIteration);
 }
 
-bool WidenerNone::doWidening(const ValueSet& valueSet, CircleRange& range, const CircleRange& newRange)
-
-{
+bool WidenerNone::doWidening(const ValueSet& valueSet, CircleRange& range, const CircleRange& newRange) {
     range = newRange;
     return true;
 }
@@ -3597,9 +3488,7 @@ bool WidenerNone::doWidening(const ValueSet& valueSet, CircleRange& range, const
 /// allows for an artificial root node so we can simulate multiple input nodes.
 /// \param node is the given ValueSet node (NULL if this is the simulated root)
 /// \param roots is the list of input ValueSets to use for the simulated root
-ValueSetSolver::ValueSetEdge::ValueSetEdge(ValueSet* node, const vector<ValueSet*>& roots)
-
-{
+ValueSetSolver::ValueSetEdge::ValueSetEdge(ValueSet* node, const vector<ValueSet*>& roots) {
     vn = node->getVarnode();
     if (vn == (Varnode*)0) { // Assume this is the simulated root
         rootEdges = &roots;  // Set up for simulated edges
@@ -3614,9 +3503,7 @@ ValueSetSolver::ValueSetEdge::ValueSetEdge(ValueSet* node, const vector<ValueSet
 ///
 /// This method assumes all Varnodes with an attached ValueSet have been marked.
 /// \return the next ValueSet or NULL if the end of the list is reached
-ValueSet* ValueSetSolver::ValueSetEdge::getNext(void)
-
-{
+ValueSet* ValueSetSolver::ValueSetEdge::getNext(void) {
     if (vn == (Varnode*)0) {
         if (rootPos < rootEdges->size()) {
             ValueSet* res = (*rootEdges)[rootPos];

@@ -23,9 +23,7 @@ namespace ghidra {
 /// The new ValueSet is attached to the given Varnode
 /// \param vn is the given Varnode
 /// \param tCode is the type to associate with the Varnode
-void ValueSetSolver::newValueSet(Varnode* vn, int4 tCode)
-
-{
+void ValueSetSolver::newValueSet(Varnode* vn, int4 tCode) {
     valueNodes.emplace_back();
     valueNodes.back().setVarnode(vn, tCode);
 }
@@ -33,9 +31,7 @@ void ValueSetSolver::newValueSet(Varnode* vn, int4 tCode)
 /// This method saves a Partition to permanent storage. It marks the
 /// starting node of the partition and sets up for the iterating algorithm.
 /// \param part is the partition to store
-void ValueSetSolver::partitionSurround(Partition& part)
-
-{
+void ValueSetSolver::partitionSurround(Partition& part) {
     recordStorage.push_back(part);
     part.startNode->partHead = &recordStorage.back();
 }
@@ -44,9 +40,7 @@ void ValueSetSolver::partitionSurround(Partition& part)
 /// the partition recursively and generate the formal Partition object.
 /// \param vertex is the given ValueSet (attached to the head Varnode)
 /// \param part will hold the constructed Partition
-void ValueSetSolver::component(ValueSet* vertex, Partition& part)
-
-{
+void ValueSetSolver::component(ValueSet* vertex, Partition& part) {
     ValueSetEdge edgeIterator(vertex, rootNodes);
     ValueSet* succ = edgeIterator.getNext();
     while (succ != (ValueSet*)0) {
@@ -61,9 +55,7 @@ void ValueSetSolver::component(ValueSet* vertex, Partition& part)
 /// \param vertex is the current Varnode being walked
 /// \param part is the current Partition being constructed
 /// \return the index of calculated head ValueSet for the current Parition
-int4 ValueSetSolver::visit(ValueSet* vertex, Partition& part)
-
-{
+int4 ValueSetSolver::visit(ValueSet* vertex, Partition& part) {
     nodeStack.push_back(vertex);
     depthFirstIndex += 1;
     vertex->count = depthFirstIndex;
@@ -111,9 +103,7 @@ int4 ValueSetSolver::visit(ValueSet* vertex, Partition& part)
 /// looping through the components recursively until a fixed point is reached.
 /// This implementation assumes all Varnodes in the system are distinguished by
 /// Varnode::isMark() returning \b true.
-void ValueSetSolver::establishTopologicalOrder(void)
-
-{
+void ValueSetSolver::establishTopologicalOrder(void) {
     for (list<ValueSet>::iterator iter = valueNodes.begin(); iter != valueNodes.end(); ++iter) {
         (*iter).count = 0;
         (*iter).next = (ValueSet*)0;
@@ -135,9 +125,7 @@ void ValueSetSolver::establishTopologicalOrder(void)
 /// \param slot is the input slot of the constrained input Varnode
 /// \param type is the type of values
 /// \param range is the range of \b true values
-void ValueSetSolver::generateTrueEquation(Varnode* vn, PcodeOp* op, int4 slot, int4 type, const CircleRange& range)
-
-{
+void ValueSetSolver::generateTrueEquation(Varnode* vn, PcodeOp* op, int4 slot, int4 type, const CircleRange& range) {
     if (vn != (Varnode*)0)
         vn->getValueSet()->addEquation(slot, type, range);
     else
@@ -153,9 +141,7 @@ void ValueSetSolver::generateTrueEquation(Varnode* vn, PcodeOp* op, int4 slot, i
 /// \param slot is the input slot of the constrained input Varnode
 /// \param type is the type of values
 /// \param range is the range of \b true values, which must be complemented
-void ValueSetSolver::generateFalseEquation(Varnode* vn, PcodeOp* op, int4 slot, int4 type, const CircleRange& range)
-
-{
+void ValueSetSolver::generateFalseEquation(Varnode* vn, PcodeOp* op, int4 slot, int4 type, const CircleRange& range) {
     CircleRange falseRange(range);
     falseRange.invert();
     if (vn != (Varnode*)0)
@@ -174,9 +160,7 @@ void ValueSetSolver::generateFalseEquation(Varnode* vn, PcodeOp* op, int4 slot, 
 /// \param type is the constraint characteristic
 /// \param range is the known constraint (assuming the \b true branch was taken)
 /// \param cbranch is conditional branch creating the constraint
-void ValueSetSolver::applyConstraints(Varnode* vn, int4 type, const CircleRange& range, PcodeOp* cbranch)
-
-{
+void ValueSetSolver::applyConstraints(Varnode* vn, int4 type, const CircleRange& range, PcodeOp* cbranch) {
     FlowBlock* splitPoint = cbranch->getParent();
     FlowBlock *trueBlock, *falseBlock;
     if (cbranch->isBooleanFlip()) {
@@ -252,9 +236,7 @@ void ValueSetSolver::applyConstraints(Varnode* vn, int4 type, const CircleRange&
 /// \param endVn is the given ending Varnode in the system
 /// \param cbranch is the PcodeOp causing the control-flow split
 void ValueSetSolver::constraintsFromPath(int4 type, CircleRange& lift, Varnode* startVn, Varnode* endVn,
-                                         PcodeOp* cbranch)
-
-{
+                                         PcodeOp* cbranch) {
     while (startVn != endVn) {
         Varnode* constVn;
         startVn = lift.pullBack(startVn->getDef(), &constVn, false);
@@ -282,9 +264,7 @@ void ValueSetSolver::constraintsFromPath(int4 type, CircleRange& lift, Varnode* 
 /// the constraint. If the values cannot be lifted or no Varnode in the system
 /// is found, no constraints are generated.
 /// \param cbranch is the given condition branch
-void ValueSetSolver::constraintsFromCBranch(PcodeOp* cbranch)
-
-{
+void ValueSetSolver::constraintsFromCBranch(PcodeOp* cbranch) {
     Varnode* vn = cbranch->getIn(1); // Get Varnode deciding the condition
     while (!vn->isMark()) {
         if (!vn->isWritten())
@@ -322,9 +302,7 @@ void ValueSetSolver::constraintsFromCBranch(PcodeOp* cbranch)
 ///
 /// \param worklist is the set of Varnodes in the data-flow system (all marked)
 /// \param reads is the additional set of PcodeOps that read a Varnode from the system
-void ValueSetSolver::generateConstraints(const vector<Varnode*>& worklist, const vector<PcodeOp*>& reads)
-
-{
+void ValueSetSolver::generateConstraints(const vector<Varnode*>& worklist, const vector<PcodeOp*>& reads) {
     vector<FlowBlock*> blockList;
     // Collect all blocks that contain a system op (input) or dominate a container
     for (int4 i = 0; i < worklist.size(); ++i) {
@@ -395,9 +373,7 @@ void ValueSetSolver::generateConstraints(const vector<Varnode*>& worklist, const
 /// \param typeCode will hold the base register code (if found)
 /// \param value will hold the additive value relative to the base register (if found)
 /// \return \b true if the Varnode is a \e relative constant
-bool ValueSetSolver::checkRelativeConstant(Varnode* vn, int4& typeCode, uintb& value) const
-
-{
+bool ValueSetSolver::checkRelativeConstant(Varnode* vn, int4& typeCode, uintb& value) const {
     value = 0;
     for (;;) {
         if (vn->isMark()) {
@@ -430,9 +406,7 @@ bool ValueSetSolver::checkRelativeConstant(Varnode* vn, int4& typeCode, uintb& v
 /// be, a \e relative Equation is generated, which will apply to \e relative ValueSets.
 /// \param compOp is the comparison PcodeOp
 /// \param cbranch is the conditional branch
-void ValueSetSolver::generateRelativeConstraint(PcodeOp* compOp, PcodeOp* cbranch)
-
-{
+void ValueSetSolver::generateRelativeConstraint(PcodeOp* compOp, PcodeOp* cbranch) {
     OpCode opc = compOp->code();
     switch (opc) {
         case CPUI_INT_LESS:
@@ -493,9 +467,7 @@ void ValueSetSolver::generateRelativeConstraint(PcodeOp* compOp, PcodeOp* cbranc
 /// \param stackReg (if non-NULL) gives the stack pointer (for keeping track of relative offsets)
 /// \param indirectAsCopy is \b true if solver should treat CPUI_INDIRECT as CPUI_COPY operations
 void ValueSetSolver::establishValueSets(const vector<Varnode*>& sinks, const vector<PcodeOp*>& reads, Varnode* stackReg,
-                                        bool indirectAsCopy)
-
-{
+                                        bool indirectAsCopy) {
     vector<Varnode*> worklist;
     int4 workPos = 0;
     if (stackReg != (Varnode*)0) {
@@ -599,9 +571,7 @@ void ValueSetSolver::establishValueSets(const vector<Varnode*>& sinks, const vec
 /// at various levels until a fixed point is reached.
 /// \param max is the maximum number of iterations to allow before forcing termination
 /// \param widener is the Widening strategy to use to accelerate stabilization
-void ValueSetSolver::solve(int4 max, Widener& widener)
-
-{
+void ValueSetSolver::solve(int4 max, Widener& widener) {
     maxIterations = max;
     numIterations = 0;
     for (list<ValueSet>::iterator iter = valueNodes.begin(); iter != valueNodes.end(); ++iter)
@@ -662,9 +632,7 @@ void ValueSetSolver::solve(int4 max, Widener& widener)
 }
 
 #ifdef CPUI_DEBUG
-void ValueSetSolver::dumpValueSets(ostream& s) const
-
-{
+void ValueSetSolver::dumpValueSets(ostream& s) const {
     list<ValueSet>::const_iterator iter;
     for (iter = valueNodes.begin(); iter != valueNodes.end(); ++iter) {
         (*iter).printRaw(s);

@@ -115,9 +115,7 @@ const uint4 DynamicHash::transtable[] = {0,
 /// The sort is based on the PcodeOp sequence number first, then the Varnode slot
 /// \param op2 is the edge to compare \b this to
 /// \return \b true if \b this should be ordered before the other edge
-bool ToOpEdge::operator<(const ToOpEdge& op2) const
-
-{
+bool ToOpEdge::operator<(const ToOpEdge& op2) const {
     const Address& addr1(op->getSeqNum().getAddr());
     const Address& addr2(op2.op->getSeqNum().getAddr());
     if (addr1 != addr2)
@@ -138,9 +136,7 @@ bool ToOpEdge::operator<(const ToOpEdge& op2) const
 /// common variants.
 /// \param reg is the incoming hash accumulator value
 /// \return the accumulator value with \b this edge folded in
-uint4 ToOpEdge::hash(uint4 reg) const
-
-{
+uint4 ToOpEdge::hash(uint4 reg) const {
     reg = crc_update(reg, (uint4)slot);
     reg = crc_update(reg, DynamicHash::transtable[op->code()]);
     uintb val = op->getSeqNum().getAddr().getOffset();
@@ -155,9 +151,7 @@ uint4 ToOpEdge::hash(uint4 reg) const
 /// When building the edge, certain p-code ops (CAST) are effectively ignored so that
 /// we get the same hash whether or not these ops are present.
 /// \param vn is the given Varnode
-void DynamicHash::buildVnUp(const Varnode* vn)
-
-{
+void DynamicHash::buildVnUp(const Varnode* vn) {
     const PcodeOp* op;
     for (;;) {
         if (!vn->isWritten())
@@ -173,9 +167,7 @@ void DynamicHash::buildVnUp(const Varnode* vn)
 /// When building edges, certain p-code ops (CAST) are effectively ignored so that
 /// we get the same hash whether or not these ops are present.
 /// \param vn is the given Varnode
-void DynamicHash::buildVnDown(const Varnode* vn)
-
-{
+void DynamicHash::buildVnDown(const Varnode* vn) {
     list<PcodeOp*>::const_iterator iter;
     uint4 insize = opedge.size();
 
@@ -202,9 +194,7 @@ void DynamicHash::buildVnDown(const Varnode* vn)
 }
 
 /// \param op is the given PcodeOp thats already in the sub-graph
-void DynamicHash::buildOpUp(const PcodeOp* op)
-
-{
+void DynamicHash::buildOpUp(const PcodeOp* op) {
     for (int4 i = 0; i < op->numInput(); ++i) {
         const Varnode* vn = op->getIn(i);
         vnedge.push_back(vn);
@@ -212,18 +202,14 @@ void DynamicHash::buildOpUp(const PcodeOp* op)
 }
 
 /// \param op is the given PcodeOp thats already in the sub-graph
-void DynamicHash::buildOpDown(const PcodeOp* op)
-
-{
+void DynamicHash::buildOpDown(const PcodeOp* op) {
     const Varnode* vn = op->getOut();
     if (vn == (const Varnode*)0)
         return;
     vnedge.push_back(vn);
 }
 
-void DynamicHash::gatherUnmarkedVn(void)
-
-{
+void DynamicHash::gatherUnmarkedVn(void) {
     for (int4 i = 0; i < vnedge.size(); ++i) {
         const Varnode* vn = vnedge[i];
         if (vn->isMark())
@@ -234,9 +220,7 @@ void DynamicHash::gatherUnmarkedVn(void)
     vnedge.clear();
 }
 
-void DynamicHash::gatherUnmarkedOp(void)
-
-{
+void DynamicHash::gatherUnmarkedOp(void) {
     for (; opedgeproc < opedge.size(); ++opedgeproc) {
         const PcodeOp* op = opedge[opedgeproc].getOp();
         if (op->isMark())
@@ -246,18 +230,14 @@ void DynamicHash::gatherUnmarkedOp(void)
     }
 }
 
-void DynamicHash::clear(void)
-
-{
+void DynamicHash::clear(void) {
     markop.clear();
     markvn.clear();
     vnedge.clear();
     opedge.clear();
 }
 
-void DynamicHash::calcHash(const PcodeOp* op, int4 slot, uint4 method)
-
-{
+void DynamicHash::calcHash(const PcodeOp* op, int4 slot, uint4 method) {
     const Varnode* root;
 
     // slot may be from a hash unassociated with op
@@ -320,9 +300,7 @@ void DynamicHash::calcHash(const PcodeOp* op, int4 slot, uint4 method)
 /// through getHash() and getAddress().
 /// \param root is the given root Varnode
 /// \param method is the hashing method to use: 0, 1, 2, 3
-void DynamicHash::calcHash(const Varnode* root, uint4 method)
-
-{
+void DynamicHash::calcHash(const Varnode* root, uint4 method) {
     vnproc = 0;
     opproc = 0;
     opedgeproc = 0;
@@ -375,9 +353,7 @@ void DynamicHash::calcHash(const Varnode* root, uint4 method)
 /// together with the core opcode, slot, and method.
 /// \param root is the Varnode to extract root characteristics from
 /// \param method is the method used to compute the hash elements
-void DynamicHash::pieceTogetherHash(const Varnode* root, uint4 method)
-
-{
+void DynamicHash::pieceTogetherHash(const Varnode* root, uint4 method) {
     for (uint4 i = 0; i < markvn.size(); ++i) // Clear our marks
         markvn[i]->clearMark();
     for (uint4 i = 0; i < markop.size(); ++i)
@@ -443,9 +419,7 @@ void DynamicHash::pieceTogetherHash(const Varnode* root, uint4 method)
 /// and slot. Pass back null if the data-flow path ends.
 /// \param op is the given PcodeOp to modify
 /// \param slot is the slot to modify
-void DynamicHash::moveOffSkip(const PcodeOp*& op, int4& slot)
-
-{
+void DynamicHash::moveOffSkip(const PcodeOp*& op, int4& slot) {
     while (transtable[op->code()] == 0) {
         if (slot >= 0) {
             const Varnode* vn = op->getOut();
@@ -478,9 +452,7 @@ void DynamicHash::moveOffSkip(const PcodeOp*& op, int4& slot)
 /// For most cases, this will still uniquely identify the root Varnode.
 /// \param root is the given root Varnode
 /// \param fd is the function (holding the data-flow graph)
-void DynamicHash::uniqueHash(const Varnode* root, Funcdata* fd)
-
-{
+void DynamicHash::uniqueHash(const Varnode* root, Funcdata* fd) {
     vector<Varnode*> vnlist;
     vector<Varnode*> vnlist2;
     vector<Varnode*> champion;
@@ -543,9 +515,7 @@ void DynamicHash::uniqueHash(const Varnode* root, Funcdata* fd)
 /// \param op is the given PcodeOp
 /// \param slot is the particular slot to encode in the hash
 /// \param fd is the function containing the given PcodeOp
-void DynamicHash::uniqueHash(const PcodeOp* op, int4 slot, Funcdata* fd)
-
-{
+void DynamicHash::uniqueHash(const PcodeOp* op, int4 slot, Funcdata* fd) {
     vector<PcodeOp*> oplist;
     vector<PcodeOp*> oplist2;
     vector<PcodeOp*> champion;
@@ -621,9 +591,7 @@ void DynamicHash::uniqueHash(const PcodeOp* op, int4 slot, Funcdata* fd)
 /// \param addr is the given address
 /// \param h is the hash
 /// \return the matching Varnode or NULL
-Varnode* DynamicHash::findVarnode(const Funcdata* fd, const Address& addr, uint8 h)
-
-{
+Varnode* DynamicHash::findVarnode(const Funcdata* fd, const Address& addr, uint8 h) {
     uint4 method = getMethodFromHash(h);
     uint4 total = getTotalFromHash(h);
     uint4 pos = getPositionFromHash(h);
@@ -654,9 +622,7 @@ Varnode* DynamicHash::findVarnode(const Funcdata* fd, const Address& addr, uint8
 /// \param addr is the given address
 /// \param h is the hash
 /// \return the matching PcodeOp or NULL
-PcodeOp* DynamicHash::findOp(const Funcdata* fd, const Address& addr, uint8 h)
-
-{
+PcodeOp* DynamicHash::findOp(const Funcdata* fd, const Address& addr, uint8 h) {
     int method = getMethodFromHash(h);
     int slot = getSlotFromHash(h);
     int total = getTotalFromHash(h);
@@ -681,9 +647,7 @@ PcodeOp* DynamicHash::findOp(const Funcdata* fd, const Address& addr, uint8 h)
 
 /// Otherwise preserve the order of the list.
 /// \param varlist is the given list of Varnodes to check
-void DynamicHash::dedupVarnodes(vector<Varnode*>& varlist)
-
-{
+void DynamicHash::dedupVarnodes(vector<Varnode*>& varlist) {
     if (varlist.size() < 2)
         return;
     vector<Varnode*> resList;
@@ -708,9 +672,7 @@ void DynamicHash::dedupVarnodes(vector<Varnode*>& varlist)
 /// \param fd is the function holding the data-flow
 /// \param addr is the given address
 /// \param h is the given hash
-void DynamicHash::gatherFirstLevelVars(vector<Varnode*>& varlist, const Funcdata* fd, const Address& addr, uint8 h)
-
-{
+void DynamicHash::gatherFirstLevelVars(vector<Varnode*>& varlist, const Funcdata* fd, const Address& addr, uint8 h) {
     uint4 opcVal = getOpCodeFromHash(h);
     int4 slot = getSlotFromHash(h);
     bool isnotattached = getIsNotAttached(h);
@@ -757,9 +719,7 @@ void DynamicHash::gatherFirstLevelVars(vector<Varnode*>& varlist, const Funcdata
 /// \param opList is the container to hold the PcodeOps
 /// \param fd is the function
 /// \param addr is the given address
-void DynamicHash::gatherOpsAtAddress(vector<PcodeOp*>& opList, const Funcdata* fd, const Address& addr)
-
-{
+void DynamicHash::gatherOpsAtAddress(vector<PcodeOp*>& opList, const Funcdata* fd, const Address& addr) {
     PcodeOpTree::const_iterator iter, enditer;
     enditer = fd->endOp(addr);
     for (iter = fd->beginOp(addr); iter != enditer; ++iter) {
@@ -773,9 +733,7 @@ void DynamicHash::gatherOpsAtAddress(vector<PcodeOp*>& opList, const Funcdata* f
 /// The hash encodes the input \e slot the root Varnode was attached to in its PcodeOp.
 /// \param h is the hash value
 /// \return the slot index or -1 if the Varnode was attached as output
-int4 DynamicHash::getSlotFromHash(uint8 h)
-
-{
+int4 DynamicHash::getSlotFromHash(uint8 h) {
     int4 res = (int4)((h >> 32) & 0x1f);
     if (res == 31)
         res = -1;
@@ -785,54 +743,42 @@ int4 DynamicHash::getSlotFromHash(uint8 h)
 /// The hash encodes the \e method used to produce it.
 /// \param h is the hash value
 /// \return the method: 0, 1, 2, 3
-uint4 DynamicHash::getMethodFromHash(uint8 h)
-
-{
+uint4 DynamicHash::getMethodFromHash(uint8 h) {
     return (uint4)((h >> 44) & 0xf);
 }
 
 /// The hash encodes the op-code of the p-code op attached to the root Varnode
 /// \param h is the hash value
 /// \return the op-code as an integer
-uint4 DynamicHash::getOpCodeFromHash(uint8 h)
-
-{
+uint4 DynamicHash::getOpCodeFromHash(uint8 h) {
     return (h >> 37) & 0x7f;
 }
 
 /// The hash encodes the position of the root Varnode within the list of hash collisions
 /// \param h is the hash value
 /// \return the position of the root
-uint4 DynamicHash::getPositionFromHash(uint8 h)
-
-{
+uint4 DynamicHash::getPositionFromHash(uint8 h) {
     return (uint4)((h >> 49) & 7);
 }
 
 /// The hash encodes the total number of collisions for that hash
 /// \param h is the hash value
 /// \return the total number of collisions
-uint4 DynamicHash::getTotalFromHash(uint8 h)
-
-{
+uint4 DynamicHash::getTotalFromHash(uint8 h) {
     return ((uint4)((h >> 52) & 7) + 1);
 }
 
 /// The hash encodes whether or not the root was directly attached to its PcodeOp
 /// \param h is the hash value
 /// \return \b true if the root was not attached
-bool DynamicHash::getIsNotAttached(uint8 h)
-
-{
+bool DynamicHash::getIsNotAttached(uint8 h) {
     return (((h >> 48) & 1) != 0);
 }
 
 /// The position and total collisions fields are set by the uniqueness and
 /// need to be cleared when comparing raw hashes.
 /// \param h is a reference to the hash to modify
-void DynamicHash::clearTotalPosition(uint8& h)
-
-{
+void DynamicHash::clearTotalPosition(uint8& h) {
     uint8 val = 0x3f;
     val <<= 49;
     val = ~val;

@@ -29,17 +29,13 @@ vector<PrintLanguageCapability*> PrintLanguageCapability::thelist;
 /// This retrieves the capability with its \b isdefault field set or
 /// the first capability registered.
 /// \return the default language capability
-PrintLanguageCapability* PrintLanguageCapability::getDefault(void)
-
-{
+PrintLanguageCapability* PrintLanguageCapability::getDefault(void) {
     if (thelist.size() == 0)
         throw LowlevelError("No print languages registered");
     return thelist[0];
 }
 
-void PrintLanguageCapability::initialize(void)
-
-{
+void PrintLanguageCapability::initialize(void) {
     if (isdefault)
         thelist.insert(thelist.begin(), this); // Default goes at beginning
     else
@@ -48,9 +44,7 @@ void PrintLanguageCapability::initialize(void)
 
 /// \param name is the language name to search for
 /// \return the matching language capability or NULL
-PrintLanguageCapability* PrintLanguageCapability::findCapability(const string& name)
-
-{
+PrintLanguageCapability* PrintLanguageCapability::findCapability(const string& name) {
     for (uint4 i = 0; i < thelist.size(); ++i) {
         PrintLanguageCapability* plc = thelist[i];
         if (plc->getName() == name)
@@ -61,9 +55,7 @@ PrintLanguageCapability* PrintLanguageCapability::findCapability(const string& n
 
 /// \param g is the Architecture that owns and will use this PrintLanguage
 /// \param nm is the formal name of the language
-PrintLanguage::PrintLanguage(Architecture* g, const string& nm)
-
-{
+PrintLanguage::PrintLanguage(Architecture* g, const string& nm) {
     glb = g;
     castStrategy = (CastStrategy*)0;
     name = nm;
@@ -74,18 +66,14 @@ PrintLanguage::PrintLanguage(Architecture* g, const string& nm)
     resetDefaultsInternal();
 }
 
-PrintLanguage::~PrintLanguage(void)
-
-{
+PrintLanguage::~PrintLanguage(void) {
     delete emit;
     if (castStrategy != (CastStrategy*)0)
         delete castStrategy;
 }
 
 /// \param val is the number of characters
-void PrintLanguage::setLineCommentIndent(int4 val)
-
-{
+void PrintLanguage::setLineCommentIndent(int4 val) {
     if ((val < 0) || (val >= emit->getMaxLineSize()))
         throw LowlevelError("Bad comment indent value");
     line_commentindent = val;
@@ -97,9 +85,7 @@ void PrintLanguage::setLineCommentIndent(int4 val)
 /// \param start is the initial sequence of characters delimiting a comment
 /// \param stop if not empty is the sequence delimiting the end of the comment
 /// \param usecommentfill is \b true if the delimiter needs to be emitted after every line break
-void PrintLanguage::setCommentDelimeter(const string& start, const string& stop, bool usecommentfill)
-
-{
+void PrintLanguage::setCommentDelimeter(const string& start, const string& stop, bool usecommentfill) {
     commentstart = start;
     commentend = stop;
     if (usecommentfill)
@@ -112,9 +98,7 @@ void PrintLanguage::setCommentDelimeter(const string& start, const string& stop,
     }
 }
 
-void PrintLanguage::popScope(void)
-
-{
+void PrintLanguage::popScope(void) {
     scopestack.pop_back();
     if (scopestack.empty())
         curscope = (Scope*)0;
@@ -128,9 +112,7 @@ void PrintLanguage::popScope(void)
 /// some amount of the expression may get emitted.
 /// \param tok is the operator token to push
 /// \param op is the PcodeOp associated with the token
-void PrintLanguage::pushOp(const OpToken* tok, const PcodeOp* op)
-
-{
+void PrintLanguage::pushOp(const OpToken* tok, const PcodeOp* op) {
     if (pending < nodepend.size()) // Pending varnode pushes before op
         recurse();                 // So we must recurse
 
@@ -160,9 +142,7 @@ void PrintLanguage::pushOp(const OpToken* tok, const PcodeOp* op)
 /// of the RPN stack to get emitted, depending on what was pushed previously.
 /// The 'emit' routines are called, popping off as much as possible.
 /// \param atom is the token to be pushed
-void PrintLanguage::pushAtom(const Atom& atom)
-
-{
+void PrintLanguage::pushAtom(const Atom& atom) {
     if (pending < nodepend.size()) // pending varnodes before atom
         recurse();                 // So we must recurse
 
@@ -194,9 +174,7 @@ void PrintLanguage::pushAtom(const Atom& atom)
 /// \param vn is the given implied Varnode
 /// \param op is PcodeOp taking the Varnode as input
 /// \param m is the set of printing modifications to apply for this sub-expression
-void PrintLanguage::pushVn(const Varnode* vn, const PcodeOp* op, uint4 m)
-
-{
+void PrintLanguage::pushVn(const Varnode* vn, const PcodeOp* op, uint4 m) {
     //   if (pending == nodepend.size())
     //     nodepend.push_back(NodePending(vn,op,m));
     //   else {
@@ -215,9 +193,7 @@ void PrintLanguage::pushVn(const Varnode* vn, const PcodeOp* op, uint4 m)
 /// and then pushes the resulting leaf Atom onto the stack.
 /// \param vn is the given explicit Varnode
 /// \param op is the PcodeOp incorporating the Varnode into the current expression
-void PrintLanguage::pushVnExplicit(const Varnode* vn, const PcodeOp* op)
-
-{
+void PrintLanguage::pushVnExplicit(const Varnode* vn, const PcodeOp* op) {
     if (vn->isAnnotation()) {
         pushAnnotation(vn, op);
         return;
@@ -236,9 +212,7 @@ void PrintLanguage::pushVnExplicit(const Varnode* vn, const PcodeOp* op)
 /// \param vn is the given Varnode
 /// \param op is the PcodeOp involved in the expression with the Varnode
 /// \param isRead is \b true if the PcodeOp reads the Varnode
-void PrintLanguage::pushSymbolDetail(const Varnode* vn, const PcodeOp* op, bool isRead)
-
-{
+void PrintLanguage::pushSymbolDetail(const Varnode* vn, const PcodeOp* op, bool isRead) {
     HighVariable* high = vn->getHigh();
     Symbol* sym = high->getSymbol();
     if (sym == (Symbol*)0) {
@@ -265,9 +239,7 @@ void PrintLanguage::pushSymbolDetail(const Varnode* vn, const PcodeOp* op, bool 
 /// the proper meaning.
 /// \param op2 is the input token to \b this operator
 /// \return \b true if \b op2 (as input to \b this) should be parenthesized
-bool PrintLanguage::parentheses(const OpToken* op2)
-
-{
+bool PrintLanguage::parentheses(const OpToken* op2) {
     ReversePolish& top(revpol.back());
     const OpToken* topToken = top.tok;
     int4 stage = top.visited;
@@ -340,9 +312,7 @@ bool PrintLanguage::parentheses(const OpToken* op2)
 /// An OpToken directly from the RPN is sent to the low-level emitter,
 /// resolving any final spacing or parentheses.
 /// \param entry is the RPN entry to be emitted
-void PrintLanguage::emitOp(const ReversePolish& entry)
-
-{
+void PrintLanguage::emitOp(const ReversePolish& entry) {
     switch (entry.tok->type) {
         case OpToken::binary:
             if (entry.visited != 1)
@@ -390,9 +360,7 @@ void PrintLanguage::emitOp(const ReversePolish& entry)
 
 /// Send the given Atom to the low-level emitter, marking it up according to its type
 /// \param atom is the given Atom to emit
-void PrintLanguage::emitAtom(const Atom& atom)
-
-{
+void PrintLanguage::emitAtom(const Atom& atom) {
     switch (atom.type) {
         case syntax:
             emit->print(atom.name, atom.highlight);
@@ -429,9 +397,7 @@ void PrintLanguage::emitAtom(const Atom& atom)
 /// private use characters etc.
 /// \param codepoint is the given unicode codepoint to categorize.
 /// \return \b true if the codepoint needs to be escaped
-bool PrintLanguage::unicodeNeedsEscape(int4 codepoint)
-
-{
+bool PrintLanguage::unicodeNeedsEscape(int4 codepoint) {
     if (codepoint < 0x20) { // C0 Control characters
         return true;
     }
@@ -516,9 +482,7 @@ bool PrintLanguage::unicodeNeedsEscape(int4 codepoint)
 /// \param charsize is 1 for UTF8, 2 for UTF16, or 4 for UTF32
 /// \param bigend is \b true for a big endian encoding of UTF elements
 /// \return \b true if we reach a terminator character
-bool PrintLanguage::escapeCharacterData(ostream& s, const uint1* buf, int4 count, int4 charsize, bool bigend) const
-
-{
+bool PrintLanguage::escapeCharacterData(ostream& s, const uint1* buf, int4 count, int4 charsize, bool bigend) const {
     int4 i = 0;
     int4 skip = charsize;
     int4 codepoint = 0;
@@ -533,9 +497,7 @@ bool PrintLanguage::escapeCharacterData(ostream& s, const uint1* buf, int4 count
 }
 
 /// Any complete sub-expressions that are still on the RPN will get emitted.
-void PrintLanguage::recurse(void)
-
-{
+void PrintLanguage::recurse(void) {
     uint4 modsave = mods;
     int4 lastPending = pending; // Already claimed
     pending = nodepend.size();  // Lay claim to the rest
@@ -563,9 +525,7 @@ void PrintLanguage::recurse(void)
 /// Both of its input expressions are also pushed.
 /// \param tok is the operator token to push
 /// \param op is the associated PcodeOp
-void PrintLanguage::opBinary(const OpToken* tok, const PcodeOp* op)
-
-{
+void PrintLanguage::opBinary(const OpToken* tok, const PcodeOp* op) {
     if (isSet(negatetoken)) {
         tok = tok->negate;
         unsetMod(negatetoken);
@@ -583,18 +543,14 @@ void PrintLanguage::opBinary(const OpToken* tok, const PcodeOp* op)
 /// Its input expression is also pushed.
 /// \param tok is the operator token to push
 /// \param op is the associated PcodeOp
-void PrintLanguage::opUnary(const OpToken* tok, const PcodeOp* op)
-
-{
+void PrintLanguage::opUnary(const OpToken* tok, const PcodeOp* op) {
     pushOp(tok, op);
     // implied vn's pushed on in reverse order for efficiency
     // see PrintLanguage::pushVnImplied
     pushVn(op->getIn(0), op, mods);
 }
 
-void PrintLanguage::resetDefaultsInternal(void)
-
-{
+void PrintLanguage::resetDefaultsInternal(void) {
     mods = 0;
     head_comment_type = Comment::header | Comment::warningheader;
     line_commentindent = 20;
@@ -606,9 +562,7 @@ void PrintLanguage::resetDefaultsInternal(void)
 /// delimiters with the given indent level
 /// \param indent is the number of characters to indent
 /// \param comm is the Comment object containing the character data and associated markup info
-void PrintLanguage::emitLineComment(int4 indent, const Comment* comm)
-
-{
+void PrintLanguage::emitLineComment(int4 indent, const Comment* comm) {
     const string& text(comm->getText());
     const AddrSpace* spc = comm->getAddr().getSpace();
     uintb off = comm->getAddr().getOffset();
@@ -669,34 +623,26 @@ void PrintLanguage::emitLineComment(int4 indent, const Comment* comm)
 
 /// Select packed or unpacked (XML) output, if the emitter supports it.
 /// \param val is \b true for packed or \b false for unpacked
-void PrintLanguage::setPackedOutput(bool val)
-
-{
+void PrintLanguage::setPackedOutput(bool val) {
     emit->setPackedOutput(val);
 }
 
 /// Emitting formal code structuring can be turned off, causing all control-flow
 /// to be represented as \e goto statements and \e labels.
 /// \param val is \b true if no code structuring should be emitted
-void PrintLanguage::setFlat(bool val)
-
-{
+void PrintLanguage::setFlat(bool val) {
     if (val)
         mods |= flat;
     else
         mods &= ~flat;
 }
 
-void PrintLanguage::resetDefaults(void)
-
-{
+void PrintLanguage::resetDefaults(void) {
     emit->resetDefaults();
     resetDefaultsInternal();
 }
 
-void PrintLanguage::clear(void)
-
-{
+void PrintLanguage::clear(void) {
     emit->clear();
     if (!modstack.empty()) {
         mods = modstack.front();
@@ -714,9 +660,7 @@ void PrintLanguage::clear(void)
 /// values are "hex" and "dec" to force a given format, or "best" can
 /// be used to let the decompiler select what it thinks best for each individual integer.
 /// \param nm is "hex", "dec", or "best"
-void PrintLanguage::setIntegerFormat(const string& nm)
-
-{
+void PrintLanguage::setIntegerFormat(const string& nm) {
     uint4 mod;
     if (nm.compare(0, 3, "hex") == 0)
         mod = force_hex;
@@ -735,9 +679,7 @@ void PrintLanguage::setIntegerFormat(const string& nm)
 /// \param off is the byte offset into the data-type
 /// \param size is the number of bytes in the extracted value
 /// \return a string describing the artificial field
-string PrintLanguage::unnamedField(int4 off, int4 size)
-
-{
+string PrintLanguage::unnamedField(int4 off, int4 size) {
     ostringstream s;
     s << '_' << dec << off << '_' << size << '_';
     return s.str();
@@ -747,9 +689,7 @@ string PrintLanguage::unnamedField(int4 off, int4 size)
 /// The highest count is the preferred base.
 /// \param val is the given integer
 /// \return 10 for decimal or 16 for hexidecimal
-int4 PrintLanguage::mostNaturalBase(uintb val)
-
-{
+int4 PrintLanguage::mostNaturalBase(uintb val) {
     int4 countdec = 0; // Count 0's and 9's
 
     uintb tmp = val;
@@ -814,9 +754,7 @@ int4 PrintLanguage::mostNaturalBase(uintb val)
 /// Print a string a '0' and '1' characters representing the given value
 /// \param s is the output stream
 /// \param val is the given value
-void PrintLanguage::formatBinary(ostream& s, uintb val)
-
-{
+void PrintLanguage::formatBinary(ostream& s, uintb val) {
     int4 pos = mostsigbit_set(val);
     if (pos < 0) {
         s << '0';

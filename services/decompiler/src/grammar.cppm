@@ -2004,15 +2004,11 @@ yyreturn:
     return yyresult;
 }
 
-void GrammarToken::set(uint4 tp)
-
-{
+void GrammarToken::set(uint4 tp) {
     type = tp;
 }
 
-void GrammarToken::set(uint4 tp, char* ptr, int4 len)
-
-{
+void GrammarToken::set(uint4 tp, char* ptr, int4 len) {
     type = tp;
     switch (tp) {
         case integer: {
@@ -2067,9 +2063,7 @@ void GrammarToken::set(uint4 tp, char* ptr, int4 len)
     }
 }
 
-GrammarToken::GrammarToken(void)
-
-{
+GrammarToken::GrammarToken(void) {
     type = 0;
     value.integer = 0;
     lineno = -1;
@@ -2077,9 +2071,7 @@ GrammarToken::GrammarToken(void)
     filenum = -1;
 }
 
-GrammarLexer::GrammarLexer(int4 maxbuffer)
-
-{
+GrammarLexer::GrammarLexer(int4 maxbuffer) {
     buffersize = maxbuffer;
     buffer = new char[maxbuffer];
     bufstart = 0;
@@ -2090,9 +2082,7 @@ GrammarLexer::GrammarLexer(int4 maxbuffer)
     endoffile = true;
 }
 
-GrammarLexer::~GrammarLexer(void)
-
-{
+GrammarLexer::~GrammarLexer(void) {
     delete[] buffer;
 }
 
@@ -2340,9 +2330,7 @@ uint4 GrammarLexer::moveState(char lookahead)
     return res;
 }
 
-void GrammarLexer::establishToken(GrammarToken& token, uint4 val)
-
-{
+void GrammarLexer::establishToken(GrammarToken& token, uint4 val) {
     if (val < GrammarToken::integer)
         token.set(val);
     else {
@@ -2366,16 +2354,12 @@ void GrammarLexer::clear(void)
     error.clear();
 }
 
-void GrammarLexer::writeLocation(ostream& s, int4 line, int4 filenum)
-
-{
+void GrammarLexer::writeLocation(ostream& s, int4 line, int4 filenum) {
     s << " at line " << dec << line;
     s << " in " << filenamemap[filenum];
 }
 
-void GrammarLexer::writeTokenLocation(ostream& s, int4 line, int4 colno)
-
-{
+void GrammarLexer::writeTokenLocation(ostream& s, int4 line, int4 colno) {
     if (line != curlineno)
         return; // Does line match current line in buffer
     for (int4 i = 0; i < bufend; ++i)
@@ -2386,9 +2370,7 @@ void GrammarLexer::writeTokenLocation(ostream& s, int4 line, int4 colno)
     s << "^--\n";
 }
 
-void GrammarLexer::pushFile(const string& filename, istream* i)
-
-{
+void GrammarLexer::pushFile(const string& filename, istream* i) {
     int4 filenum = filenamemap.size();
     filenamemap[filenum] = filename;
     streammap[filenum] = i;
@@ -2397,9 +2379,7 @@ void GrammarLexer::pushFile(const string& filename, istream* i)
     endoffile = false;
 }
 
-void GrammarLexer::popFile(void)
-
-{
+void GrammarLexer::popFile(void) {
     filestack.pop_back();
     if (filestack.empty()) {
         endoffile = true;
@@ -2449,25 +2429,19 @@ void GrammarLexer::getNextToken(GrammarToken& token)
     establishToken(token, tok);
 }
 
-Datatype* PointerModifier::modType(Datatype* base, const TypeDeclarator* decl, Architecture* glb) const
-
-{
+Datatype* PointerModifier::modType(Datatype* base, const TypeDeclarator* decl, Architecture* glb) const {
     int4 addrsize = glb->getDefaultDataSpace()->getAddrSize();
     Datatype* restype;
     restype = glb->types->getTypePointer(addrsize, base, glb->getDefaultDataSpace()->getWordSize());
     return restype;
 }
 
-Datatype* ArrayModifier::modType(Datatype* base, const TypeDeclarator* decl, Architecture* glb) const
-
-{
+Datatype* ArrayModifier::modType(Datatype* base, const TypeDeclarator* decl, Architecture* glb) const {
     Datatype* restype = glb->types->getTypeArray(arraysize, base);
     return restype;
 }
 
-FunctionModifier::FunctionModifier(const vector<TypeDeclarator*>* p, bool dtdtdt)
-
-{
+FunctionModifier::FunctionModifier(const vector<TypeDeclarator*>* p, bool dtdtdt) {
     paramlist = *p;
     if (paramlist.size() == 1) {
         TypeDeclarator* decl = paramlist[0];
@@ -2480,25 +2454,19 @@ FunctionModifier::FunctionModifier(const vector<TypeDeclarator*>* p, bool dtdtdt
     dotdotdot = dtdtdt;
 }
 
-void FunctionModifier::getInTypes(vector<Datatype*>& intypes, Architecture* glb) const
-
-{
+void FunctionModifier::getInTypes(vector<Datatype*>& intypes, Architecture* glb) const {
     for (uint4 i = 0; i < paramlist.size(); ++i) {
         Datatype* ct = paramlist[i]->buildType(glb);
         intypes.push_back(ct);
     }
 }
 
-void FunctionModifier::getInNames(vector<string>& innames) const
-
-{
+void FunctionModifier::getInNames(vector<string>& innames) const {
     for (uint4 i = 0; i < paramlist.size(); ++i)
         innames.push_back(paramlist[i]->getIdentifier());
 }
 
-bool FunctionModifier::isValid(void) const
-
-{
+bool FunctionModifier::isValid(void) const {
     for (uint4 i = 0; i < paramlist.size(); ++i) {
         TypeDeclarator* decl = paramlist[i];
         if (!decl->isValid())
@@ -2512,9 +2480,7 @@ bool FunctionModifier::isValid(void) const
     return true;
 }
 
-Datatype* FunctionModifier::modType(Datatype* base, const TypeDeclarator* decl, Architecture* glb) const
-
-{
+Datatype* FunctionModifier::modType(Datatype* base, const TypeDeclarator* decl, Architecture* glb) const {
     PrototypePieces proto;
 
     if (base == (Datatype*)0)
@@ -2533,9 +2499,7 @@ Datatype* FunctionModifier::modType(Datatype* base, const TypeDeclarator* decl, 
     return glb->types->getTypeCode(proto);
 }
 
-TypeDeclarator::~TypeDeclarator(void)
-
-{
+TypeDeclarator::~TypeDeclarator(void) {
     for (uint4 i = 0; i < mods.size(); ++i)
         delete mods[i];
 }
@@ -2553,9 +2517,7 @@ Datatype* TypeDeclarator::buildType(Architecture* glb) const
     return restype;
 }
 
-ProtoModel* TypeDeclarator::getModel(Architecture* glb) const
-
-{
+ProtoModel* TypeDeclarator::getModel(Architecture* glb) const {
     // Get prototype model
     ProtoModel* protomodel = (ProtoModel*)0;
     if (model.size() != 0)
@@ -2565,9 +2527,7 @@ ProtoModel* TypeDeclarator::getModel(Architecture* glb) const
     return protomodel;
 }
 
-bool TypeDeclarator::getPrototype(PrototypePieces& pieces, Architecture* glb) const
-
-{
+bool TypeDeclarator::getPrototype(PrototypePieces& pieces, Architecture* glb) const {
     TypeModifier* mod = (TypeModifier*)0;
     if (mods.size() > 0)
         mod = mods[0];
@@ -2595,9 +2555,7 @@ bool TypeDeclarator::getPrototype(PrototypePieces& pieces, Architecture* glb) co
     return true;
 }
 
-bool TypeDeclarator::isValid(void) const
-
-{
+bool TypeDeclarator::isValid(void) const {
     if (basetype == (Datatype*)0)
         return false; // No basetype
 
@@ -2653,15 +2611,11 @@ CParse::CParse(Architecture* g, int4 maxbuf) : lexer(maxbuf) {
     keywords["enum"] = f_enum;
 }
 
-CParse::~CParse(void)
-
-{
+CParse::~CParse(void) {
     clearAllocation();
 }
 
-void CParse::clear(void)
-
-{
+void CParse::clear(void) {
     clearAllocation();
     lasterror.clear();
     lastdecls = (vector<TypeDeclarator*>*)0;
@@ -2669,34 +2623,26 @@ void CParse::clear(void)
     firsttoken = -1;
 }
 
-TypeDeclarator* CParse::mergeSpecDec(TypeSpecifiers* spec, TypeDeclarator* dec)
-
-{
+TypeDeclarator* CParse::mergeSpecDec(TypeSpecifiers* spec, TypeDeclarator* dec) {
     dec->basetype = spec->type_specifier;
     dec->model = spec->function_specifier;
     dec->flags |= spec->flags;
     return dec;
 }
 
-TypeDeclarator* CParse::mergeSpecDec(TypeSpecifiers* spec)
-
-{
+TypeDeclarator* CParse::mergeSpecDec(TypeSpecifiers* spec) {
     TypeDeclarator* dec = new TypeDeclarator();
     typedec_alloc.push_back(dec);
     return mergeSpecDec(spec, dec);
 }
 
-vector<TypeDeclarator*>* CParse::mergeSpecDecVec(TypeSpecifiers* spec, vector<TypeDeclarator*>* declist)
-
-{
+vector<TypeDeclarator*>* CParse::mergeSpecDecVec(TypeSpecifiers* spec, vector<TypeDeclarator*>* declist) {
     for (uint4 i = 0; i < declist->size(); ++i)
         mergeSpecDec(spec, (*declist)[i]);
     return declist;
 }
 
-vector<TypeDeclarator*>* CParse::mergeSpecDecVec(TypeSpecifiers* spec)
-
-{
+vector<TypeDeclarator*>* CParse::mergeSpecDecVec(TypeSpecifiers* spec) {
     vector<TypeDeclarator*>* declist;
     declist = new vector<TypeDeclarator*>();
     vecdec_alloc.push_back(declist);
@@ -2706,9 +2652,7 @@ vector<TypeDeclarator*>* CParse::mergeSpecDecVec(TypeSpecifiers* spec)
     return mergeSpecDecVec(spec, declist);
 }
 
-uint4 CParse::convertFlag(string* str)
-
-{
+uint4 CParse::convertFlag(string* str) {
     map<string, uint4>::const_iterator iter;
 
     iter = keywords.find(*str);
@@ -2718,26 +2662,20 @@ uint4 CParse::convertFlag(string* str)
     return 0;
 }
 
-TypeSpecifiers* CParse::addSpecifier(TypeSpecifiers* spec, string* str)
-
-{
+TypeSpecifiers* CParse::addSpecifier(TypeSpecifiers* spec, string* str) {
     uint4 flag = convertFlag(str);
     spec->flags |= flag;
     return spec;
 }
 
-TypeSpecifiers* CParse::addTypeSpecifier(TypeSpecifiers* spec, Datatype* tp)
-
-{
+TypeSpecifiers* CParse::addTypeSpecifier(TypeSpecifiers* spec, Datatype* tp) {
     if (spec->type_specifier != (Datatype*)0)
         setError("Multiple type specifiers");
     spec->type_specifier = tp;
     return spec;
 }
 
-TypeSpecifiers* CParse::addFuncSpecifier(TypeSpecifiers* spec, string* str)
-
-{
+TypeSpecifiers* CParse::addFuncSpecifier(TypeSpecifiers* spec, string* str) {
     map<string, uint4>::const_iterator iter;
 
     iter = keywords.find(*str);
@@ -2751,9 +2689,7 @@ TypeSpecifiers* CParse::addFuncSpecifier(TypeSpecifiers* spec, string* str)
     return spec;
 }
 
-TypeDeclarator* CParse::mergePointer(vector<uint4>* ptr, TypeDeclarator* dec)
-
-{
+TypeDeclarator* CParse::mergePointer(vector<uint4>* ptr, TypeDeclarator* dec) {
     for (uint4 i = 0; i < ptr->size(); ++i) {
         PointerModifier* newmod = new PointerModifier((*ptr)[i]);
         dec->mods.push_back(newmod);
@@ -2761,57 +2697,43 @@ TypeDeclarator* CParse::mergePointer(vector<uint4>* ptr, TypeDeclarator* dec)
     return dec;
 }
 
-TypeDeclarator* CParse::newDeclarator(string* str)
-
-{
+TypeDeclarator* CParse::newDeclarator(string* str) {
     TypeDeclarator* res = new TypeDeclarator(*str);
     typedec_alloc.push_back(res);
     return res;
 }
 
-TypeDeclarator* CParse::newDeclarator(void)
-
-{
+TypeDeclarator* CParse::newDeclarator(void) {
     TypeDeclarator* res = new TypeDeclarator();
     typedec_alloc.push_back(res);
     return res;
 }
 
-TypeSpecifiers* CParse::newSpecifier(void)
-
-{
+TypeSpecifiers* CParse::newSpecifier(void) {
     TypeSpecifiers* spec = new TypeSpecifiers();
     typespec_alloc.push_back(spec);
     return spec;
 }
 
-vector<TypeDeclarator*>* CParse::newVecDeclarator(void)
-
-{
+vector<TypeDeclarator*>* CParse::newVecDeclarator(void) {
     vector<TypeDeclarator*>* res = new vector<TypeDeclarator*>();
     vecdec_alloc.push_back(res);
     return res;
 }
 
-vector<uint4>* CParse::newPointer(void)
-
-{
+vector<uint4>* CParse::newPointer(void) {
     vector<uint4>* res = new vector<uint4>();
     vecuint4_alloc.push_back(res);
     return res;
 }
 
-TypeDeclarator* CParse::newArray(TypeDeclarator* dec, uint4 flags, uintb* num)
-
-{
+TypeDeclarator* CParse::newArray(TypeDeclarator* dec, uint4 flags, uintb* num) {
     ArrayModifier* newmod = new ArrayModifier(flags, (int4)*num);
     dec->mods.push_back(newmod);
     return dec;
 }
 
-TypeDeclarator* CParse::newFunc(TypeDeclarator* dec, vector<TypeDeclarator*>* declist)
-
-{
+TypeDeclarator* CParse::newFunc(TypeDeclarator* dec, vector<TypeDeclarator*>* declist) {
     bool dotdotdot = false;
     if (!declist->empty()) {
         if (declist->back() == (TypeDeclarator*)0) {
@@ -2856,18 +2778,14 @@ Datatype* CParse::newStruct(const string& ident, vector<TypeDeclarator*>* declis
     return res;
 }
 
-Datatype* CParse::oldStruct(const string& ident)
-
-{
+Datatype* CParse::oldStruct(const string& ident) {
     Datatype* res = glb->types->findByName(ident);
     if ((res == (Datatype*)0) || (res->getMetatype() != TYPE_STRUCT))
         setError("Identifier does not represent a struct as required");
     return res;
 }
 
-Datatype* CParse::newUnion(const string& ident, vector<TypeDeclarator*>* declist)
-
-{
+Datatype* CParse::newUnion(const string& ident, vector<TypeDeclarator*>* declist) {
     TypeUnion* res = glb->types->getTypeUnion(ident); // Create stub (for recursion)
     vector<TypeField> sublist;
 
@@ -2891,42 +2809,32 @@ Datatype* CParse::newUnion(const string& ident, vector<TypeDeclarator*>* declist
     return res;
 }
 
-Datatype* CParse::oldUnion(const string& ident)
-
-{
+Datatype* CParse::oldUnion(const string& ident) {
     Datatype* res = glb->types->findByName(ident);
     if ((res == (Datatype*)0) || (res->getMetatype() != TYPE_UNION))
         setError("Identifier does not represent a union as required");
     return res;
 }
 
-Enumerator* CParse::newEnumerator(const string& ident)
-
-{
+Enumerator* CParse::newEnumerator(const string& ident) {
     Enumerator* res = new Enumerator(ident);
     enum_alloc.push_back(res);
     return res;
 }
 
-Enumerator* CParse::newEnumerator(const string& ident, uintb val)
-
-{
+Enumerator* CParse::newEnumerator(const string& ident, uintb val) {
     Enumerator* res = new Enumerator(ident, val);
     enum_alloc.push_back(res);
     return res;
 }
 
-vector<Enumerator*>* CParse::newVecEnumerator(void)
-
-{
+vector<Enumerator*>* CParse::newVecEnumerator(void) {
     vector<Enumerator*>* res = new vector<Enumerator*>();
     vecenum_alloc.push_back(res);
     return res;
 }
 
-Datatype* CParse::newEnum(const string& ident, vector<Enumerator*>* vecenum)
-
-{
+Datatype* CParse::newEnum(const string& ident, vector<Enumerator*>* vecenum) {
     TypeEnum* res = glb->types->getTypeEnum(ident);
     vector<string> namelist;
     vector<uintb> vallist;
@@ -2949,18 +2857,14 @@ Datatype* CParse::newEnum(const string& ident, vector<Enumerator*>* vecenum)
     return res;
 }
 
-Datatype* CParse::oldEnum(const string& ident)
-
-{
+Datatype* CParse::oldEnum(const string& ident) {
     Datatype* res = glb->types->findByName(ident);
     if ((res == (Datatype*)0) || (!res->isEnumType()))
         setError("Identifier does not represent an enum as required");
     return res;
 }
 
-void CParse::clearAllocation(void)
-
-{
+void CParse::clearAllocation(void) {
     list<TypeDeclarator*>::iterator iter1;
 
     for (iter1 = typedec_alloc.begin(); iter1 != typedec_alloc.end(); ++iter1)
@@ -3003,9 +2907,7 @@ void CParse::clearAllocation(void)
     vecenum_alloc.clear();
 }
 
-int4 CParse::lookupIdentifier(const string& nm)
-
-{
+int4 CParse::lookupIdentifier(const string& nm) {
     map<string, uint4>::const_iterator iter = keywords.find(nm);
     if (iter != keywords.end()) {
         switch ((*iter).second) {
@@ -3041,9 +2943,7 @@ int4 CParse::lookupIdentifier(const string& nm)
     return IDENTIFIER; // Unknown identifier
 }
 
-int4 CParse::lex(void)
-
-{
+int4 CParse::lex(void) {
     GrammarToken tok;
 
     if (firsttoken != -1) {
@@ -3085,9 +2985,7 @@ int4 CParse::lex(void)
     }
 }
 
-void CParse::setError(const string& msg)
-
-{
+void CParse::setError(const string& msg) {
     ostringstream s;
 
     s << msg;
@@ -3135,30 +3033,22 @@ bool CParse::parseFile(const string& nm, uint4 doctype)
     return res;
 }
 
-bool CParse::parseStream(istream& s, uint4 doctype)
-
-{
+bool CParse::parseStream(istream& s, uint4 doctype) {
     clear();
 
     lexer.pushFile("stream", &s);
     return runParse(doctype);
 }
 
-int grammarlex(void)
-
-{
+int grammarlex(void) {
     return parse->lex();
 }
 
-int grammarerror(const char* str)
-
-{
+int grammarerror(const char* str) {
     return 0;
 }
 
-Datatype* parse_type(istream& s, string& name, Architecture* glb)
-
-{
+Datatype* parse_type(istream& s, string& name, Architecture* glb) {
     CParse parser(glb, 4096);
 
     if (!parser.parseStream(s, CParse::doc_parameter_declaration))
@@ -3279,9 +3169,7 @@ Address parse_varnode(istream& s, int4& size, Address& pc, uintm& uq, const Type
     return loc;
 }
 
-Address parse_op(istream& s, uintm& uq, const TypeFactory& typegrp)
-
-{
+Address parse_op(istream& s, uintm& uq, const TypeFactory& typegrp) {
     int4 size;
     char tok;
     Address loc(parse_machaddr(s, size, typegrp, true));

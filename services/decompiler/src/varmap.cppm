@@ -30,9 +30,7 @@ ElementId ELEM_LOCALDB = ElementId("localdb", 228);
 /// is just a constant being COPYed, return \b true, even if the constant is bigger.
 /// \param b is the other range to test for absorption
 /// \return \b true if the other range can be absorbed as a constant
-bool RangeHint::isConstAbsorbable(const RangeHint* b) const
-
-{
+bool RangeHint::isConstAbsorbable(const RangeHint* b) const {
     if ((b->flags & copy_constant) == 0)
         return false;
     if (b->isTypeLock())
@@ -62,9 +60,7 @@ bool RangeHint::isConstAbsorbable(const RangeHint* b) const
 /// destroying data-type information.
 /// \param b is the range to reconcile with \b this
 /// \return \b true if the data-type information can be reconciled
-bool RangeHint::reconcile(const RangeHint* b) const
-
-{
+bool RangeHint::reconcile(const RangeHint* b) const {
     const RangeHint* a = this;
     if (a->type->getAlignSize() < b->type->getAlignSize()) {
         const RangeHint* tmp = b;
@@ -113,9 +109,7 @@ bool RangeHint::reconcile(const RangeHint* b) const
 /// and that the two ranges intersect.
 /// \param b is the given range to check for containment with \b this
 /// \return \b true if one contains the other
-bool RangeHint::contain(const RangeHint* b) const
-
-{
+bool RangeHint::contain(const RangeHint* b) const {
     if (sstart == b->sstart)
         return true;
     //  if (sstart==send) return true;
@@ -132,9 +126,7 @@ bool RangeHint::contain(const RangeHint* b) const
 /// \param b is the other given range
 /// \param reconcile is \b true is the two ranges have \e reconciled data-types
 /// \return \b true if \b this ranges's data-type is preferred
-bool RangeHint::preferred(const RangeHint* b, bool reconcile) const
-
-{
+bool RangeHint::preferred(const RangeHint* b, bool reconcile) const {
     if (start != b->start)
         return true; // Something must occupy a->start to b->start
                      // Prefer the locked type
@@ -173,9 +165,7 @@ bool RangeHint::preferred(const RangeHint* b, bool reconcile) const
 ///
 /// \param b is the other RangeHint to absorb
 /// \return \b true if the other RangeHint was successfully absorbed
-bool RangeHint::attemptJoin(RangeHint* b)
-
-{
+bool RangeHint::attemptJoin(RangeHint* b) {
     if (b->isBackfill()) {
         if (attemptBackfill(b))
             return true;
@@ -227,9 +217,7 @@ bool RangeHint::attemptJoin(RangeHint* b)
 
 /// Move in increments of the data-type aligned size.
 /// \param point is the offset to backfill to
-void RangeHint::backfillToPoint(intb point)
-
-{
+void RangeHint::backfillToPoint(intb point) {
     intb diff = sstart - point;
     intb num = diff / type->getAlignSize();
     intb amount = num * type->getAlignSize();
@@ -239,9 +227,7 @@ void RangeHint::backfillToPoint(intb point)
 
 /// \param b is the hint to backfill
 /// \return \b true if we treat \b as having been absorbed into \b this
-bool RangeHint::attemptBackfill(RangeHint* b)
-
-{
+bool RangeHint::attemptBackfill(RangeHint* b) {
     intb rightedge = sstart + size;
     if (b->sstart < rightedge)
         return true;
@@ -259,9 +245,7 @@ bool RangeHint::attemptBackfill(RangeHint* b)
 /// If there is no start that lies inside the range, no change is made.
 /// \param range is the given range to fill
 /// \param maxElements is the maximum number of array elements to fill
-void RangeHint::backfillOpen(const Range& range, int4 maxElements)
-
-{
+void RangeHint::backfillOpen(const Range& range, int4 maxElements) {
     if (start < range.getFirst())
         return;
     uintb diff = start - range.getFirst();
@@ -280,9 +264,7 @@ void RangeHint::backfillOpen(const Range& range, int4 maxElements)
 /// type and any indexing information. The data-type for \b this is assumed to be compatible and preferred
 /// over the other data-type and is not changed.
 /// \param b is the other RangeHint to absorb
-void RangeHint::absorb(RangeHint* b)
-
-{
+void RangeHint::absorb(RangeHint* b) {
     if (b->rangeType == open) {
         if (type->getAlignSize() == b->type->getAlignSize()) { // Compatible element data-type
             rangeType = open;
@@ -320,9 +302,7 @@ void RangeHint::absorb(RangeHint* b)
 /// \param space is the address space holding the ranges
 /// \param typeFactory is a factory for producing data-types
 /// \return \b true if there was an overlap that could be reconciled
-bool RangeHint::merge(RangeHint* b, AddrSpace* space, TypeFactory* typeFactory)
-
-{
+bool RangeHint::merge(RangeHint* b, AddrSpace* space, TypeFactory* typeFactory) {
     bool didReconcile;
     int4 resType; // 0=this, 1=b, 2=confuse
 
@@ -382,9 +362,7 @@ bool RangeHint::merge(RangeHint* b, AddrSpace* space, TypeFactory* typeFactory)
 /// Datatype is \e not compared.
 /// \param op2 is the other RangeHint to compare with \b this
 /// \return -1, 0, or 1 depending on if \b this comes before, is equal to, or comes after
-int4 RangeHint::compare(const RangeHint& op2) const
-
-{
+int4 RangeHint::compare(const RangeHint& op2) const {
     if (sstart != op2.sstart)
         return (sstart < op2.sstart) ? -1 : 1;
     if (size != op2.size)
@@ -420,9 +398,7 @@ ScopeLocal::ScopeLocal(uint8 id, AddrSpace* spc, Funcdata* fd, Architecture* g)
 /// removing the symbol in the process.  This allows the decompiler to decide on how the stack is layed
 /// out without forcing specific variables to mapped. But, if the decompiler does create a variable at
 /// the specific location, it will use the original name.
-void ScopeLocal::collectNameRecs(void)
-
-{
+void ScopeLocal::collectNameRecs(void) {
     nameRecommend.clear(); // Clear out any old name recommendations
     dynRecommend.clear();
 
@@ -450,9 +426,7 @@ void ScopeLocal::collectNameRecs(void)
 /// For any read of the input stack pointer by a non-additive p-code op, assume this constitutes a
 /// a zero offset reference into the stack frame.  Replace the raw Varnode with the standard
 /// spacebase placeholder, PTRSUB(sp,#0), so that the data-type system can treat it as a reference.
-void ScopeLocal::annotateRawStackPtr(void)
-
-{
+void ScopeLocal::annotateRawStackPtr(void) {
     if (!fd->hasTypeRecoveryStarted())
         return;
     Varnode* spVn = fd->findSpacebaseInput(space);
@@ -496,9 +470,7 @@ void ScopeLocal::annotateRawStackPtr(void)
 /// assume the return value is unmapped, unless there is a specific alias into the location.
 /// Mark the range as unmapped.
 /// \param alias is the sorted list of alias offsets into the space
-void ScopeLocal::checkUnaliasedReturn(const vector<uintb>& alias)
-
-{
+void ScopeLocal::checkUnaliasedReturn(const vector<uintb>& alias) {
     PcodeOp* retOp = fd->getFirstReturnOp();
     if (retOp == (PcodeOp*)0 || retOp->numInput() < 2)
         return;
@@ -517,9 +489,7 @@ void ScopeLocal::checkUnaliasedReturn(const vector<uintb>& alias)
 
 /// This resets the discovery process for new local variables mapped to the scope's address space.
 /// Any analysis removing specific ranges from the mapped set (via markNotMapped()) is cleared.
-void ScopeLocal::resetLocalWindow(void)
-
-{
+void ScopeLocal::resetLocalWindow(void) {
     stackGrowsNegative = fd->getFuncProto().isStackGrowsNegative();
     minParamOffset = ~(uintb)0;
     maxParamOffset = 0;
@@ -548,9 +518,7 @@ void ScopeLocal::resetLocalWindow(void)
     glb->symboltab->setRange(this, newrange);
 }
 
-void ScopeLocal::encode(Encoder& encoder) const
-
-{
+void ScopeLocal::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_LOCALDB);
     encoder.writeSpace(ATTRIB_MAIN, space);
     encoder.writeBool(ATTRIB_LOCK, rangeLocked);
@@ -558,16 +526,12 @@ void ScopeLocal::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_LOCALDB);
 }
 
-void ScopeLocal::decode(Decoder& decoder)
-
-{
+void ScopeLocal::decode(Decoder& decoder) {
     ScopeInternal::decode(decoder);
     collectNameRecs();
 }
 
-void ScopeLocal::decodeWrappingAttributes(Decoder& decoder)
-
-{
+void ScopeLocal::decodeWrappingAttributes(Decoder& decoder) {
     rangeLocked = false;
     if (decoder.readBool(ATTRIB_LOCK))
         rangeLocked = true;
@@ -580,9 +544,7 @@ void ScopeLocal::decodeWrappingAttributes(Decoder& decoder)
 /// Return \b true if the Varnode can be treated as having no aliases.
 /// \param vn is the given Varnode
 /// \return \b true if there are no aliases
-bool ScopeLocal::isUnmappedUnaliased(Varnode* vn) const
-
-{
+bool ScopeLocal::isUnmappedUnaliased(Varnode* vn) const {
     if (vn->getSpace() != space)
         return false; // Must be in mapped local (stack) space
     if (maxParamOffset < minParamOffset)
@@ -598,9 +560,7 @@ bool ScopeLocal::isUnmappedUnaliased(Varnode* vn) const
 /// \param first is the starting offset of the given range
 /// \param sz is the number of bytes in the range
 /// \param parameter is \b true if the range is being used to store a sub-function parameter
-void ScopeLocal::markNotMapped(AddrSpace* spc, uintb first, int4 sz, bool parameter)
-
-{
+void ScopeLocal::markNotMapped(AddrSpace* spc, uintb first, int4 sz, bool parameter) {
     if (space != spc)
         return;
     uintb last = first + sz - 1;
@@ -670,9 +630,7 @@ string ScopeLocal::buildVariableName(const Address& addr, const Address& pc, Dat
 /// and doesn't overlap any other Symbols.  If this is not possible, return \b false.
 /// \param a is the given RangeHint to fit
 /// \return \b true if a valid adjustment was made
-bool ScopeLocal::adjustFit(RangeHint& a) const
-
-{
+bool ScopeLocal::adjustFit(RangeHint& a) const {
     if (a.size == 0)
         return false; // Nothing to fit
     if (a.isTypeLock())
@@ -705,9 +663,7 @@ bool ScopeLocal::adjustFit(RangeHint& a) const
 /// A name and final data-type is constructed for the RangeHint, and they are entered as
 /// a new Symbol into \b this scope.
 /// \param a is the given RangeHint to create a Symbol for
-void ScopeLocal::createEntry(const RangeHint& a)
-
-{
+void ScopeLocal::createEntry(const RangeHint& a) {
     Address addr(space, a.start);
     Address usepoint;
     Datatype* ct = glb->types->concretize(a.type);
@@ -721,9 +677,7 @@ void ScopeLocal::createEntry(const RangeHint& a)
 /// Set up basic offset boundaries for what constitutes a local variable
 /// or a parameter on the stack. This can be informed by the ProtoModel if available.
 /// \param proto is the function prototype to use as a prototype model
-void AliasChecker::deriveBoundaries(const FuncProto& proto)
-
-{
+void AliasChecker::deriveBoundaries(const FuncProto& proto) {
     localExtreme = ~((uintb)0); // Default settings
     localBoundary = 0x1000000;
     if (direction == -1)
@@ -748,9 +702,7 @@ void AliasChecker::deriveBoundaries(const FuncProto& proto)
 /// If there is an AddrSpace (stack) pointer, find its input Varnode, and look for additive uses
 /// of it. Once all these Varnodes are accumulated, calculate specific offsets that start a region
 /// being aliased.
-void AliasChecker::gatherInternal(void) const
-
-{
+void AliasChecker::gatherInternal(void) const {
     calculated = true;
     aliasBoundary = localExtreme;
     Varnode* spacebase = fd->findSpacebaseInput(space);
@@ -782,9 +734,7 @@ void AliasChecker::gatherInternal(void) const
 /// \param f is the given function
 /// \param spc is the given address space
 /// \param defer is \b true is gathering is deferred
-void AliasChecker::gather(const Funcdata* f, AddrSpace* spc, bool defer)
-
-{
+void AliasChecker::gather(const Funcdata* f, AddrSpace* spc, bool defer) {
     fd = f;
     space = spc;
     calculated = false; // Defer calculation
@@ -801,9 +751,7 @@ void AliasChecker::gather(const Funcdata* f, AddrSpace* spc, bool defer)
 /// the Varnode might have an alias.
 /// \param vn is the given Varnode
 /// \return \b true if the Varnode might have a pointer alias
-bool AliasChecker::hasLocalAlias(Varnode* vn) const
-
-{
+bool AliasChecker::hasLocalAlias(Varnode* vn) const {
     if (vn == (Varnode*)0)
         return false;
     if (!calculated)
@@ -818,9 +766,7 @@ bool AliasChecker::hasLocalAlias(Varnode* vn) const
     return (vn->getOffset() >= aliasBoundary);
 }
 
-void AliasChecker::sortAlias(void) const
-
-{
+void AliasChecker::sortAlias(void) const {
     sort(alias.begin(), alias.end());
 }
 
@@ -833,9 +779,7 @@ void AliasChecker::sortAlias(void) const
 /// of the traversed trees.
 /// \param startvn is the Varnode to trace
 /// \param addbase will contain all the collected roots
-void AliasChecker::gatherAdditiveBase(Varnode* startvn, vector<AddBase>& addbase)
-
-{
+void AliasChecker::gatherAdditiveBase(Varnode* startvn, vector<AddBase>& addbase) {
     vector<AddBase> vnqueue; // varnodes involved in addition with original vn
     Varnode *vn, *subvn, *indexvn, *othervn;
     list<PcodeOp*>::const_iterator iter;
@@ -909,9 +853,7 @@ void AliasChecker::gatherAdditiveBase(Varnode* startvn, vector<AddBase>& addbase
 /// the syntax tree rooted at \b vn, backwards, only through additive operations.
 /// \param vn is the given Varnode to gather off of
 /// \return the resulting sub-sum
-uintb AliasChecker::gatherOffset(Varnode* vn)
-
-{
+uintb AliasChecker::gatherOffset(Varnode* vn) {
     uintb retval;
     Varnode* othervn;
 
@@ -974,9 +916,7 @@ MapState::MapState(AddrSpace* spc, const RangeList& rn, const RangeList& pm, Dat
 #endif
 }
 
-MapState::~MapState(void)
-
-{
+MapState::~MapState(void) {
     vector<RangeHint*>::iterator riter;
     for (riter = maplist.begin(); riter != maplist.end(); ++riter)
         delete *riter;
@@ -990,9 +930,7 @@ MapState::~MapState(void)
 /// \param ct is the data-type spanning the range
 /// \param fl is additional boolean properties of the range
 /// \return \b true if the hint was successfully adjusted to be in range
-bool MapState::adjustOutOfRange(uintb& st, Datatype*& ct, uint4& fl)
-
-{
+bool MapState::adjustOutOfRange(uintb& st, Datatype*& ct, uint4& fl) {
     if (paramRange.inRange(Address(spaceid, st), ct->getSize())) {
         paramRangeHit = true;
         return false;
@@ -1035,9 +973,7 @@ bool MapState::adjustOutOfRange(uintb& st, Datatype*& ct, uint4& fl)
 /// \param fl is additional boolean properties
 /// \param rt is the type of the hint
 /// \param hi is the biggest guaranteed index for \e open range hints
-void MapState::addRange(uintb st, Datatype* ct, uint4 fl, RangeHint::RangeType rt, int4 hi)
-
-{
+void MapState::addRange(uintb st, Datatype* ct, uint4 fl, RangeHint::RangeType rt, int4 hi) {
     if ((ct == (Datatype*)0) || (ct->getSize() == 0)) // Must have a real type
         ct = defaultType;
     if (!range.inRange(Address(spaceid, st), ct->getSize())) {
@@ -1068,9 +1004,7 @@ void MapState::addRange(uintb st, Datatype* ct, uint4 fl, RangeHint::RangeType r
 /// \param ct is the data-type
 /// \param flags indicates any boolean properties applied to the range
 /// \param types is the TypeFactory used to construct unknown data-types
-void MapState::addFixedType(uintb start, Datatype* ct, uint4 flags, TypeFactory* types)
-
-{
+void MapState::addFixedType(uintb start, Datatype* ct, uint4 flags, TypeFactory* types) {
     if (ct->getMetatype() == TYPE_PARTIALSTRUCT) {
         TypePartialStruct* tps = (TypePartialStruct*)ct;
         ct = tps->getParent();
@@ -1100,9 +1034,7 @@ void MapState::addFixedType(uintb start, Datatype* ct, uint4 flags, TypeFactory*
 
 /// Assuming a sorted list, from among a sequence of RangeHints with the same start and size, select
 /// the most specific data-type.  Set all elements to use this data-type, and eliminate duplicates.
-void MapState::reconcileDatatypes(void)
-
-{
+void MapState::reconcileDatatypes(void) {
     vector<RangeHint*> newList;
     newList.reserve(maplist.size());
     int4 startPos = 0;
@@ -1143,9 +1075,7 @@ void MapState::reconcileDatatypes(void)
 /// \param guard is the given LoadGuard
 /// \param opc is the expected op-code (CPUI_LOAD or CPUI_STORE)
 /// \param typeFactory is used to manufacture a data-type for the hint if necessary
-void MapState::addGuard(const LoadGuard& guard, OpCode opc, TypeFactory* typeFactory)
-
-{
+void MapState::addGuard(const LoadGuard& guard, OpCode opc, TypeFactory* typeFactory) {
     if (!guard.isValid(opc))
         return;
     int4 step = guard.getStep();
@@ -1185,9 +1115,7 @@ void MapState::addGuard(const LoadGuard& guard, OpCode opc, TypeFactory* typeFac
 /// Run through all Symbols in the given map and create a corresponding RangeHint
 /// to \b this collection for each Symbol.
 /// \param rangemap is the given map of Symbols
-void MapState::gatherSymbols(const EntryMap* rangemap)
-
-{
+void MapState::gatherSymbols(const EntryMap* rangemap) {
     list<SymbolRange>::const_iterator riter;
     Symbol* sym;
     if (rangemap == (EntryMap*)0)
@@ -1207,9 +1135,7 @@ void MapState::gatherSymbols(const EntryMap* rangemap)
 
 /// Sort the collection and add a special terminating RangeHint
 /// \return \b true if the collection isn't empty (and iteration can begin)
-bool MapState::initialize(void)
-
-{
+bool MapState::initialize(void) {
     // Enforce boundaries of local variables
     const Range* lastrange = range.getLastSignedRange(spaceid);
     if (lastrange == (Range*)0)
@@ -1240,9 +1166,7 @@ bool MapState::initialize(void)
 /// If there is another operation reading the Varnode, return \b true, otherwise return \b false.
 /// \param vn is the given Varnode to test
 /// \return \b true if there is an active operation reading the Varnode
-bool MapState::isReadActive(Varnode* vn)
-
-{
+bool MapState::isReadActive(Varnode* vn) {
     list<PcodeOp*>::const_iterator iter;
     for (iter = vn->beginDescend(); iter != vn->endDescend(); ++iter) {
         PcodeOp* op = *iter;
@@ -1273,9 +1197,7 @@ bool MapState::isReadActive(Varnode* vn)
 /// for the given function.  The current knowledge of the Varnode's data-type
 /// is included as part of the hint.
 /// \param fd is the given function
-void MapState::gatherVarnodes(const Funcdata& fd)
-
-{
+void MapState::gatherVarnodes(const Funcdata& fd) {
     VarnodeLocSet::const_iterator riter, iterend;
     Varnode* vn;
     TypeFactory* types = fd.getArch()->types;
@@ -1357,9 +1279,7 @@ void MapState::gatherVarnodes(const Funcdata& fd)
 /// For any Varnode that looks like a pointer into our address space, create an
 /// \e open RangeHint. The size of the object may not be known.
 /// \param fd is the given function
-void MapState::gatherOpen(const Funcdata& fd)
-
-{
+void MapState::gatherOpen(const Funcdata& fd) {
     checker.gather(&fd, spaceid, false);
 
     const vector<AliasChecker::AddBase>& addbase(checker.getAddBase());
@@ -1400,9 +1320,7 @@ void MapState::gatherOpen(const Funcdata& fd)
 /// Unaliased symbols can optionally be marked to facilitate removal of INDIRECT ops, but
 /// this is generally done later in the process.
 /// \param aliasyes is \b true if unaliased Symbols should be marked
-void ScopeLocal::restructureVarnode(bool aliasyes)
-
-{
+void ScopeLocal::restructureVarnode(bool aliasyes) {
     clearUnlockedCategory(-1); // Clear out any unlocked entries
     MapState state(space, getRangeTree(), fd->getFuncProto().getParamRange(),
                    glb->types->getBase(1, TYPE_UNKNOWN)); // Organize list of ranges to insert
@@ -1436,9 +1354,7 @@ void ScopeLocal::restructureVarnode(bool aliasyes)
 /// are chosen, and these form the final Symbols.
 /// \param state is the given collection of RangeHints
 /// \return \b true if there were overlaps that could not be reconciled
-bool ScopeLocal::restructure(MapState& state)
-
-{
+bool ScopeLocal::restructure(MapState& state) {
     RangeHint cur;
     RangeHint* next;
     // This implementation does not allow a range
@@ -1476,9 +1392,7 @@ bool ScopeLocal::restructure(MapState& state)
 /// how far an alias start might extend.  Otherwise a heuristic is used to determine if the Symbol
 /// is far enough away from the start of the alias to be considered unaliased.
 /// \param alias is the given set of alias starting offsets
-void ScopeLocal::markUnaliased(const vector<uintb>& alias)
-
-{
+void ScopeLocal::markUnaliased(const vector<uintb>& alias) {
     EntryMap* rangemap = maptable[space->getIndex()];
     if (rangemap == (EntryMap*)0)
         return;
@@ -1542,9 +1456,7 @@ void ScopeLocal::markUnaliased(const vector<uintb>& alias)
 /// This assigns a Symbol to any input Varnode stored in our address space, which could be
 /// a parameter but isn't in the formal prototype of the function (these should already be in
 /// the scope marked as category 'function_parameter').
-void ScopeLocal::fakeInputSymbols(void)
-
-{
+void ScopeLocal::fakeInputSymbols(void) {
     int4 lockedinputs = getCategorySize(Symbol::function_parameter);
     VarnodeDefSet::const_iterator iter, enditer;
 
@@ -1610,9 +1522,7 @@ void ScopeLocal::fakeInputSymbols(void)
 /// \param addr is the starting address of the storage
 /// \param usepoint is the use point for the mapping
 /// \return the new mapping
-SymbolEntry* ScopeLocal::remapSymbol(Symbol* sym, const Address& addr, const Address& usepoint)
-
-{
+SymbolEntry* ScopeLocal::remapSymbol(Symbol* sym, const Address& addr, const Address& usepoint) {
     SymbolEntry* entry = sym->getFirstWholeMap();
     int4 size = entry->getSize();
     if (!entry->isDynamic()) {
@@ -1640,9 +1550,7 @@ SymbolEntry* ScopeLocal::remapSymbol(Symbol* sym, const Address& addr, const Add
 /// \param hash is the dynamic hash
 /// \param usepoint is the use point for the mapping
 /// \return the new dynamic mapping
-SymbolEntry* ScopeLocal::remapSymbolDynamic(Symbol* sym, uint8 hash, const Address& usepoint)
-
-{
+SymbolEntry* ScopeLocal::remapSymbolDynamic(Symbol* sym, uint8 hash, const Address& usepoint) {
     SymbolEntry* entry = sym->getFirstWholeMap();
     int4 size = entry->getSize();
     if (entry->isDynamic()) {
@@ -1664,9 +1572,7 @@ SymbolEntry* ScopeLocal::remapSymbolDynamic(Symbol* sym, uint8 hash, const Addre
 /// can be reattached after the decompiler makes a determination of what the final Symbols are.
 /// This method runs through the recommended names and checks if they can be applied to an existing
 /// unnamed Symbol.
-void ScopeLocal::recoverNameRecommendationsForSymbols(void)
-
-{
+void ScopeLocal::recoverNameRecommendationsForSymbols(void) {
     Address param_usepoint = fd->getAddress() - 1;
     list<NameRecommend>::const_iterator iter;
     for (iter = nameRecommend.begin(); iter != nameRecommend.end(); ++iter) {
@@ -1741,9 +1647,7 @@ void ScopeLocal::recoverNameRecommendationsForSymbols(void)
 
 /// Run through the recommended list, search for an input Varnode matching the storage address
 /// and try to apply the data-type to it.  Do not override existing type lock.
-void ScopeLocal::applyTypeRecommendations(void)
-
-{
+void ScopeLocal::applyTypeRecommendations(void) {
     list<TypeRecommend>::const_iterator iter;
     for (iter = typeRecommend.begin(); iter != typeRecommend.end(); ++iter) {
         Datatype* dt = (*iter).getType();
@@ -1757,16 +1661,12 @@ void ScopeLocal::applyTypeRecommendations(void)
 /// if no other info is available, the given data-type is applied.
 /// \param addr is the storage address
 /// \param dt is the given data-type
-void ScopeLocal::addTypeRecommendation(const Address& addr, Datatype* dt)
-
-{
+void ScopeLocal::addTypeRecommendation(const Address& addr, Datatype* dt) {
     typeRecommend.push_back(TypeRecommend(addr, dt));
 }
 
 /// Add a source-level name recommendation for a local storage location.
-void ScopeLocal::addNameRecommendation(const Address& addr, const Address& useaddr, int4 size, const string& name)
-
-{
+void ScopeLocal::addNameRecommendation(const Address& addr, const Address& useaddr, int4 size, const string& name) {
     nameRecommend.push_back(NameRecommend(addr, useaddr, size, name, 0));
 }
 
@@ -1774,9 +1674,7 @@ void ScopeLocal::addNameRecommendation(const Address& addr, const Address& usead
 /// Name recommendations are associated either with a storage address and usepoint, or a dynamic hash.
 /// The name may be reattached to a Symbol after decompilation.
 /// \param sym is the given Symbol to treat as a name recommendation
-void ScopeLocal::addRecommendName(Symbol* sym)
-
-{
+void ScopeLocal::addRecommendName(Symbol* sym) {
     SymbolEntry* entry = sym->getFirstWholeMap();
     if (entry == (SymbolEntry*)0)
         return;

@@ -152,9 +152,7 @@ public:
 /// This kind of OpBehavior is associated with a particular opcode and is either unary or binary
 /// \param opc is the opcode of the behavior
 /// \param isun is \b true if the behavior is unary, \b false if binary
-inline OpBehavior::OpBehavior(OpCode opc, bool isun)
-
-{
+inline OpBehavior::OpBehavior(OpCode opc, bool isun) {
     opcode = opc;
     isunary = isun;
     isspecial = false;
@@ -164,9 +162,7 @@ inline OpBehavior::OpBehavior(OpCode opc, bool isun)
 /// \param opc is the opcode of the behavior
 /// \param isun is \b true if the behavior is unary
 /// \param isspec is \b true if the behavior is neither unary or binary
-inline OpBehavior::OpBehavior(OpCode opc, bool isun, bool isspec)
-
-{
+inline OpBehavior::OpBehavior(OpCode opc, bool isun, bool isspec) {
     opcode = opc;
     isunary = isun;
     isspecial = isspec;
@@ -761,27 +757,21 @@ public:
 /// The core behavior for this operation is controlled by an OpBehavior object
 /// which knows how output is determined given inputs. This routine sets that object
 /// \param be is the behavior object
-inline void PcodeOpRaw::setBehavior(OpBehavior* be)
-
-{
+inline void PcodeOpRaw::setBehavior(OpBehavior* be) {
     behave = be;
 }
 
 /// Get the underlying behavior object for this pcode operation.  From this
 /// object you can determine how the object evaluates inputs to get the output
 /// \return the behavior object
-inline OpBehavior* PcodeOpRaw::getBehavior(void) const
-
-{
+inline OpBehavior* PcodeOpRaw::getBehavior(void) const {
     return behave;
 }
 
 /// The possible types of pcode operations are enumerated by OpCode
 /// This routine retrieves the enumeration value for this particular op
 /// \return the opcode value
-inline OpCode PcodeOpRaw::getOpcode(void) const
-
-{
+inline OpCode PcodeOpRaw::getOpcode(void) const {
     return behave->getOpcode();
 }
 
@@ -791,9 +781,7 @@ inline OpCode PcodeOpRaw::getOpcode(void) const
 /// particular operation within the entire translation of the machine instruction
 /// \param a is the instruction address
 /// \param b is the order number
-inline void PcodeOpRaw::setSeqNum(const Address& a, uintm b)
-
-{
+inline void PcodeOpRaw::setSeqNum(const Address& a, uintm b) {
     seq = SeqNum(a, b);
 }
 
@@ -801,58 +789,44 @@ inline void PcodeOpRaw::setSeqNum(const Address& a, uintm b)
 /// the operation with the address of the machine instruction being translated
 /// and an index number for this operation within the translation.
 /// \return a reference to the sequence number
-inline const SeqNum& PcodeOpRaw::getSeqNum(void) const
-
-{
+inline const SeqNum& PcodeOpRaw::getSeqNum(void) const {
     return seq;
 }
 
 /// This is a convenience function to get the address of the machine instruction
 /// (of which this pcode op is a translation)
 /// \return the machine instruction address
-inline const Address& PcodeOpRaw::getAddr(void) const
-
-{
+inline const Address& PcodeOpRaw::getAddr(void) const {
     return seq.getAddr();
 }
 
 /// Most pcode operations output to a varnode.  This routine sets what that varnode is.
 /// \param o is the varnode to set as output
-inline void PcodeOpRaw::setOutput(VarnodeData* o)
-
-{
+inline void PcodeOpRaw::setOutput(VarnodeData* o) {
     out = o;
 }
 
 /// Most pcode operations have an output varnode. This routine retrieves that varnode.
 /// \return the output varnode or \b null if there is no output
-inline VarnodeData* PcodeOpRaw::getOutput(void) const
-
-{
+inline VarnodeData* PcodeOpRaw::getOutput(void) const {
     return out;
 }
 
 /// A PcodeOpRaw is initially created with no input varnodes.  Inputs are added with this method.
 /// Varnodes are added in order, so the first addInput call creates input 0, for example.
 /// \param i is the varnode to be added as input
-inline void PcodeOpRaw::addInput(VarnodeData* i)
-
-{
+inline void PcodeOpRaw::addInput(VarnodeData* i) {
     in.push_back(i);
 }
 
 /// If the inputs to a pcode operation need to be changed, this routine clears the existing
 /// inputs so new ones can be added.
-inline void PcodeOpRaw::clearInputs(void)
-
-{
+inline void PcodeOpRaw::clearInputs(void) {
     in.clear();
 }
 
 /// \return the number of inputs
-inline int4 PcodeOpRaw::numInput(void) const
-
-{
+inline int4 PcodeOpRaw::numInput(void) const {
     return in.size();
 }
 
@@ -861,9 +835,7 @@ inline int4 PcodeOpRaw::numInput(void) const
 /// to get the number of inputs.
 /// \param i is the index of the desired input
 /// \return the desired input varnode
-inline VarnodeData* PcodeOpRaw::getInput(int4 i) const
-
-{
+inline VarnodeData* PcodeOpRaw::getInput(int4 i) const {
     return in[i];
 }
 
@@ -1890,9 +1862,7 @@ using std::sqrt;
 
 /// Set format for a given encoding size according to IEEE 754 standards
 /// \param sz is the size of the encoding in bytes
-FloatFormat::FloatFormat(int4 sz)
-
-{
+FloatFormat::FloatFormat(int4 sz) {
     size = sz;
 
     if (size == 4) {
@@ -1920,9 +1890,7 @@ FloatFormat::FloatFormat(int4 sz)
 /// \param signif is the fractional part
 /// \param exp is the exponent
 /// \return the constructed floating-point value
-double FloatFormat::createFloat(bool sign, uintb signif, int4 exp)
-
-{
+double FloatFormat::createFloat(bool sign, uintb signif, int4 exp) {
     signif >>= 1;                        // Throw away 1 bit of precision we will
                                          // lose anyway, to make sure highbit is 0
     int4 precis = 8 * sizeof(uintb) - 1; // fullword - 1 we threw away
@@ -1942,9 +1910,7 @@ double FloatFormat::createFloat(bool sign, uintb signif, int4 exp)
 /// \param signif passes back the fractional part
 /// \param exp passes back the exponent
 /// \return the floating-point class of the value
-FloatFormat::floatclass FloatFormat::extractExpSig(double x, bool* sgn, uintb* signif, int4* exp)
-
-{
+FloatFormat::floatclass FloatFormat::extractExpSig(double x, bool* sgn, uintb* signif, int4* exp) {
     int4 e;
 
     *sgn = signbit(x);
@@ -1969,9 +1935,7 @@ FloatFormat::floatclass FloatFormat::extractExpSig(double x, bool* sgn, uintb* s
 
 /// \param x is an encoded floating-point value
 /// \return the fraction part of the value aligned to the top of the word
-uintb FloatFormat::extractFractionalCode(uintb x) const
-
-{
+uintb FloatFormat::extractFractionalCode(uintb x) const {
     x >>= frac_pos;                      // Eliminate bits below
     x <<= 8 * sizeof(uintb) - frac_size; // Align with top of word
     return x;
@@ -1979,18 +1943,14 @@ uintb FloatFormat::extractFractionalCode(uintb x) const
 
 /// \param x is an encoded floating-point value
 /// \return the sign bit
-bool FloatFormat::extractSign(uintb x) const
-
-{
+bool FloatFormat::extractSign(uintb x) const {
     x >>= signbit_pos;
     return ((x & 1) != 0);
 }
 
 /// \param x is an encoded floating-point value
 /// \return the (signed) exponent
-int4 FloatFormat::extractExponentCode(uintb x) const
-
-{
+int4 FloatFormat::extractExponentCode(uintb x) const {
     x >>= exp_pos;
     uintb mask = 1;
     mask = (mask << exp_size) - 1;
@@ -2000,9 +1960,7 @@ int4 FloatFormat::extractExponentCode(uintb x) const
 /// \param x is an encoded value (with fraction part set to zero)
 /// \param code is the new fractional value to set
 /// \return the encoded value with the fractional filled in
-uintb FloatFormat::setFractionalCode(uintb x, uintb code) const
-
-{
+uintb FloatFormat::setFractionalCode(uintb x, uintb code) const {
     // Align with bottom of word, also drops bits of precision
     // we don't have room for
     code >>= 8 * sizeof(uintb) - frac_size;
@@ -2014,9 +1972,7 @@ uintb FloatFormat::setFractionalCode(uintb x, uintb code) const
 /// \param x is an encoded value (with sign set to zero)
 /// \param sign is the sign bit to set
 /// \return the encoded value with the sign bit set
-uintb FloatFormat::setSign(uintb x, bool sign) const
-
-{
+uintb FloatFormat::setSign(uintb x, bool sign) const {
     if (!sign)
         return x; // Assume bit is already zero
     uintb mask = 1;
@@ -2028,9 +1984,7 @@ uintb FloatFormat::setSign(uintb x, bool sign) const
 /// \param x is an encoded value (with exponent set to zero)
 /// \param code is the exponent to set
 /// \return the encoded value with the new exponent
-uintb FloatFormat::setExponentCode(uintb x, uintb code) const
-
-{
+uintb FloatFormat::setExponentCode(uintb x, uintb code) const {
     code <<= exp_pos; // Move bits into position
     x |= code;
     return x;
@@ -2038,9 +1992,7 @@ uintb FloatFormat::setExponentCode(uintb x, uintb code) const
 
 /// \param sgn is set to \b true for negative zero, \b false for positive
 /// \return the encoded zero
-uintb FloatFormat::getZeroEncoding(bool sgn) const
-
-{
+uintb FloatFormat::getZeroEncoding(bool sgn) const {
     uintb res = 0;
     // Use IEEE 754 standard for zero encoding
     res = setFractionalCode(res, 0);
@@ -2050,9 +2002,7 @@ uintb FloatFormat::getZeroEncoding(bool sgn) const
 
 /// \param sgn is set to \b true for negative infinity, \b false for positive
 /// \return the encoded infinity
-uintb FloatFormat::getInfinityEncoding(bool sgn) const
-
-{
+uintb FloatFormat::getInfinityEncoding(bool sgn) const {
     uintb res = 0;
     // Use IEEE 754 standard for infinity encoding
     res = setFractionalCode(res, 0);
@@ -2062,9 +2012,7 @@ uintb FloatFormat::getInfinityEncoding(bool sgn) const
 
 /// \param sgn is set to \b true for negative NaN, \b false for positive
 /// \return the encoded NaN
-uintb FloatFormat::getNaNEncoding(bool sgn) const
-
-{
+uintb FloatFormat::getNaNEncoding(bool sgn) const {
     uintb res = 0;
     // Use IEEE 754 standard for NaN encoding
     uintb mask = 1;
@@ -2074,9 +2022,7 @@ uintb FloatFormat::getNaNEncoding(bool sgn) const
     return setSign(res, sgn);
 }
 
-void FloatFormat::calcPrecision(void)
-
-{
+void FloatFormat::calcPrecision(void) {
     decimalMinPrecision = (int4)floor(frac_size * 0.30103);
     // Precision needed to guarantee IEEE 754 binary -> decimal -> binary round trip conversion
     decimalMaxPrecision = (int4)ceil((frac_size + 1) * 0.30103) + 1;
@@ -2084,9 +2030,7 @@ void FloatFormat::calcPrecision(void)
 
 /// \param encoding is the encoded floating-point value
 /// \return either \e zero, \e infinity, \e denormalized, \e nan, or \e normalized
-FloatFormat::floatclass FloatFormat::getClass(uintb encoding) const
-
-{
+FloatFormat::floatclass FloatFormat::getClass(uintb encoding) const {
     int4 exp = extractExponentCode(encoding);
     if (exp == 0) {
         if (extractFractionalCode(encoding) == 0)
@@ -2104,9 +2048,7 @@ FloatFormat::floatclass FloatFormat::getClass(uintb encoding) const
 /// \param encoding is the encoding value
 /// \param type points to the floating-point class, which is passed back
 /// \return the equivalent double value
-double FloatFormat::getHostFloat(uintb encoding, floatclass* type) const
-
-{
+double FloatFormat::getHostFloat(uintb encoding, floatclass* type) const {
     bool sgn = extractSign(encoding);
     uintb frac = extractFractionalCode(encoding);
     int4 exp = extractExponentCode(encoding);
@@ -2150,9 +2092,7 @@ double FloatFormat::getHostFloat(uintb encoding, floatclass* type) const
 /// \param lowbitpos the position in signif of the floating point
 /// \return true if we rounded up
 
-bool FloatFormat::roundToNearestEven(uintb& signif, int4 lowbitpos)
-
-{
+bool FloatFormat::roundToNearestEven(uintb& signif, int4 lowbitpos) {
     uintb lowbitmask = (lowbitpos < 8 * sizeof(uintb)) ? ((uintb)1 << lowbitpos) : 0;
     uintb midbitmask = (uintb)1 << (lowbitpos - 1);
     uintb epsmask = midbitmask - 1;
@@ -2166,9 +2106,7 @@ bool FloatFormat::roundToNearestEven(uintb& signif, int4 lowbitpos)
 
 /// \param host is the double value to convert
 /// \return the equivalent encoded value
-uintb FloatFormat::getEncoding(double host) const
-
-{
+uintb FloatFormat::getEncoding(double host) const {
     floatclass type;
     bool sgn;
     uintb signif;
@@ -2224,9 +2162,7 @@ uintb FloatFormat::getEncoding(double host) const
 /// \param encoding is the value in the \e other FloatFormat
 /// \param formin is the \e other FloatFormat
 /// \return the equivalent value in \b this FloatFormat
-uintb FloatFormat::convertEncoding(uintb encoding, const FloatFormat* formin) const
-
-{
+uintb FloatFormat::convertEncoding(uintb encoding, const FloatFormat* formin) const {
     bool sgn = formin->extractSign(encoding);
     uintb signif = formin->extractFractionalCode(encoding);
     int4 exp = formin->extractExponentCode(encoding);
@@ -2297,9 +2233,7 @@ uintb FloatFormat::convertEncoding(uintb encoding, const FloatFormat* formin) co
 /// \param host is the given value already converted to the host's \b double format.
 /// \param forcesci is \b true if the value should be printed in scientific notation.
 /// \return the decimal representation as a string
-string FloatFormat::printDecimal(double host, bool forcesci) const
-
-{
+string FloatFormat::printDecimal(double host, bool forcesci) const {
     // The original decompiler's decimal contract, asserted by
     // Ghidra/Features/Decompiler/src/decompile/unittests/testfloatemu.cc,
     // uses the shortest canonical
@@ -2349,9 +2283,7 @@ string FloatFormat::printDecimal(double host, bool forcesci) const
 /// \param a is the first floating-point value
 /// \param b is the second floating-point value
 /// \return \b true if (a == b)
-uintb FloatFormat::opEqual(uintb a, uintb b) const
-
-{
+uintb FloatFormat::opEqual(uintb a, uintb b) const {
     floatclass type;
     double val1 = getHostFloat(a, &type);
     double val2 = getHostFloat(b, &type);
@@ -2362,9 +2294,7 @@ uintb FloatFormat::opEqual(uintb a, uintb b) const
 /// \param a is the first floating-point value
 /// \param b is the second floating-point value
 /// \return \b true if (a != b)
-uintb FloatFormat::opNotEqual(uintb a, uintb b) const
-
-{
+uintb FloatFormat::opNotEqual(uintb a, uintb b) const {
     floatclass type;
     double val1 = getHostFloat(a, &type);
     double val2 = getHostFloat(b, &type);
@@ -2375,9 +2305,7 @@ uintb FloatFormat::opNotEqual(uintb a, uintb b) const
 /// \param a is the first floating-point value
 /// \param b is the second floating-point value
 /// \return \b true if (a < b)
-uintb FloatFormat::opLess(uintb a, uintb b) const
-
-{
+uintb FloatFormat::opLess(uintb a, uintb b) const {
     floatclass type;
     double val1 = getHostFloat(a, &type);
     double val2 = getHostFloat(b, &type);
@@ -2388,9 +2316,7 @@ uintb FloatFormat::opLess(uintb a, uintb b) const
 /// \param a is the first floating-point value
 /// \param b is the second floating-point value
 /// \return \b true if (a <= b)
-uintb FloatFormat::opLessEqual(uintb a, uintb b) const
-
-{
+uintb FloatFormat::opLessEqual(uintb a, uintb b) const {
     floatclass type;
     double val1 = getHostFloat(a, &type);
     double val2 = getHostFloat(b, &type);
@@ -2400,9 +2326,7 @@ uintb FloatFormat::opLessEqual(uintb a, uintb b) const
 
 /// \param a is an encoded floating-point value
 /// \return \b true if a is Not-a-Number
-uintb FloatFormat::opNan(uintb a) const
-
-{
+uintb FloatFormat::opNan(uintb a) const {
     floatclass type;
     getHostFloat(a, &type);
     uintb res = (type == FloatFormat::nan) ? 1 : 0;
@@ -2412,9 +2336,7 @@ uintb FloatFormat::opNan(uintb a) const
 /// \param a is the first floating-point value
 /// \param b is the second floating-point value
 /// \return a + b
-uintb FloatFormat::opAdd(uintb a, uintb b) const
-
-{
+uintb FloatFormat::opAdd(uintb a, uintb b) const {
     floatclass type;
     double val1 = getHostFloat(a, &type);
     double val2 = getHostFloat(b, &type);
@@ -2424,9 +2346,7 @@ uintb FloatFormat::opAdd(uintb a, uintb b) const
 /// \param a is the first floating-point value
 /// \param b is the second floating-point value
 /// \return a / b
-uintb FloatFormat::opDiv(uintb a, uintb b) const
-
-{
+uintb FloatFormat::opDiv(uintb a, uintb b) const {
     floatclass type;
     double val1 = getHostFloat(a, &type);
     double val2 = getHostFloat(b, &type);
@@ -2436,9 +2356,7 @@ uintb FloatFormat::opDiv(uintb a, uintb b) const
 /// \param a is the first floating-point value
 /// \param b is the second floating-point value
 /// \return a * b
-uintb FloatFormat::opMult(uintb a, uintb b) const
-
-{
+uintb FloatFormat::opMult(uintb a, uintb b) const {
     floatclass type;
     double val1 = getHostFloat(a, &type);
     double val2 = getHostFloat(b, &type);
@@ -2448,9 +2366,7 @@ uintb FloatFormat::opMult(uintb a, uintb b) const
 /// \param a is the first floating-point value
 /// \param b is the second floating-point value
 /// \return a - b
-uintb FloatFormat::opSub(uintb a, uintb b) const
-
-{
+uintb FloatFormat::opSub(uintb a, uintb b) const {
     floatclass type;
     double val1 = getHostFloat(a, &type);
     double val2 = getHostFloat(b, &type);
@@ -2459,9 +2375,7 @@ uintb FloatFormat::opSub(uintb a, uintb b) const
 
 /// \param a is an encoded floating-point value
 /// \return -a
-uintb FloatFormat::opNeg(uintb a) const
-
-{
+uintb FloatFormat::opNeg(uintb a) const {
     floatclass type;
     double val = getHostFloat(a, &type);
     return getEncoding(-val);
@@ -2469,9 +2383,7 @@ uintb FloatFormat::opNeg(uintb a) const
 
 /// \param a is an encoded floating-point value
 /// \return abs(a)
-uintb FloatFormat::opAbs(uintb a) const
-
-{
+uintb FloatFormat::opAbs(uintb a) const {
     floatclass type;
     double val = getHostFloat(a, &type);
     return getEncoding(fabs(val));
@@ -2479,9 +2391,7 @@ uintb FloatFormat::opAbs(uintb a) const
 
 /// \param a is an encoded floating-point value
 /// \return sqrt(a)
-uintb FloatFormat::opSqrt(uintb a) const
-
-{
+uintb FloatFormat::opSqrt(uintb a) const {
     floatclass type;
     double val = getHostFloat(a, &type);
     return getEncoding(sqrt(val));
@@ -2490,9 +2400,7 @@ uintb FloatFormat::opSqrt(uintb a) const
 /// \param a is a signed integer value
 /// \param sizein is the number of bytes in the integer encoding
 /// \return a converted to an encoded floating-point value
-uintb FloatFormat::opInt2Float(uintb a, int4 sizein) const
-
-{
+uintb FloatFormat::opInt2Float(uintb a, int4 sizein) const {
     intb ival = sign_extend(a, 8 * sizein - 1);
     double val = (double)ival; // Convert integer to float
     return getEncoding(val);
@@ -2501,18 +2409,14 @@ uintb FloatFormat::opInt2Float(uintb a, int4 sizein) const
 /// \param a is an encoded floating-point value
 /// \param outformat is the desired output FloatFormat
 /// \return a converted to the output FloatFormat
-uintb FloatFormat::opFloat2Float(uintb a, const FloatFormat& outformat) const
-
-{
+uintb FloatFormat::opFloat2Float(uintb a, const FloatFormat& outformat) const {
     return outformat.convertEncoding(a, this);
 }
 
 /// \param a is an encoded floating-point value
 /// \param sizeout is the desired encoding size of the output
 /// \return an integer encoding of a
-uintb FloatFormat::opTrunc(uintb a, int4 sizeout) const
-
-{
+uintb FloatFormat::opTrunc(uintb a, int4 sizeout) const {
     floatclass type;
     double val = getHostFloat(a, &type);
     intb ival = (intb)val;     // Convert to integer
@@ -2523,9 +2427,7 @@ uintb FloatFormat::opTrunc(uintb a, int4 sizeout) const
 
 /// \param a is an encoded floating-point value
 /// \return ceil(a)
-uintb FloatFormat::opCeil(uintb a) const
-
-{
+uintb FloatFormat::opCeil(uintb a) const {
     floatclass type;
     double val = getHostFloat(a, &type);
     return getEncoding(ceil(val));
@@ -2533,9 +2435,7 @@ uintb FloatFormat::opCeil(uintb a) const
 
 /// \param a is an encoded floating-point value
 /// \return floor(a)
-uintb FloatFormat::opFloor(uintb a) const
-
-{
+uintb FloatFormat::opFloor(uintb a) const {
     floatclass type;
     double val = getHostFloat(a, &type);
     return getEncoding(floor(val));
@@ -2543,9 +2443,7 @@ uintb FloatFormat::opFloor(uintb a) const
 
 /// \param a is an encoded floating-point value
 /// \return round(a)
-uintb FloatFormat::opRound(uintb a) const
-
-{
+uintb FloatFormat::opRound(uintb a) const {
     floatclass type;
     double val = getHostFloat(a, &type);
     // return getEncoding(floor(val+.5)); // round half up
@@ -2575,9 +2473,7 @@ uintb FloatFormat::opRound(uintb a) const
 /// This routine generates a vector of OpBehavior objects indexed by opcode
 /// \param inst is the vector of behaviors to be filled
 /// \param trans is the translator object needed by the floating point behaviors
-void OpBehavior::registerInstructions(vector<OpBehavior*>& inst, const Translate* trans)
-
-{
+void OpBehavior::registerInstructions(vector<OpBehavior*>& inst, const Translate* trans) {
     inst.insert(inst.end(), CPUI_MAX, (OpBehavior*)0);
 
     inst[CPUI_COPY] = new OpBehaviorCopy();
@@ -2666,9 +2562,7 @@ void OpBehavior::registerInstructions(vector<OpBehavior*>& inst, const Translate
 /// \param sizein is the size of the input in bytes
 /// \param in1 is the input value
 /// \return the output value
-uintb OpBehavior::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehavior::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     string name(get_opname(opcode));
     throw LowlevelError("Unary emulation unimplemented for " + name);
 }
@@ -2678,9 +2572,7 @@ uintb OpBehavior::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
 /// \param in1 is the first input value
 /// \param in2 is the second input value
 /// \return the output value
-uintb OpBehavior::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehavior::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     string name(get_opname(opcode));
     throw LowlevelError("Binary emulation unimplemented for " + name);
 }
@@ -2691,9 +2583,7 @@ uintb OpBehavior::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2
 /// \param in2 is the second input value
 /// \param in3 is the third input value
 /// \return the output value
-uintb OpBehavior::evaluateTernary(int4 sizeout, int4 sizein, uintb in1, uintb in2, uintb in3) const
-
-{
+uintb OpBehavior::evaluateTernary(int4 sizeout, int4 sizein, uintb in1, uintb in2, uintb in3) const {
     string name(get_opname(opcode));
     throw LowlevelError("Ternary emulation unimplemented for " + name);
 }
@@ -2703,9 +2593,7 @@ uintb OpBehavior::evaluateTernary(int4 sizeout, int4 sizein, uintb in1, uintb in
 /// \param out is the output value
 /// \param sizein is the size of the input in bytes
 /// \return the input value
-uintb OpBehavior::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const
-
-{
+uintb OpBehavior::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const {
     throw LowlevelError("Cannot recover input parameter without loss of information");
 }
 
@@ -2717,41 +2605,29 @@ uintb OpBehavior::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const
 /// \param sizein is the size of the inputs in bytes
 /// \param in is the known input value
 /// \return the input value corresponding to the \b slot
-uintb OpBehavior::recoverInputBinary(int4 slot, int4 sizeout, uintb out, int4 sizein, uintb in) const
-
-{
+uintb OpBehavior::recoverInputBinary(int4 slot, int4 sizeout, uintb out, int4 sizein, uintb in) const {
     throw LowlevelError("Cannot recover input parameter without loss of information");
 }
 
-uintb OpBehaviorCopy::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorCopy::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     return in1;
 }
 
-uintb OpBehaviorCopy::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const
-
-{
+uintb OpBehaviorCopy::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const {
     return out;
 }
 
-uintb OpBehaviorEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = (in1 == in2) ? 1 : 0;
     return res;
 }
 
-uintb OpBehaviorNotEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorNotEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = (in1 != in2) ? 1 : 0;
     return res;
 }
 
-uintb OpBehaviorIntSless::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntSless::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res, mask, bit1, bit2;
 
     if (sizein <= 0)
@@ -2769,9 +2645,7 @@ uintb OpBehaviorIntSless::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, u
     return res;
 }
 
-uintb OpBehaviorIntSlessEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntSlessEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res, mask, bit1, bit2;
 
     if (sizein <= 0)
@@ -2789,45 +2663,33 @@ uintb OpBehaviorIntSlessEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb i
     return res;
 }
 
-uintb OpBehaviorIntLess::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntLess::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = (in1 < in2) ? 1 : 0;
     return res;
 }
 
-uintb OpBehaviorIntLessEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntLessEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = (in1 <= in2) ? 1 : 0;
     return res;
 }
 
-uintb OpBehaviorIntZext::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorIntZext::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     return in1;
 }
 
-uintb OpBehaviorIntZext::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const
-
-{
+uintb OpBehaviorIntZext::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const {
     uintb mask = calc_mask(sizein);
     if ((mask & out) != out)
         throw EvaluationError("Output is not in range of zext operation");
     return out;
 }
 
-uintb OpBehaviorIntSext::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorIntSext::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     uintb res = sign_extend(in1, sizein, sizeout);
     return res;
 }
 
-uintb OpBehaviorIntSext::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const
-
-{
+uintb OpBehaviorIntSext::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const {
     uintb masklong = calc_mask(sizeout);
     uintb maskshort = calc_mask(sizein);
 
@@ -2841,30 +2703,22 @@ uintb OpBehaviorIntSext::recoverInputUnary(int4 sizeout, uintb out, int4 sizein)
     return (out & maskshort);
 }
 
-uintb OpBehaviorIntAdd::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntAdd::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = (in1 + in2) & calc_mask(sizeout);
     return res;
 }
 
-uintb OpBehaviorIntAdd::recoverInputBinary(int4 slot, int4 sizeout, uintb out, int4 sizein, uintb in) const
-
-{
+uintb OpBehaviorIntAdd::recoverInputBinary(int4 slot, int4 sizeout, uintb out, int4 sizein, uintb in) const {
     uintb res = (out - in) & calc_mask(sizeout);
     return res;
 }
 
-uintb OpBehaviorIntSub::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntSub::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = (in1 - in2) & calc_mask(sizeout);
     return res;
 }
 
-uintb OpBehaviorIntSub::recoverInputBinary(int4 slot, int4 sizeout, uintb out, int4 sizein, uintb in) const
-
-{
+uintb OpBehaviorIntSub::recoverInputBinary(int4 slot, int4 sizeout, uintb out, int4 sizein, uintb in) const {
     uintb res;
     if (slot == 0)
         res = in + out;
@@ -2874,16 +2728,12 @@ uintb OpBehaviorIntSub::recoverInputBinary(int4 slot, int4 sizeout, uintb out, i
     return res;
 }
 
-uintb OpBehaviorIntCarry::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntCarry::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = (in1 > ((in1 + in2) & calc_mask(sizein))) ? 1 : 0;
     return res;
 }
 
-uintb OpBehaviorIntScarry::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntScarry::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = in1 + in2;
 
     uint4 a = (in1 >> (sizein * 8 - 1)) & 1; // Grab sign bit
@@ -2897,9 +2747,7 @@ uintb OpBehaviorIntScarry::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, 
     return (uintb)r;
 }
 
-uintb OpBehaviorIntSborrow::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntSborrow::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = in1 - in2;
 
     uint4 a = (in1 >> (sizein * 8 - 1)) & 1; // Grab sign bit
@@ -2913,58 +2761,42 @@ uintb OpBehaviorIntSborrow::evaluateBinary(int4 sizeout, int4 sizein, uintb in1,
     return (uintb)a;
 }
 
-uintb OpBehaviorInt2Comp::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorInt2Comp::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     uintb res = uintb_negate(in1 - 1, sizein);
     return res;
 }
 
-uintb OpBehaviorInt2Comp::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const
-
-{
+uintb OpBehaviorInt2Comp::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const {
     uintb res = uintb_negate(out - 1, sizein);
     return res;
 }
 
-uintb OpBehaviorIntNegate::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorIntNegate::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     uintb res = uintb_negate(in1, sizein);
     return res;
 }
 
-uintb OpBehaviorIntNegate::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const
-
-{
+uintb OpBehaviorIntNegate::recoverInputUnary(int4 sizeout, uintb out, int4 sizein) const {
     uintb res = uintb_negate(out, sizein);
     return res;
 }
 
-uintb OpBehaviorIntXor::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntXor::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = in1 ^ in2;
     return res;
 }
 
-uintb OpBehaviorIntAnd::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntAnd::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = in1 & in2;
     return res;
 }
 
-uintb OpBehaviorIntOr::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntOr::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = in1 | in2;
     return res;
 }
 
-uintb OpBehaviorIntLeft::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntLeft::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     if (in2 >= sizeout * 8) {
         return 0;
     }
@@ -2972,9 +2804,7 @@ uintb OpBehaviorIntLeft::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, ui
     return res;
 }
 
-uintb OpBehaviorIntLeft::recoverInputBinary(int4 slot, int4 sizeout, uintb out, int4 sizein, uintb in) const
-
-{
+uintb OpBehaviorIntLeft::recoverInputBinary(int4 slot, int4 sizeout, uintb out, int4 sizein, uintb in) const {
     if ((slot != 0) || (in >= sizeout * 8))
         return OpBehavior::recoverInputBinary(slot, sizeout, out, sizein, in);
     int4 sa = in;
@@ -2983,9 +2813,7 @@ uintb OpBehaviorIntLeft::recoverInputBinary(int4 slot, int4 sizeout, uintb out, 
     return out >> sa;
 }
 
-uintb OpBehaviorIntRight::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntRight::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     if (in2 >= sizeout * 8) {
         return 0;
     }
@@ -2993,9 +2821,7 @@ uintb OpBehaviorIntRight::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, u
     return res;
 }
 
-uintb OpBehaviorIntRight::recoverInputBinary(int4 slot, int4 sizeout, uintb out, int4 sizein, uintb in) const
-
-{
+uintb OpBehaviorIntRight::recoverInputBinary(int4 slot, int4 sizeout, uintb out, int4 sizein, uintb in) const {
     if ((slot != 0) || (in >= sizeout * 8))
         return OpBehavior::recoverInputBinary(slot, sizeout, out, sizein, in);
 
@@ -3005,9 +2831,7 @@ uintb OpBehaviorIntRight::recoverInputBinary(int4 slot, int4 sizeout, uintb out,
     return out << sa;
 }
 
-uintb OpBehaviorIntSright::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntSright::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     if (in2 >= 8 * sizeout) {
         return signbit_negative(in1, sizein) ? calc_mask(sizeout) : 0;
     }
@@ -3024,9 +2848,7 @@ uintb OpBehaviorIntSright::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, 
     return res;
 }
 
-uintb OpBehaviorIntSright::recoverInputBinary(int4 slot, int4 sizeout, uintb out, int4 sizein, uintb in) const
-
-{
+uintb OpBehaviorIntSright::recoverInputBinary(int4 slot, int4 sizeout, uintb out, int4 sizein, uintb in) const {
     if ((slot != 0) || (in >= sizeout * 8))
         return OpBehavior::recoverInputBinary(slot, sizeout, out, sizein, in);
 
@@ -3043,24 +2865,18 @@ uintb OpBehaviorIntSright::recoverInputBinary(int4 slot, int4 sizeout, uintb out
     return out << sa;
 }
 
-uintb OpBehaviorIntMult::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntMult::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = (in1 * in2) & calc_mask(sizeout);
     return res;
 }
 
-uintb OpBehaviorIntDiv::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntDiv::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     if (in2 == 0)
         throw EvaluationError("Divide by 0");
     return in1 / in2;
 }
 
-uintb OpBehaviorIntSdiv::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntSdiv::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     if (in2 == 0)
         throw EvaluationError("Divide by 0");
     intb num = sign_extend(in1, 8 * sizein - 1); // Convert to signed
@@ -3070,9 +2886,7 @@ uintb OpBehaviorIntSdiv::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, ui
     return (uintb)sres;                        // Recast as unsigned
 }
 
-uintb OpBehaviorIntRem::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntRem::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     if (in2 == 0)
         throw EvaluationError("Remainder by 0");
 
@@ -3080,9 +2894,7 @@ uintb OpBehaviorIntRem::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uin
     return res;
 }
 
-uintb OpBehaviorIntSrem::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorIntSrem::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     if (in2 == 0)
         throw EvaluationError("Remainder by 0");
     intb val = sign_extend(in1, 8 * sizein - 1); // Convert inputs to signed values
@@ -3092,37 +2904,27 @@ uintb OpBehaviorIntSrem::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, ui
     return (uintb)sres;
 }
 
-uintb OpBehaviorBoolNegate::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorBoolNegate::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     uintb res = in1 ^ 1;
     return res;
 }
 
-uintb OpBehaviorBoolXor::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorBoolXor::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = in1 ^ in2;
     return res;
 }
 
-uintb OpBehaviorBoolAnd::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorBoolAnd::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = in1 & in2;
     return res;
 }
 
-uintb OpBehaviorBoolOr::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorBoolOr::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = in1 | in2;
     return res;
 }
 
-uintb OpBehaviorFloatEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorFloatEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateBinary(sizeout, sizein, in1, in2);
@@ -3130,9 +2932,7 @@ uintb OpBehaviorFloatEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1,
     return format->opEqual(in1, in2);
 }
 
-uintb OpBehaviorFloatNotEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorFloatNotEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateBinary(sizeout, sizein, in1, in2);
@@ -3140,9 +2940,7 @@ uintb OpBehaviorFloatNotEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb i
     return format->opNotEqual(in1, in2);
 }
 
-uintb OpBehaviorFloatLess::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorFloatLess::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateBinary(sizeout, sizein, in1, in2);
@@ -3150,9 +2948,7 @@ uintb OpBehaviorFloatLess::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, 
     return format->opLess(in1, in2);
 }
 
-uintb OpBehaviorFloatLessEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorFloatLessEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateBinary(sizeout, sizein, in1, in2);
@@ -3160,9 +2956,7 @@ uintb OpBehaviorFloatLessEqual::evaluateBinary(int4 sizeout, int4 sizein, uintb 
     return format->opLessEqual(in1, in2);
 }
 
-uintb OpBehaviorFloatNan::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorFloatNan::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateUnary(sizeout, sizein, in1);
@@ -3170,9 +2964,7 @@ uintb OpBehaviorFloatNan::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) co
     return format->opNan(in1);
 }
 
-uintb OpBehaviorFloatAdd::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorFloatAdd::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateBinary(sizeout, sizein, in1, in2);
@@ -3180,9 +2972,7 @@ uintb OpBehaviorFloatAdd::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, u
     return format->opAdd(in1, in2);
 }
 
-uintb OpBehaviorFloatDiv::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorFloatDiv::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateBinary(sizeout, sizein, in1, in2);
@@ -3190,9 +2980,7 @@ uintb OpBehaviorFloatDiv::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, u
     return format->opDiv(in1, in2);
 }
 
-uintb OpBehaviorFloatMult::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorFloatMult::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateBinary(sizeout, sizein, in1, in2);
@@ -3200,9 +2988,7 @@ uintb OpBehaviorFloatMult::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, 
     return format->opMult(in1, in2);
 }
 
-uintb OpBehaviorFloatSub::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorFloatSub::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateBinary(sizeout, sizein, in1, in2);
@@ -3210,9 +2996,7 @@ uintb OpBehaviorFloatSub::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, u
     return format->opSub(in1, in2);
 }
 
-uintb OpBehaviorFloatNeg::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorFloatNeg::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateUnary(sizeout, sizein, in1);
@@ -3220,9 +3004,7 @@ uintb OpBehaviorFloatNeg::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) co
     return format->opNeg(in1);
 }
 
-uintb OpBehaviorFloatAbs::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorFloatAbs::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateUnary(sizeout, sizein, in1);
@@ -3230,9 +3012,7 @@ uintb OpBehaviorFloatAbs::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) co
     return format->opAbs(in1);
 }
 
-uintb OpBehaviorFloatSqrt::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorFloatSqrt::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateUnary(sizeout, sizein, in1);
@@ -3240,9 +3020,7 @@ uintb OpBehaviorFloatSqrt::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) c
     return format->opSqrt(in1);
 }
 
-uintb OpBehaviorFloatInt2Float::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorFloatInt2Float::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     const FloatFormat* format = translate->getFloatFormat(sizeout);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateUnary(sizeout, sizein, in1);
@@ -3250,9 +3028,7 @@ uintb OpBehaviorFloatInt2Float::evaluateUnary(int4 sizeout, int4 sizein, uintb i
     return format->opInt2Float(in1, sizein);
 }
 
-uintb OpBehaviorFloatFloat2Float::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorFloatFloat2Float::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     const FloatFormat* formatout = translate->getFloatFormat(sizeout);
     if (formatout == (const FloatFormat*)0)
         return OpBehavior::evaluateUnary(sizeout, sizein, in1);
@@ -3263,9 +3039,7 @@ uintb OpBehaviorFloatFloat2Float::evaluateUnary(int4 sizeout, int4 sizein, uintb
     return formatin->opFloat2Float(in1, *formatout);
 }
 
-uintb OpBehaviorFloatTrunc::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorFloatTrunc::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateUnary(sizeout, sizein, in1);
@@ -3273,9 +3047,7 @@ uintb OpBehaviorFloatTrunc::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) 
     return format->opTrunc(in1, sizeout);
 }
 
-uintb OpBehaviorFloatCeil::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorFloatCeil::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateUnary(sizeout, sizein, in1);
@@ -3283,9 +3055,7 @@ uintb OpBehaviorFloatCeil::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) c
     return format->opCeil(in1);
 }
 
-uintb OpBehaviorFloatFloor::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorFloatFloor::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateUnary(sizeout, sizein, in1);
@@ -3293,9 +3063,7 @@ uintb OpBehaviorFloatFloor::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) 
     return format->opFloor(in1);
 }
 
-uintb OpBehaviorFloatRound::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorFloatRound::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     const FloatFormat* format = translate->getFloatFormat(sizein);
     if (format == (const FloatFormat*)0)
         return OpBehavior::evaluateUnary(sizeout, sizein, in1);
@@ -3303,45 +3071,33 @@ uintb OpBehaviorFloatRound::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) 
     return format->opRound(in1);
 }
 
-uintb OpBehaviorPiece::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorPiece::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = (in1 << ((sizeout - sizein) * 8)) | in2;
     return res;
 }
 
-uintb OpBehaviorSubpiece::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorSubpiece::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     if (in2 >= sizeof(uintb))
         return 0;
     uintb res = (in1 >> (in2 * 8)) & calc_mask(sizeout);
     return res;
 }
 
-uintb OpBehaviorPtradd::evaluateTernary(int4 sizeout, int4 sizein, uintb in1, uintb in2, uintb in3) const
-
-{
+uintb OpBehaviorPtradd::evaluateTernary(int4 sizeout, int4 sizein, uintb in1, uintb in2, uintb in3) const {
     uintb res = (in1 + in2 * in3) & calc_mask(sizeout);
     return res;
 }
 
-uintb OpBehaviorPtrsub::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const
-
-{
+uintb OpBehaviorPtrsub::evaluateBinary(int4 sizeout, int4 sizein, uintb in1, uintb in2) const {
     uintb res = (in1 + in2) & calc_mask(sizeout);
     return res;
 }
 
-uintb OpBehaviorPopcount::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorPopcount::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     return (uintb)popcount(in1);
 }
 
-uintb OpBehaviorLzcount::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const
-
-{
+uintb OpBehaviorLzcount::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) const {
     return (uintb)(count_leading_zeros(in1) - 8 * (sizeof(uintb) - sizein));
 }
 
@@ -3367,9 +3123,7 @@ uintb OpBehaviorLzcount::evaluateUnary(int4 sizeout, int4 sizein, uintb in1) con
 
 /// Build this VarnodeData from an \<addr>, \<register>, or \<varnode> element.
 /// \param decoder is the stream decoder
-void VarnodeData::decode(Decoder& decoder)
-
-{
+void VarnodeData::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement();
     decodeFromAttributes(decoder);
     decoder.closeElement(elemId);
@@ -3377,9 +3131,7 @@ void VarnodeData::decode(Decoder& decoder)
 
 /// Collect attributes for the VarnodeData possibly from amidst other attributes
 /// \param decoder is the stream decoder
-void VarnodeData::decodeFromAttributes(Decoder& decoder)
-
-{
+void VarnodeData::decodeFromAttributes(Decoder& decoder) {
     space = (AddrSpace*)0;
     size = 0;
     for (;;) {
@@ -3403,9 +3155,7 @@ void VarnodeData::decodeFromAttributes(Decoder& decoder)
 /// Return \b true, if \b this, as an address range, contains the other address range
 /// \param op2 is the other VarnodeData to test for containment
 /// \return \b true if \b this contains the other
-bool VarnodeData::contains(const VarnodeData& op2) const
-
-{
+bool VarnodeData::contains(const VarnodeData& op2) const {
     if (space != op2.space)
         return false;
     if (op2.offset < offset)
@@ -3419,9 +3169,7 @@ bool VarnodeData::contains(const VarnodeData& op2) const
 /// bytes and \b lo makes up the least significant bytes, return \b true.
 /// \param lo is the given VarnodeData to compare with
 /// \return \b true if the two byte ranges are contiguous and in order
-bool VarnodeData::isContiguous(const VarnodeData& lo) const
-
-{
+bool VarnodeData::isContiguous(const VarnodeData& lo) const {
     if (space != lo.space)
         return false;
     if (space->isBigEndian()) {
@@ -3444,9 +3192,7 @@ bool VarnodeData::isContiguous(const VarnodeData& lo) const
 /// \param invar is an array of storage for the input Varnodes
 /// \param outvar is a (handle) to the storage for the output Varnode
 /// \return the p-code op OpCode
-OpCode PcodeOpRaw::decode(Decoder& decoder, int4 isize, VarnodeData* invar, VarnodeData** outvar)
-
-{
+OpCode PcodeOpRaw::decode(Decoder& decoder, int4 isize, VarnodeData* invar, VarnodeData** outvar) {
     OpCode opcode = decoder.readOpcode(ATTRIB_CODE);
     uint4 subId = decoder.peekElement();
     if (subId == ELEM_VOID) {
@@ -3503,9 +3249,7 @@ ElementId ELEM_TRACKED_SET = ElementId("tracked_set", 126);
 /// word.
 /// \param sbit is the starting (most significant) bit of the new value
 /// \param ebit is the ending (least significant) bit of the new value
-ContextBitRange::ContextBitRange(int4 sbit, int4 ebit)
-
-{
+ContextBitRange::ContextBitRange(int4 sbit, int4 ebit) {
     word = sbit / (8 * sizeof(uintm));
     startbit = sbit - word * 8 * sizeof(uintm);
     endbit = ebit - word * 8 * sizeof(uintm);
@@ -3515,9 +3259,7 @@ ContextBitRange::ContextBitRange(int4 sbit, int4 ebit)
 
 /// The register storage and value are encoded as a \<set> element.
 /// \param encoder is the stream encoder
-void TrackedContext::encode(Encoder& encoder) const
-
-{
+void TrackedContext::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_SET);
     loc.space->encodeAttributes(encoder, loc.offset, loc.size);
     encoder.writeUnsignedInteger(ATTRIB_VAL, val);
@@ -3526,9 +3268,7 @@ void TrackedContext::encode(Encoder& encoder) const
 
 /// Parse a \<set> element to fill in the storage and value details.
 /// \param decoder is the stream decoder
-void TrackedContext::decode(Decoder& decoder)
-
-{
+void TrackedContext::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_SET);
     loc.decodeFromAttributes(decoder);
 
@@ -3543,9 +3283,7 @@ void TrackedContext::decode(Decoder& decoder)
 /// \param encoder is the stream encoder
 /// \param addr is the specific address we have tracked values for
 /// \param vec is the list of tracked values
-void ContextDatabase::encodeTracked(Encoder& encoder, const Address& addr, const TrackedSet& vec)
-
-{
+void ContextDatabase::encodeTracked(Encoder& encoder, const Address& addr, const TrackedSet& vec) {
     if (vec.empty())
         return;
     encoder.openElement(ELEM_TRACKED_POINTSET);
@@ -3562,9 +3300,7 @@ void ContextDatabase::encodeTracked(Encoder& encoder, const Address& addr, const
 /// TrackedContext objects.
 /// \param decoder is the given stream decoder
 /// \param vec is the container that will hold the new TrackedContext objects
-void ContextDatabase::decodeTracked(Decoder& decoder, TrackedSet& vec)
-
-{
+void ContextDatabase::decodeTracked(Decoder& decoder, TrackedSet& vec) {
     vec.clear(); // Clear out any old stuff
     while (decoder.peekElement() != 0) {
         vec.emplace_back();
@@ -3575,9 +3311,7 @@ void ContextDatabase::decodeTracked(Decoder& decoder, TrackedSet& vec)
 /// The default value is returned for addresses that have not been overlaid with other values.
 /// \param nm is the name of the context variable
 /// \param val is the default value to establish
-void ContextDatabase::setVariableDefault(const string& nm, uintm val)
-
-{
+void ContextDatabase::setVariableDefault(const string& nm, uintm val) {
     ContextBitRange& var(getVariable(nm));
     var.setValue(getDefaultValue(), val);
 }
@@ -3585,9 +3319,7 @@ void ContextDatabase::setVariableDefault(const string& nm, uintm val)
 /// This will return the default value used for addresses that have not been overlaid with other values.
 /// \param nm is the name of the context variable
 /// \return the variable's default value
-uintm ContextDatabase::getDefaultValue(const string& nm) const
-
-{
+uintm ContextDatabase::getDefaultValue(const string& nm) const {
     const ContextBitRange& var(getVariable(nm));
     return var.getValue(getDefaultValue());
 }
@@ -3613,9 +3345,7 @@ void ContextDatabase::setVariable(const string& nm, const Address& addr, uintm v
 /// \param nm is the name of the context variable
 /// \param addr is the address for which the specific value is needed
 /// \return the context variable value for the address
-uintm ContextDatabase::getVariable(const string& nm, const Address& addr) const
-
-{
+uintm ContextDatabase::getVariable(const string& nm, const Address& addr) const {
     const ContextBitRange& bitrange(getVariable(nm));
 
     const uintm* context = getContext(addr);
@@ -3631,9 +3361,7 @@ uintm ContextDatabase::getVariable(const string& nm, const Address& addr) const
 /// \param num is the index of the word (within the context blob) of the context variable
 /// \param mask is the mask delimiting the context variable (within its word)
 /// \param value is the (already shifted) value being set
-void ContextDatabase::setContextChangePoint(const Address& addr, int4 num, uintm mask, uintm value)
-
-{
+void ContextDatabase::setContextChangePoint(const Address& addr, int4 num, uintm mask, uintm value) {
     vector<uintm*> contvec;
     getRegionToChangePoint(contvec, addr, num, mask);
     for (uint4 i = 0; i < contvec.size(); ++i) {
@@ -3687,9 +3415,7 @@ void ContextDatabase::setVariableRegion(const string& nm, const Address& begad, 
 /// \param mem is the specified storage region
 /// \param point is the code address
 /// \return the tracked value or zero
-uintb ContextDatabase::getTrackedValue(const VarnodeData& mem, const Address& point) const
-
-{
+uintb ContextDatabase::getTrackedValue(const VarnodeData& mem, const Address& point) const {
     const TrackedSet& tset(getTrackedSet(point));
     uintb endoff = mem.offset + mem.size - 1;
     uintb tendoff;
@@ -3721,9 +3447,7 @@ uintb ContextDatabase::getTrackedValue(const VarnodeData& mem, const Address& po
 /// The "array of words" and mask array are resized to the given value. Old values are preserved,
 /// chopping off the last values, or appending zeroes, as needed.
 /// \param sz is the new number of words to resize array to
-void ContextInternal::FreeArray::reset(int4 sz)
-
-{
+void ContextInternal::FreeArray::reset(int4 sz) {
     uintm* newarray = (uintm*)0;
     uintm* newmask = (uintm*)0;
     if (sz != 0) {
@@ -3755,9 +3479,7 @@ void ContextInternal::FreeArray::reset(int4 sz)
 /// Clone a context blob into \b this.
 /// \param op2 is the context blob being cloned/copied
 /// \return a reference to \b this
-ContextInternal::FreeArray& ContextInternal::FreeArray::operator=(const FreeArray& op2)
-
-{
+ContextInternal::FreeArray& ContextInternal::FreeArray::operator=(const FreeArray& op2) {
     if (size != 0) {
         delete[] array;
         delete[] mask;
@@ -3808,9 +3530,7 @@ void ContextInternal::encodeContext(Encoder& encoder, const Address& addr, const
 /// \param decoder is the stream decoder
 /// \param addr1 is the starting address of the given range
 /// \param addr2 is the ending address of the given range
-void ContextInternal::decodeContext(Decoder& decoder, const Address& addr1, const Address& addr2)
-
-{
+void ContextInternal::decodeContext(Decoder& decoder, const Address& addr1, const Address& addr2) {
     for (;;) {
         uint4 subId = decoder.openElement();
         if (subId != ELEM_SET)
@@ -3831,9 +3551,7 @@ void ContextInternal::decodeContext(Decoder& decoder, const Address& addr1, cons
     }
 }
 
-void ContextInternal::registerVariable(const string& nm, int4 sbit, int4 ebit)
-
-{
+void ContextInternal::registerVariable(const string& nm, int4 sbit, int4 ebit) {
     if (!database.empty())
         throw LowlevelError("Cannot register new context variables after database is initialized");
 
@@ -3848,9 +3566,7 @@ void ContextInternal::registerVariable(const string& nm, int4 sbit, int4 ebit)
     variables[nm] = bitrange;
 }
 
-ContextBitRange& ContextInternal::getVariable(const string& nm)
-
-{
+ContextBitRange& ContextInternal::getVariable(const string& nm) {
     map<string, ContextBitRange>::iterator iter;
 
     iter = variables.find(nm);
@@ -3859,9 +3575,7 @@ ContextBitRange& ContextInternal::getVariable(const string& nm)
     return (*iter).second;
 }
 
-const ContextBitRange& ContextInternal::getVariable(const string& nm) const
-
-{
+const ContextBitRange& ContextInternal::getVariable(const string& nm) const {
     map<string, ContextBitRange>::const_iterator iter;
 
     iter = variables.find(nm);
@@ -3905,9 +3619,7 @@ void ContextInternal::getRegionForSet(vector<uintm*>& res, const Address& addr1,
     }
 }
 
-void ContextInternal::getRegionToChangePoint(vector<uintm*>& res, const Address& addr, int4 num, uintm mask)
-
-{
+void ContextInternal::getRegionToChangePoint(vector<uintm*>& res, const Address& addr, int4 num, uintm mask) {
     database.split(addr);
     partmap<Address, FreeArray>::iterator aiter, biter;
     uintm *maskArray, *vecArray;
@@ -3931,17 +3643,13 @@ void ContextInternal::getRegionToChangePoint(vector<uintm*>& res, const Address&
     }
 }
 
-TrackedSet& ContextInternal::createSet(const Address& addr1, const Address& addr2)
-
-{
+TrackedSet& ContextInternal::createSet(const Address& addr1, const Address& addr2) {
     TrackedSet& res(trackbase.clearRange(addr1, addr2));
     res.clear();
     return res;
 }
 
-void ContextInternal::encode(Encoder& encoder) const
-
-{
+void ContextInternal::encode(Encoder& encoder) const {
     if (database.empty() && trackbase.empty())
         return;
 
@@ -3962,9 +3670,7 @@ void ContextInternal::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_CONTEXT_POINTS);
 }
 
-void ContextInternal::decode(Decoder& decoder)
-
-{
+void ContextInternal::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_CONTEXT_POINTS);
     for (;;) {
         uint4 subId = decoder.openElement();
@@ -3991,9 +3697,7 @@ void ContextInternal::decode(Decoder& decoder)
     decoder.closeElement(elemId);
 }
 
-void ContextInternal::decodeFromSpec(Decoder& decoder)
-
-{
+void ContextInternal::decodeFromSpec(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_CONTEXT_DATA);
     for (;;) {
         uint4 subId = decoder.openElement();
@@ -4015,9 +3719,7 @@ void ContextInternal::decodeFromSpec(Decoder& decoder)
 }
 
 /// \param db is the context database that will be encapsulated
-ContextCache::ContextCache(ContextDatabase* db)
-
-{
+ContextCache::ContextCache(ContextDatabase* db) {
     database = db;
     curspace = (AddrSpace*)0; // Mark cache as invalid
     allowset = true;
@@ -4027,9 +3729,7 @@ ContextCache::ContextCache(ContextDatabase* db)
 /// blob.  Otherwise, make a call to the database and cache a new block and valid range.
 /// \param addr is the given address
 /// \param buf is where the blob should be stored
-void ContextCache::getContext(const Address& addr, uintm* buf) const
-
-{
+void ContextCache::getContext(const Address& addr, uintm* buf) const {
     if ((addr.getSpace() != curspace) || (first > addr.getOffset()) || (last < addr.getOffset())) {
         curspace = addr.getSpace();
         context = database->getContext(addr, first, last);
@@ -4046,9 +3746,7 @@ void ContextCache::getContext(const Address& addr, uintm* buf) const
 /// \param num is the word index of the context variable
 /// \param mask is the mask delimiting the context variable
 /// \param value is the (already shifted) value to set
-void ContextCache::setContext(const Address& addr, int4 num, uintm mask, uintm value)
-
-{
+void ContextCache::setContext(const Address& addr, int4 num, uintm mask, uintm value) {
     if (!allowset)
         return;
     database->setContextChangePoint(addr, num, mask, value);
@@ -4065,9 +3763,7 @@ void ContextCache::setContext(const Address& addr, int4 num, uintm mask, uintm v
 /// \param num is the word index of the context variable
 /// \param mask is the mask delimiting the context variable
 /// \param value is the (already shifted) value to set
-void ContextCache::setContext(const Address& addr1, const Address& addr2, int4 num, uintm mask, uintm value)
-
-{
+void ContextCache::setContext(const Address& addr1, const Address& addr2, int4 num, uintm mask, uintm value) {
     if (!allowset)
         return;
     database->setContextRegion(addr1, addr2, num, mask, value);
@@ -4120,9 +3816,7 @@ ElementId ELEM_TRUNCATE_SPACE = ElementId("truncate_space", 36);
 
 /// Parse a \<truncate_space> element to configure \b this object
 /// \param decoder is the stream decoder
-void TruncationTag::decode(Decoder& decoder)
-
-{
+void TruncationTag::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_TRUNCATE_SPACE);
     spaceName = decoder.readString(ATTRIB_SPACE);
     size = decoder.readUnsignedInteger(ATTRIB_SIZE);
@@ -4167,9 +3861,7 @@ SpacebaseSpace::SpacebaseSpace(AddrSpaceManager* m, const Translate* t) : AddrSp
 /// \param data is the location data for the base register
 /// \param truncSize is the size of the space covered by the register
 /// \param stackGrowth is \b true if the stack which this register manages grows in a negative direction
-void SpacebaseSpace::setBaseRegister(const VarnodeData& data, int4 truncSize, bool stackGrowth)
-
-{
+void SpacebaseSpace::setBaseRegister(const VarnodeData& data, int4 truncSize, bool stackGrowth) {
     if (hasbaseregister) {
         if ((baseloc != data) || (isNegativeStack != stackGrowth))
             throw LowlevelError("Attempt to assign more than one base register to space: " + getName());
@@ -4185,31 +3877,23 @@ void SpacebaseSpace::setBaseRegister(const VarnodeData& data, int4 truncSize, bo
     }
 }
 
-int4 SpacebaseSpace::numSpacebase(void) const
-
-{
+int4 SpacebaseSpace::numSpacebase(void) const {
     return hasbaseregister ? 1 : 0;
 }
 
-const VarnodeData& SpacebaseSpace::getSpacebase(int4 i) const
-
-{
+const VarnodeData& SpacebaseSpace::getSpacebase(int4 i) const {
     if ((!hasbaseregister) || (i != 0))
         throw LowlevelError("No base register specified for space: " + getName());
     return baseloc;
 }
 
-const VarnodeData& SpacebaseSpace::getSpacebaseFull(int4 i) const
-
-{
+const VarnodeData& SpacebaseSpace::getSpacebaseFull(int4 i) const {
     if ((!hasbaseregister) || (i != 0))
         throw LowlevelError("No base register specified for space: " + getName());
     return baseOrig;
 }
 
-void SpacebaseSpace::decode(Decoder& decoder)
-
-{
+void SpacebaseSpace::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_SPACE_BASE);
     decodeBasicAttributes(decoder);
     contain = decoder.readSpace(ATTRIB_CONTAIN);
@@ -4222,9 +3906,7 @@ void SpacebaseSpace::decode(Decoder& decoder)
 /// \param offset is the offset within \b this range to map
 /// \param pos will hold the passed back piece index
 /// \return the Address mapped to
-Address JoinRecord::getEquivalentAddress(uintb offset, int4& pos) const
-
-{
+Address JoinRecord::getEquivalentAddress(uintb offset, int4& pos) const {
     if (offset < unified.offset)
         return Address(); // offset comes before this range
     int4 smallOff = (int4)(offset - unified.offset);
@@ -4252,9 +3934,7 @@ Address JoinRecord::getEquivalentAddress(uintb offset, int4& pos) const
 
 /// Allow sorting on JoinRecords so that a collection of pieces can be quickly mapped to
 /// its logical whole, specified with a join address
-bool JoinRecord::operator<(const JoinRecord& op2) const
-
-{
+bool JoinRecord::operator<(const JoinRecord& op2) const {
     // Some joins may have same piece but different unified size  (floating point)
     if (unified.size != op2.unified.size) // Compare size first
         return (unified.size < op2.unified.size);
@@ -4278,9 +3958,7 @@ bool JoinRecord::operator<(const JoinRecord& op2) const
 /// are only merged if the resulting byte range has a formal register name.
 /// \param seq is the given list of VarnodeData
 /// \param trans is the language to use for register names
-void JoinRecord::mergeSequence(vector<VarnodeData>& seq, const Translate* trans)
-
-{
+void JoinRecord::mergeSequence(vector<VarnodeData>& seq, const Translate* trans) {
     int4 i = 1;
     while (i < seq.size()) {
         VarnodeData& hi(seq[i - 1]);
@@ -4317,9 +3995,7 @@ void JoinRecord::mergeSequence(vector<VarnodeData>& seq, const Translate* trans)
 }
 
 /// Initialize manager containing no address spaces. All the cached space slots are set to null
-AddrSpaceManager::AddrSpaceManager(void)
-
-{
+AddrSpaceManager::AddrSpaceManager(void) {
     defaultcodespace = (AddrSpace*)0;
     defaultdataspace = (AddrSpace*)0;
     constantspace = (AddrSpace*)0;
@@ -4339,9 +4015,7 @@ AddrSpaceManager::AddrSpaceManager(void)
 /// \param decoder is the stream decoder
 /// \param trans is the translator object to be associated with the new space
 /// \return a pointer to the initialized AddrSpace
-AddrSpace* AddrSpaceManager::decodeSpace(Decoder& decoder, const Translate* trans)
-
-{
+AddrSpace* AddrSpaceManager::decodeSpace(Decoder& decoder, const Translate* trans) {
     uint4 elemId = decoder.peekElement();
     unique_ptr<AddrSpace> res;
     if (elemId == ELEM_SPACE_BASE)
@@ -4369,9 +4043,7 @@ AddrSpace* AddrSpaceManager::decodeSpace(Decoder& decoder, const Translate* tran
 /// spaces, but this is currently done by the Architecture class.
 /// \param decoder is the stream decoder
 /// \param trans is the processor translator to be associated with the spaces
-void AddrSpaceManager::decodeSpaces(Decoder& decoder, const Translate* trans)
-
-{
+void AddrSpaceManager::decodeSpaces(Decoder& decoder, const Translate* trans) {
     // The first space should always be the constant space
     insertSpace(new ConstantSpace(this, trans));
 
@@ -4393,9 +4065,7 @@ void AddrSpaceManager::decodeSpaces(Decoder& decoder, const Translate* trans)
 /// space for the processor, via its index. Should only be
 /// called during initialization.
 /// \param index is the index of the desired default space
-void AddrSpaceManager::setDefaultCodeSpace(int4 index)
-
-{
+void AddrSpaceManager::setDefaultCodeSpace(int4 index) {
     if (defaultcodespace != (AddrSpace*)0)
         throw LowlevelError("Default space set multiple times");
     if (baselist.size() <= index || baselist[index] == (AddrSpace*)0)
@@ -4407,9 +4077,7 @@ void AddrSpaceManager::setDefaultCodeSpace(int4 index)
 /// If the architecture has different code and data spaces, this routine can be called
 /// to set the \e data space after the \e code space has been set.
 /// \param index is the index of the desired default space
-void AddrSpaceManager::setDefaultDataSpace(int4 index)
-
-{
+void AddrSpaceManager::setDefaultDataSpace(int4 index) {
     if (defaultcodespace == (AddrSpace*)0)
         throw LowlevelError("Default data space must be set after the code space");
     if (baselist.size() <= index || baselist[index] == (AddrSpace*)0)
@@ -4422,9 +4090,7 @@ void AddrSpaceManager::setDefaultDataSpace(int4 index)
 /// or to the right boundary for big endian encoding.  Some compilers justify small variables to
 /// the opposite side of the one indicated by the endianness. Setting this property on a space
 /// causes the decompiler to use this justification
-void AddrSpaceManager::setReverseJustified(AddrSpace* spc)
-
-{
+void AddrSpaceManager::setReverseJustified(AddrSpace* spc) {
     spc->setFlags(AddrSpace::reverse_justification);
 }
 
@@ -4436,9 +4102,7 @@ void AddrSpaceManager::setReverseJustified(AddrSpace* spc)
 /// \todo This really shouldn't be public.  Need to move the
 /// allocation of \b iop, \b fspec, and \b join out of Architecture
 /// \param spc the address space to insert
-void AddrSpaceManager::insertSpace(AddrSpace* spc)
-
-{
+void AddrSpaceManager::insertSpace(AddrSpace* spc) {
     unique_ptr<AddrSpace> owner;
     if (spc->refcount == 0)
         owner.reset(spc); // Take ownership if this is the first reference
@@ -4533,9 +4197,7 @@ void AddrSpaceManager::copySpaces(const AddrSpaceManager* op2)
 /// \param truncSize is the size of the space covered by the base register
 /// \param stackGrowth is true if the stack grows "normally" towards address 0
 void AddrSpaceManager::addSpacebasePointer(SpacebaseSpace* basespace, const VarnodeData& ptrdata, int4 truncSize,
-                                           bool stackGrowth)
-
-{
+                                           bool stackGrowth) {
     basespace->setBaseRegister(ptrdata, truncSize, stackGrowth);
 }
 
@@ -4543,9 +4205,7 @@ void AddrSpaceManager::addSpacebasePointer(SpacebaseSpace* basespace, const Varn
 /// address ranges to which there is never an (indirect) pointer
 /// Should only be called during initialization
 /// \param rng is the new range with no aliases to be added
-void AddrSpaceManager::addNoHighPtr(const Range& rng)
-
-{
+void AddrSpaceManager::addNoHighPtr(const Range& rng) {
     AddrSpace* spc = rng.getSpace();
     if (spc->manage != this) { // Make sure the manager matches the range
         spc->manage->addNoHighPtr(rng);
@@ -4565,9 +4225,7 @@ void AddrSpaceManager::addNoHighPtr(const Range& rng)
 /// Provide a new specialized resolver for a specific AddrSpace.  The manager takes ownership of resolver.
 /// \param spc is the space to which the resolver is associated
 /// \param rsolv is the new resolver object
-void AddrSpaceManager::insertResolver(AddrSpace* spc, AddressResolver* rsolv)
-
-{
+void AddrSpaceManager::insertResolver(AddrSpace* spc, AddressResolver* rsolv) {
     int4 ind = spc->getIndex();
     while (resolvelist.size() <= ind)
         resolvelist.push_back((AddressResolver*)0);
@@ -4579,18 +4237,14 @@ void AddrSpaceManager::insertResolver(AddrSpace* spc, AddressResolver* rsolv)
 /// This method establishes for a single address space, what range of constants are checked
 /// as possible symbol starts, when it is not known apriori that a constant is a pointer.
 /// \param range is the range of values for a single address space
-void AddrSpaceManager::setInferPtrBounds(const Range& range)
-
-{
+void AddrSpaceManager::setInferPtrBounds(const Range& range) {
     range.getSpace()->pointerLowerBound = range.getFirst();
     range.getSpace()->pointerUpperBound = range.getLast();
 }
 
 /// Base destructor class, cleans up AddrSpace pointers which
 /// must be explicited created via \e new
-AddrSpaceManager::~AddrSpaceManager(void)
-
-{
+AddrSpaceManager::~AddrSpaceManager(void) {
     for (vector<AddrSpace*>::iterator iter = baselist.begin(); iter != baselist.end(); ++iter) {
         AddrSpace* spc = *iter;
         if (spc == (AddrSpace*)0)
@@ -4614,9 +4268,7 @@ AddrSpaceManager::~AddrSpaceManager(void)
 /// pick a unique and consistent character.  This method also builds
 /// up a map from short to AddrSpace object.
 /// \param spc is the given AddrSpace
-void AddrSpaceManager::assignShortcut(AddrSpace* spc)
-
-{
+void AddrSpaceManager::assignShortcut(AddrSpace* spc) {
     if (spc->shortcut != ' ') { // If the shortcut is already assigned
         shortcut2Space.insert(pair<int4, AddrSpace*>(spc->shortcut, spc));
         return;
@@ -4674,9 +4326,7 @@ void AddrSpaceManager::assignShortcut(AddrSpace* spc)
 
 /// \param spc is the AddrSpace to mark
 /// \param size is the (minimum) size of a near pointer in bytes
-void AddrSpaceManager::markNearPointers(AddrSpace* spc, int4 size)
-
-{
+void AddrSpaceManager::markNearPointers(AddrSpace* spc, int4 size) {
     spc->setFlags(AddrSpace::has_nearpointers);
     if (spc->minimumPointerSize == 0 && spc->addressSize != size)
         spc->minimumPointerSize = size;
@@ -4687,9 +4337,7 @@ void AddrSpaceManager::markNearPointers(AddrSpace* spc, int4 size)
 /// desired name.
 /// \param nm is the name of the address space
 /// \return a pointer to the AddrSpace object
-AddrSpace* AddrSpaceManager::getSpaceByName(const string& nm) const
-
-{
+AddrSpace* AddrSpaceManager::getSpaceByName(const string& nm) const {
     map<string, AddrSpace*>::const_iterator iter = name2Space.find(nm);
     if (iter == name2Space.end())
         return (AddrSpace*)0;
@@ -4701,9 +4349,7 @@ AddrSpace* AddrSpaceManager::getSpaceByName(const string& nm) const
 /// given a specific shortcut.
 /// \param sc is the shortcut character
 /// \return a pointer to an AddrSpace
-AddrSpace* AddrSpaceManager::getSpaceByShortcut(char sc) const
-
-{
+AddrSpace* AddrSpaceManager::getSpaceByShortcut(char sc) const {
     map<int4, AddrSpace*>::const_iterator iter;
     iter = shortcut2Space.find(sc);
     if (iter == shortcut2Space.end())
@@ -4726,9 +4372,7 @@ AddrSpace* AddrSpaceManager::getSpaceByShortcut(char sc) const
 /// \param fullEncoding is used to pass back the recovered full encoding of the pointer
 /// \return the formal Address associated with the encoding
 Address AddrSpaceManager::resolveConstant(AddrSpace* spc, uintb val, int4 sz, const Address& point,
-                                          uintb& fullEncoding) const
-
-{
+                                          uintb& fullEncoding) const {
     int4 ind = spc->getIndex();
     if (ind < resolvelist.size()) {
         AddressResolver* resolve = resolvelist[ind];
@@ -4818,9 +4462,7 @@ JoinRecord* AddrSpaceManager::findAddJoin(const vector<VarnodeData>& pieces, uin
 /// record, null is returned.
 /// \param offset is an offset into the join space
 /// \return the JoinRecord containing that offset or null
-JoinRecord* AddrSpaceManager::findJoinInternal(uintb offset) const
-
-{
+JoinRecord* AddrSpaceManager::findJoinInternal(uintb offset) const {
     int4 min = 0;
     int4 max = splitlist.size() - 1;
     while (min <= max) { // Binary search
@@ -4842,9 +4484,7 @@ JoinRecord* AddrSpaceManager::findJoinInternal(uintb offset) const
 /// a JoinRecord returned by \b findAddJoin, otherwise this method throws an exception.
 /// \param offset is an offset into the join space
 /// \return the JoinRecord for that offset
-JoinRecord* AddrSpaceManager::findJoin(uintb offset) const
-
-{
+JoinRecord* AddrSpaceManager::findJoin(uintb offset) const {
     int4 min = 0;
     int4 max = splitlist.size() - 1;
     while (min <= max) { // Binary search
@@ -4865,17 +4505,13 @@ JoinRecord* AddrSpaceManager::findJoin(uintb offset) const
 /// for that space.
 /// \param spc is the AddrSpace to change
 /// \param delaydelta is the number of rounds to the delay should be set to
-void AddrSpaceManager::setDeadcodeDelay(AddrSpace* spc, int4 delaydelta)
-
-{
+void AddrSpaceManager::setDeadcodeDelay(AddrSpace* spc, int4 delaydelta) {
     spc->deadcodedelay = delaydelta;
 }
 
 /// Mark the named space as truncated from its original size
 /// \param tag is a description of the space and how it should be truncated
-void AddrSpaceManager::truncateSpace(const TruncationTag& tag)
-
-{
+void AddrSpaceManager::truncateSpace(const TruncationTag& tag) {
     AddrSpace* spc = getSpaceByName(tag.getName());
     if (spc == (AddrSpace*)0)
         throw LowlevelError("Unknown space in <truncate_space> command: " + tag.getName());
@@ -4958,9 +4594,7 @@ Address AddrSpaceManager::constructJoinAddress(const Translate* translate, const
 /// \param addr is the initial address in the range
 /// \param size is the number of bytes in the range
 /// \return the address representing the wrapped range
-Address AddrSpaceManager::constructWrappingAddress(const Address& addr, int4 size) const
-
-{
+Address AddrSpaceManager::constructWrappingAddress(const Address& addr, int4 size) const {
     AddrSpace* spc = addr.getSpace();
     if (!spc->isHeritaged())
         return addr; // Size is ignored
@@ -4993,9 +4627,7 @@ Address AddrSpaceManager::constructWrappingAddress(const Address& addr, int4 siz
 /// either to the offset corresponding to the new JoinRecord or to a normal \e non-join Address.
 /// \param addr is the given Address
 /// \param size is the size of the range in bytes
-void AddrSpaceManager::renormalizeJoinAddress(Address& addr, int4 size) const
-
-{
+void AddrSpaceManager::renormalizeJoinAddress(Address& addr, int4 size) const {
     JoinRecord* joinRecord = findJoinInternal(addr.getOffset());
     if (joinRecord == (JoinRecord*)0)
         throw LowlevelError("Join address not covered by a JoinRecord");
@@ -5045,9 +4677,7 @@ void AddrSpaceManager::renormalizeJoinAddress(Address& addr, int4 size) const
 /// \param join is the JoinRecord to strip
 /// \param index is the index of the piece to strip, which must be at the front or back
 /// \return the VarnodeData corresponding to the remaining piece(s)
-const VarnodeData& AddrSpaceManager::stripJoinPiece(JoinRecord* join, int4 index) const
-
-{
+const VarnodeData& AddrSpaceManager::stripJoinPiece(JoinRecord* join, int4 index) const {
     int4 start, end;
     if (index == 0) {
         start = 1;
@@ -5071,9 +4701,7 @@ const VarnodeData& AddrSpaceManager::stripJoinPiece(JoinRecord* join, int4 index
 /// by ':' to separate it from the offset.  If the name is not present, the default data space is assumed.
 /// \param val is the string to parse
 /// \return the parsed address
-Address AddrSpaceManager::parseAddressSimple(const string& val) const
-
-{
+Address AddrSpaceManager::parseAddressSimple(const string& val) const {
     string::size_type col = val.find(':');
     AddrSpace* spc;
     if (col == string::npos) {
@@ -5100,9 +4728,7 @@ Address AddrSpaceManager::parseAddressSimple(const string& val) const
 /// won't be usable until it is initialized for a specific processor
 /// The main entry point for this is the Translate::initialize method,
 /// which must be overridden by a derived class
-Translate::Translate(void)
-
-{
+Translate::Translate(void) {
     target_isbigendian = false;
     unique_base = 0;
     alignment = 1;
@@ -5111,9 +4737,7 @@ Translate::Translate(void)
 /// If no floating-point format objects were registered by the \b initialize method, this
 /// method will fill in some suitable default formats.  These defaults are based on
 /// the 4-byte and 8-byte encoding specified by the IEEE 754 standard.
-void Translate::setDefaultFloatFormats(void)
-
-{
+void Translate::setDefaultFloatFormats(void) {
     if (floatformats.empty()) { // Default IEEE 754 float formats
         floatformats.push_back(FloatFormat(4));
         floatformats.push_back(FloatFormat(8));
@@ -5126,9 +4750,7 @@ void Translate::setDefaultFloatFormats(void)
 /// in bytes, of the desired encoding.
 /// \param size is the size of the floating-point value in bytes
 /// \return a pointer to the floating-point format
-const FloatFormat* Translate::getFloatFormat(int4 size) const
-
-{
+const FloatFormat* Translate::getFloatFormat(int4 size) const {
     vector<FloatFormat>::const_iterator iter;
 
     for (iter = floatformats.begin(); iter != floatformats.end(); ++iter) {
@@ -5143,9 +4765,7 @@ const FloatFormat* Translate::getFloatFormat(int4 size) const
 /// returned to the application via the PcodeEmit::dump method.
 /// \param addr is the address (of the instruction) to associate with the p-code op
 /// \param decoder is the stream decoder
-void PcodeEmit::decodeOp(const Address& addr, Decoder& decoder)
-
-{
+void PcodeEmit::decodeOp(const Address& addr, Decoder& decoder) {
     OpCode opcode;
     int4 isize;
     VarnodeData outvar;

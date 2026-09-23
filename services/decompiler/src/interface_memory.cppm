@@ -229,26 +229,20 @@ public:
 /// A MemoryBank is instantiated with a \e natural word size. Requests for arbitrary byte ranges
 /// may be broken down into units of this size.
 /// \return the number of bytes in a \e word.
-inline int4 MemoryBank::getWordSize(void) const
-
-{
+inline int4 MemoryBank::getWordSize(void) const {
     return wordsize;
 }
 
 /// A MemoryBank is instantiated with a \e natural page size. Requests for large chunks of data
 /// may be broken down into units of this size.
 /// \return the number of bytes in a \e page.
-inline int4 MemoryBank::getPageSize(void) const
-
-{
+inline int4 MemoryBank::getPageSize(void) const {
     return pagesize;
 }
 
 /// A MemoryBank is a contiguous sequence of bytes associated with a particular address space.
 /// \return the AddressSpace associated with this bank.
-inline AddrSpace* MemoryBank::getSpace(void) const
-
-{
+inline AddrSpace* MemoryBank::getSpace(void) const {
     return space;
 }
 
@@ -339,17 +333,13 @@ public:
 /// The MemoryState needs a Translate object in order to be able to convert register names
 /// into varnodes
 /// \param t is the translator
-inline MemoryState::MemoryState(Translate* t)
-
-{
+inline MemoryState::MemoryState(Translate* t) {
     trans = t;
 }
 
 /// Retrieve the actual pcode translator being used by this machine state
 /// \return a pointer to the Translate object
-inline Translate* MemoryState::getTranslate(void) const
-
-{
+inline Translate* MemoryState::getTranslate(void) const {
     return trans;
 }
 
@@ -357,9 +347,7 @@ inline Translate* MemoryState::getTranslate(void) const
 /// breaking out the components
 /// \param vn is a pointer to the varnode to be written
 /// \param cval is the value to write into the varnode
-inline void MemoryState::setValue(const VarnodeData* vn, uintb cval)
-
-{
+inline void MemoryState::setValue(const VarnodeData* vn, uintb cval) {
     setValue(vn->space, vn->offset, vn->size, cval);
 }
 
@@ -367,9 +355,7 @@ inline void MemoryState::setValue(const VarnodeData* vn, uintb cval)
 /// than querying for the offset and space
 /// \param vn is a pointer to the varnode to be read
 /// \return the value read from the varnode
-inline uintb MemoryState::getValue(const VarnodeData* vn) const
-
-{
+inline uintb MemoryState::getValue(const VarnodeData* vn) const {
     return getValue(vn->space, vn->offset, vn->size);
 }
 
@@ -405,9 +391,7 @@ namespace ghidra {
 /// \param size is the number of bytes to read from the image
 /// \param addr is the address of the first byte being read
 /// \return a pointer to the desired bytes
-uint1* LoadImage::load(int4 size, const Address& addr)
-
-{
+uint1* LoadImage::load(int4 size, const Address& addr) {
     uint1* buf = new uint1[size];
     loadFill(buf, size, addr);
     return buf;
@@ -439,9 +423,7 @@ uint1* LoadImage::load(int4 size, const Address& addr)
 /// \param size is the number of bytes
 /// \param bigendian is \b true if the bytes are encoded in big endian form
 /// \return the decoded value
-uintb MemoryBank::constructValue(const uint1* ptr, int4 size, bool bigendian)
-
-{
+uintb MemoryBank::constructValue(const uint1* ptr, int4 size, bool bigendian) {
     uintb res = 0;
 
     if (bigendian) {
@@ -464,9 +446,7 @@ uintb MemoryBank::constructValue(const uint1* ptr, int4 size, bool bigendian)
 /// \param val is the value to be encoded
 /// \param size is the number of bytes to encode
 /// \param bigendian is \b true if a big endian encoding is desired
-void MemoryBank::deconstructValue(uint1* ptr, uintb val, int4 size, bool bigendian)
-
-{
+void MemoryBank::deconstructValue(uint1* ptr, uintb val, int4 size, bool bigendian) {
     if (bigendian) {
         for (int4 i = size - 1; i >= 0; --i) {
             ptr[i] = (uint1)(val & 0xff);
@@ -485,9 +465,7 @@ void MemoryBank::deconstructValue(uint1* ptr, uintb val, int4 size, bool bigendi
 /// \param spc is the associated address space
 /// \param ws is the number of bytes in the preferred wordsize
 /// \param ps is the number of bytes in a page
-MemoryBank::MemoryBank(AddrSpace* spc, int4 ws, int4 ps)
-
-{
+MemoryBank::MemoryBank(AddrSpace* spc, int4 ws, int4 ps) {
     space = spc;
     wordsize = ws;
     pagesize = ps;
@@ -591,9 +569,7 @@ void MemoryBank::setPage(uintb addr, const uint1* val, int4 skip, int4 size)
 /// \param offset is the start of the byte range to write
 /// \param size is the number of bytes in the range to write
 /// \param val is the value to be written
-void MemoryBank::setValue(uintb offset, int4 size, uintb val)
-
-{
+void MemoryBank::setValue(uintb offset, int4 size, uintb val) {
     uintb alignmask = (uintb)(wordsize - 1);
     uintb ind = offset & (~alignmask);
     int4 skip = offset & alignmask;
@@ -657,9 +633,7 @@ void MemoryBank::setValue(uintb offset, int4 size, uintb val)
 /// \param offset is the start of the byte range encoding the value
 /// \param size is the number of bytes in the range
 /// \return the decoded value
-uintb MemoryBank::getValue(uintb offset, int4 size) const
-
-{
+uintb MemoryBank::getValue(uintb offset, int4 size) const {
     uintb res;
 
     uintb alignmask = (uintb)(wordsize - 1);
@@ -705,9 +679,7 @@ uintb MemoryBank::getValue(uintb offset, int4 size) const
 /// \param offset is the start of the byte range to be written
 /// \param size is the number of bytes to write
 /// \param val is a pointer to the sequence of bytes to be written into the bank
-void MemoryBank::setChunk(uintb offset, int4 size, const uint1* val)
-
-{
+void MemoryBank::setChunk(uintb offset, int4 size, const uint1* val) {
     int4 cursize;
     int4 count;
     uintb pagemask = (uintb)(pagesize - 1);
@@ -738,9 +710,7 @@ void MemoryBank::setChunk(uintb offset, int4 size, const uint1* val)
 /// \param offset is the start of the byte range to read
 /// \param size is the number of bytes to read
 /// \param res is a pointer to where the retrieved bytes should be stored
-void MemoryBank::getChunk(uintb offset, int4 size, uint1* res) const
-
-{
+void MemoryBank::getChunk(uintb offset, int4 size, uint1* res) const {
     int4 cursize, count;
     uintb pagemask = (uintb)(pagesize - 1);
     uintb offalign;
@@ -819,9 +789,7 @@ MemoryImage::MemoryImage(AddrSpace* spc, int4 ws, int4 ps, LoadImage* ld) : Memo
 /// cached page.
 /// \param addr is the aligned address of the word to be written
 /// \param val is the value to be written at that word
-void MemoryPageOverlay::insert(uintb addr, uintb val)
-
-{
+void MemoryPageOverlay::insert(uintb addr, uintb val) {
     uintb pageaddr = addr & ~((uintb)(getPageSize() - 1));
     map<uintb, uint1*>::iterator iter;
 
@@ -849,9 +817,7 @@ void MemoryPageOverlay::insert(uintb addr, uintb val)
 /// If there is no underlying bank, zero is returned.
 /// \param addr is the aligned offset of the word
 /// \return the retrieved value
-uintb MemoryPageOverlay::find(uintb addr) const
-
-{
+uintb MemoryPageOverlay::find(uintb addr) const {
     uintb pageaddr = addr & ~((uintb)(getPageSize() - 1));
     map<uintb, uint1*>::const_iterator iter;
 
@@ -875,9 +841,7 @@ uintb MemoryPageOverlay::find(uintb addr) const
 /// \param res is the pointer to where retrieved bytes should be stored
 /// \param skip is the offset \e into \e the \e page from where bytes should be retrieved
 /// \param size is the number of bytes to retrieve
-void MemoryPageOverlay::getPage(uintb addr, uint1* res, int4 skip, int4 size) const
-
-{
+void MemoryPageOverlay::getPage(uintb addr, uint1* res, int4 skip, int4 size) const {
     map<uintb, uint1*>::const_iterator iter;
 
     iter = page.find(addr);
@@ -901,9 +865,7 @@ void MemoryPageOverlay::getPage(uintb addr, uint1* res, int4 skip, int4 size) co
 /// \param val is a pointer to bytes to be written into the page
 /// \param skip is the offset \e into \e the \e page where bytes should be written
 /// \param size is the number of bytes to write
-void MemoryPageOverlay::setPage(uintb addr, const uint1* val, int4 skip, int4 size)
-
-{
+void MemoryPageOverlay::setPage(uintb addr, const uint1* val, int4 skip, int4 size) {
     map<uintb, uint1*>::iterator iter;
     uint1* pageptr;
 
@@ -934,9 +896,7 @@ MemoryPageOverlay::MemoryPageOverlay(AddrSpace* spc, int4 ws, int4 ps, MemoryBan
     underlie = ul;
 }
 
-MemoryPageOverlay::~MemoryPageOverlay(void)
-
-{
+MemoryPageOverlay::~MemoryPageOverlay(void) {
     map<uintb, uint1*>::iterator iter;
 
     for (iter = page.begin(); iter != page.end(); ++iter)
@@ -946,9 +906,7 @@ MemoryPageOverlay::~MemoryPageOverlay(void)
 /// Write the value into the hashtable, using \b addr as a key.
 /// \param addr is the aligned address of the word being written
 /// \param val is the value of the word to write
-void MemoryHashOverlay::insert(uintb addr, uintb val)
-
-{
+void MemoryHashOverlay::insert(uintb addr, uintb val) {
     int4 size = address.size();
     uintb offset = (addr >> alignshift) % size;
     for (int4 i = 0; i < size; ++i) {
@@ -1013,9 +971,7 @@ MemoryHashOverlay::MemoryHashOverlay(AddrSpace* spc, int4 ws, int4 ps, int4 hash
 /// via this method.  Each address space that will be used during emulation must be registered
 /// separately.  The MemoryState object does \e not assume responsibility for freeing the MemoryBank
 /// \param bank is a pointer to the MemoryBank to be registered
-void MemoryState::setMemoryBank(MemoryBank* bank)
-
-{
+void MemoryState::setMemoryBank(MemoryBank* bank) {
     AddrSpace* spc = bank->getSpace();
     int4 index = spc->getIndex();
 
@@ -1029,9 +985,7 @@ void MemoryState::setMemoryBank(MemoryBank* bank)
 /// method if the MemoryBank's associated address space is known.
 /// \param spc is the address space of the desired MemoryBank
 /// \return a pointer to the MemoryBank or \b null if no bank is associated with \e spc.
-MemoryBank* MemoryState::getMemoryBank(AddrSpace* spc) const
-
-{
+MemoryBank* MemoryState::getMemoryBank(AddrSpace* spc) const {
     int4 index = spc->getIndex();
     if (index >= memspace.size())
         return (MemoryBank*)0;
@@ -1045,9 +999,7 @@ MemoryBank* MemoryState::getMemoryBank(AddrSpace* spc) const
 /// \param off is the offset where the value should be written
 /// \param size is the number of bytes to be written
 /// \param cval is the value to be written
-void MemoryState::setValue(AddrSpace* spc, uintb off, int4 size, uintb cval)
-
-{
+void MemoryState::setValue(AddrSpace* spc, uintb off, int4 size, uintb cval) {
     MemoryBank* mspace = getMemoryBank(spc);
     if (mspace == (MemoryBank*)0)
         throw LowlevelError("Setting value for unmapped memory space: " + spc->getName());
@@ -1061,9 +1013,7 @@ void MemoryState::setValue(AddrSpace* spc, uintb off, int4 size, uintb cval)
 /// \param off is the offset of the value being queried
 /// \param size is the number of bytes to query
 /// \return the queried value
-uintb MemoryState::getValue(AddrSpace* spc, uintb off, int4 size) const
-
-{
+uintb MemoryState::getValue(AddrSpace* spc, uintb off, int4 size) const {
     if (spc->getType() == IPTR_CONSTANT)
         return off;
     MemoryBank* mspace = getMemoryBank(spc);
@@ -1106,9 +1056,7 @@ uintb MemoryState::getValue(const string& nm) const
 /// \param spc is the desired address space
 /// \param off is the starting offset of the byte range being queried
 /// \param size is the number of bytes being queried
-void MemoryState::getChunk(uint1* res, AddrSpace* spc, uintb off, int4 size) const
-
-{
+void MemoryState::getChunk(uint1* res, AddrSpace* spc, uintb off, int4 size) const {
     MemoryBank* mspace = getMemoryBank(spc);
     if (mspace == (MemoryBank*)0)
         throw LowlevelError("Getting chunk from unmapped memory space: " + spc->getName());
@@ -1123,9 +1071,7 @@ void MemoryState::getChunk(uint1* res, AddrSpace* spc, uintb off, int4 size) con
 /// \param spc is the address space being written
 /// \param off is the starting offset of the range being written
 /// \param size is the number of bytes to write
-void MemoryState::setChunk(const uint1* val, AddrSpace* spc, uintb off, int4 size)
-
-{
+void MemoryState::setChunk(const uint1* val, AddrSpace* spc, uintb off, int4 size) {
     MemoryBank* mspace = getMemoryBank(spc);
     if (mspace == (MemoryBank*)0)
         throw LowlevelError("Setting chunk of unmapped memory space: " + spc->getName());

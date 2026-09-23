@@ -383,9 +383,7 @@ public:
 /// \param pnt is the given point in the linear space
 /// \return the corresponding value object
 template <typename _linetype, typename _valuetype>
-_valuetype& partmap<_linetype, _valuetype>::getValue(const _linetype& pnt)
-
-{
+_valuetype& partmap<_linetype, _valuetype>::getValue(const _linetype& pnt) {
     iterator iter;
 
     iter = database.upper_bound(pnt);
@@ -401,9 +399,7 @@ _valuetype& partmap<_linetype, _valuetype>::getValue(const _linetype& pnt)
 /// \param pnt is the given point in the linear space
 /// \return the corresponding value object
 template <typename _linetype, typename _valuetype>
-const _valuetype& partmap<_linetype, _valuetype>::getValue(const _linetype& pnt) const
-
-{
+const _valuetype& partmap<_linetype, _valuetype>::getValue(const _linetype& pnt) const {
     const_iterator iter;
 
     iter = database.upper_bound(pnt);
@@ -417,9 +413,7 @@ const _valuetype& partmap<_linetype, _valuetype>::getValue(const _linetype& pnt)
 /// \param pnt is the (new) point
 /// \return the (possibly) new value object for the range starting at the point
 template <typename _linetype, typename _valuetype>
-_valuetype& partmap<_linetype, _valuetype>::split(const _linetype& pnt)
-
-{
+_valuetype& partmap<_linetype, _valuetype>::split(const _linetype& pnt) {
     iterator iter;
 
     iter = database.upper_bound(pnt);
@@ -499,7 +493,6 @@ const _valuetype& partmap<_linetype, _valuetype>::bounds(const _linetype& pnt, _
 export using std::cout;
 
 int main(int argc,char **argv)
-
 {
   partmap<int,unsigned int> data;
 
@@ -728,9 +721,7 @@ public:
 /// \param i is the given boundary point
 /// \param iter points to the first sub-range that ends with the given boundary point
 template <typename _recordtype>
-void rangemap<_recordtype>::zip(linetype i, typename std::multiset<AddrRange>::iterator iter)
-
-{
+void rangemap<_recordtype>::zip(linetype i, typename std::multiset<AddrRange>::iterator iter) {
     linetype f = (*iter).first;
     while ((*iter).last == i)
         tree.erase(iter++);
@@ -747,9 +738,7 @@ void rangemap<_recordtype>::zip(linetype i, typename std::multiset<AddrRange>::i
 /// \param i is the given boundary point
 /// \param iter points to the first sub-range containing the boundary point
 template <typename _recordtype>
-void rangemap<_recordtype>::unzip(linetype i, typename std::multiset<AddrRange>::iterator iter)
-
-{
+void rangemap<_recordtype>::unzip(linetype i, typename std::multiset<AddrRange>::iterator iter) {
     typename std::multiset<AddrRange>::iterator hint = iter;
     if ((*iter).last == i)
         return; // Can't split size 1 (i.e. split already present)
@@ -774,9 +763,7 @@ void rangemap<_recordtype>::unzip(linetype i, typename std::multiset<AddrRange>:
 /// \param b is the (inclusive) end of the range
 /// \return an iterator to the new record
 template <typename _recordtype>
-typename std::list<_recordtype>::iterator rangemap<_recordtype>::insert(const inittype& data, linetype a, linetype b)
-
-{
+typename std::list<_recordtype>::iterator rangemap<_recordtype>::insert(const inittype& data, linetype a, linetype b) {
     linetype f = a;
     typename std::list<_recordtype>::iterator liter;
     typename std::multiset<AddrRange>::iterator low = tree.lower_bound(AddrRange(f));
@@ -830,10 +817,7 @@ typename std::list<_recordtype>::iterator rangemap<_recordtype>::insert(const in
 }
 
 /// \param v is the iterator to the record to be erased
-template <typename _recordtype>
-void rangemap<_recordtype>::erase(typename std::list<_recordtype>::iterator v)
-
-{
+template <typename _recordtype> void rangemap<_recordtype>::erase(typename std::list<_recordtype>::iterator v) {
     linetype a = (*v).getFirst();
     linetype b = (*v).getLast();
     bool leftsew = true;
@@ -883,9 +867,7 @@ void rangemap<_recordtype>::erase(typename std::list<_recordtype>::iterator v)
 /// \return begin/end iterators over all intersecting sub-ranges
 template <typename _recordtype>
 std::pair<typename rangemap<_recordtype>::const_iterator, typename rangemap<_recordtype>::const_iterator>
-rangemap<_recordtype>::find(linetype point) const
-
-{
+rangemap<_recordtype>::find(linetype point) const {
     AddrRange addrrange(point);
     typename std::multiset<AddrRange>::const_iterator iter1, iter2;
 
@@ -906,9 +888,7 @@ rangemap<_recordtype>::find(linetype point) const
 /// \return begin/end iterators over all intersecting and bounded sub-ranges
 template <typename _recordtype>
 std::pair<typename rangemap<_recordtype>::const_iterator, typename rangemap<_recordtype>::const_iterator>
-rangemap<_recordtype>::find(linetype point, const subsorttype& sub1, const subsorttype& sub2) const
-
-{
+rangemap<_recordtype>::find(linetype point, const subsorttype& sub1, const subsorttype& sub2) const {
     AddrRange addrrange(point, sub1);
     typename std::multiset<AddrRange>::const_iterator iter1, iter2;
 
@@ -925,9 +905,7 @@ rangemap<_recordtype>::find(linetype point, const subsorttype& sub1, const subso
 /// \param point is the given boundary point
 /// \return iterator to first sub-range of intersects the boundary point
 template <typename _recordtype>
-typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_begin(linetype point) const
-
-{
+typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_begin(linetype point) const {
     AddrRange addrrange(point);
     typename std::multiset<AddrRange>::const_iterator iter;
 
@@ -938,9 +916,7 @@ typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_begin
 /// \param point is the given boundary point
 /// \return iterator to first sub-range after that does not intersect the boundary point
 template <typename _recordtype>
-typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_end(linetype point) const
-
-{
+typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_end(linetype point) const {
     AddrRange addrend(point, subsorttype(true));
     typename std::multiset<AddrRange>::const_iterator iter;
 
@@ -959,9 +935,7 @@ typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_end(l
 /// \param end is the end of the interval to test
 /// \return iterator to first sub-range of an intersecting record (or \b end)
 template <typename _recordtype>
-typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_overlap(linetype point, linetype end) const
-
-{
+typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_overlap(linetype point, linetype end) const {
     AddrRange addrrange(point);
     typename std::multiset<AddrRange>::const_iterator iter;
 
@@ -977,9 +951,7 @@ typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_overl
 /// \param point is the given boundary point
 /// \return iterator to the first sub-range of a record not containing \b point, or end()
 template <typename _recordtype>
-typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_first_after(linetype point) const
-
-{
+typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_first_after(linetype point) const {
     const_iterator iter = find_end(point); // First subrange after point
     while (iter != end()) {
         if (point < (*iter.iter).a) // Skip records whose full range contains point (a <= point)
@@ -992,9 +964,7 @@ typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_first
 /// \param point is the given boundary point
 /// \return iterator to the last sub-range of a record not containing \b point, or end()
 template <typename _recordtype>
-typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_last_before(linetype point) const
-
-{
+typename rangemap<_recordtype>::const_iterator rangemap<_recordtype>::find_last_before(linetype point) const {
     const_iterator iter = find_begin(point); // Earliest subrange that contains point
     while (iter != begin()) {
         --iter;                     // Move backwards to latest subranges not containing point
@@ -1110,17 +1080,13 @@ static const int4 opcode_indices[] = {0,  39, 37, 40, 38, 4,  6,  60, 7,  8,  9,
 
 /// \param opc is an OpCode value
 /// \return the name of the operation as a string
-const char* get_opname(OpCode opc)
-
-{
+const char* get_opname(OpCode opc) {
     return opcode_name[opc];
 }
 
 /// \param nm is the name of an operation
 /// \return the corresponding OpCode value
-OpCode get_opcode(const string& nm)
-
-{
+OpCode get_opcode(const string& nm) {
     int4 min = 1; // Don't include BLANK
     int4 max = CPUI_MAX - 1;
     int4 cur, ind;
@@ -1144,9 +1110,7 @@ OpCode get_opcode(const string& nm)
 /// \param opc is the OpCode to complement
 /// \param reorder is set to \b true if the inputs need to be reordered
 /// \return the complementary OpCode or CPUI_MAX if not given a comparison operation
-OpCode get_booleanflip(OpCode opc, bool& reorder)
-
-{
+OpCode get_booleanflip(OpCode opc, bool& reorder) {
     switch (opc) {
         case CPUI_INT_EQUAL:
             reorder = false;
@@ -1216,9 +1180,7 @@ extern int4 count_leading_zeros(uintb val); ///< Return the number of leading ze
 /// \param in is the value to shift
 /// \param out is the container for the result
 /// \param sa is the number of bits to shift
-static void leftshift(int4 num, uint8* in, uint8* out, int4 sa)
-
-{
+static void leftshift(int4 num, uint8* in, uint8* out, int4 sa) {
     int4 inIndex = num - 1 - sa / 64;
     sa = sa % 64;
     int4 outIndex = num - 1;
@@ -1243,9 +1205,7 @@ static void leftshift(int4 num, uint8* in, uint8* out, int4 sa)
 /// \param in is the 128-bit input (as 2 64-bit words)
 /// \param out will hold the 128-bit result
 /// \param sa is the number of bits to shift
-void leftshift128(uint8* in, uint8* out, int4 sa)
-
-{
+void leftshift128(uint8* in, uint8* out, int4 sa) {
     leftshift(2, in, out, sa);
 }
 
@@ -1257,9 +1217,7 @@ void leftshift128(uint8* in, uint8* out, int4 sa)
 /// \param in1 is the first integer to compare
 /// \param in2 is the second integer to compare
 /// \return -1, 0, or 1
-static inline int4 ucompare(int4 num, uint8* in1, uint8* in2)
-
-{
+static inline int4 ucompare(int4 num, uint8* in1, uint8* in2) {
     for (int4 i = num - 1; i >= 0; --i) {
         if (in1[i] != in2[i])
             return (in1[i] < in2[i]) ? -1 : 1;
@@ -1270,18 +1228,14 @@ static inline int4 ucompare(int4 num, uint8* in1, uint8* in2)
 /// \param in1 is the first 128-bit value (as 2 64-bit words) to compare
 /// \param in2 is the second 128-bit value
 /// \return \b true if the first value is less than the second value
-bool uless128(uint8* in1, uint8* in2)
-
-{
+bool uless128(uint8* in1, uint8* in2) {
     return ucompare(2, in1, in2) < 0;
 }
 
 /// \param in1 is the first 128-bit value (as 2 64-bit words) to compare
 /// \param in2 is the second 128-bit value
 /// \return \b true if the first value is less than or equal to the second value
-bool ulessequal128(uint8* in1, uint8* in2)
-
-{
+bool ulessequal128(uint8* in1, uint8* in2) {
     return ucompare(2, in1, in2) <= 0;
 }
 
@@ -1291,9 +1245,7 @@ bool ulessequal128(uint8* in1, uint8* in2)
 /// \param in1 is the first integer
 /// \param in2 is the integer added to the first
 /// \param out is where the add result is stored
-static inline void add(int4 num, uint8* in1, uint8* in2, uint8* out)
-
-{
+static inline void add(int4 num, uint8* in1, uint8* in2, uint8* out) {
     uint8 carry = 0;
     for (int4 i = 0; i < num; ++i) {
         uint8 tmp = in2[i] + carry;
@@ -1306,9 +1258,7 @@ static inline void add(int4 num, uint8* in1, uint8* in2, uint8* out)
 /// \param in1 is the first 128-bit value (as 2 64-bit words) to add
 /// \param in2 is the second 128-bit value to add
 /// \param out will hold the 128-bit result
-void add128(uint8* in1, uint8* in2, uint8* out)
-
-{
+void add128(uint8* in1, uint8* in2, uint8* out) {
     add(2, in1, in2, out);
 }
 
@@ -1318,9 +1268,7 @@ void add128(uint8* in1, uint8* in2, uint8* out)
 /// \param in1 is the first integer
 /// \param in2 is the integer subtracted from the first
 /// \param out is where the subtraction result is stored
-static inline void subtract(int4 num, uint8* in1, uint8* in2, uint8* out)
-
-{
+static inline void subtract(int4 num, uint8* in1, uint8* in2, uint8* out) {
     uint8 borrow = 0;
     for (int4 i = 0; i < num; ++i) {
         uint8 tmp = in2[i] + borrow;
@@ -1332,9 +1280,7 @@ static inline void subtract(int4 num, uint8* in1, uint8* in2, uint8* out)
 /// \param in1 is the first 128-bit value (as 2 64-bit words)
 /// \param in2 is the second 128-bit value to subtract
 /// \param out will hold the 128-bit result
-void subtract128(uint8* in1, uint8* in2, uint8* out)
-
-{
+void subtract128(uint8* in1, uint8* in2, uint8* out) {
     subtract(2, in1, in2, out);
 }
 
@@ -1347,9 +1293,7 @@ void subtract128(uint8* in1, uint8* in2, uint8* out)
 /// \param val is the array of 64-bit words
 /// \param res is the array that will hold the 32-bit words
 /// \return the effective size of the 32-bit word array
-static int4 split64_32(int4 num, uint8* val, uint4* res)
-
-{
+static int4 split64_32(int4 num, uint8* val, uint4* res) {
     int4 m = 0;
     for (int4 i = 0; i < num; ++i) {
         uint4 hi = val[i] >> 32;
@@ -1372,9 +1316,7 @@ static int4 split64_32(int4 num, uint8* val, uint4* res)
 /// \param max is the number of 32-bit words to pack
 /// \param out is the array of 64-bit words
 /// \param in is the array of 32-bit words
-static void pack32_64(int4 num, int4 max, uint8* out, uint4* in)
-
-{
+static void pack32_64(int4 num, int4 max, uint8* out, uint4* in) {
     int4 j = num * 2 - 1;
     for (int4 i = num - 1; i >= 0; --i) {
         uint8 val;
@@ -1393,9 +1335,7 @@ static void pack32_64(int4 num, int4 max, uint8* out, uint4* in)
 /// \param arr is the array of 32-bit words
 /// \param size is the number of words in the array
 /// \param sa is the number of bits to shift
-static void shift_left(uint4* arr, int4 size, int4 sa)
-
-{
+static void shift_left(uint4* arr, int4 size, int4 sa) {
     if (sa == 0)
         return;
     for (int4 i = size - 1; i > 0; --i)
@@ -1408,9 +1348,7 @@ static void shift_left(uint4* arr, int4 size, int4 sa)
 /// \param arr is the array of 32-bit words
 /// \param size is the number of words in the array
 /// \param sa is the number of bits to shift
-static void shift_right(uint4* arr, int4 size, int4 sa)
-
-{
+static void shift_right(uint4* arr, int4 size, int4 sa) {
     if (sa == 0)
         return;
     for (int4 i = 0; i < size - 1; ++i)
@@ -1428,9 +1366,7 @@ static void shift_right(uint4* arr, int4 size, int4 sa)
 /// \param u is the numerator and will hold the remainder
 /// \param v is the denominator
 /// \param q will hold the final quotient
-static void knuth_algorithm_d(int4 m, int4 n, uint4* u, uint4* v, uint4* q)
-
-{
+static void knuth_algorithm_d(int4 m, int4 n, uint4* u, uint4* v, uint4* q) {
     int4 s = count_leading_zeros(v[n - 1]) - 8 * (sizeof(uintb) - sizeof(uint4));
     shift_left(v, n, s);
     shift_left(u, m, s);
@@ -1476,9 +1412,7 @@ static void knuth_algorithm_d(int4 m, int4 n, uint4* u, uint4* v, uint4* q)
 /// \param denom holds the 2 words of the denominator
 /// \param quotient_res will hold the 2 words of the quotient
 /// \param remainder_res will hold the 2 words of the remainder
-void udiv128(uint8* numer, uint8* denom, uint8* quotient_res, uint8* remainder_res)
-
-{
+void udiv128(uint8* numer, uint8* denom, uint8* quotient_res, uint8* remainder_res) {
     if (numer[1] == 0 && denom[1] == 0) {
         quotient_res[0] = numer[0] / denom[0];
         quotient_res[1] = 0;

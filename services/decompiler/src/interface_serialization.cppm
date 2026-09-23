@@ -402,9 +402,7 @@ extern void xml_escape(ostream& s, const char* str);
 /// \param s is the output stream
 /// \param attr is the name of the attribute
 /// \param val is the attribute value
-inline void a_v(ostream& s, const string& attr, const string& val)
-
-{
+inline void a_v(ostream& s, const string& attr, const string& val) {
     s << ' ' << attr << "=\"";
     xml_escape(s, val.c_str());
     s << "\"";
@@ -415,9 +413,7 @@ inline void a_v(ostream& s, const string& attr, const string& val)
 /// \param s is the output stream
 /// \param attr is the name of the attribute
 /// \param val is the given integer value
-inline void a_v_i(ostream& s, const string& attr, intb val)
-
-{
+inline void a_v_i(ostream& s, const string& attr, intb val) {
     s << ' ' << attr << "=\"" << dec << val << "\"";
 }
 
@@ -426,9 +422,7 @@ inline void a_v_i(ostream& s, const string& attr, intb val)
 /// \param s is the output stream
 /// \param attr is the name of the attribute
 /// \param val is the given unsigned integer value
-inline void a_v_u(ostream& s, const string& attr, uintb val)
-
-{
+inline void a_v_u(ostream& s, const string& attr, uintb val) {
     s << ' ' << attr << "=\"0x" << hex << val << "\"";
 }
 
@@ -437,9 +431,7 @@ inline void a_v_u(ostream& s, const string& attr, uintb val)
 /// \param s is the output stream
 /// \param attr is the name of the attribute
 /// \param val is the given boolean value
-inline void a_v_b(ostream& s, const string& attr, bool val)
-
-{
+inline void a_v_b(ostream& s, const string& attr, bool val) {
     s << ' ' << attr << "=\"";
     if (val)
         s << "true";
@@ -454,9 +446,7 @@ inline void a_v_b(ostream& s, const string& attr, bool val)
 /// as a \b true value.  Anything else is returned as \b false.
 /// \param attr is the given XML attribute value (as a string)
 /// \return either \b true or \b false
-inline bool xml_readbool(const string& attr)
-
-{
+inline bool xml_readbool(const string& attr) {
     if (attr.size() == 0)
         return false;
     char firstc = attr[0];
@@ -1098,9 +1088,7 @@ public:
 /// An exception is thrown if the position currently points to the last byte in the stream
 /// \param pos is the position in the stream to look ahead from
 /// \return the next byte
-inline uint1 PackedDecode::getBytePlus1(Position& pos)
-
-{
+inline uint1 PackedDecode::getBytePlus1(Position& pos) {
     uint1* ptr = pos.current + 1;
     if (ptr == pos.end) {
         list<ByteChunk>::const_iterator iter = pos.seqIter;
@@ -1115,9 +1103,7 @@ inline uint1 PackedDecode::getBytePlus1(Position& pos)
 /// An exception is thrown if there are no additional bytes in the stream
 /// \param pos is the position of the byte
 /// \return the byte at the current position
-inline uint1 PackedDecode::getNextByte(Position& pos)
-
-{
+inline uint1 PackedDecode::getNextByte(Position& pos) {
     uint1 res = *pos.current;
     pos.current += 1;
     if (pos.current != pos.end)
@@ -1133,9 +1119,7 @@ inline uint1 PackedDecode::getNextByte(Position& pos)
 /// An exception is thrown of position is advanced past the end of the stream
 /// \param pos is the position being advanced
 /// \param skip is the number of bytes to advance
-inline void PackedDecode::advancePosition(Position& pos, uint4 skip)
-
-{
+inline void PackedDecode::advancePosition(Position& pos, uint4 skip) {
     while (pos.end - pos.current <= skip) {
         skip -= (pos.end - pos.current);
         ++pos.seqIter;
@@ -1150,9 +1134,7 @@ inline void PackedDecode::advancePosition(Position& pos, uint4 skip)
 /// Allocate an array of BUFFER_SIZE bytes and add it to the in-memory stream
 /// \param pad is the number of bytes of padding to add to the allocation size, above BUFFER_SIZE
 /// \return the newly allocated buffer
-inline uint1* PackedDecode::allocateNextInputBuffer(int4 pad)
-
-{
+inline uint1* PackedDecode::allocateNextInputBuffer(int4 pad) {
     uint1* buf = new uint1[BUFFER_SIZE + pad];
     inStream.emplace_back(buf, buf + BUFFER_SIZE);
     return buf;
@@ -1160,9 +1142,7 @@ inline uint1* PackedDecode::allocateNextInputBuffer(int4 pad)
 
 /// \param header is the type of header
 /// \param id is the id associated with the element or attribute
-inline void PackedEncode::writeHeader(uint1 header, uint4 id)
-
-{
+inline void PackedEncode::writeHeader(uint1 header, uint4 id) {
     if (id > 0x1f) {
         header |= PackedFormat::HEADEREXTEND_MASK;
         header |= (id >> PackedFormat::RAWDATA_BITSPERBYTE);
@@ -1184,9 +1164,7 @@ extern AttributeId ATTRIB_CONTENT; ///< Special attribute for XML text content o
 /// \param nm is the name of the attribute
 /// \param scope is the id of the scope in which to lookup of the name
 /// \return the associated id
-inline uint4 AttributeId::find(const string& nm, int4 scope)
-
-{
+inline uint4 AttributeId::find(const string& nm, int4 scope) {
     if (scope == 0) { // Current only support reverse look up for scope 0
         unordered_map<string, uint4>::const_iterator iter = lookupAttributeId.find(nm);
         if (iter != lookupAttributeId.end())
@@ -1200,9 +1178,7 @@ inline uint4 AttributeId::find(const string& nm, int4 scope)
 /// \param nm is the name of the element
 /// \param scope is the id of the scope in which to search
 /// \return the associated id
-inline uint4 ElementId::find(const string& nm, int4 scope)
-
-{
+inline uint4 ElementId::find(const string& nm, int4 scope) {
     if (scope == 0) {
         unordered_map<string, uint4>::const_iterator iter = lookupElementId.find(nm);
         if (iter != lookupElementId.end())
@@ -1277,25 +1253,19 @@ namespace ghidra {
 /// The list itself is created once on the first call to this method
 /// \e after all the static initializers have run
 /// \return the list of registered extensions
-vector<CapabilityPoint*>& CapabilityPoint::getList(void)
-
-{
+vector<CapabilityPoint*>& CapabilityPoint::getList(void) {
     static vector<CapabilityPoint*> thelist; // This gets allocated exactly once on first call
     return thelist;
 }
 
 /// Constructing the object automatically registers it.
 /// For global instances, this happens during static initialization
-CapabilityPoint::CapabilityPoint(void)
-
-{
+CapabilityPoint::CapabilityPoint(void) {
     getList().push_back(this);
 }
 
 /// Give all registered capabilities a chance to initialize (\e after all static initialization has happened)
-void CapabilityPoint::initializeAll(void)
-
-{
+void CapabilityPoint::initializeAll(void) {
     vector<CapabilityPoint*>& list(getList());
     for (int4 i = 0; i < list.size(); ++i) {
         CapabilityPoint* ptr = list[i];

@@ -1204,9 +1204,7 @@ inline void FlowBlock::emit(PrintLanguage* lng) const
 /// \param data is the function to analyze
 /// \param allowOpRemoval if \b true, changes can include removal of ops
 /// \return \b true if a change was made
-inline bool FlowBlock::preferComplement(Funcdata& data, bool allowOpRemoval)
-
-{
+inline bool FlowBlock::preferComplement(Funcdata& data, bool allowOpRemoval) {
     return false;
 }
 
@@ -1214,9 +1212,7 @@ inline bool FlowBlock::preferComplement(Funcdata& data, bool allowOpRemoval)
 /// deepest component block that performs the split.  This component needs
 /// to be able to perform flipInPlaceTest() and flipInPlaceExecute()
 /// \return the component FlowBlock or NULL if this doesn't end in a conditional branch
-inline FlowBlock* FlowBlock::getSplitPoint(void)
-
-{
+inline FlowBlock* FlowBlock::getSplitPoint(void) {
     return (FlowBlock*)0;
 }
 
@@ -1233,9 +1229,7 @@ inline FlowBlock* FlowBlock::getSplitPoint(void)
 /// \param fliplist will contain the PcodeOps that need to be adjusted
 /// \param allowOpRemoval if \b true adjustments can include removal of ops
 /// \return 0 if the condition will be normalized, 1 or 2 otherwise
-inline int4 FlowBlock::flipInPlaceTest(vector<PcodeOp*>& fliplist, bool allowOpRemoval) const
-
-{
+inline int4 FlowBlock::flipInPlaceTest(vector<PcodeOp*>& fliplist, bool allowOpRemoval) const {
     return 2; // By default a block will not normalize
 }
 
@@ -1255,18 +1249,14 @@ inline void FlowBlock::flipInPlaceExecute(void)
 /// FlowBlock completes, assuming this is a unique block.
 /// \param bl is the given FlowBlock
 /// \return the next FlowBlock to execute or NULL
-inline FlowBlock* FlowBlock::nextFlowAfter(const FlowBlock* bl) const
-
-{
+inline FlowBlock* FlowBlock::nextFlowAfter(const FlowBlock* bl) const {
     return (FlowBlock*)0;
 }
 
 /// If the last op is a halt of execution of some form, we return its code: \b halt, \b noreturn, \b badinstruction
 /// etc. If it is not a halt, or if there is no last op, 0 is returned.
 /// \return the \e halt code or 0
-inline uint4 FlowBlock::getHaltType(void) const
-
-{
+inline uint4 FlowBlock::getHaltType(void) const {
     PcodeOp* op = lastOp();
     return (op != (PcodeOp*)0) ? op->getHaltType() : 0;
 }
@@ -1274,9 +1264,7 @@ inline uint4 FlowBlock::getHaltType(void) const
 /// \param bl1 is the first FlowBlock to compare
 /// \param bl2 is the second FlowBlock to compare
 /// \return true if the first comes before the second
-inline bool FlowBlock::compareBlockIndex(const FlowBlock* bl1, const FlowBlock* bl2)
-
-{
+inline bool FlowBlock::compareBlockIndex(const FlowBlock* bl1, const FlowBlock* bl2) {
     return (bl1->getIndex() < bl2->getIndex());
 }
 
@@ -2725,9 +2713,7 @@ public:
 /// \param bits is the number of bits in the variable
 /// \param bytes is the number of bytes in the variable
 /// \param value is the associated value
-inline void TransformVar::initialize(uint4 tp, Varnode* v, int4 bits, int4 bytes, uintb value)
-
-{
+inline void TransformVar::initialize(uint4 tp, Varnode* v, int4 bits, int4 bytes, uintb value) {
     type = tp;
     vn = v;
     val = value;
@@ -2741,9 +2727,7 @@ inline void TransformVar::initialize(uint4 tp, Varnode* v, int4 bits, int4 bytes
 /// \param rop is the given placeholder op whose input is set
 /// \param rvn is the placeholder variable to set
 /// \param slot is the input position to set
-inline void TransformManager::opSetInput(TransformOp* rop, TransformVar* rvn, int4 slot)
-
-{
+inline void TransformManager::opSetInput(TransformOp* rop, TransformVar* rvn, int4 slot) {
     rop->input[slot] = rvn;
 }
 
@@ -2751,9 +2735,7 @@ inline void TransformManager::opSetInput(TransformOp* rop, TransformVar* rvn, in
 /// Mark both the \e output field of the TransformOp and the \e def field of the TransformVar.
 /// \param rop is the given op
 /// \param rvn is the given variable
-inline void TransformManager::opSetOutput(TransformOp* rop, TransformVar* rvn)
-
-{
+inline void TransformManager::opSetOutput(TransformOp* rop, TransformVar* rvn) {
     rop->output = rvn;
     rvn->def = rop;
 }
@@ -2768,9 +2750,7 @@ inline void TransformManager::opSetOutput(TransformOp* rop, TransformVar* rvn)
 /// \b true if the TransformOp should be created.
 /// \param slot is the incoming slot along which the op is visited
 /// \param rvn is the other input
-inline bool TransformManager::preexistingGuard(int4 slot, TransformVar* rvn)
-
-{
+inline bool TransformManager::preexistingGuard(int4 slot, TransformVar* rvn) {
     if (slot == 0)
         return true; // If we came in on the first slot, build the TransformOp
     if (rvn->type == TransformVar::piece || rvn->type == TransformVar::piece_temp)
@@ -3679,9 +3659,7 @@ public:
 /// When a variable has TypePointerRel as its data-type, PTRSUB acts relative to the \e parent
 /// data-type.  We print a specific token to indicate this relative shift is happening.
 /// \param op is the PTRSUB op
-inline void PrintC::pushTypePointerRel(const PcodeOp* op)
-
-{
+inline void PrintC::pushTypePointerRel(const PcodeOp* op) {
     pushOp(&function_call, op);
     pushAtom(Atom(typePointerRelToken, optoken, EmitMarkup::funcname_color, op));
 }
@@ -5833,9 +5811,7 @@ FlowInfo::FlowInfo(Funcdata& d, PcodeOpBank& o, BlockGraph& b, vector<FuncCallSp
     pcode_override_present = data.getOverride().hasPCodeOverride();
 }
 
-void FlowInfo::clearProperties(void)
-
-{
+void FlowInfo::clearProperties(void) {
     flags &= ~((uint4)(unimplemented_present | baddata_present | outofbounds_present));
     insn_count = 0;
     baddata_count = 0;
@@ -5844,9 +5820,7 @@ void FlowInfo::clearProperties(void)
 /// For efficiency, this method assumes the given op can actually fall-thru.
 /// \param op is the given PcodeOp
 /// \return the PcodeOp that fall-thru flow would reach (or NULL if there is no possible p-code op)
-PcodeOp* FlowInfo::fallthruOp(PcodeOp* op) const
-
-{
+PcodeOp* FlowInfo::fallthruOp(PcodeOp* op) const {
     PcodeOp* retop;
     list<PcodeOp*>::const_iterator iter = op->getInsertIter();
     ++iter;
@@ -5872,9 +5846,7 @@ PcodeOp* FlowInfo::fallthruOp(PcodeOp* op) const
 /// If no p-code op is ultimately found, an exception is thrown.
 /// \param addr is the given address of the instruction
 /// \return the targetted p-code op
-PcodeOp* FlowInfo::target(const Address& addr) const
-
-{
+PcodeOp* FlowInfo::target(const Address& addr) const {
     map<Address, VisitStat>::const_iterator iter;
 
     iter = visited.find(addr);
@@ -5906,9 +5878,7 @@ PcodeOp* FlowInfo::target(const Address& addr) const
 /// \param op is the given branching p-code op
 /// \param res is a reference to the fall-thru address being passed back
 /// \return the target PcodeOp or NULL if the fall-thru address is passed back instead
-PcodeOp* FlowInfo::findRelTarget(PcodeOp* op, Address& res) const
-
-{
+PcodeOp* FlowInfo::findRelTarget(PcodeOp* op, Address& res) const {
     const Address& addr(op->getIn(0)->getAddr());
     uintm id = op->getTime() + addr.getOffset();
     SeqNum seqnum(op->getAddr(), id);
@@ -5943,9 +5913,7 @@ PcodeOp* FlowInfo::findRelTarget(PcodeOp* op, Address& res) const
 /// If no target p-code can be found, an exception is thrown.
 /// \param op is the given branch op
 /// \return the targetted p-code op
-PcodeOp* FlowInfo::branchTarget(PcodeOp* op) const
-
-{
+PcodeOp* FlowInfo::branchTarget(PcodeOp* op) const {
     const Address& addr(op->getIn(0)->getAddr());
     if (addr.isConstant()) { // This is a relative sequence number
         Address res;
@@ -5960,9 +5928,7 @@ PcodeOp* FlowInfo::branchTarget(PcodeOp* op) const
 /// Replace any reference to the op being inlined with the first op of the inlined sequence.
 /// \param oldOp is the p-code op being inlined
 /// \param newOp is the first p-code op in the inlined sequence
-void FlowInfo::updateTarget(PcodeOp* oldOp, PcodeOp* newOp)
-
-{
+void FlowInfo::updateTarget(PcodeOp* oldOp, PcodeOp* newOp) {
     map<Address, VisitStat>::iterator viter = visited.find(oldOp->getAddr());
     if (viter != visited.end()) {                         // Check if -oldOp- is a possible branch target
         if ((*viter).second.seqnum == oldOp->getSeqNum()) // (if injection op is the first op for its address)
@@ -5975,9 +5941,7 @@ void FlowInfo::updateTarget(PcodeOp* oldOp, PcodeOp* newOp)
 /// Also check range bounds and update basic block information.
 /// \param from is the PcodeOp issuing the branch
 /// \param to is the target address of the branch
-void FlowInfo::newAddress(PcodeOp* from, const Address& to)
-
-{
+void FlowInfo::newAddress(PcodeOp* from, const Address& to) {
     if ((to < baddr) || (eaddr < to)) {
         handleOutOfBounds(from->getAddr(), to);
         unprocessed.push_back(to);
@@ -5996,9 +5960,7 @@ void FlowInfo::newAddress(PcodeOp* from, const Address& to)
 ///
 /// (because they have been predetermined to be dead)
 /// \param oiter is the point within the raw p-code list where deletion should start
-void FlowInfo::deleteRemainingOps(list<PcodeOp*>::const_iterator oiter)
-
-{
+void FlowInfo::deleteRemainingOps(list<PcodeOp*>::const_iterator oiter) {
     while (oiter != obank.endDead()) {
         PcodeOp* op = *oiter;
         ++oiter;
@@ -6021,9 +5983,7 @@ void FlowInfo::deleteRemainingOps(list<PcodeOp*>::const_iterator oiter)
 /// \param fc if the p-code is generated from an \e injection, this holds the reference to the injecting sub-function
 /// \return the last processed PcodeOp (or NULL if there were no ops in the instruction)
 PcodeOp* FlowInfo::xrefControlFlow(list<PcodeOp*>::const_iterator oiter, bool& startbasic, bool& isfallthru,
-                                   FuncCallSpecs* fc)
-
-{
+                                   FuncCallSpecs* fc) {
     PcodeOp* op = (PcodeOp*)0;
     isfallthru = false;
     uintm maxtime = 0; // Deepest internal relative branch
@@ -6132,9 +6092,7 @@ PcodeOp* FlowInfo::xrefControlFlow(list<PcodeOp*>::const_iterator oiter, bool& s
 /// \param startbasic indicates of the instruction starts a basic block and passes back whether the next instruction
 /// does
 /// \return \b true if the processed instruction has a fall-thru flow
-bool FlowInfo::processInstruction(const Address& curaddr, bool& startbasic)
-
-{
+bool FlowInfo::processInstruction(const Address& curaddr, bool& startbasic) {
     bool emptyflag;
     bool isfallthru = true;
     //  JumpTable *jt;
@@ -6236,9 +6194,7 @@ bool FlowInfo::processInstruction(const Address& curaddr, bool& startbasic)
 /// before hitting something we've already seen
 /// \param bound passes back the first address encountered that we have already seen
 /// \return \b false if the address has already been visited
-bool FlowInfo::setFallthruBound(Address& bound)
-
-{
+bool FlowInfo::setFallthruBound(Address& bound) {
     map<Address, VisitStat>::const_iterator iter;
     const Address& addr(addrlist.back());
 
@@ -6266,9 +6222,7 @@ bool FlowInfo::setFallthruBound(Address& bound)
 ///
 /// \param fromaddr is the source address of the flow (presumably in bounds)
 /// \param toaddr is the given destination address that is out of bounds
-void FlowInfo::handleOutOfBounds(const Address& fromaddr, const Address& toaddr)
-
-{
+void FlowInfo::handleOutOfBounds(const Address& fromaddr, const Address& toaddr) {
     if ((flags & ignore_outofbounds) == 0) { // Should we throw an error for out of bounds
         ostringstream errmsg;
         errmsg << "Function flow out of bounds: ";
@@ -6290,9 +6244,7 @@ void FlowInfo::handleOutOfBounds(const Address& fromaddr, const Address& toaddr)
 
 /// If the count exceeds the maximum allowable, an exception is thrown.
 /// \param errMsg is the error message associated with the current bad data
-void FlowInfo::countBadData(const string& errMsg)
-
-{
+void FlowInfo::countBadData(const string& errMsg) {
     if (baddata_count >= glb->max_baddata) {
         throw BadDataError("Bad instruction count exceeded:\n    ...\n    " + errMsg);
     }
@@ -6302,9 +6254,7 @@ void FlowInfo::countBadData(const string& errMsg)
 /// The address at the top stack that still needs processing is popped.
 /// P-code is generated for instructions starting at this address until
 /// one no longer has fall-thru flow (or some other error occurs).
-void FlowInfo::fallthru(void)
-
-{
+void FlowInfo::fallthru(void) {
     Address bound;
 
     if (!setFallthruBound(bound))
@@ -6353,9 +6303,7 @@ void FlowInfo::fallthru(void)
 /// \param addr is the target address for the new p-code op
 /// \param flag is the desired \e type
 /// \return the new p-code op
-PcodeOp* FlowInfo::artificialHalt(const Address& addr, uint4 flag)
-
-{
+PcodeOp* FlowInfo::artificialHalt(const Address& addr, uint4 flag) {
     PcodeOp* haltop = data.newOp(1, addr);
     data.opSetOpcode(haltop, CPUI_RETURN);
     data.opSetInput(haltop, data.newConstant(4, 1), 0);
@@ -6367,9 +6315,7 @@ PcodeOp* FlowInfo::artificialHalt(const Address& addr, uint4 flag)
 /// A set of bytes is \b reinterpreted if there are at least two
 /// different interpretations of the bytes as instructions.
 /// \param addr is the address of a byte previously interpreted as (the interior of) an instruction
-void FlowInfo::reinterpreted(const Address& addr)
-
-{
+void FlowInfo::reinterpreted(const Address& addr) {
     map<Address, VisitStat>::const_iterator iter;
 
     iter = visited.upper_bound(addr);
@@ -6399,9 +6345,7 @@ void FlowInfo::reinterpreted(const Address& addr)
 /// The sub-function may be in-lined or never return.
 /// \param fspecs is the given call site
 /// \return \b true if the sub-function never returns
-bool FlowInfo::checkForFlowModification(FuncCallSpecs& fspecs)
-
-{
+bool FlowInfo::checkForFlowModification(FuncCallSpecs& fspecs) {
     if (fspecs.isInline())
         injectlist.push_back(fspecs.getOp());
     if (fspecs.isNoReturn()) {
@@ -6419,9 +6363,7 @@ bool FlowInfo::checkForFlowModification(FuncCallSpecs& fspecs)
 /// If there is an explicit target address for the given call site,
 /// attempt to look up the function and adjust information in the FuncCallSpecs call site object.
 /// \param fspecs is the call site object
-void FlowInfo::queryCall(FuncCallSpecs& fspecs)
-
-{
+void FlowInfo::queryCall(FuncCallSpecs& fspecs) {
     if (!fspecs.getEntryAddress().isInvalid()) { // If this is a direct call
         Funcdata* otherfunc = data.getScopeLocal()->getParent()->queryFunction(fspecs.getEntryAddress());
         if (otherfunc != (Funcdata*)0) {
@@ -6443,9 +6385,7 @@ void FlowInfo::queryCall(FuncCallSpecs& fspecs)
 /// \param op is the given CALL op
 /// \param fc is non-NULL if \e injection is in progress and a cycle check needs to be made
 /// \return \b true if it is discovered the sub-function never returns
-bool FlowInfo::setupCallSpecs(PcodeOp* op, FuncCallSpecs* fc)
-
-{
+bool FlowInfo::setupCallSpecs(PcodeOp* op, FuncCallSpecs* fc) {
     FuncCallSpecs* res;
     res = new FuncCallSpecs(op);
     qlst.push_back(res);
@@ -6467,9 +6407,7 @@ bool FlowInfo::setupCallSpecs(PcodeOp* op, FuncCallSpecs* fc)
 /// \param op is the given CALLIND op
 /// \param fc is non-NULL if \e injection is in progress and a cycle check needs to be made
 /// \return \b true if it is discovered the sub-function never returns
-bool FlowInfo::setupCallindSpecs(PcodeOp* op, FuncCallSpecs* fc)
-
-{
+bool FlowInfo::setupCallindSpecs(PcodeOp* op, FuncCallSpecs* fc) {
     FuncCallSpecs* res;
     res = new FuncCallSpecs(op);
     qlst.push_back(res);
@@ -6490,9 +6428,7 @@ bool FlowInfo::setupCallindSpecs(PcodeOp* op, FuncCallSpecs* fc)
 
 /// \param op is the BRANCHIND operation to convert
 /// \param mode indicates the type of failure when trying to recover the jump table
-void FlowInfo::truncateIndirectJump(PcodeOp* op, JumpTable::RecoveryMode mode)
-
-{
+void FlowInfo::truncateIndirectJump(PcodeOp* op, JumpTable::RecoveryMode mode) {
     if (mode == JumpTable::fail_return) {
         data.opSetOpcode(op, CPUI_RETURN); // Turn jump into return
         data.warning("Treating indirect jump as return", op->getAddr());
@@ -6531,9 +6467,7 @@ void FlowInfo::truncateIndirectJump(PcodeOp* op, JumpTable::RecoveryMode mode)
     }
 }
 
-void FlowInfo::generateOps(void)
-
-{
+void FlowInfo::generateOps(void) {
     vector<PcodeOp*> notreached; // indirect ops that are not reachable
     clearProperties();
     addrlist.push_back(data.getAddress());
@@ -6569,9 +6503,7 @@ void FlowInfo::generateOps(void)
     } while (!tablelist.empty()); // Inlining or multistage may have added new indirect branches
 }
 
-void FlowInfo::generateBlocks(void)
-
-{
+void FlowInfo::generateBlocks(void) {
     fillinBranchStubs();
     collectEdges();
     splitBasic();   // Split ops up into basic blocks
@@ -6595,9 +6527,7 @@ void FlowInfo::generateBlocks(void)
 /// In the case where additional flow is truncated, run through the list of
 /// pending addresses, and if they don't have a p-code generated for them,
 /// add the Address to the \b unprocessed array.
-void FlowInfo::findUnprocessed(void)
-
-{
+void FlowInfo::findUnprocessed(void) {
     vector<Address>::iterator iter;
 
     for (iter = addrlist.begin(); iter != addrlist.end(); ++iter) {
@@ -6610,9 +6540,7 @@ void FlowInfo::findUnprocessed(void)
 }
 
 /// The list is also sorted
-void FlowInfo::dedupUnprocessed(void)
-
-{
+void FlowInfo::dedupUnprocessed(void) {
     if (unprocessed.empty())
         return;
     sort(unprocessed.begin(), unprocessed.end());
@@ -6634,9 +6562,7 @@ void FlowInfo::dedupUnprocessed(void)
 
 /// A special form of RETURN instruction is generated for every address in
 /// the \b unprocessed list.
-void FlowInfo::fillinBranchStubs(void)
-
-{
+void FlowInfo::fillinBranchStubs(void) {
     vector<Address>::iterator iter;
 
     findUnprocessed();
@@ -6651,9 +6577,7 @@ void FlowInfo::fillinBranchStubs(void)
 /// An edge is held as matching PcodeOp entries in \b block_edge1 and \b block_edge2.
 /// Edges are generated for fall-thru to a p-code op marked as the start of a basic block
 /// or for an explicit branch.
-void FlowInfo::collectEdges(void)
-
-{
+void FlowInfo::collectEdges(void) {
     list<PcodeOp*>::const_iterator iter, iterend, iter1, iter2;
     PcodeOp *op, *targ_op;
     JumpTable* jt;
@@ -6730,9 +6654,7 @@ void FlowInfo::collectEdges(void)
 /// assigned PcodeBlockBasic.  Initial address ranges of instructions are recorded in the block.
 /// PcodeBlockBasic objects are created based on p-code ops that have been
 /// previously marked as \e start of basic block.
-void FlowInfo::splitBasic(void)
-
-{
+void FlowInfo::splitBasic(void) {
     PcodeOp* op;
     BlockBasic* cur;
     list<PcodeOp*>::const_iterator iter, iterend;
@@ -6768,9 +6690,7 @@ void FlowInfo::splitBasic(void)
 
 /// Directed edges between the PcodeBlockBasic objects are created based on the
 /// previously collected p-code op pairs in \b block_edge1 and \b block_edge2
-void FlowInfo::connectBasic(void)
-
-{
+void FlowInfo::connectBasic(void) {
     PcodeOp *op, *targ_op;
     BlockBasic *bs, *targ_bs;
     list<PcodeOp*>::const_iterator iter, iter2;
@@ -6790,9 +6710,7 @@ void FlowInfo::connectBasic(void)
 /// to be informed of in-lining that has already been performed.
 /// This method copies the in-lining information from the parent flow, prior to p-code generation.
 /// \param op2 is the parent flow
-void FlowInfo::forwardRecursion(const FlowInfo& op2)
-
-{
+void FlowInfo::forwardRecursion(const FlowInfo& op2) {
     inline_recursion = op2.inline_recursion;
     inline_head = op2.inline_head;
 }
@@ -6800,9 +6718,7 @@ void FlowInfo::forwardRecursion(const FlowInfo& op2)
 /// If the given injected op is a CALL, CALLIND, or BRANCHIND,
 /// we need to add references to it in other flow tables.
 /// \param op is the given injected p-code op
-void FlowInfo::xrefInlinedBranch(PcodeOp* op)
-
-{
+void FlowInfo::xrefInlinedBranch(PcodeOp* op) {
     if (op->code() == CPUI_CALL)
         setupCallSpecs(op, (FuncCallSpecs*)0);
     else if (op->code() == CPUI_CALLIND)
@@ -6821,9 +6737,7 @@ void FlowInfo::xrefInlinedBranch(PcodeOp* op)
 /// Any RETURN op is replaced with jump to first address following the call site.
 /// \param inlineflow is the given in-line flow to clone
 /// \param retaddr is the first address after the call site in \b this flow
-void FlowInfo::inlineClone(const FlowInfo& inlineflow, const Address& retaddr)
-
-{
+void FlowInfo::inlineClone(const FlowInfo& inlineflow, const Address& retaddr) {
     list<PcodeOp*>::const_iterator iter;
     for (iter = inlineflow.data.beginOpDead(); iter != inlineflow.data.endOpDead(); ++iter) {
         PcodeOp* op = *iter;
@@ -6852,9 +6766,7 @@ void FlowInfo::inlineClone(const FlowInfo& inlineflow, const Address& retaddr)
 /// and the RETURN op is eliminated.
 /// \param inlineflow is the given in-line flow to clone
 /// \param calladdr is the fixed address assigned to the cloned PcodeOps
-void FlowInfo::inlineEZClone(const FlowInfo& inlineflow, const Address& calladdr)
-
-{
+void FlowInfo::inlineEZClone(const FlowInfo& inlineflow, const Address& calladdr) {
     list<PcodeOp*>::const_iterator iter;
     for (iter = inlineflow.data.beginOpDead(); iter != inlineflow.data.endOpDead(); ++iter) {
         PcodeOp* op = *iter;
@@ -6878,9 +6790,7 @@ void FlowInfo::inlineEZClone(const FlowInfo& inlineflow, const Address& calladdr
 /// \param op is CALL instruction at the site of the in-line
 /// \param retaddr holds the passed back return address
 /// \return \b true if all the \e hard model restrictions are met
-bool FlowInfo::testHardInlineRestrictions(Funcdata* inlinefd, PcodeOp* op, Address& retaddr)
-
-{
+bool FlowInfo::testHardInlineRestrictions(Funcdata* inlinefd, PcodeOp* op, Address& retaddr) {
     if (!inlinefd->getFuncProto().isNoReturn()) {
         list<PcodeOp*>::iterator iter = op->getInsertIter();
         ++iter;
@@ -6902,9 +6812,7 @@ bool FlowInfo::testHardInlineRestrictions(Funcdata* inlinefd, PcodeOp* op, Addre
 
 /// A function is in the EZ model if it is a straight-line leaf function.
 /// \return \b true if this flow contains no CALL or BRANCH ops
-bool FlowInfo::checkEZModel(void) const
-
-{
+bool FlowInfo::checkEZModel(void) const {
     list<PcodeOp*>::const_iterator iter = obank.beginDead();
     while (iter != obank.endDead()) {
         PcodeOp* op = *iter;
@@ -6923,9 +6831,7 @@ bool FlowInfo::checkEZModel(void) const
 /// \param icontext is the specific context for the injection
 /// \param op is the given p-code op being replaced by the payload
 /// \param fc (if non-NULL) is information about the call site being in-lined
-void FlowInfo::doInjection(InjectPayload* payload, InjectContext& icontext, PcodeOp* op, FuncCallSpecs* fc)
-
-{
+void FlowInfo::doInjection(InjectPayload* payload, InjectContext& icontext, PcodeOp* op, FuncCallSpecs* fc) {
     // Create marker at current end of the deadlist
     list<PcodeOp*>::const_iterator iter = obank.endDead();
     --iter; // There must be at least one op
@@ -6958,9 +6864,7 @@ void FlowInfo::doInjection(InjectPayload* payload, InjectContext& icontext, Pcod
 
 /// The op must already be established as a user defined op with an associated injection
 /// \param op is the given PcodeOp
-void FlowInfo::injectUserOp(PcodeOp* op)
-
-{
+void FlowInfo::injectUserOp(PcodeOp* op) {
     InjectedUserOp* userop = (InjectedUserOp*)glb->userops.getOp((int4)op->getIn(0)->getOffset());
     InjectPayload* payload = glb->pcodeinjectlib->getPayload(userop->getInjectId());
     InjectContext& icontext(glb->pcodeinjectlib->getCachedContext());
@@ -6988,9 +6892,7 @@ void FlowInfo::injectUserOp(PcodeOp* op)
 /// at the call site.
 /// \param fc is the given call site
 /// \return \b true if the in-lining is successful
-bool FlowInfo::inlineSubFunction(FuncCallSpecs* fc)
-
-{
+bool FlowInfo::inlineSubFunction(FuncCallSpecs* fc) {
     Funcdata* fd = fc->getFuncdata();
     if (fd == (Funcdata*)0)
         return false;
@@ -7030,9 +6932,7 @@ bool FlowInfo::inlineSubFunction(FuncCallSpecs* fc)
 /// then inserted into \b this flow, replacing the original CALL op.
 /// \param fc is the given call site
 /// \return \b true if the injection was successfully performed
-bool FlowInfo::injectSubFunction(FuncCallSpecs* fc)
-
-{
+bool FlowInfo::injectSubFunction(FuncCallSpecs* fc) {
     PcodeOp* op = fc->getOp();
 
     // Inject to end of the deadlist
@@ -7064,9 +6964,7 @@ bool FlowInfo::injectSubFunction(FuncCallSpecs* fc)
 }
 
 /// \param fc is the given call site (which is freed by this method)
-void FlowInfo::deleteCallSpec(FuncCallSpecs* fc)
-
-{
+void FlowInfo::deleteCallSpec(FuncCallSpecs* fc) {
     int4 i;
     for (i = 0; i < qlst.size(); ++i)
         if (qlst[i] == fc)
@@ -7086,9 +6984,7 @@ void FlowInfo::deleteCallSpec(FuncCallSpecs* fc)
 ///
 /// Make sure to truncate recursion, and otherwise don't
 /// allow a sub-function to be in-lined more than once.
-void FlowInfo::injectPcode(void)
-
-{
+void FlowInfo::injectPcode(void) {
     for (int4 i = 0; i < injectlist.size(); ++i) {
         PcodeOp* op = injectlist[i];
         if (op == (PcodeOp*)0)
@@ -7119,9 +7015,7 @@ void FlowInfo::injectPcode(void)
 ///
 /// If so, we change the CALL to a BRANCH and issue a warning.
 /// This situation is most likely due to a Position Indepent Code construction.
-void FlowInfo::checkContainedCall(void)
-
-{
+void FlowInfo::checkContainedCall(void) {
     vector<FuncCallSpecs*>::iterator iter;
     for (iter = qlst.begin(); iter != qlst.end(); ++iter) {
         FuncCallSpecs* fc = *iter;
@@ -7168,9 +7062,7 @@ void FlowInfo::checkContainedCall(void)
 }
 
 /// \brief Look for changes in control-flow near indirect jumps that were discovered \e after the jumptable recovery
-void FlowInfo::checkMultistageJumptables(void)
-
-{
+void FlowInfo::checkMultistageJumptables(void) {
     int4 num = data.numJumpTables();
     for (int4 i = 0; i < num; ++i) {
         JumpTable* jt = data.getJumpTable(i);
@@ -7187,9 +7079,7 @@ void FlowInfo::checkMultistageJumptables(void)
 /// in a separate list.
 /// \param newTables will hold the list of recovered JumpTables
 /// \param notreached will hold the list of BRANCHIND ops that could not be reached
-void FlowInfo::recoverJumpTables(vector<JumpTable*>& newTables, vector<PcodeOp*>& notreached)
-
-{
+void FlowInfo::recoverJumpTables(vector<JumpTable*>& newTables, vector<PcodeOp*>& notreached) {
     PcodeOp* op = tablelist[0];
     ostringstream s1;
     s1 << data.getName() << "@@jump@";
@@ -7249,9 +7139,7 @@ void FlowInfo::recoverJumpTables(vector<JumpTable*>& newTables, vector<PcodeOp*>
 /// \param pass is the pass number when the range was heritaged
 /// \param intersect is a reference for passing back the intersect code
 /// \return the iterator to the map element containing the added range
-LocationMap::iterator LocationMap::add(Address addr, int4 size, int4 pass, int4& intersect)
-
-{
+LocationMap::iterator LocationMap::add(Address addr, int4 size, int4 pass, int4& intersect) {
     iterator iter = themap.lower_bound(addr);
     if (iter != themap.begin())
         --iter;
@@ -7292,9 +7180,7 @@ LocationMap::iterator LocationMap::add(Address addr, int4 size, int4 pass, int4&
 /// describing the associated range and when it was heritaged.
 /// \param addr is the given address
 /// \return the iterator to the SizeMap entry or the end iterator is the address is unheritaged
-LocationMap::iterator LocationMap::find(const Address& addr)
-
-{
+LocationMap::iterator LocationMap::find(const Address& addr) {
     iterator iter = themap.upper_bound(addr); // First range after address
     if (iter == themap.begin())
         return themap.end();
@@ -7307,9 +7193,7 @@ LocationMap::iterator LocationMap::find(const Address& addr)
 /// Return the pass number when the given address was heritaged, or -1 if it was not heritaged
 /// \param addr is the given address
 /// \return the pass number of -1
-int4 LocationMap::findPass(const Address& addr) const
-
-{
+int4 LocationMap::findPass(const Address& addr) const {
     map<Address, SizePass>::const_iterator iter = themap.upper_bound(addr); // First range after address
     if (iter == themap.begin())
         return -1;
@@ -7326,9 +7210,7 @@ int4 LocationMap::findPass(const Address& addr) const
 /// \param addr is the starting address of the given range
 /// \param size is the number of bytes in the given range
 /// \param fl are the given boolean properties to associate with the range
-void TaskList::add(Address addr, int4 size, uint4 fl)
-
-{
+void TaskList::add(Address addr, int4 size, uint4 fl) {
     if (!tasklist.empty()) {
         MemRange& entry(tasklist.back());
         int4 over = addr.overlap(0, entry.addr, entry.size);
@@ -7350,18 +7232,14 @@ void TaskList::add(Address addr, int4 size, uint4 fl)
 /// \param size is the number of bytes in the new range
 /// \param fl is the boolean properties to be associated with the new range
 /// \return an iterator to the new range
-TaskList::iterator TaskList::insert(iterator pos, Address addr, int4 size, uint4 fl)
-
-{
+TaskList::iterator TaskList::insert(iterator pos, Address addr, int4 size, uint4 fl) {
     return tasklist.emplace(pos, addr, size, fl);
 }
 
 /// Any basic blocks currently in \b this queue are removed. Space is
 /// reserved for a new set of prioritized stacks.
 /// \param maxdepth is the number of stacks to allocate
-void PriorityQueue::reset(int4 maxdepth)
-
-{
+void PriorityQueue::reset(int4 maxdepth) {
     if ((curdepth == -1) && (maxdepth == queue.size() - 1))
         return; // Already reset
     queue.clear();
@@ -7372,9 +7250,7 @@ void PriorityQueue::reset(int4 maxdepth)
 /// The block is pushed onto the stack of the given priority.
 /// \param bl is the block being added to the queue
 /// \param depth is the priority to associate with the block
-void PriorityQueue::insert(FlowBlock* bl, int4 depth)
-
-{
+void PriorityQueue::insert(FlowBlock* bl, int4 depth) {
     queue[depth].push_back(bl);
     if (depth > curdepth)
         curdepth = depth;
@@ -7384,9 +7260,7 @@ void PriorityQueue::insert(FlowBlock* bl, int4 depth)
 /// and returned.  This will always return a block. It shouldn't be called if the
 /// queue is empty.
 /// \return the highest priority block
-FlowBlock* PriorityQueue::extract(void)
-
-{
+FlowBlock* PriorityQueue::extract(void) {
     FlowBlock* res = queue[curdepth].back();
     queue[curdepth].pop_back();
     while (queue[curdepth].empty()) {
@@ -7399,9 +7273,7 @@ FlowBlock* PriorityQueue::extract(void)
 
 /// Initialize heritage state information for a particular address space
 /// \param spc is the address space
-HeritageInfo::HeritageInfo(AddrSpace* spc)
-
-{
+HeritageInfo::HeritageInfo(AddrSpace* spc) {
     if (spc == (AddrSpace*)0) {
         space = (AddrSpace*)0;
         delay = 0;
@@ -7423,9 +7295,7 @@ HeritageInfo::HeritageInfo(AddrSpace* spc)
     loadGuardSearch = false;
 }
 
-void HeritageInfo::reset(void)
-
-{
+void HeritageInfo::reset(void) {
     // Leave any override intact: deadcodedelay = delay;
     deadremoved = 0;
     if (space != (AddrSpace*)0)
@@ -7436,17 +7306,13 @@ void HeritageInfo::reset(void)
 
 /// Instantiate the heritage manager for a particular function.
 /// \param data is the function
-Heritage::Heritage(Funcdata* data)
-
-{
+Heritage::Heritage(Funcdata* data) {
     fd = data;
     pass = 0;
     maxdepth = -1;
 }
 
-void Heritage::clearInfoList(void)
-
-{
+void Heritage::clearInfoList(void) {
     vector<HeritageInfo>::iterator iter;
     for (iter = infolist.begin(); iter != infolist.end(); ++iter)
         (*iter).reset();
@@ -7462,9 +7328,7 @@ void Heritage::clearInfoList(void)
 /// \param remove is the list of Varnodes written by MULTIEQUAL or INDIRECT
 /// \param addr is the start of the larger range
 /// \param size is the size of the range
-void Heritage::removeRevisitedMarkers(const vector<Varnode*>& remove, const Address& addr, int4 size)
-
-{
+void Heritage::removeRevisitedMarkers(const vector<Varnode*>& remove, const Address& addr, int4 size) {
     HeritageInfo* info = getInfo(addr.getSpace());
     if (info->deadremoved > 0) {
         bumpDeadcodeDelay(addr.getSpace());
@@ -7571,9 +7435,7 @@ int4 Heritage::collect(MemRange& memrange, vector<Varnode*>& read, vector<Varnod
 /// \param size is the number of bytes in the range
 /// \param op is the given \e call p-code op
 /// \return \b true, unless the range is unaffected by the op
-bool Heritage::callOpIndirectEffect(const Address& addr, int4 size, PcodeOp* op) const
-
-{
+bool Heritage::callOpIndirectEffect(const Address& addr, int4 size, PcodeOp* op) const {
     if ((op->code() == CPUI_CALL) || (op->code() == CPUI_CALLIND)) {
         // We should be able to get the callspec
         FuncCallSpecs* fc = fd->getCallSpecs(op);
@@ -7596,9 +7458,7 @@ bool Heritage::callOpIndirectEffect(const Address& addr, int4 size, PcodeOp* op)
 /// \param addr is the start of the (larger) range
 /// \param size is the number of bytes in the range
 /// \return the new larger Varnode
-Varnode* Heritage::normalizeReadSize(Varnode* vn, PcodeOp* op, const Address& addr, int4 size)
-
-{
+Varnode* Heritage::normalizeReadSize(Varnode* vn, PcodeOp* op, const Address& addr, int4 size) {
     int4 overlap;
     Varnode *vn1, *vn2;
     PcodeOp* newop;
@@ -7630,9 +7490,7 @@ Varnode* Heritage::normalizeReadSize(Varnode* vn, PcodeOp* op, const Address& ad
 /// \param addr is the start of the (larger) range
 /// \param size is the number of bytes in the range
 /// \return the newly created final Varnode
-Varnode* Heritage::normalizeWriteSize(Varnode* vn, const Address& addr, int4 size)
-
-{
+Varnode* Heritage::normalizeWriteSize(Varnode* vn, const Address& addr, int4 size) {
     int4 overlap;
     int4 mostsigsize;
     PcodeOp *op, *newop;
@@ -7720,9 +7578,7 @@ Varnode* Heritage::normalizeWriteSize(Varnode* vn, const Address& addr, int4 siz
 /// \param insertop is the point where the expression should be inserted (before)
 /// \param finalvn is the final specified output Varnode of the expression
 /// \return the final unified Varnode
-Varnode* Heritage::concatPieces(const vector<Varnode*>& vnlist, PcodeOp* insertop, Varnode* finalvn)
-
-{
+Varnode* Heritage::concatPieces(const vector<Varnode*>& vnlist, PcodeOp* insertop, Varnode* finalvn) {
     Varnode* preexist = vnlist[0];
     bool isbigendian = preexist->getAddr().isBigEndian();
     Address opaddress;
@@ -7774,9 +7630,7 @@ Varnode* Heritage::concatPieces(const vector<Varnode*>& vnlist, PcodeOp* inserto
 /// \param size is the number of bytes in the whole range
 /// \param startvn is designated input Varnode
 void Heritage::splitPieces(const vector<Varnode*>& vnlist, PcodeOp* insertop, const Address& addr, int4 size,
-                           Varnode* startvn)
-
-{
+                           Varnode* startvn) {
     Address opaddress;
     uintb baseoff;
     bool isbigendian;
@@ -7827,9 +7681,7 @@ void Heritage::splitPieces(const vector<Varnode*>& vnlist, PcodeOp* insertop, co
 /// COPY/MULTIEQUALs encountered.  Every PcodeOp encountered will have its mark set.
 /// \param copySinks is the list of sinks that we are trying to find flow to
 /// \param forces is the final list of address forcing PcodeOps
-void Heritage::findAddressForces(vector<PcodeOp*>& copySinks, vector<PcodeOp*>& forces)
-
-{
+void Heritage::findAddressForces(vector<PcodeOp*>& copySinks, vector<PcodeOp*>& forces) {
     // Mark the sinks
     for (int4 i = 0; i < copySinks.size(); ++i) {
         PcodeOp* op = copySinks[i];
@@ -7885,9 +7737,7 @@ void Heritage::findAddressForces(vector<PcodeOp*>& copySinks, vector<PcodeOp*>& 
 /// version of the storage location to all the ops reading the output Varnode, so
 /// the output no longer has any descendants. Then eliminate the COPY.
 /// \param op is the given COPY sink
-void Heritage::propagateCopyAway(PcodeOp* op)
-
-{
+void Heritage::propagateCopyAway(PcodeOp* op) {
     Varnode* inVn = op->getIn(0);
     while (inVn->isWritten()) { // Follow any COPY chain to earliest input
         PcodeOp* nextOp = inVn->getDef();
@@ -7908,9 +7758,7 @@ void Heritage::propagateCopyAway(PcodeOp* op)
 /// and mark boundary Varnodes (Varnodes whose data-flow along all paths traverses only
 /// COPY/INDIRECT/MULTIEQUAL ops and hits a load guard). This lets dead code removal
 /// run forward from the boundary while still preserving the address force on the load guard.
-void Heritage::handleNewLoadCopies(void)
-
-{
+void Heritage::handleNewLoadCopies(void) {
     if (loadCopyOps.empty())
         return;
     vector<PcodeOp*> forces;
@@ -7954,9 +7802,7 @@ void Heritage::handleNewLoadCopies(void)
 ///
 /// isAnalyzed is set to \b true, if full range analysis is not needed
 /// \param valueSet is the calculated value set as seen by the LOAD operation
-void LoadGuard::establishRange(const ValueSetRead& valueSet)
-
-{
+void LoadGuard::establishRange(const ValueSetRead& valueSet) {
     const CircleRange& range(valueSet.getRange());
     uintb rangeSize = range.getSize();
     uintb size;
@@ -7995,9 +7841,7 @@ void LoadGuard::establishRange(const ValueSetRead& valueSet)
     }
 }
 
-void LoadGuard::finalizeRange(const ValueSetRead& valueSet)
-
-{
+void LoadGuard::finalizeRange(const ValueSetRead& valueSet) {
     analysisState = 1; // In all cases the settings determined here are final
     const CircleRange& range(valueSet.getRange());
     uintb rangeSize = range.getSize();
@@ -8026,9 +7870,7 @@ void LoadGuard::finalizeRange(const ValueSetRead& valueSet)
 /// Check if the address falls within the range defined by \b this
 /// \param addr is the given address
 /// \return \b true if the address is contained
-bool LoadGuard::isGuarded(const Address& addr) const
-
-{
+bool LoadGuard::isGuarded(const Address& addr) const {
     if (addr.getSpace() != spc)
         return false;
     if (addr.getOffset() < minimumOffset)
@@ -8045,9 +7887,7 @@ bool LoadGuard::isGuarded(const Address& addr) const
 /// value set analysis, to reach a conclusion about what range of stack values the
 /// LOAD might actually alias.  All new LoadGuard records are updated with the analysis,
 /// which then informs handling of LOAD COPYs and possible later heritage passes.
-void Heritage::analyzeNewLoadGuards(void)
-
-{
+void Heritage::analyzeNewLoadGuards(void) {
     bool nothingToDo = true;
     if (!loadGuard.empty()) {
         if (loadGuard.back().analysisState == 0) // Check if unanalyzed
@@ -8124,9 +7964,7 @@ void Heritage::analyzeNewLoadGuards(void)
 /// \param node is the path element containing the constructed Address
 /// \param op is the LOAD PcodeOp
 /// \param spc is the stack space
-void Heritage::generateLoadGuard(StackNode& node, PcodeOp* op, AddrSpace* spc)
-
-{
+void Heritage::generateLoadGuard(StackNode& node, PcodeOp* op, AddrSpace* spc) {
     if (!op->usesSpacebasePtr()) {
         loadGuard.emplace_back();
         loadGuard.back().set(op, spc, node.offset);
@@ -8141,9 +7979,7 @@ void Heritage::generateLoadGuard(StackNode& node, PcodeOp* op, AddrSpace* spc)
 /// \param node is the path element containing the constructed Address
 /// \param op is the STORE PcodeOp
 /// \param spc is the stack space
-void Heritage::generateStoreGuard(StackNode& node, PcodeOp* op, AddrSpace* spc)
-
-{
+void Heritage::generateStoreGuard(StackNode& node, PcodeOp* op, AddrSpace* spc) {
     if (!op->usesSpacebasePtr()) {
         storeGuard.emplace_back();
         storeGuard.back().set(op, spc, node.offset);
@@ -8159,9 +7995,7 @@ void Heritage::generateStoreGuard(StackNode& node, PcodeOp* op, AddrSpace* spc)
 /// \param spc is the given address space
 /// \param freeStores will hold the list of STOREs if any
 /// \return \b true if there are any new STOREs needing a guard
-bool Heritage::protectFreeStores(AddrSpace* spc, vector<PcodeOp*>& freeStores)
-
-{
+bool Heritage::protectFreeStores(AddrSpace* spc, vector<PcodeOp*>& freeStores) {
     list<PcodeOp*>::const_iterator iter = fd->beginOp(CPUI_STORE);
     list<PcodeOp*>::const_iterator enditer = fd->endOp(CPUI_STORE);
     bool hasNew = false;
@@ -8202,9 +8036,7 @@ bool Heritage::protectFreeStores(AddrSpace* spc, vector<PcodeOp*>& freeStores)
 /// \param freeStores will hold the list of any STOREs that need follow-up analysis
 /// \param checkFreeStores is \b true if the routine should check for free STOREs
 /// \return \b true if there are incomplete STOREs
-bool Heritage::discoverIndexedStackPointers(AddrSpace* spc, vector<PcodeOp*>& freeStores, bool checkFreeStores)
-
-{
+bool Heritage::discoverIndexedStackPointers(AddrSpace* spc, vector<PcodeOp*>& freeStores, bool checkFreeStores) {
     // We need to be careful of exponential ladders, so we mark Varnodes independently of
     // the depth first path we are traversing.
     vector<Varnode*> markedVn;
@@ -8318,9 +8150,7 @@ bool Heritage::discoverIndexedStackPointers(AddrSpace* spc, vector<PcodeOp*>& fr
 /// is unmarked and INDIRECTs it has caused are removed.
 /// \param spc is the address space being guarded
 /// \param freeStores is the list of STOREs that were marked as free
-void Heritage::reprocessFreeStores(AddrSpace* spc, vector<PcodeOp*>& freeStores)
-
-{
+void Heritage::reprocessFreeStores(AddrSpace* spc, vector<PcodeOp*>& freeStores) {
     for (int4 i = 0; i < freeStores.size(); ++i)
         fd->opClearSpacebasePtr(freeStores[i]);
 
@@ -8368,9 +8198,7 @@ void Heritage::reprocessFreeStores(AddrSpace* spc, vector<PcodeOp*>& freeStores)
 /// \param write is the set of written Varnodes in the range
 /// \param inputvars is the set of Varnodes in the range already marked as input
 void Heritage::guard(const Address& addr, int4 size, bool addIndirects, vector<Varnode*>& read, vector<Varnode*>& write,
-                     vector<Varnode*>& inputvars)
-
-{
+                     vector<Varnode*>& inputvars) {
     uint4 fl;
     Varnode* vn;
     vector<Varnode*>::iterator iter;
@@ -8421,9 +8249,7 @@ void Heritage::guard(const Address& addr, int4 size, bool addIndirects, vector<V
 /// \param addr is the starting address of the range
 /// \param transAddr is the start of the same range from the callee's stack perspective
 /// \param size is the size of the range in bytes
-void Heritage::guardCallOverlappingInput(FuncCallSpecs* fc, const Address& addr, const Address& transAddr, int4 size)
-
-{
+void Heritage::guardCallOverlappingInput(FuncCallSpecs* fc, const Address& addr, const Address& transAddr, int4 size) {
     VarnodeData vData;
 
     if (fc->getBiggestContainedInputParam(transAddr, size, vData)) {
@@ -8503,9 +8329,7 @@ void Heritage::guardOutputOverlap(PcodeOp* callOp, const Address& addr, int4 siz
 /// \param write is the set of new written Varnodes
 /// \return \b true if the INDIRECTs were created
 bool Heritage::tryOutputOverlapGuard(FuncCallSpecs* fc, const Address& addr, const Address& transAddr, int4 size,
-                                     vector<Varnode*>& write)
-
-{
+                                     vector<Varnode*>& write) {
     VarnodeData vData;
 
     if (!fc->getBiggestContainedOutput(transAddr, size, vData))
@@ -8651,9 +8475,7 @@ bool Heritage::tryOutputStackGuard(FuncCallSpecs* fc, const Address& addr, const
 /// \param addr is the first address of given range
 /// \param size is the number of bytes in the range
 /// \param write is the list of written Varnodes in the range (may be updated)
-void Heritage::guardCalls(uint4 fl, const Address& addr, int4 size, vector<Varnode*>& write)
-
-{
+void Heritage::guardCalls(uint4 fl, const Address& addr, int4 size, vector<Varnode*>& write) {
     FuncCallSpecs* fc;
     PcodeOp* indop;
     uint4 effecttype;
@@ -8745,9 +8567,7 @@ void Heritage::guardCalls(uint4 fl, const Address& addr, int4 size, vector<Varno
 /// \param addr is the first address of the given range
 /// \param size is the number of bytes in the given range
 /// \param write is the list of written Varnodes in the range (may be updated)
-void Heritage::guardStores(const Address& addr, int4 size, vector<Varnode*>& write)
-
-{
+void Heritage::guardStores(const Address& addr, int4 size, vector<Varnode*>& write) {
     list<PcodeOp*>::const_iterator iter, iterend;
     PcodeOp *op, *indop;
     AddrSpace* spc = addr.getSpace();
@@ -8777,9 +8597,7 @@ void Heritage::guardStores(const Address& addr, int4 size, vector<Varnode*>& wri
 /// \param addr is the first address of the given range
 /// \param size is the number of bytes in the given range
 /// \param write is the list of written Varnodes in the range (may be updated)
-void Heritage::guardLoads(uint4 fl, const Address& addr, int4 size, vector<Varnode*>& write)
-
-{
+void Heritage::guardLoads(uint4 fl, const Address& addr, int4 size, vector<Varnode*>& write) {
     PcodeOp* copyop;
     list<LoadGuard>::iterator iter;
 
@@ -8820,9 +8638,7 @@ void Heritage::guardLoads(uint4 fl, const Address& addr, int4 size, vector<Varno
 /// but the range is too big so it must be truncated to fit.
 /// \param addr is the starting address of the range
 /// \param size is the size of the range in bytes
-void Heritage::guardReturnsOverlapping(const Address& addr, int4 size)
-
-{
+void Heritage::guardReturnsOverlapping(const Address& addr, int4 size) {
     VarnodeData vData;
     list<PcodeOp*>::const_iterator iter, iterend;
 
@@ -8865,9 +8681,7 @@ void Heritage::guardReturnsOverlapping(const Address& addr, int4 size)
 /// \param addr is the first address of the given range
 /// \param size is the number of bytes in the range
 /// \param write is the list of written Varnodes in the range (unused)
-void Heritage::guardReturns(uint4 fl, const Address& addr, int4 size, vector<Varnode*>& write)
-
-{
+void Heritage::guardReturns(uint4 fl, const Address& addr, int4 size, vector<Varnode*>& write) {
     list<PcodeOp*>::const_iterator iter, iterend;
     PcodeOp *op, *copyop;
 
@@ -8921,9 +8735,7 @@ void Heritage::guardReturns(uint4 fl, const Address& addr, int4 size, vector<Var
 /// \param refine is the refinement array
 /// \param addr is the starting address of the given range
 /// \param vnlist is the list of Varnodes to add to the array
-void Heritage::buildRefinement(vector<int4>& refine, const Address& addr, const vector<Varnode*>& vnlist)
-
-{
+void Heritage::buildRefinement(vector<int4>& refine, const Address& addr, const vector<Varnode*>& vnlist) {
     for (uint4 i = 0; i < vnlist.size(); ++i) {
         Address curaddr = vnlist[i]->getAddr();
         int4 sz = vnlist[i]->getSize();
@@ -8950,9 +8762,8 @@ void Heritage::buildRefinement(vector<int4>& refine, const Address& addr, const 
 /// \param addr is the starting address of the range described by the refinement
 /// \param refine is the refinement array
 /// \param split will hold the new Varnode pieces
-void Heritage::splitByRefinement(Varnode* vn, const Address& addr, const vector<int4>& refine, vector<Varnode*>& split)
-
-{
+void Heritage::splitByRefinement(Varnode* vn, const Address& addr, const vector<int4>& refine,
+                                 vector<Varnode*>& split) {
     Address curaddr = vn->getAddr();
     int4 sz = vn->getSize();
     AddrSpace* spc = curaddr.getSpace();
@@ -8990,9 +8801,7 @@ void Heritage::splitByRefinement(Varnode* vn, const Address& addr, const vector<
 /// \param addr is the starting address of the address range being refined
 /// \param refine is the refinement array
 /// \param newvn is preallocated space for the holding the array of Varnode pieces
-void Heritage::refineRead(Varnode* vn, const Address& addr, const vector<int4>& refine, vector<Varnode*>& newvn)
-
-{
+void Heritage::refineRead(Varnode* vn, const Address& addr, const vector<int4>& refine, vector<Varnode*>& newvn) {
     newvn.clear();
     splitByRefinement(vn, addr, refine, newvn);
     if (newvn.empty())
@@ -9025,9 +8834,7 @@ void Heritage::refineRead(Varnode* vn, const Address& addr, const vector<int4>& 
 /// \param addr is the starting address of the address range being refined
 /// \param refine is the refinement array
 /// \param newvn is preallocated space for the holding the array of Varnode pieces
-void Heritage::refineWrite(Varnode* vn, const Address& addr, const vector<int4>& refine, vector<Varnode*>& newvn)
-
-{
+void Heritage::refineWrite(Varnode* vn, const Address& addr, const vector<int4>& refine, vector<Varnode*>& newvn) {
     newvn.clear();
     splitByRefinement(vn, addr, refine, newvn);
     if (newvn.empty())
@@ -9056,9 +8863,7 @@ void Heritage::refineWrite(Varnode* vn, const Address& addr, const vector<int4>&
 /// \param addr is the starting address of the address range being refined
 /// \param refine is the refinement array
 /// \param newvn is preallocated space for the holding the array of Varnode pieces
-void Heritage::refineInput(Varnode* vn, const Address& addr, const vector<int4>& refine, vector<Varnode*>& newvn)
-
-{
+void Heritage::refineInput(Varnode* vn, const Address& addr, const vector<int4>& refine, vector<Varnode*>& newvn) {
     newvn.clear();
     splitByRefinement(vn, addr, refine, newvn);
     if (newvn.empty())
@@ -9078,9 +8883,7 @@ void Heritage::refineInput(Varnode* vn, const Address& addr, const vector<int4>&
 /// [4,0,0,0,4,0,0,0] indicates the address range is 8-bytes long covered by
 /// two elements of length 4, starting at offsets 0 and 4 respectively.
 /// \param refine is the refinement array
-void Heritage::remove13Refinement(vector<int4>& refine)
-
-{
+void Heritage::remove13Refinement(vector<int4>& refine) {
     if (refine.empty())
         return;
     int4 pos = 0;
@@ -9174,9 +8977,7 @@ TaskList::iterator Heritage::refinement(TaskList::iterator memiter, const vector
 /// \param addr is the first address in the given range
 /// \param size is the number of bytes in the range
 /// \param input are the pre-existing inputs, given in address order
-void Heritage::guardInput(const Address& addr, int4 size, vector<Varnode*>& input)
-
-{
+void Heritage::guardInput(const Address& addr, int4 size, vector<Varnode*>& input) {
     if (input.empty())
         return;
     // If there is only one input and it fills everything
@@ -9236,9 +9037,7 @@ void Heritage::guardInput(const Address& addr, int4 size, vector<Varnode*>& inpu
 }
 
 #ifdef DFSVERIFY_DEBUG
-static void verify_dfs(const vector<FlowBlock*>& list, vector<vector<FlowBlock*>>& domchild)
-
-{
+static void verify_dfs(const vector<FlowBlock*>& list, vector<vector<FlowBlock*>>& domchild) {
     int4 count = 0;
     vector<int4> path;
 
@@ -9270,9 +9069,7 @@ static void verify_dfs(const vector<FlowBlock*>& list, vector<vector<FlowBlock*>
 /// Assuming we are just about to do heritage on an address space,
 /// clear any placeholder LOADs associated with it on CALLs.
 /// \param info is state for the specific address space
-void Heritage::clearStackPlaceholders(HeritageInfo* info)
-
-{
+void Heritage::clearStackPlaceholders(HeritageInfo* info) {
     int4 numCalls = fd->numCalls();
     for (int4 i = 0; i < numCalls; ++i) {
         fd->getCallSpecs(i)->abortSpacebaseRelative(*fd);
@@ -9290,9 +9087,7 @@ void Heritage::clearStackPlaceholders(HeritageInfo* info)
 /// \param lastcombo is the list of Varnodes to split
 /// \param nextlev will hold the new split Varnodes in a 2-1 ratio
 /// \param joinrec is the splitting specification we are trying to match
-void Heritage::splitJoinLevel(vector<Varnode*>& lastcombo, vector<Varnode*>& nextlev, JoinRecord* joinrec)
-
-{
+void Heritage::splitJoinLevel(vector<Varnode*>& lastcombo, vector<Varnode*>& nextlev, JoinRecord* joinrec) {
     int4 numpieces = joinrec->numPieces();
     int4 recnum = 0;
     for (int4 i = 0; i < lastcombo.size(); ++i) {
@@ -9339,9 +9134,7 @@ void Heritage::splitJoinLevel(vector<Varnode*>& lastcombo, vector<Varnode*>& nex
 /// the Varnode out of the specified Varnode pieces.
 /// \param vn is the \e join-space Varnode to split
 /// \param joinrec is the splitting specification
-void Heritage::splitJoinRead(Varnode* vn, JoinRecord* joinrec)
-
-{
+void Heritage::splitJoinRead(Varnode* vn, JoinRecord* joinrec) {
     PcodeOp* op = vn->loneDescend(); // vn isFree, so loneDescend must be non-null
     bool isPrimitive = true;
     if (vn->isTypeLock()) {
@@ -9392,9 +9185,7 @@ void Heritage::splitJoinRead(Varnode* vn, JoinRecord* joinrec)
 /// using SUBPIECE ops.
 /// \param vn is the Varnode to split
 /// \param joinrec is the splitting specification
-void Heritage::splitJoinWrite(Varnode* vn, JoinRecord* joinrec)
-
-{
+void Heritage::splitJoinWrite(Varnode* vn, JoinRecord* joinrec) {
     PcodeOp* op = vn->getDef(); // vn cannot be free, either it has def, or it is input
     BlockBasic* bb = (BlockBasic*)fd->getBasicBlocks().getBlock(0);
     bool isPrimitive = true;
@@ -9457,9 +9248,7 @@ void Heritage::splitJoinWrite(Varnode* vn, JoinRecord* joinrec)
 /// and define the lower precision Varnode as a truncation (FLOAT2FLOAT)
 /// \param vn is the lower precision \e join-space input Varnode
 /// \param joinrec is the float extension record
-void Heritage::floatExtensionRead(Varnode* vn, JoinRecord* joinrec)
-
-{
+void Heritage::floatExtensionRead(Varnode* vn, JoinRecord* joinrec) {
     PcodeOp* op = vn->loneDescend(); // vn isFree, so loneDescend must be non-null
     PcodeOp* trunc = fd->newOp(1, op->getAddr());
     const VarnodeData& vdata(joinrec->getPiece(0)); // Float extensions have exactly 1 piece
@@ -9477,9 +9266,7 @@ void Heritage::floatExtensionRead(Varnode* vn, JoinRecord* joinrec)
 /// specified by the record, making it defined by an extension (FLOAT2FLOAT).
 /// \param vn is the lower precision \e join-space output Varnode
 /// \param joinrec is the float extension record
-void Heritage::floatExtensionWrite(Varnode* vn, JoinRecord* joinrec)
-
-{
+void Heritage::floatExtensionWrite(Varnode* vn, JoinRecord* joinrec) {
     PcodeOp* op = vn->getDef();
     BlockBasic* bb = (BlockBasic*)fd->getBasicBlocks().getBlock(0);
     PcodeOp* ext;
@@ -9503,9 +9290,7 @@ void Heritage::floatExtensionWrite(Varnode* vn, JoinRecord* joinrec)
 /// split it up into the specified real components so that
 /// join-space addresses play no role in the heritage process,
 /// i.e. there should be no free Varnodes in the \e join-space.
-void Heritage::processJoins(void)
-
-{
+void Heritage::processJoins(void) {
     AddrSpace* joinspace = fd->getArch()->getJoinSpace();
     VarnodeLocSet::const_iterator iter, enditer;
 
@@ -9540,9 +9325,7 @@ void Heritage::processJoins(void)
 }
 
 /// Assume the dominator tree is already built. Assume nodes are in dfs order.
-void Heritage::buildADT(void)
-
-{
+void Heritage::buildADT(void) {
     const BlockGraph& bblocks(fd->getBasicBlocks());
     int4 size = bblocks.getSize();
     vector<int4> a(size);
@@ -9618,9 +9401,7 @@ void Heritage::buildADT(void)
 /// them to the \b merge array.
 /// \param qnode is the parent of the given block
 /// \param vnode is the given block
-void Heritage::visitIncr(FlowBlock* qnode, FlowBlock* vnode)
-
-{
+void Heritage::visitIncr(FlowBlock* qnode, FlowBlock* vnode) {
     int4 i, j, k;
     FlowBlock *v, *child;
     vector<FlowBlock*>::iterator iter, enditer;
@@ -9662,9 +9443,7 @@ void Heritage::visitIncr(FlowBlock* qnode, FlowBlock* vnode)
 /// After this executes, the \b merge array holds blocks that should contain
 /// a MULTIEQUAL.
 /// \param write is the list of written Varnodes
-void Heritage::calcMultiequals(const vector<Varnode*>& write)
-
-{
+void Heritage::calcMultiequals(const vector<Varnode*>& write) {
     pq.reset(maxdepth);
     merge.clear();
 
@@ -9703,9 +9482,7 @@ void Heritage::calcMultiequals(const vector<Varnode*>& write)
 /// appropriate write Varnode or are promoted to a formal \e input Varnode.
 /// \param bl is the current basic block in the dominance tree walk
 /// \param varstack is the system of stacks, organized by address
-void Heritage::renameRecurse(BlockBasic* bl, VariableStack& varstack)
-
-{
+void Heritage::renameRecurse(BlockBasic* bl, VariableStack& varstack) {
     vector<Varnode*> writelist; // List varnodes that are written in this block
     BlockBasic* subbl;
     list<PcodeOp*>::iterator oiter, suboiter;
@@ -9797,9 +9574,7 @@ void Heritage::renameRecurse(BlockBasic* bl, VariableStack& varstack)
 /// delay and can only be incremented once.  If the increment succeeds, the
 /// function is marked as having a \e restart pending.
 /// \param spc is the given AddrSpace
-void Heritage::bumpDeadcodeDelay(AddrSpace* spc)
-
-{
+void Heritage::bumpDeadcodeDelay(AddrSpace* spc) {
     if ((spc->getType() != IPTR_PROCESSOR) && (spc->getType() != IPTR_SPACEBASE))
         return; // Not the right kind of space
     if (spc->getDelay() != spc->getDeadcodeDelay())
@@ -9813,9 +9588,7 @@ void Heritage::bumpDeadcodeDelay(AddrSpace* spc)
 /// \brief Perform the renaming algorithm for the current set of address ranges
 ///
 /// Phi-node placement must already have happened.
-void Heritage::rename(void)
-
-{
+void Heritage::rename(void) {
     VariableStack varstack;
     renameRecurse((BlockBasic*)fd->getBasicBlocks().getBlock(0), varstack);
     disjoint.clear();
@@ -9825,9 +9598,7 @@ void Heritage::rename(void)
 ///
 /// Main entry point for performing the phi-node placement algorithm.
 /// Assume \b disjoint is filled with all the free Varnodes to be heritaged
-void Heritage::placeMultiequals(void)
-
-{
+void Heritage::placeMultiequals(void) {
     TaskList::iterator iter;
     vector<Varnode*> readvars;
     vector<Varnode*> writevars;
@@ -9876,9 +9647,7 @@ void Heritage::placeMultiequals(void)
 /// This is called once to initialize \b this class in preparation for doing the
 /// heritage passes.  An information structure is allocated and mapped to each
 /// address space.
-void Heritage::buildInfoList(void)
-
-{
+void Heritage::buildInfoList(void) {
     if (!infolist.empty())
         return;
     const AddrSpaceManager* manage = fd->getArch();
@@ -9890,9 +9659,7 @@ void Heritage::buildInfoList(void)
 /// From any address space that is active for this pass, free Varnodes are collected
 /// and then fully integrated into SSA form.  Reads are connected to writes, inputs
 /// are identified, and phi-nodes are placed.
-void Heritage::heritage(void)
-
-{
+void Heritage::heritage(void) {
     VarnodeLocSet::const_iterator iter, enditer;
     HeritageInfo* info;
     Varnode* vn;
@@ -9995,9 +9762,7 @@ void Heritage::heritage(void)
 
 /// \param op is the given PcodeOp
 /// \return the associated LoadGuard or NULL
-const LoadGuard* Heritage::getStoreGuard(PcodeOp* op) const
-
-{
+const LoadGuard* Heritage::getStoreGuard(PcodeOp* op) const {
     list<LoadGuard>::const_iterator iter;
     for (iter = storeGuard.begin(); iter != storeGuard.end(); ++iter) {
         if ((*iter).op == op)
@@ -10012,9 +9777,7 @@ const LoadGuard* Heritage::getStoreGuard(PcodeOp* op) const
 /// heritage will occur.
 /// \param spc is the given address space
 /// \return the number of heritage passes performed
-int4 Heritage::numHeritagePasses(AddrSpace* spc) const
-
-{
+int4 Heritage::numHeritagePasses(AddrSpace* spc) const {
     const HeritageInfo* info = getInfo(spc);
     if (!info->isHeritaged())
         throw LowlevelError("Trying to calculate passes for non-heritaged space");
@@ -10024,9 +9787,7 @@ int4 Heritage::numHeritagePasses(AddrSpace* spc) const
 /// Record that Varnodes have been removed from the given space so that we can
 /// tell if there is any new heritage \e after the dead code removal.
 /// \param spc is the given address space
-void Heritage::seenDeadCode(AddrSpace* spc)
-
-{
+void Heritage::seenDeadCode(AddrSpace* spc) {
     HeritageInfo* info = getInfo(spc);
     info->deadremoved = 1;
 }
@@ -10036,9 +9797,7 @@ void Heritage::seenDeadCode(AddrSpace* spc)
 /// delay for the given space.  0 means no delay.
 /// \param spc is the given address space
 /// \return the number of passes heritage is delayed
-int4 Heritage::getDeadCodeDelay(AddrSpace* spc) const
-
-{
+int4 Heritage::getDeadCodeDelay(AddrSpace* spc) const {
     const HeritageInfo* info = getInfo(spc);
     return info->deadcodedelay;
 }
@@ -10048,9 +9807,7 @@ int4 Heritage::getDeadCodeDelay(AddrSpace* spc) const
 /// been linked in before deciding what is dead).
 /// \param spc is the given address space
 /// \param delay is the number of passes to delay
-void Heritage::setDeadCodeDelay(AddrSpace* spc, int4 delay)
-
-{
+void Heritage::setDeadCodeDelay(AddrSpace* spc, int4 delay) {
     HeritageInfo* info = getInfo(spc);
     if (delay < info->delay)
         throw LowlevelError("Illegal deadcode delay setting");
@@ -10062,9 +9819,7 @@ void Heritage::setDeadCodeDelay(AddrSpace* spc, int4 delay)
 /// be generated for the space.
 /// \param spc is the given address space
 /// \return \b true if dead code removal is allowed
-bool Heritage::deadRemovalAllowed(AddrSpace* spc) const
-
-{
+bool Heritage::deadRemovalAllowed(AddrSpace* spc) const {
     const HeritageInfo* info = getInfo(spc);
     return (pass > info->deadcodedelay);
 }
@@ -10076,9 +9831,7 @@ bool Heritage::deadRemovalAllowed(AddrSpace* spc) const
 /// the system that dead code has happened for the given space.
 /// \param spc is the given address space
 /// \return \b true if dead code removal is allowed
-bool Heritage::deadRemovalAllowedSeen(AddrSpace* spc)
-
-{
+bool Heritage::deadRemovalAllowedSeen(AddrSpace* spc) {
     HeritageInfo* info = getInfo(spc);
     bool res = (pass > info->deadcodedelay);
     if (res)
@@ -10088,9 +9841,7 @@ bool Heritage::deadRemovalAllowedSeen(AddrSpace* spc)
 
 /// Reset all analysis as if no heritage passes have yet taken place for the function.
 /// This does not directly affect Varnodes and PcodeOps in the underlying Funcdata.
-void Heritage::clear(void)
-
-{
+void Heritage::clear(void) {
     disjoint.clear();
     globaldisjoint.clear();
     domchild.clear();
@@ -10172,9 +9923,7 @@ ElementId ELEM_BRACEFORMAT = ElementId("braceformat", 284);
 /// Any other value causes an exception.
 /// \param p is the parameter
 /// \return the parsed boolean value
-bool ArchOption::onOrOff(const string& p)
-
-{
+bool ArchOption::onOrOff(const string& p) {
     if (p.size() == 0)
         return true;
     if (p == "on")
@@ -10187,18 +9936,14 @@ bool ArchOption::onOrOff(const string& p)
 /// To facilitate command parsing, enter the new ArchOption instance into
 /// the map based on its name
 /// \param option is the new ArchOption instance
-void OptionDatabase::registerOption(ArchOption* option)
-
-{
+void OptionDatabase::registerOption(ArchOption* option) {
     uint4 id = ElementId::find(option->getName(), 0); // Option name must match a known element name
     optionmap[id] = option;
 }
 
 /// Register all possible ArchOption objects with this database and set-up the parsing map.
 /// \param g is the Architecture owning \b this database
-OptionDatabase::OptionDatabase(Architecture* g)
-
-{
+OptionDatabase::OptionDatabase(Architecture* g) {
     glb = g;
     registerOption(new OptionExtraPop());
     registerOption(new OptionReadOnly());
@@ -10240,9 +9985,7 @@ OptionDatabase::OptionDatabase(Architecture* g)
     registerOption(new OptionNanIgnore());
 }
 
-OptionDatabase::~OptionDatabase(void)
-
-{
+OptionDatabase::~OptionDatabase(void) {
     map<uint4, ArchOption*>::iterator iter;
     for (iter = optionmap.begin(); iter != optionmap.end(); ++iter)
         delete (*iter).second;
@@ -10254,9 +9997,7 @@ OptionDatabase::~OptionDatabase(void)
 /// \param p2 is the second optional parameter
 /// \param p3 is the third optional parameter
 /// \return the confirmation/failure method after trying to apply the option
-string OptionDatabase::set(uint4 nameId, const string& p1, const string& p2, const string& p3)
-
-{
+string OptionDatabase::set(uint4 nameId, const string& p1, const string& p2, const string& p3) {
     map<uint4, ArchOption*>::const_iterator iter;
     iter = optionmap.find(nameId);
     if (iter == optionmap.end())
@@ -10267,9 +10008,7 @@ string OptionDatabase::set(uint4 nameId, const string& p1, const string& p2, con
 
 /// Scan the name and optional parameters and call method set()
 /// \param decoder is the stream decoder
-void OptionDatabase::decodeOne(Decoder& decoder)
-
-{
+void OptionDatabase::decodeOne(Decoder& decoder) {
     string p1, p2, p3;
 
     uint4 elemId = decoder.openElement();
@@ -10295,9 +10034,7 @@ void OptionDatabase::decodeOne(Decoder& decoder)
 
 /// Parse an \<optionslist> element, treating each child as an \e option \e command.
 /// \param decoder is the stream decoder
-void OptionDatabase::decode(Decoder& decoder)
-
-{
+void OptionDatabase::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_OPTIONSLIST);
 
     while (decoder.peekElement() != 0)
@@ -10316,9 +10053,7 @@ void OptionDatabase::decode(Decoder& decoder)
 ///
 /// The second parameter, if present, indicates a specific function to modify. Otherwise,
 /// the default prototype model is modified.
-string OptionExtraPop::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionExtraPop::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     int4 expop = -300;
     string res;
     if (p1 == "unknown")
@@ -10353,9 +10088,7 @@ string OptionExtraPop::apply(Architecture* glb, const string& p1, const string& 
 ///
 /// Setting this to "on", causes the decompiler to treat read-only memory locations as
 /// constants that can be propagated.
-string OptionReadOnly::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionReadOnly::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     if (p1.size() == 0)
         throw ParseError("Read-only option must be set \"on\" or \"off\"");
     glb->readonlypropagate = onOrOff(p1);
@@ -10368,9 +10101,7 @@ string OptionReadOnly::apply(Architecture* glb, const string& p1, const string& 
 /// \brief Set the default prototype model for analyzing unknown functions
 ///
 /// The first parameter must give the name of a registered prototype model.
-string OptionDefaultPrototype::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionDefaultPrototype::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     ProtoModel* model = glb->getModel(p1);
     if (model == (ProtoModel*)0)
         throw LowlevelError("Unknown prototype model :" + p1);
@@ -10383,9 +10114,7 @@ string OptionDefaultPrototype::apply(Architecture* glb, const string& p1, const 
 ///
 /// Setting the first parameter to "on" causes the decompiler to check if unknown
 /// constants look like a reference to a known symbol's location.
-string OptionInferConstPtr::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionInferConstPtr::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool val = onOrOff(p1);
 
     string res;
@@ -10408,9 +10137,7 @@ string OptionInferConstPtr::apply(Architecture* glb, const string& p1, const str
 ///    - loop condition
 ///    - loop variable incrementer
 ///
-string OptionForLoops::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionForLoops::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     glb->analyze_for_loops = onOrOff(p1);
 
     string res = "Recovery of for-loops is " + p1;
@@ -10422,9 +10149,7 @@ string OptionForLoops::apply(Architecture* glb, const string& p1, const string& 
 ///
 /// The first parameter gives the symbol name of a function. The second parameter is
 /// true" to set the \e inline property, "false" to clear.
-string OptionInline::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionInline::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     Funcdata* infd = glb->symboltab->getGlobalScope()->queryFunction(p1);
     if (infd == (Funcdata*)0)
         throw RecovError("Unknown function name: " + p1);
@@ -10448,9 +10173,7 @@ string OptionInline::apply(Architecture* glb, const string& p1, const string& p2
 ///
 /// The first parameter is the symbol name of the function. The second parameter
 /// is "true" to enable the \e noreturn property, "false" to disable.
-string OptionNoReturn::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionNoReturn::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     Funcdata* infd = glb->symboltab->getGlobalScope()->queryFunction(p1);
     if (infd == (Funcdata*)0)
         throw RecovError("Unknown function name: " + p1);
@@ -10474,9 +10197,7 @@ string OptionNoReturn::apply(Architecture* glb, const string& p1, const string& 
 ///
 /// The first parameter gives the name of the Action or RuleAction.  The second parameter
 /// is "on" to turn on warnings, "off" to turn them off.
-string OptionWarning::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionWarning::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     if (p1.size() == 0)
         throw ParseError("No action/rule specified");
     bool val;
@@ -10494,9 +10215,7 @@ string OptionWarning::apply(Architecture* glb, const string& p1, const string& p
 
 /// \class OptionNullPrinting
 /// \brief Toggle whether null pointers should be printed as the string "NULL"
-string OptionNullPrinting::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionNullPrinting::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool val = onOrOff(p1);
     if (glb->print->getName() != "c-language")
         return "Only c-language accepts the null printing option";
@@ -10509,9 +10228,7 @@ string OptionNullPrinting::apply(Architecture* glb, const string& p1, const stri
 
 /// \class OptionInPlaceOps
 /// \brief Toggle whether \e in-place operators (+=, *=, &=, etc.) are emitted by the decompiler
-string OptionInPlaceOps::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionInPlaceOps::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool val = onOrOff(p1);
     if (glb->print->getName() != "c-language")
         return "Can only set inplace operators for C language";
@@ -10524,9 +10241,7 @@ string OptionInPlaceOps::apply(Architecture* glb, const string& p1, const string
 
 /// \class OptionConventionPrinting
 /// \brief Toggle whether the \e calling \e convention is printed when emitting function prototypes
-string OptionConventionPrinting::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionConventionPrinting::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool val = onOrOff(p1);
     if (glb->print->getName() != "c-language")
         return "Can only set convention printing for C language";
@@ -10539,9 +10254,7 @@ string OptionConventionPrinting::apply(Architecture* glb, const string& p1, cons
 
 /// \class OptionNoCastPrinting
 /// \brief Toggle whether \e cast syntax is emitted by the decompiler or stripped
-string OptionNoCastPrinting::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionNoCastPrinting::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool val = onOrOff(p1);
     PrintC* lng = dynamic_cast<PrintC*>(glb->print);
     if (lng == (PrintC*)0)
@@ -10554,9 +10267,7 @@ string OptionNoCastPrinting::apply(Architecture* glb, const string& p1, const st
 
 /// \class OptionHideExtensions
 /// \brief Toggle whether implied extensions (ZEXT or SEXT) are printed
-string OptionHideExtensions::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionHideExtensions::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool val = onOrOff(p1);
     PrintC* lng = dynamic_cast<PrintC*>(glb->print);
     if (lng == (PrintC*)0)
@@ -10572,9 +10283,7 @@ string OptionHideExtensions::apply(Architecture* glb, const string& p1, const st
 ///
 /// The first parameter is an integer value passed to the pretty printer as the maximum
 /// number of characters to emit in a single line before wrapping.
-string OptionMaxLineWidth::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionMaxLineWidth::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     istringstream s(p1);
     s.unsetf(ios::dec | ios::hex | ios::oct);
     int4 val = -1;
@@ -10589,9 +10298,7 @@ string OptionMaxLineWidth::apply(Architecture* glb, const string& p1, const stri
 /// \brief Set the number of characters to indent per nested scope.
 ///
 /// The first parameter is the integer value specifying how many characters to indent.
-string OptionIndentIncrement::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionIndentIncrement::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     istringstream s(p1);
     s.unsetf(ios::dec | ios::hex | ios::oct);
     int4 val = -1;
@@ -10607,9 +10314,7 @@ string OptionIndentIncrement::apply(Architecture* glb, const string& p1, const s
 ///
 /// The first parameter gives the integer value.  Comment lines are indented this much independent
 /// of the associated code's nesting depth.
-string OptionCommentIndent::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionCommentIndent::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     istringstream s(p1);
     s.unsetf(ios::dec | ios::hex | ios::oct);
     int4 val = -1;
@@ -10624,9 +10329,7 @@ string OptionCommentIndent::apply(Architecture* glb, const string& p1, const str
 /// \brief Set the style of comment emitted by the decompiler
 ///
 /// The first parameter is either "c", "cplusplus", a string starting with "/*", or a string starting with "//"
-string OptionCommentStyle::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionCommentStyle::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     glb->print->setCommentStyle(p1);
     return "Comment style set to " + p1;
 }
@@ -10636,9 +10339,7 @@ string OptionCommentStyle::apply(Architecture* glb, const string& p1, const stri
 ///
 /// The first parameter specifies the comment type: "header" and "warningheader"
 /// The second parameter is the toggle value "on" or "off".
-string OptionCommentHeader::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionCommentHeader::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool toggle = onOrOff(p2);
     uint4 flags = glb->print->getHeaderComment();
     uint4 val = Comment::encodeCommentType(p1);
@@ -10657,9 +10358,7 @@ string OptionCommentHeader::apply(Architecture* glb, const string& p1, const str
 ///
 /// The first parameter specifies the comment type: "warning", "user1", "user2", etc.
 /// The second parameter is the toggle value "on" or "off".
-string OptionCommentInstruction::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionCommentInstruction::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool toggle = onOrOff(p2);
     uint4 flags = glb->print->getInstructionComment();
     uint4 val = Comment::encodeCommentType(p1);
@@ -10677,9 +10376,7 @@ string OptionCommentInstruction::apply(Architecture* glb, const string& p1, cons
 /// \brief Set the formatting strategy used by the decompiler to emit integers
 ///
 /// The first parameter is the strategy name: "hex", "dec", or "best"
-string OptionIntegerFormat::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionIntegerFormat::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     glb->print->setIntegerFormat(p1);
     return "Integer format set to " + p1;
 }
@@ -10697,9 +10394,7 @@ string OptionIntegerFormat::apply(Architecture* glb, const string& p1, const str
 ///   - \b ifelse   - For if/else blocks
 ///   - \b loop     - For do/while/for loop blocks
 ///   - \b switch   - For a switch block
-string OptionBraceFormat::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionBraceFormat::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     PrintC* lng = dynamic_cast<PrintC*>(glb->print);
     if (lng == (PrintC*)0)
         return "Can only set brace formatting for C language";
@@ -10732,9 +10427,7 @@ string OptionBraceFormat::apply(Architecture* glb, const string& p1, const strin
 /// is given, it specifies the name of a new root Action, which  is created by copying the
 /// Action specified with the first parameter.  In this case, the current root Action is
 /// set to the new copy, which can then by modified
-string OptionSetAction::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionSetAction::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     if (p1.size() == 0)
         throw ParseError("Must specify preexisting action");
 
@@ -10755,9 +10448,7 @@ string OptionSetAction::apply(Architecture* glb, const string& p1, const string&
 ///
 /// If three parameters are given, the first indicates the root Action (which will be set as current)
 /// to modify. The second and third parameters give the name of the sub-group and the toggle value.
-string OptionCurrentAction::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionCurrentAction::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     if ((p1.size() == 0) || (p2.size() == 0))
         throw ParseError("Must specify subaction, on/off");
     bool val;
@@ -10781,9 +10472,7 @@ string OptionCurrentAction::apply(Architecture* glb, const string& p1, const str
 /// \brief Toggle whether the disassembly engine is allowed to modify context
 ///
 /// If the first parameter is "on", disassembly can make changes to context
-string OptionAllowContextSet::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionAllowContextSet::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool val = onOrOff(p1);
 
     string prop = val ? "on" : "off";
@@ -10798,9 +10487,7 @@ string OptionAllowContextSet::apply(Architecture* glb, const string& p1, const s
 ///
 /// If the first parameter is "on", unimplemented instructions are ignored, otherwise
 /// they are treated as an artificial \e halt in the control flow.
-string OptionIgnoreUnimplemented::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionIgnoreUnimplemented::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool val = onOrOff(p1);
 
     string res;
@@ -10820,9 +10507,7 @@ string OptionIgnoreUnimplemented::apply(Architecture* glb, const string& p1, con
 ///
 /// If the first parameter is "on", decompilation of functions with unimplemented instructions
 /// will terminate with a fatal error message. Otherwise, warning comments will be generated.
-string OptionErrorUnimplemented::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionErrorUnimplemented::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool val = onOrOff(p1);
 
     string res;
@@ -10842,9 +10527,7 @@ string OptionErrorUnimplemented::apply(Architecture* glb, const string& p1, cons
 ///
 /// If the first parameter is "on", interpreting the same code bytes at two or more different
 /// \e cuts, during disassembly, is considered a fatal error.
-string OptionErrorReinterpreted::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionErrorReinterpreted::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool val = onOrOff(p1);
 
     string res;
@@ -10865,9 +10548,7 @@ string OptionErrorReinterpreted::apply(Architecture* glb, const string& p1, cons
 /// the threshold, then decompilation will halt for that function with a fatal error. Otherwise,
 /// artificial halts are generated to prevent control-flow into further instructions.
 string OptionErrorTooManyInstructions::apply(Architecture* glb, const string& p1, const string& p2,
-                                             const string& p3) const
-
-{
+                                             const string& p3) const {
     bool val = onOrOff(p1);
 
     string res;
@@ -10888,9 +10569,7 @@ string OptionErrorTooManyInstructions::apply(Architecture* glb, const string& p1
 ///
 /// If the first parameter is "on" then any BadDataError encountered while following flow will cause a fatal error.
 /// Otherwise, artificial halts are generated at addresses causing the BadDataError, allowing analysis to continue.
-string OptionBadDataCount::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionBadDataCount::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     uint4 newMax;
     string res;
     if (p1.size() == 0) {
@@ -10916,9 +10595,7 @@ string OptionBadDataCount::apply(Architecture* glb, const string& p1, const stri
 /// to refer to the format \e default model for the architecture. The specified model is used to
 /// evaluate parameters of the function actively being decompiled, which may be distinct from the
 /// model used to evaluate sub-functions.
-string OptionProtoEval::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionProtoEval::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     ProtoModel* model = (ProtoModel*)0;
 
     if (p1.size() == 0)
@@ -10940,9 +10617,7 @@ string OptionProtoEval::apply(Architecture* glb, const string& p1, const string&
 /// \brief Set the current language emitted by the decompiler
 ///
 /// The first specifies the name of the language to emit: "c-language", "java-language", etc.
-string OptionSetLanguage::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionSetLanguage::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     string res;
 
     glb->setPrintLanguage(p1);
@@ -10957,9 +10632,7 @@ string OptionSetLanguage::apply(Architecture* glb, const string& p1, const strin
 /// sanity check that the recovered number of entries for a jump table is reasonable and
 /// also acts as a resource limit on the number of destination addresses that analysis will attempt
 /// to follow from a single indirect jump.
-string OptionJumpTableMax::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionJumpTableMax::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     istringstream s(p1);
     s.unsetf(ios::dec | ios::hex | ios::oct);
     uint4 val = 0;
@@ -10975,9 +10648,7 @@ string OptionJumpTableMax::apply(Architecture* glb, const string& p1, const stri
 ///
 /// If the first parameter is "on", the decompiler will record the memory locations with constant values
 /// that were accessed as part of the jump-table so that they can be formally labeled.
-string OptionJumpLoad::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionJumpLoad::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool val = onOrOff(p1);
 
     string res;
@@ -10996,9 +10667,7 @@ string OptionJumpLoad::apply(Architecture* glb, const string& p1, const string& 
 ///
 /// The first parameter must be a name \e path describing the unique Rule instance
 /// to be toggled.  The second parameter is "on" to \e enable the Rule, "off" to \e disable.
-string OptionToggleRule::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionToggleRule::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     if (p1.size() == 0)
         throw ParseError("Must specify rule path");
     if (p2.size() == 0)
@@ -11035,9 +10704,7 @@ string OptionToggleRule::apply(Architecture* glb, const string& p1, const string
 ///   - struct - only structure data-types will block an alias
 ///   - array - array data-types (and structure data-types) will block an alias
 ///   - all - all locked data-types will block an alias
-string OptionAliasBlock::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionAliasBlock::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     if (p1.size() == 0)
         throw ParseError("Must specify alias block level");
     int4 oldVal = glb->alias_block_level;
@@ -11060,9 +10727,7 @@ string OptionAliasBlock::apply(Architecture* glb, const string& p1, const string
 /// \brief Maximum number of instructions that can be processed in a single function
 ///
 /// The first parameter is an integer specifying the maximum.
-string OptionMaxInstruction::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionMaxInstruction::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     if (p1.size() == 0)
         throw ParseError("Must specify number of instructions");
 
@@ -11080,9 +10745,7 @@ string OptionMaxInstruction::apply(Architecture* glb, const string& p1, const st
 /// \brief How should namespace tokens be displayed
 ///
 /// The first parameter gives the strategy identifier, mapping to PrintLanguage::namespace_strategy.
-string OptionNamespaceStrategy::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionNamespaceStrategy::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     PrintLanguage::namespace_strategy strategy;
     if (p1 == "minimal")
         strategy = PrintLanguage::MINIMAL_NAMESPACES;
@@ -11104,9 +10767,7 @@ string OptionNamespaceStrategy::apply(Architecture* glb, const string& p1, const
 ///
 /// \param val is the option string
 /// \return the corresponding configuration bit
-uint4 OptionSplitDatatypes::getOptionBit(const string& val)
-
-{
+uint4 OptionSplitDatatypes::getOptionBit(const string& val) {
     if (val.size() == 0)
         return 0;
     if (val == "struct")
@@ -11125,9 +10786,7 @@ uint4 OptionSplitDatatypes::getOptionBit(const string& val)
 ///   - "struct"  = Divide structure data-types into separate field assignments
 ///   - "array"   = Divide array data-types into separate element assignments
 ///   - "pointer" = Divide assignments, via LOAD/STORE, through pointers
-string OptionSplitDatatypes::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionSplitDatatypes::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     uint4 oldConfig = glb->split_datatype_config;
     glb->split_datatype_config = getOptionBit(p1);
     glb->split_datatype_config |= getOptionBit(p2);
@@ -11155,9 +10814,7 @@ string OptionSplitDatatypes::apply(Architecture* glb, const string& p1, const st
 ///   - "none"  = No operations are replaced
 ///   - "compare" = Replace NaN operations associated with floating-poing comparisons
 ///   - "all" = Replace all NaN operations
-string OptionNanIgnore::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const
-
-{
+string OptionNanIgnore::apply(Architecture* glb, const string& p1, const string& p2, const string& p3) const {
     bool oldIgnoreAll = glb->nan_ignore_all;
     bool oldIgnoreCompare = glb->nan_ignore_compare;
 
@@ -11229,9 +10886,7 @@ ElementId ELEM_SIZE_PCODE = ElementId("size_pcode", 101);
 /// \param decoder is the stream decoder
 /// \param name is used to pass back the parameter name
 /// \param size is used to pass back the parameter size
-void InjectPayload::decodeParameter(Decoder& decoder, string& name, uint4& size)
-
-{
+void InjectPayload::decodeParameter(Decoder& decoder, string& name, uint4& size) {
     name = "";
     size = 0;
     uint4 elemId = decoder.openElement();
@@ -11251,9 +10906,7 @@ void InjectPayload::decodeParameter(Decoder& decoder, string& name, uint4& size)
 }
 
 /// Input and output parameters are assigned a unique index
-void InjectPayload::orderParameters(void)
-
-{
+void InjectPayload::orderParameters(void) {
     int4 id = 0;
     for (int4 i = 0; i < inputlist.size(); ++i) {
         inputlist[i].index = id;
@@ -11267,9 +10920,7 @@ void InjectPayload::orderParameters(void)
 
 /// The \<pcode> element must be current and already opened.
 /// \param decoder is the stream decoder
-void InjectPayload::decodePayloadAttributes(Decoder& decoder)
-
-{
+void InjectPayload::decodePayloadAttributes(Decoder& decoder) {
     paramshift = 0;
     dynamic = false;
     for (;;) {
@@ -11295,9 +10946,7 @@ void InjectPayload::decodePayloadAttributes(Decoder& decoder)
 /// Elements are processed until the first child that isn't an \<input> or \<output> tag
 /// is encountered. The \<pcode> element must be current and already opened.
 /// \param decoder is the stream decoder
-void InjectPayload::decodePayloadParams(Decoder& decoder)
-
-{
+void InjectPayload::decodePayloadParams(Decoder& decoder) {
     for (;;) {
         uint4 subId = decoder.peekElement();
         if (subId == ELEM_INPUT) {
@@ -11327,9 +10976,7 @@ ExecutablePcode::ExecutablePcode(Architecture* g, const string& src, const strin
     built = false;
 }
 
-void ExecutablePcode::build(void)
-
-{
+void ExecutablePcode::build(void) {
     if (built)
         return;
     InjectContext& icontext(glb->pcodeinjectlib->getCachedContext());
@@ -11374,9 +11021,7 @@ void ExecutablePcode::build(void)
 /// value of this parameter is read from the emulator state and returned.
 /// \param input is the ordered list of input values to feed to \b this script
 /// \return the value of the output parameter after script execution
-uintb ExecutablePcode::evaluate(const vector<uintb>& input)
-
-{
+uintb ExecutablePcode::evaluate(const vector<uintb>& input) {
     build(); // Build the PcodeOpRaws (if we haven't before)
     emulator.resetMemory();
     if (input.size() != inputList.size())
@@ -11390,9 +11035,7 @@ uintb ExecutablePcode::evaluate(const vector<uintb>& input)
     return emulator.getTempValue(outputList[0]);
 }
 
-PcodeInjectLibrary::~PcodeInjectLibrary(void)
-
-{
+PcodeInjectLibrary::~PcodeInjectLibrary(void) {
     vector<InjectPayload*>::iterator iter;
     for (iter = injection.begin(); iter != injection.end(); ++iter)
         delete *iter;
@@ -11402,9 +11045,7 @@ PcodeInjectLibrary::~PcodeInjectLibrary(void)
 ///
 /// \param fixupName is the formal name of the call-fixup
 /// \param injectid is the integer id
-void PcodeInjectLibrary::registerCallFixup(const string& fixupName, int4 injectid /* , vector<string> targets */)
-
-{
+void PcodeInjectLibrary::registerCallFixup(const string& fixupName, int4 injectid /* , vector<string> targets */) {
     pair<map<string, int4>::iterator, bool> check;
     check = callFixupMap.insert(pair<string, int4>(fixupName, injectid));
     if (!check.second) // This symbol is already mapped
@@ -11418,9 +11059,7 @@ void PcodeInjectLibrary::registerCallFixup(const string& fixupName, int4 injecti
 ///
 /// \param fixupName is the formal name of the callother-fixup
 /// \param injectid is the integer id
-void PcodeInjectLibrary::registerCallOtherFixup(const string& fixupName, int4 injectid)
-
-{
+void PcodeInjectLibrary::registerCallOtherFixup(const string& fixupName, int4 injectid) {
     pair<map<string, int4>::iterator, bool> check;
     check = callOtherFixupMap.insert(pair<string, int4>(fixupName, injectid));
     if (!check.second) // This symbol is already mapped
@@ -11434,9 +11073,7 @@ void PcodeInjectLibrary::registerCallOtherFixup(const string& fixupName, int4 in
 ///
 /// \param fixupName is the formal name of the call mechanism
 /// \param injectid is the integer id
-void PcodeInjectLibrary::registerCallMechanism(const string& fixupName, int4 injectid)
-
-{
+void PcodeInjectLibrary::registerCallMechanism(const string& fixupName, int4 injectid) {
     pair<map<string, int4>::iterator, bool> check;
     check = callMechFixupMap.insert(pair<string, int4>(fixupName, injectid));
     if (!check.second) // This symbol is already mapped
@@ -11450,9 +11087,7 @@ void PcodeInjectLibrary::registerCallMechanism(const string& fixupName, int4 inj
 ///
 /// \param scriptName is the formal name of the p-code script
 /// \param injectid is the integer id
-void PcodeInjectLibrary::registerExeScript(const string& scriptName, int4 injectid)
-
-{
+void PcodeInjectLibrary::registerExeScript(const string& scriptName, int4 injectid) {
     pair<map<string, int4>::iterator, bool> check;
     check = scriptMap.insert(pair<string, int4>(scriptName, injectid));
     if (!check.second) // This symbol is already mapped
@@ -11467,9 +11102,7 @@ void PcodeInjectLibrary::registerExeScript(const string& scriptName, int4 inject
 /// \param type is the payload type
 /// \param nm is the formal name of the payload
 /// \return the payload id or -1 if there is no matching payload
-int4 PcodeInjectLibrary::getPayloadId(int4 type, const string& nm) const
-
-{
+int4 PcodeInjectLibrary::getPayloadId(int4 type, const string& nm) const {
     map<string, int4>::const_iterator iter;
     if (type == InjectPayload::CALLFIXUP_TYPE) {
         iter = callFixupMap.find(nm);
@@ -11493,9 +11126,7 @@ int4 PcodeInjectLibrary::getPayloadId(int4 type, const string& nm) const
 
 /// \param injectid is an integer id of a call-fixup payload
 /// \return the name of the payload or the empty string
-string PcodeInjectLibrary::getCallFixupName(int4 injectid) const
-
-{
+string PcodeInjectLibrary::getCallFixupName(int4 injectid) const {
     if ((injectid < 0) || (injectid >= callFixupNames.size()))
         return "";
     return callFixupNames[injectid];
@@ -11503,9 +11134,7 @@ string PcodeInjectLibrary::getCallFixupName(int4 injectid) const
 
 /// \param injectid is an integer id of a callother-fixup payload
 /// \return the name of the payload or the empty string
-string PcodeInjectLibrary::getCallOtherTarget(int4 injectid) const
-
-{
+string PcodeInjectLibrary::getCallOtherTarget(int4 injectid) const {
     if ((injectid < 0) || (injectid >= callOtherTarget.size()))
         return "";
     return callOtherTarget[injectid];
@@ -11513,9 +11142,7 @@ string PcodeInjectLibrary::getCallOtherTarget(int4 injectid) const
 
 /// \param injectid is an integer id of a call mechanism payload
 /// \return the name of the payload or the empty string
-string PcodeInjectLibrary::getCallMechanismName(int4 injectid) const
-
-{
+string PcodeInjectLibrary::getCallMechanismName(int4 injectid) const {
     if ((injectid < 0) || (injectid >= callMechTarget.size()))
         return "";
     return callMechTarget[injectid];
@@ -11531,9 +11158,7 @@ string PcodeInjectLibrary::getCallMechanismName(int4 injectid) const
 /// \param tp is the type of the payload (CALLFIXUP_TYPE, EXECUTABLEPCODE_TYPE, etc.)
 /// \param decoder is the stream decoder
 /// \return the id of the newly registered payload
-int4 PcodeInjectLibrary::decodeInject(const string& src, const string& nm, int4 tp, Decoder& decoder)
-
-{
+int4 PcodeInjectLibrary::decodeInject(const string& src, const string& nm, int4 tp, Decoder& decoder) {
     int4 injectid = allocateInject(src, nm, tp);
     getPayload(injectid)->decode(decoder);
     registerInject(injectid);
@@ -11562,9 +11187,7 @@ int4 PcodeInjectLibrary::decodeInject(const string& src, const string& nm, int4 
 
 ElementId ELEM_PREFERSPLIT = ElementId("prefersplit", 225);
 
-bool PreferSplitRecord::operator<(const PreferSplitRecord& op2) const
-
-{
+bool PreferSplitRecord::operator<(const PreferSplitRecord& op2) const {
     if (storage.space != op2.storage.space)
         return (storage.space->getIndex() < op2.storage.space->getIndex());
     if (storage.size != op2.storage.size)
@@ -11701,9 +11324,7 @@ bool PreferSplitManager::testZext(SplitInstance* inst, PcodeOp* op)
     return true;
 }
 
-void PreferSplitManager::splitZext(SplitInstance* inst, PcodeOp* op)
-
-{
+void PreferSplitManager::splitZext(SplitInstance* inst, PcodeOp* op) {
     SplitInstance ininst(op->getIn(0), inst->splitoffset);
     int4 losize, hisize;
     bool bigendian = inst->vn->getSpace()->isBigEndian();
@@ -11742,9 +11363,7 @@ bool PreferSplitManager::testPiece(SplitInstance* inst, PcodeOp* op)
     return true;
 }
 
-void PreferSplitManager::splitPiece(SplitInstance* inst, PcodeOp* op)
-
-{
+void PreferSplitManager::splitPiece(SplitInstance* inst, PcodeOp* op) {
     Varnode* loin = op->getIn(1);
     Varnode* hiin = op->getIn(0);
     bool bigendian = inst->vn->getSpace()->isBigEndian();
@@ -11804,9 +11423,7 @@ void PreferSplitManager::splitSubpiece(SplitInstance* inst, PcodeOp* op)
     data->opSetInput(op, invn, 0);
 }
 
-bool PreferSplitManager::testLoad(SplitInstance* inst, PcodeOp* op)
-
-{
+bool PreferSplitManager::testLoad(SplitInstance* inst, PcodeOp* op) {
     return true;
 }
 
@@ -11854,9 +11471,7 @@ void PreferSplitManager::splitLoad(SplitInstance* inst, PcodeOp* op)
     }
 }
 
-bool PreferSplitManager::testStore(SplitInstance* inst, PcodeOp* op)
-
-{
+bool PreferSplitManager::testStore(SplitInstance* inst, PcodeOp* op) {
     return true;
 }
 
@@ -11968,9 +11583,7 @@ bool PreferSplitManager::splitVarnode(SplitInstance* inst)
     return true;
 }
 
-void PreferSplitManager::splitRecord(const PreferSplitRecord& rec)
-
-{
+void PreferSplitManager::splitRecord(const PreferSplitRecord& rec) {
     Address addr = rec.storage.getAddr();
     VarnodeLocSet::const_iterator iter, enditer;
 
@@ -11989,9 +11602,7 @@ void PreferSplitManager::splitRecord(const PreferSplitRecord& rec)
     }
 }
 
-bool PreferSplitManager::testTemporary(SplitInstance* inst)
-
-{
+bool PreferSplitManager::testTemporary(SplitInstance* inst) {
     PcodeOp* op = inst->vn->getDef();
     switch (op->code()) {
         case CPUI_PIECE:
@@ -12031,9 +11642,7 @@ bool PreferSplitManager::testTemporary(SplitInstance* inst)
     return true;
 }
 
-void PreferSplitManager::splitTemporary(SplitInstance* inst)
-
-{
+void PreferSplitManager::splitTemporary(SplitInstance* inst) {
     Varnode* vn = inst->vn;
     PcodeOp* op = vn->getDef();
     switch (op->code()) {
@@ -12067,9 +11676,7 @@ void PreferSplitManager::splitTemporary(SplitInstance* inst)
     data->opDestroy(op);
 }
 
-void PreferSplitManager::init(Funcdata* fd, const vector<PreferSplitRecord>* rec)
-
-{
+void PreferSplitManager::init(Funcdata* fd, const vector<PreferSplitRecord>* rec) {
     data = fd;
     records = rec;
 }
@@ -12090,22 +11697,16 @@ const PreferSplitRecord* PreferSplitManager::findRecord(Varnode* vn) const
     return &(*iter);
 }
 
-void PreferSplitManager::initialize(vector<PreferSplitRecord>& records)
-
-{
+void PreferSplitManager::initialize(vector<PreferSplitRecord>& records) {
     sort(records.begin(), records.end());
 }
 
-void PreferSplitManager::split(void)
-
-{
+void PreferSplitManager::split(void) {
     for (int4 i = 0; i < records->size(); ++i)
         splitRecord((*records)[i]);
 }
 
-void PreferSplitManager::splitAdditional(void)
-
-{
+void PreferSplitManager::splitAdditional(void) {
     vector<PcodeOp*> defops;
     for (int4 i = 0; i < tempsplits.size(); ++i) {
         PcodeOp* op = tempsplits[i]; // Look at everything connected to COPYs in -tempsplits-
@@ -12194,9 +11795,7 @@ void PreferSplitManager::splitAdditional(void)
 AttributeId ATTRIB_VECTOR_LANE_SIZES = AttributeId("vector_lane_sizes", 130);
 
 /// \param op2 is the lane description to copy from
-LaneDescription::LaneDescription(const LaneDescription& op2)
-
-{
+LaneDescription::LaneDescription(const LaneDescription& op2) {
     wholeSize = op2.wholeSize;
     laneSize = op2.laneSize;
     lanePosition = op2.lanePosition;
@@ -12205,9 +11804,7 @@ LaneDescription::LaneDescription(const LaneDescription& op2)
 /// Create lanes that are all the same size
 /// \param origSize is the size of the whole in bytes
 /// \param sz is the size of a lane in bytes
-LaneDescription::LaneDescription(int4 origSize, int4 sz)
-
-{
+LaneDescription::LaneDescription(int4 origSize, int4 sz) {
     wholeSize = origSize;
     int4 numLanes = origSize / sz;
     laneSize.resize(numLanes);
@@ -12223,9 +11820,7 @@ LaneDescription::LaneDescription(int4 origSize, int4 sz)
 /// \param origSize is the size of the whole in bytes
 /// \param lo is the size of the least significant lane in bytes
 /// \param hi is the size of the most significant lane in bytes
-LaneDescription::LaneDescription(int4 origSize, int4 lo, int4 hi)
-
-{
+LaneDescription::LaneDescription(int4 origSize, int4 lo, int4 hi) {
     wholeSize = origSize;
     laneSize.resize(2);
     lanePosition.resize(2);
@@ -12242,9 +11837,7 @@ LaneDescription::LaneDescription(int4 origSize, int4 lo, int4 hi)
 /// \param lsbOffset is the number of bytes to remove from the front of the description
 /// \param size is the number of bytes in the subrange
 /// \return \b true if \b this was successfully transformed to the subrange
-bool LaneDescription::subset(int4 lsbOffset, int4 size)
-
-{
+bool LaneDescription::subset(int4 lsbOffset, int4 size) {
     if (lsbOffset == 0 && size == wholeSize)
         return true; // subrange is the whole range
     int4 firstLane = getBoundary(lsbOffset);
@@ -12272,9 +11865,7 @@ bool LaneDescription::subset(int4 lsbOffset, int4 size)
 /// not fall on a lane boundary will return -1.
 /// \param bytePos is the given byte position to test
 /// \return the index of the lane that start at the given position
-int4 LaneDescription::getBoundary(int4 bytePos) const
-
-{
+int4 LaneDescription::getBoundary(int4 bytePos) const {
     if (bytePos < 0 || bytePos > wholeSize)
         return -1;
     if (bytePos == wholeSize)
@@ -12307,9 +11898,7 @@ int4 LaneDescription::getBoundary(int4 bytePos) const
 /// \param resSkipLanes will hold the starting lane in the truncation
 /// \return \b true if the truncation is natural
 bool LaneDescription::restriction(int4 numLanes, int4 skipLanes, int4 bytePos, int4 size, int4& resNumLanes,
-                                  int4& resSkipLanes) const
-
-{
+                                  int4& resSkipLanes) const {
     resSkipLanes = getBoundary(lanePosition[skipLanes] + bytePos);
     if (resSkipLanes < 0)
         return false;
@@ -12334,9 +11923,7 @@ bool LaneDescription::restriction(int4 numLanes, int4 skipLanes, int4 bytePos, i
 /// \param resSkipLanes will hold the starting lane in the extension
 /// \return \b true if the extension is natural
 bool LaneDescription::extension(int4 numLanes, int4 skipLanes, int4 bytePos, int4 size, int4& resNumLanes,
-                                int4& resSkipLanes) const
-
-{
+                                int4& resSkipLanes) const {
     resSkipLanes = getBoundary(lanePosition[skipLanes] - bytePos);
     if (resSkipLanes < 0)
         return false;
@@ -12352,9 +11939,7 @@ bool LaneDescription::extension(int4 numLanes, int4 skipLanes, int4 bytePos, int
 /// and create the Varnode as an output. Set the \b replacement field with the
 /// new Varnode.
 /// \param fd is the function in which to create the replacement
-void TransformVar::createReplacement(Funcdata* fd)
-
-{
+void TransformVar::createReplacement(Funcdata* fd) {
     if (replacement != (Varnode*)0)
         return; // Replacement already created
     switch (type) {
@@ -12400,9 +11985,7 @@ void TransformVar::createReplacement(Funcdata* fd)
 /// Create a new PcodeOp or modify an existing one so that it matches this placeholder description.
 /// Go ahead an insert the new PcodeOp into the basic block if possible
 /// \param fd is the function in which to make the modifications
-void TransformOp::createReplacement(Funcdata* fd)
-
-{
+void TransformOp::createReplacement(Funcdata* fd) {
     if ((special & TransformOp::op_preexisting) != 0) {
         replacement = op;
         fd->opSetOpcode(op, opc);
@@ -12428,9 +12011,7 @@ void TransformOp::createReplacement(Funcdata* fd)
 
 /// \param fd is the function into which the PcodeOp will be inserted
 /// \return \b true if the op is successfully inserted or already inserted
-bool TransformOp::attemptInsertion(Funcdata* fd)
-
-{
+bool TransformOp::attemptInsertion(Funcdata* fd) {
     if (follow != (TransformOp*)0) {
         if (follow->follow == (TransformOp*)0) { // Check if the follow is inserted
             if (opc == CPUI_MULTIEQUAL)
@@ -12447,9 +12028,7 @@ bool TransformOp::attemptInsertion(Funcdata* fd)
 
 /// Prepare to build the transformed INDIRECT PcodeOp based on settings from the given INDIRECT.
 /// \param indOp is the given INDIRECT
-void TransformOp::inheritIndirect(PcodeOp* indOp)
-
-{
+void TransformOp::inheritIndirect(PcodeOp* indOp) {
     if (indOp->isIndirectCreation()) {
         if (indOp->getIn(0)->isIndirectZero())
             special |= TransformOp::indirect_creation;
@@ -12458,9 +12037,7 @@ void TransformOp::inheritIndirect(PcodeOp* indOp)
     }
 }
 
-void LanedRegister::LanedIterator::normalize(void)
-
-{
+void LanedRegister::LanedIterator::normalize(void) {
     uint4 flag = 1;
     flag <<= size;
     while (flag <= mask) {
@@ -12475,9 +12052,7 @@ void LanedRegister::LanedIterator::normalize(void)
 /// Collect specific lane sizes in this object.
 /// \param registerSize is the size of the laned register in bytes
 /// \param laneSizes is a comma separated list of sizes
-void LanedRegister::parseSizes(int4 registerSize, string laneSizes)
-
-{
+void LanedRegister::parseSizes(int4 registerSize, string laneSizes) {
     wholeSize = registerSize;
     sizeBitMask = 0;
     string::size_type pos = 0;
@@ -12503,9 +12078,7 @@ void LanedRegister::parseSizes(int4 registerSize, string laneSizes)
     }
 }
 
-TransformManager::~TransformManager(void)
-
-{
+TransformManager::~TransformManager(void) {
     map<int4, TransformVar*>::iterator iter;
     for (iter = pieceMap.begin(); iter != pieceMap.end(); ++iter) {
         delete[] (*iter).second;
@@ -12522,9 +12095,7 @@ TransformManager::~TransformManager(void)
 /// \param bitSize is the logical size of the Varnode piece being constructed
 /// \param lsbOffset is the least significant bit position of the logical value within the given Varnode
 /// \return \b true if overlapping storage should be used in construction
-bool TransformManager::preserveAddress(Varnode* vn, int4 bitSize, int4 lsbOffset) const
-
-{
+bool TransformManager::preserveAddress(Varnode* vn, int4 bitSize, int4 lsbOffset) const {
     if ((lsbOffset & 7) != 0)
         return false; // Logical value not aligned
     if (vn->getSpace()->getType() == IPTR_INTERNAL)
@@ -12532,9 +12103,7 @@ bool TransformManager::preserveAddress(Varnode* vn, int4 bitSize, int4 lsbOffset
     return true;
 }
 
-void TransformManager::clearVarnodeMarks(void)
-
-{
+void TransformManager::clearVarnodeMarks(void) {
     map<int4, TransformVar*>::const_iterator iter;
     for (iter = pieceMap.begin(); iter != pieceMap.end(); ++iter) {
         Varnode* vn = (*iter).second->vn;
@@ -12546,9 +12115,7 @@ void TransformManager::clearVarnodeMarks(void)
 
 /// \param vn is the preexisting Varnode to create a placeholder for
 /// \return the new placeholder node
-TransformVar* TransformManager::newPreexistingVarnode(Varnode* vn)
-
-{
+TransformVar* TransformManager::newPreexistingVarnode(Varnode* vn) {
     TransformVar* res = new TransformVar[1];
     pieceMap[vn->getCreateIndex()] = res; // Enter preexisting Varnode into map, so we don't make another placeholder
 
@@ -12560,9 +12127,7 @@ TransformVar* TransformManager::newPreexistingVarnode(Varnode* vn)
 
 /// \param size is the size in bytes of the new unique Varnode
 /// \return the new placeholder node
-TransformVar* TransformManager::newUnique(int4 size)
-
-{
+TransformVar* TransformManager::newUnique(int4 size) {
     newVarnodes.emplace_back();
     TransformVar* res = &newVarnodes.back();
     res->initialize(TransformVar::normal_temp, (Varnode*)0, size * 8, size, 0);
@@ -12575,9 +12140,7 @@ TransformVar* TransformManager::newUnique(int4 size)
 /// \param lsbOffset is the number of bits to strip off of the existing value
 /// \param val is the value of the constant
 /// \return the new placeholder node
-TransformVar* TransformManager::newConstant(int4 size, int4 lsbOffset, uintb val)
-
-{
+TransformVar* TransformManager::newConstant(int4 size, int4 lsbOffset, uintb val) {
     newVarnodes.emplace_back();
     TransformVar* res = &newVarnodes.back();
     res->initialize(TransformVar::constant, (Varnode*)0, size * 8, size, (val >> lsbOffset) & calc_mask(size));
@@ -12587,9 +12150,7 @@ TransformVar* TransformManager::newConstant(int4 size, int4 lsbOffset, uintb val
 /// Used for creating INDIRECT placeholders.
 /// \param vn is the original iop parameter to the INDIRECT
 /// \return the new placeholder node
-TransformVar* TransformManager::newIop(Varnode* vn)
-
-{
+TransformVar* TransformManager::newIop(Varnode* vn) {
     newVarnodes.emplace_back();
     TransformVar* res = &newVarnodes.back();
     res->initialize(TransformVar::constant_iop, (Varnode*)0, vn->getSize() * 8, vn->getSize(), vn->getOffset());
@@ -12602,9 +12163,7 @@ TransformVar* TransformManager::newIop(Varnode* vn)
 /// \param bitSize is the size of the logical value in bits
 /// \param lsbOffset is the number of least significant bits of the Varnode dropped from the value
 /// \return the placeholder variable
-TransformVar* TransformManager::newPiece(Varnode* vn, int4 bitSize, int4 lsbOffset)
-
-{
+TransformVar* TransformManager::newPiece(Varnode* vn, int4 bitSize, int4 lsbOffset) {
     TransformVar* res = new TransformVar[1];
     pieceMap[vn->getCreateIndex()] = res;
     int4 byteSize = (bitSize + 7) / 8;
@@ -12621,9 +12180,7 @@ TransformVar* TransformManager::newPiece(Varnode* vn, int4 bitSize, int4 lsbOffs
 /// \param vn is the big Varnode to split
 /// \param description shows how the big Varnode will be split
 /// \return an array of the new TransformVar placeholders from least to most significant
-TransformVar* TransformManager::newSplit(Varnode* vn, const LaneDescription& description)
-
-{
+TransformVar* TransformManager::newSplit(Varnode* vn, const LaneDescription& description) {
     int4 num = description.getNumLanes();
     TransformVar* res = new TransformVar[num];
     pieceMap[vn->getCreateIndex()] = res;
@@ -12656,9 +12213,8 @@ TransformVar* TransformManager::newSplit(Varnode* vn, const LaneDescription& des
 /// \param numLanes is the number of lanes in the subset
 /// \param startLane is the starting (least significant) lane in the subset
 /// \return an array of the new TransformVar placeholders from least to most significant
-TransformVar* TransformManager::newSplit(Varnode* vn, const LaneDescription& description, int4 numLanes, int4 startLane)
-
-{
+TransformVar* TransformManager::newSplit(Varnode* vn, const LaneDescription& description, int4 numLanes,
+                                         int4 startLane) {
     TransformVar* res = new TransformVar[numLanes];
     pieceMap[vn->getCreateIndex()] = res;
     int4 baseBitPos = description.getPosition(startLane) * 8;
@@ -12689,9 +12245,7 @@ TransformVar* TransformManager::newSplit(Varnode* vn, const LaneDescription& des
 /// \param opc is the opcode of the new op
 /// \param replace is the existing op the new op will replace
 /// \return the new placeholder node
-TransformOp* TransformManager::newOpReplace(int4 numParams, OpCode opc, PcodeOp* replace)
-
-{
+TransformOp* TransformManager::newOpReplace(int4 numParams, OpCode opc, PcodeOp* replace) {
     newOps.emplace_back();
     TransformOp& rop(newOps.back());
     rop.op = replace;
@@ -12712,9 +12266,7 @@ TransformOp* TransformManager::newOpReplace(int4 numParams, OpCode opc, PcodeOp*
 /// \param opc is the opcode of the new op
 /// \param follow is the placeholder for the op that follow the new op when it is created
 /// \return the new placeholder node
-TransformOp* TransformManager::newOp(int4 numParams, OpCode opc, TransformOp* follow)
-
-{
+TransformOp* TransformManager::newOp(int4 numParams, OpCode opc, TransformOp* follow) {
     newOps.emplace_back();
     TransformOp& rop(newOps.back());
     rop.op = follow->op;
@@ -12736,9 +12288,7 @@ TransformOp* TransformManager::newOp(int4 numParams, OpCode opc, TransformOp* fo
 /// \param opc is the opcode of the transformed op
 /// \param originalOp is the preexisting PcodeOp
 /// \return the new placeholder node
-TransformOp* TransformManager::newPreexistingOp(int4 numParams, OpCode opc, PcodeOp* originalOp)
-
-{
+TransformOp* TransformManager::newPreexistingOp(int4 numParams, OpCode opc, PcodeOp* originalOp) {
     newOps.emplace_back();
     TransformOp& rop(newOps.back());
     rop.op = originalOp;
@@ -12755,9 +12305,7 @@ TransformOp* TransformManager::newPreexistingOp(int4 numParams, OpCode opc, Pcod
 /// otherwise create a new one.
 /// \param vn is the preexisting Varnode to find a placeholder for
 /// \return the placeholder node
-TransformVar* TransformManager::getPreexistingVarnode(Varnode* vn)
-
-{
+TransformVar* TransformManager::getPreexistingVarnode(Varnode* vn) {
     if (vn->isConstant())
         return newConstant(vn->getSize(), 0, vn->getOffset());
     map<int4, TransformVar*>::const_iterator iter;
@@ -12773,9 +12321,7 @@ TransformVar* TransformManager::getPreexistingVarnode(Varnode* vn)
 /// \param bitSize is the size of the logical value in bytes
 /// \param lsbOffset is the signficance offset of the logical value within the Varnode
 /// \return the found/created placeholder
-TransformVar* TransformManager::getPiece(Varnode* vn, int4 bitSize, int4 lsbOffset)
-
-{
+TransformVar* TransformManager::getPiece(Varnode* vn, int4 bitSize, int4 lsbOffset) {
     map<int4, TransformVar*>::const_iterator iter;
     iter = pieceMap.find(vn->getCreateIndex());
     if (iter != pieceMap.end()) {
@@ -12794,9 +12340,7 @@ TransformVar* TransformManager::getPiece(Varnode* vn, int4 bitSize, int4 lsbOffs
 /// \param vn is the big Varnode to split
 /// \param description shows how the big Varnode will be split
 /// \return an array of the TransformVar placeholders from least to most significant
-TransformVar* TransformManager::getSplit(Varnode* vn, const LaneDescription& description)
-
-{
+TransformVar* TransformManager::getSplit(Varnode* vn, const LaneDescription& description) {
     map<int4, TransformVar*>::const_iterator iter;
     iter = pieceMap.find(vn->getCreateIndex());
     if (iter != pieceMap.end()) {
@@ -12814,9 +12358,8 @@ TransformVar* TransformManager::getSplit(Varnode* vn, const LaneDescription& des
 /// \param numLanes is the number of lanes in the subset
 /// \param startLane is the starting (least significant) lane in the subset
 /// \return an array of the TransformVar placeholders from least to most significant
-TransformVar* TransformManager::getSplit(Varnode* vn, const LaneDescription& description, int4 numLanes, int4 startLane)
-
-{
+TransformVar* TransformManager::getSplit(Varnode* vn, const LaneDescription& description, int4 numLanes,
+                                         int4 startLane) {
     map<int4, TransformVar*>::const_iterator iter;
     iter = pieceMap.find(vn->getCreateIndex());
     if (iter != pieceMap.end()) {
@@ -12838,9 +12381,7 @@ void TransformManager::specialHandling(TransformOp& rop) {
 /// Run through the list of TransformOp placeholders and create the actual PcodeOp object.
 /// If the op has an output Varnode, create it.  Make sure all the new ops are inserted in
 /// control flow.
-void TransformManager::createOps(void)
-
-{
+void TransformManager::createOps(void) {
     list<TransformOp>::iterator iter;
     for (iter = newOps.begin(); iter != newOps.end(); ++iter)
         (*iter).createReplacement(fd);
@@ -12857,9 +12398,7 @@ void TransformManager::createOps(void)
 
 /// Record any input vars in the given container
 /// \param inputList will hold any inputs
-void TransformManager::createVarnodes(vector<TransformVar*>& inputList)
-
-{
+void TransformManager::createVarnodes(vector<TransformVar*>& inputList) {
     map<int4, TransformVar*>::iterator piter;
     for (piter = pieceMap.begin(); piter != pieceMap.end(); ++piter) {
         TransformVar* vArray = (*piter).second;
@@ -12886,9 +12425,7 @@ void TransformManager::createVarnodes(vector<TransformVar*>& inputList)
     }
 }
 
-void TransformManager::removeOld(void)
-
-{
+void TransformManager::removeOld(void) {
     list<TransformOp>::iterator iter;
     for (iter = newOps.begin(); iter != newOps.end(); ++iter) {
         TransformOp& rop(*iter);
@@ -12902,9 +12439,7 @@ void TransformManager::removeOld(void)
 /// Remove all input Varnodes from the given container.
 /// Mark all the replacement Varnodes as inputs.
 /// \param inputList is the given container of input placeholders
-void TransformManager::transformInputVarnodes(vector<TransformVar*>& inputList)
-
-{
+void TransformManager::transformInputVarnodes(vector<TransformVar*>& inputList) {
     for (int4 i = 0; i < inputList.size(); ++i) {
         TransformVar* rvn = inputList[i];
         if ((rvn->flags & TransformVar::input_duplicate) == 0)
@@ -12913,9 +12448,7 @@ void TransformManager::transformInputVarnodes(vector<TransformVar*>& inputList)
     }
 }
 
-void TransformManager::placeInputs(void)
-
-{
+void TransformManager::placeInputs(void) {
     list<TransformOp>::iterator iter;
     for (iter = newOps.begin(); iter != newOps.end(); ++iter) {
         TransformOp& rop(*iter);
@@ -12929,9 +12462,7 @@ void TransformManager::placeInputs(void)
     }
 }
 
-void TransformManager::apply(void)
-
-{
+void TransformManager::apply(void) {
     vector<TransformVar*> inputList;
     createOps();
     createVarnodes(inputList);
@@ -12976,9 +12507,7 @@ const uint4 UserPcodeOp::BUILTIN_MEMCPY = 0x10000003;
 const uint4 UserPcodeOp::BUILTIN_STRNCPY = 0x10000004;
 const uint4 UserPcodeOp::BUILTIN_WCSNCPY = 0x10000005;
 
-int4 UserPcodeOp::extractAnnotationSize(const Varnode* vn, const PcodeOp* op)
-
-{
+int4 UserPcodeOp::extractAnnotationSize(const Varnode* vn, const PcodeOp* op) {
     throw LowlevelError("Unexpected annotation input for CALLOTHER " + name);
 }
 
@@ -13008,24 +12537,18 @@ DatatypeUserOp::DatatypeUserOp(const string& nm, Architecture* g, int4 ind, Data
         inTypes.push_back(in3);
 }
 
-Datatype* DatatypeUserOp::getOutputLocal(const PcodeOp* op) const
-
-{
+Datatype* DatatypeUserOp::getOutputLocal(const PcodeOp* op) const {
     return outType;
 }
 
-Datatype* DatatypeUserOp::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* DatatypeUserOp::getInputLocal(const PcodeOp* op, int4 slot) const {
     slot -= 1;
     if (slot >= 0 && slot < inTypes.size())
         return inTypes[slot];
     return (Datatype*)0;
 }
 
-void InjectedUserOp::decode(Decoder& decoder)
-
-{
+void InjectedUserOp::decode(Decoder& decoder) {
     injectid = glb->pcodeinjectlib->decodeInject("userop", "", InjectPayload::CALLOTHERFIXUP_TYPE, decoder);
     name = glb->pcodeinjectlib->getCallOtherTarget(injectid);
     UserPcodeOp* base = glb->userops.getOp(name);
@@ -13044,9 +12567,7 @@ void InjectedUserOp::decode(Decoder& decoder)
 /// \param base is the string to append the suffix to
 /// \param size is the size to encode expressed as the number of bytes
 /// \return the appended string
-string VolatileOp::appendSize(const string& base, int4 size)
-
-{
+string VolatileOp::appendSize(const string& base, int4 size) {
     if (size == 1)
         return base + "_1";
     if (size == 2)
@@ -13060,17 +12581,13 @@ string VolatileOp::appendSize(const string& base, int4 size)
     return s.str();
 }
 
-string VolatileReadOp::getOperatorName(const PcodeOp* op) const
-
-{
+string VolatileReadOp::getOperatorName(const PcodeOp* op) const {
     if (op->getOut() == (Varnode*)0)
         return name;
     return appendSize(name, op->getOut()->getSize());
 }
 
-Datatype* VolatileReadOp::getOutputLocal(const PcodeOp* op) const
-
-{
+Datatype* VolatileReadOp::getOutputLocal(const PcodeOp* op) const {
     if (!op->doesSpecialPropagation())
         return (Datatype*)0;
     const Address& addr(op->getIn(1)->getAddr()); // Address of volatile memory
@@ -13083,26 +12600,20 @@ Datatype* VolatileReadOp::getOutputLocal(const PcodeOp* op) const
     return (Datatype*)0;
 }
 
-int4 VolatileReadOp::extractAnnotationSize(const Varnode* vn, const PcodeOp* op)
-
-{
+int4 VolatileReadOp::extractAnnotationSize(const Varnode* vn, const PcodeOp* op) {
     const Varnode* outvn = op->getOut();
     if (outvn != (const Varnode*)0)
         return op->getOut()->getSize(); // Get size from output of read function
     return 1;
 }
 
-string VolatileWriteOp::getOperatorName(const PcodeOp* op) const
-
-{
+string VolatileWriteOp::getOperatorName(const PcodeOp* op) const {
     if (op->numInput() < 3)
         return name;
     return appendSize(name, op->getIn(2)->getSize());
 }
 
-Datatype* VolatileWriteOp::getInputLocal(const PcodeOp* op, int4 slot) const
-
-{
+Datatype* VolatileWriteOp::getInputLocal(const PcodeOp* op, int4 slot) const {
     if (!op->doesSpecialPropagation() || slot != 2)
         return (Datatype*)0;
     const Address& addr(op->getIn(1)->getAddr()); // Address of volatile memory
@@ -13115,9 +12626,7 @@ Datatype* VolatileWriteOp::getInputLocal(const PcodeOp* op, int4 slot) const
     return (Datatype*)0;
 }
 
-int4 VolatileWriteOp::extractAnnotationSize(const Varnode* vn, const PcodeOp* op)
-
-{
+int4 VolatileWriteOp::extractAnnotationSize(const Varnode* vn, const PcodeOp* op) {
     return op->getIn(2)->getSize(); // Get size from the 3rd parameter of write function
 }
 
@@ -13157,16 +12666,12 @@ bool SegmentOp::unify(Funcdata& data, PcodeOp* op, vector<Varnode*>& bindlist) c
     return true;
 }
 
-uintb SegmentOp::execute(const vector<uintb>& input) const
-
-{
+uintb SegmentOp::execute(const vector<uintb>& input) const {
     ExecutablePcode* pcodeScript = (ExecutablePcode*)glb->pcodeinjectlib->getPayload(injectId);
     return pcodeScript->evaluate(input);
 }
 
-void SegmentOp::decode(Decoder& decoder)
-
-{
+void SegmentOp::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_SEGMENTOP);
     spc = (AddrSpace*)0;
     injectId = -1;
@@ -13238,9 +12743,7 @@ JumpAssistOp::JumpAssistOp(Architecture* g) : UserPcodeOp("", g, jumpassist, 0) 
     calcsize = -1;
 }
 
-void JumpAssistOp::decode(Decoder& decoder)
-
-{
+void JumpAssistOp::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_JUMPASSIST);
     name = decoder.readString(ATTRIB_NAME);
     index2case = -1; // Mark as not present until we see a tag
@@ -13294,21 +12797,15 @@ InternalStringOp::InternalStringOp(Architecture* g) : UserPcodeOp("stringdata", 
     flags |= display_string;
 }
 
-Datatype* InternalStringOp::getOutputLocal(const PcodeOp* op) const
-
-{
+Datatype* InternalStringOp::getOutputLocal(const PcodeOp* op) const {
     return op->getOut()->getType();
 }
 
-UserOpManage::UserOpManage(void)
-
-{
+UserOpManage::UserOpManage(void) {
     glb = (Architecture*)0;
 }
 
-UserOpManage::~UserOpManage(void)
-
-{
+UserOpManage::~UserOpManage(void) {
     vector<UserPcodeOp*>::iterator iter;
 
     for (iter = useroplist.begin(); iter != useroplist.end(); ++iter) {
@@ -13325,9 +12822,7 @@ UserOpManage::~UserOpManage(void)
 /// Every user defined p-code op is initially assigned an UnspecializedPcodeOp description,
 /// which may get overridden later.
 /// \param g is the Architecture from which to draw user defined operations
-void UserOpManage::initialize(Architecture* g)
-
-{
+void UserOpManage::initialize(Architecture* g) {
     glb = g;
     vector<string> basicops;
     glb->translate->getUserOpNames(basicops);
@@ -13368,9 +12863,7 @@ UserPcodeOp* UserOpManage::getOp(uint4 i) const {
 /// \param nm is the source-level user-op name
 /// \param ind is the CALLOTHER constant index
 /// \param injectid is the registered payload id
-void UserOpManage::registerInjected(const string& nm, uint4 ind, int4 injectid)
-
-{
+void UserOpManage::registerInjected(const string& nm, uint4 ind, int4 injectid) {
     if (nm.size() == 0)
         throw LowlevelError("Provider injected user-op name is empty");
     if (injectid < 0)
@@ -13382,9 +12875,7 @@ void UserOpManage::registerInjected(const string& nm, uint4 ind, int4 injectid)
 
 /// \param nm is the low-level operation name
 /// \return the matching description object or NULL
-UserPcodeOp* UserOpManage::getOp(const string& nm) const
-
-{
+UserPcodeOp* UserOpManage::getOp(const string& nm) const {
     map<string, UserPcodeOp*>::const_iterator iter;
     iter = useropmap.find(nm);
     if (iter == useropmap.end())
@@ -13396,9 +12887,7 @@ UserPcodeOp* UserOpManage::getOp(const string& nm) const
 /// instantiate a default form of the record.
 /// \param i is the index associated
 /// \return the matching user-op record
-UserPcodeOp* UserOpManage::registerBuiltin(uint4 i)
-
-{
+UserPcodeOp* UserOpManage::registerBuiltin(uint4 i) {
     map<uint4, UserPcodeOp*>::const_iterator iter = builtinmap.find(i);
     if (iter != builtinmap.end())
         return (*iter).second;
@@ -13456,9 +12945,7 @@ UserPcodeOp* UserOpManage::registerBuiltin(uint4 i)
 /// sanity checks for conflicting values and duplicate operations and throw an
 /// exception if there's a problem.
 /// \param op is the new description object
-void UserOpManage::registerOp(UserPcodeOp* op)
-
-{
+void UserOpManage::registerOp(UserPcodeOp* op) {
     unique_ptr<UserPcodeOp> owner(op); // Take ownership
     int4 ind = op->getIndex();
     if (ind < 0)
@@ -13501,9 +12988,7 @@ void UserOpManage::registerOp(UserPcodeOp* op)
 /// register it with \b this manager.
 /// \param decoder is the stream decoder
 /// \param glb is the owning Architecture
-void UserOpManage::decodeSegmentOp(Decoder& decoder, Architecture* glb)
-
-{
+void UserOpManage::decodeSegmentOp(Decoder& decoder, Architecture* glb) {
     unique_ptr<UserPcodeOp> s_op(new SegmentOp("", glb, useroplist.size()));
     s_op->decode(decoder);
     registerOp(s_op.release());
@@ -13513,9 +12998,7 @@ void UserOpManage::decodeSegmentOp(Decoder& decoder, Architecture* glb)
 /// the element and register it with \b this manager.
 /// \param decoder is the stream decoder
 /// \param glb is the owning Architecture
-void UserOpManage::decodeVolatile(Decoder& decoder, Architecture* glb)
-
-{
+void UserOpManage::decodeVolatile(Decoder& decoder, Architecture* glb) {
     string readOpName;
     string writeOpName;
     bool functionalDisplay = false;
@@ -13550,9 +13033,7 @@ void UserOpManage::decodeVolatile(Decoder& decoder, Architecture* glb)
 /// and register it with \b this manager.
 /// \param decoder is the stream decoder
 /// \param glb is the owning Architecture
-void UserOpManage::decodeCallOtherFixup(Decoder& decoder, Architecture* glb)
-
-{
+void UserOpManage::decodeCallOtherFixup(Decoder& decoder, Architecture* glb) {
     unique_ptr<UserPcodeOp> op(new InjectedUserOp("", glb, 0, 0));
     op->decode(decoder);
     registerOp(op.release());
@@ -13562,9 +13043,7 @@ void UserOpManage::decodeCallOtherFixup(Decoder& decoder, Architecture* glb)
 /// and register it with \b this manager.
 /// \param decoder is the stream decoder
 /// \param glb is the owning Architecture
-void UserOpManage::decodeJumpAssist(Decoder& decoder, Architecture* glb)
-
-{
+void UserOpManage::decodeJumpAssist(Decoder& decoder, Architecture* glb) {
     unique_ptr<UserPcodeOp> op(new JumpAssistOp(glb));
     op->decode(decoder);
     registerOp(op.release());
@@ -13580,9 +13059,7 @@ void UserOpManage::decodeJumpAssist(Decoder& decoder, Architecture* glb)
 /// \param snippet is the raw p-code source snippet
 /// \param glb is the owning Architecture
 void UserOpManage::manualCallOtherFixup(const string& useropname, const string& outname, const vector<string>& inname,
-                                        const string& snippet, Architecture* glb)
-
-{
+                                        const string& snippet, Architecture* glb) {
     UserPcodeOp* userop = getOp(useropname);
     if (userop == (UserPcodeOp*)0)
         throw LowlevelError("Unknown userop: " + useropname);
@@ -13714,9 +13191,7 @@ void Funcdata::clear(void)
 /// before the source expression that maps most closely to the address.
 /// \param txt is the string body of the comment
 /// \param ad is the placement address
-void Funcdata::warning(const string& txt, const Address& ad) const
-
-{
+void Funcdata::warning(const string& txt, const Address& ad) const {
     string msg;
     if ((flags & jumptablerecovery_on) != 0)
         msg = "WARNING (jumptable): ";
@@ -13730,9 +13205,7 @@ void Funcdata::warning(const string& txt, const Address& ad) const
 /// prototype. The comment is stored in the global comment database, indexed via the function's
 /// entry address.
 /// \param txt is the string body of the comment
-void Funcdata::warningHeader(const string& txt) const
-
-{
+void Funcdata::warningHeader(const string& txt) const {
     string msg;
     if ((flags & jumptablerecovery_on) != 0)
         msg = "WARNING (jumptable): ";
@@ -13745,9 +13218,7 @@ void Funcdata::warningHeader(const string& txt) const
 /// This routine does basic set-up for analyzing the function. In particular, it
 /// generates the raw p-code, builds basic blocks, and generates the call specification
 /// objects.
-void Funcdata::startProcessing(void)
-
-{
+void Funcdata::startProcessing(void) {
     if ((flags & processing_started) != 0)
         throw LowlevelError("Function processing already started");
     flags |= processing_started;
@@ -13765,9 +13236,7 @@ void Funcdata::startProcessing(void)
     localoverride.applyDeadCodeDelay(*this);
 }
 
-void Funcdata::stopProcessing(void)
-
-{
+void Funcdata::stopProcessing(void) {
     flags |= processing_complete;
     obank.destroyDead(); // Free up anything in the dead list
 #ifdef CPUI_STATISTICS
@@ -13775,18 +13244,14 @@ void Funcdata::stopProcessing(void)
 #endif
 }
 
-bool Funcdata::startTypeRecovery(void)
-
-{
+bool Funcdata::startTypeRecovery(void) {
     if ((flags & typerecovery_start) != 0)
         return false; // Already started
     flags |= typerecovery_start;
     return true;
 }
 
-Funcdata::~Funcdata(void)
-
-{
+Funcdata::~Funcdata(void) {
     //  clear();
     if (localmap != (ScopeLocal*)0)
         glb->symboltab->deleteScope(localmap);
@@ -13803,9 +13268,7 @@ Funcdata::~Funcdata(void)
 /// of branch destinations is also printed.  This is suitable for a console mode or
 /// debug view of the state of the function at any given point in its analysis.
 /// \param s is the output stream
-void Funcdata::printRaw(ostream& s) const
-
-{
+void Funcdata::printRaw(ostream& s) const {
     if (bblocks.getSize() == 0) {
         if (obank.empty())
             throw RecovError("No operations to print");
@@ -13823,9 +13286,7 @@ void Funcdata::printRaw(ostream& s) const
 /// This routine searches for an marks Varnode objects, like stack-pointer registers,
 /// that are used as a base address for a virtual address space. Each Varnode gets a
 /// special data-type and is marked so that Varnode::isSpacebase() returns \b true.
-void Funcdata::spacebase(void)
-
-{
+void Funcdata::spacebase(void) {
     VarnodeLocSet::const_iterator iter, enditer;
     int4 i, j, numspace;
     Varnode* vn;
@@ -13869,9 +13330,7 @@ void Funcdata::spacebase(void)
 /// pointing to it, construct a Varnode representing that register.
 /// \param id is the \e stack like address space
 /// \return a newly allocated stack-pointer Varnode
-Varnode* Funcdata::newSpacebasePtr(AddrSpace* id)
-
-{
+Varnode* Funcdata::newSpacebasePtr(AddrSpace* id) {
     Varnode* vn;
 
     // Assume that id has a base register (otherwise an exception is thrown)
@@ -13885,9 +13344,7 @@ Varnode* Funcdata::newSpacebasePtr(AddrSpace* id)
 /// of this register.
 /// \param id is the \e stack like address space
 /// \return the input stack-pointer Varnode (or NULL if it doesn't exist)
-Varnode* Funcdata::findSpacebaseInput(AddrSpace* id) const
-
-{
+Varnode* Funcdata::findSpacebaseInput(AddrSpace* id) const {
     Varnode* vn;
 
     // Assume that id has a base register (otherwise an exception is thrown)
@@ -13903,9 +13360,7 @@ Varnode* Funcdata::findSpacebaseInput(AddrSpace* id) const
 /// a new Varnode is created and returned.  In either case, the Varnode will have the TypeSpacebase data-type set.
 /// \param id is the given address space
 /// \return the input Varnode corresponding to the base register
-Varnode* Funcdata::constructSpacebaseInput(AddrSpace* id)
-
-{
+Varnode* Funcdata::constructSpacebaseInput(AddrSpace* id) {
     Varnode* spacePtr = findSpacebaseInput(id);
     if (spacePtr != (Varnode*)0)
         return spacePtr;
@@ -13926,9 +13381,7 @@ Varnode* Funcdata::constructSpacebaseInput(AddrSpace* id)
 /// The constant will have the TypeSpacebase data-type set.
 /// \param id is the given address space
 /// \return the constant base Varnode
-Varnode* Funcdata::constructConstSpacebase(AddrSpace* id)
-
-{
+Varnode* Funcdata::constructConstSpacebase(AddrSpace* id) {
     Datatype* ct = glb->types->getTypeSpacebase(id, 0);
     Datatype* ptr = glb->types->getTypePointer(id->getAddrSize(), ct, id->getWordSize());
     Varnode* spacePtr = newConstant(id->getAddrSize(), 0);
@@ -13955,9 +13408,7 @@ Varnode* Funcdata::constructConstSpacebase(AddrSpace* id)
 /// \param origval is the constant
 /// \param origsize is the size of the constant
 void Funcdata::spacebaseConstant(PcodeOp* op, int4 slot, MapEntry* entry, const Address& rampoint, uintb origval,
-                                 int4 origsize)
-
-{
+                                 int4 origsize) {
     int4 sz = rampoint.getAddrSize();
     AddrSpace* spaceid = rampoint.getSpace();
     Datatype* sb_type = glb->types->getTypeSpacebase(spaceid, entry->getSymbol()->getScope()->getId());
@@ -14054,9 +13505,7 @@ void Funcdata::spacebaseConstant(PcodeOp* op, int4 slot, MapEntry* entry, const 
         opSetInput(op, outvn, slot);
 }
 
-void Funcdata::clearCallSpecs(void)
-
-{
+void Funcdata::clearCallSpecs(void) {
     int4 i;
 
     for (i = 0; i < qlst.size(); ++i)
@@ -14065,17 +13514,13 @@ void Funcdata::clearCallSpecs(void)
     qlst.clear(); // Delete list of pointers
 }
 
-void Funcdata::issueDatatypeWarning(Datatype* dt)
-
-{
+void Funcdata::issueDatatypeWarning(Datatype* dt) {
     string warn = glb->types->findWarning(dt);
     if (warn.size() > 0)
         warningHeader(warn);
 }
 
-FuncCallSpecs* Funcdata::getCallSpecs(const PcodeOp* op) const
-
-{
+FuncCallSpecs* Funcdata::getCallSpecs(const PcodeOp* op) const {
     int4 i;
     const Varnode* vn;
 
@@ -14094,9 +13539,7 @@ FuncCallSpecs* Funcdata::getCallSpecs(const PcodeOp* op) const
 /// \param a is the first call specification to compare
 /// \param b is the second call specification
 /// \return \b true if the first call specification should come before the second
-bool Funcdata::compareCallspecs(const FuncCallSpecs* a, const FuncCallSpecs* b)
-
-{
+bool Funcdata::compareCallspecs(const FuncCallSpecs* a, const FuncCallSpecs* b) {
     int4 ind1, ind2;
     ind1 = a->getOp()->getParent()->getIndex();
     ind2 = b->getOp()->getParent()->getIndex();
@@ -14107,17 +13550,13 @@ bool Funcdata::compareCallspecs(const FuncCallSpecs* a, const FuncCallSpecs* b)
 
 /// Calls are put in dominance order so that earlier calls get evaluated first.
 /// Order affects parameter analysis.
-void Funcdata::sortCallSpecs(void)
-
-{
+void Funcdata::sortCallSpecs(void) {
     sort(qlst.begin(), qlst.end(), compareCallspecs);
 }
 
 /// This is used internally if a CALL is removed (because it is unreachable)
 /// \param op is the particular specification to remove
-void Funcdata::deleteCallSpecs(PcodeOp* op)
-
-{
+void Funcdata::deleteCallSpecs(PcodeOp* op) {
     vector<FuncCallSpecs*>::iterator iter;
 
     for (iter = qlst.begin(); iter != qlst.end(); ++iter) {
@@ -14136,9 +13575,7 @@ void Funcdata::deleteCallSpecs(PcodeOp* op)
 /// this returns the reserved value indicating \e extrapop is unknown.
 ///
 /// \return the recovered value
-int4 Funcdata::fillinExtrapop(void)
-
-{
+int4 Funcdata::fillinExtrapop(void) {
     if (hasNoCode())                // If no code to make a decision on
         return funcp.getExtraPop(); // either we already know it or we don't
 
@@ -14170,9 +13607,7 @@ int4 Funcdata::fillinExtrapop(void)
 /// function is printed to the output stream.  This is suitable as part of a console mode
 /// or debug view of the function at any point during its analysis
 /// \param s is the output stream
-void Funcdata::printVarnodeTree(ostream& s) const
-
-{
+void Funcdata::printVarnodeTree(ostream& s) const {
     VarnodeDefSet::const_iterator iter, enditer;
     Varnode* vn;
 
@@ -14188,9 +13623,7 @@ void Funcdata::printVarnodeTree(ostream& s) const
 /// storage locations of variables that are \e assumed to be in the scope.
 /// Each range for each local scope is printed.
 /// \param s is the output stream
-void Funcdata::printLocalRange(ostream& s) const
-
-{
+void Funcdata::printLocalRange(ostream& s) const {
     localmap->printBounds(s);
     ScopeMap::const_iterator iter, enditer;
     iter = localmap->childrenBegin();
@@ -14204,9 +13637,7 @@ void Funcdata::printLocalRange(ostream& s) const
 /// Parse a \<jumptablelist> element and build a JumpTable object for
 /// each \<jumptable> child element.
 /// \param decoder is the stream decoder
-void Funcdata::decodeJumpTable(Decoder& decoder)
-
-{
+void Funcdata::decodeJumpTable(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_JUMPTABLELIST);
     while (decoder.peekElement() != 0) {
         unique_ptr<JumpTable> jt(new JumpTable());
@@ -14219,9 +13650,7 @@ void Funcdata::decodeJumpTable(Decoder& decoder)
 /// A \<jumptablelist> element is written with \<jumptable> children describing
 /// each jump-table associated with the control-flow of \b this function.
 /// \param encoder is the stream encoder
-void Funcdata::encodeJumpTable(Encoder& encoder) const
-
-{
+void Funcdata::encodeJumpTable(Encoder& encoder) const {
     if (jumpvec.empty())
         return;
     vector<JumpTable*>::const_iterator iter;
@@ -14241,9 +13670,7 @@ void Funcdata::encodeJumpTable(Encoder& encoder) const
 /// \param iter is the beginning of the set
 /// \param enditer is the end of the set
 void Funcdata::encodeVarnode(Encoder& encoder, VarnodeLocSet::const_iterator iter,
-                             VarnodeLocSet::const_iterator enditer)
-
-{
+                             VarnodeLocSet::const_iterator enditer) {
     Varnode* vn;
     while (iter != enditer) {
         vn = *iter++;
@@ -14254,9 +13681,7 @@ void Funcdata::encodeVarnode(Encoder& encoder, VarnodeLocSet::const_iterator ite
 /// This produces a single \<highlist> element, with a \<high> child for each
 /// high-level variable (HighVariable) currently associated with \b this function.
 /// \param encoder is the stream encoder
-void Funcdata::encodeHigh(Encoder& encoder) const
-
-{
+void Funcdata::encodeHigh(Encoder& encoder) const {
     Varnode* vn;
     HighVariable* high;
 
@@ -14285,9 +13710,7 @@ void Funcdata::encodeHigh(Encoder& encoder) const
 /// A single \<ast> element is produced with children describing Varnodes, PcodeOps, and
 /// basic blocks making up \b this function's current syntax tree.
 /// \param encoder is the stream encoder
-void Funcdata::encodeTree(Encoder& encoder) const
-
-{
+void Funcdata::encodeTree(Encoder& encoder) const {
     encoder.openElement(ELEM_AST);
     encoder.openElement(ELEM_VARNODES);
     for (int4 i = 0; i < glb->numSpaces(); ++i) {
@@ -14336,9 +13759,7 @@ void Funcdata::encodeTree(Encoder& encoder) const
 /// \param id is the unique id associated with the function symbol
 /// \param saveTree is \b true if the p-code tree should be emitted
 /// \param saveOverrides is \b true if information about overrides should be emitted
-void Funcdata::encode(Encoder& encoder, uint8 id, bool saveTree, bool saveOverrides) const
-
-{
+void Funcdata::encode(Encoder& encoder, uint8 id, bool saveTree, bool saveOverrides) const {
     encoder.openElement(ELEM_FUNCTION);
     if (id != 0)
         encoder.writeUnsignedInteger(ATTRIB_ID, id);
@@ -14367,9 +13788,7 @@ void Funcdata::encode(Encoder& encoder, uint8 id, bool saveTree, bool saveOverri
 /// jump-table, and override information for \b this function.
 /// \param decoder is the stream decoder
 /// \return the symbol id associated with the function
-uint8 Funcdata::decode(Decoder& decoder)
-
-{
+uint8 Funcdata::decode(Decoder& decoder) {
     //  clear();  // Shouldn't be needed
     name.clear();
     size = -1;
@@ -14445,9 +13864,8 @@ uint8 Funcdata::decode(Decoder& decoder)
 /// \param addr is the address at the point of injection
 /// \param bl is the given basic block holding the new ops
 /// \param iter indicates the point of insertion
-void Funcdata::doLiveInject(InjectPayload* payload, const Address& addr, BlockBasic* bl, list<PcodeOp*>::iterator iter)
-
-{
+void Funcdata::doLiveInject(InjectPayload* payload, const Address& addr, BlockBasic* bl,
+                            list<PcodeOp*>::iterator iter) {
     PcodeEmitFd emitter;
     InjectContext& context(glb->pcodeinjectlib->getCachedContext());
 
@@ -14514,9 +13932,7 @@ void PcodeEmitFd::dump(const Address& addr, OpCode opc, VarnodeData* outvar, Var
 /// \param op is the PcodeOp component of the given edge
 /// \param slot is the slot component of the given edge
 /// \return the associated field as a ResolvedUnion or null
-const ResolvedUnion* Funcdata::getUnionField(const Datatype* unresType, const PcodeOp* op, int4 slot) const
-
-{
+const ResolvedUnion* Funcdata::getUnionField(const Datatype* unresType, const PcodeOp* op, int4 slot) const {
     map<ResolveEdge, ResolvedUnion>::const_iterator iter;
     ResolveEdge edge(unresType, op, slot);
     iter = unionMap.find(edge);
@@ -14538,9 +13954,7 @@ const ResolvedUnion* Funcdata::getUnionField(const Datatype* unresType, const Pc
 /// \param op is the PcodeOp component of the given edge
 /// \param slot is the slot component of the given edge
 /// \return the associated field as a ResolvedUnion or null
-const ResolvedUnion* Funcdata::getUnionResolution(const Datatype* unresType, const PcodeOp* op, int4 slot) const
-
-{
+const ResolvedUnion* Funcdata::getUnionResolution(const Datatype* unresType, const PcodeOp* op, int4 slot) const {
     map<ResolveEdge, ResolvedUnion>::const_iterator iter;
     ResolveEdge edge(unresType, op, slot);
     iter = unionMap.find(edge);
@@ -14559,9 +13973,7 @@ const ResolvedUnion* Funcdata::getUnionResolution(const Datatype* unresType, con
 /// \param slot is the slot component the resolution matches
 /// \return the associated field as a ResolvedUnion or null
 const ResolvedUnion* Funcdata::getAddressBasedUnionField(const Datatype* unresType, const Address& addr,
-                                                         int4 slot) const
-
-{
+                                                         int4 slot) const {
     map<ResolveEdge, ResolvedUnion>::const_iterator iter;
     ResolveEdge edge(unresType, addr, slot);
     iter = unionMap.find(edge);
@@ -14579,9 +13991,7 @@ const ResolvedUnion* Funcdata::getAddressBasedUnionField(const Datatype* unresTy
 /// \param slot is the slot component of the given edge
 /// \param resolve is the resolved union
 /// \return \b true unless the resolution was locked
-bool Funcdata::setUnionField(const Datatype* unresType, const PcodeOp* op, int4 slot, const ResolvedUnion& resolve)
-
-{
+bool Funcdata::setUnionField(const Datatype* unresType, const PcodeOp* op, int4 slot, const ResolvedUnion& resolve) {
     ResolveEdge edge(unresType, op, slot);
     pair<map<ResolveEdge, ResolvedUnion>::iterator, bool> res;
     res = unionMap.emplace(edge, resolve);
@@ -14618,9 +14028,7 @@ bool Funcdata::setUnionField(const Datatype* unresType, const PcodeOp* op, int4 
 /// \param resolve is the resolved union
 /// \return \b true unless there was a locked association
 bool Funcdata::setAddressBasedUnionField(const Datatype* unresType, const Address& addr, int4 slot,
-                                         const ResolvedUnion& resolve)
-
-{
+                                         const ResolvedUnion& resolve) {
     ResolveEdge edge(unresType, addr, slot);
     pair<map<ResolveEdge, ResolvedUnion>::iterator, bool> res;
     res = unionMap.emplace(edge, resolve);
@@ -14641,9 +14049,7 @@ bool Funcdata::setAddressBasedUnionField(const Datatype* unresType, const Addres
 /// \param slot is the slot component of the given edge
 /// \param resType is the new resolution data-type
 /// \return \b true unless there was a locked association
-bool Funcdata::updateUnionField(const Datatype* unresType, const PcodeOp* op, int4 slot, Datatype* resType)
-
-{
+bool Funcdata::updateUnionField(const Datatype* unresType, const PcodeOp* op, int4 slot, Datatype* resType) {
     map<ResolveEdge, ResolvedUnion>::iterator iter;
     ResolveEdge edge(unresType, op, slot);
     iter = unionMap.find(edge);
@@ -14660,9 +14066,7 @@ bool Funcdata::updateUnionField(const Datatype* unresType, const PcodeOp* op, in
 /// \param fieldNum is the index of the field to force
 /// \param op is PcodeOp of the edge
 /// \param slot is -1 for the write edge or >=0 indicating the particular read edge
-void Funcdata::forceFacingType(Datatype* unresType, int4 fieldNum, PcodeOp* op, int4 slot)
-
-{
+void Funcdata::forceFacingType(Datatype* unresType, int4 fieldNum, PcodeOp* op, int4 slot) {
     Datatype* baseType = unresType;
     if (baseType->getMetatype() == TYPE_PTR)
         baseType = ((TypePointer*)baseType)->getPtrTo();
@@ -14683,9 +14087,7 @@ void Funcdata::forceFacingType(Datatype* unresType, int4 fieldNum, PcodeOp* op, 
 /// \param oldOp is the PcodeOp to inherit the resolution from
 /// \param oldSlot is the old slot (-1 for write, >=0 for read)
 /// \return the field number that was inherited
-int4 Funcdata::inheritUnionField(Datatype* unresType, const PcodeOp* op, int4 slot, PcodeOp* oldOp, int4 oldSlot)
-
-{
+int4 Funcdata::inheritUnionField(Datatype* unresType, const PcodeOp* op, int4 slot, PcodeOp* oldOp, int4 oldSlot) {
     map<ResolveEdge, ResolvedUnion>::const_iterator iter;
     if (slot < 0 && oldOp->isMarker())
         slot = 0;
@@ -14705,9 +14107,7 @@ int4 Funcdata::inheritUnionField(Datatype* unresType, const PcodeOp* op, int4 sl
 /// \param oldOp is the PcodeOp to inherit the resolution from
 /// \param oldSlot is the old slot (-1 for write, >=0 for read)
 /// \return the field number that was inherited
-int4 Funcdata::inheritUnionFieldPtr(Datatype* unresPtr, const PcodeOp* op, int4 slot, PcodeOp* oldOp, int4 oldSlot)
-
-{
+int4 Funcdata::inheritUnionFieldPtr(Datatype* unresPtr, const PcodeOp* op, int4 slot, PcodeOp* oldOp, int4 oldSlot) {
     Datatype* parent = unresPtr->getDepend(0);
     if (slot < 0 && oldOp->isMarker())
         slot = 0;
@@ -14726,9 +14126,7 @@ int4 Funcdata::inheritUnionFieldPtr(Datatype* unresPtr, const PcodeOp* op, int4 
 /// The current state of the op is recorded for later comparison after
 /// its been modified.
 /// \param op is the given PcodeOp being recorded
-void Funcdata::debugModCheck(PcodeOp* op)
-
-{
+void Funcdata::debugModCheck(PcodeOp* op) {
     if (op->isModified())
         return;
     if (!debugCheckRange(op))
@@ -14740,9 +14138,7 @@ void Funcdata::debugModCheck(PcodeOp* op)
     modify_before.push_back(before.str());
 }
 
-void Funcdata::debugModClear(void)
-
-{
+void Funcdata::debugModClear(void) {
     for (int4 i = 0; i < modify_list.size(); ++i)
         modify_list[i]->clearAdditionalFlag(PcodeOp::modified);
     modify_list.clear();
@@ -14751,9 +14147,7 @@ void Funcdata::debugModClear(void)
 }
 
 /// \param actionname is the name of the Action being debugged
-void Funcdata::debugModPrint(const string& actionname)
-
-{
+void Funcdata::debugModPrint(const string& actionname) {
     if (!opactdbg_active)
         return;
     opactdbg_active = false;
@@ -14781,9 +14175,7 @@ void Funcdata::debugModPrint(const string& actionname)
 /// \param pchigh is the end of the range
 /// \param uqlow is an (optional) sequence number to associate with the beginning of the range
 /// \param uqhigh is an (optional) sequence number to associate with the end of the range
-void Funcdata::debugSetRange(const Address& pclow, const Address& pchigh, uintm uqlow, uintm uqhigh)
-
-{
+void Funcdata::debugSetRange(const Address& pclow, const Address& pchigh, uintm uqlow, uintm uqhigh) {
     opactdbg_on = true;
     opactdbg_pclow.push_back(pclow);
     opactdbg_pchigh.push_back(pchigh);
@@ -14793,9 +14185,7 @@ void Funcdata::debugSetRange(const Address& pclow, const Address& pchigh, uintm 
 
 /// \param op is the given PcodeOp to check
 /// \return \b true if the op is being traced
-bool Funcdata::debugCheckRange(PcodeOp* op)
-
-{
+bool Funcdata::debugCheckRange(PcodeOp* op) {
     int4 i, size;
 
     size = opactdbg_pclow.size();
@@ -14817,9 +14207,7 @@ bool Funcdata::debugCheckRange(PcodeOp* op)
     return false;
 }
 
-void Funcdata::debugPrintRange(int4 i) const
-
-{
+void Funcdata::debugPrintRange(int4 i) const {
     ostringstream s;
     if (!opactdbg_pclow[i].isInvalid()) {
         s << "PC = (";
@@ -14864,24 +14252,18 @@ void Funcdata::debugPrintRange(int4 i) const
 /// printed to stream.  This is suitable for a console mode or debug view
 /// of the state of control-flow structuring at any point during analysis.
 /// \param s is the output stream
-void Funcdata::printBlockTree(ostream& s) const
-
-{
+void Funcdata::printBlockTree(ostream& s) const {
     if (sblocks.getSize() != 0)
         sblocks.printTree(s, 0);
 }
 
-void Funcdata::clearBlocks(void)
-
-{
+void Funcdata::clearBlocks(void) {
     bblocks.clear();
     sblocks.clear();
 }
 
 /// Any override information is preserved.
-void Funcdata::clearJumpTables(void)
-
-{
+void Funcdata::clearJumpTables(void) {
     vector<JumpTable*> remain;
     vector<JumpTable*>::iterator iter;
 
@@ -14900,9 +14282,7 @@ void Funcdata::clearJumpTables(void)
 /// The JumpTable object is freed, and the associated BRANCHIND is no longer marked
 /// as a \e switch point.
 /// \param jt is the given JumpTable object
-void Funcdata::removeJumpTable(JumpTable* jt)
-
-{
+void Funcdata::removeJumpTable(JumpTable* jt) {
     vector<JumpTable*> remain;
     vector<JumpTable*>::iterator iter;
 
@@ -14922,9 +14302,7 @@ void Funcdata::removeJumpTable(JumpTable* jt)
 /// \param origvn is the given Varnode to be replaced
 /// \param makeUnique is \b true if the replacement should be a new \e unique
 /// \return the new replacement Varnode
-Varnode* Funcdata::createReplaceVarnode(Varnode* origvn, bool makeUnique)
-
-{
+Varnode* Funcdata::createReplaceVarnode(Varnode* origvn, bool makeUnique) {
     Varnode* replacevn;
     if (makeUnique)
         replacevn = newUnique(origvn->getSize(), origvn->getType());
@@ -14941,9 +14319,7 @@ Varnode* Funcdata::createReplaceVarnode(Varnode* origvn, bool makeUnique)
 /// a MULTIEQUAL in the block to be defined in the output block instead. This is used
 /// as part of the basic block removal process to patch up data-flow.
 /// \param bb is the given basic block
-void Funcdata::pushMultiequals(BlockBasic* bb)
-
-{
+void Funcdata::pushMultiequals(BlockBasic* bb) {
     BlockBasic* outblock;
     PcodeOp *origop, *replaceop;
     Varnode *origvn, *replacevn;
@@ -15037,9 +14413,7 @@ void Funcdata::pushMultiequals(BlockBasic* bb)
 /// the p-code op as a COPY from a new input Varnode. If there is 1 input, the MULTIEQUAL
 /// is transformed directly into a COPY.
 /// \param op is the given MULTIEQUAL
-void Funcdata::opZeroMulti(PcodeOp* op)
-
-{
+void Funcdata::opZeroMulti(PcodeOp* op) {
     if (op->numInput() == 0) { // If no branches left
         opInsertInput(op, newVarnode(op->getOut()->getSize(), op->getOut()->getAddr()), 0);
         setInputVarnode(op->getIn(0)); // Then this is an input
@@ -15054,9 +14428,7 @@ void Funcdata::opZeroMulti(PcodeOp* op)
 /// are patched appropriately.
 /// \param bb is the given basic block
 /// \param num is the index of the outgoing edge to remove
-void Funcdata::branchRemoveInternal(BlockBasic* bb, int4 num)
-
-{
+void Funcdata::branchRemoveInternal(BlockBasic* bb, int4 num) {
     BlockBasic* bbout;
     list<PcodeOp*>::iterator iter;
     PcodeOp* op;
@@ -15080,9 +14452,7 @@ void Funcdata::branchRemoveInternal(BlockBasic* bb, int4 num)
 /// The edge is removed from control-flow and affected MULTIEQUAL ops are adjusted.
 /// \param bb is the basic block
 /// \param num is the index of the out edge to remove
-void Funcdata::removeBranch(BlockBasic* bb, int4 num)
-
-{
+void Funcdata::removeBranch(BlockBasic* bb, int4 num) {
     branchRemoveInternal(bb, num);
     structureReset();
 }
@@ -15093,9 +14463,7 @@ void Funcdata::removeBranch(BlockBasic* bb, int4 num)
 /// the Varnode is in the dead block.
 /// \param vn is the given Varnode
 /// \return \b true if the Varnode is read in the dead block
-bool Funcdata::descendantsOutside(Varnode* vn)
-
-{
+bool Funcdata::descendantsOutside(Varnode* vn) {
     list<PcodeOp*>::const_iterator iter;
 
     for (iter = vn->beginDescend(); iter != vn->endDescend(); ++iter)
@@ -15115,9 +14483,7 @@ bool Funcdata::descendantsOutside(Varnode* vn)
 /// a warning is printed.
 /// \param bb is the given basic block
 /// \param unreachable is \b true if the caller wants a warning for stranded Varnodes
-void Funcdata::blockRemoveInternal(BlockBasic* bb, bool unreachable)
-
-{
+void Funcdata::blockRemoveInternal(BlockBasic* bb, bool unreachable) {
     BlockBasic* bbout;
     Varnode* deadvn;
     PcodeOp *op, *deadop;
@@ -15189,9 +14555,7 @@ void Funcdata::blockRemoveInternal(BlockBasic* bb, bool unreachable)
 /// the current control-flow and data-flow.  This forces a reset of the control-flow structuring
 /// hierarchy.
 /// \param bb is the given basic block
-void Funcdata::removeDoNothingBlock(BlockBasic* bb)
-
-{
+void Funcdata::removeDoNothingBlock(BlockBasic* bb) {
     if (bb->sizeOut() > 1)
         throw LowlevelError("Cannot delete a reachable block unless it has 1 out or less");
 
@@ -15208,9 +14572,7 @@ void Funcdata::removeDoNothingBlock(BlockBasic* bb)
 /// \param issuewarning is \b true if warning comments are desired
 /// \param checkexistence is \b true to force an active search for unreachable blocks
 /// \return \b true if unreachable blocks were actually found and removed
-bool Funcdata::removeUnreachableBlocks(bool issuewarning, bool checkexistence)
-
-{
+bool Funcdata::removeUnreachableBlocks(bool issuewarning, bool checkexistence) {
     vector<FlowBlock*> list;
     uint4 i;
 
@@ -15268,9 +14630,7 @@ bool Funcdata::removeUnreachableBlocks(bool issuewarning, bool checkexistence)
 /// \param bb is the basic block out of which the edge to move flows
 /// \param slot is the index of the (out) edge
 /// \param bbnew is the basic block where the edge should get moved to
-void Funcdata::pushBranch(BlockBasic* bb, int4 slot, BlockBasic* bbnew)
-
-{
+void Funcdata::pushBranch(BlockBasic* bb, int4 slot, BlockBasic* bbnew) {
     PcodeOp* cbranch = bb->lastOp();
     if ((cbranch->code() != CPUI_CBRANCH) || (bb->sizeOut() != 2))
         throw LowlevelError("Cannot push non-conditional edge");
@@ -15291,9 +14651,7 @@ void Funcdata::pushBranch(BlockBasic* bb, int4 slot, BlockBasic* bbnew)
 /// attach the given PcodeOp to it.
 /// \param op is the given BRANCHIND PcodeOp
 /// \return the matching jump-table object or NULL
-JumpTable* Funcdata::linkJumpTable(PcodeOp* op)
-
-{
+JumpTable* Funcdata::linkJumpTable(PcodeOp* op) {
     vector<JumpTable*>::iterator iter;
     JumpTable* jt;
 
@@ -15310,9 +14668,7 @@ JumpTable* Funcdata::linkJumpTable(PcodeOp* op)
 /// Look up the jump-table object with the matching PcodeOp address
 /// \param op is the given BRANCHIND PcodeOp
 /// \return the matching jump-table object or NULL
-JumpTable* Funcdata::findJumpTable(const PcodeOp* op) const
-
-{
+JumpTable* Funcdata::findJumpTable(const PcodeOp* op) const {
     vector<JumpTable*>::const_iterator iter;
     JumpTable* jt;
 
@@ -15329,9 +14685,7 @@ JumpTable* Funcdata::findJumpTable(const PcodeOp* op) const
 /// flow has been traced.
 /// \param addr is the given Address
 /// \return the new jump-table object
-JumpTable* Funcdata::installJumpTable(const Address& addr)
-
-{
+JumpTable* Funcdata::installJumpTable(const Address& addr) {
     if (isProcStarted())
         throw LowlevelError("Cannot install jumptable if flow is already traced");
     for (int4 i = 0; i < jumpvec.size(); ++i) {
@@ -15357,9 +14711,7 @@ JumpTable* Funcdata::installJumpTable(const Address& addr)
 /// \param op is the BRANCHIND p-code op to analyze
 /// \param flow is the existing flow information
 /// \return the success/failure code
-JumpTable::RecoveryMode Funcdata::stageJumpTable(Funcdata& partial, JumpTable* jt, PcodeOp* op, FlowInfo* flow)
-
-{
+JumpTable::RecoveryMode Funcdata::stageJumpTable(Funcdata& partial, JumpTable* jt, PcodeOp* op, FlowInfo* flow) {
     jt->incrementRecoveryCount();
     if (!partial.isJumptableRecoveryOn()) {
         // Do full analysis on the table if we haven't before
@@ -15418,9 +14770,7 @@ JumpTable::RecoveryMode Funcdata::stageJumpTable(Funcdata& partial, JumpTable* j
 /// the destination calculation, we know the jump-table analysis will fail and the failure mode is returned.
 /// \param op is the BRANCHIND op
 /// \return \b success if there is no early failure, or the failure mode otherwise
-JumpTable::RecoveryMode Funcdata::earlyJumpTableFail(PcodeOp* op)
-
-{
+JumpTable::RecoveryMode Funcdata::earlyJumpTableFail(PcodeOp* op) {
     Varnode* vn = op->getIn(0);
     list<PcodeOp*>::const_iterator iter = op->insertiter;
     list<PcodeOp*>::const_iterator startiter = beginOpDead();
@@ -15505,9 +14855,7 @@ JumpTable::RecoveryMode Funcdata::earlyJumpTableFail(PcodeOp* op)
 /// \param flow is current flow information for \b this function
 /// \param mode will hold the final success/failure code
 /// \return the recovered JumpTable or NULL if there was no success
-JumpTable* Funcdata::recoverJumpTable(Funcdata& partial, PcodeOp* op, FlowInfo* flow, JumpTable::RecoveryMode& mode)
-
-{
+JumpTable* Funcdata::recoverJumpTable(Funcdata& partial, PcodeOp* op, FlowInfo* flow, JumpTable::RecoveryMode& mode) {
     JumpTable* jt;
 
     mode = JumpTable::success;
@@ -15544,18 +14892,14 @@ JumpTable* Funcdata::recoverJumpTable(Funcdata& partial, PcodeOp* op, FlowInfo* 
 /// For each jump-table, for each address, the corresponding basic block index is computed.
 /// This also calculates the \e default branch for each jump-table.
 /// \param flow is the flow object (mapping addresses to p-code ops)
-void Funcdata::switchOverJumpTables(const FlowInfo& flow)
-
-{
+void Funcdata::switchOverJumpTables(const FlowInfo& flow) {
     vector<JumpTable*>::iterator iter;
 
     for (iter = jumpvec.begin(); iter != jumpvec.end(); ++iter)
         (*iter)->switchOver(flow);
 }
 
-void Funcdata::installSwitchDefaults(void)
-
-{
+void Funcdata::installSwitchDefaults(void) {
     vector<JumpTable*>::iterator iter;
     for (iter = jumpvec.begin(); iter != jumpvec.end(); ++iter) {
         JumpTable* jt = *iter;
@@ -15570,9 +14914,7 @@ void Funcdata::installSwitchDefaults(void)
 /// For the current control-flow graph, (re)calculate the loop structure and dominance.
 /// This can be called multiple times as changes are made to control-flow.
 /// The structured hierarchy is also reset.
-void Funcdata::structureReset(void)
-
-{
+void Funcdata::structureReset(void) {
     vector<JumpTable*>::iterator iter;
     vector<FlowBlock*> rootlist;
 
@@ -15607,9 +14949,7 @@ void Funcdata::structureReset(void)
 /// \param pcop is the source Address
 /// \param pcdest is the destination Address
 /// \return \b true if a control-flow edge was successfully labeled
-bool Funcdata::forceGoto(const Address& pcop, const Address& pcdest)
-
-{
+bool Funcdata::forceGoto(const Address& pcop, const Address& pcdest) {
     FlowBlock *bl, *bl2;
     PcodeOp *op, *op2;
     int4 i, j;
@@ -15650,9 +14990,7 @@ bool Funcdata::forceGoto(const Address& pcop, const Address& pcdest)
 /// \param addr is the Address associated with (1 of the) CBRANCH ops
 /// \return the new basic block
 BlockBasic* Funcdata::nodeJoinCreateBlock(BlockBasic* block1, BlockBasic* block2, BlockBasic* exita, BlockBasic* exitb,
-                                          bool fora_block1ishigh, bool forb_block1ishigh, const Address& addr)
-
-{
+                                          bool fora_block1ishigh, bool forb_block1ishigh, const Address& addr) {
     BlockBasic* newblock = bblocks.newBlockBasic(this);
     newblock->setFlag(FlowBlock::f_joined_block);
     newblock->setInitialRange(addr, addr);
@@ -15691,9 +15029,7 @@ BlockBasic* Funcdata::nodeJoinCreateBlock(BlockBasic* block1, BlockBasic* block2
 /// Other data-flow is \b not affected.
 /// \param b is the given basic block
 /// \param inedge is the index of the indicated \e in edge
-BlockBasic* Funcdata::nodeSplitBlockEdge(BlockBasic* b, int4 inedge)
-
-{
+BlockBasic* Funcdata::nodeSplitBlockEdge(BlockBasic* b, int4 inedge) {
     FlowBlock* a = b->getIn(inedge);
     BlockBasic* bprime;
 
@@ -15748,9 +15084,7 @@ void Funcdata::nodeSplit(BlockBasic* b, int4 inedge)
 /// In(0) flows to Out(0) and In(1) flows to Out(1), or vice versa.
 /// \param bl is the given basic block
 /// \param swap is \b true to force In(0)->Out(1) and In(1)->Out(0)
-void Funcdata::removeFromFlowSplit(BlockBasic* bl, bool swap)
-
-{
+void Funcdata::removeFromFlowSplit(BlockBasic* bl, bool swap) {
     if (!bl->emptyOp())
         throw LowlevelError("Can only split the flow for an empty block");
     bblocks.removeFromFlowSplit(bl, swap);
@@ -15764,9 +15098,7 @@ void Funcdata::removeFromFlowSplit(BlockBasic* bl, bool swap)
 /// \param inblock is the given \e source block
 /// \param outbefore is the other side of the desired edge
 /// \param outafter is the new destination block desired
-void Funcdata::switchEdge(FlowBlock* inblock, BlockBasic* outbefore, FlowBlock* outafter)
-
-{
+void Funcdata::switchEdge(FlowBlock* inblock, BlockBasic* outbefore, FlowBlock* outafter) {
     bblocks.switchEdge(inblock, outbefore, outafter);
     structureReset();
 }
@@ -15775,9 +15107,7 @@ void Funcdata::switchEdge(FlowBlock* inblock, BlockBasic* outbefore, FlowBlock* 
 /// has the p-code from the output block concatenated to its own, and it inherits the output
 /// block's out edges.
 /// \param bl is the given basic block
-void Funcdata::spliceBlockBasic(BlockBasic* bl)
-
-{
+void Funcdata::spliceBlockBasic(BlockBasic* bl) {
     BlockBasic* outbl = (BlockBasic*)0;
     if (bl->sizeOut() == 1) {
         outbl = (BlockBasic*)bl->getOut(0);
@@ -15818,9 +15148,7 @@ void Funcdata::spliceBlockBasic(BlockBasic* bl)
 /// In the case of a \e branch, the p-code op is not cloned and null is returned.
 /// \param op is the given PcodeOp
 /// \return the cloned op or null
-PcodeOp* CloneBlockOps::buildOpClone(PcodeOp* op)
-
-{
+PcodeOp* CloneBlockOps::buildOpClone(PcodeOp* op) {
     PcodeOp* dup;
 
     if (op->isBranch()) {
@@ -15848,9 +15176,7 @@ PcodeOp* CloneBlockOps::buildOpClone(PcodeOp* op)
 /// as an output Varnode of a previously cloned PcodeOp.
 /// \param origOp is the given op whose output should be cloned
 /// \param cloneOp is the cloned version
-void CloneBlockOps::buildVarnodeOutput(PcodeOp* origOp, PcodeOp* cloneOp)
-
-{
+void CloneBlockOps::buildVarnodeOutput(PcodeOp* origOp, PcodeOp* cloneOp) {
     Varnode* opvn = origOp->getOut();
     Varnode* newvn;
 
@@ -15872,9 +15198,7 @@ void CloneBlockOps::buildVarnodeOutput(PcodeOp* origOp, PcodeOp* cloneOp)
 /// \param b is the original basic block
 /// \param bprime is the cloned block
 /// \param inedge is the incoming edge index that was split on
-void CloneBlockOps::cloneBlock(BlockBasic* b, BlockBasic* bprime, int4 inedge)
-
-{
+void CloneBlockOps::cloneBlock(BlockBasic* b, BlockBasic* bprime, int4 inedge) {
     PcodeOp *origOp, *cloneOp;
     list<PcodeOp*>::iterator iter;
 
@@ -15893,9 +15217,7 @@ void CloneBlockOps::cloneBlock(BlockBasic* b, BlockBasic* bprime, int4 inedge)
 /// \param ops is the list of ops to clone
 /// \param followOp is the point where the cloned ops are inserted
 /// \return the output Varnode of the last cloned op
-Varnode* CloneBlockOps::cloneExpression(vector<PcodeOp*>& ops, PcodeOp* followOp)
-
-{
+Varnode* CloneBlockOps::cloneExpression(vector<PcodeOp*>& ops, PcodeOp* followOp) {
     PcodeOp *origOp, *cloneOp;
     for (int4 i = 0; i < ops.size(); ++i) {
         origOp = ops[i];
@@ -15917,9 +15239,7 @@ Varnode* CloneBlockOps::cloneExpression(vector<PcodeOp*>& ops, PcodeOp* followOp
 /// between the ops. This routine also pulls an input Varnode out of original MULTIEQUAL ops and adds
 /// it back to the cloned MULTIEQUAL ops.
 /// \param inedge is the incoming edge index that was split on
-void CloneBlockOps::patchInputs(int4 inedge)
-
-{
+void CloneBlockOps::patchInputs(int4 inedge) {
     for (int4 pos = 0; pos < cloneList.size(); ++pos) {
         PcodeOp* origOp = cloneList[pos].origOp;
         PcodeOp* cloneOp = cloneList[pos].cloneOp;
@@ -15984,9 +15304,7 @@ void CloneBlockOps::patchInputs(int4 inedge)
 
 /// \param op is the given PcodeOp
 /// \param opc is the op-code to set
-void Funcdata::opSetOpcode(PcodeOp* op, OpCode opc)
-
-{
+void Funcdata::opSetOpcode(PcodeOp* op, OpCode opc) {
 #ifdef OPACTION_DEBUG
     if (opactdbg_active)
         debugModCheck(op);
@@ -15996,9 +15314,7 @@ void Funcdata::opSetOpcode(PcodeOp* op, OpCode opc)
 
 /// \param op is the given CPUI_RETURN op
 /// \param flag is one of \e halt, \e badinstruction, \e unimplemented, \e noreturn, or \e missing.
-void Funcdata::opMarkHalt(PcodeOp* op, uint4 flag)
-
-{
+void Funcdata::opMarkHalt(PcodeOp* op, uint4 flag) {
     if (op->code() != CPUI_RETURN)
         throw LowlevelError("Only RETURN pcode ops can be marked as halt");
     flag &= (PcodeOp::halt | PcodeOp::badinstruction | PcodeOp::unimplemented | PcodeOp::noreturn | PcodeOp::missing);
@@ -16009,9 +15325,7 @@ void Funcdata::opMarkHalt(PcodeOp* op, uint4 flag)
 
 /// The output Varnode becomes \e free but is not immediately deleted.
 /// \param op is the given PcodeOp
-void Funcdata::opUnsetOutput(PcodeOp* op)
-
-{
+void Funcdata::opUnsetOutput(PcodeOp* op) {
     Varnode* vn;
 
     vn = op->getOut();
@@ -16028,9 +15342,7 @@ void Funcdata::opUnsetOutput(PcodeOp* op)
 
 /// \param op is the specific PcodeOp
 /// \param vn is the output Varnode to set
-void Funcdata::opSetOutput(PcodeOp* op, Varnode* vn)
-
-{
+void Funcdata::opSetOutput(PcodeOp* op, Varnode* vn) {
     if (vn == op->getOut())
         return; // Already set to this vn
 #ifdef OPACTION_DEBUG
@@ -16051,9 +15363,7 @@ void Funcdata::opSetOutput(PcodeOp* op, Varnode* vn)
 /// The input Varnode is unlinked from the op.
 /// \param op is the given PcodeOp
 /// \param slot is the input slot to clear
-void Funcdata::opUnsetInput(PcodeOp* op, int4 slot)
-
-{
+void Funcdata::opUnsetInput(PcodeOp* op, int4 slot) {
     Varnode* vn = op->getIn(slot);
 
     vn->eraseDescend(op);
@@ -16063,9 +15373,7 @@ void Funcdata::opUnsetInput(PcodeOp* op, int4 slot)
 /// \param op is the given PcodeOp
 /// \param vn is the operand Varnode to set
 /// \param slot is the input slot where the Varnode is placed
-void Funcdata::opSetInput(PcodeOp* op, Varnode* vn, int4 slot)
-
-{
+void Funcdata::opSetInput(PcodeOp* op, Varnode* vn, int4 slot) {
     if (vn == op->getIn(slot))
         return;             // Already set to this vn
     if (vn->isConstant()) { // Constants should have only one descendant
@@ -16091,9 +15399,7 @@ void Funcdata::opSetInput(PcodeOp* op, Varnode* vn, int4 slot)
 /// \param op is the given PcodeOp
 /// \param slot1 is the first input slot being switched
 /// \param slot2 is the second input slot
-void Funcdata::opSwapInput(PcodeOp* op, int4 slot1, int4 slot2)
-
-{
+void Funcdata::opSwapInput(PcodeOp* op, int4 slot1, int4 slot2) {
 #ifdef OPACTION_DEBUG
     if (opactdbg_active)
         debugModCheck(op);
@@ -16110,9 +15416,7 @@ void Funcdata::opSwapInput(PcodeOp* op, int4 slot1, int4 slot2)
 /// \param op is the given PcodeOp
 /// \param bl is the basic block being inserted into
 /// \param iter indicates exactly where the op is inserted
-void Funcdata::opInsert(PcodeOp* op, BlockBasic* bl, list<PcodeOp*>::iterator iter)
-
-{
+void Funcdata::opInsert(PcodeOp* op, BlockBasic* bl, list<PcodeOp*>::iterator iter) {
 #ifdef OPACTION_DEBUG
     if (opactdbg_active)
         debugModCheck(op);
@@ -16124,9 +15428,7 @@ void Funcdata::opInsert(PcodeOp* op, BlockBasic* bl, list<PcodeOp*>::iterator it
 /// The op is taken out of its basic block and put into the dead list. If the removal
 /// is permanent the input and output Varnodes should be unset.
 /// \param op is the given PcodeOp
-void Funcdata::opUninsert(PcodeOp* op)
-
-{
+void Funcdata::opUninsert(PcodeOp* op) {
 #ifdef OPACTION_DEBUG
     if (opactdbg_active)
         debugModCheck(op);
@@ -16139,9 +15441,7 @@ void Funcdata::opUninsert(PcodeOp* op)
 /// removed from its basic block. This will \e not change block connections.  The PcodeOp
 /// objects remains in the \e dead list.
 /// \param op is the given PcodeOp
-void Funcdata::opUnlink(PcodeOp* op)
-
-{
+void Funcdata::opUnlink(PcodeOp* op) {
     int4 i;
 #ifdef OPACTION_DEBUG
     if (opactdbg_active)
@@ -16163,9 +15463,7 @@ void Funcdata::opUnlink(PcodeOp* op)
 ///   - or all descendants of output are also going to be destroyed
 ///
 /// \param op is the given PcodeOp
-void Funcdata::opDestroy(PcodeOp* op)
-
-{
+void Funcdata::opDestroy(PcodeOp* op) {
 #ifdef OPACTION_DEBUG
     if (opactdbg_active)
         debugModCheck(op);
@@ -16188,9 +15486,7 @@ void Funcdata::opDestroy(PcodeOp* op)
 /// path of their output is to the given op, and they are not a CALL or are otherwise special.
 /// \param op is the given PcodeOp to remove
 /// \param scratch is scratch space for holding PcodeOps being examined
-void Funcdata::opDestroyRecursive(PcodeOp* op, vector<PcodeOp*>& scratch)
-
-{
+void Funcdata::opDestroyRecursive(PcodeOp* op, vector<PcodeOp*>& scratch) {
     scratch.clear();
     scratch.push_back(op);
     int4 pos = 0;
@@ -16216,9 +15512,7 @@ void Funcdata::opDestroyRecursive(PcodeOp* op, vector<PcodeOp*>& scratch)
 /// been replaced by something else.  The op is expected to be \e dead with none of its inputs
 /// or outputs linked to anything else.  Both the PcodeOp and all the input/output Varnodes are destroyed.
 /// \param op is the given PcodeOp
-void Funcdata::opDestroyRaw(PcodeOp* op)
-
-{
+void Funcdata::opDestroyRaw(PcodeOp* op) {
     for (int4 i = 0; i < op->numInput(); ++i)
         destroyVarnode(op->getIn(i));
     if (op->getOut() != (Varnode*)0)
@@ -16230,9 +15524,7 @@ void Funcdata::opDestroyRaw(PcodeOp* op)
 /// op are resized and then filled in from the specified array.
 /// \param op is the given PcodeOp to set
 /// \param vvec is the specified array of new input Varnodes
-void Funcdata::opSetAllInput(PcodeOp* op, const vector<Varnode*>& vvec)
-
-{
+void Funcdata::opSetAllInput(PcodeOp* op, const vector<Varnode*>& vvec) {
     int4 i;
 
 #ifdef OPACTION_DEBUG
@@ -16254,9 +15546,7 @@ void Funcdata::opSetAllInput(PcodeOp* op, const vector<Varnode*>& vvec)
 /// specified slot is decreased by one.
 /// \param op is the given PcodeOp
 /// \param slot is the index of the specified slot to remove
-void Funcdata::opRemoveInput(PcodeOp* op, int4 slot)
-
-{
+void Funcdata::opRemoveInput(PcodeOp* op, int4 slot) {
 #ifdef OPACTION_DEBUG
     if (opactdbg_active)
         debugModCheck(op);
@@ -16271,9 +15561,7 @@ void Funcdata::opRemoveInput(PcodeOp* op, int4 slot)
 /// \param op is the given PcodeOp
 /// \param vn is the given Varnode to insert
 /// \param slot is the input index to insert at
-void Funcdata::opInsertInput(PcodeOp* op, Varnode* vn, int4 slot)
-
-{
+void Funcdata::opInsertInput(PcodeOp* op, Varnode* vn, int4 slot) {
 #ifdef OPACTION_DEBUG
     if (opactdbg_active)
         debugModCheck(op);
@@ -16285,9 +15573,7 @@ void Funcdata::opInsertInput(PcodeOp* op, Varnode* vn, int4 slot)
 /// \param inputs is the number of operands the new op will have
 /// \param pc is the Address associated with the new op
 /// \return the new PcodeOp
-PcodeOp* Funcdata::newOp(int4 inputs, const Address& pc)
-
-{
+PcodeOp* Funcdata::newOp(int4 inputs, const Address& pc) {
     return obank.create(inputs, pc);
 }
 
@@ -16295,9 +15581,7 @@ PcodeOp* Funcdata::newOp(int4 inputs, const Address& pc)
 /// \param inputs is the number of operands the new op will have
 /// \param sq is the sequence number (Address and sub-index) of the new op
 /// \return the new PcodeOp
-PcodeOp* Funcdata::newOp(int4 inputs, const SeqNum& sq)
-
-{
+PcodeOp* Funcdata::newOp(int4 inputs, const SeqNum& sq) {
     return obank.create(inputs, sq);
 }
 
@@ -16308,9 +15592,7 @@ PcodeOp* Funcdata::newOp(int4 inputs, const SeqNum& sq)
 ///
 /// \param op is the given PcodeOp to insert
 /// \param follow is the op to insert before
-void Funcdata::opInsertBefore(PcodeOp* op, PcodeOp* follow)
-
-{
+void Funcdata::opInsertBefore(PcodeOp* op, PcodeOp* follow) {
     list<PcodeOp*>::iterator iter = follow->getBasicIter();
     BlockBasic* parent = follow->getParent();
 
@@ -16336,9 +15618,7 @@ void Funcdata::opInsertBefore(PcodeOp* op, PcodeOp* follow)
 ///
 /// \param op is the given PcodeOp to insert
 /// \param prev is the op to insert after
-void Funcdata::opInsertAfter(PcodeOp* op, PcodeOp* prev)
-
-{
+void Funcdata::opInsertAfter(PcodeOp* op, PcodeOp* prev) {
     if (prev->isMarker()) {
         if (prev->code() == CPUI_INDIRECT) {
             Varnode* invn = prev->getIn(1);
@@ -16376,9 +15656,7 @@ void Funcdata::opInsertAfter(PcodeOp* op, PcodeOp* prev)
 ///
 /// \param op is the given PcodeOp to insert
 /// \param bl is the basic block to insert into
-void Funcdata::opInsertBegin(PcodeOp* op, BlockBasic* bl)
-
-{
+void Funcdata::opInsertBegin(PcodeOp* op, BlockBasic* bl) {
     list<PcodeOp*>::iterator iter = bl->beginOp();
 
     if (op->code() != CPUI_MULTIEQUAL) {
@@ -16398,9 +15676,7 @@ void Funcdata::opInsertBegin(PcodeOp* op, BlockBasic* bl)
 ///
 /// \param op is the given PcodeOp to insert
 /// \param bl is the basic block to insert into
-void Funcdata::opInsertEnd(PcodeOp* op, BlockBasic* bl)
-
-{
+void Funcdata::opInsertEnd(PcodeOp* op, BlockBasic* bl) {
     list<PcodeOp*>::iterator iter = bl->endOp();
 
     if (iter != bl->beginOp()) {
@@ -16422,9 +15698,7 @@ void Funcdata::opInsertEnd(PcodeOp* op, BlockBasic* bl)
 /// \param stackptr is the \e spacebase register Varnode (if available)
 /// \param insertafter is \b true if new ops are inserted \e after the insertion point
 /// \return the \e unique space Varnode holding the calculated offset
-Varnode* Funcdata::createStackRef(AddrSpace* spc, uintb off, PcodeOp* op, Varnode* stackptr, bool insertafter)
-
-{
+Varnode* Funcdata::createStackRef(AddrSpace* spc, uintb off, PcodeOp* op, Varnode* stackptr, bool insertafter) {
     PcodeOp* addop;
     Varnode* addout;
     int4 addrsize;
@@ -16504,9 +15778,7 @@ PcodeOp* Funcdata::opStackStore(AddrSpace* spc, uintb off, PcodeOp* op, bool ins
 /// \param stackref is the \e spacebase register Varnode (if available)
 /// \param insertafter is \b true if new ops are inserted \e after the insertion point
 /// \return the \e unique space Varnode holding the result of the LOAD
-Varnode* Funcdata::opStackLoad(AddrSpace* spc, uintb off, uint4 sz, PcodeOp* op, Varnode* stackref, bool insertafter)
-
-{
+Varnode* Funcdata::opStackLoad(AddrSpace* spc, uintb off, uint4 sz, PcodeOp* op, Varnode* stackref, bool insertafter) {
     Varnode* addout = createStackRef(spc, off, op, stackref, insertafter);
     PcodeOp* loadop = newOp(2, op->getAddr());
     opSetOpcode(loadop, CPUI_LOAD);
@@ -16523,9 +15795,7 @@ Varnode* Funcdata::opStackLoad(AddrSpace* spc, uintb off, uint4 sz, PcodeOp* op,
 /// \param op is the point at which to insert the BOOL_NEGATE op
 /// \param insertafter is \b true if the BOOL_NEGATE is inserted after, otherwise its inserted before
 /// \return the result Varnode
-Varnode* Funcdata::opBoolNegate(Varnode* vn, PcodeOp* op, bool insertafter)
-
-{
+Varnode* Funcdata::opBoolNegate(Varnode* vn, PcodeOp* op, bool insertafter) {
     PcodeOp* negateop = newOp(1, op->getAddr());
     opSetOpcode(negateop, CPUI_BOOL_NEGATE);
     Varnode* resvn = newUniqueOut(1, negateop);
@@ -16542,9 +15812,7 @@ Varnode* Funcdata::opBoolNegate(Varnode* vn, PcodeOp* op, bool insertafter)
 /// Varnode is marked as \e implicit and has its data-type set
 /// \param op is the given PTRADD
 /// \param finalize is \b true if finalization is needed for any new PcodeOp
-void Funcdata::opUndoPtradd(PcodeOp* op, bool finalize)
-
-{
+void Funcdata::opUndoPtradd(PcodeOp* op, bool finalize) {
     Varnode* multVn = op->getIn(2);
     int4 multSize = multVn->getOffset(); // Size the PTRADD thinks we are pointing
 
@@ -16580,9 +15848,7 @@ void Funcdata::opUndoPtradd(PcodeOp* op, bool finalize)
 /// \param op is the PcodeOp to clone
 /// \param seq is the (possibly custom) sequence number to associate with the clone
 /// \return the cloned PcodeOp
-PcodeOp* Funcdata::cloneOp(const PcodeOp* op, const SeqNum& seq)
-
-{
+PcodeOp* Funcdata::cloneOp(const PcodeOp* op, const SeqNum& seq) {
     PcodeOp* newop = newOp(op->numInput(), seq);
     opSetOpcode(newop, op->code());
     uint4 fl = op->flags & (PcodeOp::startmark | PcodeOp::startbasic);
@@ -16596,9 +15862,7 @@ PcodeOp* Funcdata::cloneOp(const PcodeOp* op, const SeqNum& seq)
 
 /// Return the first CPUI_RETURN operation that is not dead or an artificial halt
 /// \return a representative CPUI_RETURN op or NULL if there are none
-PcodeOp* Funcdata::getFirstReturnOp(void) const
-
-{
+PcodeOp* Funcdata::getFirstReturnOp(void) const {
     list<PcodeOp*>::const_iterator iter, iterend;
     iterend = endOp(CPUI_RETURN);
     for (iter = beginOp(CPUI_RETURN); iter != iterend; ++iter) {
@@ -16622,9 +15886,7 @@ PcodeOp* Funcdata::getFirstReturnOp(void) const
 /// \param in2 is the second operand
 /// \param in3 is the optional third param
 /// \return the new PcodeOp
-PcodeOp* Funcdata::newOpBefore(PcodeOp* follow, OpCode opc, Varnode* in1, Varnode* in2, Varnode* in3)
-
-{
+PcodeOp* Funcdata::newOpBefore(PcodeOp* follow, OpCode opc, Varnode* in1, Varnode* in2, Varnode* in3) {
     PcodeOp* newop;
     int4 sz;
 
@@ -16649,9 +15911,7 @@ PcodeOp* Funcdata::newOpBefore(PcodeOp* follow, OpCode opc, Varnode* in1, Varnod
 /// \param sz is the number of bytes in the storage range
 /// \param extraFlags are extra boolean properties to put on the INDIRECT
 /// \return the new CPUI_INDIRECT op
-PcodeOp* Funcdata::newIndirectOp(PcodeOp* indeffect, const Address& addr, int4 sz, uint4 extraFlags)
-
-{
+PcodeOp* Funcdata::newIndirectOp(PcodeOp* indeffect, const Address& addr, int4 sz, uint4 extraFlags) {
     Varnode* newin;
     PcodeOp* newop;
 
@@ -16676,9 +15936,7 @@ PcodeOp* Funcdata::newIndirectOp(PcodeOp* indeffect, const Address& addr, int4 s
 /// \param sz is the number of bytes in the storage range
 /// \param possibleout is \b true if the output should be treated as a \e directwrite.
 /// \return the new CPUI_INDIRECT op
-PcodeOp* Funcdata::newIndirectCreation(PcodeOp* indeffect, const Address& addr, int4 sz, bool possibleout)
-
-{
+PcodeOp* Funcdata::newIndirectCreation(PcodeOp* indeffect, const Address& addr, int4 sz, bool possibleout) {
     Varnode *newout, *newin;
     PcodeOp* newop;
 
@@ -16702,9 +15960,7 @@ PcodeOp* Funcdata::newIndirectCreation(PcodeOp* indeffect, const Address& addr, 
 /// that defines it, and the value contained by the Varnode is not explicitly calculable.
 /// \param indop is the given CPUI_INDIRECT op
 /// \param possibleOutput is \b true if INDIRECT should be marked as a possible call output
-void Funcdata::markIndirectCreation(PcodeOp* indop, bool possibleOutput)
-
-{
+void Funcdata::markIndirectCreation(PcodeOp* indop, bool possibleOutput) {
     Varnode* outvn = indop->getOut();
     Varnode* in0 = indop->getIn(0);
 
@@ -16722,9 +15978,7 @@ void Funcdata::markIndirectCreation(PcodeOp* indop, bool possibleOutput)
 /// The caller can provide a bounding range that constrains where control can flow to.
 /// \param baddr is the beginning of the constraining range
 /// \param eaddr is the end of the constraining range
-void Funcdata::followFlow(const Address& baddr, const Address& eaddr)
-
-{
+void Funcdata::followFlow(const Address& baddr, const Address& eaddr) {
     if (!obank.empty()) {
         if ((flags & blocks_generated) == 0)
             throw LowlevelError("Function loaded for inlining");
@@ -16766,9 +16020,7 @@ void Funcdata::followFlow(const Address& baddr, const Address& eaddr)
 /// basic blocks are generated.
 /// \param fd is the partial function to clone
 /// \param flow is partial function's flow information
-void Funcdata::truncatedFlow(const Funcdata* fd, const FlowInfo* flow)
-
-{
+void Funcdata::truncatedFlow(const Funcdata* fd, const FlowInfo* flow) {
     if (!obank.empty())
         throw LowlevelError("Trying to do truncated flow on pre-existing pcode");
 
@@ -16827,9 +16079,7 @@ void Funcdata::truncatedFlow(const Funcdata* fd, const FlowInfo* flow)
 /// \param flow is the flow object being injected
 /// \param callop is the site of the injection
 /// \return 0 for a successful inlining with the easy model, 1 for the hard model, -1 if inlining was not successful
-int4 Funcdata::inlineFlow(Funcdata* inlinefd, FlowInfo& flow, PcodeOp* callop)
-
-{
+int4 Funcdata::inlineFlow(Funcdata* inlinefd, FlowInfo& flow, PcodeOp* callop) {
     inlinefd->getArch()->clearAnalysis(inlinefd);
     FlowInfo inlineflow(*inlinefd, inlinefd->obank, inlinefd->bblocks, inlinefd->qlst);
     inlinefd->obank.setUniqId(obank.getUniqId());
@@ -16932,9 +16182,7 @@ PcodeOp* Funcdata::findPrimaryBranch(const Address& addr, bool findBranch, bool 
 ///
 /// \param op is comparison PcodeOp
 /// \return true if a valid replacement was performed
-bool Funcdata::replaceLessequal(PcodeOp* op)
-
-{
+bool Funcdata::replaceLessequal(PcodeOp* op) {
     Varnode* vn;
     int4 i;
     uintb val;
@@ -16977,9 +16225,7 @@ bool Funcdata::replaceLessequal(PcodeOp* op)
 /// know the first input is formed with INT_ADD. Distribute the coefficient to the INT_ADD inputs.
 /// \param op is the given PcodeOp
 /// \return \b true if the action was performed
-bool Funcdata::distributeIntMultAdd(PcodeOp* op)
-
-{
+bool Funcdata::distributeIntMultAdd(PcodeOp* op) {
     Varnode *newvn0, *newvn1;
     PcodeOp* addop = op->getIn(0)->getDef();
     Varnode* vn0 = addop->getIn(0);
@@ -17036,9 +16282,7 @@ bool Funcdata::distributeIntMultAdd(PcodeOp* op)
 /// Otherwise no change is made and \b false is returned.
 /// \param vn is the given Varnode
 /// \return \b true if a change was made
-bool Funcdata::collapseIntMultMult(Varnode* vn)
-
-{
+bool Funcdata::collapseIntMultMult(Varnode* vn) {
     if (!vn->isWritten())
         return false;
     PcodeOp* op = vn->getDef();
@@ -17072,9 +16316,7 @@ bool Funcdata::collapseIntMultMult(Varnode* vn)
 /// \param vn is the given Varnode to COPY
 /// \param point is the PcodeOp where the copy needs to be available
 /// \return the \e unique Varnode COPY
-Varnode* Funcdata::buildCopyTemp(Varnode* vn, PcodeOp* point)
-
-{
+Varnode* Funcdata::buildCopyTemp(Varnode* vn, PcodeOp* point) {
     PcodeOp* otherOp = (PcodeOp*)0;
     PcodeOp* usedCopy = (PcodeOp*)0;
     list<PcodeOp*>::const_iterator iter;
@@ -17136,9 +16378,7 @@ Varnode* Funcdata::buildCopyTemp(Varnode* vn, PcodeOp* point)
 /// \param allowOpRemoval if \b true allow for removal of BOOL_NEGATE ops to achieve flip
 /// \return 0 if the change normalizes, 1 if the change denormalizes or is ambivalent, 2 if flip in place is not
 /// possible
-int4 Funcdata::opFlipInPlaceTest(PcodeOp* op, vector<PcodeOp*>& fliplist, bool allowOpRemoval)
-
-{
+int4 Funcdata::opFlipInPlaceTest(PcodeOp* op, vector<PcodeOp*>& fliplist, bool allowOpRemoval) {
     Varnode* vn;
     int4 subtest1, subtest2;
     switch (op->code()) {
@@ -17210,9 +16450,7 @@ int4 Funcdata::opFlipInPlaceTest(PcodeOp* op, vector<PcodeOp*>& fliplist, bool a
 /// The precomputed list of PcodeOps have their op-codes modified to
 /// facilitate the flip.
 /// \param fliplist is the list of PcodeOps to modify
-void Funcdata::opFlipInPlaceExecute(vector<PcodeOp*>& fliplist)
-
-{
+void Funcdata::opFlipInPlaceExecute(vector<PcodeOp*>& fliplist) {
     Varnode* vn;
     for (int4 i = 0; i < fliplist.size(); ++i) {
         PcodeOp* op = fliplist[i];
@@ -17249,9 +16487,7 @@ void Funcdata::opFlipInPlaceExecute(vector<PcodeOp*>& fliplist)
 /// Only the \b boolean_flip flag and the comparison op's opcode are affected.
 /// \param cbranch is CBRANCH to modify
 /// \return \b true if the ops were successfully modified
-bool Funcdata::opNormalizeFlip(PcodeOp* cbranch)
-
-{
+bool Funcdata::opNormalizeFlip(PcodeOp* cbranch) {
     Varnode* boolVn = cbranch->getIn(1);
     if (!boolVn->isWritten())
         return false;
@@ -17275,9 +16511,7 @@ bool Funcdata::opNormalizeFlip(PcodeOp* cbranch)
 /// the old STORE are converted to a COPY or SUBPIECE, depending on the overlap of the
 /// INDIRECT output with the COPY output.
 /// \param copyOp is the new COPY converted from a STORE
-void Funcdata::opCollapseIndirectsForCopy(PcodeOp* copyOp)
-
-{
+void Funcdata::opCollapseIndirectsForCopy(PcodeOp* copyOp) {
     BlockBasic* bb = copyOp->getParent();
     list<PcodeOp*>::iterator iter = copyOp->getBasicIter();
     while (iter != bb->beginOp()) {
@@ -17395,9 +16629,7 @@ void Funcdata::opCollapseIndirectsForCopy(PcodeOp* copyOp)
 /// For the given op with indirect effects, run through its INDIRECTs, and
 /// if there is no longer a possible alias for an INDIRECT address, remove the INDIRECT.
 /// \param effectOp is the given op with indirect effects
-void Funcdata::opCollapseIndirectsForAlias(PcodeOp* effectOp)
-
-{
+void Funcdata::opCollapseIndirectsForAlias(PcodeOp* effectOp) {
     effectOp->clearAdditionalFlag(PcodeOp::store_aliasupdate);
     BlockBasic* bb = effectOp->getParent();
     list<PcodeOp*>::iterator iter = effectOp->getBasicIter();
@@ -17442,9 +16674,7 @@ void Funcdata::opCollapseIndirectsForAlias(PcodeOp* effectOp)
 /// \param bl is the indicated basic block
 /// \param earliest is the specified op to be earlier than
 /// \return the discovered duplicate PcodeOp or NULL
-PcodeOp* Funcdata::cseFindInBlock(PcodeOp* op, Varnode* vn, BlockBasic* bl, PcodeOp* earliest)
-
-{
+PcodeOp* Funcdata::cseFindInBlock(PcodeOp* op, Varnode* vn, BlockBasic* bl, PcodeOp* earliest) {
     list<PcodeOp*>::const_iterator iter;
 
     for (iter = vn->beginDescend(); iter != vn->endDescend(); ++iter) {
@@ -17478,9 +16708,7 @@ PcodeOp* Funcdata::cseFindInBlock(PcodeOp* op, Varnode* vn, BlockBasic* bl, Pcod
 /// \param op1 is the first of the given PcodeOps
 /// \param op2 is the second given PcodeOp
 /// \return the dominating PcodeOp
-PcodeOp* Funcdata::cseElimination(PcodeOp* op1, PcodeOp* op2)
-
-{
+PcodeOp* Funcdata::cseElimination(PcodeOp* op1, PcodeOp* op2) {
     PcodeOp* replace;
 
     if (op1->getParent() == op2->getParent()) {
@@ -17525,9 +16753,7 @@ PcodeOp* Funcdata::cseElimination(PcodeOp* op1, PcodeOp* op2)
 /// \param a is the first pair
 /// \param b is the second pair
 /// \return \b true if the first comes before the second
-static bool compareCseHash(const pair<uintm, PcodeOp*>& a, const pair<uintm, PcodeOp*>& b)
-
-{
+static bool compareCseHash(const pair<uintm, PcodeOp*>& a, const pair<uintm, PcodeOp*>& b) {
     return (a.first < b.first);
 }
 
@@ -17539,9 +16765,7 @@ static bool compareCseHash(const pair<uintm, PcodeOp*>& a, const pair<uintm, Pco
 /// then does secondary testing and eliminates any redundancy it finds.
 /// \param list is the list of (hash, PcodeOp) pairs
 /// \param outlist will hold Varnodes produced by duplicate calculations
-void Funcdata::cseEliminateList(vector<pair<uintm, PcodeOp*>>& list, vector<Varnode*>& outlist)
-
-{
+void Funcdata::cseEliminateList(vector<pair<uintm, PcodeOp*>>& list, vector<Varnode*>& outlist) {
     PcodeOp *op1, *op2, *resop;
     vector<pair<uintm, PcodeOp*>>::iterator liter1, liter2;
 
@@ -17579,9 +16803,7 @@ void Funcdata::cseEliminateList(vector<pair<uintm, PcodeOp*>>& list, vector<Varn
 /// \param op is the given PcodeOp
 /// \param lastOp is the PcodeOp to move past
 /// \return \b true if the move is possible
-bool Funcdata::moveRespectingCover(PcodeOp* op, PcodeOp* lastOp)
-
-{
+bool Funcdata::moveRespectingCover(PcodeOp* op, PcodeOp* lastOp) {
     if (op == lastOp)
         return true; // Nothing to move past
     if (op->isCall())
@@ -17656,9 +16878,7 @@ bool Funcdata::moveRespectingCover(PcodeOp* op, PcodeOp* lastOp)
 /// Properties of a given storage location are gathered from symbol information and
 /// applied to the given Varnode.
 /// \param vn is the given Varnode
-void Funcdata::setVarnodeProperties(Varnode* vn) const
-
-{
+void Funcdata::setVarnodeProperties(Varnode* vn) const {
     if (!vn->isMapped()) {
         // One more chance to find entry, now that we know usepoint
         uint4 vflags = 0;
@@ -17679,9 +16899,7 @@ void Funcdata::setVarnodeProperties(Varnode* vn) const
 /// a dedicated HighVariable, that contains only the one Varnode if necessary.
 /// \param vn is the given Varnode
 /// \return the assigned HighVariable or NULL if one is not assigned
-HighVariable* Funcdata::assignHigh(Varnode* vn)
-
-{
+HighVariable* Funcdata::assignHigh(Varnode* vn) {
     if ((flags & highlevel_on) != 0) {
         if (vn->hasCover())
             vn->calcCover();
@@ -17699,9 +16917,7 @@ HighVariable* Funcdata::assignHigh(Varnode* vn)
 /// \param s is the size of the Varnode in bytes
 /// \param constant_val is the indicated constant value
 /// \return the new Varnode object
-Varnode* Funcdata::newConstant(int4 s, uintb constant_val)
-
-{
+Varnode* Funcdata::newConstant(int4 s, uintb constant_val) {
     Datatype* ct = glb->types->getBase(s, TYPE_UNKNOWN);
 
     Varnode* vn = vbank.create(s, glb->getConstant(constant_val), ct);
@@ -17716,9 +16932,7 @@ Varnode* Funcdata::newConstant(int4 s, uintb constant_val)
 /// \param s is the size of the Varnode in bytes
 /// \param ct is an optional data-type to associated with the Varnode
 /// \return the newly allocated \e temporary Varnode
-Varnode* Funcdata::newUnique(int4 s, Datatype* ct)
-
-{
+Varnode* Funcdata::newUnique(int4 s, Datatype* ct) {
     if (ct == (Datatype*)0)
         ct = glb->types->getBase(s, TYPE_UNKNOWN);
     Varnode* vn = vbank.createUnique(s, ct);
@@ -17737,9 +16951,7 @@ Varnode* Funcdata::newUnique(int4 s, Datatype* ct)
 /// \param m is the storage Address of the Varnode
 /// \param op is the given PcodeOp whose output is created
 /// \return the new Varnode object
-Varnode* Funcdata::newVarnodeOut(int4 s, const Address& m, PcodeOp* op)
-
-{
+Varnode* Funcdata::newVarnodeOut(int4 s, const Address& m, PcodeOp* op) {
     Varnode* vn;
     Datatype* ct = glb->types->getBase(s, TYPE_UNKNOWN);
     if (m.isValidRange(s)) {
@@ -17768,9 +16980,7 @@ Varnode* Funcdata::newVarnodeOut(int4 s, const Address& m, PcodeOp* op)
 /// \param s is the size of the new Varnode in bytes
 /// \param op is the given PcodeOp whose output is created
 /// \return the new temporary register Varnode
-Varnode* Funcdata::newUniqueOut(int4 s, PcodeOp* op)
-
-{
+Varnode* Funcdata::newUniqueOut(int4 s, PcodeOp* op) {
     Datatype* ct = glb->types->getBase(s, TYPE_UNKNOWN);
     Varnode* vn = vbank.createDefUnique(s, ct, op);
     op->setOutput(vn);
@@ -17787,9 +16997,7 @@ Varnode* Funcdata::newUniqueOut(int4 s, PcodeOp* op)
 /// \param m is the storage Address of the Varnode
 /// \param ct is a data-type to associate with the Varnode
 /// \return the newly allocated Varnode object
-Varnode* Funcdata::newVarnode(int4 s, const Address& m, Datatype* ct)
-
-{
+Varnode* Funcdata::newVarnode(int4 s, const Address& m, Datatype* ct) {
     Varnode* vn;
 
     if (ct == (const Datatype*)0)
@@ -17819,9 +17027,7 @@ Varnode* Funcdata::newVarnode(int4 s, const Address& m, Datatype* ct)
 /// it is holding an indirect effect for.
 /// \param op is the PcodeOp to encode in the annotation
 /// \return the newly allocated \e annotation Varnode
-Varnode* Funcdata::newVarnodeIop(PcodeOp* op)
-
-{
+Varnode* Funcdata::newVarnodeIop(PcodeOp* op) {
     Datatype* ct = glb->types->getBase(sizeof(op), TYPE_UNKNOWN);
     AddrSpace* cspc = glb->getIopSpace();
     Varnode* vn = vbank.create(sizeof(op), Address(cspc, (uintb)(uintp)op), ct);
@@ -17833,9 +17039,7 @@ Varnode* Funcdata::newVarnodeIop(PcodeOp* op)
 /// These are used for LOAD and STORE p-code ops in particular.
 /// \param spc is the address space to encode
 /// \return the newly allocated constant Varnode
-Varnode* Funcdata::newVarnodeSpace(AddrSpace* spc)
-
-{
+Varnode* Funcdata::newVarnodeSpace(AddrSpace* spc) {
     Datatype* ct = glb->types->getBase(sizeof(spc), TYPE_UNKNOWN);
 
     Varnode* vn = vbank.create(sizeof(spc), glb->createConstFromSpace(spc), ct);
@@ -17848,9 +17052,7 @@ Varnode* Funcdata::newVarnodeSpace(AddrSpace* spc)
 /// to their associated call specification.
 /// \param fc is the call specification to encode
 /// \return the newly allocated \e annotation Varnode
-Varnode* Funcdata::newVarnodeCallSpecs(FuncCallSpecs* fc)
-
-{
+Varnode* Funcdata::newVarnodeCallSpecs(FuncCallSpecs* fc) {
     Datatype* ct = glb->types->getBase(sizeof(fc), TYPE_UNKNOWN);
 
     AddrSpace* cspc = glb->getFspecSpace();
@@ -17865,9 +17067,7 @@ Varnode* Funcdata::newVarnodeCallSpecs(FuncCallSpecs* fc)
 /// p-code operations to hold destination addresses.
 /// \param m is the Address to encode
 /// \return the newly allocated \e annotation Varnode
-Varnode* Funcdata::newCodeRef(const Address& m)
-
-{
+Varnode* Funcdata::newCodeRef(const Address& m) {
     Varnode* vn;
     Datatype* ct;
 
@@ -17882,9 +17082,7 @@ Varnode* Funcdata::newCodeRef(const Address& m)
 /// \param base is the address space of the Varnode
 /// \param off is the offset into the address space of the Varnode
 /// \return the newly allocated Varnode
-Varnode* Funcdata::newVarnode(int4 s, AddrSpace* base, uintb off)
-
-{
+Varnode* Funcdata::newVarnode(int4 s, AddrSpace* base, uintb off) {
     Varnode* vn;
 
     vn = newVarnode(s, Address(base, off));
@@ -17895,9 +17093,7 @@ Varnode* Funcdata::newVarnode(int4 s, AddrSpace* base, uintb off)
 /// Internal factory for copying Varnodes from another Funcdata object into \b this.
 /// \param vn is the Varnode to clone
 /// \return the cloned Varnode (contained by \b this)
-Varnode* Funcdata::cloneVarnode(const Varnode* vn)
-
-{
+Varnode* Funcdata::cloneVarnode(const Varnode* vn) {
     Varnode* newvn;
 
     newvn = vbank.create(vn->getSize(), vn->getAddr(), vn->getType());
@@ -17913,9 +17109,7 @@ Varnode* Funcdata::cloneVarnode(const Varnode* vn)
 /// References to the Varnode are replaced with NULL pointers and the object is freed,
 /// with no possibility of resuse.
 /// \param vn is the Varnode to delete
-void Funcdata::destroyVarnode(Varnode* vn)
-
-{
+void Funcdata::destroyVarnode(Varnode* vn) {
     list<PcodeOp*>::const_iterator iter;
 
     for (iter = vn->beginDescend(); iter != vn->endDescend(); ++iter) {
@@ -17939,9 +17133,7 @@ void Funcdata::destroyVarnode(Varnode* vn)
 /// If so, record the storage with the matching laned register record.
 /// \param sz is the size of the storage range in bytes
 /// \param addr is the starting address of the storage range
-void Funcdata::checkForLanedRegister(int4 sz, const Address& addr)
-
-{
+void Funcdata::checkForLanedRegister(int4 sz, const Address& addr) {
     const LanedRegister* lanedRegister = glb->getLanedRegister(addr, sz);
     if (lanedRegister == (const LanedRegister*)0)
         return;
@@ -17957,9 +17149,7 @@ void Funcdata::checkForLanedRegister(int4 sz, const Address& addr)
 /// part of the value of the Symbol, NULL is returned.
 /// \param nm is the name to search for
 /// \return the matching HighVariable or NULL
-HighVariable* Funcdata::findHigh(const string& nm) const
-
-{
+HighVariable* Funcdata::findHigh(const string& nm) const {
     vector<Symbol*> symList;
     localmap->queryByName(nm, symList);
     if (symList.empty())
@@ -17982,9 +17172,7 @@ HighVariable* Funcdata::findHigh(const string& nm) const
 /// exception is thrown.
 /// \param vn is the given Varnode to mark as an input
 /// \return the marked Varnode
-Varnode* Funcdata::setInputVarnode(Varnode* vn)
-
-{
+Varnode* Funcdata::setInputVarnode(Varnode* vn) {
     Varnode* invn;
 
     if (vn->isInput())
@@ -18024,9 +17212,7 @@ Varnode* Funcdata::setInputVarnode(Varnode* vn)
 /// defined as SUBPIECEs of the new Varnode.  The original Varnodes are destroyed.
 /// \param vnHi is the most significant Varnode to combine
 /// \param vnLo is the least significant Varnode
-void Funcdata::combineInputVarnodes(Varnode* vnHi, Varnode* vnLo)
-
-{
+void Funcdata::combineInputVarnodes(Varnode* vnHi, Varnode* vnLo) {
     if (!vnHi->isInput() || !vnLo->isInput())
         throw LowlevelError("Varnodes being combined are not inputs");
     bool isContiguous;
@@ -18104,9 +17290,7 @@ void Funcdata::combineInputVarnodes(Varnode* vnHi, Varnode* vnLo)
 /// \param val is the 128-bit value in 2 64-bit chunks
 /// \param op is point before which any new PcodeOp should get inserted
 /// \return the new effective constant Varnode
-Varnode* Funcdata::newExtendedConstant(int4 s, uint8* val, PcodeOp* op)
-
-{
+Varnode* Funcdata::newExtendedConstant(int4 s, uint8* val, PcodeOp* op) {
     if (s <= 8)
         return newConstant(s, val[0]);
     Varnode* newConstVn;
@@ -18135,9 +17319,7 @@ Varnode* Funcdata::newExtendedConstant(int4 s, uint8* val, PcodeOp* op)
 /// an exception is thrown.
 /// \param addr is the starting address of the range
 /// \param sz is the number of bytes in the range
-void Funcdata::adjustInputVarnodes(const Address& addr, int4 sz)
-
-{
+void Funcdata::adjustInputVarnodes(const Address& addr, int4 sz) {
     Address endaddr = addr + (sz - 1);
     vector<Varnode*> inlist;
     VarnodeDefSet::const_iterator iter, enditer;
@@ -18184,9 +17366,7 @@ void Funcdata::adjustInputVarnodes(const Address& addr, int4 sz)
 /// Otherwise, the Varnode is destroyed as is its defining PcodeOp.  Any dead inputs to the PcodeOp are
 /// then destroyed recursively.
 /// \param vn is the Varnode to destroy
-void Funcdata::destroyVarnodeRecursive(Varnode* vn)
-
-{
+void Funcdata::destroyVarnodeRecursive(Varnode* vn) {
     if (vn->isAutoLive() || !vn->hasNoDescend())
         return;
     if (!vn->isWritten()) {
@@ -18201,9 +17381,7 @@ void Funcdata::destroyVarnodeRecursive(Varnode* vn)
 /// a special constant instead (associate with unreachable block removal).
 /// \param vn is the given Varnode
 /// \return \b true if a PcodeOp is modified
-bool Funcdata::descend2Undef(Varnode* vn)
-
-{
+bool Funcdata::descend2Undef(Varnode* vn) {
     PcodeOp *op, *copyop;
     BlockBasic* inbl;
     Varnode* badconst;
@@ -18243,9 +17421,7 @@ bool Funcdata::descend2Undef(Varnode* vn)
     return res;
 }
 
-void Funcdata::initActiveOutput(void)
-
-{
+void Funcdata::initActiveOutput(void) {
     activeoutput = new ParamActive(false);
     int4 maxdelay = funcp.getMaxOutputDelay();
     if (maxdelay > 0)
@@ -18253,9 +17429,7 @@ void Funcdata::initActiveOutput(void)
     activeoutput->setMaxPass(maxdelay);
 }
 
-void Funcdata::setHighLevel(void)
-
-{
+void Funcdata::setHighLevel(void) {
     if ((flags & highlevel_on) != 0)
         return;
     flags |= highlevel_on;
@@ -18273,9 +17447,7 @@ void Funcdata::setHighLevel(void)
 /// \param vn is the existing Varnode
 /// \param newVn is the new Varnode that has its properties set
 /// \param lsbOffset is the significance offset of the new Varnode within the existing Varnode
-void Funcdata::transferVarnodeProperties(Varnode* vn, Varnode* newVn, int4 lsbOffset)
-
-{
+void Funcdata::transferVarnodeProperties(Varnode* vn, Varnode* newVn, int4 lsbOffset) {
     uintb newConsume = ~((uintb)0); // Make sure any bits shifted in above the precision of Varnode::consume are set
     if (lsbOffset < sizeof(uintb)) {
         uintb fillBits = 0;
@@ -18294,9 +17466,7 @@ void Funcdata::transferVarnodeProperties(Varnode* vn, Varnode* newVn, int4 lsbOf
 /// and replace read references with the value as a constant Varnode.
 /// \param vn is the given Varnode
 /// \return \b true if any change was made
-bool Funcdata::fillinReadOnly(Varnode* vn)
-
-{
+bool Funcdata::fillinReadOnly(Varnode* vn) {
     if (vn->isWritten()) { // Can't replace output with constant
         PcodeOp* defop = vn->getDef();
         if (defop->isMarker())
@@ -18377,9 +17547,7 @@ bool Funcdata::fillinReadOnly(Varnode* vn)
 /// a parameter to the user op.
 /// \param vn is the given Varnode to model as volatile
 /// \return \b true if a change was made
-bool Funcdata::replaceVolatile(Varnode* vn)
-
-{
+bool Funcdata::replaceVolatile(Varnode* vn) {
     PcodeOp* newop;
     if (vn->isWritten()) { // A written value
         UserPcodeOp* vw_op = glb->userops.registerBuiltin(UserPcodeOp::BUILTIN_VOLATILE_WRITE);
@@ -18432,9 +17600,7 @@ bool Funcdata::replaceVolatile(Varnode* vn)
 /// Flow is only followed through MULTIEQUAL ops.
 /// \param vn is the given Varnode
 /// \return \b true if all flows hit an INDIRECT op
-bool Funcdata::checkIndirectUse(Varnode* vn)
-
-{
+bool Funcdata::checkIndirectUse(Varnode* vn) {
     vector<Varnode*> vlist;
     int4 i = 0;
     vlist.push_back(vn);
@@ -18474,9 +17640,7 @@ bool Funcdata::checkIndirectUse(Varnode* vn)
 
 /// The illegal inputs are additionally marked as \b indirectonly and
 /// isIndirectOnly() returns \b true.
-void Funcdata::markIndirectOnly(void)
-
-{
+void Funcdata::markIndirectOnly(void) {
     VarnodeDefSet::const_iterator iter, enditer;
 
     iter = beginDef(Varnode::input);
@@ -18492,9 +17656,7 @@ void Funcdata::markIndirectOnly(void)
 
 /// Free any Varnodes not attached to anything. This is only performed at fixed times so that
 /// editing operations can detach (and then reattach) Varnodes without losing them.
-void Funcdata::clearDeadVarnodes(void)
-
-{
+void Funcdata::clearDeadVarnodes(void) {
     VarnodeLocSet::const_iterator iter;
     Varnode* vn;
 
@@ -18516,9 +17678,7 @@ void Funcdata::clearDeadVarnodes(void)
 /// looks for situations where a p-code produces a value that is known to have some bits that are
 /// guaranteed to be zero.  It updates the state of the output Varnode then tries to push the
 /// information forward through the data-flow until additional changes are apparent.
-void Funcdata::calcNZMask(void)
-
-{
+void Funcdata::calcNZMask(void) {
     vector<PcodeOpNode> opstack;
     list<PcodeOp*>::const_iterator oiter;
 
@@ -18601,9 +17761,7 @@ void Funcdata::calcNZMask(void)
 /// \param updateDatatypes is \b true if the caller wants to update data-types
 /// \param unmappedAliasCheck is \b true if an alias check should be performed on unmapped Varnodes
 /// \return \b true if any Varnode was updated
-bool Funcdata::syncVarnodesWithSymbols(const ScopeLocal* lm, bool updateDatatypes, bool unmappedAliasCheck)
-
-{
+bool Funcdata::syncVarnodesWithSymbols(const ScopeLocal* lm, bool updateDatatypes, bool unmappedAliasCheck) {
     bool updateoccurred = false;
     VarnodeLocSet::const_iterator iter, enditer;
     Datatype* ct;
@@ -18651,9 +17809,7 @@ bool Funcdata::syncVarnodesWithSymbols(const ScopeLocal* lm, bool updateDatatype
 
 /// If the Varnode is defined by an INDIRECT, mark PcodeOp causing the effect as having updated alias information
 /// \param vn is the given Varnode
-void Funcdata::markIndirectAliasUpdate(Varnode* vn)
-
-{
+void Funcdata::markIndirectAliasUpdate(Varnode* vn) {
     PcodeOp* indop = vn->def;
     if (indop == (PcodeOp*)0)
         return;
@@ -18682,9 +17838,7 @@ void Funcdata::markIndirectAliasUpdate(Varnode* vn)
 /// \param fl holds the new set of boolean properties
 /// \param ct is the given data-type to set (or NULL)
 /// \return \b true if at least one Varnode was modified
-bool Funcdata::syncVarnodesWithSymbol(VarnodeLocSet::const_iterator& iter, uint4 fl, Datatype* ct)
-
-{
+bool Funcdata::syncVarnodesWithSymbol(VarnodeLocSet::const_iterator& iter, uint4 fl, Datatype* ct) {
     VarnodeLocSet::const_iterator enditer;
     Varnode* vn;
     uint4 vnflags;
@@ -18740,9 +17894,7 @@ bool Funcdata::syncVarnodesWithSymbol(VarnodeLocSet::const_iterator& iter, uint4
 /// \param vn is the given Varnode
 /// \param sym is the Symbol the Varnode maps to
 /// \param usepoint is the desired usepoint for the mapping
-void Funcdata::remapVarnode(Varnode* vn, Symbol* sym, const Address& usepoint)
-
-{
+void Funcdata::remapVarnode(Varnode* vn, Symbol* sym, const Address& usepoint) {
     vn->clearSymbolLinks();
     SymbolEntry* entry = localmap->remapSymbol(sym, vn->getAddr(), usepoint);
     vn->setSymbolEntry(entry);
@@ -18756,9 +17908,7 @@ void Funcdata::remapVarnode(Varnode* vn, Symbol* sym, const Address& usepoint)
 /// \param sym is the Symbol the Varnode maps to
 /// \param usepoint is the code Address where the Varnode is defined
 /// \param hash is the hash for the new dynamic mapping
-void Funcdata::remapDynamicVarnode(Varnode* vn, Symbol* sym, const Address& usepoint, uint8 hash)
-
-{
+void Funcdata::remapDynamicVarnode(Varnode* vn, Symbol* sym, const Address& usepoint, uint8 hash) {
     vn->clearSymbolLinks();
     SymbolEntry* entry = localmap->remapSymbolDynamic(sym, hash, usepoint);
     vn->setSymbolEntry(entry);
@@ -18767,9 +17917,7 @@ void Funcdata::remapDynamicVarnode(Varnode* vn, Symbol* sym, const Address& usep
 /// If there is no conflict, nothing happens.  If there is a conflict but it can't be resolved,
 /// throw an exception.  Otherwise a DynamicEntry is generated and becomes the primary SymbolEntry
 /// \param sym is the Symbol to resolve
-void Funcdata::remapConflictSymbol(Symbol* sym)
-
-{
+void Funcdata::remapConflictSymbol(Symbol* sym) {
     SymbolEntry* entry = sym->getFirstWholeMap();
     if (!entry->isConflict())
         return;
@@ -18789,9 +17937,7 @@ void Funcdata::remapConflictSymbol(Symbol* sym)
 /// a different HighVariable, return \b true.
 /// \param vn is the given Varnode
 /// \return \b true if the Varnode storage is shared across different HighVariables
-bool Funcdata::detectSymbolConflicts(Varnode* vn)
-
-{
+bool Funcdata::detectSymbolConflicts(Varnode* vn) {
     if (vn->isAddrTied())
         return false;
     if (!vn->isWritten())
@@ -18834,9 +17980,7 @@ bool Funcdata::detectSymbolConflicts(Varnode* vn)
 /// whole Varnode, make sure it has a symbol assigned, and then assign the same symbol
 /// to the given Varnode piece.  If the given Varnode has been merged with something
 /// else or the whole Varnode can't be found, do nothing.
-void Funcdata::linkProtoPartial(Varnode* vn)
-
-{
+void Funcdata::linkProtoPartial(Varnode* vn) {
     HighVariable* high = vn->getHigh();
     if (high->getSymbol() != (Symbol*)0)
         return;
@@ -18861,9 +18005,7 @@ void Funcdata::linkProtoPartial(Varnode* vn)
 /// is global and there is no pre-existing Symbol.  (see mapGlobals())
 /// \param vn is the given Varnode
 /// \return the associated Symbol or NULL
-Symbol* Funcdata::linkSymbol(Varnode* vn)
-
-{
+Symbol* Funcdata::linkSymbol(Varnode* vn) {
     if (vn->isProtoPartial())
         linkProtoPartial(vn);
     HighVariable* high = vn->getHigh();
@@ -18902,9 +18044,7 @@ Symbol* Funcdata::linkSymbol(Varnode* vn)
 /// on the HighVariable object attached to the Varnode.
 /// \param vn is the constant Varnode (second input) to a PTRSUB operation
 /// \return the symbol being referred to or null
-Symbol* Funcdata::linkSymbolReference(Varnode* vn)
-
-{
+Symbol* Funcdata::linkSymbolReference(Varnode* vn) {
     PcodeOp* op = vn->loneDescend();
     Varnode* in0 = op->getIn(0);
     TypePointer* ptype = (TypePointer*)in0->getHigh()->getType();
@@ -18928,9 +18068,7 @@ Symbol* Funcdata::linkSymbolReference(Varnode* vn)
 /// Return the (first) Varnode that matches the given SymbolEntry
 /// \param entry is the given SymbolEntry
 /// \return a matching Varnode or null
-Varnode* Funcdata::findLinkedVarnode(SymbolEntry* entry) const
-
-{
+Varnode* Funcdata::findLinkedVarnode(SymbolEntry* entry) const {
     if (entry->isDynamic()) {
         DynamicHash dhash;
         Varnode* vn = dhash.findVarnode(this, entry->getFirstUseAddress(), ((DynamicEntry*)entry)->getHash());
@@ -18968,9 +18106,7 @@ Varnode* Funcdata::findLinkedVarnode(SymbolEntry* entry) const
 /// add them to the end of the result list.
 /// \param entry is the given SymbolEntry to match
 /// \param res is the container holding the result list of matching Varnodes
-void Funcdata::findLinkedVarnodes(SymbolEntry* entry, vector<Varnode*>& res) const
-
-{
+void Funcdata::findLinkedVarnodes(SymbolEntry* entry, vector<Varnode*>& res) const {
     if (entry->isDynamic()) {
         DynamicHash dhash;
         Varnode* vn = dhash.findVarnode(this, entry->getFirstUseAddress(), ((DynamicEntry*)entry)->getHash());
@@ -18993,9 +18129,7 @@ void Funcdata::findLinkedVarnodes(SymbolEntry* entry, vector<Varnode*>& res) con
 /// created that is associated with the Varnode via a hash of its local data-flow (rather
 /// than its storage address).
 /// \param vn is the given Varnode
-void Funcdata::buildDynamicSymbol(Varnode* vn)
-
-{
+void Funcdata::buildDynamicSymbol(Varnode* vn) {
     if (!isHighOn())
         throw RecovError("Cannot create dynamic symbols until decompile has completed");
     HighVariable* high = vn->getHigh();
@@ -19022,9 +18156,7 @@ void Funcdata::buildDynamicSymbol(Varnode* vn)
 /// \param entry is the (dynamic) Symbol entry
 /// \param dhash is the dynamic mapping information
 /// \return \b true if a Varnode was adjusted
-bool Funcdata::attemptDynamicMapping(DynamicEntry* entry, DynamicHash& dhash)
-
-{
+bool Funcdata::attemptDynamicMapping(DynamicEntry* entry, DynamicHash& dhash) {
     Symbol* sym = entry->getSymbol();
     if (sym->getScope() != localmap)
         throw LowlevelError("Cannot currently have a dynamic symbol outside the local scope");
@@ -19056,9 +18188,7 @@ bool Funcdata::attemptDynamicMapping(DynamicEntry* entry, DynamicHash& dhash)
 /// \param entry is the (dynamic) Symbol entry
 /// \param dhash is the dynamic mapping information
 /// \return \b true if a Varnode was adjusted
-bool Funcdata::attemptDynamicMappingLate(DynamicEntry* entry, DynamicHash& dhash)
-
-{
+bool Funcdata::attemptDynamicMappingLate(DynamicEntry* entry, DynamicHash& dhash) {
     dhash.clear();
     Symbol* sym = entry->getSymbol();
     if (sym->getCategory() == Symbol::union_facet) {
@@ -19122,9 +18252,7 @@ bool Funcdata::attemptDynamicMappingLate(DynamicEntry* entry, DynamicHash& dhash
 /// \param ptrType is the given pointer to character data-type
 /// \param readOp is the PcodeOp that will read the new Varnode
 /// \return the new Varnode or null is the encoding isn't a legal string
-Varnode* Funcdata::getInternalString(const uint1* buf, int4 size, Datatype* ptrType, PcodeOp* readOp)
-
-{
+Varnode* Funcdata::getInternalString(const uint1* buf, int4 size, Datatype* ptrType, PcodeOp* readOp) {
     if (ptrType->getMetatype() != TYPE_PTR)
         return (Varnode*)0;
     Datatype* charType = ((TypePointer*)ptrType)->getPtrTo();
@@ -19151,9 +18279,7 @@ Varnode* Funcdata::getInternalString(const uint1* buf, int4 size, Datatype* ptrT
 /// return address was not defined, return \b false.
 /// \param vn is the given Varnode to trace
 /// \return \b true if flow is from the return address
-bool Funcdata::testForReturnAddress(Varnode* vn)
-
-{
+bool Funcdata::testForReturnAddress(Varnode* vn) {
     VarnodeData& retaddr(glb->defaultReturnAddr);
     if (retaddr.space == (AddrSpace*)0)
         return false; // No standard storage location to compare to
@@ -19181,9 +18307,7 @@ bool Funcdata::testForReturnAddress(Varnode* vn)
 ///
 /// \param vn is the first Varnode (being replaced)
 /// \param newvn is the second Varnode (the replacement)
-void Funcdata::totalReplace(Varnode* vn, Varnode* newvn)
-
-{
+void Funcdata::totalReplace(Varnode* vn, Varnode* newvn) {
     list<PcodeOp*>::const_iterator iter;
     PcodeOp* op;
     int4 i;
@@ -19203,9 +18327,7 @@ void Funcdata::totalReplace(Varnode* vn, Varnode* newvn)
 /// output of the COPY.
 /// \param vn is the given Varnode
 /// \param val is the constant value to replace it with
-void Funcdata::totalReplaceConstant(Varnode* vn, uintb val)
-
-{
+void Funcdata::totalReplaceConstant(Varnode* vn, uintb val) {
     list<PcodeOp*>::const_iterator iter;
     PcodeOp* op;
     PcodeOp* copyop = (PcodeOp*)0;
@@ -19244,9 +18366,7 @@ void Funcdata::totalReplaceConstant(Varnode* vn, uintb val)
 /// so that the read becomes a new unique Varnode. This operation should not be performed on any
 /// PcodeOp with side effects like CPUI_CALL.
 /// \param vn is the given Varnode
-void Funcdata::splitUses(Varnode* vn)
-
-{
+void Funcdata::splitUses(Varnode* vn) {
     PcodeOp* op = vn->getDef();
     Varnode* newvn;
     PcodeOp *newop, *useop;
@@ -19280,9 +18400,7 @@ void Funcdata::splitUses(Varnode* vn)
 /// \param vn is the given Varnode
 /// \param sz is used to pass back the size of the resulting range
 /// \return the starting address of the resulting range
-Address Funcdata::findDisjointCover(Varnode* vn, int4& sz)
-
-{
+Address Funcdata::findDisjointCover(Varnode* vn, int4& sz) {
     Address addr = vn->getAddr();
     Address endaddr = addr + vn->getSize();
     VarnodeLocSet::const_iterator iter = vn->lociter;
@@ -19315,9 +18433,7 @@ Address Funcdata::findDisjointCover(Varnode* vn, int4& sz)
 /// overlaps its first byte (to guarantee a link). If one doesn't exist it is created.
 /// \param entry is the existing Symbol entry
 /// \param list is the list of Varnodes
-void Funcdata::coverVarnodes(MapEntry* entry, vector<Varnode*>& list)
-
-{
+void Funcdata::coverVarnodes(MapEntry* entry, vector<Varnode*>& list) {
     Scope* scope = entry->getSymbol()->getScope();
     for (int4 i = 0; i < list.size(); ++i) {
         Varnode* vn = list[i];
@@ -19346,9 +18462,7 @@ void Funcdata::coverVarnodes(MapEntry* entry, vector<Varnode*>& list)
 /// \param entry is the given SymbolEntry
 /// \param dhash is preallocated storage for calculating the dynamic hash
 /// \return \b true if the UnionFacetSymbol is successfully cached
-bool Funcdata::applyUnionFacet(DynamicEntry* entry, DynamicHash& dhash)
-
-{
+bool Funcdata::applyUnionFacet(DynamicEntry* entry, DynamicHash& dhash) {
     UnionFacetSymbol* sym = (UnionFacetSymbol*)entry->getSymbol();
     if (sym->isAddrBased()) {
         ResolvedUnion resolve(sym->getType(), sym->getFieldNumber(), *glb->types);
@@ -19385,9 +18499,7 @@ bool Funcdata::applyUnionFacet(DynamicEntry* entry, DynamicHash& dhash)
 
 /// Search for \e addrtied Varnodes whose storage falls in the global Scope, then
 /// build a new global Symbol if one didn't exist before.
-void Funcdata::mapGlobals(void)
-
-{
+void Funcdata::mapGlobals(void) {
     MapEntry* entry;
     VarnodeLocSet::const_iterator iter, enditer;
     Varnode *vn, *maxvn;
@@ -19457,9 +18569,7 @@ void Funcdata::mapGlobals(void)
 
 /// Make sure that if a Varnode exists representing the "this" pointer for the function, that it
 /// is treated as pointer data-type.
-void Funcdata::prepareThisPointer(void)
-
-{
+void Funcdata::prepareThisPointer(void) {
     int4 numInputs = funcp.numParams();
     for (int4 i = 0; i < numInputs; ++i) {
         ProtoParameter* param = funcp.getParam(i);
@@ -19491,9 +18601,7 @@ void Funcdata::prepareThisPointer(void)
 /// \param trial is the given parameter trial
 /// \return \b true for a legitimate double use
 bool Funcdata::checkCallDoubleUse(const PcodeOp* opmatch, const PcodeOp* op, const Varnode* vn, uint4 fl,
-                                  const ParamTrial& trial) const
-
-{
+                                  const ParamTrial& trial) const {
     int4 j = op->getSlot(vn);
     if (j <= 0)
         return false; // Flow traces to indirect call variable, definitely not a param
@@ -19539,9 +18647,7 @@ bool Funcdata::checkCallDoubleUse(const PcodeOp* opmatch, const PcodeOp* op, con
 /// \param trial is the parameter trial object associated with the Varnode
 /// \param mainFlags are flags describing traversals along the \e main path, from \e invn to \e opmatch
 /// \return \b true if the Varnode seems only to be used as parameter to \b opmatch
-bool Funcdata::onlyOpUse(const Varnode* invn, const PcodeOp* opmatch, const ParamTrial& trial, uint4 mainFlags) const
-
-{
+bool Funcdata::onlyOpUse(const Varnode* invn, const PcodeOp* opmatch, const ParamTrial& trial, uint4 mainFlags) const {
     vector<TraverseNode> varlist;
     list<PcodeOp*>::const_iterator iter;
     const Varnode *vn, *subvn;
@@ -19656,9 +18762,7 @@ bool Funcdata::onlyOpUse(const Varnode* invn, const PcodeOp* opmatch, const Para
 /// \param mainFlags describes traversals along the path from \e invn to \e op
 /// \return \b true if the Varnode is only used for the CALL/RETURN
 bool Funcdata::ancestorOpUse(int4 maxlevel, const Varnode* invn, const PcodeOp* op, ParamTrial& trial, int4 offset,
-                             uint4 mainFlags) const
-
-{
+                             uint4 mainFlags) const {
     if (maxlevel == 0)
         return false;
 
@@ -19740,9 +18844,7 @@ bool Funcdata::ancestorOpUse(int4 maxlevel, const Varnode* invn, const PcodeOp* 
 }
 
 /// \return \b true if there are two input flows, one of which is a normal \e solid flow
-bool AncestorRealistic::checkConditionalExe(State& state)
-
-{
+bool AncestorRealistic::checkConditionalExe(State& state) {
     const BlockBasic* bl = state.op->getParent();
     if (bl->sizeIn() != 2)
         return false;
@@ -19770,9 +18872,7 @@ bool AncestorRealistic::checkConditionalExe(State& state)
 /// Analyze a new node that has just entered, during the depth-first traversal
 /// \return the command indicating the next traversal step: push (enter_node), or pop (pop_success, pop_fail,
 /// pop_solid...)
-int4 AncestorRealistic::enterNode(void)
-
-{
+int4 AncestorRealistic::enterNode(void) {
     State& state(stateStack.back());
     // If the node has already been visited, we truncate the traversal to prevent cycles.
     // We always return success assuming the proper result will get returned along the first path
@@ -19889,9 +18989,7 @@ int4 AncestorRealistic::enterNode(void)
 /// Backtrack into a previously visited node
 /// \param pop_command is the type of pop (pop_success, pop_fail, pop_failkill, pop_solid) being performed
 /// \return the command to execute (push or pop) after the current pop
-int4 AncestorRealistic::uponPop(int4 pop_command)
-
-{
+int4 AncestorRealistic::uponPop(int4 pop_command) {
     State& state(stateStack.back());
     if (state.op->code() == CPUI_MULTIEQUAL) { // All the interesting action happens for MULTIEQUAL branch points
         State& prevstate(stateStack[stateStack.size() - 2]); // State previous the one being popped
@@ -19938,9 +19036,7 @@ int4 AncestorRealistic::uponPop(int4 pop_command)
 /// \param t is the ParamTrial object corresponding to the varnode
 /// \param allowFail is \b true if we allow and test for failing paths due to conditional execution
 /// \return \b true if the varnode has realistic ancestors for a parameter passing location
-bool AncestorRealistic::execute(PcodeOp* op, int4 slot, ParamTrial* t, bool allowFail)
-
-{
+bool AncestorRealistic::execute(PcodeOp* op, int4 slot, ParamTrial* t, bool allowFail) {
     trial = t;
     allowFailingPath = allowFail;
     markedVn.clear(); // Make sure to clear out any old data
@@ -20056,9 +19152,7 @@ ElementId ELEM_VOLATILE = ElementId("volatile", 159);
 
 /// Set most sub-components to null pointers. Provide reasonable defaults
 /// for the configurable options
-Architecture::Architecture(void)
-
-{
+Architecture::Architecture(void) {
     //  endian = -1;
     resetDefaultsInternal();
     min_funcsymbol_size = 1;
@@ -20140,9 +19234,7 @@ Architecture::~Architecture(void)
 /// If the model doesn't exist, null is returned.
 /// \param nm is the name
 /// \return the matching model or null
-ProtoModel* Architecture::getModel(const string& nm) const
-
-{
+ProtoModel* Architecture::getModel(const string& nm) const {
     map<string, ProtoModel*>::const_iterator iter;
 
     iter = protoModels.find(nm);
@@ -20170,9 +19262,7 @@ bool Architecture::hasModel(const string& nm) const
 /// \param loc is the location of the \e spacebase register
 /// \param size is the size of the register in bytes
 /// \return a pointer to the address space
-AddrSpace* Architecture::getSpaceBySpacebase(const Address& loc, int4 size) const
-
-{
+AddrSpace* Architecture::getSpaceBySpacebase(const Address& loc, int4 size) const {
     AddrSpace* id;
     int4 sz = numSpaces();
     for (int4 i = 0; i < sz; ++i) {
@@ -20200,9 +19290,7 @@ AddrSpace* Architecture::getSpaceBySpacebase(const Address& loc, int4 size) cons
 /// \param loc is the starting address of the storage location
 /// \param size is the size of the storage in bytes
 /// \return the matching LanedRegister record or null
-const LanedRegister* Architecture::getLanedRegister(const Address& loc, int4 size) const
-
-{
+const LanedRegister* Architecture::getLanedRegister(const Address& loc, int4 size) const {
     int4 min = 0;
     int4 max = lanerecords.size() - 1;
     while (min <= max) {
@@ -20222,9 +19310,7 @@ const LanedRegister* Architecture::getLanedRegister(const Address& loc, int4 siz
 /// the Varnode is a potential laned register. If there are no laned registers for the architecture,
 /// -1 is returned.
 /// \return the size in bytes of the smallest laned register or -1.
-int4 Architecture::getMinimumLanedRegisterSize(void) const
-
-{
+int4 Architecture::getMinimumLanedRegisterSize(void) const {
     if (lanerecords.empty())
         return -1;
     return lanerecords[0].getWholeSize();
@@ -20233,9 +19319,7 @@ int4 Architecture::getMinimumLanedRegisterSize(void) const
 /// The default model is used whenever an explicit model is not known
 /// or can't be determined.
 /// \param model is the ProtoModel object to make the default
-void Architecture::setDefaultModel(ProtoModel* model)
-
-{
+void Architecture::setDefaultModel(ProtoModel* model) {
     if (defaultfp != (ProtoModel*)0)
         defaultfp->setPrintInDecl(true);
     model->setPrintInDecl(false);
@@ -20245,9 +19329,7 @@ void Architecture::setDefaultModel(ProtoModel* model)
 /// Throw out the syntax tree, (unlocked) symbols, comments, and other derived information
 /// about a single function.
 /// \param fd is the function to clear
-void Architecture::clearAnalysis(Funcdata* fd)
-
-{
+void Architecture::clearAnalysis(Funcdata* fd) {
     fd->clear(); // Clear stuff internal to function
     // Clear out any analysis generated comments
     commentdb->clearType(fd->getAddress(), Comment::warning | Comment::warningheader);
@@ -20255,9 +19337,7 @@ void Architecture::clearAnalysis(Funcdata* fd)
 
 /// Symbols do not necessarily need to be available for the decompiler.
 /// This routine loads all the \e load \e image knows about into the symbol table
-void Architecture::readLoaderSymbols(void)
-
-{
+void Architecture::readLoaderSymbols(void) {
     if (loadersymbols_parsed)
         return; // already read
     loader->openSymbols();
@@ -20274,9 +19354,7 @@ void Architecture::readLoaderSymbols(void)
 /// For all registered p-code opcodes, return the corresponding OpBehavior object.
 /// The object pointers are provided in a list indexed by OpCode.
 /// \param behave is the list to be populated
-void Architecture::collectBehaviors(vector<OpBehavior*>& behave) const
-
-{
+void Architecture::collectBehaviors(vector<OpBehavior*>& behave) const {
     behave.resize(inst.size(), (OpBehavior*)0);
     for (int4 i = 0; i < inst.size(); ++i) {
         TypeOp* op = inst[i];
@@ -20290,9 +19368,7 @@ void Architecture::collectBehaviors(vector<OpBehavior*>& behave) const
 /// for the given space.
 /// \param spc is the address space to check
 /// \return the SegmentOp object or null
-SegmentOp* Architecture::getSegmentOp(AddrSpace* spc) const
-
-{
+SegmentOp* Architecture::getSegmentOp(AddrSpace* spc) const {
     if (spc->getIndex() >= userops.numSegmentOps())
         return (SegmentOp*)0;
     SegmentOp* segdef = userops.getSegmentOp(spc->getIndex());
@@ -20305,9 +19381,7 @@ SegmentOp* Architecture::getSegmentOp(AddrSpace* spc) const
 
 /// Establish details of the prototype for a given function symbol
 /// \param pieces holds the raw prototype information and the symbol name
-void Architecture::setPrototype(const PrototypePieces& pieces)
-
-{
+void Architecture::setPrototype(const PrototypePieces& pieces) {
     string basename;
     Scope* scope = symboltab->resolveScopeFromSymbolName(pieces.name, basename, (Scope*)0);
     if (scope == (Scope*)0)
@@ -20324,9 +19398,7 @@ void Architecture::setPrototype(const PrototypePieces& pieces)
 /// In addition to selecting the main PrintLanguage object, this triggers
 /// configuration of the cast strategy and p-code op behaviors.
 /// \param nm is the name of the language
-void Architecture::setPrintLanguage(const string& nm)
-
-{
+void Architecture::setPrintLanguage(const string& nm) {
     for (int4 i = 0; i < (int4)printlist.size(); ++i) {
         if (printlist[i]->getName() == nm) {
             print = printlist[i];
@@ -20350,9 +19422,7 @@ void Architecture::setPrintLanguage(const string& nm)
 }
 
 /// Set all IPTR_PROCESSOR and IPTR_SPACEBASE spaces to be global
-void Architecture::globalify(void)
-
-{
+void Architecture::globalify(void) {
     Scope* scope = symboltab->getGlobalScope();
     int4 nm = numSpaces();
 
@@ -20368,9 +19438,7 @@ void Architecture::globalify(void)
 
 /// Insert a series of out-of-band flow overrides based on a \<flowoverridelist> element.
 /// \param decoder is the stream decoder
-void Architecture::decodeFlowOverride(Decoder& decoder)
-
-{
+void Architecture::decodeFlowOverride(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_FLOWOVERRIDELIST);
     for (;;) {
         uint4 subId = decoder.openElement();
@@ -20399,9 +19467,7 @@ void Architecture::decodeFlowOverride(Decoder& decoder)
 
 /// Write the current state of all types, symbols, functions, etc. to a stream.
 /// \param encoder is the stream encoder
-void Architecture::encode(Encoder& encoder) const
-
-{
+void Architecture::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_SAVE_STATE);
     encoder.writeBool(ATTRIB_LOADERSYMBOLS, loadersymbols_parsed);
     types->encode(encoder);
@@ -20417,9 +19483,7 @@ void Architecture::encode(Encoder& encoder) const
 /// Read in all the sub-component state from a \<save_state> XML tag
 /// When adding stuff to this BEWARE: The spec file has already initialized stuff
 /// \param store is document store containing the parsed root tag
-void Architecture::restoreXml(DocumentStorage& store)
-
-{
+void Architecture::restoreXml(DocumentStorage& store) {
     const Element* el = store.getTag(ELEM_SAVE_STATE.getName());
     if (el == (const Element*)0)
         throw LowlevelError("Could not find save_state tag");
@@ -20466,9 +19530,7 @@ void Architecture::restoreXml(DocumentStorage& store)
 /// a function name based on its address
 /// \param addr is the address of the function
 /// \param name will hold the constructed name
-void Architecture::nameFunction(const Address& addr, string& name) const
-
-{
+void Architecture::nameFunction(const Address& addr, string& name) const {
     ostringstream defname;
     defname << "func_";
     addr.printRaw(defname);
@@ -20488,9 +19550,7 @@ void Architecture::nameFunction(const Address& addr, string& name) const
 /// \param stackGrowth is \b true if a stack implemented in this space grows in the negative direction
 /// \param isFormal is the indicator for the \b formal stack space
 void Architecture::addSpacebase(AddrSpace* basespace, const string& nm, const VarnodeData& ptrdata, int4 truncSize,
-                                bool isreversejustified, bool stackGrowth, bool isFormal)
-
-{
+                                bool isreversejustified, bool stackGrowth, bool isFormal) {
     int4 ind = numSpaces();
 
     SpacebaseSpace* spc =
@@ -20504,9 +19564,7 @@ void Architecture::addSpacebase(AddrSpace* basespace, const string& nm, const Va
 /// This builds the \e universal Action for function transformation
 /// and instantiates the "decompile" root Action
 /// \param store may hold configuration information
-void Architecture::buildAction(DocumentStorage& store)
-
-{
+void Architecture::buildAction(DocumentStorage& store) {
     parseExtraRules(store); // Look for any additional rules
     allacts.universalAction(this);
     allacts.resetDefaults();
@@ -20516,9 +19574,7 @@ void Architecture::buildAction(DocumentStorage& store)
 /// data.  Then create the root (global) scope and attach it to the database.
 /// \param store is the storage for any configuration data
 /// \return the global Scope object
-Scope* Architecture::buildDatabase(DocumentStorage& store)
-
-{
+Scope* Architecture::buildDatabase(DocumentStorage& store) {
     symboltab = new Database(this, true);
     Scope* globscope = new ScopeInternal(0, "", this);
     symboltab->attachScope(globscope, (Scope*)0);
@@ -20528,24 +19584,18 @@ Scope* Architecture::buildDatabase(DocumentStorage& store)
 /// This registers the OpBehavior objects for all known p-code OpCodes.
 /// The Translate and TypeFactory object should already be built.
 /// \param store may hold configuration information
-void Architecture::buildInstructions(DocumentStorage& store)
-
-{
+void Architecture::buildInstructions(DocumentStorage& store) {
     TypeOp::registerInstructions(inst, types, translate);
 }
 
-void Architecture::postSpecFile(void)
-
-{
+void Architecture::postSpecFile(void) {
     cacheAddrSpaceProperties();
 }
 
 /// Once the processor is known, the Translate object can be built and
 /// fully initialized. Processor and compiler specific configuration is performed
 /// \param store will hold parsed configuration information
-void Architecture::restoreFromSpec(DocumentStorage& store)
-
-{
+void Architecture::restoreFromSpec(DocumentStorage& store) {
     unique_ptr<Translate> utrans(buildTranslator(store)); // Once language is described we can build translator
     utrans->initialize(store);
     Translate* newtrans = utrans.release();
@@ -20568,9 +19618,7 @@ void Architecture::restoreFromSpec(DocumentStorage& store)
 
 /// If any address space supports near pointers and segment operators,
 /// setup SegmentedResolver objects that can be used to recover full pointers in context.
-void Architecture::initializeSegments(void)
-
-{
+void Architecture::initializeSegments(void) {
     int4 sz = userops.numSegmentOps();
     for (int4 i = 0; i < sz; ++i) {
         SegmentOp* sop = userops.getSegmentOp(i);
@@ -20586,9 +19634,7 @@ void Architecture::initializeSegments(void)
 /// Inferable spaces include the default space and anything explicitly listed
 /// in the cspec \<global> tag that is not a register space. An initial list of potential spaces is
 /// passed in that needs to be ordered, filtered, and deduplicated.
-void Architecture::cacheAddrSpaceProperties(void)
-
-{
+void Architecture::cacheAddrSpaceProperties(void) {
     vector<AddrSpace*> copyList = inferPtrSpaces;
     copyList.push_back(getDefaultCodeSpace()); // Make sure the default code space is present
     copyList.push_back(getDefaultDataSpace()); // Make sure the default data space is present
@@ -20631,9 +19677,7 @@ void Architecture::cacheAddrSpaceProperties(void)
 
 /// Recover information out of a \<rule> element and build the new Rule object.
 /// \param decoder is the stream decoder
-void Architecture::decodeDynamicRule(Decoder& decoder)
-
-{
+void Architecture::decodeDynamicRule(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_RULE);
     string rulename, groupname;
     bool enabled = false;
@@ -20667,9 +19711,7 @@ void Architecture::decodeDynamicRule(Decoder& decoder)
 /// ProtoModel object based on the tag and makes it available generally to the decompiler.
 /// \param decoder is the stream decoder
 /// \return the new ProtoModel object
-ProtoModel* Architecture::decodeProto(Decoder& decoder)
-
-{
+ProtoModel* Architecture::decodeProto(Decoder& decoder) {
     unique_ptr<ProtoModel> model;
     uint4 elemId = decoder.peekElement();
     if (elemId == ELEM_PROTOTYPE)
@@ -20693,9 +19735,7 @@ ProtoModel* Architecture::decodeProto(Decoder& decoder)
 /// This determines which prototype model to assume when recovering the prototype
 /// for a \e called function and the \e current function respectively.
 /// \param decoder is the stream decoder
-void Architecture::decodeProtoEval(Decoder& decoder)
-
-{
+void Architecture::decodeProtoEval(Decoder& decoder) {
     uint4 elemId = decoder.openElement();
     string modelName = decoder.readString(ATTRIB_NAME);
     ProtoModel* res = getModel(modelName);
@@ -20718,9 +19758,7 @@ void Architecture::decodeProtoEval(Decoder& decoder)
 /// default prototype model is. This builds the ProtoModel object and sets it
 /// as the default.
 /// \param decoder is the stream decoder
-void Architecture::decodeDefaultProto(Decoder& decoder)
-
-{
+void Architecture::decodeDefaultProto(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_DEFAULT_PROTO);
     while (decoder.peekElement() != 0) {
         if (defaultfp != (ProtoModel*)0)
@@ -20735,9 +19773,7 @@ void Architecture::decodeDefaultProto(Decoder& decoder)
 /// Ranges are stored in partial form so that elements can be parsed before all address spaces exist.
 /// \param decoder is the stream decoder
 /// \param rangeProps is where the partially parsed ranges are stored
-void Architecture::decodeGlobal(Decoder& decoder, vector<RangeProperties>& rangeProps)
-
-{
+void Architecture::decodeGlobal(Decoder& decoder, vector<RangeProperties>& rangeProps) {
     uint4 elemId = decoder.openElement(ELEM_GLOBAL);
     while (decoder.peekElement() != 0) {
         rangeProps.emplace_back();
@@ -20749,9 +19785,7 @@ void Architecture::decodeGlobal(Decoder& decoder, vector<RangeProperties>& range
 /// Add a memory range parse from a \<global> tag to the global scope.
 /// Varnodes in this region will be assumed to be global variables.
 /// \param props is information about a specific range
-void Architecture::addToGlobalScope(const RangeProperties& props)
-
-{
+void Architecture::addToGlobalScope(const RangeProperties& props) {
     Scope* scope = symboltab->getGlobalScope();
     Range range(props, this);
     AddrSpace* spc = range.getSpace();
@@ -20772,9 +19806,7 @@ void Architecture::addToGlobalScope(const RangeProperties& props)
 }
 
 // explictly add the OTHER space and any overlays to the global scope
-void Architecture::addOtherSpace(void)
-
-{
+void Architecture::addOtherSpace(void) {
     Scope* scope = symboltab->getGlobalScope();
     AddrSpace* otherSpace = getSpaceByName(OtherSpace::NAME);
     symboltab->addRange(scope, otherSpace, 0, otherSpace->getHighest());
@@ -20794,9 +19826,7 @@ void Architecture::addOtherSpace(void)
 /// This applies info from a \<readonly> element marking a specific region
 /// of the executable as \e read-only.
 /// \param decoder is the stream decoder
-void Architecture::decodeReadOnly(Decoder& decoder)
-
-{
+void Architecture::decodeReadOnly(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_READONLY);
     while (decoder.peekElement() != 0) {
         Range range;
@@ -20809,9 +19839,7 @@ void Architecture::decodeReadOnly(Decoder& decoder)
 /// This applies info from a \<volatile> element marking specific regions
 /// of the executable as holding \e volatile memory or registers.
 /// \param decoder is the stream decoder
-void Architecture::decodeVolatile(Decoder& decoder)
-
-{
+void Architecture::decodeVolatile(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_VOLATILE);
     userops.decodeVolatile(decoder, this);
     while (decoder.peekElement() != 0) {
@@ -20825,9 +19853,7 @@ void Architecture::decodeVolatile(Decoder& decoder)
 /// This applies info from \<returnaddress> element and sets the default
 /// storage location for the \e return \e address of a function.
 /// \param decoder is the stream decoder
-void Architecture::decodeReturnAddress(Decoder& decoder)
-
-{
+void Architecture::decodeReturnAddress(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_RETURNADDRESS);
     uint4 subId = decoder.peekElement();
     if (subId != 0) {
@@ -20841,9 +19867,7 @@ void Architecture::decodeReturnAddress(Decoder& decoder)
 /// Apply information from an \<incidentalcopy> element, which marks a set of addresses
 /// as being copied to incidentally. This allows the decompiler to ignore certain side-effects.
 /// \param decoder is the stream decoder
-void Architecture::decodeIncidentalCopy(Decoder& decoder)
-
-{
+void Architecture::decodeIncidentalCopy(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_INCIDENTALCOPY);
     while (decoder.peekElement() != 0) {
         VarnodeData vdata;
@@ -20856,9 +19880,7 @@ void Architecture::decodeIncidentalCopy(Decoder& decoder)
 
 /// Read \<register> elements to collect specific properties associated with the register storage.
 /// \param decoder is the stream decoder
-void Architecture::decodeRegisterData(Decoder& decoder)
-
-{
+void Architecture::decodeRegisterData(Decoder& decoder) {
     vector<uint4> maskList;
 
     uint4 elemId = decoder.openElement(ELEM_REGISTER_DATA);
@@ -20907,9 +19929,7 @@ void Architecture::decodeRegisterData(Decoder& decoder)
 
 /// Create a stack space and a stack-pointer register from a \<stackpointer> element
 /// \param decoder is the stream decoder
-void Architecture::decodeStackPointer(Decoder& decoder)
-
-{
+void Architecture::decodeStackPointer(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_STACKPOINTER);
 
     string registerName;
@@ -20949,9 +19969,7 @@ void Architecture::decodeStackPointer(Decoder& decoder)
 /// Manually alter the dead-code delay for a specific address space,
 /// based on a \<deadcodedelay> element.
 /// \param decoder is the stream decoder
-void Architecture::decodeDeadcodeDelay(Decoder& decoder)
-
-{
+void Architecture::decodeDeadcodeDelay(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_DEADCODEDELAY);
     AddrSpace* spc = decoder.readSpace(ATTRIB_SPACE);
     int4 delay = decoder.readSignedInteger(ATTRIB_DELAY);
@@ -20963,9 +19981,7 @@ void Architecture::decodeDeadcodeDelay(Decoder& decoder)
 }
 
 /// Alter the range of addresses for which a pointer is allowed to be inferred.
-void Architecture::decodeInferPtrBounds(Decoder& decoder)
-
-{
+void Architecture::decodeInferPtrBounds(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_INFERPTRBOUNDS);
     while (decoder.peekElement() != 0) {
         Range range;
@@ -20979,9 +19995,7 @@ void Architecture::decodeInferPtrBounds(Decoder& decoder)
 /// function pointers, some architectures have aligned function pointers
 /// and encode extra information in the unused bits.
 /// \param decoder is the stream decoder
-void Architecture::decodeFuncPtrAlign(Decoder& decoder)
-
-{
+void Architecture::decodeFuncPtrAlign(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_FUNCPTR);
     int4 align = decoder.readSignedInteger(ATTRIB_ALIGN);
     decoder.closeElement(elemId);
@@ -21001,9 +20015,7 @@ void Architecture::decodeFuncPtrAlign(Decoder& decoder)
 /// Designate a new index register and create a new address space associated with it,
 /// based on a \<spacebase> element.
 /// \param decoder is the stream decoder
-void Architecture::decodeSpacebase(Decoder& decoder)
-
-{
+void Architecture::decodeSpacebase(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_SPACEBASE);
     string nameString = decoder.readString(ATTRIB_NAME);
     string registerName = decoder.readString(ATTRIB_REGISTER);
@@ -21016,9 +20028,7 @@ void Architecture::decodeSpacebase(Decoder& decoder)
 /// Configure memory based on a \<nohighptr> element. Mark specific address ranges
 /// to indicate the decompiler will not encounter pointers (aliases) into the range.
 /// \param decoder is the stream decoder
-void Architecture::decodeNoHighPtr(Decoder& decoder)
-
-{
+void Architecture::decodeNoHighPtr(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_NOHIGHPTR);
     while (decoder.peekElement() != 0) { // Iterate over every range tag in the list
         Range range;
@@ -21031,9 +20041,7 @@ void Architecture::decodeNoHighPtr(Decoder& decoder)
 /// Configure registers based on a \<prefersplit> element. Mark specific varnodes that
 /// the decompiler should automatically split when it first sees them.
 /// \param decoder is the stream decoder
-void Architecture::decodePreferSplit(Decoder& decoder)
-
-{
+void Architecture::decodePreferSplit(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_PREFERSPLIT);
     string style = decoder.readString(ATTRIB_STYLE);
     if (style != "inhalf")
@@ -21051,9 +20059,7 @@ void Architecture::decodePreferSplit(Decoder& decoder)
 /// Configure, based on the \<aggressivetrim> element, how aggressively the
 /// decompiler will remove extension operations.
 /// \param decoder is the stream decoder
-void Architecture::decodeAggressiveTrim(Decoder& decoder)
-
-{
+void Architecture::decodeAggressiveTrim(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_AGGRESSIVETRIM);
     for (;;) {
         uint4 attribId = decoder.getNextAttributeId();
@@ -21069,9 +20075,7 @@ void Architecture::decodeAggressiveTrim(Decoder& decoder)
 /// Clone the named ProtoModel, attaching it to another name.
 /// \param aliasName is the new name to assign
 /// \param parentName is the name of the parent model
-void Architecture::createModelAlias(const string& aliasName, const string& parentName)
-
-{
+void Architecture::createModelAlias(const string& aliasName, const string& parentName) {
     map<string, ProtoModel*>::const_iterator iter = protoModels.find(parentName);
     if (iter == protoModels.end())
         throw LowlevelError("Requesting non-existent prototype model: " + parentName);
@@ -21090,9 +20094,7 @@ void Architecture::createModelAlias(const string& aliasName, const string& paren
 /// unrecognized name.  Subsequent queries of the name return this new model.
 /// \param modelName is the unrecognized name
 /// \return the new \e unknown prototype model associated with the name
-ProtoModel* Architecture::createUnknownModel(const string& modelName)
-
-{
+ProtoModel* Architecture::createUnknownModel(const string& modelName) {
     UnknownProtoModel* model = new UnknownProtoModel(modelName, defaultfp);
     protoModels[modelName] = model;
     if (modelName == "unknown")       // "unknown" is a reserved/internal name
@@ -21103,9 +20105,7 @@ ProtoModel* Architecture::createUnknownModel(const string& modelName)
 /// This looks for the \<processor_spec> tag and sets configuration
 /// parameters based on it.
 /// \param store is the document store holding the tag
-void Architecture::parseProcessorConfig(DocumentStorage& store)
-
-{
+void Architecture::parseProcessorConfig(DocumentStorage& store) {
     const Element* el = store.getTag("processor_spec");
     if (el == (const Element*)0)
         throw LowlevelError("No processor configuration tag found");
@@ -21162,9 +20162,7 @@ void Architecture::parseProcessorConfig(DocumentStorage& store)
 
 /// This looks for the \<compiler_spec> tag and sets configuration parameters based on it.
 /// \param store is the document store holding the tag
-void Architecture::parseCompilerConfig(DocumentStorage& store)
-
-{
+void Architecture::parseCompilerConfig(DocumentStorage& store) {
     vector<RangeProperties> globalRanges;
     const Element* el = store.getTag("compiler_spec");
     if (el == (const Element*)0)
@@ -21276,9 +20274,7 @@ void Architecture::parseCompilerConfig(DocumentStorage& store)
 
 /// Look for the \<experimental_rules> tag and create any dynamic Rule objects it specifies.
 /// \param store is the document store containing the tag
-void Architecture::parseExtraRules(DocumentStorage& store)
-
-{
+void Architecture::parseExtraRules(DocumentStorage& store) {
     const Element* expertag = store.getTag("experimental_rules");
     if (expertag != (const Element*)0) {
         XmlDecode decoder(this, expertag);
@@ -21292,9 +20288,7 @@ void Architecture::parseExtraRules(DocumentStorage& store)
 /// The LoadImage may have access information about the executables
 /// sections. Query for any read-only ranges and
 /// store this information in the property database
-void Architecture::fillinReadOnlyFromLoader(void)
-
-{
+void Architecture::fillinReadOnlyFromLoader(void) {
     RangeList rangelist;
     loader->getReadonly(rangelist); // Get read only ranges
     set<Range>::const_iterator iter, eiter;
@@ -21312,9 +20306,7 @@ void Architecture::fillinReadOnlyFromLoader(void)
 /// The DocumentStore may hold previously gleaned configuration information
 /// and is used to read in other configuration files while initializing.
 /// \param store is the XML document store
-void Architecture::init(DocumentStorage& store)
-
-{
+void Architecture::init(DocumentStorage& store) {
     buildLoader(store); // Loader is built first
     resolveArchitecture();
     buildSpecFile(store);
@@ -21337,9 +20329,7 @@ void Architecture::init(DocumentStorage& store)
     fillinReadOnlyFromLoader();
 }
 
-void Architecture::resetDefaultsInternal(void)
-
-{
+void Architecture::resetDefaultsInternal(void) {
     trim_recurse_max = 5;
     max_implied_ref = 2;      // 2 is best, in specific cases a higher number might be good
     max_term_duplication = 2; // 2 and 3 (4) are reasonable
@@ -21360,18 +20350,14 @@ void Architecture::resetDefaultsInternal(void)
 
 /// Reset options that can be modified by the OptionDatabase. This includes
 /// options specific to this class and options under PrintLanguage and ActionDatabase
-void Architecture::resetDefaults(void)
-
-{
+void Architecture::resetDefaults(void) {
     resetDefaultsInternal();
     allacts.resetDefaults();
     for (int4 i = 0; i < printlist.size(); ++i)
         printlist[i]->resetDefaults();
 }
 
-Address SegmentedResolver::resolve(uintb val, int4 sz, const Address& point, uintb& fullEncoding)
-
-{
+Address SegmentedResolver::resolve(uintb val, int4 sz, const Address& point, uintb& fullEncoding) {
     int4 innersz = segop->getInnerSize();
     if (sz >= 0 && sz <= innersz) { // If -sz- matches the inner size, consider the value a "near" pointer
                                     // In this case the address offset is not fully specified
@@ -21402,9 +20388,7 @@ Address SegmentedResolver::resolve(uintb val, int4 sz, const Address& point, uin
 
 #ifdef CPUI_STATISTICS
 
-Statistics::Statistics(void)
-
-{
+Statistics::Statistics(void) {
     numfunc = 0;
     //   numvar = 0;
     //   coversum = 0;
@@ -21444,9 +20428,7 @@ Statistics::~Statistics(void)
 
 /// Calculate number of casts seen since last function, update variance
 /// \param data is the function being analyzed
-void Statistics::process_cast(const Funcdata& data)
-
-{
+void Statistics::process_cast(const Funcdata& data) {
     uintb perfunc = castcount - lastcastcount;
     lastcastcount = castcount;
     castcountsq += perfunc * perfunc;
@@ -21454,9 +20436,7 @@ void Statistics::process_cast(const Funcdata& data)
 
 /// Gather various statistics for a single function and accumulate in global counts
 /// \param data is the function being analyzed
-void Statistics::process(const Funcdata& data)
-
-{
+void Statistics::process(const Funcdata& data) {
     numfunc += 1;
     //  process_cover(data);
     process_cast(data);
@@ -21464,9 +20444,7 @@ void Statistics::process(const Funcdata& data)
 
 /// Complete calculations on running sums then print them to a stream
 /// \param s is the output stream
-void Statistics::printResults(ostream& s)
-
-{
+void Statistics::printResults(ostream& s) {
     s << "Number of functions: " << dec << numfunc << endl;
     //  s << "Number of variables: " << dec << numvar << endl;
 
@@ -21517,9 +20495,7 @@ namespace ghidra {
 /// \param f is the collection of property flags
 /// \param nm is the Action name
 /// \param g is the Action group
-Action::Action(uint4 f, const string& nm, const string& g)
-
-{
+Action::Action(uint4 f, const string& nm, const string& g) {
     flags = f;
     status = status_start;
     breakpoint = 0;
@@ -21531,9 +20507,7 @@ Action::Action(uint4 f, const string& nm, const string& g)
 
 /// If enabled, issue a warning that this Action has been applied
 /// \param glb is the controlling Architecture
-void Action::issueWarning(Architecture* glb)
-
-{
+void Action::issueWarning(Architecture* glb) {
     if ((flags & (rule_warnings_on | rule_warnings_given)) == rule_warnings_on) {
         flags |= rule_warnings_given;
         glb->printWarning("Applied action " + name);
@@ -21542,9 +20516,7 @@ void Action::issueWarning(Architecture* glb)
 
 /// Check if there was an active \e start break point on this action
 /// \return true if there was a start breakpoint
-bool Action::checkStartBreak(void)
-
-{
+bool Action::checkStartBreak(void) {
     if ((breakpoint & (break_start | tmpbreak_start)) != 0) {
         breakpoint &= ~(tmpbreak_start); // Clear breakpoint if temporary
         return true;                     // Breakpoint was active
@@ -21557,9 +20529,7 @@ bool Action::checkStartBreak(void)
 /// If this Action matches the given name, enable debugging.
 /// \param nm is the Action name to match
 /// \return true if debugging was enabled
-bool Action::turnOnDebug(const string& nm)
-
-{
+bool Action::turnOnDebug(const string& nm) {
     if (nm == name) {
         flags |= rule_debug;
         return true;
@@ -21570,9 +20540,7 @@ bool Action::turnOnDebug(const string& nm)
 /// If this Action matches the given name, disable debugging.
 /// \param nm is the Action name to match
 /// \return true if debugging was disabled
-bool Action::turnOffDebug(const string& nm)
-
-{
+bool Action::turnOffDebug(const string& nm) {
     if (nm == name) {
         flags &= ~rule_debug;
         return true;
@@ -21583,33 +20551,25 @@ bool Action::turnOffDebug(const string& nm)
 
 /// Print out the collected statistics for the Action to stream
 /// \param s is the output stream
-void Action::printStatistics(ostream& s) const
-
-{
+void Action::printStatistics(ostream& s) const {
     s << name << dec << " Tested=" << count_tests << " Applied=" << count_apply << endl;
 }
 
 /// \param data is the new function \b this Action may affect
-void Action::reset(Funcdata& data)
-
-{
+void Action::reset(Funcdata& data) {
     status = status_start;
     flags &= ~rule_warnings_given; // Indicate a warning has not been given yet
 }
 
 /// Reset all the counts to zero
-void Action::resetStats(void)
-
-{
+void Action::resetStats(void) {
     count_tests = 0;
     count_apply = 0;
 }
 
 /// Check if there was an active \e action breakpoint on this Action
 /// \return true if there was an action breakpoint
-bool Action::checkActionBreak(void)
-
-{
+bool Action::checkActionBreak(void) {
     if ((breakpoint & (break_action | tmpbreak_action)) != 0) {
         breakpoint &= ~(tmpbreak_action); // Clear temporary breakpoint
         return true;                      // Breakpoint was active
@@ -21622,9 +20582,7 @@ bool Action::checkActionBreak(void)
 /// \param num is a starting index to associate with the action (and its sub-actions)
 /// \param depth is amount of indent necessary before printing
 /// \return the next available index
-int4 Action::print(ostream& s, int4 num, int4 depth) const
-
-{
+int4 Action::print(ostream& s, int4 num, int4 depth) const {
     s << setw(4) << dec << num;
     s << (char*)(((flags & rule_repeatapply) != 0) ? " repeat " : "        ");
     s << (char)(((flags & rule_onceperfunc) != 0) ? '!' : ' ');
@@ -21638,9 +20596,7 @@ int4 Action::print(ostream& s, int4 num, int4 depth) const
 
 /// This will the Action name and the next step to execute
 /// \param s is the output stream
-void Action::printState(ostream& s) const
-
-{
+void Action::printState(ostream& s) const {
     s << name;
     switch (status) {
         case status_repeat:
@@ -21661,9 +20617,7 @@ void Action::printState(ostream& s) const
 /// \param tp is the type of breakpoint (\e break_start, break_action, etc.)
 /// \param specify is the (possibly sub)action to apply the break point to
 /// \return true if a breakpoint was successfully set
-bool Action::setBreakPoint(uint4 tp, const string& specify)
-
-{
+bool Action::setBreakPoint(uint4 tp, const string& specify) {
     Action* res = getSubAction(specify);
     if (res != (Action*)0) {
         res->breakpoint |= tp;
@@ -21677,9 +20631,7 @@ bool Action::setBreakPoint(uint4 tp, const string& specify)
     return false;
 }
 
-void Action::clearBreakPoints(void)
-
-{
+void Action::clearBreakPoints(void) {
     breakpoint = 0;
 }
 
@@ -21689,9 +20641,7 @@ void Action::clearBreakPoints(void)
 /// \param val is the toggle value for the warning
 /// \param specify is the name of the action or sub-action to toggle
 /// \return true if the warning was successfully toggled
-bool Action::setWarning(bool val, const string& specify)
-
-{
+bool Action::setWarning(bool val, const string& specify) {
     Action* res = getSubAction(specify);
     if (res != (Action*)0) {
         if (val)
@@ -21716,9 +20666,7 @@ bool Action::setWarning(bool val, const string& specify)
 /// to the specific Rule.
 /// \param specify is the name path
 /// \return \b true if the Rule is successfully disabled
-bool Action::disableRule(const string& specify)
-
-{
+bool Action::disableRule(const string& specify) {
     Rule* rule = getSubRule(specify);
     if (rule != (Rule*)0) {
         rule->setDisable();
@@ -21732,9 +20680,7 @@ bool Action::disableRule(const string& specify)
 /// to the specific Rule.
 /// \param specify is the name path
 /// \return \b true if the Rule is successfully enabled
-bool Action::enableRule(const string& specify)
-
-{
+bool Action::enableRule(const string& specify) {
     Rule* rule = getSubRule(specify);
     if (rule != (Rule*)0) {
         rule->clearDisable();
@@ -21747,9 +20693,7 @@ bool Action::enableRule(const string& specify)
 /// \param token will be filled with string up to the next ':'
 /// \param remain will be whats left of the list of removing the token and ':'
 /// \param is the list to pull the token from
-static void next_specifyterm(string& token, string& remain, const string& specify)
-
-{
+static void next_specifyterm(string& token, string& remain, const string& specify) {
     string::size_type res = specify.find(':');
     if (res != string::npos) {
         token = specify.substr(0, res);
@@ -21764,9 +20708,7 @@ static void next_specifyterm(string& token, string& remain, const string& specif
 /// name matches a sub-action, this is returned.
 /// \param specify is the action name to match
 /// \return the matching Action or sub-action
-Action* Action::getSubAction(const string& specify)
-
-{
+Action* Action::getSubAction(const string& specify) {
     if (name == specify)
         return this;
     return (Action*)0;
@@ -21775,9 +20717,7 @@ Action* Action::getSubAction(const string& specify)
 /// Find a Rule, as a component of \b this Action, with the given name.
 /// \param specify is the name of the rule
 /// \return the matching sub-rule
-Rule* Action::getSubRule(const string& specify)
-
-{
+Rule* Action::getSubRule(const string& specify) {
     return (Rule*)0;
 }
 
@@ -21788,9 +20728,7 @@ Rule* Action::getSubRule(const string& specify)
 /// A successive call to perform() will "continue" from the break point.
 /// \param data is the function being acted on
 /// \return the number of changes or -1
-int4 Action::perform(Funcdata& data)
-
-{
+int4 Action::perform(Funcdata& data) {
     int4 res;
 
     do {
@@ -21852,9 +20790,7 @@ int4 Action::perform(Funcdata& data)
     return count;
 }
 
-ActionGroup::~ActionGroup(void)
-
-{
+ActionGroup::~ActionGroup(void) {
     vector<Action*>::iterator iter;
 
     for (iter = list.begin(); iter != list.end(); ++iter)
@@ -21864,24 +20800,18 @@ ActionGroup::~ActionGroup(void)
 /// To be used only during the construction of \b this ActionGroup. This routine
 /// adds an Action to the end of this group's list.
 /// \param ac is the Action to add
-void ActionGroup::addAction(Action* ac)
-
-{
+void ActionGroup::addAction(Action* ac) {
     list.push_back(ac);
 }
 
-void ActionGroup::clearBreakPoints(void)
-
-{
+void ActionGroup::clearBreakPoints(void) {
     vector<Action*>::const_iterator iter;
     for (iter = list.begin(); iter != list.end(); ++iter)
         (*iter)->clearBreakPoints();
     Action::clearBreakPoints();
 }
 
-Action* ActionGroup::clone(const ActionGroupList& grouplist) const
-
-{
+Action* ActionGroup::clone(const ActionGroupList& grouplist) const {
     ActionGroup* res = (ActionGroup*)0;
     vector<Action*>::const_iterator iter;
     Action* ac;
@@ -21896,9 +20826,7 @@ Action* ActionGroup::clone(const ActionGroupList& grouplist) const
     return res;
 }
 
-void ActionGroup::reset(Funcdata& data)
-
-{
+void ActionGroup::reset(Funcdata& data) {
     vector<Action*>::iterator iter;
 
     Action::reset(data);
@@ -21906,9 +20834,7 @@ void ActionGroup::reset(Funcdata& data)
         (*iter)->reset(data); // Reset each subrule
 }
 
-void ActionGroup::resetStats(void)
-
-{
+void ActionGroup::resetStats(void) {
     vector<Action*>::iterator iter;
 
     Action::resetStats();
@@ -21916,9 +20842,7 @@ void ActionGroup::resetStats(void)
         (*iter)->resetStats();
 }
 
-int4 ActionGroup::print(ostream& s, int4 num, int4 depth) const
-
-{
+int4 ActionGroup::print(ostream& s, int4 num, int4 depth) const {
     vector<Action*>::const_iterator titer;
 
     num = Action::print(s, num, depth);
@@ -21932,9 +20856,7 @@ int4 ActionGroup::print(ostream& s, int4 num, int4 depth) const
     return num;
 }
 
-void ActionGroup::printState(ostream& s) const
-
-{
+void ActionGroup::printState(ostream& s) const {
     Action* subact;
 
     Action::printState(s);
@@ -21944,9 +20866,7 @@ void ActionGroup::printState(ostream& s) const
     }
 }
 
-Action* ActionGroup::getSubAction(const string& specify)
-
-{
+Action* ActionGroup::getSubAction(const string& specify) {
     string token, remain;
     next_specifyterm(token, remain, specify);
     if (name == token) {
@@ -21970,9 +20890,7 @@ Action* ActionGroup::getSubAction(const string& specify)
     return lastaction;
 }
 
-Rule* ActionGroup::getSubRule(const string& specify)
-
-{
+Rule* ActionGroup::getSubRule(const string& specify) {
     string token, remain;
     next_specifyterm(token, remain, specify);
     if (name == token) {
@@ -21996,9 +20914,7 @@ Rule* ActionGroup::getSubRule(const string& specify)
     return lastrule;
 }
 
-int4 ActionGroup::apply(Funcdata& data)
-
-{
+int4 ActionGroup::apply(Funcdata& data) {
     int4 res;
 
     if (status != status_mid)
@@ -22018,9 +20934,7 @@ int4 ActionGroup::apply(Funcdata& data)
     return 0; // Indicate successful completion
 }
 
-Action* ActionRestartGroup::clone(const ActionGroupList& grouplist) const
-
-{
+Action* ActionRestartGroup::clone(const ActionGroupList& grouplist) const {
     ActionGroup* res = (ActionGroup*)0;
     vector<Action*>::const_iterator iter;
     Action* ac;
@@ -22035,16 +20949,12 @@ Action* ActionRestartGroup::clone(const ActionGroupList& grouplist) const
     return res;
 }
 
-void ActionRestartGroup::reset(Funcdata& data)
-
-{
+void ActionRestartGroup::reset(Funcdata& data) {
     curstart = 0;
     ActionGroup::reset(data);
 }
 
-int4 ActionRestartGroup::apply(Funcdata& data)
-
-{
+int4 ActionRestartGroup::apply(Funcdata& data) {
     int4 res;
 
     if (curstart == -1)
@@ -22076,9 +20986,7 @@ int4 ActionRestartGroup::apply(Funcdata& data)
 }
 
 #ifdef OPACTION_DEBUG
-bool ActionGroup::turnOnDebug(const string& nm)
-
-{
+bool ActionGroup::turnOnDebug(const string& nm) {
     if (Action::turnOnDebug(nm))
         return true;
     vector<Action*>::iterator iter;
@@ -22088,9 +20996,7 @@ bool ActionGroup::turnOnDebug(const string& nm)
     return false;
 }
 
-bool ActionGroup::turnOffDebug(const string& nm)
-
-{
+bool ActionGroup::turnOffDebug(const string& nm) {
     if (Action::turnOffDebug(nm))
         return true;
     vector<Action*>::iterator iter;
@@ -22101,9 +21007,7 @@ bool ActionGroup::turnOffDebug(const string& nm)
 }
 #endif
 
-void ActionGroup::printStatistics(ostream& s) const
-
-{
+void ActionGroup::printStatistics(ostream& s) const {
     Action::printStatistics(s);
     vector<Action*>::const_iterator iter;
     for (iter = list.begin(); iter != list.end(); ++iter)
@@ -22113,9 +21017,7 @@ void ActionGroup::printStatistics(ostream& s) const
 /// \param g is the groupname to which \b this Rule belongs
 /// \param fl is the set of properties
 /// \param nm is the name of the Rule
-Rule::Rule(const string& g, uint4 fl, const string& nm)
-
-{
+Rule::Rule(const string& g, uint4 fl, const string& nm) {
     flags = fl;
     name = nm;
     breakpoint = 0;
@@ -22129,9 +21031,7 @@ Rule::Rule(const string& g, uint4 fl, const string& nm)
 /// indicating the Rule has been applied.  Even with repeat calls, the message
 /// will only be printed once (until reset() is called)
 /// \param glb is the Architecture holding the console to print to
-void Rule::issueWarning(Architecture* glb)
-
-{
+void Rule::issueWarning(Architecture* glb) {
     if ((flags & (warnings_on | warnings_given)) == warnings_on) {
         flags |= warnings_given;
         glb->printWarning("Applied rule " + name);
@@ -22141,17 +21041,13 @@ void Rule::issueWarning(Architecture* glb)
 /// Any state that is specific to a particular function is cleared by this method.
 /// This method can be used to initialize a Rule based on a new function it will apply to
 /// \param data is the \e new function about to be transformed
-void Rule::reset(Funcdata& data)
-
-{
+void Rule::reset(Funcdata& data) {
     flags &= ~warnings_given; // Indicate that warning has not yet been given
 }
 
 /// Counts of when this Rule has been attempted/applied are reset to zero.
 /// Derived Rules may reset their own statistics.
-void Rule::resetStats(void)
-
-{
+void Rule::resetStats(void) {
     count_tests = 0;
     count_apply = 0;
 }
@@ -22160,9 +21056,7 @@ void Rule::resetStats(void)
 /// If \b this Rule has the given name, then enable debugging.
 /// \param nm is the given name to match
 /// \return true if debugging was enabled
-bool Rule::turnOnDebug(const string& nm)
-
-{
+bool Rule::turnOnDebug(const string& nm) {
     if (nm == name) {
         flags |= rule_debug;
         return true;
@@ -22173,9 +21067,7 @@ bool Rule::turnOnDebug(const string& nm)
 /// If \b this Rule has the given name, then disable debugging.
 /// \param nm is the given name to match
 /// \return true if debugging was disabled
-bool Rule::turnOffDebug(const string& nm)
-
-{
+bool Rule::turnOffDebug(const string& nm) {
     if (nm == name) {
         flags &= ~rule_debug;
         return true;
@@ -22188,18 +21080,14 @@ bool Rule::turnOffDebug(const string& nm)
 /// This method is intended for console mode debugging. Derived Rules may
 /// override this to display their own statistics.
 /// \param s is the output stream
-void Rule::printStatistics(ostream& s) const
-
-{
+void Rule::printStatistics(ostream& s) const {
     s << name << dec << " Tested=" << count_tests << " Applied=" << count_apply << endl;
 }
 
 /// Populate the given array with all possible OpCodes this Rule might apply to.
 /// By default, this method returns all possible OpCodes
 /// \param oplist is the array to populate
-void Rule::getOpList(vector<uint4>& oplist) const
-
-{
+void Rule::getOpList(vector<uint4>& oplist) const {
     uint4 i;
 
     for (i = 0; i < CPUI_MAX; ++i)
@@ -22209,9 +21097,7 @@ void Rule::getOpList(vector<uint4>& oplist) const
 /// This method is called every time the Rule successfully applies. If it returns
 /// \b true, this indicates to the system that an action breakpoint has occurred.
 /// \return true if an action breakpoint should occur because of this Rule
-bool Rule::checkActionBreak(void)
-
-{
+bool Rule::checkActionBreak(void) {
     if ((breakpoint & (Action::break_action | Action::tmpbreak_action)) != 0) {
         breakpoint &= ~(Action::tmpbreak_action); // Clear temporary breakpoint
         return true;                              // Breakpoint was active
@@ -22219,9 +21105,7 @@ bool Rule::checkActionBreak(void)
     return false; // Breakpoint was not active
 }
 
-ActionPool::~ActionPool(void)
-
-{
+ActionPool::~ActionPool(void) {
     vector<Rule*>::iterator iter;
 
     for (iter = allrules.begin(); iter != allrules.end(); ++iter)
@@ -22231,9 +21115,7 @@ ActionPool::~ActionPool(void)
 /// This method should only be invoked during construction of this ActionPool
 /// A single Rule is added to the pool. The Rule's OpCode is inspected by this method.
 /// \param rl is the Rule to add
-void ActionPool::addRule(Rule* rl)
-
-{
+void ActionPool::addRule(Rule* rl) {
     vector<uint4> oplist;
     vector<uint4>::iterator iter;
 
@@ -22244,9 +21126,7 @@ void ActionPool::addRule(Rule* rl)
         perop[*iter].push_back(rl); // Add rule to list for each op it registers for
 }
 
-int4 ActionPool::print(ostream& s, int4 num, int4 depth) const
-
-{
+int4 ActionPool::print(ostream& s, int4 num, int4 depth) const {
     vector<Rule*>::const_iterator iter;
     Rule* rl;
     int4 i;
@@ -22268,9 +21148,7 @@ int4 ActionPool::print(ostream& s, int4 num, int4 depth) const
     return num;
 }
 
-void ActionPool::printState(ostream& s) const
-
-{
+void ActionPool::printState(ostream& s) const {
     PcodeOp* op;
 
     Action::printState(s);
@@ -22280,9 +21158,7 @@ void ActionPool::printState(ostream& s) const
     }
 }
 
-Rule* ActionPool::getSubRule(const string& specify)
-
-{
+Rule* ActionPool::getSubRule(const string& specify) {
     string token, remain;
     next_specifyterm(token, remain, specify);
     if (name == token) {
@@ -22314,9 +21190,7 @@ Rule* ActionPool::getSubRule(const string& specify)
 /// \param op is the current PcodeOp
 /// \param data is the function being transformed
 /// \return 0 if no breakpoint, -1 otherwise
-int4 ActionPool::processOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 ActionPool::processOp(PcodeOp* op, Funcdata& data) {
     Rule* rl;
     int4 res;
     uint4 opc;
@@ -22371,9 +21245,7 @@ int4 ActionPool::processOp(PcodeOp* op, Funcdata& data)
     return 0;
 }
 
-int4 ActionPool::apply(Funcdata& data)
-
-{
+int4 ActionPool::apply(Funcdata& data) {
     if (status != status_mid) {
         op_state = data.beginOpAll(); // Initialize the derived action
         rule_index = 0;
@@ -22385,18 +21257,14 @@ int4 ActionPool::apply(Funcdata& data)
     return 0; // Indicate successful completion
 }
 
-void ActionPool::clearBreakPoints(void)
-
-{
+void ActionPool::clearBreakPoints(void) {
     vector<Rule*>::const_iterator iter;
     for (iter = allrules.begin(); iter != allrules.end(); ++iter)
         (*iter)->clearBreakPoints();
     Action::clearBreakPoints();
 }
 
-Action* ActionPool::clone(const ActionGroupList& grouplist) const
-
-{
+Action* ActionPool::clone(const ActionGroupList& grouplist) const {
     ActionPool* res = (ActionPool*)0;
     vector<Rule*>::const_iterator iter;
     Rule* rl;
@@ -22411,9 +21279,7 @@ Action* ActionPool::clone(const ActionGroupList& grouplist) const
     return res;
 }
 
-void ActionPool::reset(Funcdata& data)
-
-{
+void ActionPool::reset(Funcdata& data) {
     vector<Rule*>::iterator iter;
 
     Action::reset(data);
@@ -22421,9 +21287,7 @@ void ActionPool::reset(Funcdata& data)
         (*iter)->reset(data);
 }
 
-void ActionPool::resetStats(void)
-
-{
+void ActionPool::resetStats(void) {
     vector<Rule*>::iterator iter;
 
     Action::resetStats();
@@ -22432,9 +21296,7 @@ void ActionPool::resetStats(void)
 }
 
 #ifdef OPACTION_DEBUG
-bool ActionPool::turnOnDebug(const string& nm)
-
-{
+bool ActionPool::turnOnDebug(const string& nm) {
     vector<Rule*>::iterator iter;
 
     if (Action::turnOnDebug(nm))
@@ -22445,9 +21307,7 @@ bool ActionPool::turnOnDebug(const string& nm)
     return false;
 }
 
-bool ActionPool::turnOffDebug(const string& nm)
-
-{
+bool ActionPool::turnOffDebug(const string& nm) {
     vector<Rule*>::iterator iter;
 
     if (Action::turnOffDebug(nm))
@@ -22459,9 +21319,7 @@ bool ActionPool::turnOffDebug(const string& nm)
 }
 #endif
 
-void ActionPool::printStatistics(ostream& s) const
-
-{
+void ActionPool::printStatistics(ostream& s) const {
     vector<Rule*>::const_iterator iter;
 
     Action::printStatistics(s);
@@ -22471,9 +21329,7 @@ void ActionPool::printStatistics(ostream& s) const
 
 const char ActionDatabase::universalname[] = "universal";
 
-ActionDatabase::~ActionDatabase(void)
-
-{
+ActionDatabase::~ActionDatabase(void) {
     map<string, Action*>::iterator iter;
     for (iter = actionmap.begin(); iter != actionmap.end(); ++iter)
         delete (*iter).second;
@@ -22481,9 +21337,7 @@ ActionDatabase::~ActionDatabase(void)
 
 /// Clear out (possibly altered) root Actions. Reset the default groups.
 /// Set the default root action "decompile"
-void ActionDatabase::resetDefaults(void)
-
-{
+void ActionDatabase::resetDefaults(void) {
     Action* universalAction = (Action*)0;
     map<string, Action*>::iterator iter;
     iter = actionmap.find(universalname);
@@ -22501,9 +21355,7 @@ void ActionDatabase::resetDefaults(void)
     setCurrent("decompile"); // The default root action
 }
 
-const ActionGroupList& ActionDatabase::getGroup(const string& grp) const
-
-{
+const ActionGroupList& ActionDatabase::getGroup(const string& grp) const {
     map<string, ActionGroupList>::const_iterator iter;
 
     iter = groupmap.find(grp);
@@ -22516,9 +21368,7 @@ const ActionGroupList& ActionDatabase::getGroup(const string& grp) const
 /// If the Action doesn't already exist, it will be derived from the \e universal
 /// action via this grouplist.
 /// \param actname is the name of the \e root Action
-Action* ActionDatabase::setCurrent(const string& actname)
-
-{
+Action* ActionDatabase::setCurrent(const string& actname) {
     currentactname = actname;
     currentact = deriveAction(universalname, actname);
     return currentact;
@@ -22530,9 +21380,7 @@ Action* ActionDatabase::setCurrent(const string& actname)
 /// \param basegrp is name of group (within the grouplist) to toggle
 /// \param val is \b true if the group should be added or \b false if it should be removed
 /// \return the modified \e root Action
-Action* ActionDatabase::toggleAction(const string& grp, const string& basegrp, bool val)
-
-{
+Action* ActionDatabase::toggleAction(const string& grp, const string& basegrp, bool val) {
     Action* act = getAction(universalname);
     if (val)
         addToGroup(grp, basegrp);
@@ -22553,9 +21401,7 @@ Action* ActionDatabase::toggleAction(const string& grp, const string& basegrp, b
 /// to redefine an existing \e root Action.
 /// \param grp is the name of the \e root Action
 /// \param argv is a list of static char pointers, which must end with a NULL pointer, or a zero length string.
-void ActionDatabase::setGroup(const string& grp, const char** argv)
-
-{
+void ActionDatabase::setGroup(const string& grp, const char** argv) {
     ActionGroupList& curgrp(groupmap[grp]);
     curgrp.list.clear(); // Clear out any old members
     for (int4 i = 0;; ++i) {
@@ -22573,9 +21419,7 @@ void ActionDatabase::setGroup(const string& grp, const char** argv)
 /// Do not use to redefine a \e root Action that has already been instantiated
 /// \param oldname is the name of an existing \e root Action
 /// \param newname is the name of the copy
-void ActionDatabase::cloneGroup(const string& oldname, const string& newname)
-
-{
+void ActionDatabase::cloneGroup(const string& oldname, const string& newname) {
     const ActionGroupList& curgrp(getGroup(oldname)); // Should already exist
     groupmap[newname] = curgrp;                       // Copy the group
     isDefaultGroups = false;
@@ -22586,9 +21430,7 @@ void ActionDatabase::cloneGroup(const string& oldname, const string& newname)
 /// \param grp is the name of the \e root Action
 /// \param basegroup is the group to add
 /// \return \b true for a new addition, \b false is the group was already present
-bool ActionDatabase::addToGroup(const string& grp, const string& basegroup)
-
-{
+bool ActionDatabase::addToGroup(const string& grp, const string& basegroup) {
     isDefaultGroups = false;
     ActionGroupList& curgrp(groupmap[grp]);
     return curgrp.list.insert(basegroup).second;
@@ -22599,18 +21441,14 @@ bool ActionDatabase::addToGroup(const string& grp, const string& basegroup)
 /// \param grp is the name of the \e root Action
 /// \param basegrp is the group to remove
 /// \return \b true if the group existed and was removed
-bool ActionDatabase::removeFromGroup(const string& grp, const string& basegrp)
-
-{
+bool ActionDatabase::removeFromGroup(const string& grp, const string& basegrp) {
     isDefaultGroups = false;
     ActionGroupList& curgrp(groupmap[grp]);
     return (curgrp.list.erase(basegrp) > 0);
 }
 
 /// \param nm is the name of the \e root Action
-Action* ActionDatabase::getAction(const string& nm) const
-
-{
+Action* ActionDatabase::getAction(const string& nm) const {
     map<string, Action*>::const_iterator iter;
     iter = actionmap.find(nm);
     if (iter == actionmap.end())
@@ -22622,9 +21460,7 @@ Action* ActionDatabase::getAction(const string& nm) const
 /// The database takes over memory management of the object.
 /// \param nm is the name to register as
 /// \param act is the Action object
-void ActionDatabase::registerAction(const string& nm, Action* act)
-
-{
+void ActionDatabase::registerAction(const string& nm, Action* act) {
     map<string, Action*>::iterator iter;
     iter = actionmap.find(nm);
     if (iter != actionmap.end()) {
@@ -22640,9 +21476,7 @@ void ActionDatabase::registerAction(const string& nm, Action* act)
 /// from an existing object based on a grouplist.
 /// \param baseaction is the name of the model Action object to derive \e from
 /// \param grp is the name of the grouplist steering the clone
-Action* ActionDatabase::deriveAction(const string& baseaction, const string& grp)
-
-{
+Action* ActionDatabase::deriveAction(const string& baseaction, const string& grp) {
     map<string, Action*>::iterator iter;
     iter = actionmap.find(grp);
     if (iter != actionmap.end())
@@ -22694,9 +21528,7 @@ ElementId ELEM_EDGE = ElementId("edge", 105);
 
 /// The edge is saved assuming we already know what block we are in.
 /// \param encoder is the stream encoder
-void BlockEdge::encode(Encoder& encoder) const
-
-{
+void BlockEdge::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_EDGE);
     // We are not saving label currently
     encoder.writeSignedInteger(ATTRIB_END, point->getIndex()); // Reference to other end of edge
@@ -22707,9 +21539,7 @@ void BlockEdge::encode(Encoder& encoder) const
 /// Parse an \<edge> element
 /// \param decoder is the stream decoder
 /// \param resolver is used to cross-reference the edge's FlowBlock endpoints
-void BlockEdge::decode(Decoder& decoder, BlockMap& resolver)
-
-{
+void BlockEdge::decode(Decoder& decoder, BlockMap& resolver) {
     uint4 elemId = decoder.openElement(ELEM_EDGE);
     label = 0; // Tag does not currently contain info about label
     int4 endIndex = decoder.readSignedInteger(ATTRIB_END);
@@ -22720,9 +21550,7 @@ void BlockEdge::decode(Decoder& decoder, BlockMap& resolver)
     decoder.closeElement(elemId);
 }
 
-FlowBlock::FlowBlock(void)
-
-{
+FlowBlock::FlowBlock(void) {
     flags = 0;
     index = 0;
     visitcount = 0;
@@ -22736,9 +21564,7 @@ FlowBlock::FlowBlock(void)
 
 /// \param b is the FlowBlock coming in
 /// \param lab is a label for the edge
-void FlowBlock::addInEdge(FlowBlock* b, uint4 lab)
-
-{
+void FlowBlock::addInEdge(FlowBlock* b, uint4 lab) {
     int4 ourrev = b->outofthis.size();
     int4 brev = intothis.size();
     intothis.push_back(BlockEdge(b, lab, ourrev));
@@ -22748,9 +21574,7 @@ void FlowBlock::addInEdge(FlowBlock* b, uint4 lab)
 /// Parse the next \<edge> element in the stream
 /// \param decoder is the stream decoder
 /// \param resolver is used to resolve block references
-void FlowBlock::decodeNextInEdge(Decoder& decoder, BlockMap& resolver)
-
-{
+void FlowBlock::decodeNextInEdge(Decoder& decoder, BlockMap& resolver) {
     intothis.emplace_back();
     BlockEdge& inedge(intothis.back());
     inedge.decode(decoder, resolver);
@@ -22763,9 +21587,7 @@ void FlowBlock::decodeNextInEdge(Decoder& decoder, BlockMap& resolver)
 }
 
 /// \param slot is the index of the incoming edge being altered
-void FlowBlock::halfDeleteInEdge(int4 slot)
-
-{
+void FlowBlock::halfDeleteInEdge(int4 slot) {
     while (slot < intothis.size() - 1) {
         BlockEdge& edge(intothis[slot]);
         edge = intothis[slot + 1]; // Slide the edge entry over
@@ -22778,9 +21600,7 @@ void FlowBlock::halfDeleteInEdge(int4 slot)
 }
 
 /// \param slot is the index of the outgoing edge being altered
-void FlowBlock::halfDeleteOutEdge(int4 slot)
-
-{
+void FlowBlock::halfDeleteOutEdge(int4 slot) {
     while (slot < outofthis.size() - 1) {
         BlockEdge& edge(outofthis[slot]);
         edge = outofthis[slot + 1]; // Slide the edge
@@ -22793,9 +21613,7 @@ void FlowBlock::halfDeleteOutEdge(int4 slot)
 }
 
 /// \param slot is the index of the incoming edge to remove
-void FlowBlock::removeInEdge(int4 slot)
-
-{
+void FlowBlock::removeInEdge(int4 slot) {
     FlowBlock* b = intothis[slot].point;
     int4 rev = intothis[slot].reverse_index;
     halfDeleteInEdge(slot);
@@ -22807,9 +21625,7 @@ void FlowBlock::removeInEdge(int4 slot)
 }
 
 /// \param slot is the index of the outgoing edge to remove
-void FlowBlock::removeOutEdge(int4 slot)
-
-{
+void FlowBlock::removeOutEdge(int4 slot) {
     FlowBlock* b = outofthis[slot].point;
     int4 rev = outofthis[slot].reverse_index;
     halfDeleteOutEdge(slot);
@@ -22823,9 +21639,7 @@ void FlowBlock::removeOutEdge(int4 slot)
 /// The original edge, which must exist, is replaced.
 /// \param num is the index of the incoming edge
 /// \param b is the new incoming block
-void FlowBlock::replaceInEdge(int4 num, FlowBlock* b)
-
-{
+void FlowBlock::replaceInEdge(int4 num, FlowBlock* b) {
     FlowBlock* oldb = intothis[num].point;
     oldb->halfDeleteOutEdge(intothis[num].reverse_index);
     intothis[num].point = b;
@@ -22841,9 +21655,7 @@ void FlowBlock::replaceInEdge(int4 num, FlowBlock* b)
 /// The original edge, which must exist is replaced.
 /// \param num is the index of the outgoing edge
 /// \param b is the new outgoing block
-void FlowBlock::replaceOutEdge(int4 num, FlowBlock* b)
-
-{
+void FlowBlock::replaceOutEdge(int4 num, FlowBlock* b) {
     FlowBlock* oldb = outofthis[num].point;
     oldb->halfDeleteInEdge(outofthis[num].reverse_index);
     outofthis[num].point = b;
@@ -22861,9 +21673,7 @@ void FlowBlock::replaceOutEdge(int4 num, FlowBlock* b)
 /// position in the in/out edge lists.
 /// \param in is the index of the incoming block
 /// \param out is the index of the outgoing block
-void FlowBlock::replaceEdgesThru(int4 in, int4 out)
-
-{
+void FlowBlock::replaceEdgesThru(int4 in, int4 out) {
     FlowBlock* inb = intothis[in].point;
     int4 inblock_outslot = intothis[in].reverse_index;
     FlowBlock* outb = outofthis[out].point;
@@ -22881,9 +21691,7 @@ void FlowBlock::replaceEdgesThru(int4 in, int4 out)
 #endif
 }
 
-void FlowBlock::swapEdges(void)
-
-{
+void FlowBlock::swapEdges(void) {
 #ifdef BLOCKCONSISTENT_DEBUG
     if (outofthis.size() != 2)
         throw LowlevelError("Swapping edges for block that doesn't have two edges");
@@ -22903,9 +21711,7 @@ void FlowBlock::swapEdges(void)
 
 /// \param i is the index of the outgoing edge
 /// \param lab is the new edge label
-void FlowBlock::setOutEdgeFlag(int4 i, uint4 lab)
-
-{
+void FlowBlock::setOutEdgeFlag(int4 i, uint4 lab) {
     FlowBlock* bbout = outofthis[i].point;
     outofthis[i].label |= lab;
     bbout->intothis[outofthis[i].reverse_index].label |= lab;
@@ -22913,27 +21719,21 @@ void FlowBlock::setOutEdgeFlag(int4 i, uint4 lab)
 
 /// \param i is the index of the outgoing edge
 /// \param lab is the edge label to remove
-void FlowBlock::clearOutEdgeFlag(int4 i, uint4 lab)
-
-{
+void FlowBlock::clearOutEdgeFlag(int4 i, uint4 lab) {
     FlowBlock* bbout = outofthis[i].point;
     outofthis[i].label &= ~lab;
     bbout->intothis[outofthis[i].reverse_index].label &= ~lab;
 }
 
 /// \param bump if \b true, mark that labels for this block are printed by somebody higher in hierarchy
-void FlowBlock::markLabelBumpUp(bool bump)
-
-{
+void FlowBlock::markLabelBumpUp(bool bump) {
     if (bump)
         flags |= f_label_bumpup;
 }
 
 /// Block references are updated using the getCopyMap() reference on the original block
 /// \param vec is the list of edges whose block references should be updated
-void FlowBlock::replaceEdgeMap(vector<BlockEdge>& vec)
-
-{
+void FlowBlock::replaceEdgeMap(vector<BlockEdge>& vec) {
     vector<BlockEdge>::iterator iter;
 
     for (iter = vec.begin(); iter != vec.end(); ++iter)
@@ -22942,9 +21742,7 @@ void FlowBlock::replaceEdgeMap(vector<BlockEdge>& vec)
 
 /// Run through incoming and outgoing edges and replace FlowBlock references with
 /// the FlowBlock accessed via the getCopyMap() method.
-void FlowBlock::replaceUsingMap(void)
-
-{
+void FlowBlock::replaceUsingMap(void) {
     replaceEdgeMap(intothis);
     replaceEdgeMap(outofthis);
     if (immed_dom != (FlowBlock*)0)
@@ -22957,9 +21755,7 @@ void FlowBlock::replaceUsingMap(void)
 /// only at the top and at the bottom
 /// \param toporbottom is \b true if \b this is the top outermost block of the hierarchy getting negated
 /// \return \b true if a change was made to data-flow
-bool FlowBlock::negateCondition(bool toporbottom)
-
-{
+bool FlowBlock::negateCondition(bool toporbottom) {
     if (!toporbottom)
         return false; // No change was made to data-flow
     swapEdges();
@@ -22969,9 +21765,7 @@ bool FlowBlock::negateCondition(bool toporbottom)
 /// This is the main entry point for marking a branch
 /// from one block to another as unstructured.
 /// \param i is the index of the outgoing edge to mark
-void FlowBlock::setGotoBranch(int4 i)
-
-{
+void FlowBlock::setGotoBranch(int4 i) {
     if ((i >= 0) && (i < outofthis.size()))
         setOutEdgeFlag(i, f_goto_edge);
     else
@@ -22983,9 +21777,7 @@ void FlowBlock::setGotoBranch(int4 i)
 
 /// The switch can have exactly 1 default edge, so we make sure other edges are not marked.
 /// \param pos is the index of the \e out edge that should be the default
-void FlowBlock::setDefaultSwitch(int4 pos)
-
-{
+void FlowBlock::setDefaultSwitch(int4 pos) {
     for (int4 i = 0; i < outofthis.size(); ++i) {
         if (isDefaultBranch(i))
             clearOutEdgeFlag(i, f_defaultswitch_edge); // Clear any previous flag
@@ -22994,9 +21786,7 @@ void FlowBlock::setDefaultSwitch(int4 pos)
 }
 
 /// \b return \b true if block is the target of a jump
-bool FlowBlock::isJumpTarget(void) const
-
-{
+bool FlowBlock::isJumpTarget(void) const {
     for (int4 i = 0; i < intothis.size(); ++i)
         if (intothis[i].point->index != index - 1)
             return true;
@@ -23006,9 +21796,7 @@ bool FlowBlock::isJumpTarget(void) const
 /// Keep descending tree hierarchy, taking the front block,
 /// until we get to the bottom copy block
 /// \return the first leaf FlowBlock to execute
-const FlowBlock* FlowBlock::getFrontLeaf(void) const
-
-{
+const FlowBlock* FlowBlock::getFrontLeaf(void) const {
     const FlowBlock* bl = this;
     while (bl->getType() != t_copy) {
         bl = bl->subBlock(0);
@@ -23021,9 +21809,7 @@ const FlowBlock* FlowBlock::getFrontLeaf(void) const
 /// Keep descending tree hierarchy, taking the front block,
 /// until we get to the bottom copy block
 /// \return the first leaf FlowBlock to execute
-FlowBlock* FlowBlock::getFrontLeaf(void)
-
-{
+FlowBlock* FlowBlock::getFrontLeaf(void) {
     FlowBlock* bl = this;
     while (bl->getType() != t_copy) {
         bl = bl->subBlock(0);
@@ -23036,9 +21822,7 @@ FlowBlock* FlowBlock::getFrontLeaf(void)
 /// How many getParent() calls from the leaf to \b this
 /// \param leaf is the component FlowBlock
 /// \return the depth count
-int4 FlowBlock::calcDepth(const FlowBlock* leaf) const
-
-{
+int4 FlowBlock::calcDepth(const FlowBlock* leaf) const {
     int4 depth = 0;
     while (leaf != this) {
         if (leaf == (const FlowBlock*)0)
@@ -23054,9 +21838,7 @@ int4 FlowBlock::calcDepth(const FlowBlock* leaf) const
 /// smaller index is a necessary condition for dominance.
 /// \param subBlock is the given block to test against \b this for dominance
 /// \return \b true if \b this dominates
-bool FlowBlock::dominates(const FlowBlock* subBlock) const
-
-{
+bool FlowBlock::dominates(const FlowBlock* subBlock) const {
     while (subBlock != (const FlowBlock*)0 && index <= subBlock->index) {
         if (subBlock == this)
             return true;
@@ -23074,9 +21856,7 @@ bool FlowBlock::dominates(const FlowBlock* subBlock) const
 /// sibling edge, where the complement of the condition holds (unless we loop back through the conditional block).
 /// \param cond is the conditional block with 2 out-edges
 /// \return \b true if the condition holds for this block
-bool FlowBlock::restrictedByConditional(const FlowBlock* cond) const
-
-{
+bool FlowBlock::restrictedByConditional(const FlowBlock* cond) const {
     if (sizeIn() == 1)
         return true; // Its impossible for any path to come through sibling to this
     if (getImmedDom() != cond)
@@ -23100,9 +21880,7 @@ bool FlowBlock::restrictedByConditional(const FlowBlock* cond) const
 }
 
 /// \return \b true if \b this is the top of a loop
-bool FlowBlock::hasLoopIn(void) const
-
-{
+bool FlowBlock::hasLoopIn(void) const {
     for (int4 i = 0; i < intothis.size(); ++i)
         if ((intothis[i].label & f_loop_edge) != 0)
             return true;
@@ -23110,9 +21888,7 @@ bool FlowBlock::hasLoopIn(void) const
 }
 
 /// \return \b true if \b this is the bottom of a loop
-bool FlowBlock::hasLoopOut(void) const
-
-{
+bool FlowBlock::hasLoopOut(void) const {
     for (int4 i = 0; i < outofthis.size(); ++i)
         if ((outofthis[i].label & f_loop_edge) != 0)
             return true;
@@ -23120,9 +21896,7 @@ bool FlowBlock::hasLoopOut(void) const
 }
 
 /// \param bl is the given block
-void FlowBlock::eliminateInDups(FlowBlock* bl)
-
-{
+void FlowBlock::eliminateInDups(FlowBlock* bl) {
     int4 indval = -1;
 
     int4 i = 0;
@@ -23147,9 +21921,7 @@ void FlowBlock::eliminateInDups(FlowBlock* bl)
 }
 
 /// \param bl is the given block
-void FlowBlock::eliminateOutDups(FlowBlock* bl)
-
-{
+void FlowBlock::eliminateOutDups(FlowBlock* bl) {
     int4 indval = -1;
 
     int4 i = 0;
@@ -23177,9 +21949,7 @@ void FlowBlock::eliminateOutDups(FlowBlock* bl)
 ///
 /// \param ref is the list of BlockEdges to search
 /// \param duplist will contain the list of blocks with duplicate edges
-void FlowBlock::findDups(const vector<BlockEdge>& ref, vector<FlowBlock*>& duplist)
-
-{
+void FlowBlock::findDups(const vector<BlockEdge>& ref, vector<FlowBlock*>& duplist) {
     vector<BlockEdge>::const_iterator iter;
 
     for (iter = ref.begin(); iter != ref.end(); ++iter) {
@@ -23195,9 +21965,7 @@ void FlowBlock::findDups(const vector<BlockEdge>& ref, vector<FlowBlock*>& dupli
         (*iter).point->flags &= ~(f_mark | f_mark2);
 }
 
-void FlowBlock::dedup(void)
-
-{
+void FlowBlock::dedup(void) {
     vector<FlowBlock*> duplist;
     vector<FlowBlock*>::iterator iter;
 
@@ -23215,9 +21983,7 @@ void FlowBlock::dedup(void)
 /// Make sure block references in the BlockEdge objects owned
 /// by \b this block, and any other block at the other end of these edges,
 /// are consistent.
-void FlowBlock::checkEdges(void)
-
-{
+void FlowBlock::checkEdges(void) {
     for (int4 i = 0; i < intothis.size(); ++i) {
         BlockEdge& edge(intothis[i]);
         int4 rev = edge.reverse_index;
@@ -23249,9 +22015,7 @@ void FlowBlock::checkEdges(void)
 /// Search through incoming blocks in edge order for the given block.
 /// \param bl is the given FlowBlock
 /// \return the matching edge index or -1 if \b bl doesn't flow into \b this
-int4 FlowBlock::getInIndex(const FlowBlock* bl) const
-
-{
+int4 FlowBlock::getInIndex(const FlowBlock* bl) const {
     int4 blocknum;
 
     for (blocknum = 0; blocknum < intothis.size(); ++blocknum)
@@ -23263,9 +22027,7 @@ int4 FlowBlock::getInIndex(const FlowBlock* bl) const
 /// Search through outgoing blocks in edge order for the given block.
 /// \param bl is the given FlowBlock
 /// \return the matching edge index or -1 if \b bl doesn't flow out of \b this
-int4 FlowBlock::getOutIndex(const FlowBlock* bl) const
-
-{
+int4 FlowBlock::getOutIndex(const FlowBlock* bl) const {
     int4 blocknum;
 
     for (blocknum = 0; blocknum < outofthis.size(); ++blocknum)
@@ -23276,9 +22038,7 @@ int4 FlowBlock::getOutIndex(const FlowBlock* bl) const
 
 /// Only print a header for \b this single block
 /// \param s is the output stream
-void FlowBlock::printHeader(ostream& s) const
-
-{
+void FlowBlock::printHeader(ostream& s) const {
     s << dec << index;
     if (!getStart().isInvalid() && !getStop().isInvalid()) {
         s << ' ' << getStart() << '-' << getStop();
@@ -23288,9 +22048,7 @@ void FlowBlock::printHeader(ostream& s) const
 /// Recursively print out the hierarchical structure of \b this FlowBlock.
 /// \param s is the output stream
 /// \param level is the current level of indentation
-void FlowBlock::printTree(ostream& s, int4 level) const
-
-{
+void FlowBlock::printTree(ostream& s, int4 level) const {
     int4 i;
 
     for (i = 0; i < level; ++i)
@@ -23302,9 +22060,7 @@ void FlowBlock::printTree(ostream& s, int4 level) const
 /// If \b this FlowBlock was ends with a computed jump, retrieve
 /// the associated JumpTable object
 /// \return the JumpTable object or NULL
-JumpTable* FlowBlock::getJumptable(void) const
-
-{
+JumpTable* FlowBlock::getJumptable(void) const {
     JumpTable* jt = (JumpTable*)0;
     if (!isSwitchOut())
         return jt;
@@ -23316,9 +22072,7 @@ JumpTable* FlowBlock::getJumptable(void) const
 
 /// Print a single unique identifier for \b this block
 /// \param s is the output stream
-void FlowBlock::printShortHeader(ostream& s) const
-
-{
+void FlowBlock::printShortHeader(ostream& s) const {
     s << "Block_" << dec << index;
     if (!getStart().isInvalid()) {
         s << ':' << getStart();
@@ -23330,9 +22084,7 @@ void FlowBlock::printShortHeader(ostream& s) const
 /// TODO: Fill in the remaining names and types
 /// \param nm is the name string
 /// \return the corresponding block_type
-FlowBlock::block_type FlowBlock::nameToType(const string& nm)
-
-{
+FlowBlock::block_type FlowBlock::nameToType(const string& nm) {
     FlowBlock::block_type bt = FlowBlock::t_plain;
     if (nm == "graph")
         bt = FlowBlock::t_graph;
@@ -23344,9 +22096,7 @@ FlowBlock::block_type FlowBlock::nameToType(const string& nm)
 /// For use in serializng FlowBlocks to XML.
 /// \param bt is the block_type
 /// \return the corresponding name string
-string FlowBlock::typeToName(FlowBlock::block_type bt)
-
-{
+string FlowBlock::typeToName(FlowBlock::block_type bt) {
     switch (bt) {
         case t_plain:
             return "plain";
@@ -23387,9 +22137,7 @@ string FlowBlock::typeToName(FlowBlock::block_type bt)
 /// \param bl1 is the first FlowBlock to compare
 /// \param bl2 is the second FlowBlock
 /// \return true if the first comes before the second
-bool FlowBlock::compareFinalOrder(const FlowBlock* bl1, const FlowBlock* bl2)
-
-{
+bool FlowBlock::compareFinalOrder(const FlowBlock* bl1, const FlowBlock* bl2) {
     if (bl1->getIndex() == 0)
         return true; // Make sure the entry point comes first
     if (bl2->getIndex() == 0)
@@ -23417,9 +22165,7 @@ bool FlowBlock::compareFinalOrder(const FlowBlock* bl1, const FlowBlock* bl2)
 /// \param bl1 is the first FlowBlock
 /// \param bl2 is the second
 /// \return the common ancestor which dominates both
-FlowBlock* FlowBlock::findCommonBlock(FlowBlock* bl1, FlowBlock* bl2)
-
-{
+FlowBlock* FlowBlock::findCommonBlock(FlowBlock* bl1, FlowBlock* bl2) {
     FlowBlock *b1, *b2, *common;
 
     common = (FlowBlock*)0;
@@ -23479,9 +22225,7 @@ FlowBlock* FlowBlock::findCommonBlock(FlowBlock* bl1, FlowBlock* bl2)
 /// The container must not be empty.
 /// \param blockSet is the given set of blocks
 /// \return the most immediate dominating FlowBlock
-FlowBlock* FlowBlock::findCommonBlock(const vector<FlowBlock*>& blockSet)
-
-{
+FlowBlock* FlowBlock::findCommonBlock(const vector<FlowBlock*>& blockSet) {
     vector<FlowBlock*> markedSet;
     FlowBlock* bl;
     FlowBlock* res = blockSet[0];
@@ -23522,9 +22266,7 @@ FlowBlock* FlowBlock::findCommonBlock(const vector<FlowBlock*>& blockSet)
 /// \param edge2 is the input slot for the second edge
 /// \param slot1 will hold the output slot leading to the first control-flow edge
 /// \return the conditional FlowBlock if it exists or null
-FlowBlock* FlowBlock::findCondition(FlowBlock* bl1, int4 edge1, FlowBlock* bl2, int4 edge2, int4& slot1)
-
-{
+FlowBlock* FlowBlock::findCondition(FlowBlock* bl1, int4 edge1, FlowBlock* bl2, int4 edge2, int4& slot1) {
     FlowBlock* cond = bl1->getIn(edge1);
     while (cond->sizeOut() != 2) {
         if (cond->sizeOut() != 1)
@@ -23547,9 +22289,7 @@ FlowBlock* FlowBlock::findCondition(FlowBlock* bl1, int4 edge1, FlowBlock* bl2, 
 /// Add the given FlowBlock to the list and make \b this the parent
 /// Update \b index so that it has the minimum over all components
 /// \param bl is the given FlowBlock
-void BlockGraph::addBlock(FlowBlock* bl)
-
-{
+void BlockGraph::addBlock(FlowBlock* bl) {
     int4 min = bl->index;
 
     if (list.empty()) {
@@ -23569,9 +22309,7 @@ void BlockGraph::addBlock(FlowBlock* bl)
 /// Force \b this FlowBlock to have the indicated number of outputs.
 /// Create edges back into itself if necessary.
 /// \param i is the number of out edges to force
-void BlockGraph::forceOutputNum(int4 i)
-
-{
+void BlockGraph::forceOutputNum(int4 i) {
 #ifdef BLOCKCONSISTENT_DEBUG
     if (sizeOut() > i)
         throw LowlevelError("Bad block output force");
@@ -23584,9 +22322,7 @@ void BlockGraph::forceOutputNum(int4 i)
 /// ends of the edge are not within the set, then \b this block inherits the edge.
 /// A formal BlockEdge is added between \b this and the FlowBlock outside the set.
 /// The edges are deduplicated.
-void BlockGraph::selfIdentify(void)
-
-{
+void BlockGraph::selfIdentify(void) {
     vector<FlowBlock*>::iterator iter;
     FlowBlock *mybl, *otherbl;
 
@@ -23630,9 +22366,7 @@ void BlockGraph::selfIdentify(void)
 /// and adjusts edges. The new FlowBlock must be added back into \b this.
 /// \param ident is the new FlowBlock
 /// \param nodes is the list component FlowBlocks to move
-void BlockGraph::identifyInternal(BlockGraph* ident, const vector<FlowBlock*>& nodes)
-
-{
+void BlockGraph::identifyInternal(BlockGraph* ident, const vector<FlowBlock*>& nodes) {
     vector<FlowBlock*>::const_iterator iter;
     for (iter = nodes.begin(); iter != nodes.end(); ++iter) {
 #ifdef BLOCKCONSISTENT_DEBUG
@@ -23656,9 +22390,7 @@ void BlockGraph::identifyInternal(BlockGraph* ident, const vector<FlowBlock*>& n
 }
 
 /// \param fl is the set of boolean properties
-void BlockGraph::clearEdgeFlags(uint4 fl)
-
-{
+void BlockGraph::clearEdgeFlags(uint4 fl) {
     fl = ~fl;
     int4 size = list.size();
     for (int4 j = 0; j < size; ++j) {
@@ -23678,9 +22410,7 @@ void BlockGraph::clearEdgeFlags(uint4 fl)
 /// owned by any BlockGraph, and the caller is responsible for freeing it.
 /// \param rootlist is the given set of entry point FlowBlocks
 /// \return the new artificial root FlowBlock
-FlowBlock* BlockGraph::createVirtualRoot(const vector<FlowBlock*>& rootlist)
-
-{
+FlowBlock* BlockGraph::createVirtualRoot(const vector<FlowBlock*>& rootlist) {
     FlowBlock* newroot = new FlowBlock();
     for (int4 i = 0; i < rootlist.size(); ++i)
         rootlist[i]->addInEdge(newroot, 0);
@@ -23699,9 +22429,7 @@ FlowBlock* BlockGraph::createVirtualRoot(const vector<FlowBlock*>& rootlist)
 /// The first block is the entry block, and should remain the first block
 /// \param preorder will hold the list of FlowBlock components in pre-order
 /// \param rootlist will hold the list of entry points
-void BlockGraph::findSpanningTree(vector<FlowBlock*>& preorder, vector<FlowBlock*>& rootlist)
-
-{
+void BlockGraph::findSpanningTree(vector<FlowBlock*>& preorder, vector<FlowBlock*>& rootlist) {
     if (list.size() == 0)
         return;
     vector<FlowBlock*> rpostorder;
@@ -23840,9 +22568,7 @@ void BlockGraph::findSpanningTree(vector<FlowBlock*>& preorder, vector<FlowBlock
 /// \param preorder is the list of FlowBlocks in pre-order
 /// \param irreduciblecount will hold the number of irreducible edges
 /// \return true if the spanning tree needs to be rebuilt
-bool BlockGraph::findIrreducible(const vector<FlowBlock*>& preorder, int4& irreduciblecount)
-
-{
+bool BlockGraph::findIrreducible(const vector<FlowBlock*>& preorder, int4& irreduciblecount) {
     vector<FlowBlock*> reachunder; // The current reachunder set being built (also with mark set on each block)
     bool needrebuild = false;
     int4 xi = preorder.size() - 1;
@@ -23899,9 +22625,7 @@ bool BlockGraph::findIrreducible(const vector<FlowBlock*>& preorder, int4& irred
 /// Make sure \b this has exactly 2 out edges and the first edge flows to the given FlowBlock.
 /// Swap the edges if necessary. Throw an exception if this is not possible.
 /// \param out0 is the given FlowBlock
-void BlockGraph::forceFalseEdge(const FlowBlock* out0)
-
-{
+void BlockGraph::forceFalseEdge(const FlowBlock* out0) {
     if (sizeOut() != 2)
         throw LowlevelError("Can only preserve binary condition");
     if (out0->getParent() == this) // Allow for loops to self
@@ -23916,9 +22640,7 @@ void BlockGraph::forceFalseEdge(const FlowBlock* out0)
 
 /// \param i is the position of the first FlowBlock to swap
 /// \param j is the position of the second
-void BlockGraph::swapBlocks(int4 i, int4 j)
-
-{
+void BlockGraph::swapBlocks(int4 i, int4 j) {
     FlowBlock* bl = list[i];
     list[i] = list[j];
     list[j] = bl;
@@ -23928,15 +22650,11 @@ void BlockGraph::swapBlocks(int4 i, int4 j)
 /// set its properties
 /// \param bl is the given BlockGraph
 /// \param fl is the property to set
-void BlockGraph::markCopyBlock(FlowBlock* bl, uint4 fl)
-
-{
+void BlockGraph::markCopyBlock(FlowBlock* bl, uint4 fl) {
     bl->getFrontLeaf()->flags |= fl;
 }
 
-void BlockGraph::clear(void)
-
-{
+void BlockGraph::clear(void) {
     vector<FlowBlock*>::iterator iter;
 
     for (iter = list.begin(); iter != list.end(); ++iter)
@@ -23945,18 +22663,14 @@ void BlockGraph::clear(void)
     clearAllFlags();
 }
 
-void BlockGraph::markUnstructured(void)
-
-{
+void BlockGraph::markUnstructured(void) {
     vector<FlowBlock*>::iterator iter;
 
     for (iter = list.begin(); iter != list.end(); ++iter)
         (*iter)->markUnstructured(); // Recurse
 }
 
-void BlockGraph::markLabelBumpUp(bool bump)
-
-{
+void BlockGraph::markLabelBumpUp(bool bump) {
     FlowBlock::markLabelBumpUp(bump); // Mark ourselves if true
     if (list.empty())
         return;
@@ -23967,9 +22681,7 @@ void BlockGraph::markLabelBumpUp(bool bump)
         (*iter)->markLabelBumpUp(false);
 }
 
-void BlockGraph::scopeBreak(int4 curexit, int4 curloopexit)
-
-{
+void BlockGraph::scopeBreak(int4 curexit, int4 curloopexit) {
     vector<FlowBlock*>::iterator iter;
     FlowBlock* curbl;
     int4 ind;
@@ -23987,9 +22699,7 @@ void BlockGraph::scopeBreak(int4 curexit, int4 curloopexit)
     }
 }
 
-void BlockGraph::printTree(ostream& s, int4 level) const
-
-{
+void BlockGraph::printTree(ostream& s, int4 level) const {
     vector<FlowBlock*>::const_iterator iter;
 
     FlowBlock::printTree(s, level);
@@ -23997,9 +22707,7 @@ void BlockGraph::printTree(ostream& s, int4 level) const
         (*iter)->printTree(s, level + 1);
 }
 
-void BlockGraph::printRaw(ostream& s) const
-
-{
+void BlockGraph::printRaw(ostream& s) const {
     vector<FlowBlock*>::const_iterator iter;
 
     printHeader(s);
@@ -24018,25 +22726,19 @@ void BlockGraph::printRaw(ostream& s) const
     }
 }
 
-void BlockGraph::printRawImpliedGoto(ostream& s, const FlowBlock* nextBlock) const
-
-{
+void BlockGraph::printRawImpliedGoto(ostream& s, const FlowBlock* nextBlock) const {
     if (list.empty())
         return;
     list.back()->printRawImpliedGoto(s, nextBlock);
 }
 
-PcodeOp* BlockGraph::firstOp(void) const
-
-{
+PcodeOp* BlockGraph::firstOp(void) const {
     if (getSize() == 0)
         return (PcodeOp*)0;
     return getBlock(0)->firstOp();
 }
 
-FlowBlock* BlockGraph::nextFlowAfter(const FlowBlock* bl) const
-
-{
+FlowBlock* BlockGraph::nextFlowAfter(const FlowBlock* bl) const {
     FlowBlock* nextbl;
     vector<FlowBlock*>::const_iterator iter;
     for (iter = list.begin(); iter != list.end(); ++iter)
@@ -24054,9 +22756,7 @@ FlowBlock* BlockGraph::nextFlowAfter(const FlowBlock* bl) const
     return nextbl;
 }
 
-void BlockGraph::finalTransform(Funcdata& data, bool allowOpMoves)
-
-{
+void BlockGraph::finalTransform(Funcdata& data, bool allowOpMoves) {
     if (hasFinalTransform())
         return; // Already performed
     // Recurse into all the substructures
@@ -24066,18 +22766,14 @@ void BlockGraph::finalTransform(Funcdata& data, bool allowOpMoves)
     setFlag(f_final_transform); // Mark that transform has been performed
 }
 
-void BlockGraph::finalizePrinting(Funcdata& data) const
-
-{
+void BlockGraph::finalizePrinting(Funcdata& data) const {
     // Recurse into all the substructures
     vector<FlowBlock*>::const_iterator iter;
     for (iter = list.begin(); iter != list.end(); ++iter)
         (*iter)->finalizePrinting(data);
 }
 
-void BlockGraph::encodeBody(Encoder& encoder) const
-
-{
+void BlockGraph::encodeBody(Encoder& encoder) const {
     FlowBlock::encodeBody(encoder);
     for (int4 i = 0; i < list.size(); ++i) {
         FlowBlock* bl = list[i];
@@ -24092,9 +22788,7 @@ void BlockGraph::encodeBody(Encoder& encoder) const
         list[i]->encode(encoder);
 }
 
-void BlockGraph::decodeBody(Decoder& decoder)
-
-{
+void BlockGraph::decodeBody(Decoder& decoder) {
     BlockMap newresolver;
     vector<unique_ptr<FlowBlock>> tmplist;
 
@@ -24120,9 +22814,7 @@ void BlockGraph::decodeBody(Decoder& decoder)
 /// Parse a \<block> element.  This is currently just a wrapper around the
 /// FlowBlock::decode() that sets of the BlockMap resolver
 /// \param decoder is the stream decoder
-void BlockGraph::decode(Decoder& decoder)
-
-{
+void BlockGraph::decode(Decoder& decoder) {
     BlockMap resolver;
     FlowBlock::decode(decoder, resolver);
     // Restore goto references here
@@ -24130,9 +22822,7 @@ void BlockGraph::decode(Decoder& decoder)
 
 /// \param begin is the start FlowBlock
 /// \param end is the stop FlowBlock
-void BlockGraph::addEdge(FlowBlock* begin, FlowBlock* end)
-
-{
+void BlockGraph::addEdge(FlowBlock* begin, FlowBlock* end) {
 #ifdef BLOCKCONSISTENT_DEBUG
     if ((begin->parent != this) || (end->parent != this))
         throw LowlevelError("Bad edge create");
@@ -24142,9 +22832,7 @@ void BlockGraph::addEdge(FlowBlock* begin, FlowBlock* end)
 
 /// \param begin is a given component FlowBlock
 /// \param outindex is the index of the \e out edge to mark as a loop
-void BlockGraph::addLoopEdge(FlowBlock* begin, int4 outindex)
-
-{
+void BlockGraph::addLoopEdge(FlowBlock* begin, int4 outindex) {
 #ifdef BLOCKCONSISTENT_DEBUG
     // if ((begin->parent != this)||(end->parent != this))
     if ((begin->parent != this))
@@ -24160,9 +22848,7 @@ void BlockGraph::addLoopEdge(FlowBlock* begin, int4 outindex)
 /// The edge must already exist
 /// \param begin is the incoming FlowBlock of the edge
 /// \param end is the outgoing FlowBlock
-void BlockGraph::removeEdge(FlowBlock* begin, FlowBlock* end)
-
-{
+void BlockGraph::removeEdge(FlowBlock* begin, FlowBlock* end) {
 #ifdef BLOCKCONSISTENT_DEBUG
     if ((begin->parent != this) || (end->parent != this))
         throw LowlevelError("Bad edge remove");
@@ -24180,9 +22866,7 @@ void BlockGraph::removeEdge(FlowBlock* begin, FlowBlock* end)
 /// \param in is the input FlowBlock
 /// \param outbefore is the initial output FlowBlock
 /// \param outafter is the new output FlowBlock
-void BlockGraph::switchEdge(FlowBlock* in, FlowBlock* outbefore, FlowBlock* outafter)
-
-{
+void BlockGraph::switchEdge(FlowBlock* in, FlowBlock* outbefore, FlowBlock* outafter) {
     for (int4 i = 0; i < in->outofthis.size(); ++i)
         if (in->outofthis[i].point == outbefore)
             in->replaceOutEdge(i, outafter);
@@ -24193,9 +22877,7 @@ void BlockGraph::switchEdge(FlowBlock* in, FlowBlock* outbefore, FlowBlock* outa
 /// \param blold is the original input FlowBlock
 /// \param slot is the index of the \e out edge of \b blold
 /// \param blnew is the FlowBlock that will become the input to the edge
-void BlockGraph::moveOutEdge(FlowBlock* blold, int4 slot, FlowBlock* blnew)
-
-{
+void BlockGraph::moveOutEdge(FlowBlock* blold, int4 slot, FlowBlock* blnew) {
 #ifdef BLOCKCONSISTENT_DEBUG
     if ((blold->parent != this) || (blnew->parent != this))
         throw LowlevelError("Bad edge move");
@@ -24208,9 +22890,7 @@ void BlockGraph::moveOutEdge(FlowBlock* blold, int4 slot, FlowBlock* blnew)
 /// The indicated block is pulled out of the component list and deleted.
 /// Any edges between it and the rest of the BlockGraph are simply removed.
 /// \param bl is the indicated block
-void BlockGraph::removeBlock(FlowBlock* bl)
-
-{
+void BlockGraph::removeBlock(FlowBlock* bl) {
 #ifdef BLOCKCONSISTENT_DEBUG
     if (bl->parent != this)
         throw LowlevelError("Bad block remove");
@@ -24236,9 +22916,7 @@ void BlockGraph::removeBlock(FlowBlock* bl)
 /// removed from \b this.
 /// This routine doesn't preserve loopedge information
 /// \param bl is the given FlowBlock component
-void BlockGraph::removeFromFlow(FlowBlock* bl)
-
-{
+void BlockGraph::removeFromFlow(FlowBlock* bl) {
 #ifdef BLOCKCONSISTENT_DEBUG
     if (bl->parent != this)
         throw LowlevelError("Bad remove from flow");
@@ -24266,9 +22944,7 @@ void BlockGraph::removeFromFlow(FlowBlock* bl)
 ///   - In(1) -> Out(0)
 /// \param bl is the given FlowBlock
 /// \param flipflow indicates how the edges are remapped
-void BlockGraph::removeFromFlowSplit(FlowBlock* bl, bool flipflow)
-
-{
+void BlockGraph::removeFromFlowSplit(FlowBlock* bl, bool flipflow) {
 #ifdef BLOCKCONSISTENT_DEBUG
     if (bl->parent != this)
         throw LowlevelError("Bad remove from flow split");
@@ -24288,9 +22964,7 @@ void BlockGraph::removeFromFlowSplit(FlowBlock* bl, bool flipflow)
 /// it has become outgoing edge of the given FlowBlock.  The output FlowBlock
 /// is permanently removed. It is viewed as being \e spliced together with the given FlowBlock.
 /// \param bl is the given FlowBlock
-void BlockGraph::spliceBlock(FlowBlock* bl)
-
-{
+void BlockGraph::spliceBlock(FlowBlock* bl) {
     FlowBlock* outbl = (FlowBlock*)0;
     if (bl->sizeOut() == 1) {
         outbl = bl->getOut(0);
@@ -24316,9 +22990,7 @@ void BlockGraph::spliceBlock(FlowBlock* bl)
 /// The component list is reordered to make the given FlowBlock first.
 /// The \e f_entry_point property is updated.
 /// \param bl is the given FlowBlock to make the entry point
-void BlockGraph::setStartBlock(FlowBlock* bl)
-
-{
+void BlockGraph::setStartBlock(FlowBlock* bl) {
 #ifdef BLOCKCONSISTENT_DEBUG
     if (bl->parent != this)
         throw LowlevelError("Bad set start");
@@ -24342,9 +23014,7 @@ void BlockGraph::setStartBlock(FlowBlock* bl)
 
 /// Throw an exception if no entry point is registered
 /// \return the entry point FlowBlock
-FlowBlock* BlockGraph::getStartBlock(void) const
-
-{
+FlowBlock* BlockGraph::getStartBlock(void) const {
     if (list.empty() || ((list[0]->flags & f_entry_point) == 0))
         throw LowlevelError("No start block registered");
     return list[0];
@@ -24352,9 +23022,7 @@ FlowBlock* BlockGraph::getStartBlock(void) const
 
 /// Add the new FlowBlock to \b this
 /// \return the new FlowBlock
-FlowBlock* BlockGraph::newBlock(void)
-
-{
+FlowBlock* BlockGraph::newBlock(void) {
     FlowBlock* ret = new FlowBlock();
     addBlock(ret);
     return ret;
@@ -24363,9 +23031,7 @@ FlowBlock* BlockGraph::newBlock(void)
 /// Add the new BlockBasic to \b this
 /// \param fd is the function underlying the basic block
 /// \return the new BlockBasic
-BlockBasic* BlockGraph::newBlockBasic(Funcdata* fd)
-
-{
+BlockBasic* BlockGraph::newBlockBasic(Funcdata* fd) {
     BlockBasic* ret = new BlockBasic(fd);
     addBlock(ret);
     return ret;
@@ -24374,9 +23040,7 @@ BlockBasic* BlockGraph::newBlockBasic(Funcdata* fd)
 /// Add the new BlockCopy to \b this
 /// \param bl is the FlowBlock underlying the copy
 /// \return the new BlockCopy
-BlockCopy* BlockGraph::newBlockCopy(FlowBlock* bl)
-
-{
+BlockCopy* BlockGraph::newBlockCopy(FlowBlock* bl) {
     BlockCopy* ret = new BlockCopy(bl);
     ret->intothis = bl->intothis;
     ret->outofthis = bl->outofthis;
@@ -24396,9 +23060,7 @@ BlockCopy* BlockGraph::newBlockCopy(FlowBlock* bl)
 /// Add the new BlockGoto to \b this, incorporating the given FlowBlock
 /// \param bl is the given FlowBlock whose outgoing edge is to be marked as a \e goto
 /// \return the new BlockGoto
-BlockGoto* BlockGraph::newBlockGoto(FlowBlock* bl)
-
-{
+BlockGoto* BlockGraph::newBlockGoto(FlowBlock* bl) {
     BlockGoto* ret = new BlockGoto(bl->getOut(0));
     vector<FlowBlock*> nodes;
     nodes.push_back(bl);
@@ -24414,9 +23076,7 @@ BlockGoto* BlockGraph::newBlockGoto(FlowBlock* bl)
 /// \param bl is the given FlowBlock with the new \e goto edge
 /// \param outedge is the index of the outgoing edge to make into a \e goto
 /// \return the (possibly new) BlockMultiGoto
-BlockMultiGoto* BlockGraph::newBlockMultiGoto(FlowBlock* bl, int4 outedge)
-
-{
+BlockMultiGoto* BlockGraph::newBlockMultiGoto(FlowBlock* bl, int4 outedge) {
     BlockMultiGoto* ret;
     FlowBlock* targetbl = bl->getOut(outedge);
     bool isdefaultedge = bl->isDefaultBranch(outedge);
@@ -24451,9 +23111,7 @@ BlockMultiGoto* BlockGraph::newBlockMultiGoto(FlowBlock* bl, int4 outedge)
 /// Add the new BlockList to \b this, collapsing the given FlowBlock components into it.
 /// \param nodes is the given set of FlowBlocks components
 /// \return the new BlockList
-BlockList* BlockGraph::newBlockList(const vector<FlowBlock*>& nodes)
-
-{
+BlockList* BlockGraph::newBlockList(const vector<FlowBlock*>& nodes) {
     const FlowBlock* out0 = (const FlowBlock*)0;
     int4 outforce = nodes.back()->sizeOut();
     if (outforce == 2)
@@ -24473,9 +23131,7 @@ BlockList* BlockGraph::newBlockList(const vector<FlowBlock*>& nodes)
 /// \param b1 is the first FlowBlock piece
 /// \param b2 is the second FlowBlock piece
 /// \return the new BlockCondition
-BlockCondition* BlockGraph::newBlockCondition(FlowBlock* b1, FlowBlock* b2)
-
-{
+BlockCondition* BlockGraph::newBlockCondition(FlowBlock* b1, FlowBlock* b2) {
     const FlowBlock* out0 = b2->getOut(0);
     vector<FlowBlock*> nodes;
     OpCode opc = (b1->getFalseOut() == b2) ? CPUI_INT_OR : CPUI_INT_AND;
@@ -24492,9 +23148,7 @@ BlockCondition* BlockGraph::newBlockCondition(FlowBlock* b1, FlowBlock* b2)
 /// Add the new BlockIfGoto to \b this, collapsing the given condition FlowBlock into it.
 /// \param cond is the given condition FlowBlock
 /// \return the new BlockIfGoto
-BlockIfGoto* BlockGraph::newBlockIfGoto(FlowBlock* cond)
-
-{
+BlockIfGoto* BlockGraph::newBlockIfGoto(FlowBlock* cond) {
     if (!cond->isGotoOut(1)) // True branch must be a goto branch
         throw LowlevelError("Building ifgoto where true branch is not the goto");
 
@@ -24514,9 +23168,7 @@ BlockIfGoto* BlockGraph::newBlockIfGoto(FlowBlock* cond)
 /// \param cond is the condition FlowBlock
 /// \param tc is the body FlowBlock
 /// \return the new BlockIf
-BlockIf* BlockGraph::newBlockIf(FlowBlock* cond, FlowBlock* tc)
-
-{
+BlockIf* BlockGraph::newBlockIf(FlowBlock* cond, FlowBlock* tc) {
     vector<FlowBlock*> nodes;
     BlockIf* ret = new BlockIf();
     nodes.push_back(cond);
@@ -24532,9 +23184,7 @@ BlockIf* BlockGraph::newBlockIf(FlowBlock* cond, FlowBlock* tc)
 /// \param tc is the true clause FlowBlock
 /// \param fc is the false clause FlowBlock
 /// \return the new BlockIfElse
-BlockIfElse* BlockGraph::newBlockIfElse(FlowBlock* cond, FlowBlock* tc, FlowBlock* fc)
-
-{
+BlockIfElse* BlockGraph::newBlockIfElse(FlowBlock* cond, FlowBlock* tc, FlowBlock* fc) {
     vector<FlowBlock*> nodes;
     BlockIfElse* ret = new BlockIfElse();
     nodes.push_back(cond);
@@ -24546,9 +23196,7 @@ BlockIfElse* BlockGraph::newBlockIfElse(FlowBlock* cond, FlowBlock* tc, FlowBloc
     return ret;
 }
 
-BlockIfNoExit* BlockGraph::newBlockIfNoExit(FlowBlock* cond, FlowBlock* tc, FlowBlock* fc)
-
-{
+BlockIfNoExit* BlockGraph::newBlockIfNoExit(FlowBlock* cond, FlowBlock* tc, FlowBlock* fc) {
     vector<FlowBlock*> nodes;
     BlockIfNoExit* ret = new BlockIfNoExit();
     nodes.push_back(cond);
@@ -24563,9 +23211,7 @@ BlockIfNoExit* BlockGraph::newBlockIfNoExit(FlowBlock* cond, FlowBlock* tc, Flow
 /// \param cond is the condition FlowBlock
 /// \param cl is the clause FlowBlock
 /// \return the new BlockWhileDo
-BlockWhileDo* BlockGraph::newBlockWhileDo(FlowBlock* cond, FlowBlock* cl)
-
-{
+BlockWhileDo* BlockGraph::newBlockWhileDo(FlowBlock* cond, FlowBlock* cl) {
     vector<FlowBlock*> nodes;
     BlockWhileDo* ret = new BlockWhileDo();
     nodes.push_back(cond);
@@ -24579,9 +23225,7 @@ BlockWhileDo* BlockGraph::newBlockWhileDo(FlowBlock* cond, FlowBlock* cl)
 /// Add the new BlockDoWhile to \b this, collapsing the condition clause FlowBlock into it.
 /// \param condcl is the condition clause FlowBlock
 /// \return the new BlockDoWhile
-BlockDoWhile* BlockGraph::newBlockDoWhile(FlowBlock* condcl)
-
-{
+BlockDoWhile* BlockGraph::newBlockDoWhile(FlowBlock* condcl) {
     vector<FlowBlock*> nodes;
     BlockDoWhile* ret = new BlockDoWhile();
     nodes.push_back(condcl);
@@ -24594,9 +23238,7 @@ BlockDoWhile* BlockGraph::newBlockDoWhile(FlowBlock* condcl)
 /// Add the new BlockInfLoop to \b this, collapsing the body FlowBlock into it.
 /// \param body is the body FlowBlock
 /// \return the new BlockInfLoop
-BlockInfLoop* BlockGraph::newBlockInfLoop(FlowBlock* body)
-
-{
+BlockInfLoop* BlockGraph::newBlockInfLoop(FlowBlock* body) {
     vector<FlowBlock*> nodes;
     BlockInfLoop* ret = new BlockInfLoop();
     nodes.push_back(body);
@@ -24609,9 +23251,7 @@ BlockInfLoop* BlockGraph::newBlockInfLoop(FlowBlock* body)
 /// will be official BlockCopy objects which will contain a reference to their
 /// corresponding FlowBlock in the given graph.  All edges will be duplicated.
 /// \param graph is the given BlockGraph to copy
-void BlockGraph::buildCopy(const BlockGraph& graph)
-
-{
+void BlockGraph::buildCopy(const BlockGraph& graph) {
     BlockCopy* copyblock;
     int4 startsize = list.size();
     vector<FlowBlock*>::const_iterator iter;
@@ -24624,9 +23264,7 @@ void BlockGraph::buildCopy(const BlockGraph& graph)
         (*iter)->replaceUsingMap();
 }
 
-void BlockGraph::clearVisitCount(void)
-
-{
+void BlockGraph::clearVisitCount(void) {
     for (int4 i = 0; i < list.size(); ++i)
         list[i]->visitcount = 0;
 }
@@ -24638,9 +23276,7 @@ void BlockGraph::clearVisitCount(void)
 /// Using an algorithm by Cooper, Harvey, and Kennedy.
 /// Softw. Pract. Exper. 2001; 4: 1-10
 /// \param rootlist is the list of entry point FlowBlocks
-void BlockGraph::calcForwardDominator(const vector<FlowBlock*>& rootlist)
-
-{
+void BlockGraph::calcForwardDominator(const vector<FlowBlock*>& rootlist) {
     vector<FlowBlock*> postorder;
     FlowBlock* virtualroot;
     FlowBlock *b, *new_idom, *rho;
@@ -24719,9 +23355,7 @@ void BlockGraph::calcForwardDominator(const vector<FlowBlock*>& rootlist)
 
 /// Associate dominator children with each node via a list (of lists) indexed by the FlowBlock index.
 /// \param child is the initially empty list of lists
-void BlockGraph::buildDomTree(vector<vector<FlowBlock*>>& child) const
-
-{
+void BlockGraph::buildDomTree(vector<vector<FlowBlock*>>& child) const {
     FlowBlock* bl;
 
     child.clear();
@@ -24739,9 +23373,7 @@ void BlockGraph::buildDomTree(vector<vector<FlowBlock*>>& child) const
 /// The dominator root has depth 1, the nodes it immediately dominates have depth 2, etc.
 /// \param depth is array that will be populated with depths
 /// \return the maximum depth across all nodes
-int4 BlockGraph::buildDomDepth(vector<int4>& depth) const
-
-{
+int4 BlockGraph::buildDomDepth(vector<int4>& depth) const {
     FlowBlock* bl;
     int4 max = 0;
 
@@ -24763,9 +23395,7 @@ int4 BlockGraph::buildDomDepth(vector<int4>& depth) const
 /// We assume blocks in are reverse post order.
 /// \param res will hold the list of nodes in the sub-tree
 /// \param root is the given root FlowBlock
-void BlockGraph::buildDomSubTree(vector<FlowBlock*>& res, FlowBlock* root) const
-
-{
+void BlockGraph::buildDomSubTree(vector<FlowBlock*>& res, FlowBlock* root) const {
     FlowBlock *bl, *dombl;
     int4 rootindex = root->getIndex();
     res.push_back(root);
@@ -24839,9 +23469,7 @@ void BlockGraph::calcLoop(void)
 /// \param res will hold the reachable or unreachable FlowBlocks
 /// \param bl is the starting FlowBlock
 /// \param un toggles reachable,unreachable
-void BlockGraph::collectReachable(vector<FlowBlock*>& res, FlowBlock* bl, bool un) const
-
-{
+void BlockGraph::collectReachable(vector<FlowBlock*>& res, FlowBlock* bl, bool un) const {
     FlowBlock *blk, *blk2;
 
     bl->setMark();
@@ -24879,9 +23507,7 @@ void BlockGraph::collectReachable(vector<FlowBlock*>& res, FlowBlock* bl, bool u
 /// - Set FlowBlock indices in reverse-post order
 /// - Label tree-edges, forward-edges, cross-edges, and back-edges
 /// \param rootlist will contain the entry points for the graph
-void BlockGraph::structureLoops(vector<FlowBlock*>& rootlist)
-
-{
+void BlockGraph::structureLoops(vector<FlowBlock*>& rootlist) {
     vector<FlowBlock*> preorder;
     bool needrebuild;
     int4 irreduciblecount = 0;
@@ -24904,9 +23530,7 @@ void BlockGraph::structureLoops(vector<FlowBlock*>& rootlist)
 }
 
 #ifdef BLOCKCONSISTENT_DEBUG
-bool BlockGraph::isConsistent(void) const
-
-{
+bool BlockGraph::isConsistent(void) const {
     FlowBlock *bl1, *bl2;
     int4 i, j, k;
     int4 count1, count2;
@@ -24948,9 +23572,7 @@ bool BlockGraph::isConsistent(void) const
 /// This method also assigns the ordering index for the PcodeOp, getSeqNum().getOrder()
 /// \param iter points at the PcodeOp to insert before
 /// \param inst is the PcodeOp to insert
-void BlockBasic::insert(list<PcodeOp*>::iterator iter, PcodeOp* inst)
-
-{
+void BlockBasic::insert(list<PcodeOp*>::iterator iter, PcodeOp* inst) {
     uintm ordbefore, ordafter;
     list<PcodeOp*>::iterator newiter;
 
@@ -24981,9 +23603,7 @@ void BlockBasic::insert(list<PcodeOp*>::iterator iter, PcodeOp* inst)
 }
 
 /// \param inst is the PcodeOp to remove, which \e must be in the block
-void BlockBasic::removeOp(PcodeOp* inst)
-
-{
+void BlockBasic::removeOp(PcodeOp* inst) {
     inst->setParent((BlockBasic*)0);
     op.erase(inst->basiciter);
 }
@@ -24991,9 +23611,7 @@ void BlockBasic::removeOp(PcodeOp* inst)
 /// This relies slightly on \e normal semantics: when instructions \e fall-thru during execution,
 /// the associated address increases.
 /// \return the address of the original entry point instruction for \b this block
-Address BlockBasic::getEntryAddr(void) const
-
-{
+Address BlockBasic::getEntryAddr(void) const {
     const Range* range;
     if (cover.numRanges() == 1)        // If block consists of 1 range
         range = cover.getFirstRange(); // return the start of range
@@ -25008,43 +23626,33 @@ Address BlockBasic::getEntryAddr(void) const
     return range->getFirstAddr();
 }
 
-Address BlockBasic::getStart(void) const
-
-{
+Address BlockBasic::getStart(void) const {
     const Range* range = cover.getFirstRange();
     if (range == (const Range*)0)
         return Address();
     return range->getFirstAddr();
 }
 
-Address BlockBasic::getStop(void) const
-
-{
+Address BlockBasic::getStop(void) const {
     const Range* range = cover.getLastRange();
     if (range == (const Range*)0)
         return Address();
     return range->getLastAddr();
 }
 
-PcodeOp* BlockBasic::firstOp(void) const
-
-{
+PcodeOp* BlockBasic::firstOp(void) const {
     if (op.empty())
         return (PcodeOp*)0;
     return (PcodeOp*)op.front();
 }
 
-PcodeOp* BlockBasic::lastOp(void) const
-
-{
+PcodeOp* BlockBasic::lastOp(void) const {
     if (op.empty())
         return (PcodeOp*)0;
     return (PcodeOp*)op.back();
 }
 
-bool BlockBasic::negateCondition(bool toporbottom)
-
-{
+bool BlockBasic::negateCondition(bool toporbottom) {
     PcodeOp* lastop = op.back();
     lastop->flipFlag(PcodeOp::boolean_flip);  // Flip the meaning of condition
     lastop->flipFlag(PcodeOp::fallthru_true); // Flip whether fall-thru block is true/false
@@ -25052,17 +23660,13 @@ bool BlockBasic::negateCondition(bool toporbottom)
     return true;                              // Return -true- to indicate a change was made to data-flow
 }
 
-FlowBlock* BlockBasic::getSplitPoint(void)
-
-{
+FlowBlock* BlockBasic::getSplitPoint(void) {
     if (sizeOut() != 2)
         return (FlowBlock*)0;
     return this;
 }
 
-int4 BlockBasic::flipInPlaceTest(vector<PcodeOp*>& fliplist, bool allowOpRemoval) const
-
-{
+int4 BlockBasic::flipInPlaceTest(vector<PcodeOp*>& fliplist, bool allowOpRemoval) const {
     if (op.empty())
         return 2;
     PcodeOp* lastop = op.back();
@@ -25079,9 +23683,7 @@ int4 BlockBasic::flipInPlaceTest(vector<PcodeOp*>& fliplist, bool allowOpRemoval
     return res;
 }
 
-void BlockBasic::flipInPlaceExecute(void)
-
-{
+void BlockBasic::flipInPlaceExecute(void) {
     PcodeOp* lastop = op.back();
     // This is similar to negateCondition but we don't need to set the boolean_flip flag on lastop
     // because it is getting explicitly changed
@@ -25091,9 +23693,7 @@ void BlockBasic::flipInPlaceExecute(void)
     FlowBlock::negateCondition(true);            // Flip the order of outof this
 }
 
-bool BlockBasic::isComplex(void) const
-
-{
+bool BlockBasic::isComplex(void) const {
     list<PcodeOp*>::const_iterator iter, iter2;
     PcodeOp *inst, *d_op;
     Varnode* vn;
@@ -25151,9 +23751,7 @@ bool BlockBasic::isComplex(void) const
     return false;
 }
 
-void BlockBasic::finalTransform(Funcdata& data, bool allowOpMoves)
-
-{
+void BlockBasic::finalTransform(Funcdata& data, bool allowOpMoves) {
     if (sizeOut() != 2)
         return;
     PcodeOp* cbranch = lastOp();
@@ -25165,24 +23763,18 @@ void BlockBasic::finalTransform(Funcdata& data, bool allowOpMoves)
 }
 
 /// \param encoder is the stream encoder
-void FlowBlock::encodeHeader(Encoder& encoder) const
-
-{
+void FlowBlock::encodeHeader(Encoder& encoder) const {
     encoder.writeSignedInteger(ATTRIB_INDEX, index);
 }
 
 /// \param decoder is the stream decoder to pull attributes from
-void FlowBlock::decodeHeader(Decoder& decoder)
-
-{
+void FlowBlock::decodeHeader(Decoder& decoder) {
     index = decoder.readSignedInteger(ATTRIB_INDEX);
 }
 
 /// Write \<edge> element to a stream
 /// \param encoder is the stream encoder
-void FlowBlock::encodeEdges(Encoder& encoder) const
-
-{
+void FlowBlock::encodeEdges(Encoder& encoder) const {
     for (int4 i = 0; i < intothis.size(); ++i) {
         intothis[i].encode(encoder);
     }
@@ -25192,9 +23784,7 @@ void FlowBlock::encodeEdges(Encoder& encoder) const
 ///
 /// \param decoder is the stream decoder
 /// \param resolver is used to recover FlowBlock cross-references
-void FlowBlock::decodeEdges(Decoder& decoder, BlockMap& resolver)
-
-{
+void FlowBlock::decodeEdges(Decoder& decoder, BlockMap& resolver) {
     for (;;) {
         uint4 subId = decoder.peekElement();
         if (subId != ELEM_EDGE)
@@ -25205,9 +23795,7 @@ void FlowBlock::decodeEdges(Decoder& decoder, BlockMap& resolver)
 
 /// Encode \b this and all its sub-components as a \<block> element.
 /// \param encoder is the stream encoder
-void FlowBlock::encode(Encoder& encoder) const
-
-{
+void FlowBlock::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_BLOCK);
     encodeHeader(encoder);
     encodeBody(encoder);
@@ -25220,9 +23808,7 @@ void FlowBlock::encode(Encoder& encoder) const
 /// This will construct all the sub-components using \b resolver as a factory.
 /// \param decoder is the stream decoder
 /// \param resolver acts as a factory and resolves cross-references
-void FlowBlock::decode(Decoder& decoder, BlockMap& resolver)
-
-{
+void FlowBlock::decode(Decoder& decoder, BlockMap& resolver) {
     uint4 elemId = decoder.openElement(ELEM_BLOCK);
     decodeHeader(decoder);
     decodeBody(decoder);
@@ -25232,9 +23818,7 @@ void FlowBlock::decode(Decoder& decoder, BlockMap& resolver)
 
 /// If there are two branches, pick the fall-thru branch
 /// \return the next block in flow, or NULL otherwise
-const FlowBlock* FlowBlock::nextInFlow(void) const
-
-{
+const FlowBlock* FlowBlock::nextInFlow(void) const {
     const PcodeOp* op;
 
     if (sizeOut() == 1)
@@ -25255,9 +23839,7 @@ const FlowBlock* FlowBlock::nextInFlow(void) const
 /// and shouldn't be removed.
 /// \param outslot is the index of the outblock that \b this is getting collapsed to
 /// \return true if there is no implied COPY
-bool BlockBasic::unblockedMulti(int4 outslot) const
-
-{
+bool BlockBasic::unblockedMulti(int4 outslot) const {
     const BlockBasic* blout = (const BlockBasic*)getOut(outslot);
     const FlowBlock* bl;
     PcodeOp *multiop, *othermulti;
@@ -25302,9 +23884,7 @@ bool BlockBasic::unblockedMulti(int4 outslot) const
 /// If so, \b this block shouldn't be removed as the COPY may need to be put back during merge.
 /// \param outslot is the output edge to search along
 /// \return \b true if there was no immediate copy propagation, \b false otherwise
-bool BlockBasic::hasNoImmediateCopy(int4 outslot) const
-
-{
+bool BlockBasic::hasNoImmediateCopy(int4 outslot) const {
     if (!hasImmedCopyEdge(outslot))
         return true;
     const BlockBasic* blout = (const BlockBasic*)getOut(outslot);
@@ -25325,9 +23905,7 @@ bool BlockBasic::hasNoImmediateCopy(int4 outslot) const
 /// and placeholder operations (MULTIEQUAL and INDIRECT) for data flowing through the block.
 /// This tests if there is any other operation going on.
 /// \return \b true if there only MULTIEQUAL, INDIRECT, and branch operations in \b this
-bool BlockBasic::hasOnlyMarkers(void) const
-
-{
+bool BlockBasic::hasOnlyMarkers(void) const {
     // (and a branch)
     list<PcodeOp*>::const_iterator iter;
     const PcodeOp* bop;
@@ -25345,9 +23923,7 @@ bool BlockBasic::hasOnlyMarkers(void) const
 
 /// Check if \b this block is doing anything useful.
 /// \return \b true if the block does nothing and should be removed
-bool BlockBasic::isDoNothing(void) const
-
-{
+bool BlockBasic::isDoNothing(void) const {
     if (sizeOut() != 1)
         return false; // A block that does nothing useful
                       // has exactly one out, (no return or cbranch)
@@ -25377,9 +23953,7 @@ bool BlockBasic::isDoNothing(void) const
 /// from its first instruction to its last. This method establishes that range.
 /// \param beg is the address of the first instruction in the block
 /// \param end is the address of the last instruction in the block
-void BlockBasic::setInitialRange(const Address& beg, const Address& end)
-
-{
+void BlockBasic::setInitialRange(const Address& beg, const Address& end) {
     cover.clear();
     // TODO: We could check that -beg- and -end- are in the same address space
     cover.insertRange(beg.getSpace(), beg.getOffset(), end.getOffset());
@@ -25390,9 +23964,7 @@ void BlockBasic::setInitialRange(const Address& beg, const Address& end)
 /// for the new PcodeOp, but sometime there isn't enough room between existing ops.  This method is
 /// then called to recalculate the SeqNum::order field for all PcodeOp objects in \b this block,
 /// reestablishing space between the field values.
-void BlockBasic::setOrder(void)
-
-{
+void BlockBasic::setOrder(void) {
     list<PcodeOp*>::iterator iter;
     uintm count, step;
 
@@ -25405,28 +23977,20 @@ void BlockBasic::setOrder(void)
     }
 }
 
-void BlockBasic::encodeBody(Encoder& encoder) const
-
-{
+void BlockBasic::encodeBody(Encoder& encoder) const {
     cover.encode(encoder);
 }
 
-void BlockBasic::decodeBody(Decoder& decoder)
-
-{
+void BlockBasic::decodeBody(Decoder& decoder) {
     cover.decode(decoder);
 }
 
-void BlockBasic::printHeader(ostream& s) const
-
-{
+void BlockBasic::printHeader(ostream& s) const {
     s << "Basic Block ";
     FlowBlock::printHeader(s);
 }
 
-void BlockBasic::printRaw(ostream& s) const
-
-{
+void BlockBasic::printRaw(ostream& s) const {
     list<PcodeOp*>::const_iterator iter;
     PcodeOp* inst;
 
@@ -25440,9 +24004,7 @@ void BlockBasic::printRaw(ostream& s) const
     }
 }
 
-void BlockBasic::printRawImpliedGoto(ostream& s, const FlowBlock* nextBlock) const
-
-{
+void BlockBasic::printRawImpliedGoto(ostream& s, const FlowBlock* nextBlock) const {
     if (sizeOut() != 1)
         return;
     const FlowBlock* outBlock = getOut(0);
@@ -25468,9 +24030,7 @@ void BlockBasic::printRawImpliedGoto(ostream& s, const FlowBlock* nextBlock) con
 /// return \b true.  But calculating any value used outside the block, writing to an addressable location,
 /// or performing a CALL or STORE causes the method to return \b false.
 /// \return \b true if no value is created that can be used outside of the block
-bool BlockBasic::noInterveningStatement(void) const
-
-{
+bool BlockBasic::noInterveningStatement(void) const {
     list<PcodeOp*>::const_iterator iter;
     const PcodeOp* bop;
     OpCode opc;
@@ -25510,9 +24070,7 @@ bool BlockBasic::noInterveningStatement(void) const
 /// as its inputs, return that PcodeOp. Otherwise return null.
 /// \param varArray is the exact list of Varnodes
 /// \return the MULTIEQUAL or null
-PcodeOp* BlockBasic::findMultiequal(const vector<Varnode*>& varArray)
-
-{
+PcodeOp* BlockBasic::findMultiequal(const vector<Varnode*>& varArray) {
     Varnode* vn = varArray[0];
     PcodeOp* op;
     list<PcodeOp*>::const_iterator iter = vn->beginDescend();
@@ -25535,9 +24093,7 @@ PcodeOp* BlockBasic::findMultiequal(const vector<Varnode*>& varArray)
 ///
 /// \param vn is the Varnode to search for
 /// \return the earliest PcodeOp reading the Varnode or NULL
-PcodeOp* BlockBasic::earliestUse(Varnode* vn)
-
-{
+PcodeOp* BlockBasic::earliestUse(Varnode* vn) {
     list<PcodeOp*>::const_iterator iter;
     PcodeOp* res = (PcodeOp*)0;
 
@@ -25560,9 +24116,7 @@ PcodeOp* BlockBasic::earliestUse(Varnode* vn)
 /// \param varArray is the given array of Varnodes
 /// \param slot is the indicated slot
 /// \return \b true if all the Varnodes are defined in the same way
-bool BlockBasic::liftVerifyUnroll(vector<Varnode*>& varArray, int4 slot)
-
-{
+bool BlockBasic::liftVerifyUnroll(vector<Varnode*>& varArray, int4 slot) {
     OpCode opc;
     Varnode* cvn;
     Varnode* vn = varArray[0];
@@ -25599,30 +24153,22 @@ bool BlockBasic::liftVerifyUnroll(vector<Varnode*>& varArray, int4 slot)
     return true;
 }
 
-void BlockCopy::printHeader(ostream& s) const
-
-{
+void BlockCopy::printHeader(ostream& s) const {
     s << "Basic(copy) block ";
     FlowBlock::printHeader(s);
 }
 
-void BlockCopy::printTree(ostream& s, int4 level) const
-
-{
+void BlockCopy::printTree(ostream& s, int4 level) const {
     copy->printTree(s, level);
 }
 
-void BlockCopy::encodeHeader(Encoder& encoder) const
-
-{
+void BlockCopy::encodeHeader(Encoder& encoder) const {
     FlowBlock::encodeHeader(encoder);
     int4 altindex = copy->getIndex();
     encoder.writeSignedInteger(ATTRIB_ALTINDEX, altindex);
 }
 
-void BlockGoto::markUnstructured(void)
-
-{
+void BlockGoto::markUnstructured(void) {
     BlockGraph::markUnstructured(); // Recurse
     if (gototype == f_goto_goto) {
         if (gotoPrints())
@@ -25630,9 +24176,7 @@ void BlockGoto::markUnstructured(void)
     }
 }
 
-void BlockGoto::scopeBreak(int4 curexit, int4 curloopexit)
-
-{
+void BlockGoto::scopeBreak(int4 curexit, int4 curloopexit) {
     getBlock(0)->scopeBreak(gototarget->getIndex(), curloopexit); // Recurse
 
     // Check if our goto hits the current loop exit
@@ -25645,9 +24189,7 @@ void BlockGoto::scopeBreak(int4 curexit, int4 curloopexit)
 /// there should not be a formal goto statement emitted.
 /// Check if the goto is to the next block in flow in which case the goto should not be printed.
 /// \return \b true if the goto should be printed formally
-bool BlockGoto::gotoPrints(void) const
-
-{
+bool BlockGoto::gotoPrints(void) const {
     if (getParent() != (FlowBlock*)0) {
         FlowBlock* nextbl = getParent()->nextFlowAfter(this);
         FlowBlock* gotobl = getGotoTarget()->getFrontLeaf();
@@ -25656,9 +24198,7 @@ bool BlockGoto::gotoPrints(void) const
     return false;
 }
 
-void BlockGoto::printHeader(ostream& s) const
-
-{
+void BlockGoto::printHeader(ostream& s) const {
     s << "Plain goto block ";
     FlowBlock::printHeader(s);
 }
@@ -25669,9 +24209,7 @@ FlowBlock* BlockGoto::nextFlowAfter(const FlowBlock* bl) const
     return getGotoTarget()->getFrontLeaf();
 }
 
-void BlockGoto::encodeBody(Encoder& encoder) const
-
-{
+void BlockGoto::encodeBody(Encoder& encoder) const {
     BlockGraph::encodeBody(encoder);
     encoder.openElement(ELEM_TARGET);
     const FlowBlock* leaf = gototarget->getFrontLeaf();
@@ -25682,29 +24220,21 @@ void BlockGoto::encodeBody(Encoder& encoder) const
     encoder.closeElement(ELEM_TARGET);
 }
 
-void BlockMultiGoto::scopeBreak(int4 curexit, int4 curloopexit)
-
-{
+void BlockMultiGoto::scopeBreak(int4 curexit, int4 curloopexit) {
     getBlock(0)->scopeBreak(-1, curloopexit); // Recurse
 }
 
-void BlockMultiGoto::printHeader(ostream& s) const
-
-{
+void BlockMultiGoto::printHeader(ostream& s) const {
     s << "Multi goto block ";
     FlowBlock::printHeader(s);
 }
 
-FlowBlock* BlockMultiGoto::nextFlowAfter(const FlowBlock* bl) const
-
-{
+FlowBlock* BlockMultiGoto::nextFlowAfter(const FlowBlock* bl) const {
     // The child of this can never be a BlockGoto
     return (FlowBlock*)0;
 }
 
-void BlockMultiGoto::encodeBody(Encoder& encoder) const
-
-{
+void BlockMultiGoto::encodeBody(Encoder& encoder) const {
     BlockGraph::encodeBody(encoder);
     for (int4 i = 0; i < gotoedges.size(); ++i) {
         FlowBlock* gototarget = gotoedges[i];
@@ -25717,49 +24247,37 @@ void BlockMultiGoto::encodeBody(Encoder& encoder) const
     }
 }
 
-const FlowBlock* BlockList::getExitLeaf(void) const
-
-{
+const FlowBlock* BlockList::getExitLeaf(void) const {
     if (getSize() == 0)
         return (FlowBlock*)0;
     return getBlock(getSize() - 1)->getExitLeaf();
 }
 
-PcodeOp* BlockList::lastOp(void) const
-
-{
+PcodeOp* BlockList::lastOp(void) const {
     if (getSize() == 0)
         return (PcodeOp*)0;
     return getBlock(getSize() - 1)->lastOp(); // Get last instruction of last block
 }
 
-bool BlockList::negateCondition(bool toporbottom)
-
-{
+bool BlockList::negateCondition(bool toporbottom) {
     FlowBlock* bl = getBlock(getSize() - 1);
     bool res = bl->negateCondition(false);   // Negate condition of last block
     FlowBlock::negateCondition(toporbottom); // Flip order of outgoing edges
     return res;
 }
 
-FlowBlock* BlockList::getSplitPoint(void)
-
-{
+FlowBlock* BlockList::getSplitPoint(void) {
     if (getSize() == 0)
         return (FlowBlock*)0;
     return getBlock(getSize() - 1)->getSplitPoint();
 }
 
-void BlockList::printHeader(ostream& s) const
-
-{
+void BlockList::printHeader(ostream& s) const {
     s << "List block ";
     FlowBlock::printHeader(s);
 }
 
-int4 BlockCondition::flipInPlaceTest(vector<PcodeOp*>& fliplist, bool allowOpRemoval) const
-
-{
+int4 BlockCondition::flipInPlaceTest(vector<PcodeOp*>& fliplist, bool allowOpRemoval) const {
     FlowBlock* split1 = getBlock(0)->getSplitPoint();
     if (split1 == (FlowBlock*)0)
         return 2;
@@ -25775,9 +24293,7 @@ int4 BlockCondition::flipInPlaceTest(vector<PcodeOp*>& fliplist, bool allowOpRem
     return subtest1;
 }
 
-void BlockCondition::flipInPlaceExecute(void)
-
-{
+void BlockCondition::flipInPlaceExecute(void) {
     opc = (opc == CPUI_BOOL_AND) ? CPUI_BOOL_OR : CPUI_BOOL_AND;
     getBlock(0)->getSplitPoint()->flipInPlaceExecute();
     getBlock(1)->getSplitPoint()->flipInPlaceExecute();
@@ -25790,9 +24306,7 @@ PcodeOp* BlockCondition::lastOp(void) const
     return getBlock(1)->lastOp();
 }
 
-bool BlockCondition::negateCondition(bool toporbottom)
-
-{
+bool BlockCondition::negateCondition(bool toporbottom) {
     bool res1, res2;
     res1 = getBlock(0)->negateCondition(false); // Distribute the NOT
     res2 = getBlock(1)->negateCondition(false); // to each side of condition
@@ -25801,16 +24315,12 @@ bool BlockCondition::negateCondition(bool toporbottom)
     return (res1 || res2);
 }
 
-void BlockCondition::scopeBreak(int4 curexit, int4 curloopexit)
-
-{
+void BlockCondition::scopeBreak(int4 curexit, int4 curloopexit) {
     getBlock(0)->scopeBreak(-1, curloopexit); // No fixed exit
     getBlock(1)->scopeBreak(-1, curloopexit);
 }
 
-void BlockCondition::printHeader(ostream& s) const
-
-{
+void BlockCondition::printHeader(ostream& s) const {
     s << "Condition block(";
     if (opc == CPUI_BOOL_AND)
         s << "&&";
@@ -25820,37 +24330,27 @@ void BlockCondition::printHeader(ostream& s) const
     FlowBlock::printHeader(s);
 }
 
-FlowBlock* BlockCondition::nextFlowAfter(const FlowBlock* bl) const
-
-{
+FlowBlock* BlockCondition::nextFlowAfter(const FlowBlock* bl) const {
     return (FlowBlock*)0; // Do not know where flow goes
 }
 
-void BlockCondition::encodeHeader(Encoder& encoder) const
-
-{
+void BlockCondition::encodeHeader(Encoder& encoder) const {
     BlockGraph::encodeHeader(encoder);
     string nm(get_opname(opc));
     encoder.writeString(ATTRIB_OPCODE, nm);
 }
 
-void BlockIf::scopeBreak(int4 curexit, int4 curloopexit)
-
-{
+void BlockIf::scopeBreak(int4 curexit, int4 curloopexit) {
     getBlock(0)->scopeBreak(-1, curloopexit); // Condition block has multiple exits
     getBlock(1)->scopeBreak(curexit, curloopexit);
 }
 
-void BlockIf::printHeader(ostream& s) const
-
-{
+void BlockIf::printHeader(ostream& s) const {
     s << "If block ";
     FlowBlock::printHeader(s);
 }
 
-FlowBlock* BlockIf::nextFlowAfter(const FlowBlock* bl) const
-
-{
+FlowBlock* BlockIf::nextFlowAfter(const FlowBlock* bl) const {
     if (getBlock(0) == bl)
         return (FlowBlock*)0; // Do not know where flow goes
     if (getParent() == (FlowBlock*)0)
@@ -25858,25 +24358,19 @@ FlowBlock* BlockIf::nextFlowAfter(const FlowBlock* bl) const
     return getParent()->nextFlowAfter(this);
 }
 
-void BlockIfElse::scopeBreak(int4 curexit, int4 curloopexit)
-
-{
+void BlockIfElse::scopeBreak(int4 curexit, int4 curloopexit) {
     getBlock(0)->scopeBreak(-1, curloopexit); // Condition block has multiple exits
     // Blocks don't flow into one another, but share same exit block
     getBlock(1)->scopeBreak(curexit, curloopexit);
     getBlock(2)->scopeBreak(curexit, curloopexit);
 }
 
-void BlockIfElse::printHeader(ostream& s) const
-
-{
+void BlockIfElse::printHeader(ostream& s) const {
     s << "If/else block ";
     FlowBlock::printHeader(s);
 }
 
-bool BlockIfElse::preferComplement(Funcdata& data, bool allowOpRemoval)
-
-{
+bool BlockIfElse::preferComplement(Funcdata& data, bool allowOpRemoval) {
     FlowBlock* split = getBlock(0)->getSplitPoint();
     if (split == (FlowBlock*)0)
         return false;
@@ -25889,25 +24383,19 @@ bool BlockIfElse::preferComplement(Funcdata& data, bool allowOpRemoval)
     return true;
 }
 
-void BlockIfNoExit::scopeBreak(int4 curexit, int4 curloopexit)
-
-{
+void BlockIfNoExit::scopeBreak(int4 curexit, int4 curloopexit) {
     getBlock(0)->scopeBreak(-1, curloopexit); // No fixed exit for condition block
     FlowBlock* followBlock = getBlock(2);
     getBlock(1)->scopeBreak(followBlock->getIndex(), curloopexit); // First body: followBlock acts as "exit"
     followBlock->scopeBreak(curexit, curloopexit);
 }
 
-void BlockIfNoExit::printHeader(ostream& s) const
-
-{
+void BlockIfNoExit::printHeader(ostream& s) const {
     s << "If (no exit) block ";
     FlowBlock::printHeader(s);
 }
 
-bool BlockIfNoExit::preferComplement(Funcdata& data, bool allowOpRemoval)
-
-{
+bool BlockIfNoExit::preferComplement(Funcdata& data, bool allowOpRemoval) {
     FlowBlock* body1 = getBlock(1);
     FlowBlock* body2 = getBlock(2);
     int4 diff = body1->getStructureDepth() - body2->getStructureDepth();
@@ -25943,32 +24431,24 @@ bool BlockIfNoExit::preferComplement(Funcdata& data, bool allowOpRemoval)
     return true;
 }
 
-void BlockIfGoto::scopeBreak(int4 curexit, int4 curloopexit)
-
-{
+void BlockIfGoto::scopeBreak(int4 curexit, int4 curloopexit) {
     getBlock(0)->scopeBreak(-1, curloopexit); // Condition has multiple exits
     if ((gototarget != (FlowBlock*)0) && (gototarget->getIndex() == curloopexit))
         gototype = f_break_goto;
 }
 
-void BlockIfGoto::printHeader(ostream& s) const
-
-{
+void BlockIfGoto::printHeader(ostream& s) const {
     s << "If goto block ";
     FlowBlock::printHeader(s);
 }
 
-void BlockIfGoto::markUnstructured(void)
-
-{
+void BlockIfGoto::markUnstructured(void) {
     BlockGraph::markUnstructured(); // Recurse
     if ((gototarget != (FlowBlock*)0) && (gototype == f_goto_goto))
         markCopyBlock(gototarget, f_unstructured_targ);
 }
 
-void BlockIfGoto::encodeBody(Encoder& encoder) const
-
-{
+void BlockIfGoto::encodeBody(Encoder& encoder) const {
     BlockGraph::encodeBody(encoder);
     const FlowBlock* leaf = gototarget->getFrontLeaf();
     int4 depth = gototarget->calcDepth(leaf);
@@ -25991,9 +24471,7 @@ void BlockIfGoto::encodeBody(Encoder& encoder) const
 /// \param head is the head basic-block of the loop
 /// \param tail is the tail basic-block of the loop
 /// \param lastOp is the precomputed last PcodeOp of tail that isn't a BRANCH
-void BlockWhileDo::findLoopVariable(PcodeOp* cbranch, BlockBasic* head, BlockBasic* tail, PcodeOp* lastOp)
-
-{
+void BlockWhileDo::findLoopVariable(PcodeOp* cbranch, BlockBasic* head, BlockBasic* tail, PcodeOp* lastOp) {
     Varnode* vn = cbranch->getIn(1);
     if (!vn->isWritten())
         return; // No loop variable found
@@ -26055,9 +24533,7 @@ void BlockWhileDo::findLoopVariable(PcodeOp* cbranch, BlockBasic* head, BlockBas
 /// \param head is the head block of the loop
 /// \param slot is the block input coming from the loop tail
 /// \return the last PcodeOp in the initializer's block
-PcodeOp* BlockWhileDo::findInitializer(BlockBasic* head, int4 slot) const
-
-{
+PcodeOp* BlockWhileDo::findInitializer(BlockBasic* head, int4 slot) const {
     if (head->sizeIn() != 2)
         return (PcodeOp*)0;
     slot = 1 - slot;
@@ -26094,9 +24570,7 @@ PcodeOp* BlockWhileDo::findInitializer(BlockBasic* head, int4 slot) const
 /// \param data is the function containing the while loop
 /// \param slot is the slot read by \e loopDef from the output of the statement
 /// \return an explicit statement or null
-PcodeOp* BlockWhileDo::testTerminal(Funcdata& data, int4 slot) const
-
-{
+PcodeOp* BlockWhileDo::testTerminal(Funcdata& data, int4 slot) const {
     Varnode* vn = loopDef->getIn(slot);
     if (!vn->isWritten())
         return (PcodeOp*)0;
@@ -26129,9 +24603,7 @@ PcodeOp* BlockWhileDo::testTerminal(Funcdata& data, int4 slot) const
 
 /// Make sure the loop variable is involved as input in the iterator statement.
 /// \return \b true if the loop variable is an input to the iterator statement
-bool BlockWhileDo::testIterateForm(void) const
-
-{
+bool BlockWhileDo::testIterateForm(void) const {
     Varnode* targetVn = loopDef->getOut();
     HighVariable* high = targetVn->getHigh();
 
@@ -26161,34 +24633,26 @@ bool BlockWhileDo::testIterateForm(void) const
     return false;
 }
 
-void BlockWhileDo::markLabelBumpUp(bool bump)
-
-{
+void BlockWhileDo::markLabelBumpUp(bool bump) {
     BlockGraph::markLabelBumpUp(true); // whiledos steal lower blocks labels
     if (!bump)
         clearFlag(f_label_bumpup);
 }
 
-void BlockWhileDo::scopeBreak(int4 curexit, int4 curloopexit)
-
-{
+void BlockWhileDo::scopeBreak(int4 curexit, int4 curloopexit) {
     // A new loop scope (current loop exit becomes curexit)
     getBlock(0)->scopeBreak(-1, curexit);                      // Top block has multiple exits
     getBlock(1)->scopeBreak(getBlock(0)->getIndex(), curexit); // Exits into topblock
 }
 
-void BlockWhileDo::printHeader(ostream& s) const
-
-{
+void BlockWhileDo::printHeader(ostream& s) const {
     s << "Whiledo block ";
     if (hasOverflowSyntax())
         s << "(overflow) ";
     FlowBlock::printHeader(s);
 }
 
-FlowBlock* BlockWhileDo::nextFlowAfter(const FlowBlock* bl) const
-
-{
+FlowBlock* BlockWhileDo::nextFlowAfter(const FlowBlock* bl) const {
     if (getBlock(0) == bl)
         return (FlowBlock*)0; // Don't know what will execute next
 
@@ -26202,9 +24666,7 @@ FlowBlock* BlockWhileDo::nextFlowAfter(const FlowBlock* bl) const
 /// extracted from the previous block, and an \e iterator statement extracted from the body.
 /// \param data is the function containing \b this loop
 /// \param allowOpMoves is \b true if iterator and initializer ops can be moved
-void BlockWhileDo::finalTransform(Funcdata& data, bool allowOpMoves)
-
-{
+void BlockWhileDo::finalTransform(Funcdata& data, bool allowOpMoves) {
     BlockGraph::finalTransform(data, allowOpMoves);
     if (!data.getArch()->analyze_for_loops)
         return;
@@ -26264,9 +24726,7 @@ void BlockWhileDo::finalTransform(Funcdata& data, bool allowOpMoves)
 /// Do any final tests checking that the initialization and iteration statements are good.
 /// Extract initialization and iteration statements from their basic blocks.
 /// \param data is the function containing the loop
-void BlockWhileDo::finalizePrinting(Funcdata& data) const
-
-{
+void BlockWhileDo::finalizePrinting(Funcdata& data) const {
     BlockGraph::finalizePrinting(data); // Continue recursing
     if (iterateOp == (PcodeOp*)0)
         return; // For-loop printing not enabled
@@ -26289,59 +24749,43 @@ void BlockWhileDo::finalizePrinting(Funcdata& data) const
         data.opMarkNonPrinting(initializeOp);
 }
 
-void BlockDoWhile::markLabelBumpUp(bool bump)
-
-{
+void BlockDoWhile::markLabelBumpUp(bool bump) {
     BlockGraph::markLabelBumpUp(true); // dowhiles steal lower blocks labels
     if (!bump)
         clearFlag(f_label_bumpup);
 }
 
-void BlockDoWhile::scopeBreak(int4 curexit, int4 curloopexit)
-
-{
+void BlockDoWhile::scopeBreak(int4 curexit, int4 curloopexit) {
     // A new loop scope, current loop exit becomes curexit
     getBlock(0)->scopeBreak(-1, curexit); // Multiple exits
 }
 
-void BlockDoWhile::printHeader(ostream& s) const
-
-{
+void BlockDoWhile::printHeader(ostream& s) const {
     s << "Dowhile block ";
     FlowBlock::printHeader(s);
 }
 
-FlowBlock* BlockDoWhile::nextFlowAfter(const FlowBlock* bl) const
-
-{
+FlowBlock* BlockDoWhile::nextFlowAfter(const FlowBlock* bl) const {
     return (FlowBlock*)0; // Don't know what will execute next
 }
 
-void BlockInfLoop::markLabelBumpUp(bool bump)
-
-{
+void BlockInfLoop::markLabelBumpUp(bool bump) {
     BlockGraph::markLabelBumpUp(true); // infloops steal lower blocks labels
     if (!bump)
         clearFlag(f_label_bumpup);
 }
 
-void BlockInfLoop::scopeBreak(int4 curexit, int4 curloopexit)
-
-{
+void BlockInfLoop::scopeBreak(int4 curexit, int4 curloopexit) {
     // A new loop scope, current loop exit becomes curexit
     getBlock(0)->scopeBreak(getBlock(0)->getIndex(), curexit); // Exits into itself
 }
 
-void BlockInfLoop::printHeader(ostream& s) const
-
-{
+void BlockInfLoop::printHeader(ostream& s) const {
     s << "Infinite loop block ";
     FlowBlock::printHeader(s);
 }
 
-FlowBlock* BlockInfLoop::nextFlowAfter(const FlowBlock* bl) const
-
-{
+FlowBlock* BlockInfLoop::nextFlowAfter(const FlowBlock* bl) const {
     FlowBlock* nextbl = getBlock(0); // Will execute first block of infloop
     if (nextbl != (FlowBlock*)0)
         nextbl = nextbl->getFrontLeaf();
@@ -26350,9 +24794,7 @@ FlowBlock* BlockInfLoop::nextFlowAfter(const FlowBlock* bl) const
 
 /// \param bt is the block_type
 /// \return a new instance of the specialized FlowBlock
-FlowBlock* BlockMap::resolveBlock(FlowBlock::block_type bt)
-
-{
+FlowBlock* BlockMap::resolveBlock(FlowBlock::block_type bt) {
     switch (bt) {
         case FlowBlock::t_plain:
             return new FlowBlock();
@@ -26370,9 +24812,7 @@ FlowBlock* BlockMap::resolveBlock(FlowBlock::block_type bt)
 /// \param list is the sorted list of FlowBlock objects
 /// \param ind is the FlowBlock index to match
 /// \return the matching FlowBlock or NULL
-FlowBlock* BlockMap::findBlock(const vector<FlowBlock*>& list, int4 ind)
-
-{
+FlowBlock* BlockMap::findBlock(const vector<FlowBlock*>& list, int4 ind) {
     int4 min = 0;
     int4 max = list.size();
     max -= 1;
@@ -26389,18 +24829,14 @@ FlowBlock* BlockMap::findBlock(const vector<FlowBlock*>& list, int4 ind)
     return (FlowBlock*)0;
 }
 
-void BlockMap::sortList(void)
-
-{
+void BlockMap::sortList(void) {
     sort(sortlist.begin(), sortlist.end(), FlowBlock::compareBlockIndex);
 }
 
 /// Given the name of a block (deserialized from a \<bhead> tag), build the corresponding type of block.
 /// \param name is the name of the block type
 /// \return a new instance of the named FlowBlock type
-FlowBlock* BlockMap::createBlock(const string& name)
-
-{
+FlowBlock* BlockMap::createBlock(const string& name) {
     FlowBlock::block_type bt = FlowBlock::nameToType(name);
     FlowBlock* bl = resolveBlock(bt);
     sortlist.push_back(bl);
@@ -26435,16 +24871,12 @@ OpToken PrintJava::instanceof = {"instanceof", "", 2, 60, true, OpToken::binary,
 // Constructing this registers the capability
 PrintJavaCapability PrintJavaCapability::printJavaCapability;
 
-PrintJavaCapability::PrintJavaCapability(void)
-
-{
+PrintJavaCapability::PrintJavaCapability(void) {
     name = "java-language";
     isdefault = false;
 }
 
-PrintLanguage* PrintJavaCapability::buildLanguage(Architecture* glb)
-
-{
+PrintLanguage* PrintJavaCapability::buildLanguage(Architecture* glb) {
     return new PrintJava(glb, name);
 }
 
@@ -26460,16 +24892,12 @@ PrintJava::PrintJava(Architecture* glb, const string& nm)
     castStrategy = new CastStrategyJava();
 }
 
-void PrintJava::resetDefaults(void)
-
-{
+void PrintJava::resetDefaults(void) {
     PrintC::resetDefaults();
     resetDefaultsPrintJava();
 }
 
-void PrintJava::docFunction(const Funcdata* fd)
-
-{
+void PrintJava::docFunction(const Funcdata* fd) {
     bool singletonFunction = false;
     if (curscope == (const Scope*)0) {
         singletonFunction = true;
@@ -26486,9 +24914,7 @@ void PrintJava::docFunction(const Funcdata* fd)
 /// and the count number of wrapping arrays.
 /// \param ct is the given data-type
 /// \param noident is \b true if no identifier will be pushed with this declaration
-void PrintJava::pushTypeStart(const Datatype* ct, bool noident)
-
-{
+void PrintJava::pushTypeStart(const Datatype* ct, bool noident) {
     int4 arrayCount = 0;
     for (;;) {
         if (ct->getMetatype() == TYPE_PTR) {
@@ -26529,9 +24955,7 @@ void PrintJava::pushTypeEnd(const Datatype* ct)
 { // This routine doesn't have to do anything
 }
 
-void PrintJava::adjustTypeOperators(void)
-
-{
+void PrintJava::adjustTypeOperators(void) {
     scope.print1 = ".";
     shift_right.print1 = ">>>";
     TypeOp::selectJavaOperators(glb->inst, true);
@@ -26545,9 +24969,7 @@ void PrintJava::adjustTypeOperators(void)
 /// An array of java class objects is represented as a pointer to pointer data-type.
 /// \param ct is the given data-type
 /// \return \b true if the data-type references a java array object
-bool PrintJava::isArrayType(const Datatype* ct)
-
-{
+bool PrintJava::isArrayType(const Datatype* ct) {
     if (ct->getMetatype() != TYPE_PTR) // Java arrays are always Ghidra pointer types
         return false;
     ct = ((TypePointer*)ct)->getPtrTo();
@@ -26567,9 +24989,7 @@ bool PrintJava::isArrayType(const Datatype* ct)
     return false;
 }
 
-void PrintJava::resetDefaultsPrintJava(void)
-
-{
+void PrintJava::resetDefaultsPrintJava(void) {
     option_NULL = true;        // Automatically use 'null' token
     option_convention = false; // Automatically hide convention name
     mods |= hide_thisparam;    // turn on hiding of 'this' parameter
@@ -26579,9 +24999,7 @@ void PrintJava::resetDefaultsPrintJava(void)
 /// it needs to be represented using '[0]' syntax.
 /// \param vn is the given Varnode
 /// \return \b true if '[0]' syntax is required
-bool PrintJava::needZeroArray(const Varnode* vn)
-
-{
+bool PrintJava::needZeroArray(const Varnode* vn) {
     if (!isArrayType(vn->getType()))
         return false;
     if (vn->isExplicit())
@@ -26594,9 +25012,7 @@ bool PrintJava::needZeroArray(const Varnode* vn)
     return true;
 }
 
-void PrintJava::printUnicode(ostream& s, int4 onechar) const
-
-{
+void PrintJava::printUnicode(ostream& s, int4 onechar) const {
     if (unicodeNeedsEscape(onechar)) {
         switch (onechar) { // Special escape characters
             case 0:
@@ -26637,9 +25053,7 @@ void PrintJava::printUnicode(ostream& s, int4 onechar) const
     StringManager::writeUtf8(s, onechar); // Emit normally
 }
 
-void PrintJava::opLoad(const PcodeOp* op)
-
-{
+void PrintJava::opLoad(const PcodeOp* op) {
     uint4 m = mods | print_load_value;
     bool printArrayRef = needZeroArray(op->getIn(1));
     if (printArrayRef)
@@ -26649,9 +25063,7 @@ void PrintJava::opLoad(const PcodeOp* op)
         push_integer(0, 4, false, syntax, (Varnode*)0, op, 0);
 }
 
-void PrintJava::opStore(const PcodeOp* op)
-
-{
+void PrintJava::opStore(const PcodeOp* op) {
     uint4 m = mods | print_store_value; // Inform sub-tree that we are storing
     pushOp(&assignment, op);            // This is an assignment
     if (needZeroArray(op->getIn(1))) {
@@ -26667,9 +25079,7 @@ void PrintJava::opStore(const PcodeOp* op)
     }
 }
 
-void PrintJava::opCallind(const PcodeOp* op)
-
-{
+void PrintJava::opCallind(const PcodeOp* op) {
     pushOp(&function_call, op);
     const Funcdata* fd = op->getParent()->getFuncdata();
     FuncCallSpecs* fc = fd->getCallSpecs(op);
@@ -26701,9 +25111,7 @@ void PrintJava::opCallind(const PcodeOp* op)
     }
 }
 
-void PrintJava::opCpoolRefOp(const PcodeOp* op)
-
-{
+void PrintJava::opCpoolRefOp(const PcodeOp* op) {
     const Varnode* outvn = op->getOut();
     const Varnode* vn0 = op->getIn(0);
     vector<uintb> refs;
@@ -26801,9 +25209,7 @@ ElementId ELEM_STRINGMANAGE = ElementId("stringmanage", 85);
 /// \param charsize specifies the encoding (1=UTF8 2=UTF16 4=UTF32)
 /// \param bigend is \b true if (UTF16 and UTF32) are big endian encoded
 /// \return \b true if the byte array contains valid unicode
-bool StringManager::writeUnicode(ostream& s, const uint1* buffer, int4 size, int4 charsize, bool bigend)
-
-{
+bool StringManager::writeUnicode(ostream& s, const uint1* buffer, int4 size, int4 charsize, bool bigend) {
     int4 i = 0;
     int4 count = 0;
     int4 skip = charsize;
@@ -26834,9 +25240,7 @@ bool StringManager::writeUnicode(ostream& s, const uint1* buffer, int4 size, int
 /// \param numChars is the number of characters in the encoding as returned by checkCharacters()
 /// \param bigend is \b true if UTF-16 and UTF-32 elements are big endian encoded
 void StringManager::assignStringData(StringData& data, const uint1* buf, int4 size, int4 charsize, int4 numChars,
-                                     bool bigend)
-
-{
+                                     bool bigend) {
     if (charsize == 1 && numChars < maximumChars) {
         data.byteData.reserve(size);
         data.byteData.assign(buf, buf + size);
@@ -26862,9 +25266,7 @@ void StringManager::assignStringData(StringData& data, const uint1* buf, int4 si
 /// \param buf is a pointer to the array of bytes
 /// \param size is the number of bytes in the array
 /// \return the 64-bit hash
-uint8 StringManager::calcInternalHash(const Address& addr, const uint1* buf, int4 size)
-
-{
+uint8 StringManager::calcInternalHash(const Address& addr, const uint1* buf, int4 size) {
     uint4 reg = 0x7b7c66a9;
     for (int4 i = 0; i < size; ++i) {
         reg = crc_update(reg, buf[i]);
@@ -26875,15 +25277,11 @@ uint8 StringManager::calcInternalHash(const Address& addr, const uint1* buf, int
 }
 
 /// \param max is the maximum number of characters to allow before truncating string
-StringManager::StringManager(int4 max)
-
-{
+StringManager::StringManager(int4 max) {
     maximumChars = max;
 }
 
-StringManager::~StringManager(void)
-
-{
+StringManager::~StringManager(void) {
     clear();
 }
 
@@ -26891,9 +25289,7 @@ StringManager::~StringManager(void)
 /// write the bytes to the stream.
 /// \param s is the output stream
 /// \param codepoint is the unicode codepoint
-void StringManager::writeUtf8(ostream& s, int4 codepoint)
-
-{
+void StringManager::writeUtf8(ostream& s, int4 codepoint) {
     uint1 bytes[4];
     int4 size;
 
@@ -26931,9 +25327,7 @@ void StringManager::writeUtf8(ostream& s, int4 codepoint)
 /// \param addr is the given address
 /// \param charType is the given character data-type
 /// \return \b true if the address represents string data
-bool StringManager::isString(const Address& addr, Datatype* charType)
-
-{
+bool StringManager::isString(const Address& addr, Datatype* charType) {
     bool isTrunc; // unused here
     const vector<uint1>& buffer(getStringData(addr, charType, isTrunc));
     return !buffer.empty();
@@ -26950,9 +25344,7 @@ bool StringManager::isString(const Address& addr, Datatype* charType)
 /// \param size is the number of bytes in the array
 /// \param charType is a character data-type indicating the encoding
 /// \return a hash associated with the string or 0
-uint8 StringManager::registerInternalStringData(const Address& addr, const uint1* buf, int4 size, Datatype* charType)
-
-{
+uint8 StringManager::registerInternalStringData(const Address& addr, const uint1* buf, int4 size, Datatype* charType) {
     int4 charsize = charType->getSize();
     int4 numChars = checkCharacters(buf, size, charsize, addr.isBigEndian());
     if (numChars < 0)
@@ -26968,9 +25360,7 @@ uint8 StringManager::registerInternalStringData(const Address& addr, const uint1
 
 /// Encode \<stringmanage> element, with \<string> children.
 /// \param encoder is the stream encoder
-void StringManager::encode(Encoder& encoder) const
-
-{
+void StringManager::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_STRINGMANAGE);
 
     map<Address, StringData>::const_iterator iter1;
@@ -26996,9 +25386,7 @@ void StringManager::encode(Encoder& encoder) const
 
 /// Parse a \<stringmanage> element, with \<string> children.
 /// \param decoder is the stream decoder
-void StringManager::decode(Decoder& decoder)
-
-{
+void StringManager::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_STRINGMANAGE);
     for (;;) {
         uint4 subId = decoder.openElement();
@@ -27043,9 +25431,7 @@ void StringManager::decode(Decoder& decoder)
 /// \param size is the number of bytes in the buffer
 /// \param charsize is the presumed size (in bytes) of character elements
 /// \return \b true if a string terminator is found
-bool StringManager::hasCharTerminator(const uint1* buffer, int4 size, int4 charsize)
-
-{
+bool StringManager::hasCharTerminator(const uint1* buffer, int4 size, int4 charsize) {
     for (int4 i = 0; i < size; i += charsize) {
         bool isTerminator = true;
         for (int4 j = 0; j < charsize; ++j) {
@@ -27064,9 +25450,7 @@ bool StringManager::hasCharTerminator(const uint1* buffer, int4 size, int4 chars
 /// \param buf is the byte array
 /// \param bigend is \b true to request big endian encoding
 /// \return the decoded UTF16 element
-inline int4 StringManager::readUtf16(const uint1* buf, bool bigend)
-
-{
+inline int4 StringManager::readUtf16(const uint1* buf, bool bigend) {
     int4 codepoint;
     if (bigend) {
         codepoint = buf[0];
@@ -27090,9 +25474,7 @@ inline int4 StringManager::readUtf16(const uint1* buf, bool bigend)
 /// \param charsize is the UTF encoding (1=UTF8, 2=UTF16, 4=UTF32)
 /// \param bigend is \b true if the (UTF16 and UTF32) characters are big endian encoded
 /// \return the number of characters or -1 if there is an invalid encoding
-int4 StringManager::checkCharacters(const uint1* buf, int4 size, int4 charsize, bool bigend)
-
-{
+int4 StringManager::checkCharacters(const uint1* buf, int4 size, int4 charsize, bool bigend) {
     if (buf == (const uint1*)0)
         return -1;
     int4 i = 0;
@@ -27116,9 +25498,7 @@ int4 StringManager::checkCharacters(const uint1* buf, int4 size, int4 charsize, 
 /// \param bigend is \b true for big endian encoding of the UTF element
 /// \param skip is a reference for passing back the number of bytes consumed
 /// \return the codepoint or -1 if the encoding is invalid
-int4 StringManager::getCodepoint(const uint1* buf, int4 charsize, bool bigend, int4& skip)
-
-{
+int4 StringManager::getCodepoint(const uint1* buf, int4 charsize, bool bigend, int4& skip) {
     int4 codepoint;
     int4 sk = 0;
     if (charsize == 2) { // UTF-16
@@ -27185,15 +25565,11 @@ StringManagerUnicode::StringManagerUnicode(Architecture* g, int4 max) : StringMa
     testBuffer = new uint1[max];
 }
 
-StringManagerUnicode::~StringManagerUnicode(void)
-
-{
+StringManagerUnicode::~StringManagerUnicode(void) {
     delete[] testBuffer;
 }
 
-const vector<uint1>& StringManagerUnicode::getStringData(const Address& addr, Datatype* charType, bool& isTrunc)
-
-{
+const vector<uint1>& StringManagerUnicode::getStringData(const Address& addr, Datatype* charType, bool& isTrunc) {
     map<Address, StringData>::iterator iter;
     iter = stringMap.find(addr);
     if (iter != stringMap.end()) {
@@ -27331,32 +25707,24 @@ const string PrintC::typePointerRelToken = "ADJ";
 // Constructing this registers the capability
 PrintCCapability PrintCCapability::printCCapability;
 
-PrintCCapability::PrintCCapability(void)
-
-{
+PrintCCapability::PrintCCapability(void) {
     name = "c-language";
     isdefault = true;
 }
 
-PrintLanguage* PrintCCapability::buildLanguage(Architecture* glb)
-
-{
+PrintLanguage* PrintCCapability::buildLanguage(Architecture* glb) {
     return new PrintC(glb, name);
 }
 
 /// References the C capability singleton from a public member so clients
 /// linking the static library retain this translation unit.
-void PrintCCapability::ensureRegistration(void)
-
-{
+void PrintCCapability::ensureRegistration(void) {
     (void)printCCapability;
 }
 
 /// References the C capability singleton so static-library clients retain
 /// the translation unit whose static initializer registers the printer.
-void forcePrintCLanguageRegistration(void)
-
-{
+void forcePrintCLanguageRegistration(void) {
     PrintCCapability::ensureRegistration();
 }
 
@@ -27383,9 +25751,7 @@ PrintC::PrintC(Architecture* g, const string& nm)
 /// Push nested components of a data-type declaration onto a stack, so we can access it bottom up
 /// \param ct is the data-type being emitted
 /// \param typestack will hold the sub-types involved in the displaying the declaration
-void PrintC::buildTypeStack(const Datatype* ct, vector<const Datatype*>& typestack)
-
-{
+void PrintC::buildTypeStack(const Datatype* ct, vector<const Datatype*>& typestack) {
     for (;;) {
         typestack.push_back(ct);
         if (ct->getName().size() != 0) // This can be a base type
@@ -27408,9 +25774,7 @@ void PrintC::buildTypeStack(const Datatype* ct, vector<const Datatype*>& typesta
 /// Push the comma separated list of data-type declarations onto the RPN stack as
 /// part of emitting a given function prototype
 /// \param proto is the given function prototype
-void PrintC::pushPrototypeInputs(const FuncProto* proto)
-
-{
+void PrintC::pushPrototypeInputs(const FuncProto* proto) {
     int4 sz = proto->numParams();
 
     if ((sz == 0) && (!proto->isDotdotdot()))
@@ -27441,9 +25805,7 @@ void PrintC::pushPrototypeInputs(const FuncProto* proto)
 /// Calculate what elements of a given symbol's namespace path are necessary to distinguish
 /// it within the current scope. Then print these elements.
 /// \param symbol is the given symbol
-void PrintC::pushSymbolScope(const Symbol* symbol)
-
-{
+void PrintC::pushSymbolScope(const Symbol* symbol) {
     int4 scopedepth;
     if (namespc_strategy == MINIMAL_NAMESPACES)
         scopedepth = symbol->getResolutionDepth(curscope);
@@ -27471,9 +25833,7 @@ void PrintC::pushSymbolScope(const Symbol* symbol)
 /// Emit the elements of the given symbol's namespace path that distinguish it within
 /// the current scope.
 /// \param symbol is the given Symbol
-void PrintC::emitSymbolScope(const Symbol* symbol)
-
-{
+void PrintC::emitSymbolScope(const Symbol* symbol) {
     int4 scopedepth;
     if (namespc_strategy == MINIMAL_NAMESPACES)
         scopedepth = symbol->getResolutionDepth(curscope);
@@ -27501,9 +25861,7 @@ void PrintC::emitSymbolScope(const Symbol* symbol)
 /// Store off array sizes for printing after the identifier
 /// \param ct is the data-type to push
 /// \param noident is \b true if an identifier will not be pushed as part of the declaration
-void PrintC::pushTypeStart(const Datatype* ct, bool noident)
-
-{
+void PrintC::pushTypeStart(const Datatype* ct, bool noident) {
     // Find the root type (the one with an identifier) and layout
     // the stack of types, so we can access in reverse order
     vector<const Datatype*> typestack;
@@ -27553,9 +25911,7 @@ void PrintC::pushTypeStart(const Datatype* ct, bool noident)
 ///   - function parameters   . ( paramlist )
 ///
 /// \param ct is the data-type being pushed
-void PrintC::pushTypeEnd(const Datatype* ct)
-
-{
+void PrintC::pushTypeEnd(const Datatype* ct) {
     pushMod();
     setMod(force_dec);
 
@@ -27589,9 +25945,7 @@ void PrintC::pushTypeEnd(const Datatype* ct)
 /// if this kind of syntax is appropriate or if a '*' operator is required.
 /// \param vn is the root of the pointer expression (feeding into LOAD or STORE)
 /// \return \b false if '*' syntax is required, \b true if some other syntax is used
-bool PrintC::checkArrayDeref(const Varnode* vn) const
-
-{
+bool PrintC::checkArrayDeref(const Varnode* vn) const {
     const PcodeOp* op;
 
     if (!vn->isImplied())
@@ -27618,9 +25972,7 @@ bool PrintC::checkArrayDeref(const Varnode* vn) const
 /// \param vn is the root of the pointer expression (the input into LOAD or STORE)
 /// \param field is the bitfield being displayed
 /// \return \b true if member syntax ('.') should be used or \b false for pointer syntax ('->')
-bool PrintC::checkBitFieldMember(const Varnode* vn, const TypeBitField* field) const
-
-{
+bool PrintC::checkBitFieldMember(const Varnode* vn, const TypeBitField* field) const {
     if (field->bits.byteOffset != 0) { // Bitfield not at offset 0, a PTRSUB should be present
         const PcodeOp* op;
         if (!vn->isWritten())
@@ -27638,9 +25990,7 @@ bool PrintC::checkBitFieldMember(const Varnode* vn, const TypeBitField* field) c
 /// If this holds and the input variable represents a symbol with an \e array data-type,
 /// return \b true.
 /// \return \b true if the CAST can be rendered as '&'
-bool PrintC::checkAddressOfCast(const PcodeOp* op) const
-
-{
+bool PrintC::checkAddressOfCast(const PcodeOp* op) const {
     Datatype* dt0 = op->getOut()->getHighTypeDefFacing();
     const Varnode* vnin = op->getIn(0);
     Datatype* dt1 = vnin->getHighTypeReadFacing(op);
@@ -27685,9 +26035,7 @@ bool PrintC::checkAddressOfCast(const PcodeOp* op) const
 /// function is the name of the operator. The inputs to the p-code op form the roots
 /// of the comma separated list of \e parameters within the syntax.
 /// \param op is the given PcodeOp
-void PrintC::opFunc(const PcodeOp* op)
-
-{
+void PrintC::opFunc(const PcodeOp* op) {
     pushOp(&function_call, op);
     // Using function syntax but don't markup the name as
     // a normal function call
@@ -27708,9 +26056,7 @@ void PrintC::opFunc(const PcodeOp* op)
 /// being cast to is obtained from the output variable of the op. The input expression is
 /// also recursively pushed.
 /// \param op is the given PcodeOp
-void PrintC::opTypeCast(const PcodeOp* op)
-
-{
+void PrintC::opTypeCast(const PcodeOp* op) {
     Datatype* dt = op->getOut()->getHighTypeDefFacing();
     if (dt->isPointerToArray()) {
         if (checkAddressOfCast(op)) {
@@ -27734,22 +26080,16 @@ void PrintC::opTypeCast(const PcodeOp* op)
 /// and outside operators are the same associative token, the hidden token
 /// makes sure the inner expression is surrounded with parentheses.
 /// \param op is the given PcodeOp
-void PrintC::opHiddenFunc(const PcodeOp* op)
-
-{
+void PrintC::opHiddenFunc(const PcodeOp* op) {
     pushOp(&hidden, op);
     pushVn(op->getIn(0), op, mods);
 }
 
-void PrintC::opCopy(const PcodeOp* op)
-
-{
+void PrintC::opCopy(const PcodeOp* op) {
     pushVn(op->getIn(0), op, mods);
 }
 
-void PrintC::opLoad(const PcodeOp* op)
-
-{
+void PrintC::opLoad(const PcodeOp* op) {
     bool usearray = checkArrayDeref(op->getIn(1));
     uint4 m = mods;
     if (usearray && (!isSet(force_pointer)))
@@ -27760,9 +26100,7 @@ void PrintC::opLoad(const PcodeOp* op)
     pushVn(op->getIn(1), op, m);
 }
 
-void PrintC::opStore(const PcodeOp* op)
-
-{
+void PrintC::opStore(const PcodeOp* op) {
     bool usearray;
 
     // We assume the STORE is a statement
@@ -27780,9 +26118,7 @@ void PrintC::opStore(const PcodeOp* op)
     pushVn(op->getIn(1), op, m);
 }
 
-void PrintC::opBranch(const PcodeOp* op)
-
-{
+void PrintC::opBranch(const PcodeOp* op) {
     if (isSet(flat)) {
         // Assume the BRANCH is a statement
         emit->tagOp(KEYWORD_GOTO, EmitMarkup::keyword_color, op);
@@ -27796,9 +26132,7 @@ void PrintC::opBranch(const PcodeOp* op)
 ///   - If there is no block structure, print \b goto
 ///
 /// \param op is the CBRANCH PcodeOp
-void PrintC::opCbranch(const PcodeOp* op)
-
-{
+void PrintC::opCbranch(const PcodeOp* op) {
     // FIXME:  This routine shouldn't emit directly
     bool yesif = isSet(flat);
     bool yesparen = !isSet(comma_separate);
@@ -27842,9 +26176,7 @@ void PrintC::opCbranch(const PcodeOp* op)
     }
 }
 
-void PrintC::opBranchind(const PcodeOp* op)
-
-{
+void PrintC::opBranchind(const PcodeOp* op) {
     // FIXME:  This routine shouldn't emit directly
     emit->tagOp(KEYWORD_SWITCH, EmitMarkup::keyword_color, op); // Print header for switch
     int4 id = emit->openParen(OPEN_PAREN);
@@ -27853,9 +26185,7 @@ void PrintC::opBranchind(const PcodeOp* op)
     emit->closeParen(CLOSE_PAREN, id);
 }
 
-void PrintC::opCall(const PcodeOp* op)
-
-{
+void PrintC::opCall(const PcodeOp* op) {
     pushOp(&function_call, op);
     const Varnode* callpoint = op->getIn(0);
     FuncCallSpecs* fc;
@@ -27895,9 +26225,7 @@ void PrintC::opCall(const PcodeOp* op)
         pushAtom(Atom(EMPTY_STRING, blanktoken, EmitMarkup::no_color));
 }
 
-void PrintC::opCallind(const PcodeOp* op)
-
-{
+void PrintC::opCallind(const PcodeOp* op) {
     pushOp(&function_call, op);
     pushOp(&dereference, op);
     const Funcdata* fd = op->getParent()->getFuncdata();
@@ -27930,9 +26258,7 @@ void PrintC::opCallind(const PcodeOp* op)
     }
 }
 
-void PrintC::opCallother(const PcodeOp* op)
-
-{
+void PrintC::opCallother(const PcodeOp* op) {
     UserPcodeOp* userop = glb->userops.getOp(op->getIn(0)->getOffset());
     uint4 display = userop->getDisplay();
     if (display == 0) { // Emit using functional syntax
@@ -27969,9 +26295,7 @@ void PrintC::opCallother(const PcodeOp* op)
     }
 }
 
-void PrintC::opConstructor(const PcodeOp* op, bool withNew)
-
-{
+void PrintC::opConstructor(const PcodeOp* op, bool withNew) {
     Datatype* dt;
     if (withNew) {
         const PcodeOp* newop = op->getIn(1)->getDef();
@@ -28003,9 +26327,7 @@ void PrintC::opConstructor(const PcodeOp* op, bool withNew)
     }
 }
 
-void PrintC::opReturn(const PcodeOp* op)
-
-{
+void PrintC::opReturn(const PcodeOp* op) {
     string nm;
     switch (op->getHaltType()) {
         default: // The most common case, plain return
@@ -28035,9 +26357,7 @@ void PrintC::opReturn(const PcodeOp* op)
     pushAtom(Atom(EMPTY_STRING, blanktoken, EmitMarkup::no_color));
 }
 
-void PrintC::opIntZext(const PcodeOp* op, const PcodeOp* readOp)
-
-{
+void PrintC::opIntZext(const PcodeOp* op, const PcodeOp* readOp) {
     if (castStrategy->isZextCast(op->getOut()->getHighTypeDefFacing(), op->getIn(0)->getHighTypeReadFacing(op))) {
         if (option_hide_exts && castStrategy->isExtensionCastImplied(op, readOp))
             opHiddenFunc(op);
@@ -28047,9 +26367,7 @@ void PrintC::opIntZext(const PcodeOp* op, const PcodeOp* readOp)
         opFunc(op);
 }
 
-void PrintC::opIntSext(const PcodeOp* op, const PcodeOp* readOp)
-
-{
+void PrintC::opIntSext(const PcodeOp* op, const PcodeOp* readOp) {
     if (castStrategy->isSextCast(op->getOut()->getHighTypeDefFacing(), op->getIn(0)->getHighTypeReadFacing(op))) {
         if (option_hide_exts && castStrategy->isExtensionCastImplied(op, readOp))
             opHiddenFunc(op);
@@ -28061,9 +26379,7 @@ void PrintC::opIntSext(const PcodeOp* op, const PcodeOp* readOp)
 
 /// Print the BOOL_NEGATE but check for opportunities to flip the next operator instead
 /// \param op is the BOOL_NEGATE PcodeOp
-void PrintC::opBoolNegate(const PcodeOp* op)
-
-{
+void PrintC::opBoolNegate(const PcodeOp* op) {
     if (isSet(negatetoken)) {                         // Check if we are negated by a previous BOOL_NEGATE
         unsetMod(negatetoken);                        // If so, mark that negatetoken is consumed
         pushVn(op->getIn(0), op, mods);               // Don't print ourselves, but print our input unmodified
@@ -28075,9 +26391,7 @@ void PrintC::opBoolNegate(const PcodeOp* op)
     }
 }
 
-void PrintC::opFloatInt2Float(const PcodeOp* op)
-
-{
+void PrintC::opFloatInt2Float(const PcodeOp* op) {
     const PcodeOp* zextOp = TypeOpFloatInt2Float::absorbZext(op);
     const Varnode* vn0 = (zextOp != (const PcodeOp*)0) ? zextOp->getIn(0) : op->getIn(0);
     Datatype* dt = op->getOut()->getHighTypeDefFacing();
@@ -28088,9 +26402,7 @@ void PrintC::opFloatInt2Float(const PcodeOp* op)
     pushVn(vn0, op, mods);
 }
 
-void PrintC::opSubpiece(const PcodeOp* op)
-
-{
+void PrintC::opSubpiece(const PcodeOp* op) {
     if (op->doesSpecialPrinting()) { // Special printing means it is a field extraction
         const Varnode* vn = op->getIn(0);
         Datatype* ct = vn->getHighTypeReadFacing(op);
@@ -28125,9 +26437,7 @@ void PrintC::opSubpiece(const PcodeOp* op)
         opFunc(op);
 }
 
-void PrintC::opPtradd(const PcodeOp* op)
-
-{
+void PrintC::opPtradd(const PcodeOp* op) {
     bool printval = isSet(print_load_value | print_store_value);
     uint4 m = mods & ~(print_load_value | print_store_value);
     if (printval) // Use array notation if we need value
@@ -28140,9 +26450,7 @@ void PrintC::opPtradd(const PcodeOp* op)
     pushVn(op->getIn(0), op, m);
 }
 
-static bool isValueFlexible(const Varnode* vn)
-
-{
+static bool isValueFlexible(const Varnode* vn) {
     if ((vn->isImplied()) && (vn->isWritten())) {
         const PcodeOp* def = vn->getDef();
         OpCode opc = def->code();
@@ -28176,9 +26484,7 @@ static bool isValueFlexible(const Varnode* vn)
 /// \endcode
 /// The '&' is dropped if the output type is an array
 /// \param op is the PTRSUB PcodeOp
-void PrintC::opPtrsub(const PcodeOp* op)
-
-{
+void PrintC::opPtrsub(const PcodeOp* op) {
     TypePointer* ptype;
     TypePointerRel* ptrel;
     Datatype* ct;
@@ -28382,15 +26688,11 @@ void PrintC::opPtrsub(const PcodeOp* op)
 /// - slot 2 is the pointer we are really interested in printing
 ///
 /// \param op is the SEGMENTOP PcodeOp
-void PrintC::opSegmentOp(const PcodeOp* op)
-
-{
+void PrintC::opSegmentOp(const PcodeOp* op) {
     pushVn(op->getIn(2), op, mods);
 }
 
-void PrintC::opCpoolRefOp(const PcodeOp* op)
-
-{
+void PrintC::opCpoolRefOp(const PcodeOp* op) {
     const Varnode* outvn = op->getOut();
     const Varnode* vn0 = op->getIn(0);
     vector<uintb> refs;
@@ -28457,9 +26759,7 @@ void PrintC::opCpoolRefOp(const PcodeOp* op)
     }
 }
 
-void PrintC::opNewOp(const PcodeOp* op)
-
-{
+void PrintC::opNewOp(const PcodeOp* op) {
     const Varnode* outvn = op->getOut();
     const Varnode* vn0 = op->getIn(0);
     if (op->numInput() == 2) {
@@ -28490,15 +26790,11 @@ void PrintC::opNewOp(const PcodeOp* op)
     pushVn(vn0, op, mods);
 }
 
-void PrintC::opInsertOp(const PcodeOp* op)
-
-{
+void PrintC::opInsertOp(const PcodeOp* op) {
     opFunc(op);
 }
 
-void PrintC::opZpullOp(const PcodeOp* op)
-
-{
+void PrintC::opZpullOp(const PcodeOp* op) {
     PullExpression expr(op);
     if (!expr.isValid()) {
         opFunc(op); // If no other way to print it, print as functional operator
@@ -28522,9 +26818,7 @@ void PrintC::opZpullOp(const PcodeOp* op)
     }
 }
 
-void PrintC::opSpullOp(const PcodeOp* op)
-
-{
+void PrintC::opSpullOp(const PcodeOp* op) {
     PullExpression expr(op);
     if (!expr.isValid()) {
         opFunc(op); // If no other way to print it, print as functional operator
@@ -28685,9 +26979,7 @@ void PrintC::push_float(uintb val, int4 sz, tagtype tag, const Varnode* vn, cons
     pushAtom(Atom(token, tag, EmitMarkup::const_color, op, vn, val));
 }
 
-void PrintC::printUnicode(ostream& s, int4 onechar) const
-
-{
+void PrintC::printUnicode(ostream& s, int4 onechar) const {
     if (unicodeNeedsEscape(onechar)) {
         switch (onechar) { // Special escape characters
             case 0:
@@ -28731,9 +27023,7 @@ void PrintC::printUnicode(ostream& s, int4 onechar) const
     StringManager::writeUtf8(s, onechar); // emit normally
 }
 
-void PrintC::pushType(const Datatype* ct)
-
-{
+void PrintC::pushType(const Datatype* ct) {
     pushTypeStart(ct, true); // Print type (as if for a cast)
     pushAtom(Atom(EMPTY_STRING, blanktoken, EmitMarkup::no_color));
     pushTypeEnd(ct);
@@ -28759,9 +27049,7 @@ void PrintC::pushBoolConstant(uintb val, const TypeBase* ct, tagtype tag, const 
 /// Print the given value using the standard character hexadecimal escape sequence.
 /// \param s is the stream to write to
 /// \param val is the given value
-void PrintC::printCharHexEscape(ostream& s, int4 val)
-
-{
+void PrintC::printCharHexEscape(ostream& s, int4 val) {
     if (val < 256) {
         s << "\\x" << setfill('0') << setw(2) << hex << val;
     } else if (val < 65536) {
@@ -28779,9 +27067,7 @@ void PrintC::printCharHexEscape(ostream& s, int4 val)
 /// \param addr is the address of the string data within the LoadImage
 /// \param charType is the underlying character data-type
 /// \return \b true if a proper string was found and printed to the stream
-bool PrintC::printCharacterConstant(ostream& s, const Address& addr, Datatype* charType) const
-
-{
+bool PrintC::printCharacterConstant(ostream& s, const Address& addr, Datatype* charType) const {
     StringManager* manager = glb->stringManager;
 
     // Retrieve UTF8 version of string
@@ -28807,9 +27093,7 @@ bool PrintC::printCharacterConstant(ostream& s, const Address& addr, Datatype* c
 /// \param op is the given CALL PcodeOp
 /// \param fc is the function prototype corresponding to the CALL
 /// \return the "this" Varnode slot or -1
-int4 PrintC::getHiddenThisSlot(const PcodeOp* op, FuncProto* fc)
-
-{
+int4 PrintC::getHiddenThisSlot(const PcodeOp* op, FuncProto* fc) {
     int4 numInput = op->numInput();
     if (isSet(hide_thisparam) && fc->hasThisPointer()) {
         for (int4 i = 1; i < numInput - 1; ++i) {
@@ -28826,9 +27110,7 @@ int4 PrintC::getHiddenThisSlot(const PcodeOp* op, FuncProto* fc)
     return -1;
 }
 
-void PrintC::resetDefaultsPrintC(void)
-
-{
+void PrintC::resetDefaultsPrintC(void) {
     option_convention = true;
     option_hide_exts = true;
     option_inplace_ops = false;
@@ -28851,9 +27133,7 @@ void PrintC::resetDefaultsPrintC(void)
 /// \param tag is the type of token to associate with the character
 /// \param vn is the Varnode holding the value
 /// \param op is the PcodeOp using the value
-void PrintC::pushCharConstant(uintb val, const Datatype* ct, tagtype tag, const Varnode* vn, const PcodeOp* op)
-
-{
+void PrintC::pushCharConstant(uintb val, const Datatype* ct, tagtype tag, const Varnode* vn, const PcodeOp* op) {
     uint4 displayFormat = 0;
     bool isSigned = (ct->getMetatype() == TYPE_INT);
     if ((vn != (const Varnode*)0) && (!vn->isAnnotation())) {
@@ -28939,9 +27219,7 @@ void PrintC::pushEnumConstant(uintb val, const TypeEnum* ct, tagtype tag, const 
 /// \param vn is the Varnode holding the value (may be null)
 /// \param op is the PcodeOp using the value (may be null)
 /// \return \b true if a quoted string was pushed to the RPN stack
-bool PrintC::pushPtrCharConstant(uintb val, const TypePointer* ct, const Varnode* vn, const PcodeOp* op)
-
-{
+bool PrintC::pushPtrCharConstant(uintb val, const TypePointer* ct, const Varnode* vn, const PcodeOp* op) {
     if (val == 0)
         return false;
     AddrSpace* spc = glb->getDefaultDataSpace();
@@ -29056,9 +27334,7 @@ void PrintC::pushConstant(uintb val, const Datatype* ct, tagtype tag, const Varn
     popMod();
 }
 
-bool PrintC::pushEquate(uintb val, int4 sz, const EquateSymbol* sym, const Varnode* vn, const PcodeOp* op)
-
-{
+bool PrintC::pushEquate(uintb val, int4 sz, const EquateSymbol* sym, const Varnode* vn, const PcodeOp* op) {
     uintb mask = calc_mask(sz);
     uintb baseval = sym->getValue();
     uintb modval = baseval & mask;
@@ -29099,9 +27375,7 @@ bool PrintC::pushEquate(uintb val, int4 sz, const EquateSymbol* sym, const Varno
     return false;
 }
 
-void PrintC::pushAnnotation(const Varnode* vn, const PcodeOp* op)
-
-{
+void PrintC::pushAnnotation(const Varnode* vn, const PcodeOp* op) {
     const Scope* symScope = op->getParent()->getFuncdata()->getScopeLocal();
     int4 size = 0;
     if (op->code() == CPUI_CALLOTHER) {
@@ -29142,9 +27416,7 @@ void PrintC::pushAnnotation(const Varnode* vn, const PcodeOp* op)
     }
 }
 
-void PrintC::pushSymbol(const Symbol* sym, const Varnode* vn, const PcodeOp* op)
-
-{
+void PrintC::pushSymbol(const Symbol* sym, const Varnode* vn, const PcodeOp* op) {
     EmitMarkup::syntax_highlight tokenColor;
     if (sym->isVolatile())
         tokenColor = EmitMarkup::special_color;
@@ -29310,9 +27582,7 @@ void PrintC::pushMismatchSymbol(const Symbol* sym, int4 off, int4 sz, const Varn
         pushUnnamedLocation(vn->getAddr(), vn, op);
 }
 
-void PrintC::pushImpliedField(const Varnode* vn, const PcodeOp* op)
-
-{
+void PrintC::pushImpliedField(const Varnode* vn, const PcodeOp* op) {
     bool proceed = false;
     Datatype* parent = vn->getHigh()->getType();
     const TypeField* field;
@@ -29344,9 +27614,7 @@ void PrintC::pushImpliedField(const Varnode* vn, const PcodeOp* op)
 
 /// Print all the components making up the data-type, using the \b struct keyword
 /// \param ct is the structure data-type
-void PrintC::emitStructDefinition(const TypeStruct* ct)
-
-{
+void PrintC::emitStructDefinition(const TypeStruct* ct) {
     vector<TypeField>::const_iterator iter;
 
     if (ct->getName().size() == 0) {
@@ -29377,9 +27645,7 @@ void PrintC::emitStructDefinition(const TypeStruct* ct)
 
 /// Print all the named values making up the data-type, using the \b enum keyword
 /// \param ct is the enumerated data-type
-void PrintC::emitEnumDefinition(const TypeEnum* ct)
-
-{
+void PrintC::emitEnumDefinition(const TypeEnum* ct) {
     map<uintb, string>::const_iterator iter;
 
     if (ct->getName().size() == 0) {
@@ -29443,9 +27709,7 @@ void PrintC::emitPrototypeOutput(const FuncProto* proto, const Funcdata* fd) {
 /// This emits the individual type declarations of the input parameters to the function as a
 /// comma separated list.
 /// \param proto is the given prototype of the function
-void PrintC::emitPrototypeInputs(const FuncProto* proto)
-
-{
+void PrintC::emitPrototypeInputs(const FuncProto* proto) {
     int4 sz = proto->numParams();
 
     if (sz == 0)
@@ -29481,9 +27745,7 @@ void PrintC::emitPrototypeInputs(const FuncProto* proto)
 /// A formal variable declaration is emitted for every symbol in the given
 /// function scope. I.e. all local variables are declared.
 /// \param fd is the function being emitted
-void PrintC::emitLocalVarDecls(const Funcdata* fd)
-
-{
+void PrintC::emitLocalVarDecls(const Funcdata* fd) {
     bool notempty = false;
 
     if (emitScopeVarDecls(fd->getScopeLocal(), Symbol::no_category))
@@ -29506,9 +27768,7 @@ void PrintC::emitLocalVarDecls(const Funcdata* fd)
 /// on the right-hand and left-hand sides are recursively emitted. Depending on the current
 /// printing properties, the statement is usually terminated with ';' character.
 /// \param inst is the given root PcodeOp of the statement
-void PrintC::emitStatement(const PcodeOp* inst)
-
-{
+void PrintC::emitStatement(const PcodeOp* inst) {
     int4 id = emit->beginStatement(inst);
     emitExpression(inst);
     emit->endStatement(id);
@@ -29524,9 +27784,7 @@ void PrintC::emitStatement(const PcodeOp* inst)
 /// \param bl is the source block
 /// \param exp_bl is the destination block (which may provide a label)
 /// \param type is the given type of the branch
-void PrintC::emitGotoStatement(const FlowBlock* bl, const FlowBlock* exp_bl, uint4 type)
-
-{
+void PrintC::emitGotoStatement(const FlowBlock* bl, const FlowBlock* exp_bl, uint4 type) {
     int4 id = emit->beginStatement(bl->lastOp());
     switch (type) {
         case FlowBlock::f_break_goto:
@@ -29545,16 +27803,12 @@ void PrintC::emitGotoStatement(const FlowBlock* bl, const FlowBlock* exp_bl, uin
     emit->endStatement(id);
 }
 
-void PrintC::resetDefaults(void)
-
-{
+void PrintC::resetDefaults(void) {
     PrintLanguage::resetDefaults();
     resetDefaultsPrintC();
 }
 
-void PrintC::initializeFromArchitecture(void)
-
-{
+void PrintC::initializeFromArchitecture(void) {
     castStrategy->setTypeFactory(glb->types);
     if (glb->types->getSizeOfLong() == glb->types->getSizeOfInt()) // If long and int sizes are the same
         sizeSuffix = "LL";                                         // Use "long long" suffix to indicate large integer
@@ -29562,17 +27816,13 @@ void PrintC::initializeFromArchitecture(void)
         sizeSuffix = "L"; // Otherwise just use long suffix
 }
 
-void PrintC::adjustTypeOperators(void)
-
-{
+void PrintC::adjustTypeOperators(void) {
     scope.print1 = "::";
     shift_right.print1 = ">>";
     TypeOp::selectJavaOperators(glb->inst, false);
 }
 
-void PrintC::setCommentStyle(const string& nm)
-
-{
+void PrintC::setCommentStyle(const string& nm) {
     if ((nm == "c") || ((nm.size() >= 2) && (nm[0] == '/') && (nm[1] == '*')))
         setCStyleComments();
     else if ((nm == "cplusplus") || ((nm.size() >= 2) && (nm[0] == '/') && (nm[1] == '/')))
@@ -29587,9 +27837,7 @@ void PrintC::setCommentStyle(const string& nm)
 /// definition is emitted so that name associated with data-type object
 /// will be associated with the definition (in anything that parses it)
 /// \param ct is the given data-type
-void PrintC::emitTypeDefinition(const Datatype* ct)
-
-{
+void PrintC::emitTypeDefinition(const Datatype* ct) {
 #ifdef CPUI_DEBUG
     if (!isStackEmpty()) {
         clear();
@@ -29606,9 +27854,7 @@ void PrintC::emitTypeDefinition(const Datatype* ct)
     }
 }
 
-bool PrintC::checkPrintNegation(const Varnode* vn)
-
-{
+bool PrintC::checkPrintNegation(const Varnode* vn) {
     if (!vn->isImplied())
         return false;
     if (!vn->isWritten())
@@ -29621,9 +27867,7 @@ bool PrintC::checkPrintNegation(const Varnode* vn)
     return true;
 }
 
-void PrintC::docTypeDefinitions(const TypeFactory* typegrp)
-
-{
+void PrintC::docTypeDefinitions(const TypeFactory* typegrp) {
     vector<Datatype*> deporder;
     vector<Datatype*>::iterator iter;
 
@@ -29639,9 +27883,7 @@ void PrintC::docTypeDefinitions(const TypeFactory* typegrp)
 /// are references to  the same variable. If so, emit the expression using the \e in-place token.
 /// \param op is the given PcodeOp
 /// \return \b true if the expression was emitted (as in-place), or \b false if not emitted at all
-bool PrintC::emitInplaceOp(const PcodeOp* op)
-
-{
+bool PrintC::emitInplaceOp(const PcodeOp* op) {
     OpToken* tok;
     switch (op->code()) {
         case CPUI_INT_MULT:
@@ -29690,9 +27932,7 @@ bool PrintC::emitInplaceOp(const PcodeOp* op)
     return true;
 }
 
-void PrintC::emitExpression(const PcodeOp* op)
-
-{
+void PrintC::emitExpression(const PcodeOp* op) {
     if (op->doesSpecialPrinting()) {
         if (op->isCall()) {
             emitConstructor(op);
@@ -29727,9 +27967,7 @@ void PrintC::emitExpression(const PcodeOp* op)
     recurse();
 }
 
-void PrintC::emitConstructor(const PcodeOp* op)
-
-{
+void PrintC::emitConstructor(const PcodeOp* op) {
     // Printing of constructor syntax
     const PcodeOp* newop = op->getIn(1)->getDef();
     const Varnode* outvn = newop->getOut();
@@ -29739,9 +27977,7 @@ void PrintC::emitConstructor(const PcodeOp* op)
     recurse();
 }
 
-void PrintC::emitBitFieldStore(const PcodeOp* op)
-
-{
+void PrintC::emitBitFieldStore(const PcodeOp* op) {
     InsertStoreExpression expr(op);
     if (!expr.isValid()) {
         op->getOpcode()->push(this, op, (PcodeOp*)0);
@@ -29765,9 +28001,7 @@ void PrintC::emitBitFieldStore(const PcodeOp* op)
     recurse();
 }
 
-void PrintC::emitBitFieldExpression(const PcodeOp* op)
-
-{
+void PrintC::emitBitFieldExpression(const PcodeOp* op) {
     InsertExpression expr(op);
     if (!expr.isValid()) {
         opFunc(op); // If no other way to print it, print as functional operator
@@ -29782,9 +28016,7 @@ void PrintC::emitBitFieldExpression(const PcodeOp* op)
     recurse();
 }
 
-void PrintC::emitVarDecl(const Symbol* sym)
-
-{
+void PrintC::emitVarDecl(const Symbol* sym) {
     int4 id = emit->beginVarDecl(sym);
 
     pushTypeStart(sym->getType(), false);
@@ -29795,17 +28027,13 @@ void PrintC::emitVarDecl(const Symbol* sym)
     emit->endVarDecl(id);
 }
 
-void PrintC::emitVarDeclStatement(const Symbol* sym)
-
-{
+void PrintC::emitVarDeclStatement(const Symbol* sym) {
     emit->tagLine();
     emitVarDecl(sym);
     emit->print(SEMICOLON);
 }
 
-bool PrintC::emitScopeVarDecls(const Scope* symScope, int4 cat)
-
-{
+bool PrintC::emitScopeVarDecls(const Scope* symScope, int4 cat) {
     bool notempty = false;
 
     if (cat >= 0) { // If a category is specified
@@ -29897,9 +28125,7 @@ void PrintC::emitFunctionDeclaration(const Funcdata* fd) {
 /// For the given scope and all of its children that are not \e function scopes,
 /// emit a variable declaration for each symbol.
 /// \param symScope is the given scope
-void PrintC::emitGlobalVarDeclsRecursive(Scope* symScope)
-
-{
+void PrintC::emitGlobalVarDeclsRecursive(Scope* symScope) {
     if (!symScope->isGlobal())
         return;
     emitScopeVarDecls(symScope, Symbol::no_category);
@@ -29911,9 +28137,7 @@ void PrintC::emitGlobalVarDeclsRecursive(Scope* symScope)
     }
 }
 
-void PrintC::docAllGlobals(void)
-
-{
+void PrintC::docAllGlobals(void) {
     int4 id = emit->beginDocument();
     emitGlobalVarDeclsRecursive(glb->symboltab->getGlobalScope());
     emit->tagLine();
@@ -29921,9 +28145,7 @@ void PrintC::docAllGlobals(void)
     emit->flush();
 }
 
-void PrintC::docSingleGlobal(const Symbol* sym)
-
-{
+void PrintC::docSingleGlobal(const Symbol* sym) {
     int4 id = emit->beginDocument();
     emitVarDeclStatement(sym);
     emit->tagLine(); // Extra line
@@ -29931,9 +28153,7 @@ void PrintC::docSingleGlobal(const Symbol* sym)
     emit->flush();
 }
 
-void PrintC::docFunction(const Funcdata* fd)
-
-{
+void PrintC::docFunction(const Funcdata* fd) {
     uint4 modsave = mods;
     if (!fd->isProcStarted())
         throw RecovError("Function not decompiled");
@@ -29968,9 +28188,7 @@ void PrintC::docFunction(const Funcdata* fd)
     }
 }
 
-void PrintC::emitBlockBasic(const BlockBasic* bb)
-
-{
+void PrintC::emitBlockBasic(const BlockBasic* bb) {
     const PcodeOp* inst;
     bool separator;
 
@@ -30035,9 +28253,7 @@ void PrintC::emitBlockBasic(const BlockBasic* bb)
     }
 }
 
-void PrintC::emitBlockGraph(const BlockGraph* bl)
-
-{
+void PrintC::emitBlockGraph(const BlockGraph* bl) {
     const vector<FlowBlock*>& list(bl->getList());
     vector<FlowBlock*>::const_iterator iter;
 
@@ -30048,16 +28264,12 @@ void PrintC::emitBlockGraph(const BlockGraph* bl)
     }
 }
 
-void PrintC::emitBlockCopy(const BlockCopy* bl)
-
-{
+void PrintC::emitBlockCopy(const BlockCopy* bl) {
     emitAnyLabelStatement(bl);
     bl->subBlock(0)->emit(this);
 }
 
-void PrintC::emitBlockGoto(const BlockGoto* bl)
-
-{
+void PrintC::emitBlockGoto(const BlockGoto* bl) {
     pushMod();
     setMod(no_branch);
     bl->getBlock(0)->emit(this);
@@ -30070,9 +28282,7 @@ void PrintC::emitBlockGoto(const BlockGoto* bl)
     }
 }
 
-void PrintC::emitBlockLs(const BlockList* bl)
-
-{
+void PrintC::emitBlockLs(const BlockList* bl) {
     int4 i;
     FlowBlock* subbl;
 
@@ -30124,9 +28334,7 @@ void PrintC::emitBlockLs(const BlockList* bl)
     emit->endBlock(id3);
 }
 
-void PrintC::emitBlockCondition(const BlockCondition* bl)
-
-{
+void PrintC::emitBlockCondition(const BlockCondition* bl) {
     // FIXME: get rid of parens and properly emit && and ||
     if (isSet(no_branch)) {
         int4 id = emit->beginBlock(bl->getBlock(0));
@@ -30160,15 +28368,11 @@ void PrintC::emitBlockCondition(const BlockCondition* bl)
     }
 }
 
-void PendingBrace::callback(Emit* emit)
-
-{
+void PendingBrace::callback(Emit* emit) {
     indentId = emit->openBraceIndent(PrintC::OPEN_CURLY, style);
 }
 
-void PrintC::emitBlockIf(const BlockIf* bl)
-
-{
+void PrintC::emitBlockIf(const BlockIf* bl) {
     const PcodeOp* op;
     PendingBrace pendingBrace(option_brace_ifelse);
 
@@ -30252,9 +28456,7 @@ void PrintC::emitBlockIf(const BlockIf* bl)
 ///   - Iterate statement
 ///
 /// Then print the body of the loop
-void PrintC::emitForLoop(const BlockWhileDo* bl)
-
-{
+void PrintC::emitForLoop(const BlockWhileDo* bl) {
     const PcodeOp* op;
     int4 indent;
 
@@ -30296,9 +28498,7 @@ void PrintC::emitForLoop(const BlockWhileDo* bl)
     popMod();
 }
 
-void PrintC::emitBlockWhileDo(const BlockWhileDo* bl)
-
-{
+void PrintC::emitBlockWhileDo(const BlockWhileDo* bl) {
     const PcodeOp* op;
     int4 indent;
 
@@ -30362,9 +28562,7 @@ void PrintC::emitBlockWhileDo(const BlockWhileDo* bl)
     popMod();
 }
 
-void PrintC::emitBlockDoWhile(const BlockDoWhile* bl)
-
-{
+void PrintC::emitBlockDoWhile(const BlockDoWhile* bl) {
     const PcodeOp* op;
 
     // dowhile block NEVER prints final branch
@@ -30391,9 +28589,7 @@ void PrintC::emitBlockDoWhile(const BlockDoWhile* bl)
     popMod();
 }
 
-void PrintC::emitBlockInfLoop(const BlockInfLoop* bl)
-
-{
+void PrintC::emitBlockInfLoop(const BlockInfLoop* bl) {
     const PcodeOp* op;
 
     pushMod();
@@ -30422,9 +28618,7 @@ void PrintC::emitBlockInfLoop(const BlockInfLoop* bl)
 /// Otherwise, construct a generic label based on the entry address
 /// of the block.  Emit the label as a single token.
 /// \param bl is the given block
-void PrintC::emitLabel(const FlowBlock* bl)
-
-{
+void PrintC::emitLabel(const FlowBlock* bl) {
     bl = bl->getFrontLeaf();
     if (bl == (FlowBlock*)0)
         return;
@@ -30457,9 +28651,7 @@ void PrintC::emitLabel(const FlowBlock* bl)
 /// If the basic block is the destination of a \b goto statement, emit a
 /// label for the block followed by the ':' terminator.
 /// \param bl is the given control-flow block
-void PrintC::emitLabelStatement(const FlowBlock* bl)
-
-{
+void PrintC::emitLabelStatement(const FlowBlock* bl) {
     if (isSet(only_branch))
         return;
 
@@ -30481,9 +28673,7 @@ void PrintC::emitLabelStatement(const FlowBlock* bl)
 /// The block does not have to be a basic block.  This routine finds the entry basic
 /// block and prints any necessary labels for that.
 /// \param bl is the given control-flow block
-void PrintC::emitAnyLabelStatement(const FlowBlock* bl)
-
-{
+void PrintC::emitAnyLabelStatement(const FlowBlock* bl) {
     if (bl->isLabelBumpUp())
         return; // Label printed by someone else
     bl = bl->getFrontLeaf();
@@ -30495,9 +28685,7 @@ void PrintC::emitAnyLabelStatement(const FlowBlock* bl)
 /// Collect any comment lines the sorter has associated with a statement
 /// rooted at a given PcodeOp and emit them using appropriate delimiters
 /// \param inst is the given PcodeOp
-void PrintC::emitCommentGroup(const PcodeOp* inst)
-
-{
+void PrintC::emitCommentGroup(const PcodeOp* inst) {
     commsorter.setupOpList(inst);
     while (commsorter.hasNext()) {
         Comment* comm = commsorter.getNext();
@@ -30513,9 +28701,7 @@ void PrintC::emitCommentGroup(const PcodeOp* inst)
 /// the specified subtree.  Used where statements from multiple basic blocks are printed on
 /// one line and a normal comment would get printed in the middle of this line.
 /// \param bl is the root of the control-flow subtree
-void PrintC::emitCommentBlockTree(const FlowBlock* bl)
-
-{
+void PrintC::emitCommentBlockTree(const FlowBlock* bl) {
     if (bl == (const FlowBlock*)0)
         return;
     FlowBlock::block_type btype = bl->getType();
@@ -30540,9 +28726,7 @@ void PrintC::emitCommentBlockTree(const FlowBlock* bl)
 /// Collect all comment lines marked as \e header for the function and
 /// emit them with the appropriate delimiters.
 /// \param fd is the given function
-void PrintC::emitCommentFuncHeader(const Funcdata* fd)
-
-{
+void PrintC::emitCommentFuncHeader(const Funcdata* fd) {
     bool extralinebreak = false;
     commsorter.setupHeader(CommentSorter::header_basic);
     while (commsorter.hasNext()) {

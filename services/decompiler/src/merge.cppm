@@ -24,9 +24,7 @@ namespace ghidra {
 /// This instance assumes the identity of the given Varnode and the defining index is
 /// cached to facilitate quick sorting.
 /// \param v is the given Varnode
-void BlockVarnode::set(Varnode* v)
-
-{
+void BlockVarnode::set(Varnode* v) {
     vn = v;
     const PcodeOp* op = vn->getDef();
 
@@ -43,9 +41,7 @@ void BlockVarnode::set(Varnode* v)
 /// \param blocknum is the index of the BlockBasic to search for
 /// \param list is the sorted list of BlockVarnodes
 /// \return the index of the BlockVarnode within the list or -1 if no Varnode in the block is found
-int4 BlockVarnode::findFront(int4 blocknum, const vector<BlockVarnode>& list)
-
-{
+int4 BlockVarnode::findFront(int4 blocknum, const vector<BlockVarnode>& list) {
     int4 min = 0;
     int4 max = list.size() - 1;
     while (min < max) {
@@ -63,9 +59,7 @@ int4 BlockVarnode::findFront(int4 blocknum, const vector<BlockVarnode>& list)
     return min;
 }
 
-void StackAffectingOps::populate(void)
-
-{
+void StackAffectingOps::populate(void) {
     for (int4 i = 0; i < data.numCalls(); ++i) {
         PcodeOp* op = data.getCallSpecs(i)->getOp();
         addOp(op);
@@ -78,9 +72,7 @@ void StackAffectingOps::populate(void)
     finalize();
 }
 
-bool StackAffectingOps::affectsTest(PcodeOp* op, Varnode* vn) const
-
-{
+bool StackAffectingOps::affectsTest(PcodeOp* op, Varnode* vn) const {
     if (op->code() == CPUI_STORE) {
         const LoadGuard* loadGuard = data.getStoreGuard(op);
         if (loadGuard == (const LoadGuard*)0)
@@ -102,9 +94,7 @@ bool StackAffectingOps::affectsTest(PcodeOp* op, Varnode* vn) const
 /// \param high_out is the first HighVariable to test
 /// \param high_in is the second HighVariable to test
 /// \return \b true if tests pass and the HighVariables are not forbidden to merge
-bool Merge::mergeTestRequired(HighVariable* high_out, HighVariable* high_in)
-
-{
+bool Merge::mergeTestRequired(HighVariable* high_out, HighVariable* high_in) {
     if (high_in == high_out)
         return true; // Already merged
 
@@ -186,9 +176,7 @@ bool Merge::mergeTestRequired(HighVariable* high_out, HighVariable* high_in)
 /// \param high_out is the \e output HighVariable to test
 /// \param high_in is the \e input HighVariable to test
 /// \return \b true if tests pass and the HighVariables are not forbidden to merge
-bool Merge::mergeTestAdjacent(HighVariable* high_out, HighVariable* high_in)
-
-{
+bool Merge::mergeTestAdjacent(HighVariable* high_out, HighVariable* high_in) {
     if (!mergeTestRequired(high_out, high_in))
         return false;
 
@@ -234,9 +222,7 @@ bool Merge::mergeTestAdjacent(HighVariable* high_out, HighVariable* high_in)
 /// \param high_out is the first HighVariable to test
 /// \param high_in is the second HighVariable to test
 /// \return \b true if tests pass and the HighVariables are not forbidden to merge
-bool Merge::mergeTestSpeculative(HighVariable* high_out, HighVariable* high_in)
-
-{
+bool Merge::mergeTestSpeculative(HighVariable* high_out, HighVariable* high_in) {
     if (!mergeTestAdjacent(high_out, high_in))
         return false;
 
@@ -262,9 +248,7 @@ bool Merge::mergeTestSpeculative(HighVariable* high_out, HighVariable* high_in)
 ///
 /// If it cannot be merged, throw an exception.
 /// \param vn is the given Varnode
-void Merge::mergeTestMust(Varnode* vn)
-
-{
+void Merge::mergeTestMust(Varnode* vn) {
     if (vn->hasCover() && !vn->isImplied())
         return;
     throw LowlevelError("Cannot force merge of range");
@@ -276,9 +260,7 @@ void Merge::mergeTestMust(Varnode* vn)
 /// Varnode.
 /// \param vn is the Varnode to test
 /// \return \b true if the Varnode is not forbidden from ever merging
-bool Merge::mergeTestBasic(Varnode* vn)
-
-{
+bool Merge::mergeTestBasic(Varnode* vn) {
     if (vn == (Varnode*)0)
         return false;
     if (!vn->hasCover())
@@ -298,9 +280,7 @@ bool Merge::mergeTestBasic(Varnode* vn)
 /// Then proceeding in order, an attempt is made to merge each variable with the first.
 /// The attempt fails if the \e speculative test doesn't pass or if there are Cover
 /// intersections, in which case that particular merge is skipped.
-void Merge::mergeLinear(vector<HighVariable*>& highvec)
-
-{
+void Merge::mergeLinear(vector<HighVariable*>& highvec) {
     vector<HighVariable*> highstack;
     vector<HighVariable*>::iterator initer, outiter;
     HighVariable* high;
@@ -329,9 +309,7 @@ void Merge::mergeLinear(vector<HighVariable*>& highvec)
 /// with merging cause an exception to be thrown.
 /// \param startiter is the beginning of the range of Varnodes with the same storage address
 /// \param enditer is the end of the range
-void Merge::mergeRangeMust(VarnodeLocSet::const_iterator startiter, VarnodeLocSet::const_iterator enditer)
-
-{
+void Merge::mergeRangeMust(VarnodeLocSet::const_iterator startiter, VarnodeLocSet::const_iterator enditer) {
     HighVariable* high;
     Varnode* vn;
 
@@ -355,9 +333,7 @@ void Merge::mergeRangeMust(VarnodeLocSet::const_iterator startiter, VarnodeLocSe
 /// introduce Cover intersections, the merge is skipped.  This is generally used to try to
 /// merge the input and output of COPY ops if possible.
 /// \param opc is the op-code type to merge
-void Merge::mergeOpcode(OpCode opc)
-
-{
+void Merge::mergeOpcode(OpCode opc) {
     BlockBasic* bl;
     list<PcodeOp*>::iterator iter;
     PcodeOp* op;
@@ -391,9 +367,7 @@ void Merge::mergeOpcode(OpCode opc)
 /// a group. If a particular merge causes Cover intersection, it is skipped.
 /// \param startiter is the start of the given range of Varnodes
 /// \param enditer is the end of the given range
-void Merge::mergeByDatatype(VarnodeLocSet::const_iterator startiter, VarnodeLocSet::const_iterator enditer)
-
-{
+void Merge::mergeByDatatype(VarnodeLocSet::const_iterator startiter, VarnodeLocSet::const_iterator enditer) {
     vector<HighVariable*> highvec;
     list<HighVariable*> highlist;
 
@@ -445,9 +419,7 @@ void Merge::mergeByDatatype(VarnodeLocSet::const_iterator startiter, VarnodeLocS
 /// \param addr is the address associated with the new COPY
 /// \param trimOp is an exemplar PcodeOp whose read is being trimmed
 /// \return the newly allocated COPY
-PcodeOp* Merge::allocateCopyTrim(Varnode* inVn, const Address& addr, PcodeOp* trimOp)
-
-{
+PcodeOp* Merge::allocateCopyTrim(Varnode* inVn, const Address& addr, PcodeOp* trimOp) {
     PcodeOp* copyOp = data.newOp(1, addr);
     data.opSetOpcode(copyOp, CPUI_COPY);
     Datatype* ct = inVn->getType();
@@ -476,9 +448,7 @@ PcodeOp* Merge::allocateCopyTrim(Varnode* inVn, const Address& addr, PcodeOp* tr
 /// p-code ops with the temporary.
 /// \param vn is the given Varnode
 /// \param markedop is the specific set of PcodeOps reading the Varnode
-void Merge::snipReads(Varnode* vn, list<PcodeOp*>& markedop)
-
-{
+void Merge::snipReads(Varnode* vn, list<PcodeOp*>& markedop) {
     if (markedop.empty())
         return;
 
@@ -522,9 +492,7 @@ void Merge::snipReads(Varnode* vn, list<PcodeOp*>& markedop)
 /// intersection and \e snip the read by inserting additional COPY ops.
 /// \param vn is the given Varnode
 /// \param blocksort is the list of other Varnodes sorted by their defining basic block
-void Merge::eliminateIntersect(Varnode* vn, const vector<BlockVarnode>& blocksort)
-
-{
+void Merge::eliminateIntersect(Varnode* vn, const vector<BlockVarnode>& blocksort) {
     list<PcodeOp*> markedop;
     list<PcodeOp*>::const_iterator oiter;
     map<int4, CoverBlock>::const_iterator iter, enditer;
@@ -622,9 +590,7 @@ void Merge::eliminateIntersect(Varnode* vn, const vector<BlockVarnode>& blocksor
 /// the Varnodes into two or more flows, which involves inserting new COPY ops and temporaries.
 /// \param startiter is the beginning of the range of Varnodes with the same storage address
 /// \param enditer is the end of the range
-void Merge::unifyAddress(VarnodeLocSet::const_iterator startiter, VarnodeLocSet::const_iterator enditer)
-
-{
+void Merge::unifyAddress(VarnodeLocSet::const_iterator startiter, VarnodeLocSet::const_iterator enditer) {
     VarnodeLocSet::const_iterator iter;
     Varnode* vn;
     vector<Varnode*> isectlist;
@@ -651,9 +617,7 @@ void Merge::unifyAddress(VarnodeLocSet::const_iterator startiter, VarnodeLocSet:
 /// them into a single HighVariable. The merges are \e forced, so any Cover intersections must
 /// be resolved by altering data-flow, which involves inserting additional COPY ops and
 /// \e unique Varnodes.
-void Merge::mergeAddrTied(void)
-
-{
+void Merge::mergeAddrTied(void) {
     VarnodeLocSet::const_iterator startiter;
     vector<VarnodeLocSet::const_iterator> bounds;
     for (startiter = data.beginLoc(); startiter != data.endLoc();) {
@@ -698,9 +662,7 @@ void Merge::mergeAddrTied(void)
 /// intersect. The original PcodeOp output is \e moved so that it becomes the output of a new
 /// COPY, disassociating the original output Varnode from the inputs.
 /// \param op is the given PcodeOp
-void Merge::trimOpOutput(PcodeOp* op)
-
-{
+void Merge::trimOpOutput(PcodeOp* op) {
     PcodeOp* copyop;
     Varnode *uniq, *vn;
     PcodeOp* afterop;
@@ -734,9 +696,7 @@ void Merge::trimOpOutput(PcodeOp* op)
 /// other original inputs and output.
 /// \param op is the given PcodeOp
 /// \param slot is the specified slot of the input Varnode to be trimmed
-void Merge::trimOpInput(PcodeOp* op, int4 slot)
-
-{
+void Merge::trimOpInput(PcodeOp* op, int4 slot) {
     PcodeOp* copyop;
     Varnode* vn;
     Address pc;
@@ -760,9 +720,7 @@ void Merge::trimOpInput(PcodeOp* op, int4 slot)
 /// Data-flow for specific input and output Varnodes are \e snipped until everything
 /// can be merged.
 /// \param op is the given PcodeOp
-void Merge::mergeOp(PcodeOp* op)
-
-{
+void Merge::mergeOp(PcodeOp* op) {
     vector<HighVariable*> testlist;
     HighVariable* high_out;
     int4 i, nexttrim, max;
@@ -827,9 +785,7 @@ void Merge::mergeOp(PcodeOp* op)
 /// \param high is the specific HighVariable through which to search for input instances
 /// \param oplist will hold the PcodeOpNodes being passed back
 /// \param op is the given PcodeOp
-void Merge::collectInputs(HighVariable* high, vector<PcodeOpNode>& oplist, PcodeOp* op)
-
-{
+void Merge::collectInputs(HighVariable* high, vector<PcodeOpNode>& oplist, PcodeOp* op) {
     VariableGroup* group = (VariableGroup*)0;
     if (high->piece != (VariablePiece*)0)
         group = high->piece->getGroup();
@@ -856,9 +812,7 @@ void Merge::collectInputs(HighVariable* high, vector<PcodeOpNode>& oplist, Pcode
 /// Varnode to a new temporary and then replacing the \e read with the temporary.
 /// \param indop is the given INDIRECT op
 /// \return \b true if specific instances are snipped
-bool Merge::snipOutputInterference(PcodeOp* indop)
-
-{
+bool Merge::snipOutputInterference(PcodeOp* indop) {
     PcodeOp* op =
         PcodeOp::getOpFromConst(indop->getIn(1)->getAddr()); // Indirect effect op
                                                              // Collect instances of output->high that are defined
@@ -892,9 +846,7 @@ bool Merge::snipOutputInterference(PcodeOp* indop)
 /// Merging INDIRECTs take a little care if their output is address forced because by convention
 /// the value must be present at the address BEFORE the indirect effect operation takes place.
 /// \param indop is the given INDIRECT
-void Merge::mergeIndirect(PcodeOp* indop)
-
-{
+void Merge::mergeIndirect(PcodeOp* indop) {
     Varnode* outvn = indop->getOut();
     if (!outvn->isAddrForce()) { // If the output is NOT address forced
         mergeOp(indop);          // We can merge in the same way as a MULTIEQUAL
@@ -935,9 +887,7 @@ void Merge::mergeIndirect(PcodeOp* indop)
 /// Run through all MULTIEQUAL and INDIRECT ops in the function. Force the merge of each
 /// input Varnode with the output Varnode, doing data-flow modification if necessary to
 /// resolve Cover intersections.
-void Merge::mergeMarker(void)
-
-{
+void Merge::mergeMarker(void) {
     PcodeOp* op;
     list<PcodeOp*>::const_iterator iter;
     for (iter = data.beginOpAlive(); iter != data.endOpAlive(); ++iter) {
@@ -955,9 +905,7 @@ void Merge::mergeMarker(void)
 ///
 /// Symbols that have more than one SymbolEntry may attach to more than one Varnode.
 /// These Varnodes need to be merged to properly represent a single variable.
-void Merge::mergeMultiEntry(void)
-
-{
+void Merge::mergeMultiEntry(void) {
     SymbolNameTree::const_iterator iter = data.getScopeLocal()->beginMultiEntry();
     SymbolNameTree::const_iterator enditer = data.getScopeLocal()->endMultiEntry();
     for (; iter != enditer; ++iter) {
@@ -1016,9 +964,7 @@ void Merge::mergeMultiEntry(void)
 
 /// \brief Run through CONCAT tree roots and group each tree
 ///
-void Merge::groupPartials(void)
-
-{
+void Merge::groupPartials(void) {
     for (int4 i = 0; i < protoPartial.size(); ++i) {
         PcodeOp* op = protoPartial[i];
         if (op->isDead())
@@ -1034,9 +980,7 @@ void Merge::groupPartials(void)
 /// If a single p-code op has an input and output HighVariable that share the same data-type,
 /// attempt to merge them. Each merge is speculative and is skipped if it would introduce Cover
 /// intersections.
-void Merge::mergeAdjacent(void)
-
-{
+void Merge::mergeAdjacent(void) {
     list<PcodeOp*>::const_iterator oiter;
     PcodeOp* op;
     int4 i;
@@ -1079,9 +1023,7 @@ void Merge::mergeAdjacent(void)
 /// Varnode which is \e not part of the same HighVariable.
 /// \param high is the given HighVariable
 /// \param singlelist will hold the resulting list of copied instances
-void Merge::findSingleCopy(HighVariable* high, vector<Varnode*>& singlelist)
-
-{
+void Merge::findSingleCopy(HighVariable* high, vector<Varnode*>& singlelist) {
     int4 i;
     Varnode* vn;
     PcodeOp* op;
@@ -1106,9 +1048,7 @@ void Merge::findSingleCopy(HighVariable* high, vector<Varnode*>& singlelist)
 /// \param op1 is the first PcodeOp being compared
 /// \param op2 is the second PcodeOp being compared
 /// \return \b true if the first PcodeOp should be ordered before the second
-bool Merge::compareCopyByInVarnode(PcodeOp* op1, PcodeOp* op2)
-
-{
+bool Merge::compareCopyByInVarnode(PcodeOp* op1, PcodeOp* op2) {
     Varnode* inVn1 = op1->getIn(0);
     Varnode* inVn2 = op2->getIn(0);
     if (inVn1 != inVn2) // First compare by Varnode inputs
@@ -1131,9 +1071,7 @@ bool Merge::compareCopyByInVarnode(PcodeOp* op1, PcodeOp* op2)
 /// same HighVariable.
 /// \param high is the given HighVariable to search near
 /// \return \b true if a change was made to data-flow
-bool Merge::hideShadows(HighVariable* high)
-
-{
+bool Merge::hideShadows(HighVariable* high) {
     vector<Varnode*> singlelist;
     Varnode *vn1, *vn2;
     int4 i, j;
@@ -1176,9 +1114,7 @@ bool Merge::hideShadows(HighVariable* high)
 /// \param domOp is the first COPY
 /// \param subOp is the second COPY
 /// \return \b true if the second COPY is redundant
-bool Merge::checkCopyPair(HighVariable* high, PcodeOp* domOp, PcodeOp* subOp)
-
-{
+bool Merge::checkCopyPair(HighVariable* high, PcodeOp* domOp, PcodeOp* subOp) {
     FlowBlock* domBlock = domOp->getParent();
     FlowBlock* subBlock = subOp->getParent();
     if (!domBlock->dominates(subBlock))
@@ -1217,9 +1153,7 @@ bool Merge::checkCopyPair(HighVariable* high, PcodeOp* domOp, PcodeOp* subOp)
 /// \param copy is the list of COPY ops into the HighVariable
 /// \param pos is the index of the first COPY from the specific input Varnode
 /// \param size is the number of COPYs (in sequence) from the same specific Varnode
-void Merge::buildDominantCopy(HighVariable* high, vector<PcodeOp*>& copy, int4 pos, int4 size)
-
-{
+void Merge::buildDominantCopy(HighVariable* high, vector<PcodeOp*>& copy, int4 pos, int4 size) {
     vector<FlowBlock*> blockSet;
     for (int4 i = 0; i < size; ++i)
         blockSet.push_back(copy[pos + i]->getParent());
@@ -1316,9 +1250,7 @@ void Merge::buildDominantCopy(HighVariable* high, vector<PcodeOp*>& copy, int4 p
 /// \param copy is the list of COPYs coming from the same source HighVariable
 /// \param pos is the starting index of a set of COPYs coming from the same Varnode
 /// \param size is the number of Varnodes in the set coming from the same Varnode
-void Merge::markRedundantCopies(HighVariable* high, vector<PcodeOp*>& copy, int4 pos, int4 size)
-
-{
+void Merge::markRedundantCopies(HighVariable* high, vector<PcodeOp*>& copy, int4 pos, int4 size) {
     for (int4 i = size - 1; i > 0; --i) {
         PcodeOp* subOp = copy[pos + i];
         if (subOp->isDead())
@@ -1340,9 +1272,7 @@ void Merge::markRedundantCopies(HighVariable* high, vector<PcodeOp*>& copy, int4
 ///
 /// \param vn is the Varnode to check for shadowing
 /// \return \b true if \b vn is shadowed by another Varnode in its high-level variable
-bool Merge::shadowedVarnode(const Varnode* vn)
-
-{
+bool Merge::shadowedVarnode(const Varnode* vn) {
     const Varnode* othervn;
     const HighVariable* high = vn->getHigh();
     int4 num, i;
@@ -1366,9 +1296,7 @@ bool Merge::shadowedVarnode(const Varnode* vn)
 /// \param high is the given HighVariable
 /// \param copyIns will hold the list of COPYs
 /// \param filterTemps is \b true if COPYs must have a temporary output
-void Merge::findAllIntoCopies(HighVariable* high, vector<PcodeOp*>& copyIns, bool filterTemps)
-
-{
+void Merge::findAllIntoCopies(HighVariable* high, vector<PcodeOp*>& copyIns, bool filterTemps) {
     for (int4 i = 0; i < high->numInstances(); ++i) {
         Varnode* vn = high->getInstance(i);
         if (!vn->isWritten())
@@ -1391,9 +1319,7 @@ void Merge::findAllIntoCopies(HighVariable* high, vector<PcodeOp*>& copyIns, boo
 /// Find groups of COPYs into the given HighVariable that come from a single source Varnode,
 /// then try to replace them with a COPY.
 /// \param high is the given HighVariable
-void Merge::processHighDominantCopy(HighVariable* high)
-
-{
+void Merge::processHighDominantCopy(HighVariable* high) {
     vector<PcodeOp*> copyIns;
 
     findAllIntoCopies(high, copyIns, true); // Get all COPYs into this with temporary output
@@ -1422,9 +1348,7 @@ void Merge::processHighDominantCopy(HighVariable* high)
 /// dominant control flow. The redundant COPY is not removed but is marked so that
 /// it doesn't print in the final source output.
 /// \param high is the given HighVariable
-void Merge::processHighRedundantCopy(HighVariable* high)
-
-{
+void Merge::processHighRedundantCopy(HighVariable* high) {
     vector<PcodeOp*> copyIns;
 
     findAllIntoCopies(high, copyIns, false);
@@ -1453,9 +1377,7 @@ void Merge::processHighRedundantCopy(HighVariable* high)
 /// This formally labels all the Varnodes in the tree as overlapping pieces of the same variable.
 /// The tree is reconstructed from the root Varnode.
 /// \param vn is the root Varnode
-void Merge::groupPartialRoot(Varnode* vn)
-
-{
+void Merge::groupPartialRoot(Varnode* vn) {
     HighVariable* high = vn->getHigh();
     if (high->numInstances() != 1)
         return;
@@ -1494,9 +1416,7 @@ void Merge::groupPartialRoot(Varnode* vn)
 /// to reduce their Cover ranges, and multiple COPYs from the same Varnode can be created this way.
 /// This method collects sets of COPYs generated in this way that have the same input Varnode
 /// and then tries to replace the COPYs with fewer or a single COPY.
-void Merge::processCopyTrims(void)
-
-{
+void Merge::processCopyTrims(void) {
     vector<HighVariable*> multiCopy;
 
     for (int4 i = 0; i < copyTrims.size(); ++i) {
@@ -1522,9 +1442,7 @@ void Merge::processCopyTrims(void)
 /// characterize those that are \e internal (copy data between storage locations representing
 /// the same variable) or \e redundant (perform the same copy as an earlier operation).
 /// These, as a result, are not printed in the final source code representation.
-void Merge::markInternalCopies(void)
-
-{
+void Merge::markInternalCopies(void) {
     vector<HighVariable*> multiCopy;
     list<PcodeOp*>::const_iterator iter;
     PcodeOp* op;
@@ -1637,9 +1555,7 @@ void Merge::markInternalCopies(void)
 /// The given Varnode must be the root of a tree of CPUI_PIECE operations as produced by
 /// PieceNode::gatherPieces.  These will be grouped together into a single variable.
 /// \param vn is the given root Varnode
-void Merge::registerProtoPartialRoot(Varnode* vn)
-
-{
+void Merge::registerProtoPartialRoot(Varnode* vn) {
     protoPartial.push_back(vn->getDef());
 }
 
@@ -1653,9 +1569,7 @@ void Merge::registerProtoPartialRoot(Varnode* vn)
 /// \param high2 is the second
 /// \param isspeculative is \b true if the desired merge is speculative
 /// \return \b true if the merge was successful
-bool Merge::merge(HighVariable* high1, HighVariable* high2, bool isspeculative)
-
-{
+bool Merge::merge(HighVariable* high1, HighVariable* high2, bool isspeculative) {
     if (high1 == high2)
         return true; // Already merged
     if (testCache.intersection(high1, high2))
@@ -1670,9 +1584,7 @@ bool Merge::merge(HighVariable* high1, HighVariable* high2, bool isspeculative)
 /// \brief Clear the any cached data from the last merge process
 ///
 /// Free up resources used by cached intersection tests etc.
-void Merge::clear(void)
-
-{
+void Merge::clear(void) {
     testCache.clear();
     copyTrims.clear();
     protoPartial.clear();
@@ -1685,9 +1597,7 @@ void Merge::clear(void)
 /// This assumes covers for the whole expression are ultimately marked because all its internal Varnodes
 /// are passed to this method.
 /// \param vn is the given Varnode being marked as \e implied
-void Merge::markImplied(Varnode* vn)
-
-{
+void Merge::markImplied(Varnode* vn) {
     vn->setImplied(); // Mark as implied
     PcodeOp* op = vn->getDef();
     for (int4 i = 0; i < op->numInput(); ++i) {
@@ -1707,9 +1617,7 @@ void Merge::markImplied(Varnode* vn)
 /// \param a is the given Varnode to inflate
 /// \param high is the HighVariable being propagated
 /// \return \b true if inflating the Varnode causes an intersection
-bool Merge::inflateTest(Varnode* a, HighVariable* high)
-
-{
+bool Merge::inflateTest(Varnode* a, HighVariable* high) {
     HighVariable* ahigh = a->getHigh();
 
     testCache.updateHigh(high);
@@ -1750,9 +1658,7 @@ bool Merge::inflateTest(Varnode* a, HighVariable* high)
 /// \param high is the given HighVariable
 /// \param tmplist is the list of HighVariables to test against
 /// \return \b true if there are no pairwise intersections.
-bool Merge::mergeTest(HighVariable* high, vector<HighVariable*>& tmplist)
-
-{
+bool Merge::mergeTest(HighVariable* high, vector<HighVariable*>& tmplist) {
     if (!high->hasCover())
         return false;
 
@@ -1770,9 +1676,7 @@ bool Merge::mergeTest(HighVariable* high, vector<HighVariable*>& tmplist)
 ///
 /// For each HighVariable make sure there are no internal intersections between
 /// its instance Varnodes (unless one is a COPY shadow of the other).
-void Merge::verifyHighCovers(void)
-
-{
+void Merge::verifyHighCovers(void) {
     VarnodeLocSet::const_iterator iter, enditer;
 
     enditer = data.endLoc();

@@ -101,9 +101,7 @@ BlockSwitch* BlockGraph::newBlockSwitch(const vector<FlowBlock*>& cs, bool hasEx
     return ret;
 }
 
-BlockSwitch::BlockSwitch(FlowBlock* ind)
-
-{
+BlockSwitch::BlockSwitch(FlowBlock* ind) {
     jump = ind->getJumptable();
 }
 
@@ -111,9 +109,7 @@ BlockSwitch::BlockSwitch(FlowBlock* ind)
 /// \param switchbl is the underlying switch statement block
 /// \param bl is the new block to make into a case
 /// \param gt gives the unstructured branch type if the switch edge to the new case was unstructured (zero otherwise)
-void BlockSwitch::addCase(FlowBlock* switchbl, FlowBlock* bl, uint4 gt)
-
-{
+void BlockSwitch::addCase(FlowBlock* switchbl, FlowBlock* bl, uint4 gt) {
     caseblocks.emplace_back();
     CaseOrder& curcase(caseblocks.back());
     const FlowBlock* basicbl = bl->getFrontLeaf()->subBlock(0);
@@ -140,9 +136,7 @@ void BlockSwitch::addCase(FlowBlock* switchbl, FlowBlock* bl, uint4 gt)
 /// FlowBlocks in the list are the \e case components.
 /// \param switchbl is the underlying basic block, with multiple outgoing edges, for the switch
 /// \param cs is the list of switch and case components
-void BlockSwitch::grabCaseBasic(FlowBlock* switchbl, const vector<FlowBlock*>& cs)
-
-{
+void BlockSwitch::grabCaseBasic(FlowBlock* switchbl, const vector<FlowBlock*>& cs) {
     vector<int4> casemap(switchbl->sizeOut(), -1); // Map from switchtarget's outindex to position in caseblocks
     caseblocks.clear();
     for (int4 i = 1; i < cs.size(); ++i) {
@@ -172,9 +166,7 @@ void BlockSwitch::grabCaseBasic(FlowBlock* switchbl, const vector<FlowBlock*>& c
     }
 }
 
-void BlockSwitch::finalizePrinting(Funcdata& data) const
-
-{
+void BlockSwitch::finalizePrinting(Funcdata& data) const {
     BlockGraph::finalizePrinting(data); // Make sure to still recurse
     // We need to order the cases based on the label
     // First populate the label and depth fields of the CaseOrder objects
@@ -213,16 +205,12 @@ void BlockSwitch::finalizePrinting(Funcdata& data) const
 
 /// Drill down to the variable associated with the BRANCHIND itself, and return its data-type
 /// \return the Datatype associated with the switch variable
-const Datatype* BlockSwitch::getSwitchType(void) const
-
-{
+const Datatype* BlockSwitch::getSwitchType(void) const {
     PcodeOp* op = jump->getIndirectOp();
     return op->getIn(0)->getHighTypeReadFacing(op);
 }
 
-void BlockSwitch::markUnstructured(void)
-
-{
+void BlockSwitch::markUnstructured(void) {
     BlockGraph::markUnstructured(); // Recurse
     for (int4 i = 0; i < caseblocks.size(); ++i) {
         if (caseblocks[i].gototype == f_goto_goto)
@@ -230,9 +218,7 @@ void BlockSwitch::markUnstructured(void)
     }
 }
 
-void BlockSwitch::scopeBreak(int4 curexit, int4 curloopexit)
-
-{
+void BlockSwitch::scopeBreak(int4 curexit, int4 curloopexit) {
     // New scope, current loop exit = curexit
     getBlock(0)->scopeBreak(-1, curexit); // Top block has multiple exits
     for (int4 i = 0; i < caseblocks.size(); ++i) {
@@ -248,16 +234,12 @@ void BlockSwitch::scopeBreak(int4 curexit, int4 curloopexit)
     }
 }
 
-void BlockSwitch::printHeader(ostream& s) const
-
-{
+void BlockSwitch::printHeader(ostream& s) const {
     s << "Switch block ";
     FlowBlock::printHeader(s);
 }
 
-FlowBlock* BlockSwitch::nextFlowAfter(const FlowBlock* bl) const
-
-{
+FlowBlock* BlockSwitch::nextFlowAfter(const FlowBlock* bl) const {
     if (getBlock(0) == bl)
         return (FlowBlock*)0; // Don't know what will execute
 
@@ -282,9 +264,7 @@ FlowBlock* BlockSwitch::nextFlowAfter(const FlowBlock* bl) const
     return getParent()->nextFlowAfter(this);
 }
 
-inline bool BlockSwitch::CaseOrder::compare(const CaseOrder& a, const CaseOrder& b)
-
-{
+inline bool BlockSwitch::CaseOrder::compare(const CaseOrder& a, const CaseOrder& b) {
     if (a.label != b.label)
         return (a.label < b.label);
     return (a.depth < b.depth);

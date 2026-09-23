@@ -2875,9 +2875,7 @@ public:
 
 /// The internal cover is marked as dirty. If \b this is a piece of a VariableGroup, it and all the other
 /// HighVariables it intersects with are marked as having a dirty extended cover.
-inline void HighVariable::coverDirty(void) const
-
-{
+inline void HighVariable::coverDirty(void) const {
     highflags |= coverdirty;
     if (piece != (VariablePiece*)0)
         piece->markExtendCoverDirty();
@@ -2885,18 +2883,14 @@ inline void HighVariable::coverDirty(void) const
 
 /// The cover could either by the internal one or the extended one if \b this is part of a Variable Group.
 /// \return \b true if the cover needs to be recomputed.
-inline bool HighVariable::isCoverDirty(void) const
-
-{
+inline bool HighVariable::isCoverDirty(void) const {
     return ((highflags & (coverdirty | extendcoverdirty)) != 0);
 }
 
 /// The returns the internal cover unless \b this is part of a VariableGroup, in which case the
 /// extended cover is returned.
 /// \return the cover associated with \b this variable
-inline const Cover& HighVariable::getCover(void) const
-
-{
+inline const Cover& HighVariable::getCover(void) const {
     if (piece == (VariablePiece*)0)
         return internalCover;
     return piece->getCover();
@@ -2905,9 +2899,7 @@ inline const Cover& HighVariable::getCover(void) const
 /// Test if the two HighVariables should be pieces of the same symbol.
 /// \param op2 is the other HighVariable to compare with \b this
 /// \return \b true if they share the same underlying VariableGroup
-inline bool HighVariable::isSameGroup(const HighVariable* op2) const
-
-{
+inline bool HighVariable::isSameGroup(const HighVariable* op2) const {
     if (piece == (VariablePiece*)0 || op2->piece == (VariablePiece*)0)
         return false;
     return piece->getGroup() == op2->piece->getGroup();
@@ -3309,9 +3301,7 @@ public:
 
 /// Force a specific display format for constant symbols
 /// \param val is the format:  force_hex, force_dec, force_oct, etc.
-inline void Symbol::setDisplayFormat(uint4 val)
-
-{
+inline void Symbol::setDisplayFormat(uint4 val) {
     dispflags &= 0xfffffff8;
     dispflags |= val;
 }
@@ -4111,9 +4101,7 @@ public:
 /// \param sc is the scope containing the new symbol
 /// \param nm is the local name of the symbol
 /// \param ct is the data-type of the symbol
-inline Symbol::Symbol(Scope* sc, const string& nm, Datatype* ct)
-
-{
+inline Symbol::Symbol(Scope* sc, const string& nm, Datatype* ct) {
     scope = sc;
     name = nm;
     displayName = nm;
@@ -4130,9 +4118,7 @@ inline Symbol::Symbol(Scope* sc, const string& nm, Datatype* ct)
 }
 
 /// \param sc is the scope containing the new symbol
-inline Symbol::Symbol(Scope* sc)
-
-{
+inline Symbol::Symbol(Scope* sc) {
     scope = sc;
     nameDedup = 0;
     type = (Datatype*)0;
@@ -4605,9 +4591,7 @@ struct PcodeOpNode {
 /// Compare PcodeOps (as pointers) first, then slot
 /// \param op2 is the other edge to compare with \b this
 /// \return true if \b this should come before the other PcodeOp
-inline bool PcodeOpNode::operator<(const PcodeOpNode& op2) const
-
-{
+inline bool PcodeOpNode::operator<(const PcodeOpNode& op2) const {
     if (op != op2.op)
         return (op->getSeqNum().getTime() < op2.op->getSeqNum().getTime());
     if (slot != op2.slot)
@@ -4619,9 +4603,7 @@ inline bool PcodeOpNode::operator<(const PcodeOpNode& op2) const
 /// \param a is the first Varnode to compare
 /// \param b is the second Varnode to compare
 /// \return true is \b a should come before \b b
-inline bool PcodeOpNode::compareByHigh(const PcodeOpNode& a, const PcodeOpNode& b)
-
-{
+inline bool PcodeOpNode::compareByHigh(const PcodeOpNode& a, const PcodeOpNode& b) {
     return a.op->getIn(a.slot)->getHigh() < b.op->getIn(b.slot)->getHigh();
 }
 
@@ -4877,9 +4859,7 @@ namespace ghidra {
 /// \param vn is the Varnode terminating the \e alternate path
 /// \param flags indicates traversals for both paths
 /// \return \b true if the alternate path is preferred
-bool TraverseNode::isAlternatePathValid(const Varnode* vn, uint4 flags)
-
-{
+bool TraverseNode::isAlternatePathValid(const Varnode* vn, uint4 flags) {
     if ((flags & (indirect | indirectalt)) == indirect)
         // If main path traversed an INDIRECT but the alternate did not
         return true; // Main path traversed INDIRECT, alternate did not
@@ -4910,9 +4890,7 @@ bool TraverseNode::isAlternatePathValid(const Varnode* vn, uint4 flags)
 /// \param bin1op is the first p-code op to compare
 /// \param bin2op is the second p-code op to compare
 /// \return \b true if the two operations always produce complementary values
-bool BooleanMatch::sameOpComplement(PcodeOp* bin1op, PcodeOp* bin2op)
-
-{
+bool BooleanMatch::sameOpComplement(PcodeOp* bin1op, PcodeOp* bin2op) {
     OpCode opcode = bin1op->code();
     if ((opcode == CPUI_INT_SLESS) || (opcode == CPUI_INT_LESS)) {
         // Basically we test for the scenario like:  x < 9   8 < x
@@ -4951,9 +4929,7 @@ bool BooleanMatch::sameOpComplement(PcodeOp* bin1op, PcodeOp* bin2op)
 /// \param a is the first Varnode to compare
 /// \param b is the second Varnode
 /// \return \b true if the Varnodes (always) hold the same value
-bool BooleanMatch::varnodeSame(Varnode* a, Varnode* b)
-
-{
+bool BooleanMatch::varnodeSame(Varnode* a, Varnode* b) {
     if (a == b)
         return true;
     if (a->isConstant() && b->isConstant())
@@ -4970,9 +4946,7 @@ bool BooleanMatch::varnodeSame(Varnode* a, Varnode* b)
 /// \param vn2 is the second boolean Varnode
 /// \param depth is the maximum depth to traverse in the evaluation
 /// \return the correlation class
-int4 BooleanMatch::evaluate(Varnode* vn1, Varnode* vn2, int4 depth)
-
-{
+int4 BooleanMatch::evaluate(Varnode* vn1, Varnode* vn2, int4 depth) {
     if (vn1 == vn2)
         return same;
     PcodeOp *op1, *op2;
@@ -5078,9 +5052,7 @@ int4 BooleanMatch::evaluate(Varnode* vn1, Varnode* vn2, int4 depth)
 
 const int4 BooleanExpressionMatch::maxDepth = 1;
 
-bool BooleanExpressionMatch::verifyCondition(PcodeOp* op, PcodeOp* iop)
-
-{
+bool BooleanExpressionMatch::verifyCondition(PcodeOp* op, PcodeOp* iop) {
     int4 res = BooleanMatch::evaluate(op->getIn(1), iop->getIn(1), maxDepth);
     if (res == BooleanMatch::uncorrelated)
         return false;
@@ -5094,9 +5066,7 @@ bool BooleanExpressionMatch::verifyCondition(PcodeOp* op, PcodeOp* iop)
 
 /// Assuming root->getOut() is the root of an expression formed with the
 /// CPUI_INT_ADD op, collect all the Varnode \e terms of the expression.
-void TermOrder::collect(void)
-
-{
+void TermOrder::collect(void) {
     Varnode* curvn;
     PcodeOp* curop;
     PcodeOp *subop, *multop;
@@ -5143,9 +5113,7 @@ void TermOrder::collect(void)
     }
 }
 
-void TermOrder::sortTerms(void)
-
-{
+void TermOrder::sortTerms(void) {
     sorter.reserve(terms.size());
     for (vector<AdditiveEdge>::iterator iter = terms.begin(); iter != terms.end(); ++iter)
         sorter.push_back(&(*iter));
@@ -5157,9 +5125,7 @@ void TermOrder::sortTerms(void)
 /// respective expressions.
 /// \param op2 is the other term to compare with \b this
 /// \return \b true if the terms are equivalent
-bool AddExpression::Term::isEquivalent(const Term& op2) const
-
-{
+bool AddExpression::Term::isEquivalent(const Term& op2) const {
     if (coeff != op2.coeff)
         return false;
     return functionalEquality(vn, op2.vn);
@@ -5168,9 +5134,7 @@ bool AddExpression::Term::isEquivalent(const Term& op2) const
 /// The value \b true is returned if it can be proven that the expressions always produce the same value.
 /// \param op2 is the other expression to compare with \b this
 /// \return \b true if the expressions are equivalent
-bool AddExpression::isEquivalent(const AddExpression& op2) const
-
-{
+bool AddExpression::isEquivalent(const AddExpression& op2) const {
     if (constval != op2.constval)
         return false;
     if (numTerms != op2.numTerms)
@@ -5192,9 +5156,7 @@ bool AddExpression::isEquivalent(const AddExpression& op2) const
 /// \param vn is the root of the (sub)expression
 /// \param coeff is the current multiplicative coefficient of the subexpression
 /// \param depth is the current depth
-void AddExpression::gather(Varnode* vn, uintb coeff, int4 depth)
-
-{
+void AddExpression::gather(Varnode* vn, uintb coeff, int4 depth) {
     if (vn->isConstant()) {
         constval = constval + coeff * vn->getOffset();
         constval &= calc_mask(vn->getSize());
@@ -5226,9 +5188,7 @@ void AddExpression::gather(Varnode* vn, uintb coeff, int4 depth)
 /// Gather up to two non-constant additive terms, given two root Varnodes that are being subtracted.
 /// \param a is the first root
 /// \param b is the second root being subtracted from the first
-void AddExpression::gatherTwoTermsSubtract(Varnode* a, Varnode* b)
-
-{
+void AddExpression::gatherTwoTermsSubtract(Varnode* a, Varnode* b) {
     int4 depth = (a->isConstant() || b->isConstant()) ? 1 : 0;
     gather(a, (uintb)1, depth);
     gather(b, calc_mask(b->getSize()), depth);
@@ -5237,9 +5197,7 @@ void AddExpression::gatherTwoTermsSubtract(Varnode* a, Varnode* b)
 /// Gather up to two non-constant additive terms, given two root Varnodes being added
 /// \param a is the first root
 /// \param b is the second root being added to the first
-void AddExpression::gatherTwoTermsAdd(Varnode* a, Varnode* b)
-
-{
+void AddExpression::gatherTwoTermsAdd(Varnode* a, Varnode* b) {
     int4 depth = (a->isConstant() || b->isConstant()) ? 1 : 0;
     gather(a, (uintb)1, depth);
     gather(b, (uintb)1, depth);
@@ -5247,9 +5205,7 @@ void AddExpression::gatherTwoTermsAdd(Varnode* a, Varnode* b)
 
 /// Gather up to two non-constant additive terms in the expression at the given root.
 /// \param root is the root Varnode
-void AddExpression::gatherTwoTermsRoot(Varnode* root)
-
-{
+void AddExpression::gatherTwoTermsRoot(Varnode* root) {
     gather(root, (uintb)1, 1);
 }
 
@@ -5260,9 +5216,7 @@ void AddExpression::gatherTwoTermsRoot(Varnode* root)
 /// \param initByteOff is the initial offset of the byte range within the data-type (may be -1)
 /// \param leastBitOff is the least significant bit of the bitfield within the byte range
 /// \param isBigEndian is \b true if the data-type is stored in big endian memory
-void BitFieldExpression::getStructures(Datatype* dt, int4 initByteOff, int4 leastBitOff, bool isBigEndian)
-
-{
+void BitFieldExpression::getStructures(Datatype* dt, int4 initByteOff, int4 leastBitOff, bool isBigEndian) {
     TypeStruct* encompassStruct;
     theStruct = (TypeStruct*)0;
     byteRangeOffset = (initByteOff < 0) ? 0 : initByteOff;
@@ -5298,9 +5252,7 @@ void BitFieldExpression::getStructures(Datatype* dt, int4 initByteOff, int4 leas
     }
 }
 
-const Varnode* BitFieldExpression::recoverStructurePointer(const Varnode* vn, int4 offset)
-
-{
+const Varnode* BitFieldExpression::recoverStructurePointer(const Varnode* vn, int4 offset) {
     if (offset == 0 && theStruct->getSize() == vn->getSize())
         return vn;
     else if (vn->isWritten()) {
@@ -5319,9 +5271,7 @@ const Varnode* BitFieldExpression::recoverStructurePointer(const Varnode* vn, in
 
 /// \param pull is the given ZPULL or SPULL
 /// \return the corresponding bitfield description or null
-const TypeBitField* BitFieldExpression::getPullField(const PcodeOp* pull)
-
-{
+const TypeBitField* BitFieldExpression::getPullField(const PcodeOp* pull) {
     BitFieldExpression expr;
     const Varnode* inVn = pull->getIn(0);
     int4 leastBitOff = (int4)pull->getIn(1)->getOffset();
@@ -5335,9 +5285,7 @@ const TypeBitField* BitFieldExpression::getPullField(const PcodeOp* pull)
     return expr.theStruct->findMatchingBitField(range);
 }
 
-InsertExpression::InsertExpression(const PcodeOp* insert)
-
-{
+InsertExpression::InsertExpression(const PcodeOp* insert) {
     insertOp = insert;
     bitfield = (const TypeBitField*)0;
     const Varnode* value = insertOp->getOut();
@@ -5356,9 +5304,7 @@ InsertExpression::InsertExpression(const PcodeOp* insert)
 
 /// \param insert is the CPUI_INSERT op
 /// \return a mask with a 1 wherever bits are inserted by the op
-uintb InsertExpression::getRangeMask(const PcodeOp* insert)
-
-{
+uintb InsertExpression::getRangeMask(const PcodeOp* insert) {
     int4 leastBitOff = (int4)insert->getIn(2)->getOffset();
     int4 bitSize = (int4)insert->getIn(3)->getOffset();
     uintb res = 0;
@@ -5371,9 +5317,7 @@ uintb InsertExpression::getRangeMask(const PcodeOp* insert)
 
 /// \param insert is the CPUI_INSERT op
 /// \return mask with of the least significant bits
-uintb InsertExpression::getLSBMask(const PcodeOp* insert)
-
-{
+uintb InsertExpression::getLSBMask(const PcodeOp* insert) {
     int4 bitSize = (int4)insert->getIn(3)->getOffset();
     uintb res = 0;
     res = ~res;
@@ -5382,9 +5326,7 @@ uintb InsertExpression::getLSBMask(const PcodeOp* insert)
     return res;
 }
 
-InsertStoreExpression::InsertStoreExpression(const PcodeOp* store)
-
-{
+InsertStoreExpression::InsertStoreExpression(const PcodeOp* store) {
     bitfield = (const TypeBitField*)0;
     structPtr = (Varnode*)0;
     theStruct = (TypeStruct*)0;
@@ -5415,9 +5357,7 @@ InsertStoreExpression::InsertStoreExpression(const PcodeOp* store)
     bitfield = theStruct->findMatchingBitField(range);
 }
 
-PullExpression::PullExpression(const PcodeOp* pull)
-
-{
+PullExpression::PullExpression(const PcodeOp* pull) {
     pullOp = pull;
     bitfield = (const TypeBitField*)0;
     theStruct = (TypeStruct*)0;
@@ -5463,9 +5403,7 @@ PullExpression::PullExpression(const PcodeOp* pull)
 /// \param vn1 is the first Varnode to compare
 /// \param vn2 is the second
 /// \return a code -1, 0, or 1
-static int4 functionalEqualityLevel0(Varnode* vn1, Varnode* vn2)
-
-{
+static int4 functionalEqualityLevel0(Varnode* vn1, Varnode* vn2) {
     if (vn1 == vn2)
         return 0;
     if (vn1->getSize() != vn2->getSize())
@@ -5494,9 +5432,7 @@ static int4 functionalEqualityLevel0(Varnode* vn1, Varnode* vn2)
 /// \param res1 is a reference to the first returned Varnode
 /// \param res2 is a reference to the second returned Varnode
 /// \return the result of the comparison
-int4 functionalEqualityLevel(Varnode* vn1, Varnode* vn2, Varnode** res1, Varnode** res2)
-
-{
+int4 functionalEqualityLevel(Varnode* vn1, Varnode* vn2, Varnode** res1, Varnode** res2) {
     int4 testval = functionalEqualityLevel0(vn1, vn2);
     if (testval != 1)
         return testval;
@@ -5594,9 +5530,7 @@ int4 functionalEqualityLevel(Varnode* vn1, Varnode* vn2, Varnode** res1, Varnode
 /// \param vn1 is the first Varnode
 /// \param vn2 is the second Varnode
 /// \return true if they are provably equal
-bool functionalEquality(Varnode* vn1, Varnode* vn2)
-
-{
+bool functionalEquality(Varnode* vn1, Varnode* vn2) {
     Varnode* buf1[2];
     Varnode* buf2[2];
     return (functionalEqualityLevel(vn1, vn2, buf1, buf2) == 0);
@@ -5609,9 +5543,7 @@ bool functionalEquality(Varnode* vn1, Varnode* vn2)
 /// \param vn2 is the second Varnode
 /// \param depth is the maximum level to recurse while testing
 /// \return \b true if they are different
-bool functionalDifference(Varnode* vn1, Varnode* vn2, int4 depth)
-
-{
+bool functionalDifference(Varnode* vn1, Varnode* vn2, int4 depth) {
     PcodeOp *op1, *op2;
     int4 i, num;
 
@@ -5648,9 +5580,7 @@ bool functionalDifference(Varnode* vn1, Varnode* vn2, int4 depth)
 /// \param vn is the pointer Varnode
 /// \param offset passes back the accumulated offset
 /// \return the reached Varnode pointer
-Varnode* rootPointer(Varnode* vn, uintb& offset)
-
-{
+Varnode* rootPointer(Varnode* vn, uintb& offset) {
     offset = 0;
     for (;;) {
         if (!vn->isWritten())
@@ -5678,9 +5608,7 @@ Varnode* rootPointer(Varnode* vn, uintb& offset)
 ///
 /// \param vn1 is the first pointer to compare
 /// \param vn2 is the second pointer to compare
-bool pointerEquality(Varnode* vn1, Varnode* vn2)
-
-{
+bool pointerEquality(Varnode* vn1, Varnode* vn2) {
     uintb off1, off2;
 
     if (vn1 == vn2)
@@ -5725,9 +5653,7 @@ ElementId ELEM_HIGH = ElementId("high", 82);
 /// \param a is the first piece to compare
 /// \param b is the other piece to compare
 /// \return \b true if \b a should be ordered before the \b b
-bool VariableGroup::PieceCompareByOffset::operator()(const VariablePiece* a, const VariablePiece* b) const
-
-{
+bool VariableGroup::PieceCompareByOffset::operator()(const VariablePiece* a, const VariablePiece* b) const {
     if (a->getOffset() != b->getOffset())
         return (a->getOffset() < b->getOffset());
     return (a->getSize() < b->getSize());
@@ -5735,9 +5661,7 @@ bool VariableGroup::PieceCompareByOffset::operator()(const VariablePiece* a, con
 
 /// The VariablePiece takes partial ownership of \b this, via refCount.
 /// \param piece is the new piece to add
-void VariableGroup::addPiece(VariablePiece* piece)
-
-{
+void VariableGroup::addPiece(VariablePiece* piece) {
     piece->group = this;
     if (!pieceSet.insert(piece).second)
         throw LowlevelError("Duplicate VariablePiece");
@@ -5748,9 +5672,7 @@ void VariableGroup::addPiece(VariablePiece* piece)
 
 /// The adjustment amount must be positive, and this effectively increases the size of the group.
 /// \param amt is the given amount to add to offsets
-void VariableGroup::adjustOffsets(int4 amt)
-
-{
+void VariableGroup::adjustOffsets(int4 amt) {
     set<VariablePiece*, VariableGroup::PieceCompareByOffset>::iterator iter;
 
     for (iter = pieceSet.begin(); iter != pieceSet.end(); ++iter) {
@@ -5759,9 +5681,7 @@ void VariableGroup::adjustOffsets(int4 amt)
     size += amt;
 }
 
-void VariableGroup::removePiece(VariablePiece* piece)
-
-{
+void VariableGroup::removePiece(VariablePiece* piece) {
     pieceSet.erase(piece);
     // We currently don't adjust size here as removePiece is currently only called during clean up
 }
@@ -5770,9 +5690,7 @@ void VariableGroup::removePiece(VariablePiece* piece)
 /// There must be no matching VariablePieces with the same size and offset between the two groups
 /// or a LowlevelError exception is thrown.
 /// \param op2 is the given VariableGroup to merge into \b this
-void VariableGroup::combineGroups(VariableGroup* op2)
-
-{
+void VariableGroup::combineGroups(VariableGroup* op2) {
     set<VariablePiece*, VariableGroup::PieceCompareByOffset>::iterator iter = op2->pieceSet.begin();
     set<VariablePiece*, VariableGroup::PieceCompareByOffset>::iterator enditer = op2->pieceSet.end();
 
@@ -5788,9 +5706,7 @@ void VariableGroup::combineGroups(VariableGroup* op2)
 /// \param h is the given HighVariable to treat as a piece
 /// \param offset is the byte offset of the piece within the whole
 /// \param grp is another HighVariable in the whole, or null if \b this is the first piece
-VariablePiece::VariablePiece(HighVariable* h, int4 offset, HighVariable* grp)
-
-{
+VariablePiece::VariablePiece(HighVariable* h, int4 offset, HighVariable* grp) {
     high = h;
     groupOffset = offset;
     size = h->getInstance(0)->getSize();
@@ -5801,9 +5717,7 @@ VariablePiece::VariablePiece(HighVariable* h, int4 offset, HighVariable* grp)
     group->addPiece(this);
 }
 
-VariablePiece::~VariablePiece(void)
-
-{
+VariablePiece::~VariablePiece(void) {
     group->removePiece(this);
     if (group->empty())
         delete group;
@@ -5811,18 +5725,14 @@ VariablePiece::~VariablePiece(void)
         markIntersectionDirty();
 }
 
-void VariablePiece::markIntersectionDirty(void) const
-
-{
+void VariablePiece::markIntersectionDirty(void) const {
     set<VariablePiece*, VariableGroup::PieceCompareByOffset>::const_iterator iter;
 
     for (iter = group->pieceSet.begin(); iter != group->pieceSet.end(); ++iter)
         (*iter)->high->highflags |= (HighVariable::intersectdirty | HighVariable::extendcoverdirty);
 }
 
-void VariablePiece::markExtendCoverDirty(void) const
-
-{
+void VariablePiece::markExtendCoverDirty(void) const {
     if ((high->highflags & HighVariable::intersectdirty) != 0)
         return; // intersection list itself is dirty, extended covers will be recomputed anyway
     for (int4 i = 0; i < intersection.size(); ++i) {
@@ -5832,9 +5742,7 @@ void VariablePiece::markExtendCoverDirty(void) const
 }
 
 /// Compute list of exactly the HighVariable pieces that intersect with \b this.
-void VariablePiece::updateIntersections(void) const
-
-{
+void VariablePiece::updateIntersections(void) const {
     if ((high->highflags & HighVariable::intersectdirty) == 0)
         return;
     set<VariablePiece*, VariableGroup::PieceCompareByOffset>::const_iterator iter;
@@ -5856,9 +5764,7 @@ void VariablePiece::updateIntersections(void) const
 }
 
 /// Union internal covers of all pieces intersecting with \b this.
-void VariablePiece::updateCover(void) const
-
-{
+void VariablePiece::updateCover(void) const {
     if ((high->highflags & (HighVariable::coverdirty | HighVariable::extendcoverdirty)) == 0)
         return;
     high->updateInternalCover();
@@ -5873,9 +5779,7 @@ void VariablePiece::updateCover(void) const
 
 /// If there are no remaining references to the old VariableGroup it is deleted.
 /// \param newGroup is the new VariableGroup to transfer \b this to
-void VariablePiece::transferGroup(VariableGroup* newGroup)
-
-{
+void VariablePiece::transferGroup(VariableGroup* newGroup) {
     group->removePiece(this);
     if (group->empty())
         delete group;
@@ -5890,9 +5794,7 @@ void VariablePiece::transferGroup(VariableGroup* newGroup)
 /// will have its VariablePiece freed in preparation for the merge.
 /// \param op2 is the given other VariablePiece
 /// \param mergePairs passes back the collection of HighVariable pairs that must be merged
-void VariablePiece::mergeGroups(VariablePiece* op2, vector<HighVariable*>& mergePairs)
-
-{
+void VariablePiece::mergeGroups(VariablePiece* op2, vector<HighVariable*>& mergePairs) {
     int4 diff = groupOffset - op2->groupOffset; // Add to op2, or subtract from this
     if (diff > 0)
         op2->group->adjustOffsets(diff);
@@ -5916,9 +5818,7 @@ void VariablePiece::mergeGroups(VariablePiece* op2, vector<HighVariable*>& merge
 
 /// The new instance starts off with no associate Symbol and all properties marked as \e dirty.
 /// \param vn is the single Varnode member
-HighVariable::HighVariable(Varnode* vn)
-
-{
+HighVariable::HighVariable(Varnode* vn) {
     numMergeClasses = 1;
     highflags = flagsdirty | namerepdirty | typedirty | coverdirty;
     flags = 0;
@@ -5933,17 +5833,13 @@ HighVariable::HighVariable(Varnode* vn)
         setSymbol(vn);
 }
 
-HighVariable::~HighVariable(void)
-
-{
+HighVariable::~HighVariable(void) {
     if (piece != (VariablePiece*)0)
         delete piece;
 }
 
 /// The given Varnode \b must be a member and \b must have a non-null SymbolEntry
-void HighVariable::setSymbol(Varnode* vn) const
-
-{
+void HighVariable::setSymbol(Varnode* vn) const {
     SymbolEntry* entry = vn->getSymbolEntry();
     if (symbol != (Symbol*)0 && symbol != entry->getSymbol()) {
         if ((highflags & symboldirty) == 0) {
@@ -5979,17 +5875,13 @@ void HighVariable::setSymbol(Varnode* vn) const
 /// the actual value of the Symbol.
 /// \param sym is the given Symbol to attach
 /// \param off is the byte offset into the Symbol of the reference
-void HighVariable::setSymbolReference(Symbol* sym, int4 off)
-
-{
+void HighVariable::setSymbolReference(Symbol* sym, int4 off) {
     symbol = sym;
     symboloffset = off;
     highflags &= ~((uint4)symboldirty);
 }
 
-void HighVariable::transferPiece(HighVariable* tv2)
-
-{
+void HighVariable::transferPiece(HighVariable* tv2) {
     piece = tv2->piece;
     tv2->piece = (VariablePiece*)0;
     piece->setHigh(this);
@@ -5998,9 +5890,7 @@ void HighVariable::transferPiece(HighVariable* tv2)
 }
 
 /// Except in specific circumstances, convert \b type into its stripped form.
-void HighVariable::stripType(void) const
-
-{
+void HighVariable::stripType(void) const {
     if (!type->hasStripped())
         return;
     type_metatype meta = type->getMetatype();
@@ -6019,9 +5909,7 @@ void HighVariable::stripType(void) const
 
 /// Only update if the cover is marked as \e dirty.
 /// Merge the covers of all Varnode instances.
-void HighVariable::updateInternalCover(void) const
-
-{
+void HighVariable::updateInternalCover(void) const {
     if ((highflags & coverdirty) != 0) {
         internalCover.clear();
         if (inst[0]->hasCover()) {
@@ -6033,9 +5921,7 @@ void HighVariable::updateInternalCover(void) const
 }
 
 /// This is \b only called by the Merge class which knows when to call it properly.
-void HighVariable::updateCover(void) const
-
-{
+void HighVariable::updateCover(void) const {
     if (piece == (VariablePiece*)0)
         updateInternalCover();
     else {
@@ -6047,9 +5933,7 @@ void HighVariable::updateCover(void) const
 /// Only update if flags are marked as \e dirty.
 /// Generally if any member Varnode possesses the property, \b this HighVariable should
 /// inherit it.  The Varnode::typelock field is not set here, but in updateType().
-void HighVariable::updateFlags(void) const
-
-{
+void HighVariable::updateFlags(void) const {
     if ((highflags & flagsdirty) == 0)
         return; // flags are up to date
 
@@ -6073,9 +5957,7 @@ void HighVariable::updateFlags(void) const
 /// instances, if any instance is not boolean, then the HighVariable cannot be boolean, even though \e bool
 /// is more specialized. This method uses Datatype::typeOrderBool() to implement the special handling.
 /// \return the representative member
-Varnode* HighVariable::getTypeRepresentative(void) const
-
-{
+Varnode* HighVariable::getTypeRepresentative(void) const {
     vector<Varnode*>::const_iterator iter;
     Varnode *vn, *rep;
 
@@ -6095,9 +5977,7 @@ Varnode* HighVariable::getTypeRepresentative(void) const
 
 /// Only update if the data-type is marked as \e dirty.
 /// Get the most locked, most specific data-type from member Varnode objects.
-void HighVariable::updateType(void) const
-
-{
+void HighVariable::updateType(void) const {
     Varnode* vn;
 
     if ((highflags & typedirty) == 0)
@@ -6115,9 +5995,7 @@ void HighVariable::updateType(void) const
         flags |= Varnode::typelock;
 }
 
-void HighVariable::updateSymbol(void) const
-
-{
+void HighVariable::updateSymbol(void) const {
     if ((highflags & symboldirty) == 0)
         return; // flags are up to date
     highflags &= ~((uint4)symboldirty);
@@ -6137,9 +6015,7 @@ void HighVariable::updateSymbol(void) const
 /// \param a is the first Varnode to compare
 /// \param b is the second Varnode
 /// \return \b true if the first Varnode should be ordered before the second
-bool HighVariable::compareJustLoc(const Varnode* a, const Varnode* b)
-
-{
+bool HighVariable::compareJustLoc(const Varnode* a, const Varnode* b) {
     return (a->getAddr() < b->getAddr());
 }
 
@@ -6154,9 +6030,7 @@ bool HighVariable::compareJustLoc(const Varnode* a, const Varnode* b)
 ///  - An earlier Varnode is preferred
 ///
 /// \return \b true if the second Varnode's name would override the first's
-bool HighVariable::compareName(Varnode* vn1, Varnode* vn2)
-
-{
+bool HighVariable::compareName(Varnode* vn1, Varnode* vn2) {
     if (vn1->isNameLock())
         return false; // Check for namelocks
     if (vn2->isNameLock())
@@ -6190,9 +6064,7 @@ bool HighVariable::compareName(Varnode* vn1, Varnode* vn2)
 
 /// Members are scored based the properties that are most dominating in choosing a name.
 /// \return the highest scoring Varnode member
-Varnode* HighVariable::getNameRepresentative(void) const
-
-{
+Varnode* HighVariable::getNameRepresentative(void) const {
     if ((highflags & namerepdirty) == 0)
         return nameRepresentative; // Name representative is up to date
     highflags &= ~namerepdirty;
@@ -6213,9 +6085,7 @@ Varnode* HighVariable::getNameRepresentative(void) const
 
 /// Search for the given Varnode and cut it out of the list, marking all properties as \e dirty.
 /// \param vn is the given Varnode member to remove
-void HighVariable::remove(Varnode* vn)
-
-{
+void HighVariable::remove(Varnode* vn) {
     vector<Varnode*>::iterator iter;
 
     iter = lower_bound(inst.begin(), inst.end(), vn, compareJustLoc);
@@ -6236,9 +6106,7 @@ void HighVariable::remove(Varnode* vn)
 /// so the caller must take this into account.
 /// \param newvn is the Varnode to add to \b this
 /// \param mergeGroup is the group to associate with this merge
-void HighVariable::insert(Varnode* newvn, int2 mergeGroup)
-
-{
+void HighVariable::insert(Varnode* newvn, int2 mergeGroup) {
     vector<Varnode*>::iterator iter;
     iter = lower_bound(inst.begin(), inst.end(), newvn, compareJustLoc);
     inst.insert(iter, newvn);
@@ -6248,9 +6116,7 @@ void HighVariable::insert(Varnode* newvn, int2 mergeGroup)
 /// Assuming there is a Symbol attached to \b this, run through the Varnode members
 /// until we find one with a SymbolEntry corresponding to the Symbol and return it.
 /// \return the SymbolEntry that mapped the Symbol to \b this or null if no Symbol is attached
-SymbolEntry* HighVariable::getSymbolEntry(void) const
-
-{
+SymbolEntry* HighVariable::getSymbolEntry(void) const {
     for (int4 i = 0; i < inst.size(); ++i) {
         SymbolEntry* entry = inst[i]->getSymbolEntry();
         if (entry != (SymbolEntry*)0 && entry->getSymbol() == symbol)
@@ -6262,9 +6128,7 @@ SymbolEntry* HighVariable::getSymbolEntry(void) const
 /// If there is an associated Symbol, its data-type (or the appropriate piece) is assigned
 /// to \b this. The dirtying mechanism is disabled so that data-type cannot change.
 /// \param typeFactory is the factory used to construct any required piece
-void HighVariable::finalizeDatatype(TypeFactory* typeFactory)
-
-{
+void HighVariable::finalizeDatatype(TypeFactory* typeFactory) {
     if (symbol == (Symbol*)0)
         return;
     Datatype* cur = symbol->getType();
@@ -6283,9 +6147,7 @@ void HighVariable::finalizeDatatype(TypeFactory* typeFactory)
 /// If one of the HighVariables is already in a group, the other HighVariable is added to this group.
 /// \param off is the relative byte offset of \b this with the other HighVariable
 /// \param hi2 is the other HighVariable
-void HighVariable::groupWith(int4 off, HighVariable* hi2)
-
-{
+void HighVariable::groupWith(int4 off, HighVariable* hi2) {
     if (piece == (VariablePiece*)0 && hi2->piece == (VariablePiece*)0) {
         hi2->piece = new VariablePiece(hi2, 0);
         piece = new VariablePiece(this, off, hi2);
@@ -6320,9 +6182,7 @@ void HighVariable::groupWith(int4 off, HighVariable* hi2)
 /// If \b this is part of a larger group and has had its \b symboloffset set, it can be used
 /// to calculate the \b symboloffset of other HighVariables in the same group, by writing it
 /// to the common VariableGroup object.
-void HighVariable::establishGroupSymbolOffset(void)
-
-{
+void HighVariable::establishGroupSymbolOffset(void) {
     VariableGroup* group = piece->getGroup();
     int4 off = symboloffset;
     if (off < 0)
@@ -6336,9 +6196,7 @@ void HighVariable::establishGroupSymbolOffset(void)
 /// The lists of members are merged and the other HighVariable is deleted.
 /// \param tv2 is the other HighVariable to merge into \b this
 /// \param isspeculative is \b true to keep the new members in separate \e merge classes
-void HighVariable::mergeInternal(HighVariable* tv2, bool isspeculative)
-
-{
+void HighVariable::mergeInternal(HighVariable* tv2, bool isspeculative) {
     int4 i;
 
     highflags |= (flagsdirty | namerepdirty | typedirty);
@@ -6384,9 +6242,7 @@ void HighVariable::mergeInternal(HighVariable* tv2, bool isspeculative)
 /// \param tv2 is the other HighVariable to merge into \b this
 /// \param testCache if non-null is a cache of intersection tests that must be updated to reflect the merge
 /// \param isspeculative is \b true to keep the new members in separate \e merge classes
-void HighVariable::merge(HighVariable* tv2, HighIntersectTest* testCache, bool isspeculative)
-
-{
+void HighVariable::merge(HighVariable* tv2, HighIntersectTest* testCache, bool isspeculative) {
     if (tv2 == this)
         return;
 
@@ -6428,9 +6284,7 @@ void HighVariable::merge(HighVariable* tv2, HighIntersectTest* testCache, bool i
 /// indirect variables, constants, and annotations.  Determine if \b this, as inherited from its
 /// member Varnodes, can have a name.
 /// \return \b true if \b this can have a name
-bool HighVariable::hasName(void) const
-
-{
+bool HighVariable::hasName(void) const {
     bool indirectonly = true;
     for (int4 i = 0; i < inst.size(); ++i) {
         Varnode* vn = inst[i];
@@ -6464,9 +6318,7 @@ bool HighVariable::hasName(void) const
 /// This should only be called if isAddrTied() returns \b true. If there is no address tied
 /// member, this will throw an exception.
 /// \return the first address tied member
-Varnode* HighVariable::getTiedVarnode(void) const
-
-{
+Varnode* HighVariable::getTiedVarnode(void) const {
     int4 i;
 
     for (i = 0; i < inst.size(); ++i)
@@ -6479,9 +6331,7 @@ Varnode* HighVariable::getTiedVarnode(void) const
 /// This should only be called if isInput() returns \b true. If there is no input
 /// member, this will throw an exception.
 /// \return the input Varnode member
-Varnode* HighVariable::getInputVarnode(void) const
-
-{
+Varnode* HighVariable::getInputVarnode(void) const {
     for (int4 i = 0; i < inst.size(); ++i)
         if (inst[i]->isInput())
             return inst[i];
@@ -6490,9 +6340,7 @@ Varnode* HighVariable::getInputVarnode(void) const
 
 /// This is generally used for debug purposes.
 /// \param s is the output stream
-void HighVariable::printInfo(ostream& s) const
-
-{
+void HighVariable::printInfo(ostream& s) const {
     vector<Varnode*>::const_iterator viter;
     Varnode* vn;
 
@@ -6519,9 +6367,7 @@ void HighVariable::printInfo(ostream& s) const
 /// Find the index, for use with getInstance(), that will retrieve the given Varnode member
 /// \param vn is the given Varnode member
 /// \return the index of the member or -1 if it is not a member
-int4 HighVariable::instanceIndex(const Varnode* vn) const
-
-{
+int4 HighVariable::instanceIndex(const Varnode* vn) const {
     int4 i;
 
     for (i = 0; i < inst.size(); ++i)
@@ -6532,9 +6378,7 @@ int4 HighVariable::instanceIndex(const Varnode* vn) const
 }
 
 /// \param encoder is the stream encoder
-void HighVariable::encode(Encoder& encoder) const
-
-{
+void HighVariable::encode(Encoder& encoder) const {
     Varnode* vn = getNameRepresentative(); // Get representative varnode
     encoder.openElement(ELEM_HIGH);
     encoder.writeUnsignedInteger(ATTRIB_REPREF, vn->getCreateIndex());
@@ -6583,9 +6427,7 @@ void HighVariable::encode(Encoder& encoder) const
 /// \param vn is the given root Varnode of the expression
 /// \param highList will hold the collected HighVariables
 /// \return a value based on call and LOAD instructions in the expression
-int4 HighVariable::markExpression(Varnode* vn, vector<HighVariable*>& highList)
-
-{
+int4 HighVariable::markExpression(Varnode* vn, vector<HighVariable*>& highList) {
     HighVariable* high = vn->getHigh();
     high->setMark();
     highList.push_back(high);
@@ -6635,9 +6477,7 @@ int4 HighVariable::markExpression(Varnode* vn, vector<HighVariable*>& highList)
 ///
 /// Look for any pair of Varnodes whose covers intersect, but they are not
 /// COPY shadows.  Throw an exception in this case.
-void HighVariable::verifyCover(void) const
-
-{
+void HighVariable::verifyCover(void) const {
     Cover accumCover;
 
     for (int4 i = 0; i < inst.size(); ++i) {
@@ -6662,9 +6502,7 @@ void HighVariable::verifyCover(void) const
 /// \param blk is the specific block number
 /// \param cover is the Cover to test for intersection
 /// \param res will hold the resulting intersecting Varnodes
-void HighIntersectTest::gatherBlockVarnodes(HighVariable* a, int4 blk, const Cover& cover, vector<Varnode*>& res)
-
-{
+void HighIntersectTest::gatherBlockVarnodes(HighVariable* a, int4 blk, const Cover& cover, vector<Varnode*>& res) {
     for (int4 i = 0; i < a->numInstances(); ++i) {
         Varnode* vn = a->getInstance(i);
         if (1 < vn->getCover()->intersectByBlock(blk, cover))
@@ -6712,9 +6550,7 @@ bool HighIntersectTest::testBlockIntersection(HighVariable* a, int4 blk, const C
 /// \param b is the second HighVariable
 /// \param blk is the index of the BlockBasic on which to test intersection
 /// \return \b true if an intersection occurs in the specified block
-bool HighIntersectTest::blockIntersection(HighVariable* a, HighVariable* b, int4 blk)
-
-{
+bool HighIntersectTest::blockIntersection(HighVariable* a, HighVariable* b, int4 blk) {
     vector<Varnode*> blist;
 
     const Cover& aCover(a->getCover());
@@ -6761,9 +6597,7 @@ bool HighIntersectTest::blockIntersection(HighVariable* a, HighVariable* b, int4
 /// All tests for pairs where either the first or second HighVariable matches the given one
 /// are removed.
 /// \param high is the given HighVariable to purge
-void HighIntersectTest::purgeHigh(HighVariable* high)
-
-{
+void HighIntersectTest::purgeHigh(HighVariable* high) {
     map<HighEdge, bool>::iterator iterfirst = highedgemap.lower_bound(HighEdge(high, (HighVariable*)0));
     map<HighEdge, bool>::iterator iterlast = highedgemap.lower_bound(HighEdge(high, (HighVariable*)~((uintp)0)));
 
@@ -6789,9 +6623,7 @@ void HighIntersectTest::purgeHigh(HighVariable* high)
 /// \param tied is the address tied HighVariable
 /// \param untied is the given HighVariable to consider for intersection
 /// \return \b true if we consider the HighVariables to be intersecting
-bool HighIntersectTest::testUntiedCallIntersection(HighVariable* tied, HighVariable* untied)
-
-{
+bool HighIntersectTest::testUntiedCallIntersection(HighVariable* tied, HighVariable* untied) {
     // If the address tied part is global, we do not need to test for crossings, as the
     // address forcing mechanism should act as a placeholder across calls
     if (tied->isPersist())
@@ -6810,9 +6642,7 @@ bool HighIntersectTest::testUntiedCallIntersection(HighVariable* tied, HighVaria
 /// We update the cached intersection tests for \e high2 so that they will now apply to new merged \e high1
 /// \param high1 is the variable object being kept
 /// \param high2 is the variable object being eliminated
-void HighIntersectTest::moveIntersectTests(HighVariable* high1, HighVariable* high2)
-
-{
+void HighIntersectTest::moveIntersectTests(HighVariable* high1, HighVariable* high2) {
     vector<HighVariable*> yesinter; // Highs that high2 intersects
     vector<HighVariable*> nointer;  // Highs that high2 does not intersect
     map<HighEdge, bool>::iterator iterfirst = highedgemap.lower_bound(HighEdge(high2, (HighVariable*)0));
@@ -6869,9 +6699,7 @@ void HighIntersectTest::moveIntersectTests(HighVariable* high1, HighVariable* hi
 /// flag and updates the Cover information if it is set.
 /// \param a is the HighVariable to update
 /// \return \b true if the HighVariable was not originally dirty
-bool HighIntersectTest::updateHigh(HighVariable* a)
-
-{
+bool HighIntersectTest::updateHigh(HighVariable* a) {
     if (!a->isCoverDirty())
         return true;
 
@@ -6888,9 +6716,7 @@ bool HighIntersectTest::updateHigh(HighVariable* a)
 /// \param a is the first HighVariable
 /// \param b is the second HighVariable
 /// \return \b true if the variables intersect
-bool HighIntersectTest::intersection(HighVariable* a, HighVariable* b)
-
-{
+bool HighIntersectTest::intersection(HighVariable* a, HighVariable* b) {
     if (a == b)
         return false;
     bool ares = updateHigh(a);

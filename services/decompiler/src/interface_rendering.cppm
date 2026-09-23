@@ -1521,29 +1521,20 @@ public:
 };
 
 /// \param sz is the maximum number of objects the queue will hold
-template <typename _type>
-circularqueue<_type>::circularqueue(int4 sz)
-
-{
+template <typename _type> circularqueue<_type>::circularqueue(int4 sz) {
     max = sz;
     left = 1; // Set queue to be empty
     right = 0;
     cache = new _type[sz];
 }
 
-template <typename _type>
-circularqueue<_type>::~circularqueue(void)
-
-{
+template <typename _type> circularqueue<_type>::~circularqueue(void) {
     delete[] cache;
 }
 
 /// This destroys the old queue and reallocates a new queue with the given maximum size
 /// \param sz the maximum size of the new queue
-template <typename _type>
-void circularqueue<_type>::setMax(int4 sz)
-
-{
+template <typename _type> void circularqueue<_type>::setMax(int4 sz) {
     if (max != sz) {
         delete[] cache;
         max = sz;
@@ -1558,10 +1549,7 @@ void circularqueue<_type>::setMax(int4 sz)
 /// references referring to objects currently in the queue, although the references
 /// can be systematically adjusted to be valid again.
 /// \param amount is the number of additional objects the resized queue will support
-template <typename _type>
-void circularqueue<_type>::expand(int4 amount)
-
-{
+template <typename _type> void circularqueue<_type>::expand(int4 amount) {
     _type* newcache = new _type[max + amount];
 
     int4 i = left;
@@ -1696,9 +1684,7 @@ public:
     virtual void callback(Emit* emit) = 0; ///< Callback that executes the actual print commands
 };
 
-inline void Emit::emitPending(void)
-
-{
+inline void Emit::emitPending(void) {
     if (pendPrint != (PendPrint*)0) {
         PendPrint* tmp = pendPrint;
         pendPrint = (PendPrint*)0; // Clear pending before callback

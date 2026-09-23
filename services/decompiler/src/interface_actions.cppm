@@ -4883,9 +4883,7 @@ namespace ghidra {
 
 /// \class RuleEarlyRemoval
 /// \brief Get rid of unused PcodeOp objects where we can guarantee the output is unused
-int4 RuleEarlyRemoval::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleEarlyRemoval::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn;
 
     if (op->isCall())
@@ -4945,9 +4943,7 @@ int4 RuleEarlyRemoval::applyOp(PcodeOp* op, Funcdata& data)
 /// \param vn is the given Varnode
 /// \param coef is the reference for passing back the coefficient
 /// \return the underlying Varnode of the term
-Varnode* RuleCollectTerms::getMultCoeff(Varnode* vn, uintb& coef)
-
-{
+Varnode* RuleCollectTerms::getMultCoeff(Varnode* vn, uintb& coef) {
     PcodeOp* testop;
     if (!vn->isWritten()) {
         coef = 1;
@@ -4964,15 +4960,11 @@ Varnode* RuleCollectTerms::getMultCoeff(Varnode* vn, uintb& coef)
 
 /// \class RuleCollectTerms
 /// \brief Collect terms in a sum: `V * c + V * d   =>  V * (c + d)`
-void RuleCollectTerms::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleCollectTerms::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_ADD);
 }
 
-int4 RuleCollectTerms::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleCollectTerms::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp* nextop = op->getOut()->loneDescend();
     // Do we have the root of an ADD tree
     if ((nextop != (PcodeOp*)0) && (nextop->code() == CPUI_INT_ADD))
@@ -5047,16 +5039,12 @@ int4 RuleCollectTerms::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleSelectCse
 /// \brief Look for common sub-expressions (built out of a restricted set of ops)
-void RuleSelectCse::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSelectCse::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
     oplist.push_back(CPUI_INT_SRIGHT); // For division optimization corrections
 }
 
-int4 RuleSelectCse::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSelectCse::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn = op->getIn(0);
     list<PcodeOp*>::const_iterator iter;
     OpCode opc = op->code();
@@ -5084,15 +5072,11 @@ int4 RuleSelectCse::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RulePiece2Zext
 /// \brief Concatenation with 0 becomes an extension:  `V = concat(#0,W)  =>  V = zext(W)`
-void RulePiece2Zext::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePiece2Zext::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PIECE);
 }
 
-int4 RulePiece2Zext::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePiece2Zext::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* constvn;
 
     constvn = op->getIn(0); // Constant must be most significant bits
@@ -5107,15 +5091,11 @@ int4 RulePiece2Zext::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RulePiece2Sext
 /// \brief Concatenation with sign bits becomes an extension: `concat( V s>> #0x1f , V)  => sext(V)`
-void RulePiece2Sext::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePiece2Sext::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PIECE);
 }
 
-int4 RulePiece2Sext::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePiece2Sext::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *shiftout, *x;
     PcodeOp* shiftop;
 
@@ -5141,30 +5121,22 @@ int4 RulePiece2Sext::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleBxor2NotEqual
 /// \brief Eliminate BOOL_XOR:  `V ^^ W  =>  V != W`
-void RuleBxor2NotEqual::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleBxor2NotEqual::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_BOOL_XOR);
 }
 
-int4 RuleBxor2NotEqual::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleBxor2NotEqual::applyOp(PcodeOp* op, Funcdata& data) {
     data.opSetOpcode(op, CPUI_INT_NOTEQUAL);
     return 1;
 }
 
 /// \class RuleOrMask
 /// \brief Simplify INT_OR with full mask:  `V = W | 0xffff  =>  V = W`
-void RuleOrMask::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleOrMask::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_OR);
 }
 
-int4 RuleOrMask::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleOrMask::applyOp(PcodeOp* op, Funcdata& data) {
     int4 size = op->getOut()->getSize();
     if (size > sizeof(uintb))
         return 0; // FIXME: uintb should be arbitrary precision
@@ -5185,15 +5157,11 @@ int4 RuleOrMask::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleAndMask
 /// \brief Collapse unnecessary INT_AND
-void RuleAndMask::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleAndMask::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_AND);
 }
 
-int4 RuleAndMask::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleAndMask::applyOp(PcodeOp* op, Funcdata& data) {
     uintb mask1, mask2, andmask;
     int4 size = op->getOut()->getSize();
     Varnode* vn;
@@ -5229,16 +5197,12 @@ int4 RuleAndMask::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleOrConsume
 /// \brief Simply OR with unconsumed input:  `V = A | B  =>  V = B  if  nzm(A) & consume(V) == 0
-void RuleOrConsume::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleOrConsume::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_OR);
     oplist.push_back(CPUI_INT_XOR);
 }
 
-int4 RuleOrConsume::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleOrConsume::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* outvn = op->getOut();
     int4 size = outvn->getSize();
     if (size > sizeof(uintb))
@@ -5261,15 +5225,11 @@ int4 RuleOrConsume::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// Replace V | c with c, if any bit not set in c,
 /// is also not set in V   i.e. NZM(V) | c == c
-void RuleOrCollapse::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleOrCollapse::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_OR);
 }
 
-int4 RuleOrCollapse::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleOrCollapse::applyOp(PcodeOp* op, Funcdata& data) {
     uintb val, mask;
     int4 size = op->getOut()->getSize();
     Varnode* vn;
@@ -5291,17 +5251,13 @@ int4 RuleOrCollapse::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleAndOrLump
 /// \brief Collapse constants in logical expressions:  `(V & c) & d  =>  V & (c & d)`
-void RuleAndOrLump::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleAndOrLump::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_AND);
     oplist.push_back(CPUI_INT_OR);
     oplist.push_back(CPUI_INT_XOR);
 }
 
-int4 RuleAndOrLump::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleAndOrLump::applyOp(PcodeOp* op, Funcdata& data) {
     OpCode opc;
     Varnode *vn1, *basevn;
     PcodeOp* op2;
@@ -5337,15 +5293,11 @@ int4 RuleAndOrLump::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleNegateIdentity
 /// \brief Apply INT_NEGATE identities:  `V & ~V  => #0,  V | ~V  ->  #-1`
-void RuleNegateIdentity::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleNegateIdentity::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_NEGATE);
 }
 
-int4 RuleNegateIdentity::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleNegateIdentity::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn = op->getIn(0);
     Varnode* outVn = op->getOut();
     list<PcodeOp*>::const_iterator iter;
@@ -5373,18 +5325,14 @@ int4 RuleNegateIdentity::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// `( V & 0xf000 ) << 4   =>   #0 << 4`
 /// `( V + 0xf000 ) << 4   =>    V << 4`
-void RuleShiftBitops::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleShiftBitops::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_LEFT);
     oplist.push_back(CPUI_INT_RIGHT);
     oplist.push_back(CPUI_SUBPIECE);
     oplist.push_back(CPUI_INT_MULT);
 }
 
-int4 RuleShiftBitops::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleShiftBitops::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* constvn = op->getIn(1);
     if (!constvn->isConstant())
         return 0; // Must be a constant shift
@@ -5473,16 +5421,12 @@ int4 RuleShiftBitops::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// - `( V & 0xf000 ) >> 24   =>   V >> 24`
 /// - `( V & 0xf000 ) s>> 24  =>   V s>> 24`
-void RuleRightShiftAnd::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleRightShiftAnd::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_RIGHT);
     oplist.push_back(CPUI_INT_SRIGHT);
 }
 
-int4 RuleRightShiftAnd::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleRightShiftAnd::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* constVn = op->getIn(1);
     if (!constVn->isConstant())
         return 0;
@@ -5510,16 +5454,12 @@ int4 RuleRightShiftAnd::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleIntLessEqual
 /// \brief Convert LESSEQUAL to LESS:  `V <= c  =>  V < (c+1)`
-void RuleIntLessEqual::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleIntLessEqual::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_LESSEQUAL);
     oplist.push_back(CPUI_INT_SLESSEQUAL);
 }
 
-int4 RuleIntLessEqual::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleIntLessEqual::applyOp(PcodeOp* op, Funcdata& data) {
     if (data.replaceLessequal(op))
         return 1;
     return 0;
@@ -5530,16 +5470,12 @@ int4 RuleIntLessEqual::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// If both inputs to an INT_EQUAL or INT_NOTEQUAL op are functionally equivalent,
 /// the op can be collapsed to a COPY of a \b true or \b false.
-void RuleEquality::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleEquality::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_EQUAL);
     oplist.push_back(CPUI_INT_NOTEQUAL);
 }
 
-int4 RuleEquality::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleEquality::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn;
     if (!functionalEquality(op->getIn(0), op->getIn(1)))
         return 0;
@@ -5556,9 +5492,7 @@ int4 RuleEquality::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// Constants always come last in particular which eliminates
 /// some of the combinatorial explosion of expression variations.
-void RuleTermOrder::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleTermOrder::getOpList(vector<uint4>& oplist) const {
     // FIXME:  All the commutative ops
     // Use the TypeOp::commutative function
     uint4 list[] = {CPUI_INT_EQUAL,   CPUI_INT_NOTEQUAL,   CPUI_INT_ADD,   CPUI_INT_CARRY,
@@ -5568,9 +5502,7 @@ void RuleTermOrder::getOpList(vector<uint4>& oplist) const
     oplist.insert(oplist.end(), list, list + 16);
 }
 
-int4 RuleTermOrder::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleTermOrder::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn1 = op->getIn(0);
     Varnode* vn2 = op->getIn(1);
 
@@ -5588,9 +5520,7 @@ int4 RuleTermOrder::applyOp(PcodeOp* op, Funcdata& data)
 /// \param vn is the given Varnode
 /// \param maxByte will hold the index of the maximum byte
 /// \param minByte will hold the index of the minimum byte
-void RulePullsubMulti::minMaxUse(Varnode* vn, int4& maxByte, int4& minByte)
-
-{
+void RulePullsubMulti::minMaxUse(Varnode* vn, int4& maxByte, int4& minByte) {
     list<PcodeOp*>::const_iterator iter, enditer;
     enditer = vn->endDescend();
 
@@ -5623,9 +5553,7 @@ void RulePullsubMulti::minMaxUse(Varnode* vn, int4& maxByte, int4& minByte)
 /// \param maxByte is the maximum byte immediately used in \b origVn
 /// \param minByte is the minimum byte immediately used in \b origVn
 /// \param data is the function being analyzed
-void RulePullsubMulti::replaceDescendants(Varnode* origVn, Varnode* newVn, int4 maxByte, int4 minByte, Funcdata& data)
-
-{
+void RulePullsubMulti::replaceDescendants(Varnode* origVn, Varnode* newVn, int4 maxByte, int4 minByte, Funcdata& data) {
     list<PcodeOp*>::const_iterator iter, enditer;
     iter = origVn->beginDescend();
     enditer = origVn->endDescend();
@@ -5659,9 +5587,7 @@ void RulePullsubMulti::replaceDescendants(Varnode* origVn, Varnode* newVn, int4 
 ///
 /// \param size is the given size
 /// \return \b true if it is acceptable
-bool RulePullsubMulti::acceptableSize(int4 size)
-
-{
+bool RulePullsubMulti::acceptableSize(int4 size) {
     if (size == 0)
         return false;
     if (size >= 8)
@@ -5679,9 +5605,7 @@ bool RulePullsubMulti::acceptableSize(int4 size)
 /// \param shift is the number of least significant bytes to truncate
 /// \param data is the function being analyzed
 /// \return the output Varnode of the new SUBPIECE
-Varnode* RulePullsubMulti::buildSubpiece(Varnode* basevn, uint4 outsize, uint4 shift, Funcdata& data)
-
-{
+Varnode* RulePullsubMulti::buildSubpiece(Varnode* basevn, uint4 outsize, uint4 shift, Funcdata& data) {
     Address newaddr;
     PcodeOp* new_op;
     Varnode* outvn;
@@ -5750,9 +5674,7 @@ Varnode* RulePullsubMulti::buildSubpiece(Varnode* basevn, uint4 outsize, uint4 s
 /// \param outsize is the desired truncation size
 /// \param shift if the desired truncation shift
 /// \return the truncated Varnode or NULL
-Varnode* RulePullsubMulti::findSubpiece(Varnode* basevn, uint4 outsize, uint4 shift)
-
-{
+Varnode* RulePullsubMulti::findSubpiece(Varnode* basevn, uint4 outsize, uint4 shift) {
     list<PcodeOp*>::const_iterator iter;
     PcodeOp* prevop;
 
@@ -5778,15 +5700,11 @@ Varnode* RulePullsubMulti::findSubpiece(Varnode* basevn, uint4 outsize, uint4 sh
 
 /// \class RulePullsubMulti
 /// \brief Pull SUBPIECE back through MULTIEQUAL
-void RulePullsubMulti::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePullsubMulti::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
-int4 RulePullsubMulti::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePullsubMulti::applyOp(PcodeOp* op, Funcdata& data) {
     int4 maxByte, minByte, newSize;
 
     Varnode* vn = op->getIn(0);
@@ -5866,15 +5784,11 @@ int4 RulePullsubMulti::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RulePullsubIndirect
 /// \brief Pull-back SUBPIECE through INDIRECT
-void RulePullsubIndirect::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePullsubIndirect::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
-int4 RulePullsubIndirect::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePullsubIndirect::applyOp(PcodeOp* op, Funcdata& data) {
     int4 maxByte, minByte, newSize;
 
     Varnode* vn = op->getIn(0);
@@ -5949,9 +5863,7 @@ int4 RulePullsubIndirect::applyOp(PcodeOp* op, Funcdata& data)
 /// \param bb is the given block to search in
 /// \param earliest is the earliest of the inputs
 /// \return the discovered MULTIEQUAL or the equivalent sub-expression
-PcodeOp* RulePushMulti::findSubstitute(Varnode* in1, Varnode* in2, BlockBasic* bb, PcodeOp* earliest)
-
-{
+PcodeOp* RulePushMulti::findSubstitute(Varnode* in1, Varnode* in2, BlockBasic* bb, PcodeOp* earliest) {
     list<PcodeOp*>::const_iterator iter, enditer;
     iter = in1->beginDescend();
     enditer = in1->endDescend();
@@ -5993,15 +5905,11 @@ PcodeOp* RulePushMulti::findSubstitute(Varnode* in1, Varnode* in2, BlockBasic* b
 /// Look for a two-branch MULTIEQUAL where both inputs are constructed in
 /// functionally equivalent ways.  Remove (the reference to) one construction
 /// and move the other into the merge block.
-void RulePushMulti::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePushMulti::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_MULTIEQUAL);
 }
 
-int4 RulePushMulti::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePushMulti::applyOp(PcodeOp* op, Funcdata& data) {
     if (op->numInput() != 2)
         return 0;
 
@@ -6077,15 +5985,11 @@ int4 RulePushMulti::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleNotDistribute
 /// \brief Distribute BOOL_NEGATE:  `!(V && W)  =>  !V || !W`
-void RuleNotDistribute::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleNotDistribute::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_BOOL_NEGATE);
 }
 
-int4 RuleNotDistribute::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleNotDistribute::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp* compop = op->getIn(0)->getDef();
     PcodeOp *newneg1, *newneg2;
     Varnode *newout1, *newout2;
@@ -6127,15 +6031,11 @@ int4 RuleNotDistribute::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// If V and W are aligned to a mask, then
 /// `((V + c) + W) & 0xfff0   =>   (V + (c & 0xfff0)) + W`
-void RuleHighOrderAnd::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleHighOrderAnd::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_AND);
 }
 
-int4 RuleHighOrderAnd::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleHighOrderAnd::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* xalign;
     Varnode* cvn1 = op->getIn(1);
     if (!cvn1->isConstant())
@@ -6203,15 +6103,11 @@ int4 RuleHighOrderAnd::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleAndDistribute
 /// \brief Distribute INT_AND through INT_OR if result is simpler
-void RuleAndDistribute::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleAndDistribute::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_AND);
 }
 
-int4 RuleAndDistribute::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleAndDistribute::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *orvn, *othervn, *newvn1, *newvn2;
     PcodeOp* orop = (PcodeOp*)0;
     PcodeOp *newop1, *newop2;
@@ -6280,16 +6176,12 @@ int4 RuleAndDistribute::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleLessOne
 /// \brief Transform INT_LESS of 0 or 1:  `V < 1  =>  V == 0,  V <= 0  =>  V == 0`
-void RuleLessOne::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleLessOne::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_LESS);
     oplist.push_back(CPUI_INT_LESSEQUAL);
 }
 
-int4 RuleLessOne::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleLessOne::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* constvn = op->getIn(1);
 
     if (!constvn->isConstant())
@@ -6306,9 +6198,7 @@ int4 RuleLessOne::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void RuleRangeMeld::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleRangeMeld::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_BOOL_OR);
     oplist.push_back(CPUI_BOOL_AND);
 }
@@ -6322,9 +6212,7 @@ void RuleRangeMeld::getOpList(vector<uint4>& oplist) const
 ///
 /// Try to union or intersect the ranges to produce
 /// a more concise expression.
-int4 RuleRangeMeld::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleRangeMeld::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp *sub1, *sub2;
     Varnode *vn1, *vn2;
     Varnode *A1, *A2;
@@ -6419,16 +6307,12 @@ int4 RuleRangeMeld::applyOp(PcodeOp* op, Funcdata& data)
 /// \brief Merge range conditions of the form: `V f< c, c f< V, V f== c` etc.
 ///
 /// Convert `(V f< W)||(V f== W)   =>   V f<= W` (and similar variants)
-void RuleFloatRange::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleFloatRange::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_BOOL_OR);
     oplist.push_back(CPUI_BOOL_AND);
 }
 
-int4 RuleFloatRange::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleFloatRange::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp *cmp1, *cmp2;
     Varnode *vn1, *vn2;
 
@@ -6506,15 +6390,11 @@ int4 RuleFloatRange::applyOp(PcodeOp* op, Funcdata& data)
 /// This makes sense to do if W is constant and there is no other use of (V << W)
 /// If W is \b not constant, it only makes sense if the INT_AND is likely to cancel
 /// with a specific INT_OR or PIECE
-void RuleAndCommute::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleAndCommute::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_AND);
 }
 
-int4 RuleAndCommute::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleAndCommute::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *orvn, *shiftvn, *othervn, *newvn1, *newvn2, *savn;
     PcodeOp *orop, *shiftop, *newop1, *newop2;
     uintb ormask1, ormask2, othermask, fullmask;
@@ -6629,15 +6509,11 @@ int4 RuleAndCommute::applyOp(PcodeOp* op, Funcdata& data)
 /// Conversion to INT_ZEXT works if we know the upper part of the result is zero.
 ///
 /// Similarly if the lower part is zero:  `V & concat(W,X)  =>  V & concat(#0,X)`
-void RuleAndPiece::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleAndPiece::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_AND);
 }
 
-int4 RuleAndPiece::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleAndPiece::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *piecevn, *othervn, *highvn, *lowvn, *newvn, *newvn2;
     PcodeOp *pieceop, *newop;
     uintb othermask, maskhigh, masklow;
@@ -6702,15 +6578,11 @@ int4 RuleAndPiece::applyOp(PcodeOp* op, Funcdata& data)
 /// \brief Convert INT_AND to INT_ZEXT where appropriate: `sext(X) & 0xffff  =>  zext(X)`
 ///
 /// Similarly `concat(Y,X) & 0xffff  =>  zext(X)`
-void RuleAndZext::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleAndZext::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_AND);
 }
 
-int4 RuleAndZext::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleAndZext::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* cvn1 = op->getIn(1);
     if (!cvn1->isConstant())
         return 0;
@@ -6742,16 +6614,12 @@ int4 RuleAndZext::applyOp(PcodeOp* op, Funcdata& data)
 /// \brief Simplify INT_ZEXT and SUBPIECE in masked comparison: `zext(V) & c == 0  =>  V & (c & mask) == 0`
 ///
 /// Similarly:  `sub(V,c) & d == 0  =>  V & (d & mask) == 0`
-void RuleAndCompare::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleAndCompare::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_EQUAL);
     oplist.push_back(CPUI_INT_NOTEQUAL);
 }
 
-int4 RuleAndCompare::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleAndCompare::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(1)->isConstant())
         return 0;
     if (op->getIn(1)->getOffset() != 0)
@@ -6813,15 +6681,11 @@ int4 RuleAndCompare::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleDoubleSub
 /// \brief Simplify chained SUBPIECE:  `sub( sub(V,c), d)  =>  sub(V, c+d)`
-void RuleDoubleSub::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDoubleSub::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
-int4 RuleDoubleSub::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleDoubleSub::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn = op->getIn(0);
     if (!vn->isWritten())
         return 0;
@@ -6848,17 +6712,13 @@ int4 RuleDoubleSub::applyOp(PcodeOp* op, Funcdata& data)
 ///    - `(V << c) << d  =>  V << (c+d)`
 ///    - `(V << c) >> c  =>  V & 0xff`
 ///    - `(V << c) >> d  =>  (V & 0xffff) << (c - d)`
-void RuleDoubleShift::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDoubleShift::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_LEFT);
     oplist.push_back(CPUI_INT_RIGHT);
     oplist.push_back(CPUI_INT_MULT);
 }
 
-int4 RuleDoubleShift::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleDoubleShift::applyOp(PcodeOp* op, Funcdata& data) {
     int4 sa1, sa2;
     uintb mask;
 
@@ -6953,15 +6813,11 @@ int4 RuleDoubleShift::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// Division optimization in particular can produce a sequence of signed right shifts.
 /// The shift amounts add up to the point where the sign bit has saturated the entire result.
-void RuleDoubleArithShift::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDoubleArithShift::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SRIGHT);
 }
 
-int4 RuleDoubleArithShift::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleDoubleArithShift::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* constD = op->getIn(1);
     if (!constD->isConstant())
         return 0;
@@ -6994,16 +6850,12 @@ int4 RuleDoubleArithShift::applyOp(PcodeOp* op, Funcdata& data)
 /// Right shifts (signed and unsigned) can throw away the least significant part
 /// of a concatentation.  The result is a (sign or zero) extension of the most significant part.
 /// Depending on the original shift amount, the extension may still need to be shifted.
-void RuleConcatShift::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleConcatShift::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_RIGHT);
     oplist.push_back(CPUI_INT_SRIGHT);
 }
 
-int4 RuleConcatShift::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleConcatShift::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(1)->isConstant())
         return 0;
 
@@ -7049,16 +6901,12 @@ int4 RuleConcatShift::applyOp(PcodeOp* op, Funcdata& data)
 /// amount must be a multiple of 8.
 ///
 /// `(V << c) s>> c  =>  sext( sub(V, #0) )`
-void RuleLeftRight::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleLeftRight::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_RIGHT);
     oplist.push_back(CPUI_INT_SRIGHT);
 }
 
-int4 RuleLeftRight::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleLeftRight::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(1)->isConstant())
         return 0;
 
@@ -7104,16 +6952,12 @@ int4 RuleLeftRight::applyOp(PcodeOp* op, Funcdata& data)
 /// Similarly: `V << c == d  =>  V & mask == (d >> c)`
 ///
 /// The rule works on both INT_EQUAL and INT_NOTEQUAL.
-void RuleShiftCompare::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleShiftCompare::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_EQUAL);
     oplist.push_back(CPUI_INT_NOTEQUAL);
 }
 
-int4 RuleShiftCompare::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleShiftCompare::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *shiftvn, *constvn, *savn, *mainvn;
     PcodeOp* shiftop;
     int4 sa;
@@ -7302,15 +7146,11 @@ int4 RuleShiftCompare::applyOp(PcodeOp* op, Funcdata& data)
 /// Similarly: `V < W || V != W  =>  V != W`
 ///
 /// Handle INT_SLESS variants as well.
-void RuleLessEqual::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleLessEqual::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_BOOL_OR);
 }
 
-int4 RuleLessEqual::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleLessEqual::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *compvn1, *compvn2, *vnout1, *vnout2;
     PcodeOp *op_less, *op_equal;
     OpCode opc, equalopc;
@@ -7362,9 +7202,7 @@ int4 RuleLessEqual::applyOp(PcodeOp* op, Funcdata& data)
 /// \brief Simplify INT_LESSEQUAL && INT_NOTEQUAL:  `V <= W && V != W  =>  V < W`
 ///
 /// Handle INT_SLESSEQUAL variant.
-void RuleLessNotEqual::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleLessNotEqual::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_BOOL_AND);
 }
 
@@ -7424,9 +7262,7 @@ int4 RuleLessNotEqual::applyOp(PcodeOp* op, Funcdata& data)
 ///   - `V ^ V   => #0`
 ///
 /// Handles other signed, boolean, and floating-point variants.
-void RuleTrivialArith::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleTrivialArith::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_INT_NOTEQUAL,  CPUI_INT_SLESS,      CPUI_INT_LESS,   CPUI_BOOL_XOR,
                     CPUI_BOOL_AND,      CPUI_BOOL_OR,        CPUI_INT_EQUAL,  CPUI_INT_SLESSEQUAL,
                     CPUI_INT_LESSEQUAL, CPUI_INT_XOR,        CPUI_INT_AND,    CPUI_INT_OR,
@@ -7434,9 +7270,7 @@ void RuleTrivialArith::getOpList(vector<uint4>& oplist) const
     oplist.insert(oplist.end(), list, list + 16);
 }
 
-int4 RuleTrivialArith::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleTrivialArith::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn;
     Varnode *in0, *in1;
 
@@ -7500,16 +7334,12 @@ int4 RuleTrivialArith::applyOp(PcodeOp* op, Funcdata& data)
 ///   - `V || true   =>  true`
 ///   - `V ^^ true   =>  !V`
 ///   - `V ^^ false  =>  V`
-void RuleTrivialBool::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleTrivialBool::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_BOOL_AND, CPUI_BOOL_OR, CPUI_BOOL_XOR};
     oplist.insert(oplist.end(), list, list + 3);
 }
 
-int4 RuleTrivialBool::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleTrivialBool::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vnconst = op->getIn(1);
     Varnode* vn;
     uintb val;
@@ -7556,16 +7386,12 @@ int4 RuleTrivialBool::applyOp(PcodeOp* op, Funcdata& data)
 ///   - `zext(V) != c =>  V != c`
 ///   - `zext(V) < c  =>  V < c`
 ///   - `zext(V) <= c =>  V <= c`
-void RuleZextEliminate::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleZextEliminate::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_INT_EQUAL, CPUI_INT_NOTEQUAL, CPUI_INT_LESS, CPUI_INT_LESSEQUAL};
     oplist.insert(oplist.end(), list, list + 4);
 }
 
-int4 RuleZextEliminate::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleZextEliminate::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp* zext;
     Varnode *vn1, *vn2, *newvn;
     uintb val;
@@ -7611,16 +7437,12 @@ int4 RuleZextEliminate::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// This also works converting INT_SLESSEQUAL to INT_LESSEQUAL.
 /// We use the non-zero mask to verify the sign bit is zero.
-void RuleSlessToLess::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSlessToLess::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SLESS);
     oplist.push_back(CPUI_INT_SLESSEQUAL);
 }
 
-int4 RuleSlessToLess::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSlessToLess::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn = op->getIn(0);
     int4 sz = vn->getSize();
     if (signbit_negative(vn->getNZMask(), sz))
@@ -7637,16 +7459,12 @@ int4 RuleSlessToLess::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleZextSless
 /// \brief Transform INT_ZEXT and INT_SLESS:  `zext(V) s< c  =>  V < c`
-void RuleZextSless::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleZextSless::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SLESS);
     oplist.push_back(CPUI_INT_SLESSEQUAL);
 }
 
-int4 RuleZextSless::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleZextSless::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp* zext;
     Varnode *vn1, *vn2;
     int4 smallsize, zextslot, otherslot;
@@ -7690,16 +7508,12 @@ int4 RuleZextSless::applyOp(PcodeOp* op, Funcdata& data)
 ///  - `(V >> X) | (W >> X)  =>  (V | W) >> X`
 ///
 /// Works with INT_ZEXT, INT_SEXT, INT_LEFT, INT_RIGHT, and INT_SRIGHT.
-void RuleBitUndistribute::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleBitUndistribute::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_INT_AND, CPUI_INT_OR, CPUI_INT_XOR};
     oplist.insert(oplist.end(), list, list + 3);
 }
 
-int4 RuleBitUndistribute::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleBitUndistribute::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn1 = op->getIn(0);
     Varnode* vn2 = op->getIn(1);
     Varnode *in1, *in2, *vnextra;
@@ -7774,9 +7588,7 @@ int4 RuleBitUndistribute::applyOp(PcodeOp* op, Funcdata& data)
 ///  - `A && B != A && C     =>  A && (B != C)`
 ///  - `A || B == A || C     =>  A || (B == C)`
 ///  - `A && B == A && C     => !A || (B == C)`
-void RuleBooleanUndistribute::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleBooleanUndistribute::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_EQUAL);
     oplist.push_back(CPUI_INT_NOTEQUAL);
 }
@@ -7789,9 +7601,7 @@ void RuleBooleanUndistribute::getOpList(vector<uint4>& oplist) const
 /// \param rightVn is the second given expression to match
 /// \param rightFlip is flipped if the expressions are complementary
 /// \return \b true if the expressions match
-bool RuleBooleanUndistribute::isMatch(Varnode* leftVn, Varnode* rightVn, bool& rightFlip)
-
-{
+bool RuleBooleanUndistribute::isMatch(Varnode* leftVn, Varnode* rightVn, bool& rightFlip) {
     int4 val = BooleanMatch::evaluate(leftVn, rightVn, 1);
     if (val == BooleanMatch::same)
         return true;
@@ -7802,9 +7612,7 @@ bool RuleBooleanUndistribute::isMatch(Varnode* leftVn, Varnode* rightVn, bool& r
     return false;
 }
 
-int4 RuleBooleanUndistribute::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleBooleanUndistribute::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn0 = op->getIn(0);
     if (!vn0->isWritten())
         return 0;
@@ -7892,9 +7700,7 @@ int4 RuleBooleanUndistribute::applyOp(PcodeOp* op, Funcdata& data)
 ///  - `(A || B) || (!A && C)    =>  A || (B || C)`
 ///  - `(A && B) && (A && C)     =>  A && (B && C)`
 ///  - `(A || B) || (A || C)     =>  A || (B || C)`
-void RuleBooleanDedup::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleBooleanDedup::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_BOOL_AND);
     oplist.push_back(CPUI_BOOL_OR);
 }
@@ -7909,9 +7715,7 @@ void RuleBooleanDedup::getOpList(vector<uint4>& oplist) const
 /// \param rightVn is the second given boolean Varnode to compare
 /// \param isFlip will pass back the type of correlation
 /// \return \b true if the Varnodes are correlated and \b false otherwise
-bool RuleBooleanDedup::isMatch(Varnode* leftVn, Varnode* rightVn, bool& isFlip)
-
-{
+bool RuleBooleanDedup::isMatch(Varnode* leftVn, Varnode* rightVn, bool& isFlip) {
     int4 val = BooleanMatch::evaluate(leftVn, rightVn, 1);
     if (val == BooleanMatch::same) {
         isFlip = false;
@@ -7924,9 +7728,7 @@ bool RuleBooleanDedup::isMatch(Varnode* leftVn, Varnode* rightVn, bool& isFlip)
     return false;
 }
 
-int4 RuleBooleanDedup::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleBooleanDedup::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn0 = op->getIn(0);
     if (!vn0->isWritten())
         return 0;
@@ -8031,16 +7833,12 @@ int4 RuleBooleanDedup::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// Works with both INT_EQUAL and INT_NOTEQUAL.  Both sides of the comparison
 /// must be boolean values.
-void RuleBooleanNegate::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleBooleanNegate::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_INT_NOTEQUAL, CPUI_INT_EQUAL};
     oplist.insert(oplist.end(), list, list + 2);
 }
 
-int4 RuleBooleanNegate::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleBooleanNegate::applyOp(PcodeOp* op, Funcdata& data) {
     OpCode opc;
     Varnode* constvn;
     Varnode* subbool;
@@ -8080,15 +7878,11 @@ int4 RuleBooleanNegate::applyOp(PcodeOp* op, Funcdata& data)
 ///   - `(zext(V) * -1) != -1  =>  V != true`
 ///   - `(zext(V) * -1) & (zext(W) * -1)  =>  zext(V && W) * -1`
 ///   - `(zext(V) * -1) | (zext(W) * -1)  =>  zext(V || W) * -1`
-void RuleBoolZext::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleBoolZext::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_ZEXT);
 }
 
-int4 RuleBoolZext::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleBoolZext::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *boolVn1, *boolVn2;
     PcodeOp *multop1, *actionop;
     PcodeOp *zextop2, *multop2;
@@ -8213,16 +8007,12 @@ int4 RuleBoolZext::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// Verify that the inputs to the logical operator are booleans, then convert
 /// INT_AND to BOOL_AND, INT_OR to BOOL_OR etc.
-void RuleLogic2Bool::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleLogic2Bool::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_INT_AND, CPUI_INT_OR, CPUI_INT_XOR};
     oplist.insert(oplist.end(), list, list + 3);
 }
 
-int4 RuleLogic2Bool::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleLogic2Bool::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* boolVn;
 
     boolVn = op->getIn(0);
@@ -8253,18 +8043,14 @@ int4 RuleLogic2Bool::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleAliasUpdate
 /// \brief Collapse INDIRECTs when there is no longer a possible alias of its output
-void RuleAliasUpdate::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleAliasUpdate::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_STORE);
     oplist.push_back(CPUI_CALL);
     oplist.push_back(CPUI_CALLIND);
     oplist.push_back(CPUI_CALLOTHER);
 }
 
-int4 RuleAliasUpdate::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleAliasUpdate::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->hasAliasUpdate())
         return 0;
     data.opCollapseIndirectsForAlias(op);
@@ -8273,15 +8059,11 @@ int4 RuleAliasUpdate::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleMultiCollapse
 /// \brief Collapse MULTIEQUAL whose inputs all trace to the same value
-void RuleMultiCollapse::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleMultiCollapse::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_MULTIEQUAL);
 }
 
-int4 RuleMultiCollapse::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleMultiCollapse::applyOp(PcodeOp* op, Funcdata& data) {
     vector<Varnode*> skiplist, matchlist;
     Varnode *defcopyr, *copyr;
     bool func_eq, nofunc;
@@ -8398,15 +8180,11 @@ int4 RuleMultiCollapse::applyOp(PcodeOp* op, Funcdata& data)
 /// - `sborrow(V,W) == (V + (W * -1) s< 0)  =>  W s<= V`
 ///
 /// Supports variations where W is constant.
-void RuleSborrow::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSborrow::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SBORROW);
 }
 
-int4 RuleSborrow::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSborrow::applyOp(PcodeOp* op, Funcdata& data) {
     int4 zside;
 
     Varnode* svn = op->getOut();
@@ -8469,15 +8247,11 @@ int4 RuleSborrow::applyOp(PcodeOp* op, Funcdata& data)
 /// - `scarry(V,#W) == (V + #W s< 0)  =>  -#W s<= V`
 ///
 /// Supports variations where W is constant.
-void RuleScarry::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleScarry::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SCARRY);
 }
 
-int4 RuleScarry::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleScarry::applyOp(PcodeOp* op, Funcdata& data) {
     int4 zside;
 
     Varnode* svn = op->getOut();
@@ -8546,16 +8320,12 @@ int4 RuleScarry::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleTrivialShift
 /// \brief Simplify trivial shifts:  `V << 0  =>  V,  V << #64  =>  0`
-void RuleTrivialShift::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleTrivialShift::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_INT_LEFT, CPUI_INT_RIGHT, CPUI_INT_SRIGHT};
     oplist.insert(oplist.end(), list, list + 3);
 }
 
-int4 RuleTrivialShift::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleTrivialShift::applyOp(PcodeOp* op, Funcdata& data) {
     uintb val;
     Varnode* constvn = op->getIn(1);
     if (!constvn->isConstant())
@@ -8580,15 +8350,11 @@ int4 RuleTrivialShift::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// A logical shift of the sign-bit gets converted to an arithmetic shift if it is involved
 /// in an arithmetic expression or a comparison.
-void RuleSignShift::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSignShift::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_RIGHT);
 }
 
-int4 RuleSignShift::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSignShift::applyOp(PcodeOp* op, Funcdata& data) {
     uintb val;
     Varnode* constVn = op->getIn(1);
     if (!constVn->isConstant())
@@ -8638,9 +8404,7 @@ int4 RuleSignShift::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleTestSign
 /// \brief Convert sign-bit test to signed comparison:  `(V s>> 0x1f) != 0   =>  V s< 0`
-void RuleTestSign::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleTestSign::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SRIGHT);
 }
 
@@ -8650,9 +8414,7 @@ void RuleTestSign::getOpList(vector<uint4>& oplist) const
 /// back in the given array.
 /// \param vn is the given sign-bit varnode
 /// \param res is the array for holding the comparison op results
-void RuleTestSign::findComparisons(Varnode* vn, vector<PcodeOp*>& res)
-
-{
+void RuleTestSign::findComparisons(Varnode* vn, vector<PcodeOp*>& res) {
     list<PcodeOp*>::const_iterator iter1;
     iter1 = vn->beginDescend();
     while (iter1 != vn->endDescend()) {
@@ -8666,9 +8428,7 @@ void RuleTestSign::findComparisons(Varnode* vn, vector<PcodeOp*>& res)
     }
 }
 
-int4 RuleTestSign::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleTestSign::applyOp(PcodeOp* op, Funcdata& data) {
     uintb val;
     Varnode* constVn = op->getIn(1);
     if (!constVn->isConstant())
@@ -8724,16 +8484,12 @@ int4 RuleTestSign::applyOp(PcodeOp* op, Funcdata& data)
 ///   - `V || 0 =>  V`
 ///   - `V ^^ 0 =>  V`
 ///   - `V * 1  =>  V`
-void RuleIdentityEl::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleIdentityEl::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_INT_ADD, CPUI_INT_XOR, CPUI_INT_OR, CPUI_BOOL_XOR, CPUI_BOOL_OR, CPUI_INT_MULT};
     oplist.insert(oplist.end(), list, list + 6);
 }
 
-int4 RuleIdentityEl::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleIdentityEl::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* constvn;
     uintb val;
 
@@ -8765,15 +8521,11 @@ int4 RuleIdentityEl::applyOp(PcodeOp* op, Funcdata& data)
 /// \brief Convert INT_LEFT to INT_MULT:  `V << 2  =>  V * 4`
 ///
 /// This only applies if the result is involved in an arithmetic expression.
-void RuleShift2Mult::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleShift2Mult::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_LEFT);
 }
 
-int4 RuleShift2Mult::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleShift2Mult::applyOp(PcodeOp* op, Funcdata& data) {
     int4 flag;
     list<PcodeOp*>::const_iterator desc;
     Varnode *vn, *constvn;
@@ -8823,9 +8575,7 @@ int4 RuleShift2Mult::applyOp(PcodeOp* op, Funcdata& data)
 ///
 ///  - `(zext(V s>> 0x1f) << 0x20) + zext(V)  =>  sext(V)`
 ///  - `(zext(W s>> 0x1f) << 0x20) + X        =>  sext(W) where W = sub(X,0)`
-void RuleShiftPiece::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleShiftPiece::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_OR);
     oplist.push_back(CPUI_INT_XOR);
     oplist.push_back(CPUI_INT_ADD);
@@ -8834,9 +8584,7 @@ void RuleShiftPiece::getOpList(vector<uint4>& oplist) const
 /// Check for both INT_LEFT and INT_MULT forms of multiplying by a constant power of 2.
 /// \param op is the op to check
 /// \return the power (shift amount) or -1 if the op does not match
-int4 RuleShiftPiece::multPowerOf2(PcodeOp* op)
-
-{
+int4 RuleShiftPiece::multPowerOf2(PcodeOp* op) {
     OpCode opc = op->code();
     if (opc != CPUI_INT_LEFT && opc != CPUI_INT_MULT)
         return -1;
@@ -8852,9 +8600,7 @@ int4 RuleShiftPiece::multPowerOf2(PcodeOp* op)
     return -1;
 }
 
-int4 RuleShiftPiece::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleShiftPiece::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp *shiftop, *zextloop, *zexthiop;
     Varnode *vn1, *vn2;
 
@@ -8949,9 +8695,7 @@ int4 RuleShiftPiece::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleCollapseConstants
 /// \brief Collapse constant expressions
-int4 RuleCollapseConstants::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleCollapseConstants::applyOp(PcodeOp* op, Funcdata& data) {
     int4 i;
     Varnode* vn;
 
@@ -8984,15 +8728,11 @@ int4 RuleCollapseConstants::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// If a reference into the constant pool is a constant, convert the CPOOLREF to
 /// a COPY of the constant.  Otherwise just append the type id of the reference to the top.
-void RuleTransformCpool::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleTransformCpool::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_CPOOLREF);
 }
 
-int4 RuleTransformCpool::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleTransformCpool::applyOp(PcodeOp* op, Funcdata& data) {
     if (op->isCpoolTransformed())
         return 0;                    // Already visited
     data.opMarkCpoolTransformed(op); // Mark our visit
@@ -9021,15 +8761,11 @@ int4 RuleTransformCpool::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RulePropagateCopy
 /// \brief Propagate the input of a COPY to all the places that read the output
-void RulePropagateCopy::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePropagateCopy::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_COPY);
 }
 
-int4 RulePropagateCopy::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePropagateCopy::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn = op->getOut();
     Varnode* invn = op->getIn(0);
     if (invn == vn)
@@ -9068,15 +8804,11 @@ int4 RulePropagateCopy::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class Rule2Comp2Mult
 /// \brief Eliminate INT_2COMP:  `-V  =>  V * -1`
-void Rule2Comp2Mult::getOpList(vector<uint4>& oplist) const
-
-{
+void Rule2Comp2Mult::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_2COMP);
 }
 
-int4 Rule2Comp2Mult::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 Rule2Comp2Mult::applyOp(PcodeOp* op, Funcdata& data) {
     data.opSetOpcode(op, CPUI_INT_MULT);
     int4 size = op->getIn(0)->getSize();
     Varnode* negone = data.newConstant(size, calc_mask(size));
@@ -9089,15 +8821,11 @@ int4 Rule2Comp2Mult::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// There is a special case when the constant is zero:
 ///   - `carry(V,0)  => false`
-void RuleCarryElim::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleCarryElim::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_CARRY);
 }
 
-int4 RuleCarryElim::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleCarryElim::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *vn1, *vn2;
 
     vn2 = op->getIn(1);
@@ -9123,15 +8851,11 @@ int4 RuleCarryElim::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleSub2Add
 /// \brief Eliminate INT_SUB:  `V - W  =>  V + W * -1`
-void RuleSub2Add::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSub2Add::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SUB);
 }
 
-int4 RuleSub2Add::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSub2Add::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp* newop;
     Varnode *vn, *newvn;
 
@@ -9152,16 +8876,12 @@ int4 RuleSub2Add::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// The comparison can be INT_EQUAL or INT_NOTEQUAL. This also supports the form:
 ///   - `(V ^ c) == d  => V == (c^d)`
-void RuleXorCollapse::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleXorCollapse::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_EQUAL);
     oplist.push_back(CPUI_INT_NOTEQUAL);
 }
 
-int4 RuleXorCollapse::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleXorCollapse::applyOp(PcodeOp* op, Funcdata& data) {
     uintb coeff1, coeff2;
 
     if (!op->getIn(1)->isConstant())
@@ -9203,16 +8923,12 @@ int4 RuleXorCollapse::applyOp(PcodeOp* op, Funcdata& data)
 ///  - `((V + c) + d)  =>  V + (c+d)`
 ///  - `((V * c) * d)  =>  V * (c*d)`
 ///  - `((V + (W + c)) + d)  =>  (W + (c+d)) + V`
-void RuleAddMultCollapse::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleAddMultCollapse::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_INT_ADD, CPUI_INT_MULT};
     oplist.insert(oplist.end(), list, list + 2);
 }
 
-int4 RuleAddMultCollapse::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleAddMultCollapse::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* c[2]; // Constant varnodes
     Varnode *sub, *sub2, *newvn;
     PcodeOp* subop;
@@ -9303,9 +9019,7 @@ int4 RuleAddMultCollapse::applyOp(PcodeOp* op, Funcdata& data)
 /// \param vn is the given Varnode
 /// \param spc is the address space being loaded from
 /// \return the associated space or NULL if the Varnode is not of the correct form
-AddrSpace* RuleLoadVarnode::correctSpacebase(Architecture* glb, Varnode* vn, AddrSpace* spc)
-
-{
+AddrSpace* RuleLoadVarnode::correctSpacebase(Architecture* glb, Varnode* vn, AddrSpace* spc) {
     if (!vn->isSpacebase())
         return (AddrSpace*)0;
     if (vn->isConstant()) // We have a global pseudo spacebase
@@ -9326,9 +9040,7 @@ AddrSpace* RuleLoadVarnode::correctSpacebase(Architecture* glb, Varnode* vn, Add
 /// \param val is the reference for passing back the constant
 /// \param spc is the space being loaded from
 /// \return the associated space or NULL
-AddrSpace* RuleLoadVarnode::vnSpacebase(Architecture* glb, Varnode* vn, uintb& val, AddrSpace* spc)
-
-{
+AddrSpace* RuleLoadVarnode::vnSpacebase(Architecture* glb, Varnode* vn, uintb& val, AddrSpace* spc) {
     PcodeOp* op;
     Varnode *vn1, *vn2;
     AddrSpace* retspace;
@@ -9370,9 +9082,7 @@ AddrSpace* RuleLoadVarnode::vnSpacebase(Architecture* glb, Varnode* vn, uintb& v
 /// \param op is the STORE or LOAD PcodeOp
 /// \param offoff is a reference to where the offset should get passed back
 /// \return the associated space or NULL
-AddrSpace* RuleLoadVarnode::checkSpacebase(Architecture* glb, PcodeOp* op, uintb& offoff)
-
-{
+AddrSpace* RuleLoadVarnode::checkSpacebase(Architecture* glb, PcodeOp* op, uintb& offoff) {
     Varnode* offvn;
     AddrSpace* loadspace;
 
@@ -9404,15 +9114,11 @@ AddrSpace* RuleLoadVarnode::checkSpacebase(Architecture* glb, PcodeOp* op, uintb
 /// The pointer can either be a constant offset into the LOAD's specified address space,
 /// or it can be a \e spacebase register plus an offset, in which case it points into
 /// the \e spacebase register's address space.
-void RuleLoadVarnode::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleLoadVarnode::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_LOAD);
 }
 
-int4 RuleLoadVarnode::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleLoadVarnode::applyOp(PcodeOp* op, Funcdata& data) {
     int4 size;
     Varnode* newvn;
     AddrSpace* baseoff;
@@ -9447,15 +9153,11 @@ int4 RuleLoadVarnode::applyOp(PcodeOp* op, Funcdata& data)
 /// The pointer can either be a constant offset into the STORE's specified address space,
 /// or it can be a \e spacebase register plus an offset, in which case it points into
 /// the \e spacebase register's address space.
-void RuleStoreVarnode::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleStoreVarnode::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_STORE);
 }
 
-int4 RuleStoreVarnode::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleStoreVarnode::applyOp(PcodeOp* op, Funcdata& data) {
     int4 size;
     AddrSpace* baseoff;
     uintb offoff;
@@ -9532,15 +9234,11 @@ int4 RuleStoreVarnode::applyOp(PcodeOp* op, Funcdata& data)
 ///    - `sub(zext(V),0)  =>  zext(V)`
 ///
 /// This rule also works with INT_SEXT.
-void RuleSubExtComm::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubExtComm::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
-int4 RuleSubExtComm::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubExtComm::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* base = op->getIn(0);
     if (!base->isWritten())
         return 0;
@@ -9588,9 +9286,7 @@ int4 RuleSubExtComm::applyOp(PcodeOp* op, Funcdata& data)
 /// We try to push SUBPIECE earlier in the expression trees (preferring short versions
 /// of ops over long) in the hopes that the SUBPIECE will run into a
 /// constant, a INT_SEXT, or a INT_ZEXT, canceling out
-void RuleSubCommute::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubCommute::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
@@ -9601,9 +9297,7 @@ void RuleSubCommute::getOpList(vector<uint4>& oplist) const
 /// \param maxSize is the given size to shrink the output to
 /// \param data is the function owning the extension
 /// \return the new smaller Varnode
-Varnode* RuleSubCommute::shortenExtension(PcodeOp* extOp, int4 maxSize, Funcdata& data)
-
-{
+Varnode* RuleSubCommute::shortenExtension(PcodeOp* extOp, int4 maxSize, Funcdata& data) {
     Varnode* origOut = extOp->getOut();
     Address addr = origOut->getAddr();
     if (addr.isBigEndian())
@@ -9622,9 +9316,7 @@ Varnode* RuleSubCommute::shortenExtension(PcodeOp* extOp, int4 maxSize, Funcdata
 /// \param data is the function being analyzed
 /// \return true is the PcodeOp is successfully modified
 bool RuleSubCommute::cancelExtensions(PcodeOp* longform, PcodeOp* subOp, Varnode* ext0In, Varnode* ext1In,
-                                      Funcdata& data)
-
-{
+                                      Funcdata& data) {
     int4 maxSize;
     Varnode* outvn = longform->getOut();
     if (outvn->loneDescend() != subOp)
@@ -9658,9 +9350,7 @@ bool RuleSubCommute::cancelExtensions(PcodeOp* longform, PcodeOp* subOp, Varnode
     return true;
 }
 
-int4 RuleSubCommute::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubCommute::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* base = op->getIn(0);
     if (!base->isWritten())
         return 0;
@@ -9812,15 +9502,11 @@ int4 RuleSubCommute::applyOp(PcodeOp* op, Funcdata& data)
 /// This supports forms:
 ///   - `concat( V & c, W)  =>  concat(V,W) & (c<<16 | 0xffff)`
 ///   - `concat( V, W | c)  =>  concat(V,W) | c`
-void RuleConcatCommute::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleConcatCommute::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PIECE);
 }
 
-int4 RuleConcatCommute::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleConcatCommute::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn;
     Varnode *hi, *lo, *newvn;
     PcodeOp *logicop, *newconcat;
@@ -9940,15 +9626,11 @@ int4 RuleConcatCommute::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleConcatZext
 /// \brief Commute PIECE with INT_ZEXT:  `concat(zext(V),W)  =>  zext(concat(V,W))`
-void RuleConcatZext::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleConcatZext::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PIECE);
 }
 
-int4 RuleConcatZext::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleConcatZext::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp* zextop;
     Varnode *hi, *lo;
 
@@ -9982,15 +9664,11 @@ int4 RuleConcatZext::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleZextCommute
 /// \brief Commute INT_ZEXT with INT_RIGHT: `zext(V) >> W  =>  zext(V >> W)`
-void RuleZextCommute::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleZextCommute::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_RIGHT);
 }
 
-int4 RuleZextCommute::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleZextCommute::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* zextvn = op->getIn(0);
     if (!zextvn->isWritten())
         return 0;
@@ -10018,15 +9696,11 @@ int4 RuleZextCommute::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleZextShiftZext
 /// \brief Simplify multiple INT_ZEXT operations: `zext( zext(V) << c )  => zext(V) << c`
-void RuleZextShiftZext::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleZextShiftZext::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_ZEXT);
 }
 
-int4 RuleZextShiftZext::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleZextShiftZext::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* invn = op->getIn(0);
     if (!invn->isWritten())
         return 0;
@@ -10071,17 +9745,13 @@ int4 RuleZextShiftZext::applyOp(PcodeOp* op, Funcdata& data)
 /// \brief Eliminate any INT_AND when the bits it zeroes out are discarded by a shift
 ///
 /// This also allows for bits that aren't discarded but are already zero.
-void RuleShiftAnd::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleShiftAnd::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_RIGHT);
     oplist.push_back(CPUI_INT_LEFT);
     oplist.push_back(CPUI_INT_MULT);
 }
 
-int4 RuleShiftAnd::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleShiftAnd::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* cvn = op->getIn(1);
     if (!cvn->isConstant())
         return 0;
@@ -10132,15 +9802,11 @@ int4 RuleShiftAnd::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleConcatZero
 /// \brief Simplify concatenation with zero:  `concat(V,0)  =>  zext(V) << c`
-void RuleConcatZero::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleConcatZero::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PIECE);
 }
 
-int4 RuleConcatZero::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleConcatZero::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(1)->isConstant())
         return 0;
     if (op->getIn(1)->getOffset() != 0)
@@ -10163,15 +9829,11 @@ int4 RuleConcatZero::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleConcatLeftShift
 /// \brief Simplify concatenation of extended value: `concat(V, zext(W) << c)  =>  concat( concat(V,W), 0)`
-void RuleConcatLeftShift::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleConcatLeftShift::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PIECE);
 }
 
-int4 RuleConcatLeftShift::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleConcatLeftShift::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn2 = op->getIn(1);
     if (!vn2->isWritten())
         return 0;
@@ -10217,15 +9879,11 @@ int4 RuleConcatLeftShift::applyOp(PcodeOp* op, Funcdata& data)
 ///  - `zext( sub( V, 0) )        =>    V & mask`
 ///  - `zext( sub( V, c)          =>    (V >> c*8) & mask`
 ///  - `zext( sub( V, c) >> d )   =>    (V >> (c*8+d)) & mask`
-void RuleSubZext::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubZext::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_ZEXT);
 }
 
-int4 RuleSubZext::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubZext::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *subvn, *basevn, *constvn;
     PcodeOp* subop;
     uintb val;
@@ -10306,15 +9964,11 @@ int4 RuleSubZext::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// This also supports the corner case:
 ///  - `sub(zext(V),c)  =>  0  when c is big enough`
-void RuleSubCancel::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubCancel::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
-int4 RuleSubCancel::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubCancel::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *base, *thruvn;
     int4 offset, outsize, insize, farinsize;
     PcodeOp* extop;
@@ -10375,15 +10029,11 @@ int4 RuleSubCancel::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleShiftSub
 /// \brief Simplify SUBPIECE applied to INT_LEFT: `sub( V << 8*k, c)  =>  sub(V,c-k)`
-void RuleShiftSub::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleShiftSub::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
-int4 RuleShiftSub::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleShiftSub::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(0)->isWritten())
         return 0;
     PcodeOp* shiftop = op->getIn(0)->getDef();
@@ -10414,15 +10064,11 @@ int4 RuleShiftSub::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// There is also the variation:
 ///  - `concat( sub(V,c), sub(V,d) )  => sub(V,d)`
-void RuleHumptyDumpty::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleHumptyDumpty::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PIECE);
 }
 
-int4 RuleHumptyDumpty::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleHumptyDumpty::applyOp(PcodeOp* op, Funcdata& data) {
     uintb pos1, pos2;
     int4 size1, size2;
     Varnode *vn1, *vn2, *root;
@@ -10472,9 +10118,7 @@ int4 RuleHumptyDumpty::applyOp(PcodeOp* op, Funcdata& data)
 ///  - `sub( concat(V,W), 0)  =>  W`
 ///  - `sub( concat(V,W), c)  =>  V`
 ///  - `sub( concat(V,W), c)  =>  sub(V,c)`
-void RuleDumptyHump::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDumptyHump::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
@@ -10528,15 +10172,11 @@ int4 RuleDumptyHump::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// This supports the more general form:
 ///  - `(V & W) | (V & X)  =>  V & (W|X)`
-void RuleHumptyOr::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleHumptyOr::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_OR);
 }
 
-int4 RuleHumptyOr::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleHumptyOr::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *vn1, *vn2;
     Varnode *a, *b, *c, *d;
     PcodeOp *and1, *and2;
@@ -10610,15 +10250,11 @@ int4 RuleHumptyOr::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleSwitchSingle
 /// \brief Convert BRANCHIND with only one computed destination to a BRANCH
-void RuleSwitchSingle::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSwitchSingle::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_BRANCHIND);
 }
 
-int4 RuleSwitchSingle::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSwitchSingle::applyOp(PcodeOp* op, Funcdata& data) {
     BlockBasic* bb = op->getParent();
     if (bb->sizeOut() != 1)
         return 0;
@@ -10676,15 +10312,11 @@ int4 RuleSwitchSingle::applyOp(PcodeOp* op, Funcdata& data)
 /// branch directions as \b true or \b false, but this may conflict with the
 /// natural meaning of the boolean calculation feeding into a CBRANCH.
 /// This Rule introduces a BOOL_NEGATE op as necessary to get the meanings to align.
-void RuleCondNegate::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleCondNegate::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_CBRANCH);
 }
 
-int4 RuleCondNegate::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleCondNegate::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp* newop;
     Varnode *vn, *outvn;
 
@@ -10716,15 +10348,11 @@ int4 RuleCondNegate::applyOp(PcodeOp* op, Funcdata& data)
 ///  - `!(V != W)  =>  V == W`
 ///
 /// This supports signed and floating-point variants as well
-void RuleBoolNegate::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleBoolNegate::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_BOOL_NEGATE);
 }
 
-int4 RuleBoolNegate::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleBoolNegate::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn;
     PcodeOp* flip_op;
     OpCode opc;
@@ -10761,15 +10389,11 @@ int4 RuleBoolNegate::applyOp(PcodeOp* op, Funcdata& data)
 ///  - `V < 0  =>  false`
 ///  - `ffff < V  =>  false`
 ///  - `V < ffff` =>  V != ffff`
-void RuleLess2Zero::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleLess2Zero::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_LESS);
 }
 
-int4 RuleLess2Zero::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleLess2Zero::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *lvn, *rvn;
     lvn = op->getIn(0);
     rvn = op->getIn(1);
@@ -10806,15 +10430,11 @@ int4 RuleLess2Zero::applyOp(PcodeOp* op, Funcdata& data)
 ///  - `V <= 0  =>  V == 0`
 ///  - `ffff <= V  =>  ffff == V`
 ///  - `V <= ffff` =>  true`
-void RuleLessEqual2Zero::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleLessEqual2Zero::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_LESSEQUAL);
 }
 
-int4 RuleLessEqual2Zero::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleLessEqual2Zero::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *lvn, *rvn;
     lvn = op->getIn(0);
     rvn = op->getIn(1);
@@ -10849,9 +10469,7 @@ int4 RuleLessEqual2Zero::applyOp(PcodeOp* op, Funcdata& data)
 /// determining the high bit, return that Varnode.
 /// \param op is the given PcodeOp
 /// \return the Varnode holding the high bit
-Varnode* RuleSLess2Zero::getHiBit(PcodeOp* op)
-
-{
+Varnode* RuleSLess2Zero::getHiBit(PcodeOp* op) {
     OpCode opc = op->code();
     if ((opc != CPUI_INT_ADD) && (opc != CPUI_INT_OR) && (opc != CPUI_INT_XOR))
         return (Varnode*)0;
@@ -10895,15 +10513,11 @@ Varnode* RuleSLess2Zero::getHiBit(PcodeOp* op)
 ///  - `-1 s< (hi + lo)  =>  -1 s< hi`
 ///  - `(hi + lo) s< 0   =>  hi s< 0`
 ///
-void RuleSLess2Zero::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSLess2Zero::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SLESS);
 }
 
-int4 RuleSLess2Zero::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSLess2Zero::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *lvn, *rvn, *coeff, *avn;
     PcodeOp* feedOp;
     OpCode feedOpCode;
@@ -11044,16 +10658,12 @@ int4 RuleSLess2Zero::applyOp(PcodeOp* op, Funcdata& data)
 /// \brief Simplify INT_EQUAL applied to 0: `0 == V + W * -1  =>  V == W  or  0 == V + c  =>  V == -c`
 ///
 /// The Rule also applies to INT_NOTEQUAL comparisons.
-void RuleEqual2Zero::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleEqual2Zero::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_INT_EQUAL, CPUI_INT_NOTEQUAL};
     oplist.insert(oplist.end(), list, list + 2);
 }
 
-int4 RuleEqual2Zero::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleEqual2Zero::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *vn, *vn2, *addvn;
     Varnode *posvn, *unnegvn;
     PcodeOp* addop;
@@ -11113,16 +10723,12 @@ int4 RuleEqual2Zero::applyOp(PcodeOp* op, Funcdata& data)
 ///  - `V * -1 == c  =>  V == -c`
 ///  - `V + c == d  =>  V == (d-c)`
 ///  - `~V == c     =>  V == ~c`
-void RuleEqual2Constant::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleEqual2Constant::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_INT_EQUAL, CPUI_INT_NOTEQUAL};
     oplist.insert(oplist.end(), list, list + 2);
 }
 
-int4 RuleEqual2Constant::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleEqual2Constant::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* cvn = op->getIn(1);
     if (!cvn->isConstant())
         return 0;
@@ -11177,9 +10783,7 @@ int4 RuleEqual2Constant::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void AddTreeState::clear(void)
-
-{
+void AddTreeState::clear(void) {
     multsum = 0;
     nonmultsum = 0;
     biggestNonMultCoeff = 0;
@@ -11202,9 +10806,7 @@ void AddTreeState::clear(void)
 /// of the data-type being pointed to.  This method initializes analysis for the second version, assuming
 /// analysis of the first version has failed.
 /// \return \b true if there is a second version that can still be analyzed
-bool AddTreeState::initAlternateForm(void)
-
-{
+bool AddTreeState::initAlternateForm(void) {
     if (pRelType == (const TypePointerRel*)0)
         return false;
 
@@ -11263,9 +10865,7 @@ AddTreeState::AddTreeState(Funcdata& d, PcodeOp* op, int4 slot) : data(d) {
 /// \param op is the CPUI_INT_MULT operation
 /// \param treeCoeff is constant multiple being applied to the node
 /// \return \b true if there are no multiples of the base data-type size discovered
-bool AddTreeState::checkMultTerm(Varnode* vn, PcodeOp* op, uint8 treeCoeff)
-
-{
+bool AddTreeState::checkMultTerm(Varnode* vn, PcodeOp* op, uint8 treeCoeff) {
     Varnode* vnconst = op->getIn(1);
     Varnode* vnterm = op->getIn(0);
     uint8 val;
@@ -11312,9 +10912,7 @@ bool AddTreeState::checkMultTerm(Varnode* vn, PcodeOp* op, uint8 treeCoeff)
 /// \param vn is the given Varnode term
 /// \param treeCoeff is a constant multiple applied to the entire sub-tree
 /// \return \b true if the sub-tree rooted at the given Varnode contains no multiples
-bool AddTreeState::checkTerm(Varnode* vn, uint8 treeCoeff)
-
-{
+bool AddTreeState::checkTerm(Varnode* vn, uint8 treeCoeff) {
     uint8 val;
     PcodeOp* def;
 
@@ -11370,9 +10968,7 @@ bool AddTreeState::checkTerm(Varnode* vn, uint8 treeCoeff)
 /// \param op is the root of the sub-expression to traverse
 /// \param treeCoeff is a constant multiple applied to the entire additive tree
 /// \return \b true if the given sub-tree contains no multiple nodes
-bool AddTreeState::spanAddTree(PcodeOp* op, uint8 treeCoeff)
-
-{
+bool AddTreeState::spanAddTree(PcodeOp* op, uint8 treeCoeff) {
     bool one_is_non, two_is_non;
 
     one_is_non = checkTerm(op->getIn(0), treeCoeff);
@@ -11399,9 +10995,7 @@ bool AddTreeState::spanAddTree(PcodeOp* op, uint8 treeCoeff)
 
 /// Make final calcultions to determine if a pointer to a sub data-type of the base
 /// data-type is being calculated, which will result in a CPUI_PTRSUB being generated.
-void AddTreeState::calcSubtype(void)
-
-{
+void AddTreeState::calcSubtype(void) {
     uint8 tmpoff = (multsum + nonmultsum) & ptrmask;
     if (size == 0 || tmpoff < size)
         offset = tmpoff;
@@ -11497,9 +11091,7 @@ void AddTreeState::calcSubtype(void)
 /// The data-type from the pointer input (of either a PTRSUB or PTRADD) is propagated to the
 /// output of the PcodeOp.
 /// \param op is the given PcodeOp
-void AddTreeState::assignPropagatedType(PcodeOp* op)
-
-{
+void AddTreeState::assignPropagatedType(PcodeOp* op) {
     Varnode* vn = op->getIn(0);
     Datatype* inType = vn->getTypeReadFacing(op);
     Datatype* newType = op->getOpcode()->propagateType(inType, op, vn, op->getOut(), 0, -1);
@@ -11511,9 +11103,7 @@ void AddTreeState::assignPropagatedType(PcodeOp* op)
 /// This value will be added to the base pointer as a CPUI_PTRADD. The final Varnode produced
 /// by the sum is returned.  If there are no multiples, null is returned.
 /// \return the output Varnode of the multiple tree or null
-Varnode* AddTreeState::buildMultiples(void)
-
-{
+Varnode* AddTreeState::buildMultiples(void) {
     Varnode* resNode;
 
     // Be sure to preserve sign in division below
@@ -11545,9 +11135,7 @@ Varnode* AddTreeState::buildMultiples(void)
 /// Correct for any double counting of non-multiple constants.
 /// Return the final Varnode holding the sum or null if there are no terms.
 /// \return the final Varnode or null
-Varnode* AddTreeState::buildExtra(void)
-
-{
+Varnode* AddTreeState::buildExtra(void) {
     Varnode* resNode = (Varnode*)0;
     for (int4 i = 0; i < nonmult.size(); ++i) {
         Varnode* vn = nonmult[i];
@@ -11578,9 +11166,7 @@ Varnode* AddTreeState::buildExtra(void)
 /// The base data-type being pointed to is unit sized (or smaller).  Everything is a multiple, so an ADD
 /// is always converted into a PTRADD.
 /// \return \b true if the degenerate transform was applied
-bool AddTreeState::buildDegenerate(void)
-
-{
+bool AddTreeState::buildDegenerate(void) {
     if (baseType->getAlignSize() < ct->getWordSize())
         // If the size is really less than scale, there is
         // probably some sort of padding going on
@@ -11598,9 +11184,7 @@ bool AddTreeState::buildDegenerate(void)
 }
 
 /// \return \b true if a transform was applied
-bool AddTreeState::apply(void)
-
-{
+bool AddTreeState::apply(void) {
     if (isDegenerate)
         return buildDegenerate();
     spanAddTree(baseOp, 1);
@@ -11647,9 +11231,7 @@ bool AddTreeState::apply(void)
 /// \e non-multiple pieces.  Rewrite the tree as a pointer expression, putting
 /// any \e multiple pieces into a PTRADD operation, creating a PTRSUB if a sub
 /// data-type offset has been calculated, and preserving and remaining terms.
-void AddTreeState::buildTree(void)
-
-{
+void AddTreeState::buildTree(void) {
     Varnode* multNode = buildMultiples();
     Varnode* extraNode = buildExtra();
     PcodeOp* newop = (PcodeOp*)0;
@@ -11701,9 +11283,7 @@ void AddTreeState::buildTree(void)
 /// \param op is the given op
 /// \param slot is the input slot of the putative base pointer
 /// \return \b true if the indicated slot holds the preferred pointer
-bool RulePtrArith::verifyPreferredPointer(PcodeOp* op, int4 slot)
-
-{
+bool RulePtrArith::verifyPreferredPointer(PcodeOp* op, int4 slot) {
     Varnode* vn = op->getIn(slot);
     if (!vn->isWritten())
         return true;
@@ -11731,9 +11311,7 @@ bool RulePtrArith::verifyPreferredPointer(PcodeOp* op, int4 slot)
 /// \param op is the given INT_ADD
 /// \param slot is the index of the pointer
 /// \return the command code
-int4 RulePtrArith::evaluatePointerExpression(PcodeOp* op, int4 slot)
-
-{
+int4 RulePtrArith::evaluatePointerExpression(PcodeOp* op, int4 slot) {
     int4 res = 1;   // Assume we are going to push
     int4 count = 0; // Count descendants
     Varnode* ptrBase = op->getIn(slot);
@@ -11793,15 +11371,11 @@ int4 RulePtrArith::evaluatePointerExpression(PcodeOp* op, int4 slot)
 /// We need to be wary of most things being in the units of the
 /// space being pointed at. Type calculations are always in bytes
 /// so we need to convert between space units and bytes.
-void RulePtrArith::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePtrArith::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_ADD);
 }
 
-int4 RulePtrArith::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePtrArith::applyOp(PcodeOp* op, Funcdata& data) {
     int4 slot;
     const Datatype* ct = (const Datatype*)0; // Unnecessary initialization
 
@@ -11838,16 +11412,12 @@ int4 RulePtrArith::applyOp(PcodeOp* op, Funcdata& data)
 /// this is happening if we load or store too little data from the pointer, interpreting
 /// it as a pointer to the structure.  This Rule then applies a PTRSUB(,0) to the pointer
 /// to drill down to the first component.
-void RuleStructOffset0::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleStructOffset0::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_LOAD, CPUI_STORE};
     oplist.insert(oplist.end(), list, list + 2);
 }
 
-int4 RuleStructOffset0::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleStructOffset0::applyOp(PcodeOp* op, Funcdata& data) {
     int4 movesize; // Number of bytes being moved by load or store
 
     if (!data.hasTypeRecoveryStarted())
@@ -11937,9 +11507,7 @@ int4 RuleStructOffset0::applyOp(PcodeOp* op, Funcdata& data)
 /// \param op is the PcodeOp to which the duplicate should be an output
 /// \param data is the function to add the duplicate to
 /// \return the duplicate Varnode
-Varnode* RulePushPtr::buildVarnodeOut(Varnode* vn, PcodeOp* op, Funcdata& data)
-
-{
+Varnode* RulePushPtr::buildVarnodeOut(Varnode* vn, PcodeOp* op, Funcdata& data) {
     if (vn->isAddrTied() || vn->getSpace()->getType() == IPTR_INTERNAL)
         return data.newUniqueOut(vn->getSize(), op);
     return data.newVarnodeOut(vn->getSize(), vn->getAddr(), op);
@@ -11952,9 +11520,7 @@ Varnode* RulePushPtr::buildVarnodeOut(Varnode* vn, PcodeOp* op, Funcdata& data)
 /// to the result list.
 /// \param reslist is the result list to be populated
 /// \param vn is the offset Varnode being added to the pointer
-void RulePushPtr::collectDuplicateNeeds(vector<PcodeOp*>& reslist, Varnode* vn)
-
-{
+void RulePushPtr::collectDuplicateNeeds(vector<PcodeOp*>& reslist, Varnode* vn) {
     for (;;) {
         if (!vn->isWritten())
             return;
@@ -11983,9 +11549,7 @@ void RulePushPtr::collectDuplicateNeeds(vector<PcodeOp*>& reslist, Varnode* vn)
 /// The (original) PcodeOp is destroyed.
 /// \param op is the given PcodeOp to duplicate
 /// \param data is function to build duplicates in
-void RulePushPtr::duplicateNeed(PcodeOp* op, Funcdata& data)
-
-{
+void RulePushPtr::duplicateNeed(PcodeOp* op, Funcdata& data) {
     Varnode* outVn = op->getOut();
     Varnode* inVn = op->getIn(0);
     int num = op->numInput();
@@ -12013,15 +11577,11 @@ void RulePushPtr::duplicateNeed(PcodeOp* op, Funcdata& data)
 ///
 /// This is part of the normalizing process for pointer expressions. The pointer should be added last
 /// onto the expression calculating the offset into its data-type.
-void RulePushPtr::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePushPtr::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_ADD);
 }
 
-int4 RulePushPtr::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePushPtr::applyOp(PcodeOp* op, Funcdata& data) {
     int4 slot;
     Varnode* vni = (Varnode*)0;
 
@@ -12082,15 +11642,11 @@ int4 RulePushPtr::applyOp(PcodeOp* op, Funcdata& data)
 /// It is possible for Varnodes to be assigned incorrect types in the
 /// middle of simplification. This leads to incorrect PTRADD conversions.
 /// Once the correct type is found, the PTRADD must be converted back to an INT_ADD.
-void RulePtraddUndo::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePtraddUndo::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PTRADD);
 }
 
-int4 RulePtraddUndo::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePtraddUndo::applyOp(PcodeOp* op, Funcdata& data) {
     if (!data.hasTypeRecoveryStarted())
         return 0;
     int4 size = (int4)op->getIn(2)->getOffset(); // Size the PTRADD thinks we are pointing
@@ -12118,9 +11674,7 @@ const int4 RulePtrsubUndo::DEPTH_LIMIT = 8;
 /// Incorrect data-types may be assigned to Varnodes in the middle of simplification. This causes
 /// incorrect PTRSUBs, which are discovered later. This rule converts the PTRSUB back to an INT_ADD
 /// when the mistake is discovered.
-void RulePtrsubUndo::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePtrsubUndo::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PTRSUB);
 }
 
@@ -12133,9 +11687,7 @@ void RulePtrsubUndo::getOpList(vector<uint4>& oplist) const
 /// \param multiplier will hold the biggest constant multiplier or 0, if no multiplier is present
 /// \param maxLevel is the maximum depth to search in the tree
 /// \return the sum of all constants in the additive expression
-int8 RulePtrsubUndo::getConstOffsetBack(Varnode* vn, int8& multiplier, int4 maxLevel)
-
-{
+int8 RulePtrsubUndo::getConstOffsetBack(Varnode* vn, int8& multiplier, int4 maxLevel) {
     multiplier = 0;
     int8 submultiplier;
     if (vn->isConstant())
@@ -12174,9 +11726,7 @@ int8 RulePtrsubUndo::getConstOffsetBack(Varnode* vn, int8& multiplier, int4 maxL
 /// multiplicative term in the expression.
 /// \param op is the given PTRSUB
 /// \param multiplier will hold the biggest multiplicative coefficient or 0, if no INT_MULT or PTRADD is present.
-int8 RulePtrsubUndo::getExtraOffset(PcodeOp* op, int8& multiplier)
-
-{
+int8 RulePtrsubUndo::getExtraOffset(PcodeOp* op, int8& multiplier) {
     int8 extra = 0;
     multiplier = 0;
     int8 submultiplier;
@@ -12223,9 +11773,7 @@ int8 RulePtrsubUndo::getExtraOffset(PcodeOp* op, int8& multiplier)
 /// \param maxLevel is the maximum depth to recurse
 /// \param data is the function containing the expression
 /// \return the sum of all constants that are removed
-int8 RulePtrsubUndo::removeLocalAddRecurse(PcodeOp* op, int4 slot, int4 maxLevel, Funcdata& data)
-
-{
+int8 RulePtrsubUndo::removeLocalAddRecurse(PcodeOp* op, int4 slot, int4 maxLevel, Funcdata& data) {
     Varnode* vn = op->getIn(slot);
     if (!vn->isWritten())
         return 0;
@@ -12257,9 +11805,7 @@ int8 RulePtrsubUndo::removeLocalAddRecurse(PcodeOp* op, int4 slot, int4 maxLevel
 /// \param vn is the given Varnode
 /// \param data is the function containing the expression
 /// \return the sum of all constants that are removed
-int8 RulePtrsubUndo::removeLocalAdds(Varnode* vn, Funcdata& data)
-
-{
+int8 RulePtrsubUndo::removeLocalAdds(Varnode* vn, Funcdata& data) {
     int8 extra = 0;
     PcodeOp* op = vn->loneDescend();
     Varnode* nextVn = vn;
@@ -12306,9 +11852,7 @@ int8 RulePtrsubUndo::removeLocalAdds(Varnode* vn, Funcdata& data)
     return extra;
 }
 
-int4 RulePtrsubUndo::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePtrsubUndo::applyOp(PcodeOp* op, Funcdata& data) {
     if (!data.hasTypeRecoveryStarted())
         return 0;
 
@@ -12334,9 +11878,7 @@ int4 RulePtrsubUndo::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleMultNegOne
 /// \brief Cleanup: Convert INT_2COMP from INT_MULT:  `V * -1  =>  -V`
-void RuleMultNegOne::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleMultNegOne::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_MULT);
 }
 
@@ -12357,15 +11899,11 @@ int4 RuleMultNegOne::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleAddUnsigned
 /// \brief Cleanup:  Convert INT_ADD of constants to INT_SUB:  `V + 0xff...  =>  V - 0x00...`
-void RuleAddUnsigned::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleAddUnsigned::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_ADD);
 }
 
-int4 RuleAddUnsigned::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleAddUnsigned::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* constvn = op->getIn(1);
 
     if (!constvn->isConstant())
@@ -12403,15 +11941,11 @@ int4 RuleAddUnsigned::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class Rule2Comp2Sub
 /// \brief Cleanup: Convert INT_ADD back to INT_SUB: `V + -W  ==> V - W`
-void Rule2Comp2Sub::getOpList(vector<uint4>& oplist) const
-
-{
+void Rule2Comp2Sub::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_2COMP);
 }
 
-int4 Rule2Comp2Sub::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 Rule2Comp2Sub::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp* addop = op->getOut()->loneDescend();
     if (addop == (PcodeOp*)0)
         return 0;
@@ -12432,15 +11966,11 @@ int4 Rule2Comp2Sub::applyOp(PcodeOp* op, Funcdata& data)
 /// from a structure. If so, mark the op as requiring special printing and return.
 /// If the lone descendant of the SUBPIECE is a INT_RIGHT or INT_SRIGHT,
 /// we lump that into the shift as well.
-void RuleSubRight::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubRight::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
-int4 RuleSubRight::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubRight::applyOp(PcodeOp* op, Funcdata& data) {
     if (op->doesSpecialPrinting())
         return 0;
     if (op->getIn(0)->getTypeReadFacing(op)->isPieceStructured()) {
@@ -12511,9 +12041,7 @@ int4 RuleSubRight::applyOp(PcodeOp* op, Funcdata& data)
 /// \param slot is the input slot receiving the collapsed PTRSUB
 /// \param val is the constant pointer value
 /// \return \b true if the descendant was collapsed
-bool RulePtrsubCharConstant::pushConstFurther(Funcdata& data, TypePointer* outtype, PcodeOp* op, int4 slot, uintb val)
-
-{
+bool RulePtrsubCharConstant::pushConstFurther(Funcdata& data, TypePointer* outtype, PcodeOp* op, int4 slot, uintb val) {
     if (op->code() != CPUI_PTRADD)
         return false; // Must be a PTRADD
     if (slot != 0)
@@ -12539,15 +12067,11 @@ bool RulePtrsubCharConstant::pushConstFurther(Funcdata& data, TypePointer* outty
 /// If a SUBPIECE refers to a global symbol, the output of the SUBPIECE is a (char *),
 /// and the address is read-only, then get rid of the SUBPIECE in favor
 /// of printing a constant string.
-void RulePtrsubCharConstant::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePtrsubCharConstant::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PTRSUB);
 }
 
-int4 RulePtrsubCharConstant::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePtrsubCharConstant::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* sb = op->getIn(0);
     Datatype* sbType = sb->getTypeReadFacing(op);
     if (sbType->getMetatype() != TYPE_PTR)
@@ -12605,16 +12129,12 @@ int4 RulePtrsubCharConstant::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// By making the extension operation part of each pointer calculation (where it is usually an implied cast),
 /// we can frequently eliminate an explicit variable that would just hold the extension.
-void RuleExtensionPush::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleExtensionPush::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_ZEXT);
     oplist.push_back(CPUI_INT_SEXT);
 }
 
-int4 RuleExtensionPush::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleExtensionPush::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* inVn = op->getIn(0);
     if (inVn->isConstant())
         return 0;
@@ -12663,9 +12183,7 @@ int4 RuleExtensionPush::applyOp(PcodeOp* op, Funcdata& data)
 /// \param vn is the given Varnode
 /// \param baseOffset is used to pass back the starting offset
 /// \return the structure or array data-type, or null otherwise
-Datatype* RulePieceStructure::determineDatatype(Varnode* vn, int4& baseOffset)
-
-{
+Datatype* RulePieceStructure::determineDatatype(Varnode* vn, int4& baseOffset) {
     Datatype* ct = vn->getStructuredType();
     if (ct == (Datatype*)0)
         return ct;
@@ -12702,9 +12220,7 @@ Datatype* RulePieceStructure::determineDatatype(Varnode* vn, int4& baseOffset)
 /// \param offset is the start of the given range
 /// \param size is the number of bytes in the range
 /// \return \b true if the range spans multiple elements
-bool RulePieceStructure::spanningRange(Datatype* ct, int4 offset, int4 size)
-
-{
+bool RulePieceStructure::spanningRange(Datatype* ct, int4 offset, int4 size) {
     if (offset + size > ct->getSize())
         return false;
     int8 newOff = offset;
@@ -12730,9 +12246,7 @@ bool RulePieceStructure::spanningRange(Datatype* ct, int4 offset, int4 size)
 /// \param offset is the byte offset of the \e output within the parent data-type
 /// \param data is the function containing the operation
 /// \return true if the INT_ZEXT was successfully converted
-bool RulePieceStructure::convertZextToPiece(PcodeOp* zext, Datatype* ct, int4 offset, Funcdata& data)
-
-{
+bool RulePieceStructure::convertZextToPiece(PcodeOp* zext, Datatype* ct, int4 offset, Funcdata& data) {
     Varnode* outvn = zext->getOut();
     Varnode* invn = zext->getIn(0);
     if (invn->isConstant())
@@ -12763,9 +12277,7 @@ bool RulePieceStructure::convertZextToPiece(PcodeOp* zext, Datatype* ct, int4 of
 /// \param structuredType is the parent data-type for the tree
 /// \param data is the function containing the tree
 /// \return \b true if any INT_ZEXT replacement was performed
-bool RulePieceStructure::findReplaceZext(vector<PieceNode>& stack, Datatype* structuredType, Funcdata& data)
-
-{
+bool RulePieceStructure::findReplaceZext(vector<PieceNode>& stack, Datatype* structuredType, Funcdata& data) {
     bool change = false;
     for (int4 i = 0; i < stack.size(); ++i) {
         PieceNode& node(stack[i]);
@@ -12791,9 +12303,7 @@ bool RulePieceStructure::findReplaceZext(vector<PieceNode>& stack, Datatype* str
 /// \param root is the root of the CONCAT tree
 /// \param leaf is the given leaf Varnode
 /// \return \b true if the two Varnodes should be in different symbols
-bool RulePieceStructure::separateSymbol(Varnode* root, Varnode* leaf)
-
-{
+bool RulePieceStructure::separateSymbol(Varnode* root, Varnode* leaf) {
     if (root->getSymbolEntry() != leaf->getSymbolEntry())
         return true; // Forced to be different symbols
     if (root->isAddrTied())
@@ -12818,16 +12328,12 @@ bool RulePieceStructure::separateSymbol(Varnode* root, Varnode* leaf)
 ///
 /// Set properties so that a CONCAT expression like `v = CONCAT(CONCAT(v1,v2),CONCAT(v3,v4))` gets
 /// rendered as a sequence of separate write statements. `v.field1 = v1; v.field2 = v2; v.field3 = v3; v.field4 = v4;`
-void RulePieceStructure::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePieceStructure::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PIECE);
     oplist.push_back(CPUI_INT_ZEXT);
 }
 
-int4 RulePieceStructure::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePieceStructure::applyOp(PcodeOp* op, Funcdata& data) {
     if (op->isPartialRoot())
         return 0; // Check if CONCAT tree already been visited
     Varnode* outvn = op->getOut();
@@ -12923,15 +12429,11 @@ int4 RulePieceStructure::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleAndStructure
 /// \brief Convert `and(x,#mask) => zext(sub(x,#c)` when the mask corresponds to a field access
-void RuleAndStructure::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleAndStructure::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_AND);
 }
 
-int4 RuleAndStructure::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleAndStructure::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* cvn = op->getIn(1);
     if (!cvn->isConstant())
         return 0;
@@ -12984,15 +12486,11 @@ int4 RuleAndStructure::applyOp(PcodeOp* op, Funcdata& data)
 /// The form looks like:
 ///  - `sub( V>>n ,c )  =>  sub( V, c+k/8 ) >> (n-k)  where k = (n/8)*8`  or
 ///  - `sub( V>>n, c )  =>  ext( sub( V, c+k/8 ) )  if n is big`
-void RuleSubNormal::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubNormal::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
-int4 RuleSubNormal::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubNormal::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* shiftout = op->getIn(0);
     if (!shiftout->isWritten())
         return 0;
@@ -13071,16 +12569,12 @@ int4 RuleSubNormal::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// If the sign bit of both the numerator and denominator of a signed division (or remainder)
 /// are zero, then convert to the unsigned form of the operation.
-void RulePositiveDiv::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePositiveDiv::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SDIV);
     oplist.push_back(CPUI_INT_SREM);
 }
 
-int4 RulePositiveDiv::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePositiveDiv::applyOp(PcodeOp* op, Funcdata& data) {
     int4 sa = op->getOut()->getSize();
     if (sa > sizeof(uintb))
         return 0;
@@ -13102,17 +12596,13 @@ int4 RulePositiveDiv::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// where n = d + b*8, and the left-shift signedness (if it exists)
 /// matches the extension signedness.
-void RuleDivTermAdd::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDivTermAdd::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
     oplist.push_back(CPUI_INT_RIGHT);  // added
     oplist.push_back(CPUI_INT_SRIGHT); // added
 }
 
-int4 RuleDivTermAdd::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleDivTermAdd::applyOp(PcodeOp* op, Funcdata& data) {
     uint4 n;
     OpCode shiftopc;
     PcodeOp* subop = findSubshift(op, n, shiftopc);
@@ -13234,15 +12724,11 @@ PcodeOp* RuleDivTermAdd::findSubshift(PcodeOp* op, uint4& n, OpCode& shiftopc)
 ///
 /// where n = d*8. All extensions and right-shifts must be unsigned
 /// n must be equal to the size of SUBPIECE's truncation.
-void RuleDivTermAdd2::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDivTermAdd2::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_RIGHT);
 }
 
-int4 RuleDivTermAdd2::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleDivTermAdd2::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(1)->isConstant())
         return 0;
     if (op->getIn(1)->getOffset() != 1)
@@ -13356,9 +12842,7 @@ int4 RuleDivTermAdd2::applyOp(PcodeOp* op, Funcdata& data)
 /// \param xsize will hold the number of (non-zero) bits in the numerand
 /// \param extopc holds whether the extension is INT_ZEXT or INT_SEXT
 /// \return the extended numerand if possible, or the unextended numerand, or NULL
-Varnode* RuleDivOpt::findForm(PcodeOp* op, uint4& n, uint8* y, uint4& xsize, OpCode& extopc)
-
-{
+Varnode* RuleDivOpt::findForm(PcodeOp* op, uint4& n, uint8* y, uint4& xsize, OpCode& extopc) {
     PcodeOp* curOp = op;
     OpCode shiftopc = curOp->code();
     if (shiftopc == CPUI_INT_RIGHT || shiftopc == CPUI_INT_SRIGHT) {
@@ -13450,9 +12934,7 @@ Varnode* RuleDivOpt::findForm(PcodeOp* op, uint4& n, uint8* y, uint4& xsize, OpC
 /// \param y is the (up to 128-bit) multiplicative coefficient
 /// \param xsize is the maximum power of 2
 /// \return the divisor or 0 if the checks fail
-uintb RuleDivOpt::calcDivisor(uint4 n, uint8* y, uint4 xsize)
-
-{
+uintb RuleDivOpt::calcDivisor(uint4 n, uint8* y, uint4 xsize) {
     if (n > 127 || xsize > 64)
         return 0; // Not enough precision
     uint8 power[2];
@@ -13507,9 +12989,7 @@ uintb RuleDivOpt::calcDivisor(uint4 n, uint8* y, uint4 xsize)
 /// \param firstVn is the first given Varnode
 /// \param replaceVn is the Varnode to replace it with in each extraction
 /// \param data is the function holding the Varnodes
-void RuleDivOpt::moveSignBitExtraction(Varnode* firstVn, Varnode* replaceVn, Funcdata& data)
-
-{
+void RuleDivOpt::moveSignBitExtraction(Varnode* firstVn, Varnode* replaceVn, Funcdata& data) {
     vector<Varnode*> testList;
     testList.push_back(firstVn);
     if (firstVn->isWritten()) {
@@ -13558,9 +13038,7 @@ void RuleDivOpt::moveSignBitExtraction(Varnode* firstVn, Varnode* replaceVn, Fun
 /// the SUBPIECE followed by INT_SRIGHT.  The containing form would supersede.
 /// \param op is the root of the form to check
 /// \return \b true if it is (possibly) contained in a superseding form
-bool RuleDivOpt::checkFormOverlap(PcodeOp* op)
-
-{
+bool RuleDivOpt::checkFormOverlap(PcodeOp* op) {
     if (op->code() != CPUI_SUBPIECE)
         return false;
     Varnode* vn = op->getOut();
@@ -13589,17 +13067,13 @@ bool RuleDivOpt::checkFormOverlap(PcodeOp* op)
 /// The unsigned and signed variants are:
 ///   - `sub( (zext(V)*c), d) >> e   =>  V / (2^n/(c-1)) where n = d*8 + e`
 ///   - `sub( (sext(V)*c), d) s>> e =>  V s/ (2^n/(c-1)) where n = d*8 + e`
-void RuleDivOpt::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDivOpt::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
     oplist.push_back(CPUI_INT_RIGHT);
     oplist.push_back(CPUI_INT_SRIGHT);
 }
 
-int4 RuleDivOpt::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleDivOpt::applyOp(PcodeOp* op, Funcdata& data) {
     uint4 n, xsize;
     uint8 y[2];
     OpCode extOpc;
@@ -13662,15 +13136,11 @@ int4 RuleDivOpt::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleSignDiv2
 /// \brief Convert INT_SRIGHT form into INT_SDIV:  `(V + -1*(V s>> 31)) s>> 1  =>  V s/ 2`
-void RuleSignDiv2::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSignDiv2::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SRIGHT);
 }
 
-int4 RuleSignDiv2::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSignDiv2::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *addout, *multout, *shiftout, *a;
     PcodeOp *addop, *multop, *shiftop;
 
@@ -13726,16 +13196,12 @@ int4 RuleSignDiv2::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleDivChain
 /// \brief Collapse two consecutive divisions:  `(x / c1) / c2  =>  x / (c1*c2)`
-void RuleDivChain::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDivChain::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_DIV);
     oplist.push_back(CPUI_INT_SDIV);
 }
 
-int4 RuleDivChain::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleDivChain::applyOp(PcodeOp* op, Funcdata& data) {
     OpCode opc2 = op->code();
     Varnode* constVn2 = op->getIn(1);
     if (!constVn2->isConstant())
@@ -13786,15 +13252,11 @@ int4 RuleDivChain::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleSignForm
 /// \brief Normalize sign extraction:  `sub(sext(V),c)  =>  V s>> 31`
-void RuleSignForm::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSignForm::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
-int4 RuleSignForm::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSignForm::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode *sextout, *a;
     PcodeOp* sextop;
 
@@ -13823,15 +13285,11 @@ int4 RuleSignForm::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// V and small must be small enough so that there is no overflow in the INT_MULT.
 /// The SUBPIECE must be extracting the high part of the INT_MULT.
-void RuleSignForm2::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSignForm2::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SRIGHT);
 }
 
-int4 RuleSignForm2::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSignForm2::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* constVn = op->getIn(1);
     if (!constVn->isConstant())
         return 0;
@@ -13890,15 +13348,11 @@ int4 RuleSignForm2::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleSignNearMult
 /// \brief Simplify division form: `(V + (V s>> 0x1f)>>(32-n)) & (-1<<n)  =>  (V s/ 2^n) * 2^n`
-void RuleSignNearMult::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSignNearMult::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_AND);
 }
 
-int4 RuleSignNearMult::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSignNearMult::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(1)->isConstant())
         return 0;
     if (!op->getIn(0)->isWritten())
@@ -13966,16 +13420,12 @@ int4 RuleSignNearMult::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleModOpt
 /// \brief Simplify expressions that optimize INT_REM and INT_SREM
-void RuleModOpt::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleModOpt::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_DIV);
     oplist.push_back(CPUI_INT_SDIV);
 }
 
-int4 RuleModOpt::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleModOpt::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp *multop, *addop;
     Varnode *div, *x, *outvn, *outvn2, *div2;
     list<PcodeOp*>::const_iterator iter1, iter2;
@@ -14035,15 +13485,11 @@ int4 RuleModOpt::applyOp(PcodeOp* op, Funcdata& data)
 /// \brief Convert INT_SREM forms:  `(V + (sign >> (64-n)) & (2^n-1)) - (sign >> (64-n)  =>  V s% 2^n`
 ///
 /// Note: `sign = V s>> 63`  The INT_AND may be performed on a truncated result and then reextended.
-void RuleSignMod2nOpt::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSignMod2nOpt::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_RIGHT);
 }
 
-int4 RuleSignMod2nOpt::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSignMod2nOpt::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(1)->isConstant())
         return 0;
     int4 shiftAmt = op->getIn(1)->getOffset();
@@ -14161,9 +13607,7 @@ int4 RuleSignMod2nOpt::applyOp(PcodeOp* op, Funcdata& data)
 /// If not, null is returned.  Otherwise the Varnode whose sign is extracted is returned.
 /// \param outVn is the given Varnode
 /// \return the Varnode being extracted or null
-Varnode* RuleSignMod2nOpt::checkSignExtraction(Varnode* outVn)
-
-{
+Varnode* RuleSignMod2nOpt::checkSignExtraction(Varnode* outVn) {
     if (!outVn->isWritten())
         return 0;
     PcodeOp* signOp = outVn->getDef();
@@ -14185,15 +13629,11 @@ Varnode* RuleSignMod2nOpt::checkSignExtraction(Varnode* outVn)
 ///
 /// Note: `sign = V s>> 63`  The INT_AND may be performed on a truncated result and then reextended.
 /// This is a specialized form of RuleSignMod2nOpt.
-void RuleSignMod2Opt::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSignMod2Opt::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_AND);
 }
 
-int4 RuleSignMod2Opt::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSignMod2Opt::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* constVn = op->getIn(1);
     if (!constVn->isConstant())
         return 0;
@@ -14277,15 +13717,11 @@ int4 RuleSignMod2Opt::applyOp(PcodeOp* op, Funcdata& data)
 /// \brief Convert INT_SREM form:  `V - (Vadj & ~(2^n-1)) =>  V s% 2^n`
 ///
 /// Note: `Vadj = (V<0) ? V + 2^n-1 : V`
-void RuleSignMod2nOpt2::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSignMod2nOpt2::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_MULT);
 }
 
-int4 RuleSignMod2nOpt2::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSignMod2nOpt2::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* constVn = op->getIn(1);
     if (!constVn->isConstant())
         return 0;
@@ -14345,9 +13781,7 @@ int4 RuleSignMod2nOpt2::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// \param op is the possible root INT_ADD of the form
 /// \return the Varnode V in the form, or null if the form doesn't match
-Varnode* RuleSignMod2nOpt2::checkSignExtForm(PcodeOp* op)
-
-{
+Varnode* RuleSignMod2nOpt2::checkSignExtForm(PcodeOp* op) {
     int4 slot;
     for (slot = 0; slot < 2; ++slot) {
         Varnode* minusVn = op->getIn(slot);
@@ -14385,9 +13819,7 @@ Varnode* RuleSignMod2nOpt2::checkSignExtForm(PcodeOp* op)
 /// \param op is the MULTIEQUAL
 /// \param npow is the constant 2^n
 /// \return the Varnode V in the form, or null if the form doesn't match
-Varnode* RuleSignMod2nOpt2::checkMultiequalForm(PcodeOp* op, uintb npow)
-
-{
+Varnode* RuleSignMod2nOpt2::checkMultiequalForm(PcodeOp* op, uintb npow) {
     if (op->numInput() != 2)
         return (Varnode*)0;
     npow -= 1; // 2^n - 1
@@ -14446,15 +13878,11 @@ Varnode* RuleSignMod2nOpt2::checkMultiequalForm(PcodeOp* op, uintb npow)
 
 /// \class RuleSegment
 /// \brief Propagate constants through a SEGMENTOP
-void RuleSegment::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSegment::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SEGMENTOP);
 }
 
-int4 RuleSegment::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSegment::applyOp(PcodeOp* op, Funcdata& data) {
     SegmentOp* segdef = data.getArch()->userops.getSegmentOp(op->getIn(0)->getSpaceFromConst()->getIndex());
     if (segdef == (SegmentOp*)0)
         throw LowlevelError("Segment operand missing definition");
@@ -14502,9 +13930,7 @@ RulePtrFlow::RulePtrFlow(const string& g, Architecture* conf) : Rule(g, 0, "ptrf
     hasTruncations = glb->getDefaultDataSpace()->isTruncated();
 }
 
-void RulePtrFlow::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePtrFlow::getOpList(vector<uint4>& oplist) const {
     if (!hasTruncations)
         return; // Only stick ourselves into pool if aggresiveness is turned on
     oplist.push_back(CPUI_STORE);
@@ -14523,9 +13949,7 @@ void RulePtrFlow::getOpList(vector<uint4>& oplist) const
 ///
 /// \param op is the PcodeOp
 /// \return \b true if ptrflow property is newly set
-bool RulePtrFlow::trialSetPtrFlow(PcodeOp* op)
-
-{
+bool RulePtrFlow::trialSetPtrFlow(PcodeOp* op) {
     switch (op->code()) {
         case CPUI_COPY:
         case CPUI_MULTIEQUAL:
@@ -14548,9 +13972,7 @@ bool RulePtrFlow::trialSetPtrFlow(PcodeOp* op)
 ///
 /// \param vn is the given Varnode
 /// \return \b true if a change was made
-bool RulePtrFlow::propagateFlowToDef(Varnode* vn)
-
-{
+bool RulePtrFlow::propagateFlowToDef(Varnode* vn) {
     bool madeChange = false;
     if (!vn->isPtrFlow()) {
         vn->setPtrFlow();
@@ -14568,9 +13990,7 @@ bool RulePtrFlow::propagateFlowToDef(Varnode* vn)
 ///
 /// \param vn is the given Varnode
 /// \return \b true if a change was made
-bool RulePtrFlow::propagateFlowToReads(Varnode* vn)
-
-{
+bool RulePtrFlow::propagateFlowToReads(Varnode* vn) {
     list<PcodeOp*>::const_iterator iter;
     bool madeChange = false;
     if (!vn->isPtrFlow()) {
@@ -14595,9 +14015,7 @@ bool RulePtrFlow::propagateFlowToReads(Varnode* vn)
 /// \param slot is the input slot reading the pointer
 /// \param data is the function being analyzed
 /// \return the new truncated Varnode
-Varnode* RulePtrFlow::truncatePointer(AddrSpace* spc, PcodeOp* op, Varnode* vn, int4 slot, Funcdata& data)
-
-{
+Varnode* RulePtrFlow::truncatePointer(AddrSpace* spc, PcodeOp* op, Varnode* vn, int4 slot, Funcdata& data) {
     Varnode* newvn;
     PcodeOp* truncop = data.newOp(2, op->getAddr());
     data.opSetOpcode(truncop, CPUI_SUBPIECE);
@@ -14695,15 +14113,11 @@ int4 RulePtrFlow::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleNegateNegate
 /// \brief Simplify INT_NEGATE chains:  `~~V  =>  V`
-void RuleNegateNegate::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleNegateNegate::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_NEGATE);
 }
 
-int4 RuleNegateNegate::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleNegateNegate::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn1 = op->getIn(0);
     if (!vn1->isWritten())
         return 0;
@@ -14722,9 +14136,7 @@ int4 RuleNegateNegate::applyOp(PcodeOp* op, Funcdata& data)
 /// The Varnode is assumed to be an input to a MULTIEQUAL.
 /// \param vn is the given Varnode
 /// \return null if the Varnode is not a boolean value, otherwise return the root Varnode of the expression
-Varnode* RuleConditionalMove::checkBoolean(Varnode* vn)
-
-{
+Varnode* RuleConditionalMove::checkBoolean(Varnode* vn) {
     if (!vn->isWritten())
         return (Varnode*)0;
     PcodeOp* op = vn->getDef();
@@ -14751,9 +14163,7 @@ Varnode* RuleConditionalMove::checkBoolean(Varnode* vn)
 /// \param root is the block that performs the conditional branch
 /// \param branch is the conditional branch
 /// \return \b true if the expression can be propagated
-bool RuleConditionalMove::gatherExpression(Varnode* vn, vector<PcodeOp*>& ops, FlowBlock* root, FlowBlock* branch)
-
-{
+bool RuleConditionalMove::gatherExpression(Varnode* vn, vector<PcodeOp*>& ops, FlowBlock* root, FlowBlock* branch) {
     if (vn->isConstant())
         return true; // Constants can always be propagated
     if (vn->isFree())
@@ -14802,9 +14212,7 @@ bool RuleConditionalMove::gatherExpression(Varnode* vn, vector<PcodeOp*>& ops, F
 /// \param insertop is point at which any reconstruction should be inserted
 /// \param data is the function being analyzed
 /// \return the Varnode representing the (possible reproduced) boolean expression
-Varnode* RuleConditionalMove::constructBool(Varnode* vn, PcodeOp* insertop, vector<PcodeOp*>& ops, Funcdata& data)
-
-{
+Varnode* RuleConditionalMove::constructBool(Varnode* vn, PcodeOp* insertop, vector<PcodeOp*>& ops, Funcdata& data) {
     Varnode* resvn;
     if (!ops.empty()) {
         sort(ops.begin(), ops.end(), compareOp);
@@ -14839,15 +14247,11 @@ Varnode* RuleConditionalMove::constructBool(Varnode* vn, PcodeOp* insertop, vect
 /// \endcode
 ///
 /// which gets simplified to `res = boolcond || differentcond`
-void RuleConditionalMove::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleConditionalMove::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_MULTIEQUAL);
 }
 
-int4 RuleConditionalMove::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleConditionalMove::applyOp(PcodeOp* op, Funcdata& data) {
     BlockBasic* bb;
     FlowBlock *inblock0, *inblock1;
     FlowBlock *rootblock0, *rootblock1;
@@ -15017,16 +14421,12 @@ int4 RuleConditionalMove::applyOp(PcodeOp* op, Funcdata& data)
 
 /// \class RuleFloatCast
 /// \brief Replace (casttosmall)(casttobig)V with identity or with single cast
-void RuleFloatCast::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleFloatCast::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_FLOAT_FLOAT2FLOAT);
     oplist.push_back(CPUI_FLOAT_TRUNC);
 }
 
-int4 RuleFloatCast::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleFloatCast::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn1 = op->getIn(0);
     if (!vn1->isWritten())
         return 0;
@@ -15072,9 +14472,7 @@ int4 RuleFloatCast::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// This rule can be configured to remove either all FLOAT_NAN operations or only those that
 /// protect floating-point comparisons.
-void RuleIgnoreNan::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleIgnoreNan::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_FLOAT_NAN);
 }
 
@@ -15085,9 +14483,7 @@ void RuleIgnoreNan::getOpList(vector<uint4>& oplist) const
 /// \param floatVar is the given value the comparison must take as input
 /// \param root is the boolean Varnode
 /// \return \b true if the boolean Varnode incorporates the comparison
-bool RuleIgnoreNan::checkBackForCompare(Varnode* floatVar, Varnode* root)
-
-{
+bool RuleIgnoreNan::checkBackForCompare(Varnode* floatVar, Varnode* root) {
     if (!root->isWritten())
         return false;
     PcodeOp* def1 = root->getDef();
@@ -15135,9 +14531,7 @@ bool RuleIgnoreNan::checkBackForCompare(Varnode* floatVar, Varnode* root)
 /// The Varnode can be the direct or negated output of a NaN.
 /// \param vn is the given Varnode
 /// \return \b true if the Varnode is the output of the NaN
-bool RuleIgnoreNan::isAnotherNan(Varnode* vn)
-
-{
+bool RuleIgnoreNan::isAnotherNan(Varnode* vn) {
     if (!vn->isWritten())
         return false;
     PcodeOp* op = vn->getDef();
@@ -15171,9 +14565,7 @@ bool RuleIgnoreNan::isAnotherNan(Varnode* vn)
 /// \param data is the function
 /// \return the output of the given PcodeOp if it has an opcode matching \b matchCode
 Varnode* RuleIgnoreNan::testForComparison(Varnode* floatVar, PcodeOp* op, int4 slot, OpCode matchCode, int4& count,
-                                          Funcdata& data)
-
-{
+                                          Funcdata& data) {
     OpCode opc = op->code();
     if (opc == matchCode) {
         Varnode* vn = op->getIn(1 - slot);
@@ -15212,9 +14604,7 @@ Varnode* RuleIgnoreNan::testForComparison(Varnode* floatVar, PcodeOp* op, int4 s
     return (Varnode*)0;
 }
 
-int4 RuleIgnoreNan::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleIgnoreNan::applyOp(PcodeOp* op, Funcdata& data) {
     if (data.getArch()->nan_ignore_all) {
         // Treat these NaN operation as always returning false (0)
         data.opSetOpcode(op, CPUI_COPY);
@@ -15263,15 +14653,11 @@ int4 RuleIgnoreNan::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// Architectures like x86 can use this sequence to simulate an unsigned integer to floating-point conversion,
 /// when they don't have the conversion in hardware.
-void RuleUnsigned2Float::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleUnsigned2Float::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_FLOAT_INT2FLOAT);
 }
 
-int4 RuleUnsigned2Float::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleUnsigned2Float::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* invn = op->getIn(0);
     if (!invn->isWritten())
         return 0;
@@ -15346,15 +14732,11 @@ int4 RuleUnsigned2Float::applyOp(PcodeOp* op, Funcdata& data)
 /// Look for two code paths with different ways of calculating an unsigned integer to floating-point conversion,
 /// one of which is chosen by examining the most significant bit of the integer.  The two paths can be collapsed
 /// into a single FLOAT_INT2FLOAT operation.
-void RuleInt2FloatCollapse::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleInt2FloatCollapse::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_FLOAT_INT2FLOAT);
 }
 
-int4 RuleInt2FloatCollapse::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleInt2FloatCollapse::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(0)->isWritten())
         return 0;
     PcodeOp* zextop = op->getIn(0)->getDef();
@@ -15426,15 +14808,11 @@ int4 RuleInt2FloatCollapse::applyOp(PcodeOp* op, Funcdata& data)
 /// NOTE: The emulation philosophy is that it really isn't eliminated but,
 /// the CALLIND operator is now dealing with it.  Hence actions like ActionDeindirect
 /// that are modeling a CALLIND's behavior need to take this into account.
-void RuleFuncPtrEncoding::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleFuncPtrEncoding::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_CALLIND);
 }
 
-int4 RuleFuncPtrEncoding::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleFuncPtrEncoding::applyOp(PcodeOp* op, Funcdata& data) {
     int4 align = data.getArch()->funcptr_align;
     if (align == 0)
         return 0;
@@ -15470,9 +14848,7 @@ int4 RuleFuncPtrEncoding::applyOp(PcodeOp* op, Funcdata& data)
 /// \param lessop is the putative LESS PcodeOp
 /// \param lessequalop is the putative LESSEQUAL PcodeOp
 /// \return 0, 1, or -1
-int4 RuleThreeWayCompare::testCompareEquivalence(PcodeOp* lessop, PcodeOp* lessequalop)
-
-{
+int4 RuleThreeWayCompare::testCompareEquivalence(PcodeOp* lessop, PcodeOp* lessequalop) {
     bool twoLessThan;
     if (lessop->code() == CPUI_INT_LESS) { // Make sure second zext is matching lessequal
         if (lessequalop->code() == CPUI_INT_LESSEQUAL)
@@ -15540,9 +14916,7 @@ int4 RuleThreeWayCompare::testCompareEquivalence(PcodeOp* lessop, PcodeOp* lesse
 /// \param op is the putative root INT_ADD of the calculation
 /// \param isPartial is set to \b true if a partial form is detected
 /// \return the less-than op or NULL if no three-way was detected
-PcodeOp* RuleThreeWayCompare::detectThreeWay(PcodeOp* op, bool& isPartial)
-
-{
+PcodeOp* RuleThreeWayCompare::detectThreeWay(PcodeOp* op, bool& isPartial) {
     Varnode *vn1, *vn2, *tmpvn;
     PcodeOp *zext1, *zext2;
     PcodeOp *addop, *lessop, *lessequalop;
@@ -15657,18 +15031,14 @@ PcodeOp* RuleThreeWayCompare::detectThreeWay(PcodeOp* op, bool& isPartial)
 /// comparisons of the three-way, such as
 ///  - `X < 1`  which simplifies to
 ///  - `V <= W`
-void RuleThreeWayCompare::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleThreeWayCompare::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SLESS);
     oplist.push_back(CPUI_INT_SLESSEQUAL);
     oplist.push_back(CPUI_INT_EQUAL);
     oplist.push_back(CPUI_INT_NOTEQUAL);
 }
 
-int4 RuleThreeWayCompare::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleThreeWayCompare::applyOp(PcodeOp* op, Funcdata& data) {
     int4 constSlot = 0;
     int4 form;
     Varnode* tmpvn = op->getIn(constSlot);
@@ -15795,15 +15165,11 @@ int4 RuleThreeWayCompare::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// Expressions involving boolean values (b1 and b2) are converted, such as:
 ///  - `popcount((b1 << 6) | (b2 << 2)) & 1  =>   b1 ^ b2`
-void RulePopcountBoolXor::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePopcountBoolXor::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_POPCOUNT);
 }
 
-int4 RulePopcountBoolXor::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePopcountBoolXor::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* outVn = op->getOut();
     list<PcodeOp*>::const_iterator iter;
 
@@ -15869,9 +15235,7 @@ int4 RulePopcountBoolXor::applyOp(PcodeOp* op, Funcdata& data)
 /// \param bitPos is the bit position of the desired boolean value
 /// \param constRes is used to pass back a constant boolean result
 /// \return the boolean Varnode producing the desired value or null
-Varnode* RulePopcountBoolXor::getBooleanResult(Varnode* vn, int4 bitPos, int4& constRes)
-
-{
+Varnode* RulePopcountBoolXor::getBooleanResult(Varnode* vn, int4 bitPos, int4& constRes) {
     constRes = -1;
     uintb mask = 1;
     mask <<= bitPos;
@@ -15965,9 +15329,7 @@ Varnode* RulePopcountBoolXor::getBooleanResult(Varnode* vn, int4 bitPos, int4& c
 /// \param vn is the given Varnode
 /// \param data is the function containing the Varnode
 /// \return \b true if the configuration is a pathology
-bool RulePiecePathology::isPathology(Varnode* vn, Funcdata& data)
-
-{
+bool RulePiecePathology::isPathology(Varnode* vn, Funcdata& data) {
     vector<PcodeOp*> worklist;
     int4 pos = 0;
     int4 slot = 0;
@@ -16045,9 +15407,7 @@ bool RulePiecePathology::isPathology(Varnode* vn, Funcdata& data)
 /// \param op is CPUI_PIECE op that is the pathological concatenation
 /// \param data is the function containing the data-flow
 /// \return a non-zero value if new bytes are labeled as unconsumed
-int4 RulePiecePathology::tracePathologyForward(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePiecePathology::tracePathologyForward(PcodeOp* op, Funcdata& data) {
     int4 count = 0;
     const FuncCallSpecs* fProto;
     vector<PcodeOp*> worklist;
@@ -16111,15 +15471,11 @@ int4 RulePiecePathology::tracePathologyForward(PcodeOp* op, Funcdata& data)
 ///     ...
 ///     retreg = CONCAT(SUBPIECE(retreg,#4),smallval);
 /// \endcode
-void RulePiecePathology::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePiecePathology::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PIECE);
 }
 
-int4 RulePiecePathology::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePiecePathology::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn = op->getIn(0);
     if (!vn->isWritten())
         return 0;
@@ -16165,15 +15521,11 @@ int4 RulePiecePathology::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// `V = (a ^ b) ^ a => V = b`
 /// `V = a ^ (b ^ a) => V = b`
-void RuleXorSwap::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleXorSwap::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_XOR);
 }
 
-int4 RuleXorSwap::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleXorSwap::applyOp(PcodeOp* op, Funcdata& data) {
     for (int4 i = 0; i < 2; ++i) {
         Varnode* vn = op->getIn(i);
         if (!vn->isWritten())
@@ -16207,15 +15559,11 @@ int4 RuleXorSwap::applyOp(PcodeOp* op, Funcdata& data)
 /// the result of lzcount on zero would have the 5th bit set.
 ///  - `lzcount(a ^ 3) >> 5  =>  a ^ 3 == 0  =>  a == 3` (by RuleXorCollapse)
 ///  - `lzcount(a - 3) >> 5  =>  a - 3 == 0  =>  a == 3` (by RuleEqual2Zero)
-void RuleLzcountShiftBool::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleLzcountShiftBool::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_LZCOUNT);
 }
 
-int4 RuleLzcountShiftBool::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleLzcountShiftBool::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* outVn = op->getOut();
     list<PcodeOp*>::const_iterator iter, iter2;
     uintb max_return = 8 * op->getIn(0)->getSize();
@@ -16272,9 +15620,7 @@ int4 RuleLzcountShiftBool::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// A Varnode is determined to be floating-point by participation in other floating-point operations,
 /// not based on the data-type of the Varnode.
-void RuleFloatSign::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleFloatSign::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_FLOAT_EQUAL,       CPUI_FLOAT_NOTEQUAL, CPUI_FLOAT_LESS,  CPUI_FLOAT_LESSEQUAL,
                     CPUI_FLOAT_NAN,         CPUI_FLOAT_ADD,      CPUI_FLOAT_DIV,   CPUI_FLOAT_MULT,
                     CPUI_FLOAT_SUB,         CPUI_FLOAT_NEG,      CPUI_FLOAT_ABS,   CPUI_FLOAT_SQRT,
@@ -16283,9 +15629,7 @@ void RuleFloatSign::getOpList(vector<uint4>& oplist) const
     oplist.insert(oplist.end(), list, list + 18);
 }
 
-int4 RuleFloatSign::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleFloatSign::applyOp(PcodeOp* op, Funcdata& data) {
     int4 res = 0;
     OpCode opc = op->code();
     if (opc != CPUI_FLOAT_INT2FLOAT) {
@@ -16332,16 +15676,12 @@ int4 RuleFloatSign::applyOp(PcodeOp* op, Funcdata& data)
 /// \brief Convert floating-point \e sign bit manipulation into FLOAT_ABS or FLOAT_NEG
 ///
 /// A Varnode is determined to be floating-point by examining its data-type.
-void RuleFloatSignCleanup::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleFloatSignCleanup::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_AND);
     oplist.push_back(CPUI_INT_XOR);
 }
 
-int4 RuleFloatSignCleanup::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleFloatSignCleanup::applyOp(PcodeOp* op, Funcdata& data) {
     if (op->getOut()->getType()->getMetatype() != TYPE_FLOAT) {
         return 0;
     }
@@ -16358,15 +15698,11 @@ int4 RuleFloatSignCleanup::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// `(V | W) == 0` => '(V == 0) && (W == 0)'
 /// `(V | W) != 0` => '(V != 0) || (W != 0)'
-void RuleOrCompare::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleOrCompare::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_OR);
 }
 
-int4 RuleOrCompare::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleOrCompare::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* outvn = op->getOut();
     list<PcodeOp*>::const_iterator iter;
     bool hasCompares = false;
@@ -16430,9 +15766,7 @@ int4 RuleOrCompare::applyOp(PcodeOp* op, Funcdata& data)
 ///
 /// \param vn is the given Varnode
 /// \return \b true if all uses match the INT_AND form
-bool RuleExpandLoad::checkAndComparison(Varnode* vn)
-
-{
+bool RuleExpandLoad::checkAndComparison(Varnode* vn) {
     list<PcodeOp*>::const_iterator iter;
     for (iter = vn->beginDescend(); iter != vn->endDescend(); ++iter) {
         PcodeOp* op = *iter;
@@ -16461,9 +15795,7 @@ bool RuleExpandLoad::checkAndComparison(Varnode* vn)
 /// \param newVn is the new bigger variable
 /// \param dt is the data-type to associate with the constants
 /// \param offset is the number of least significant (zero) bytes to add to each constant
-void RuleExpandLoad::modifyAndComparison(Funcdata& data, Varnode* oldVn, Varnode* newVn, Datatype* dt, int4 offset)
-
-{
+void RuleExpandLoad::modifyAndComparison(Funcdata& data, Varnode* oldVn, Varnode* newVn, Datatype* dt, int4 offset) {
     offset = 8 * offset; // Convert to shift amount
     list<PcodeOp*>::const_iterator iter = oldVn->beginDescend();
     while (iter != oldVn->endDescend()) {
@@ -16488,15 +15820,11 @@ void RuleExpandLoad::modifyAndComparison(Funcdata& data, Varnode* oldVn, Varnode
 /// \brief Convert LOAD size to match pointer data-type
 ///
 /// Change LOAD output to a larger size if used for INT_AND comparisons or if a truncation is natural
-void RuleExpandLoad::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleExpandLoad::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_LOAD);
 }
 
-int4 RuleExpandLoad::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleExpandLoad::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* outVn = op->getOut();
     int4 outSize = outVn->getSize();
     Varnode* rootPtr = op->getIn(1);
@@ -16602,9 +15930,7 @@ int4 RuleExpandLoad::applyOp(PcodeOp* op, Funcdata& data)
 /// \param orop is the given CPUI_INT_OR op
 /// \param mask is the given mask
 /// \return constant slot or -1
-int4 SubvariableFlow::doesOrSet(PcodeOp* orop, uintb mask)
-
-{
+int4 SubvariableFlow::doesOrSet(PcodeOp* orop, uintb mask) {
     int4 index = (orop->getIn(1)->isConstant() ? 1 : 0);
     if (!orop->getIn(index)->isConstant())
         return -1;
@@ -16619,9 +15945,7 @@ int4 SubvariableFlow::doesOrSet(PcodeOp* orop, uintb mask)
 /// \param andop is the given CPUI_INT_AND op
 /// \param mask is the given mask
 /// \return constant slot or -1
-int4 SubvariableFlow::doesAndClear(PcodeOp* andop, uintb mask)
-
-{
+int4 SubvariableFlow::doesAndClear(PcodeOp* andop, uintb mask) {
     int4 index = (andop->getIn(1)->isConstant() ? 1 : 0);
     if (!andop->getIn(index)->isConstant())
         return -1;
@@ -16642,9 +15966,7 @@ int4 SubvariableFlow::doesAndClear(PcodeOp* andop, uintb mask)
 /// \param mask is the given mask describing the bits of the logical value
 /// \param inworklist will hold \b true if the new node should be traced further
 /// \return the new subgraph variable node
-SubvariableFlow::ReplaceVarnode* SubvariableFlow::setReplacement(Varnode* vn, uintb mask, bool& inworklist)
-
-{
+SubvariableFlow::ReplaceVarnode* SubvariableFlow::setReplacement(Varnode* vn, uintb mask, bool& inworklist) {
     ReplaceVarnode* res;
     if (vn->isMark()) { // Already seen before
         map<Varnode*, ReplaceVarnode>::iterator iter;
@@ -16738,9 +16060,7 @@ SubvariableFlow::ReplaceVarnode* SubvariableFlow::setReplacement(Varnode* vn, ui
 /// \param numparam is the number of parameters in the new operator
 /// \param outrvn is the given output variable node
 /// \return the new logical subgraph operator object
-SubvariableFlow::ReplaceOp* SubvariableFlow::createOp(OpCode opc, int4 numparam, ReplaceVarnode* outrvn)
-
-{
+SubvariableFlow::ReplaceOp* SubvariableFlow::createOp(OpCode opc, int4 numparam, ReplaceVarnode* outrvn) {
     if (outrvn->def != (ReplaceOp*)0)
         return outrvn->def;
     oplist.emplace_back();
@@ -16763,9 +16083,7 @@ SubvariableFlow::ReplaceOp* SubvariableFlow::createOp(OpCode opc, int4 numparam,
 /// \param slot is the input slot of the variable node
 /// \return the new logical subgraph operator objects
 SubvariableFlow::ReplaceOp* SubvariableFlow::createOpDown(OpCode opc, int4 numparam, PcodeOp* op, ReplaceVarnode* inrvn,
-                                                          int4 slot)
-
-{
+                                                          int4 slot) {
     oplist.emplace_back();
     ReplaceOp* rop = &oplist.back();
     rop->op = op;
@@ -16787,9 +16105,7 @@ SubvariableFlow::ReplaceOp* SubvariableFlow::createOpDown(OpCode opc, int4 numpa
 /// \param rvn is the given subgraph variable acting as a parameter
 /// \param slot is the input slot of the variable within the CALL
 /// \return \b true if the parameter can be successfully trimmed to its logical size
-bool SubvariableFlow::tryCallPull(PcodeOp* op, ReplaceVarnode* rvn, int4 slot)
-
-{
+bool SubvariableFlow::tryCallPull(PcodeOp* op, ReplaceVarnode* rvn, int4 slot) {
     if (slot == 0)
         return false;
     if (!aggressive) {
@@ -16821,9 +16137,7 @@ bool SubvariableFlow::tryCallPull(PcodeOp* op, ReplaceVarnode* rvn, int4 slot)
 /// \param rvn is the given subgraph variable flowing to the RETURN
 /// \param slot is the input slot of the subgraph variable
 /// \return \b true if the return value can be successfully trimmed to its logical size
-bool SubvariableFlow::tryReturnPull(PcodeOp* op, ReplaceVarnode* rvn, int4 slot)
-
-{
+bool SubvariableFlow::tryReturnPull(PcodeOp* op, ReplaceVarnode* rvn, int4 slot) {
     if (slot == 0)
         return false; // Don't deal with actual return address container
     if (fd->getFuncProto().isOutputLocked())
@@ -16879,9 +16193,7 @@ bool SubvariableFlow::tryReturnPull(PcodeOp* op, ReplaceVarnode* rvn, int4 slot)
 /// \param op is the given INDIRECT
 /// \param rvn is the given subgraph variable acting as the output of the INDIRECT
 /// \return \b true if we can successfully trim the value to its logical size
-bool SubvariableFlow::tryCallReturnPush(PcodeOp* op, ReplaceVarnode* rvn)
-
-{
+bool SubvariableFlow::tryCallReturnPush(PcodeOp* op, ReplaceVarnode* rvn) {
     if (!aggressive) {
         if ((rvn->vn->getConsume() & ~rvn->mask) != 0) // If there's something outside the mask being consumed
             return false;                              // Don't truncate
@@ -16910,9 +16222,7 @@ bool SubvariableFlow::tryCallReturnPush(PcodeOp* op, ReplaceVarnode* rvn)
 /// \param op is the given BRANCHIND op
 /// \param rvn is the subgraph variable flowing to the BRANCHIND
 /// \return \b true if the switch variable can be successfully trimmed to its logical size
-bool SubvariableFlow::trySwitchPull(PcodeOp* op, ReplaceVarnode* rvn)
-
-{
+bool SubvariableFlow::trySwitchPull(PcodeOp* op, ReplaceVarnode* rvn) {
     if ((rvn->mask & 1) == 0)
         return false;                              // Logical value must be justified
     if ((rvn->vn->getConsume() & ~rvn->mask) != 0) // If there's something outside the mask being consumed
@@ -16933,9 +16243,7 @@ bool SubvariableFlow::trySwitchPull(PcodeOp* op, ReplaceVarnode* rvn)
 /// additional INT_ZEXT operation to preserve the unsigned nature of the conversion.
 /// \param op is the FLOAT_INT2FLOAT conversion operation
 /// \param rvn is the logical value flowing into the conversion
-bool SubvariableFlow::tryInt2FloatPull(PcodeOp* op, ReplaceVarnode* rvn)
-
-{
+bool SubvariableFlow::tryInt2FloatPull(PcodeOp* op, ReplaceVarnode* rvn) {
     if ((rvn->mask & 1) == 0)
         return false; // Logical value must be justified
     if ((rvn->vn->getNZMask() & ~rvn->mask) != 0)
@@ -16966,9 +16274,7 @@ bool SubvariableFlow::tryInt2FloatPull(PcodeOp* op, ReplaceVarnode* rvn)
 /// creating new nodes in the logical subgraph and updating the worklist.
 /// \param rvn is the given subgraph variable to trace
 /// \return \b true if the logical value can be traced forward one level
-bool SubvariableFlow::traceForward(ReplaceVarnode* rvn)
-
-{
+bool SubvariableFlow::traceForward(ReplaceVarnode* rvn) {
     ReplaceOp* rop;
     PcodeOp* op;
     Varnode* outvn;
@@ -17300,9 +16606,7 @@ bool SubvariableFlow::traceForward(ReplaceVarnode* rvn)
 /// logical subgraph and updating the worklist.
 /// \param rvn is the given logical value to trace
 /// \return \b true if the logical value can be traced backward one level
-bool SubvariableFlow::traceBackward(ReplaceVarnode* rvn)
-
-{
+bool SubvariableFlow::traceBackward(ReplaceVarnode* rvn) {
     PcodeOp* op = rvn->vn->getDef();
     if (op == (PcodeOp*)0)
         return true; // If vn is input
@@ -17530,9 +16834,7 @@ bool SubvariableFlow::traceBackward(ReplaceVarnode* rvn)
 /// We assume (and check) that the logical variable has always been sign extended (sextstate) into its container.
 /// \param rvn is the given subgraph variable to trace
 /// \return \b true if the logical value can successfully traced forward one level
-bool SubvariableFlow::traceForwardSext(ReplaceVarnode* rvn)
-
-{
+bool SubvariableFlow::traceForwardSext(ReplaceVarnode* rvn) {
     ReplaceOp* rop;
     PcodeOp* op;
     Varnode* outvn;
@@ -17634,9 +16936,7 @@ bool SubvariableFlow::traceForwardSext(ReplaceVarnode* rvn)
 /// We assume (and check) that the logical variable has always been sign extended (sextstate) into its container.
 /// \param rvn is the given subgraph variable to trace
 /// \return \b true if the logical value can successfully traced backward one level
-bool SubvariableFlow::traceBackwardSext(ReplaceVarnode* rvn)
-
-{
+bool SubvariableFlow::traceBackwardSext(ReplaceVarnode* rvn) {
     PcodeOp* op = rvn->vn->getDef();
     if (op == (PcodeOp*)0)
         return true; // If vn is input
@@ -17701,9 +17001,7 @@ bool SubvariableFlow::traceBackwardSext(ReplaceVarnode* rvn)
 /// \param slot is the input slot of the Varnode to the operation
 /// \param vn is the original input Varnode holding the logical value
 /// \return \b true is the subgraph is successfully extended to the input
-bool SubvariableFlow::createLink(ReplaceOp* rop, uintb mask, int4 slot, Varnode* vn)
-
-{
+bool SubvariableFlow::createLink(ReplaceOp* rop, uintb mask, int4 slot, Varnode* vn) {
     bool inworklist;
     ReplaceVarnode* rep = setReplacement(vn, mask, inworklist);
     if (rep == (ReplaceVarnode*)0)
@@ -17735,9 +17033,7 @@ bool SubvariableFlow::createLink(ReplaceOp* rop, uintb mask, int4 slot, Varnode*
 /// \param slot is the input slot to the comparison of the variable already in the subgraph
 /// \param othervn is the Varnode holding the other side of the comparison
 /// \return \b true if the logical subgraph can successfully be extended through the comparison
-bool SubvariableFlow::createCompareBridge(PcodeOp* op, ReplaceVarnode* inrvn, int4 slot, Varnode* othervn)
-
-{
+bool SubvariableFlow::createCompareBridge(PcodeOp* op, ReplaceVarnode* inrvn, int4 slot, Varnode* othervn) {
     bool inworklist;
     ReplaceVarnode* rep = setReplacement(othervn, inrvn->mask, inworklist);
     if (rep == (ReplaceVarnode*)0)
@@ -17787,9 +17083,7 @@ SubvariableFlow::ReplaceVarnode* SubvariableFlow::addConstant(ReplaceOp* rop, ui
 /// \param slot is the input slot to the operation
 /// \param val is the constant value
 /// \return the new constant variable node
-SubvariableFlow::ReplaceVarnode* SubvariableFlow::addNewConstant(ReplaceOp* rop, uint4 slot, uintb val)
-
-{
+SubvariableFlow::ReplaceVarnode* SubvariableFlow::addNewConstant(ReplaceOp* rop, uint4 slot, uintb val) {
     newvarlist.emplace_back();
     ReplaceVarnode* res = &newvarlist.back();
     res->vn = (Varnode*)0;
@@ -17811,9 +17105,7 @@ SubvariableFlow::ReplaceVarnode* SubvariableFlow::addNewConstant(ReplaceOp* rop,
 /// is defined by rop (the -def- field is filled in) this can still be distinguished from a constant.
 /// \param rop is the logical operation taking the new output
 /// \param mask describes the logical value
-void SubvariableFlow::createNewOut(ReplaceOp* rop, uintb mask)
-
-{
+void SubvariableFlow::createNewOut(ReplaceOp* rop, uintb mask) {
     newvarlist.emplace_back();
     ReplaceVarnode* res = &newvarlist.back();
     res->vn = (Varnode*)0;
@@ -17830,9 +17122,7 @@ void SubvariableFlow::createNewOut(ReplaceOp* rop, uintb mask)
 /// the logical value. The original op will not change but will just produce a smaller value.
 /// \param pushOp is the operation to mark
 /// \param rvn is the output variable holding the logical value
-void SubvariableFlow::addPush(PcodeOp* pushOp, ReplaceVarnode* rvn)
-
-{
+void SubvariableFlow::addPush(PcodeOp* pushOp, ReplaceVarnode* rvn) {
     patchlist.push_front(PatchRecord()); // Push to the front of the patch list
     patchlist.front().type = PatchRecord::push_patch;
     patchlist.front().patchOp = pushOp;
@@ -17846,9 +17136,7 @@ void SubvariableFlow::addPush(PcodeOp* pushOp, ReplaceVarnode* rvn)
 /// noting this. The original PcodeOp will be converted to a COPY.
 /// \param pullop is the PcodeOp pulling the logical value out of the subgraph
 /// \param rvn is the given subgraph variable holding the logical value
-void SubvariableFlow::addTerminalPatch(PcodeOp* pullop, ReplaceVarnode* rvn)
-
-{
+void SubvariableFlow::addTerminalPatch(PcodeOp* pullop, ReplaceVarnode* rvn) {
     patchlist.emplace_back();
     patchlist.back().type = PatchRecord::copy_patch; // Ultimately gets converted to a COPY
     patchlist.back().patchOp = pullop;               // Operation pulling the variable out
@@ -17864,9 +17152,7 @@ void SubvariableFlow::addTerminalPatch(PcodeOp* pullop, ReplaceVarnode* rvn)
 /// \param pullop is the PcodeOp pulling the logical value out of the subgraph
 /// \param rvn is the given subgraph variable holding the logical value
 /// \param slot is the input slot to the operation
-void SubvariableFlow::addTerminalPatchSameOp(PcodeOp* pullop, ReplaceVarnode* rvn, int4 slot)
-
-{
+void SubvariableFlow::addTerminalPatchSameOp(PcodeOp* pullop, ReplaceVarnode* rvn, int4 slot) {
     patchlist.emplace_back();
     patchlist.back().type = PatchRecord::parameter_patch; // Keep the original op, just change input
     patchlist.back().patchOp = pullop;                    // Operation pulling the variable out
@@ -17882,9 +17168,7 @@ void SubvariableFlow::addTerminalPatchSameOp(PcodeOp* pullop, ReplaceVarnode* rv
 /// \param pullop is the operation taking the boolean input
 /// \param rvn is the given bit variable
 /// \param slot is the input slot of the variable to the operation
-void SubvariableFlow::addBooleanPatch(PcodeOp* pullop, ReplaceVarnode* rvn, int4 slot)
-
-{
+void SubvariableFlow::addBooleanPatch(PcodeOp* pullop, ReplaceVarnode* rvn, int4 slot) {
     patchlist.emplace_back();
     patchlist.back().type = PatchRecord::parameter_patch; // Make no change to the operator, just put in the new input
     patchlist.back().patchOp = pullop;                    // Operation pulling the variable out
@@ -17900,9 +17184,7 @@ void SubvariableFlow::addBooleanPatch(PcodeOp* pullop, ReplaceVarnode* rvn, int4
 /// \param rvn is the given subgraph variable
 /// \param pushop is the operation that pads the variable
 /// \param sa is the amount the logical value is shifted to the left
-void SubvariableFlow::addExtensionPatch(ReplaceVarnode* rvn, PcodeOp* pushop, int4 sa)
-
-{
+void SubvariableFlow::addExtensionPatch(ReplaceVarnode* rvn, PcodeOp* pushop, int4 sa) {
     patchlist.emplace_back();
     patchlist.back().type = PatchRecord::extension_patch;
     patchlist.back().in1 = rvn;
@@ -17920,9 +17202,7 @@ void SubvariableFlow::addExtensionPatch(ReplaceVarnode* rvn, PcodeOp* pushop, in
 /// \param in1 is the first logical value to the comparison
 /// \param in2 is the second logical value
 /// \param op is the comparison operation
-void SubvariableFlow::addComparePatch(ReplaceVarnode* in1, ReplaceVarnode* in2, PcodeOp* op)
-
-{
+void SubvariableFlow::addComparePatch(ReplaceVarnode* in1, ReplaceVarnode* in2, PcodeOp* op) {
     patchlist.emplace_back();
     patchlist.back().type = PatchRecord::compare_patch;
     patchlist.back().patchOp = op;
@@ -17937,9 +17217,7 @@ void SubvariableFlow::addComparePatch(ReplaceVarnode* in1, ReplaceVarnode* in2, 
 /// is typically short lived and gets quickly eliminated in favor of the new
 /// logically sized Varnode.
 /// \param rvn is the logical variable to replace
-void SubvariableFlow::replaceInput(ReplaceVarnode* rvn)
-
-{
+void SubvariableFlow::replaceInput(ReplaceVarnode* rvn) {
     Varnode* newvn = fd->newUnique(rvn->vn->getSize());
     newvn = fd->setInputVarnode(newvn);
     fd->totalReplace(rvn->vn, newvn);
@@ -17953,9 +17231,7 @@ void SubvariableFlow::replaceInput(ReplaceVarnode* rvn)
 /// but there are a few corner cases where we want to use a new temporary register to hold the value.
 /// \param rvn is the subgraph variable
 /// \return \b true if the same memory range can be used to hold the value
-bool SubvariableFlow::useSameAddress(ReplaceVarnode* rvn)
-
-{
+bool SubvariableFlow::useSameAddress(ReplaceVarnode* rvn) {
     if (rvn->vn->isInput())
         return true;
     // If we trim an addrtied varnode, because of required merges, we increase chance of conflicting forms for one
@@ -17983,9 +17259,7 @@ bool SubvariableFlow::useSameAddress(ReplaceVarnode* rvn)
 ///
 /// \param rvn is the given subgraph variable node
 /// \return the address of the new logical Varnode
-Address SubvariableFlow::getReplacementAddress(ReplaceVarnode* rvn) const
-
-{
+Address SubvariableFlow::getReplacementAddress(ReplaceVarnode* rvn) const {
     Address addr = rvn->vn->getAddr();
     int4 sa = leastsigbit_set(rvn->mask) / 8; // Number of bytes value is shifted into container
     if (addr.isBigEndian())
@@ -18002,9 +17276,7 @@ Address SubvariableFlow::getReplacementAddress(ReplaceVarnode* rvn) const
 /// an actual Varnode object.
 /// \param rvn is the logical variable
 /// \return the (new or existing) Varnode object
-Varnode* SubvariableFlow::getReplaceVarnode(ReplaceVarnode* rvn)
-
-{
+Varnode* SubvariableFlow::getReplaceVarnode(ReplaceVarnode* rvn) {
     if (rvn->replacement != (Varnode*)0)
         return rvn->replacement;
     if (rvn->vn == (Varnode*)0) {
@@ -18036,9 +17308,7 @@ Varnode* SubvariableFlow::getReplaceVarnode(ReplaceVarnode* rvn)
 /// Data-flow is traced forward and backward one level, possibly extending the subgraph
 /// and adding new nodes to the worklist.
 /// \return \b true if the node was successfully processed
-bool SubvariableFlow::processNextWork(void)
-
-{
+bool SubvariableFlow::processNextWork(void) {
     ReplaceVarnode* rvn = worklist.back();
 
     worklist.pop_back();
@@ -18059,9 +17329,7 @@ bool SubvariableFlow::processNextWork(void)
 /// \param aggr is \b true if we should use aggressive (less restrictive) tests during the trace
 /// \param sext is \b true if we should assume sign extensions from the logical value into its container
 /// \param big is \b true if we look for subvariable flow for \e big (8-byte) logical values
-SubvariableFlow::SubvariableFlow(Funcdata* f, Varnode* root, uintb mask, bool aggr, bool sext, bool big)
-
-{
+SubvariableFlow::SubvariableFlow(Funcdata* f, Varnode* root, uintb mask, bool aggr, bool sext, bool big) {
     fd = f;
     returnsTraversed = false;
     if (mask == (uintb)0) {
@@ -18096,9 +17364,7 @@ SubvariableFlow::SubvariableFlow(Funcdata* f, Varnode* root, uintb mask, bool ag
 /// into explicit Varnodes. If at any point, we cannot naturally interpret the flow of the
 /// logical value, return \b false.
 /// \return \b true if a full transform has been constructed that can make logical values into explicit Varnodes
-bool SubvariableFlow::doTrace(void)
-
-{
+bool SubvariableFlow::doTrace(void) {
     pullcount = 0;
     bool retval = false;
     if (fd != (Funcdata*)0) {
@@ -18123,9 +17389,7 @@ bool SubvariableFlow::doTrace(void)
     return true;
 }
 
-void SubvariableFlow::doReplacement(void)
-
-{
+void SubvariableFlow::doReplacement(void) {
     list<PatchRecord>::iterator piter;
     list<ReplaceOp>::iterator iter;
 
@@ -18232,15 +17496,11 @@ void SubvariableFlow::doReplacement(void)
     }
 }
 
-void RuleSubvarAnd::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubvarAnd::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_AND);
 }
 
-int4 RuleSubvarAnd::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubvarAnd::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(1)->isConstant())
         return 0;
     Varnode* vn = op->getIn(0);
@@ -18276,15 +17536,11 @@ int4 RuleSubvarAnd::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void RuleSubvarSubpiece::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubvarSubpiece::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
-int4 RuleSubvarSubpiece::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubvarSubpiece::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn = op->getIn(0);
     Varnode* outvn = op->getOut();
     int4 flowsize = outvn->getSize();
@@ -18316,16 +17572,12 @@ int4 RuleSubvarSubpiece::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void RuleSubvarCompZero::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubvarCompZero::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_NOTEQUAL);
     oplist.push_back(CPUI_INT_EQUAL);
 }
 
-int4 RuleSubvarCompZero::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubvarCompZero::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(1)->isConstant())
         return 0;
     Varnode* vn = op->getIn(0);
@@ -18380,15 +17632,11 @@ int4 RuleSubvarCompZero::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void RuleSubvarShift::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubvarShift::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_RIGHT);
 }
 
-int4 RuleSubvarShift::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubvarShift::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn = op->getIn(0);
     if (vn->getSize() != 1)
         return 0;
@@ -18409,15 +17657,11 @@ int4 RuleSubvarShift::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void RuleSubvarZext::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubvarZext::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_ZEXT);
 }
 
-int4 RuleSubvarZext::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubvarZext::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn = op->getOut();
     Varnode* invn = op->getIn(0);
     uintb mask = calc_mask(invn->getSize());
@@ -18429,15 +17673,11 @@ int4 RuleSubvarZext::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void RuleSubvarSext::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubvarSext::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_SEXT);
 }
 
-int4 RuleSubvarSext::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubvarSext::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn = op->getOut();
     Varnode* invn = op->getIn(0);
     uintb mask = calc_mask(invn->getSize());
@@ -18449,9 +17689,7 @@ int4 RuleSubvarSext::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void RuleSubvarSext::reset(Funcdata& data)
-
-{
+void RuleSubvarSext::reset(Funcdata& data) {
     isaggressive = data.getArch()->aggressive_ext_trim;
 }
 
@@ -18461,9 +17699,7 @@ void RuleSubvarSext::reset(Funcdata& data)
 /// Decide if the Varnode needs to go into the worklist.
 /// \param vn is the Varnode that needs to be split
 /// \return the array of placeholders describing the split or null
-TransformVar* SplitFlow::setReplacement(Varnode* vn)
-
-{
+TransformVar* SplitFlow::setReplacement(Varnode* vn) {
     TransformVar* res;
     if (vn->isMark()) { // Already seen before
         res = getSplit(vn, laneDescription);
@@ -18494,9 +17730,7 @@ TransformVar* SplitFlow::setReplacement(Varnode* vn)
 /// \param rvn is a known parameter of the op
 /// \param slot is the incoming slot of the known parameter (-1 means parameter is output)
 /// \return \b true if the op is successfully split
-bool SplitFlow::addOp(PcodeOp* op, TransformVar* rvn, int4 slot)
-
-{
+bool SplitFlow::addOp(PcodeOp* op, TransformVar* rvn, int4 slot) {
     TransformVar* outvn;
     if (slot == -1)
         outvn = rvn;
@@ -18541,9 +17775,7 @@ bool SplitFlow::addOp(PcodeOp* op, TransformVar* rvn, int4 slot)
 /// Try to trace pieces of TransformVar pair forward, through reading ops, update worklist
 /// \param rvn is the TransformVar pair to trace, as an array
 /// \return \b true if logical pieces can be naturally traced, \b false otherwise
-bool SplitFlow::traceForward(TransformVar* rvn)
-
-{
+bool SplitFlow::traceForward(TransformVar* rvn) {
     Varnode* origvn = rvn->getOriginal();
     list<PcodeOp*>::const_iterator iter, enditer;
     iter = origvn->beginDescend();
@@ -18630,9 +17862,7 @@ bool SplitFlow::traceForward(TransformVar* rvn)
 /// Create part of transform related to the defining op, and update the worklist as necessary.
 /// \param rvn is the logical value to examine
 /// \return \b false if the trace is not possible
-bool SplitFlow::traceBackward(TransformVar* rvn)
-
-{
+bool SplitFlow::traceBackward(TransformVar* rvn) {
     PcodeOp* op = rvn->getOriginal()->getDef();
     if (op == (PcodeOp*)0)
         return true; // If vn is input
@@ -18707,9 +17937,7 @@ bool SplitFlow::traceBackward(TransformVar* rvn)
 }
 
 /// \return \b true if the logical split was successfully pushed through its local operators
-bool SplitFlow::processNextWork(void)
-
-{
+bool SplitFlow::processNextWork(void) {
     TransformVar* rvn = worklist.back();
 
     worklist.pop_back();
@@ -18729,9 +17957,7 @@ SplitFlow::SplitFlow(Funcdata* f, Varnode* root, int4 lowSize)
 /// Push the logical split around, setting up the explicit transforms as we go.
 /// If at any point, the split cannot be naturally pushed, return \b false.
 /// \return \b true if a full transform has been constructed that can perform the split
-bool SplitFlow::doTrace(void)
-
-{
+bool SplitFlow::doTrace(void) {
     if (worklist.empty())
         return false; // Nothing to do
     bool retval = true;
@@ -18748,15 +17974,11 @@ bool SplitFlow::doTrace(void)
     return true;
 }
 
-void RuleSplitFlow::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSplitFlow::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
-int4 RuleSplitFlow::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSplitFlow::applyOp(PcodeOp* op, Funcdata& data) {
     int4 loSize = (int4)op->getIn(1)->getOffset();
     if (loSize == 0) // Make sure SUBPIECE doesn't take least significant part
         return 0;
@@ -18809,9 +18031,7 @@ int4 RuleSplitFlow::applyOp(PcodeOp* op, Funcdata& data)
 /// then update \b pointer Varnode, \b baseOffset, and \b ptrType to this.
 /// \param impliedBase if non-null is the allowed element data-type for an implied array
 /// \return \b true if \b pointer was successfully updated
-bool SplitDatatype::RootPointer::backUpPointer(Datatype* impliedBase)
-
-{
+bool SplitDatatype::RootPointer::backUpPointer(Datatype* impliedBase) {
     if (!pointer->isWritten())
         return false;
     int4 off;
@@ -18856,9 +18076,7 @@ bool SplitDatatype::RootPointer::backUpPointer(Datatype* impliedBase)
 /// \param valueType is the specific data-type to match
 /// \param resolver records any resolved union fields
 /// \return \b true if the root pointer is found
-bool SplitDatatype::RootPointer::find(PcodeOp* op, Datatype* valueType, ResolveCache& resolver)
-
-{
+bool SplitDatatype::RootPointer::find(PcodeOp* op, Datatype* valueType, ResolveCache& resolver) {
     Datatype* impliedBase = (Datatype*)0;
     if (valueType->getMetatype() == TYPE_PARTIALSTRUCT) // Strip off partial to get containing struct or array
         valueType = ((TypePartialStruct*)valueType)->getParent();
@@ -18900,9 +18118,7 @@ bool SplitDatatype::RootPointer::find(PcodeOp* op, Datatype* valueType, ResolveC
 /// can be implicit in the expressions.
 /// \param data is the containing function
 /// \param followOp is the point where the COPY should be inserted
-void SplitDatatype::RootPointer::duplicateToTemp(Funcdata& data, PcodeOp* followOp)
-
-{
+void SplitDatatype::RootPointer::duplicateToTemp(Funcdata& data, PcodeOp* followOp) {
     Varnode* newRoot = data.buildCopyTemp(pointer, followOp);
     newRoot->updateType(ptrType);
     pointer = newRoot;
@@ -18912,9 +18128,7 @@ void SplitDatatype::RootPointer::duplicateToTemp(Funcdata& data, PcodeOp* follow
 /// which will be either an INT_ADD or PTRSUB, until the root \b pointer is reached or
 /// a Varnode still being used is encountered.
 /// \param data is the containing function
-void SplitDatatype::RootPointer::freePointerChain(Funcdata& data)
-
-{
+void SplitDatatype::RootPointer::freePointerChain(Funcdata& data) {
     while (firstPointer != pointer && !firstPointer->isAddrTied() && firstPointer->hasNoDescend()) {
         PcodeOp* tmpOp = firstPointer->getDef();
         firstPointer = tmpOp->getIn(0);
@@ -18932,9 +18146,7 @@ void SplitDatatype::RootPointer::freePointerChain(Funcdata& data)
 /// \param offset is the specified offset
 /// \param isHole passes back whether a hole in the composite was encountered
 /// \return the component data-type at the offset or null, if no such component exists
-Datatype* SplitDatatype::getComponent(Datatype* ct, int4 offset, bool& isHole)
-
-{
+Datatype* SplitDatatype::getComponent(Datatype* ct, int4 offset, bool& isHole) {
     isHole = false;
     Datatype* curType = ct;
     int8 curOff = offset;
@@ -18961,9 +18173,7 @@ Datatype* SplitDatatype::getComponent(Datatype* ct, int4 offset, bool& isHole)
 ///   - 2 for primitive data-type that can be split multiple ways
 /// \param ct is the given data-type
 /// \return the categorization
-int4 SplitDatatype::categorizeDatatype(Datatype* ct)
-
-{
+int4 SplitDatatype::categorizeDatatype(Datatype* ct) {
     Datatype* subType;
     switch (ct->getMetatype()) {
         case TYPE_ARRAY:
@@ -19016,9 +18226,7 @@ int4 SplitDatatype::categorizeDatatype(Datatype* ct)
 /// \param outBase is the data-type coming out of the operation
 /// \param inConstant is \b true if the incoming data-type labels a constant
 /// \return \b true if the data-types have compatible components, \b false otherwise
-bool SplitDatatype::testDatatypeCompatibility(Datatype* inBase, Datatype* outBase, bool inConstant)
-
-{
+bool SplitDatatype::testDatatypeCompatibility(Datatype* inBase, Datatype* outBase, bool inConstant) {
     int4 inCategory = categorizeDatatype(inBase);
     if (inCategory < 0)
         return false;
@@ -19110,9 +18318,7 @@ bool SplitDatatype::testDatatypeCompatibility(Datatype* inBase, Datatype* outBas
 ///
 /// Don't split function inputs.  Don't split hidden COPYs.
 /// \return \b true if the split can proceed
-bool SplitDatatype::testCopyConstraints(PcodeOp* copyOp)
-
-{
+bool SplitDatatype::testCopyConstraints(PcodeOp* copyOp) {
     Varnode* inVn = copyOp->getIn(0);
     if (inVn->isInput())
         return false;
@@ -19133,9 +18339,7 @@ bool SplitDatatype::testCopyConstraints(PcodeOp* copyOp)
 /// \param vn is the given Varnode
 /// \param inVarnodes will contain the split constant Varnodes
 /// \return \b true if the Varnode is an extended precision constant and the split is successful
-bool SplitDatatype::generateConstants(Varnode* vn, vector<Varnode*>& inVarnodes)
-
-{
+bool SplitDatatype::generateConstants(Varnode* vn, vector<Varnode*>& inVarnodes) {
     if (vn->loneDescend() == (PcodeOp*)0)
         return false;
     if (!vn->isWritten())
@@ -19198,9 +18402,7 @@ bool SplitDatatype::generateConstants(Varnode* vn, vector<Varnode*>& inVarnodes)
 /// \param rootVn is the given root constant
 /// \param inVarnodes is the container for the new Varnodes
 /// \param bigEndian is \b true if the output address space is big endian
-void SplitDatatype::buildInConstants(Varnode* rootVn, vector<Varnode*>& inVarnodes, bool bigEndian)
-
-{
+void SplitDatatype::buildInConstants(Varnode* rootVn, vector<Varnode*>& inVarnodes, bool bigEndian) {
     uintb baseVal = rootVn->getOffset();
     for (int4 i = 0; i < dataTypePieces.size(); ++i) {
         Datatype* dt = dataTypePieces[i].inType;
@@ -19221,9 +18423,7 @@ void SplitDatatype::buildInConstants(Varnode* rootVn, vector<Varnode*>& inVarnod
 /// \param rootVn is the given root Varnode
 /// \param followOp is the point at which the SUBPIECEs should be inserted (before)
 /// \param inVarnodes is the container for the new Varnodes
-void SplitDatatype::buildInSubpieces(Varnode* rootVn, PcodeOp* followOp, vector<Varnode*>& inVarnodes)
-
-{
+void SplitDatatype::buildInSubpieces(Varnode* rootVn, PcodeOp* followOp, vector<Varnode*>& inVarnodes) {
     if (generateConstants(rootVn, inVarnodes))
         return;
     Address baseAddr = rootVn->getAddr();
@@ -19251,9 +18451,7 @@ void SplitDatatype::buildInSubpieces(Varnode* rootVn, PcodeOp* followOp, vector<
 /// output data-types in \b dataTypePieces.
 /// \param rootVn is the given root Varnode
 /// \param outVarnodes is the container for the new Varnodes
-void SplitDatatype::buildOutVarnodes(Varnode* rootVn, vector<Varnode*>& outVarnodes)
-
-{
+void SplitDatatype::buildOutVarnodes(Varnode* rootVn, vector<Varnode*>& outVarnodes) {
     Address baseAddr = rootVn->getAddr();
     for (int4 i = 0; i < dataTypePieces.size(); ++i) {
         Datatype* dt = dataTypePieces[i].outType;
@@ -19272,9 +18470,7 @@ void SplitDatatype::buildOutVarnodes(Varnode* rootVn, vector<Varnode*>& outVarno
 /// \param rootVn is the given root Varnode
 /// \param previousOp is the point at which to insert (after)
 /// \param outVarnodes is the list of output Varnodes
-void SplitDatatype::buildOutConcats(Varnode* rootVn, PcodeOp* previousOp, vector<Varnode*>& outVarnodes)
-
-{
+void SplitDatatype::buildOutConcats(Varnode* rootVn, PcodeOp* previousOp, vector<Varnode*>& outVarnodes) {
     if (rootVn->hasNoDescend())
         return; // Don't need to produce concatenation if its unused
     Address baseAddr = rootVn->getAddr();
@@ -19406,9 +18602,7 @@ void SplitDatatype::buildPointers(Varnode* rootVn, TypePointer* ptrType, int4 ba
 /// Iterate through descendants of the given Varnode, looking for arithmetic ops.
 /// \param vn is the given Varnode
 /// \return \b true if the Varnode has an arithmetic op as a descendant
-bool SplitDatatype::isArithmeticInput(Varnode* vn)
-
-{
+bool SplitDatatype::isArithmeticInput(Varnode* vn) {
     list<PcodeOp*>::const_iterator iter = vn->beginDescend();
     while (iter != vn->endDescend()) {
         PcodeOp* op = *iter;
@@ -19422,9 +18616,7 @@ bool SplitDatatype::isArithmeticInput(Varnode* vn)
 /// Check if the defining PcodeOp is arithmetic.
 /// \param vn is the given Varnode
 /// \return \b true if the defining op is arithemetic
-bool SplitDatatype::isArithmeticOutput(Varnode* vn)
-
-{
+bool SplitDatatype::isArithmeticOutput(Varnode* vn) {
     if (!vn->isWritten())
         return false;
     return vn->getDef()->getOpcode()->isArithmeticOp();
@@ -19444,9 +18636,7 @@ SplitDatatype::SplitDatatype(Funcdata& func) : data(func), resolver(func) {
 /// \param inType is the data-type of the COPY input
 /// \param outType is the data-type of the COPY output
 /// \return \b true if the split was performed
-bool SplitDatatype::splitCopy(PcodeOp* copyOp, Datatype* inType, Datatype* outType)
-
-{
+bool SplitDatatype::splitCopy(PcodeOp* copyOp, Datatype* inType, Datatype* outType) {
     if (!testCopyConstraints(copyOp))
         return false;
     Varnode* inVn = copyOp->getIn(0);
@@ -19486,9 +18676,7 @@ bool SplitDatatype::splitCopy(PcodeOp* copyOp, Datatype* inType, Datatype* outTy
 /// \param loadOp is the given LOAD to split
 /// \param inType is the data-type associated with the value being loaded
 /// \return \b true if the split was performed
-bool SplitDatatype::splitLoad(PcodeOp* loadOp, Datatype* inType)
-
-{
+bool SplitDatatype::splitLoad(PcodeOp* loadOp, Datatype* inType) {
     isLoadStore = true;
     Varnode* outVn = loadOp->getOut();
     PcodeOp* copyOp = (PcodeOp*)0;
@@ -19541,9 +18729,7 @@ bool SplitDatatype::splitLoad(PcodeOp* loadOp, Datatype* inType)
 /// \param storeOp is the given STORE to split
 /// \param outType is the data-type associated with the value being stored
 /// \return \b true if the split was performed
-bool SplitDatatype::splitStore(PcodeOp* storeOp, Datatype* outType)
-
-{
+bool SplitDatatype::splitStore(PcodeOp* storeOp, Datatype* outType) {
     isLoadStore = true;
     Varnode* inVn = storeOp->getIn(2);
     PcodeOp* loadOp = (PcodeOp*)0;
@@ -19641,9 +18827,7 @@ bool SplitDatatype::splitStore(PcodeOp* storeOp, Datatype* outType)
 /// \param size is the number of bytes in the value being pointed at
 /// \param tlst is the TypeFactory for constructing partial data-types if necessary
 /// \return the data-type description of the value or null
-Datatype* SplitDatatype::getValueDatatype(PcodeOp* loadStore, int4 size, TypeFactory* tlst)
-
-{
+Datatype* SplitDatatype::getValueDatatype(PcodeOp* loadStore, int4 size, TypeFactory* tlst) {
     Datatype* resType;
     Datatype* ptrType = loadStore->getIn(1)->getTypeReadFacing(loadStore);
     if (ptrType->getMetatype() != TYPE_PTR)
@@ -19671,15 +18855,11 @@ Datatype* SplitDatatype::getValueDatatype(PcodeOp* loadStore, int4 size, TypeFac
     return (Datatype*)0;
 }
 
-void RuleSplitCopy::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSplitCopy::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_COPY);
 }
 
-int4 RuleSplitCopy::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSplitCopy::applyOp(PcodeOp* op, Funcdata& data) {
     Datatype* inType = op->getIn(0)->getTypeReadFacing(op);
     Datatype* outType = op->getOut()->getTypeDefFacing();
     type_metatype metain = inType->getMetatype();
@@ -19693,15 +18873,11 @@ int4 RuleSplitCopy::applyOp(PcodeOp* op, Funcdata& data)
     return 0;
 }
 
-void RuleSplitLoad::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSplitLoad::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_LOAD);
 }
 
-int4 RuleSplitLoad::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSplitLoad::applyOp(PcodeOp* op, Funcdata& data) {
     Datatype* inType = SplitDatatype::getValueDatatype(op, op->getOut()->getSize(), data.getArch()->types);
     if (inType == (Datatype*)0)
         return 0;
@@ -19714,15 +18890,11 @@ int4 RuleSplitLoad::applyOp(PcodeOp* op, Funcdata& data)
     return 0;
 }
 
-void RuleSplitStore::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSplitStore::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_STORE);
 }
 
-int4 RuleSplitStore::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSplitStore::applyOp(PcodeOp* op, Funcdata& data) {
     Datatype* outType = SplitDatatype::getValueDatatype(op, op->getIn(2)->getSize(), data.getArch()->types);
     if (outType == (Datatype*)0)
         return 0;
@@ -19735,15 +18907,11 @@ int4 RuleSplitStore::applyOp(PcodeOp* op, Funcdata& data)
     return 0;
 }
 
-void RuleDumptyHumpLate::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDumptyHumpLate::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
-int4 RuleDumptyHumpLate::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleDumptyHumpLate::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vn = op->getIn(0);
     if (!vn->isWritten())
         return 0;
@@ -19821,9 +18989,7 @@ int4 RuleDumptyHumpLate::applyOp(PcodeOp* op, Funcdata& data)
 /// binary floating-point operations, it is accurate, otherwise it may under report the precision.
 /// \param vn is the given Varnode
 /// \return an approximation of the maximum precision
-int4 SubfloatFlow::maxPrecision(Varnode* vn)
-
-{
+int4 SubfloatFlow::maxPrecision(Varnode* vn) {
     if (!vn->isWritten())
         return vn->getSize();
     PcodeOp* op = vn->getDef();
@@ -19928,9 +19094,7 @@ int4 SubfloatFlow::maxPrecision(Varnode* vn)
 /// for later operations.
 /// \param op is the given binary floating-point PcodeOp
 /// \return \b true if both input operands exceed the established \b precision
-bool SubfloatFlow::exceedsPrecision(PcodeOp* op)
-
-{
+bool SubfloatFlow::exceedsPrecision(PcodeOp* op) {
     int4 val1 = maxPrecision(op->getIn(0));
     int4 val2 = maxPrecision(op->getIn(1));
     int4 min = (val1 < val2) ? val1 : val2;
@@ -19942,9 +19106,7 @@ bool SubfloatFlow::exceedsPrecision(PcodeOp* op)
 /// Add the placeholder to the worklist if it hasn't been visited before
 /// \param vn is the given Varnode
 /// \return the placeholder or null if the Varnode is not suitable for replacement
-TransformVar* SubfloatFlow::setReplacement(Varnode* vn)
-
-{
+TransformVar* SubfloatFlow::setReplacement(Varnode* vn) {
     if (vn->isMark()) // Already seen before
         return getPiece(vn, precision * 8, 0);
 
@@ -19992,9 +19154,7 @@ TransformVar* SubfloatFlow::setReplacement(Varnode* vn)
 /// output placeholder to the worklist.
 /// \param rvn is the given Varnode placeholder
 /// \return \b true if tracing the logical variable forward was possible
-bool SubfloatFlow::traceForward(TransformVar* rvn)
-
-{
+bool SubfloatFlow::traceForward(TransformVar* rvn) {
     list<PcodeOp*>::const_iterator iter, enditer;
     Varnode* vn = rvn->getOriginal();
     iter = vn->beginDescend();
@@ -20081,9 +19241,7 @@ bool SubfloatFlow::traceForward(TransformVar* rvn)
 /// onto the worklist if appropriate.
 /// \param rvn is the given variable placeholder
 /// \return \b true if the logical value can be traced properly
-bool SubfloatFlow::traceBackward(TransformVar* rvn)
-
-{
+bool SubfloatFlow::traceBackward(TransformVar* rvn) {
     PcodeOp* op = rvn->getOriginal()->getDef();
     if (op == (PcodeOp*)0)
         return true; // If vn is input
@@ -20167,9 +19325,7 @@ bool SubfloatFlow::traceBackward(TransformVar* rvn)
 /// to the input Varnodes of the operation defining it.  Then the value is pushed
 /// forward through all operations that read it.
 /// \return \b true if the trace is successfully pushed
-bool SubfloatFlow::processNextWork(void)
-
-{
+bool SubfloatFlow::processNextWork(void) {
     TransformVar* rvn = worklist.back();
 
     worklist.pop_back();
@@ -20190,9 +19346,7 @@ SubfloatFlow::SubfloatFlow(Funcdata* f, Varnode* root, int4 prec) : TransformMan
     setReplacement(root);
 }
 
-bool SubfloatFlow::preserveAddress(Varnode* vn, int4 bitSize, int4 lsbOffset) const
-
-{
+bool SubfloatFlow::preserveAddress(Varnode* vn, int4 bitSize, int4 lsbOffset) const {
     return vn->isInput(); // Only try to preserve address for input varnodes
 }
 
@@ -20201,9 +19355,7 @@ bool SubfloatFlow::preserveAddress(Varnode* vn, int4 bitSize, int4 lsbOffset) co
 /// inconsistent, \b false is returned.  Otherwise a transform is constructed that
 /// makes the smaller precision the explicit size of Varnodes within the data-flow.
 /// \return \b true if a transform consistent with the given precision can be built
-bool SubfloatFlow::doTrace(void)
-
-{
+bool SubfloatFlow::doTrace(void) {
     if (format == (const FloatFormat*)0)
         return false;
     terminatorCount = 0; // Have seen no terminators
@@ -20224,15 +19376,11 @@ bool SubfloatFlow::doTrace(void)
     return true;
 }
 
-void RuleSubfloatConvert::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleSubfloatConvert::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_FLOAT_FLOAT2FLOAT);
 }
 
-int4 RuleSubfloatConvert::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleSubfloatConvert::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* invn = op->getIn(0);
     Varnode* outvn = op->getOut();
     int4 insize = invn->getSize();
@@ -20260,9 +19408,7 @@ int4 RuleSubfloatConvert::applyOp(PcodeOp* op, Funcdata& data)
 /// \param numLanes is the number of lanes in the subset
 /// \param skipLanes is the start (least significant) lane in the subset
 /// \return the array of placeholders describing the split or null
-TransformVar* LaneDivide::setReplacement(Varnode* vn, int4 numLanes, int4 skipLanes)
-
-{
+TransformVar* LaneDivide::setReplacement(Varnode* vn, int4 numLanes, int4 skipLanes) {
     if (vn->isMark()) // Already seen before
         return getSplit(vn, description, numLanes, skipLanes);
 
@@ -20301,9 +19447,7 @@ TransformVar* LaneDivide::setReplacement(Varnode* vn, int4 numLanes, int4 skipLa
 /// \param inVars is the array of input variables, 1 for each unary op
 /// \param outVars is the array of output variables, 1 for each unary op
 /// \param numLanes is the number of unary ops to create
-void LaneDivide::buildUnaryOp(OpCode opc, PcodeOp* op, TransformVar* inVars, TransformVar* outVars, int4 numLanes)
-
-{
+void LaneDivide::buildUnaryOp(OpCode opc, PcodeOp* op, TransformVar* inVars, TransformVar* outVars, int4 numLanes) {
     for (int4 i = 0; i < numLanes; ++i) {
         TransformOp* rop = newOpReplace(1, opc, op);
         opSetOutput(rop, outVars + i);
@@ -20340,9 +19484,7 @@ void LaneDivide::buildBinaryOp(OpCode opc, PcodeOp* op, TransformVar* in0Vars, T
 /// \param numLanes is the number of lanes in the output
 /// \param skipLanes is the index of the least significant output lane within the global description
 /// \return \b true if the CPUI_PIECE was modeled as natural lane copies
-bool LaneDivide::buildPiece(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes)
-
-{
+bool LaneDivide::buildPiece(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes) {
     int4 highLanes, highSkip;
     int4 lowLanes, lowSkip;
     Varnode* highVn = op->getIn(0);
@@ -20395,9 +19537,7 @@ bool LaneDivide::buildPiece(PcodeOp* op, TransformVar* outVars, int4 numLanes, i
 /// \param numLanes is the number of lanes in the output
 /// \param skipLanes is the index of the least significant output lane within the global description
 /// \return \b true if the operation was fully modeled
-bool LaneDivide::buildMultiequal(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes)
-
-{
+bool LaneDivide::buildMultiequal(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes) {
     vector<TransformVar*> inVarSets;
     int4 numInput = op->numInput();
     for (int4 i = 0; i < numInput; ++i) {
@@ -20423,9 +19563,7 @@ bool LaneDivide::buildMultiequal(PcodeOp* op, TransformVar* outVars, int4 numLan
 /// \param numLanes is the number of lanes in the output
 /// \param skipLanes is the index of the least significant output lane within the global description
 /// \return \b true if the operation was fully modeled
-bool LaneDivide::buildIndirect(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes)
-
-{
+bool LaneDivide::buildIndirect(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes) {
     TransformVar* inVn = setReplacement(op->getIn(0), numLanes, skipLanes);
     if (inVn == (TransformVar*)0)
         return false;
@@ -20447,9 +19585,7 @@ bool LaneDivide::buildIndirect(PcodeOp* op, TransformVar* outVars, int4 numLanes
 /// \param numLanes is the number of lanes the STORE is split into
 /// \param skipLanes is the starting lane (within the global description) of the value being stored
 /// \return \b true if the CPUI_STORE was successfully modeled on lanes
-bool LaneDivide::buildStore(PcodeOp* op, int4 numLanes, int4 skipLanes)
-
-{
+bool LaneDivide::buildStore(PcodeOp* op, int4 numLanes, int4 skipLanes) {
     TransformVar* inVars = setReplacement(op->getIn(2), numLanes, skipLanes);
     if (inVars == (TransformVar*)0)
         return false;
@@ -20499,9 +19635,7 @@ bool LaneDivide::buildStore(PcodeOp* op, int4 numLanes, int4 skipLanes)
 /// \param numLanes is the number of lanes the LOAD is split into
 /// \param skipLanes is the starting lane (within the global description) of the value being loaded
 /// \return \b true if the CPUI_LOAD was successfully modeled on lanes
-bool LaneDivide::buildLoad(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes)
-
-{
+bool LaneDivide::buildLoad(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes) {
     uintb spaceConst = op->getIn(0)->getOffset();
     int4 spaceConstSize = op->getIn(0)->getSize();
     AddrSpace* spc = op->getIn(0)->getSpaceFromConst(); // Address space being stored to
@@ -20548,9 +19682,7 @@ bool LaneDivide::buildLoad(PcodeOp* op, TransformVar* outVars, int4 numLanes, in
 /// \param numLanes is the number of lanes the shift is split into
 /// \param skipLanes is the starting lane (within the global description) of the output value
 /// \return \b true if the CPUI_INT_RIGHT was successfully modeled on lanes
-bool LaneDivide::buildRightShift(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes)
-
-{
+bool LaneDivide::buildRightShift(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes) {
     if (!op->getIn(1)->isConstant())
         return false;
     int4 shiftSize = (int4)op->getIn(1)->getOffset();
@@ -20590,9 +19722,7 @@ bool LaneDivide::buildRightShift(PcodeOp* op, TransformVar* outVars, int4 numLan
 /// \param numLanes is the number of lanes the shift is split into
 /// \param skipLanes is the starting lane (within the global description) of the output value
 /// \return \b true if the CPUI_INT_RIGHT was successfully modeled on lanes
-bool LaneDivide::buildLeftShift(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes)
-
-{
+bool LaneDivide::buildLeftShift(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes) {
     if (!op->getIn(1)->isConstant())
         return false;
     int4 shiftSize = (int4)op->getIn(1)->getOffset();
@@ -20633,9 +19763,7 @@ bool LaneDivide::buildLeftShift(PcodeOp* op, TransformVar* outVars, int4 numLane
 /// \param numLanes is the number of lanes the extension is split into
 /// \param skipLanes is the starting lane (within the global description) of the output of the extension
 /// \return \b true if the CPUI_INT_ZEXT was successfully modeled on lanes
-bool LaneDivide::buildZext(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes)
-
-{
+bool LaneDivide::buildZext(PcodeOp* op, TransformVar* outVars, int4 numLanes, int4 skipLanes) {
     int4 inLanes, inSkip;
     Varnode* invn = op->getIn(0);
     if (!invn->isConstant() || invn->getOffset() != 0) {
@@ -20678,9 +19806,7 @@ bool LaneDivide::buildZext(PcodeOp* op, TransformVar* outVars, int4 numLanes, in
 /// \param numLanes is the number of lanes represented by the placeholder variable
 /// \param skipLanes is the index of the starting lane within the global description of the placeholder variable
 /// \return \b true if the lanes can be naturally pushed forward
-bool LaneDivide::traceForward(TransformVar* rvn, int4 numLanes, int4 skipLanes)
-
-{
+bool LaneDivide::traceForward(TransformVar* rvn, int4 numLanes, int4 skipLanes) {
     Varnode* origvn = rvn->getOriginal();
     list<PcodeOp*>::const_iterator iter, enditer;
     iter = origvn->beginDescend();
@@ -20776,9 +19902,7 @@ bool LaneDivide::traceForward(TransformVar* rvn, int4 numLanes, int4 skipLanes)
 /// \param numLanes is the number of lanes represented by the placeholder variable
 /// \param skipLanes is the index of the starting lane within the global description of the placeholder variable
 /// \return \b true if the lanes can be naturally pulled back
-bool LaneDivide::traceBackward(TransformVar* rvn, int4 numLanes, int4 skipLanes)
-
-{
+bool LaneDivide::traceBackward(TransformVar* rvn, int4 numLanes, int4 skipLanes) {
     PcodeOp* op = rvn->getOriginal()->getDef();
     if (op == (PcodeOp*)0)
         return true; // If vn is input
@@ -20851,9 +19975,7 @@ bool LaneDivide::traceBackward(TransformVar* rvn, int4 numLanes, int4 skipLanes)
 }
 
 /// \return \b true if the lane split for the top Varnode on the work list is propagated through local operators
-bool LaneDivide::processNextWork(void)
-
-{
+bool LaneDivide::processNextWork(void) {
     TransformVar* rvn = workList.back().lanes;
     int4 numLanes = workList.back().numLanes;
     int4 skipLanes = workList.back().skipLanes;
@@ -20878,9 +20000,7 @@ LaneDivide::LaneDivide(Funcdata* f, Varnode* root, const LaneDescription& desc, 
 /// Push the lanes around from the root, setting up the explicit transforms as we go.
 /// If at any point, the lanes cannot be naturally pushed, return \b false.
 /// \return \b true if a full transform has been constructed that can split into explicit lanes
-bool LaneDivide::doTrace(void)
-
-{
+bool LaneDivide::doTrace(void) {
     if (workList.empty())
         return false; // Nothing to do
     bool retval = true;
@@ -20921,9 +20041,7 @@ bool LaneDivide::doTrace(void)
 /// holds the constant value.
 /// \param sz is the size in bytes of the constant
 /// \param v is the constant value
-SplitVarnode::SplitVarnode(int4 sz, uintb v)
-
-{
+SplitVarnode::SplitVarnode(int4 sz, uintb v) {
     val = v;
     wholesize = sz;
     lo = (Varnode*)0;
@@ -20935,9 +20053,7 @@ SplitVarnode::SplitVarnode(int4 sz, uintb v)
 
 /// \param sz is the size of the constant in bytes
 /// \param v is the constant value
-void SplitVarnode::initPartial(int4 sz, uintb v)
-
-{
+void SplitVarnode::initPartial(int4 sz, uintb v) {
     val = v;
     wholesize = sz;
     lo = (Varnode*)0;
@@ -20953,9 +20069,7 @@ void SplitVarnode::initPartial(int4 sz, uintb v)
 /// \param sz is the size of the logical whole in bytes
 /// \param l is the given (least significant) Varnode piece
 /// \param h is the given (most significant) Varnode piece
-void SplitVarnode::initPartial(int4 sz, Varnode* l, Varnode* h)
-
-{
+void SplitVarnode::initPartial(int4 sz, Varnode* l, Varnode* h) {
     if (h == (Varnode*)0) { // hi is an implied zero
         hi = (Varnode*)0;
         if (l->isConstant()) {
@@ -20985,9 +20099,7 @@ void SplitVarnode::initPartial(int4 sz, Varnode* l, Varnode* h)
 /// \param w is the given whole Varnode
 /// \param l is the given (least significant) Varnode piece
 /// \param h is the given (most significant) Varnode piece
-void SplitVarnode::initAll(Varnode* w, Varnode* l, Varnode* h)
-
-{
+void SplitVarnode::initAll(Varnode* w, Varnode* l, Varnode* h) {
     wholesize = w->getSize();
     lo = l;
     hi = h;
@@ -21000,9 +20112,7 @@ void SplitVarnode::initAll(Varnode* w, Varnode* l, Varnode* h)
 /// for the least significant piece being formed as a CPUI_SUBPIECE of the same whole.
 /// \param h is the given (most significant) Varnode piece
 /// \return \b true if the matching \b whole and least significant piece is found
-bool SplitVarnode::inHandHi(Varnode* h)
-
-{
+bool SplitVarnode::inHandHi(Varnode* h) {
     if (!h->isPrecisHi())
         return false; // Check for mark, in order to have quick -false- in most cases
     // Search for the companion
@@ -21041,9 +20151,7 @@ bool SplitVarnode::inHandHi(Varnode* h)
 /// for the most significant piece being formed as a CPUI_SUBPIECE of the same whole.
 /// \param l is the given (least significant) Varnode piece
 /// \return \b true if the matching \b whole and most significant piece is found
-bool SplitVarnode::inHandLo(Varnode* l)
-
-{
+bool SplitVarnode::inHandLo(Varnode* l) {
     if (!l->isPrecisLo())
         return false; // Check for mark, in order to have quick -false- in most cases
     // Search for the companion
@@ -21084,9 +20192,7 @@ bool SplitVarnode::inHandLo(Varnode* l)
 /// \b whole, initialize that as well.  Otherwise leave the most significant piece as null.
 /// \param l is the given (least significant) Varnode piece
 /// \return \b true if the SplitVarnode is successfully initialized
-bool SplitVarnode::inHandLoNoHi(Varnode* l)
-
-{
+bool SplitVarnode::inHandLoNoHi(Varnode* l) {
     if (!l->isPrecisLo())
         return false;
     if (!l->isWritten())
@@ -21126,9 +20232,7 @@ bool SplitVarnode::inHandLoNoHi(Varnode* l)
 /// piece must be unique.  If these are found, \b hi, \b lo, and \b whole are all filled in.
 /// \param h is the given (most significant) piece
 /// \return \b true if initialization was successful and the least significant piece was found
-bool SplitVarnode::inHandHiOut(Varnode* h)
-
-{
+bool SplitVarnode::inHandHiOut(Varnode* h) {
     list<PcodeOp*>::const_iterator iter, enditer;
     iter = h->beginDescend();
     enditer = h->endDescend();
@@ -21161,9 +20265,7 @@ bool SplitVarnode::inHandHiOut(Varnode* h)
 /// piece must be unique.  If these are found, \b hi, \b lo, and \b whole are all filled in.
 /// \param l is the given (least significant) piece
 /// \return \b true if initialization was successful and the most significant piece was found
-bool SplitVarnode::inHandLoOut(Varnode* l)
-
-{
+bool SplitVarnode::inHandLoOut(Varnode* l) {
     list<PcodeOp*>::const_iterator iter, enditer;
     iter = l->beginDescend();
     enditer = l->endDescend();
@@ -21195,9 +20297,7 @@ bool SplitVarnode::inHandLoOut(Varnode* l)
 /// The \b whole field is set to this Varnode if found; the definition point and block are
 /// filled in and \b true is returned.  Otherwise \b false is returned.
 /// \return \b true if the \b whole Varnode is found
-bool SplitVarnode::findWholeSplitToPieces(void)
-
-{
+bool SplitVarnode::findWholeSplitToPieces(void) {
     if (whole == (Varnode*)0) {
         if (hi == (Varnode*)0)
             return false;
@@ -21253,9 +20353,7 @@ bool SplitVarnode::findWholeSplitToPieces(void)
 /// The method returns \b true, if the definition point is found, which amounts to returning
 /// \b false if the SplitVarnode is only half constant or half input.
 /// \return \b true if the definition point is located
-bool SplitVarnode::findDefinitionPoint(void)
-
-{
+bool SplitVarnode::findDefinitionPoint(void) {
     PcodeOp* lastop;
     if (hi != (Varnode*)0 && hi->isConstant())
         return false; // If one but not both is constant
@@ -21312,9 +20410,7 @@ bool SplitVarnode::findDefinitionPoint(void)
 /// If both \b lo and \b hi pieces are written, the earlier of the two defining PcodeOps
 /// is returned.  Otherwise null is returned.
 /// \return the earlier of the two defining PcodeOps or null
-PcodeOp* SplitVarnode::findEarliestSplitPoint(void)
-
-{
+PcodeOp* SplitVarnode::findEarliestSplitPoint(void) {
     if (!hi->isWritten())
         return (PcodeOp*)0;
     if (!lo->isWritten())
@@ -21331,9 +20427,7 @@ PcodeOp* SplitVarnode::findEarliestSplitPoint(void)
 /// the concatenation is also in this block. If such a concatenation is found, \b whole is set to the
 /// concatenated Varnode, the defining block and PcodeOp is filled in, and \b true is returned.
 /// \return \b true if a \b whole concatenated from \b hi and \b lo is found
-bool SplitVarnode::findWholeBuiltFromPieces(void)
-
-{
+bool SplitVarnode::findWholeBuiltFromPieces(void) {
     if (hi == (Varnode*)0)
         return false;
     if (lo == (Varnode*)0)
@@ -21384,9 +20478,7 @@ bool SplitVarnode::findWholeBuiltFromPieces(void)
 /// which are filled in if they weren't before.
 /// \param existop is the given PcodeOp
 /// \return \b true if a whole Varnode exists or can be defined before the given PcodeOp
-bool SplitVarnode::isWholeFeasible(PcodeOp* existop)
-
-{
+bool SplitVarnode::isWholeFeasible(PcodeOp* existop) {
     if (isConstant())
         return true;
     if ((lo != (Varnode*)0) && (hi != (Varnode*)0))
@@ -21415,9 +20507,7 @@ bool SplitVarnode::isWholeFeasible(PcodeOp* existop)
 /// basic block.
 /// \param bl is the given basic block
 /// \return \b true if a whole Varnode exists or can be defined before the end of the given basic block
-bool SplitVarnode::isWholePhiFeasible(FlowBlock* bl)
-
-{
+bool SplitVarnode::isWholePhiFeasible(FlowBlock* bl) {
     if (isConstant())
         return false;
     if (!findWholeSplitToPieces()) {
@@ -21443,9 +20533,7 @@ bool SplitVarnode::isWholePhiFeasible(FlowBlock* bl)
 /// If the pieces were constant, a constant whole Varnode is created.
 /// If the \b hi piece was null, the whole is created as a CPUI_ZEXT of the \b lo.
 /// \param data is the function owning the Varnode pieces
-void SplitVarnode::findCreateWhole(Funcdata& data)
-
-{
+void SplitVarnode::findCreateWhole(Funcdata& data) {
     if (isConstant()) {
         whole = data.newConstant(wholesize, val);
         return;
@@ -21510,9 +20598,7 @@ void SplitVarnode::findCreateOutputWhole(Funcdata& data)
 /// If the pieces can be treated as a contiguous whole, use the same storage location to construct the \b whole,
 /// otherwise use a \b join address for storage.
 /// \param data is the function owning the pieces
-void SplitVarnode::createJoinedWhole(Funcdata& data)
-
-{
+void SplitVarnode::createJoinedWhole(Funcdata& data) {
     lo->setPrecisLo();
     hi->setPrecisHi();
     if (whole != (Varnode*)0)
@@ -21529,9 +20615,7 @@ void SplitVarnode::createJoinedWhole(Funcdata& data)
 /// Assume \b lo was initially defined in some other way but now needs to be defined as a split from
 /// a new \b whole Varnode.  The original PcodeOp defining \b lo is transformed into a CPUI_SUBPIECE.
 /// The method findCreateOutputWhole() must already have been called on \b this.
-void SplitVarnode::buildLoFromWhole(Funcdata& data)
-
-{
+void SplitVarnode::buildLoFromWhole(Funcdata& data) {
     PcodeOp* loop = lo->getDef();
     if (loop == (PcodeOp*)0)
         throw LowlevelError("Building low piece that was originally undefined");
@@ -21565,9 +20649,7 @@ void SplitVarnode::buildLoFromWhole(Funcdata& data)
 /// Assume \b hi was initially defined in some other way but now needs to be defined as a split from
 /// a new \b whole Varnode.  The original PcodeOp defining \b hi is transformed into a CPUI_SUBPIECE.
 /// The method findCreateOutputWhole() must already have been called on \b this.
-void SplitVarnode::buildHiFromWhole(Funcdata& data)
-
-{
+void SplitVarnode::buildHiFromWhole(Funcdata& data) {
     PcodeOp* hiop = hi->getDef();
     if (hiop == (PcodeOp*)0)
         throw LowlevelError("Building low piece that was originally undefined");
@@ -21629,9 +20711,7 @@ void SplitVarnode::buildHiFromWhole(Funcdata& data)
 /// The \b whole Varnode may not yet exist.  This method returns the first PcodeOp where the \b whole
 /// needs to exist.  If no such PcodeOp exists, null is returned.
 /// \return the first PcodeOp where the \b whole needs to exist or null
-PcodeOp* SplitVarnode::findOutExist(void)
-
-{
+PcodeOp* SplitVarnode::findOutExist(void) {
     if (findWholeBuiltFromPieces()) {
         return defpoint;
     }
@@ -21640,9 +20720,7 @@ PcodeOp* SplitVarnode::findOutExist(void)
 
 /// If the logical whole is a constant and is too big to be represented internally return \b true.
 /// \return \b true if \b this is a constant and too big
-bool SplitVarnode::exceedsConstPrecision(void) const
-
-{
+bool SplitVarnode::exceedsConstPrecision(void) const {
     return isConstant() && (wholesize > sizeof(uintb));
 }
 
@@ -21655,9 +20733,7 @@ bool SplitVarnode::exceedsConstPrecision(void) const
 /// \param vn2 is the second given Varnode
 /// \param size1 is the given size to add to \b vn1
 /// \return \b true if the values in \b vn1 and \b vn2 are related by the given size
-bool SplitVarnode::adjacentOffsets(Varnode* vn1, Varnode* vn2, uintb size1)
-
-{
+bool SplitVarnode::adjacentOffsets(Varnode* vn1, Varnode* vn2, uintb size1) {
     if (vn1->isConstant()) {
         if (!vn2->isConstant())
             return false;
@@ -21706,9 +20782,7 @@ bool SplitVarnode::adjacentOffsets(Varnode* vn1, Varnode* vn2, uintb size1)
 /// \param sizeres is used to pass back the combined LOAD size
 /// \return true if the given PcodeOps are contiguous LOADs
 bool SplitVarnode::testContiguousPointers(PcodeOp* most, PcodeOp* least, PcodeOp*& first, PcodeOp*& second,
-                                          AddrSpace*& spc)
-
-{
+                                          AddrSpace*& spc) {
     spc = least->getIn(0)->getSpaceFromConst();
     if (most->getIn(0)->getSpaceFromConst() != spc)
         return false;
@@ -21741,9 +20815,7 @@ bool SplitVarnode::testContiguousPointers(PcodeOp* most, PcodeOp* least, PcodeOp
 /// \param hi is the given most significant piece
 /// \param res is used to pass back the starting address of the contigous range
 /// \return \b true if the pieces are address tied and form a contiguous range
-bool SplitVarnode::isAddrTiedContiguous(Varnode* lo, Varnode* hi, Address& res)
-
-{
+bool SplitVarnode::isAddrTiedContiguous(Varnode* lo, Varnode* hi, Address& res) {
     if (!lo->isAddrTied())
         return false;
     if (!hi->isAddrTied())
@@ -21786,9 +20858,7 @@ bool SplitVarnode::isAddrTiedContiguous(Varnode* lo, Varnode* hi, Address& res)
 /// marked as a double precision piece.
 /// \param w is the given Varnode whole
 /// \param splitvec is the container for holding any discovered SplitVarnodes
-void SplitVarnode::wholeList(Varnode* w, vector<SplitVarnode>& splitvec)
-
-{
+void SplitVarnode::wholeList(Varnode* w, vector<SplitVarnode>& splitvec) {
     SplitVarnode basic;
 
     basic.whole = w;
@@ -21834,9 +20904,7 @@ void SplitVarnode::wholeList(Varnode* w, vector<SplitVarnode>& splitvec)
 /// SplitVarnode from COPY outputs and add it to the list.
 /// \param in is the given SplitVarnode
 /// \param splitvec is the container for holding SplitVarnode copies
-void SplitVarnode::findCopies(const SplitVarnode& in, vector<SplitVarnode>& splitvec)
-
-{
+void SplitVarnode::findCopies(const SplitVarnode& in, vector<SplitVarnode>& splitvec) {
     if (!in.hasBothPieces())
         return;
     list<PcodeOp*>::const_iterator iter, enditer;
@@ -21882,9 +20950,7 @@ void SplitVarnode::findCopies(const SplitVarnode& in, vector<SplitVarnode>& spli
 /// \param flip is \b true if the caller wants to flip the meaning of the blocks
 /// \param trueout is used to pass back the true fall-through block
 /// \param falseout is used to pass back the false fall-through block
-void SplitVarnode::getTrueFalse(PcodeOp* boolop, bool flip, BlockBasic*& trueout, BlockBasic*& falseout)
-
-{
+void SplitVarnode::getTrueFalse(PcodeOp* boolop, bool flip, BlockBasic*& trueout, BlockBasic*& falseout) {
     BlockBasic* parent = boolop->getParent();
     BlockBasic* trueblock = (BlockBasic*)parent->getTrueOut();
     BlockBasic* falseblock = (BlockBasic*)parent->getFalseOut();
@@ -21903,9 +20969,7 @@ void SplitVarnode::getTrueFalse(PcodeOp* boolop, bool flip, BlockBasic*& trueout
 /// Otherwise \b false is returned.
 /// \param branchop is the given CBRANCH
 /// \return \b true if the parent basic block performs only the branch operation
-bool SplitVarnode::otherwiseEmpty(PcodeOp* branchop)
-
-{
+bool SplitVarnode::otherwiseEmpty(PcodeOp* branchop) {
     BlockBasic* bl = branchop->getParent();
     if (bl->sizeIn() != 1)
         return false;
@@ -21937,9 +21001,7 @@ bool SplitVarnode::otherwiseEmpty(PcodeOp* branchop)
 /// \param in1 is the first input of the binary operation
 /// \param in2 is the second input of the binary operation
 /// \return the first PcodeOp where the output whole must exist
-PcodeOp* SplitVarnode::prepareBinaryOp(SplitVarnode& out, SplitVarnode& in1, SplitVarnode& in2)
-
-{
+PcodeOp* SplitVarnode::prepareBinaryOp(SplitVarnode& out, SplitVarnode& in1, SplitVarnode& in2) {
     PcodeOp* existop = out.findOutExist(); // Find point where output whole needs to exist
     if (existop == (PcodeOp*)0)
         return existop; // If we can find no such point return false;
@@ -21962,9 +21024,7 @@ PcodeOp* SplitVarnode::prepareBinaryOp(SplitVarnode& out, SplitVarnode& in1, Spl
 /// \param existop is the precalculated PcodeOp where the output whole Varnode must exist
 /// \param opc is the opcode of the operation
 void SplitVarnode::createBinaryOp(Funcdata& data, SplitVarnode& out, SplitVarnode& in1, SplitVarnode& in2,
-                                  PcodeOp* existop, OpCode opc)
-
-{
+                                  PcodeOp* existop, OpCode opc) {
     out.findCreateOutputWhole(data);
     in1.findCreateWhole(data);
     in2.findCreateWhole(data);
@@ -21992,9 +21052,7 @@ void SplitVarnode::createBinaryOp(Funcdata& data, SplitVarnode& out, SplitVarnod
 /// \param out is the output of the double precision shift operation
 /// \param in is the (first) input operand of the double precision shift operation
 /// \return the PcodeOp where output whole must exist or null
-PcodeOp* SplitVarnode::prepareShiftOp(SplitVarnode& out, SplitVarnode& in)
-
-{
+PcodeOp* SplitVarnode::prepareShiftOp(SplitVarnode& out, SplitVarnode& in) {
     PcodeOp* existop = out.findOutExist(); // Find point where output whole needs to exist
     if (existop == (PcodeOp*)0)
         return existop;
@@ -22016,9 +21074,7 @@ PcodeOp* SplitVarnode::prepareShiftOp(SplitVarnode& out, SplitVarnode& in)
 /// \param existop is the first PcodeOp where the output whole needs to exist
 /// \param opc is the opcode of the particular shift operation
 void SplitVarnode::createShiftOp(Funcdata& data, SplitVarnode& out, SplitVarnode& in, Varnode* sa, PcodeOp* existop,
-                                 OpCode opc)
-
-{
+                                 OpCode opc) {
     out.findCreateOutputWhole(data);
     in.findCreateWhole(data);
     if (sa->isConstant())
@@ -22046,9 +21102,7 @@ void SplitVarnode::createShiftOp(Funcdata& data, SplitVarnode& out, SplitVarnode
 /// \param in is the given double precision input
 /// \param data is the function owning the Varnodes
 /// \return a count of the number of transforms applied, 0 or 1
-int4 SplitVarnode::applyRuleIn(SplitVarnode& in, Funcdata& data)
-
-{
+int4 SplitVarnode::applyRuleIn(SplitVarnode& in, Funcdata& data) {
     for (int4 i = 0; i < 2; ++i) {
         Varnode* vn;
         vn = (i == 0) ? in.getHi() : in.getLo();
@@ -22170,9 +21224,7 @@ int4 SplitVarnode::applyRuleIn(SplitVarnode& in, Funcdata& data)
 /// \param in1 is the first input operand of the double precision compare operation
 /// \param in2 is the second input operand of the double precision compare operation
 /// \return \b true if the logical transformation can be performed
-bool SplitVarnode::prepareBoolOp(SplitVarnode& in1, SplitVarnode& in2, PcodeOp* testop)
-
-{
+bool SplitVarnode::prepareBoolOp(SplitVarnode& in1, SplitVarnode& in2, PcodeOp* testop) {
     if (!in1.isWholeFeasible(testop))
         return false;
     if (!in2.isWholeFeasible(testop))
@@ -22190,9 +21242,7 @@ bool SplitVarnode::prepareBoolOp(SplitVarnode& in1, SplitVarnode& in2, PcodeOp* 
 /// \param in1 is the first input to the operation
 /// \param in2 is the second input to the operation
 /// \param opc is the opcode of the operation
-void SplitVarnode::replaceBoolOp(Funcdata& data, PcodeOp* boolop, SplitVarnode& in1, SplitVarnode& in2, OpCode opc)
-
-{
+void SplitVarnode::replaceBoolOp(Funcdata& data, PcodeOp* boolop, SplitVarnode& in1, SplitVarnode& in2, OpCode opc) {
     in1.findCreateWhole(data);
     in2.findCreateWhole(data);
     data.opSetOpcode(boolop, opc);
@@ -22209,9 +21259,7 @@ void SplitVarnode::replaceBoolOp(Funcdata& data, PcodeOp* boolop, SplitVarnode& 
 /// \param in1 is the first input to the compare operation
 /// \param in2 is the second input to the compare operation
 /// \param opc is the opcode of the compare operation
-void SplitVarnode::createBoolOp(Funcdata& data, PcodeOp* cbranch, SplitVarnode& in1, SplitVarnode& in2, OpCode opc)
-
-{
+void SplitVarnode::createBoolOp(Funcdata& data, PcodeOp* cbranch, SplitVarnode& in1, SplitVarnode& in2, OpCode opc) {
     PcodeOp* addrop = cbranch;
     Varnode* boolvn = cbranch->getIn(1);
     if (boolvn->isWritten())
@@ -22235,9 +21283,7 @@ void SplitVarnode::createBoolOp(Funcdata& data, PcodeOp* cbranch, SplitVarnode& 
 /// \param out is the output of the MULTIEQUAL operation
 /// \param inlist is a vector of the input operands to the MULTIEQUAL
 /// \return the first PcodeOp where the output whole must exist
-PcodeOp* SplitVarnode::preparePhiOp(SplitVarnode& out, vector<SplitVarnode>& inlist)
-
-{
+PcodeOp* SplitVarnode::preparePhiOp(SplitVarnode& out, vector<SplitVarnode>& inlist) {
     PcodeOp* existop = out.findEarliestSplitPoint(); // Point where output whole needs to exist
     if (existop == (PcodeOp*)0)
         return existop;
@@ -22261,9 +21307,7 @@ PcodeOp* SplitVarnode::preparePhiOp(SplitVarnode& out, vector<SplitVarnode>& inl
 /// \param out is the output of the MULTIEQUAL operation
 /// \param inlist is the list of input operands to the MULTIEQUAL
 /// \param existop is the precalculated PcodeOp where the output whole Varnode must exist
-void SplitVarnode::createPhiOp(Funcdata& data, SplitVarnode& out, vector<SplitVarnode>& inlist, PcodeOp* existop)
-
-{
+void SplitVarnode::createPhiOp(Funcdata& data, SplitVarnode& out, vector<SplitVarnode>& inlist, PcodeOp* existop) {
     // Unlike replaceBoolOp, we MUST create a newop even if the output whole already exists
     // because the MULTIEQUAL has a lot of placement constraints on it
     out.findCreateOutputWhole(data);
@@ -22287,9 +21331,7 @@ void SplitVarnode::createPhiOp(Funcdata& data, SplitVarnode& out, vector<SplitVa
 /// must already exist or be creatable.  If the INDIRECT operation cannot be created, \b false is returned.
 /// \param in is the (first) input operand of the INDIRECT
 /// \return \b true if the logical version of the CPUI_INDIRECT can be created
-bool SplitVarnode::prepareIndirectOp(SplitVarnode& in, PcodeOp* affector)
-
-{
+bool SplitVarnode::prepareIndirectOp(SplitVarnode& in, PcodeOp* affector) {
     // We already have the exist point, -indop-
     if (!in.isWholeFeasible(affector))
         return false;
@@ -22305,9 +21347,7 @@ bool SplitVarnode::prepareIndirectOp(SplitVarnode& in, PcodeOp* affector)
 /// \param out is the output of the INDIRECT operation
 /// \param in is the (first) operand of the INDIRECT
 /// \param affector is the second operand to the indirect, the PcodeOp producing the indirect affect
-void SplitVarnode::replaceIndirectOp(Funcdata& data, SplitVarnode& out, SplitVarnode& in, PcodeOp* affector)
-
-{
+void SplitVarnode::replaceIndirectOp(Funcdata& data, SplitVarnode& out, SplitVarnode& in, PcodeOp* affector) {
     out.createJoinedWhole(data);
 
     in.findCreateWhole(data);
@@ -22332,9 +21372,7 @@ void SplitVarnode::replaceIndirectOp(Funcdata& data, SplitVarnode& out, SplitVar
 /// \param copylo is the original least significant COPY
 /// \param copyhi is the original most significant COPY
 void SplitVarnode::replaceCopyForce(Funcdata& data, const Address& addr, SplitVarnode& in, PcodeOp* copylo,
-                                    PcodeOp* copyhi)
-
-{
+                                    PcodeOp* copyhi) {
     Varnode* inVn = in.getWhole();
     bool returnForm = copyhi->isReturnCopy();
     if (returnForm && inVn->getAddr() != addr) {
@@ -22454,9 +21492,7 @@ bool AddForm::checkForCarry(PcodeOp* op)
 //   }
 //   reslo = lo1 + lo2
 
-bool AddForm::verify(Varnode* h, Varnode* l, PcodeOp* op)
-
-{
+bool AddForm::verify(Varnode* h, Varnode* l, PcodeOp* op) {
     hi1 = h;
     lo1 = l;
     slot1 = op->getSlot(hi1);
@@ -22535,9 +21571,7 @@ bool AddForm::verify(Varnode* h, Varnode* l, PcodeOp* op)
     return false;
 }
 
-bool AddForm::applyRule(SplitVarnode& i, PcodeOp* op, bool workishi, Funcdata& data)
-
-{
+bool AddForm::applyRule(SplitVarnode& i, PcodeOp* op, bool workishi, Funcdata& data) {
     if (!workishi)
         return false;
     if (!i.hasBothPieces())
@@ -22564,9 +21598,7 @@ bool AddForm::applyRule(SplitVarnode& i, PcodeOp* op, bool workishi, Funcdata& d
 //   reshi = hi1 + -hi2 + - zext(lo1 < lo2)
 //   reslo = lo1 + -lo2
 
-bool SubForm::verify(Varnode* h, Varnode* l, PcodeOp* op)
-
-{
+bool SubForm::verify(Varnode* h, Varnode* l, PcodeOp* op) {
     list<PcodeOp*>::const_iterator iter2, enditer2;
     hi1 = h;
     lo1 = l;
@@ -22647,9 +21679,7 @@ bool SubForm::verify(Varnode* h, Varnode* l, PcodeOp* op)
     return false;
 }
 
-bool SubForm::applyRule(SplitVarnode& i, PcodeOp* op, bool workishi, Funcdata& data)
-
-{
+bool SubForm::applyRule(SplitVarnode& i, PcodeOp* op, bool workishi, Funcdata& data) {
     if (!workishi)
         return false;
     if (!i.hasBothPieces())
@@ -22752,9 +21782,7 @@ int4 LogicalForm::findHiMatch(void)
 // Assume hi1, lo1 is a known double precision pair, we look for
 // reshi = hi1 & hi2
 // reslo = lo1 & lo2
-bool LogicalForm::verify(Varnode* h, Varnode* l, PcodeOp* lop)
-
-{
+bool LogicalForm::verify(Varnode* h, Varnode* l, PcodeOp* lop) {
     loop = lop;
     lo1 = l;
     hi1 = h;
@@ -22772,9 +21800,7 @@ bool LogicalForm::verify(Varnode* h, Varnode* l, PcodeOp* lop)
     return false;
 }
 
-bool LogicalForm::applyRule(SplitVarnode& i, PcodeOp* lop, bool workishi, Funcdata& data)
-
-{
+bool LogicalForm::applyRule(SplitVarnode& i, PcodeOp* lop, bool workishi, Funcdata& data) {
     if (workishi)
         return false;
     if (!i.hasBothPieces())
@@ -22805,9 +21831,7 @@ bool LogicalForm::applyRule(SplitVarnode& i, PcodeOp* lop, bool workishi, Funcda
 // each of the bools induces a CBRANCH
 //               if (hibool) blocksecond else blockfalse
 // blocksecond:  if (lobool) blocktrue else blockfalse
-bool Equal1Form::applyRule(SplitVarnode& i, PcodeOp* hop, bool workishi, Funcdata& data)
-
-{
+bool Equal1Form::applyRule(SplitVarnode& i, PcodeOp* hop, bool workishi, Funcdata& data) {
     if (!workishi)
         return false;
     if (!i.hasBothPieces())
@@ -22888,9 +21912,7 @@ bool Equal1Form::applyRule(SplitVarnode& i, PcodeOp* hop, bool workishi, Funcdat
     return false;
 }
 
-bool Equal2Form::replace(Funcdata& data)
-
-{
+bool Equal2Form::replace(Funcdata& data) {
     if (hi2->isConstant() && lo2->isConstant()) {
         uintb val = hi2->getOffset();
         val <<= 8 * lo1->getSize();
@@ -22912,9 +21934,7 @@ bool Equal2Form::replace(Funcdata& data)
 // We look for
 //     res = (hi1 == hi2) && (lo1 == lo2) or
 //     res = (hi1 != hi2) || (lo1 != lo2)
-bool Equal2Form::applyRule(SplitVarnode& i, PcodeOp* op, bool workishi, Funcdata& data)
-
-{
+bool Equal2Form::applyRule(SplitVarnode& i, PcodeOp* op, bool workishi, Funcdata& data) {
     if (!workishi)
         return false;
     if (!i.hasBothPieces())
@@ -22960,9 +21980,7 @@ bool Equal2Form::applyRule(SplitVarnode& i, PcodeOp* op, bool workishi, Funcdata
     return false;
 }
 
-bool Equal3Form::verify(Varnode* h, Varnode* l, PcodeOp* aop)
-
-{
+bool Equal3Form::verify(Varnode* h, Varnode* l, PcodeOp* aop) {
     if (aop->code() != CPUI_INT_AND)
         return false;
     hi = h;
@@ -22990,9 +22008,7 @@ bool Equal3Form::verify(Varnode* h, Varnode* l, PcodeOp* aop)
 //
 // We look for
 //     hi & lo == -1
-bool Equal3Form::applyRule(SplitVarnode& i, PcodeOp* op, bool workishi, Funcdata& data)
-
-{
+bool Equal3Form::applyRule(SplitVarnode& i, PcodeOp* op, bool workishi, Funcdata& data) {
     if (!workishi)
         return false;
     if (!i.hasBothPieces())
@@ -23030,9 +22046,7 @@ bool LessThreeWay::mapBlocksFromLow(BlockBasic* lobl)
     return true;
 }
 
-bool LessThreeWay::mapOpsFromBlocks(void)
-
-{
+bool LessThreeWay::mapOpsFromBlocks(void) {
     lolessbool = lolessbl->lastOp();
     if (lolessbool == (PcodeOp*)0)
         return false;
@@ -23150,9 +22164,7 @@ bool LessThreeWay::mapOpsFromBlocks(void)
     return true;
 }
 
-bool LessThreeWay::checkSignedness(void)
-
-{
+bool LessThreeWay::checkSignedness(void) {
     if (midlessform) {
         if (midsigncompare != signcompare)
             return false;
@@ -23160,9 +22172,7 @@ bool LessThreeWay::checkSignedness(void)
     return true;
 }
 
-bool LessThreeWay::normalizeHi(void)
-
-{
+bool LessThreeWay::normalizeHi(void) {
     Varnode* tmpvn;
     vnhil1 = hiless->getIn(0);
     vnhil2 = hiless->getIn(1);
@@ -23207,9 +22217,7 @@ bool LessThreeWay::normalizeHi(void)
     return true;
 }
 
-bool LessThreeWay::normalizeMid(void)
-
-{
+bool LessThreeWay::normalizeMid(void) {
     Varnode* tmpvn;
     vnhie1 = hiequal->getIn(0);
     vnhie2 = hiequal->getIn(1);
@@ -23311,9 +22319,7 @@ bool LessThreeWay::normalizeLo(void)
     return true;
 }
 
-bool LessThreeWay::checkBlockForm(void)
-
-{
+bool LessThreeWay::checkBlockForm(void) {
     SplitVarnode::getTrueFalse(hilessbool, hiflip, hilesstrue, hilessfalse);
     SplitVarnode::getTrueFalse(lolessbool, loflip, lolesstrue, lolessfalse);
     SplitVarnode::getTrueFalse(hieqbool, equalflip, hieqtrue, hieqfalse);
@@ -23331,9 +22337,7 @@ bool LessThreeWay::checkBlockForm(void)
     return false;
 }
 
-bool LessThreeWay::checkOpForm(void)
-
-{
+bool LessThreeWay::checkOpForm(void) {
     lo = in.getLo();
     hi = in.getHi();
 
@@ -23464,9 +22468,7 @@ bool LessThreeWay::mapFromLow(PcodeOp* op)
     return true;
 }
 
-bool LessThreeWay::testReplace(void)
-
-{
+bool LessThreeWay::testReplace(void) {
     setOpCode();
     if (hiconstform) {
         in2.initPartial(in.getSize(), (hival << (8 * in.getLo()->getSize())) | loval);
@@ -23494,9 +22496,7 @@ bool LessThreeWay::testReplace(void)
 //                  if (hiless)  blocktrue  else  blocksecond
 //     blocksecond: if (hiequal) blockthird else  blockfalse
 //     blockthird:  if (loless) blocktrue else blockfalse
-bool LessThreeWay::applyRule(SplitVarnode& i, PcodeOp* loop, bool workishi, Funcdata& data)
-
-{
+bool LessThreeWay::applyRule(SplitVarnode& i, PcodeOp* loop, bool workishi, Funcdata& data) {
     if (workishi)
         return false;
     if (i.getLo() == (Varnode*)0)
@@ -23526,9 +22526,7 @@ bool LessThreeWay::applyRule(SplitVarnode& i, PcodeOp* loop, bool workishi, Func
 // and transforms it to
 //    whole COMPARE #constextend
 // where #constextend is built from #const by postpending either all 0 bits or 1 bits
-bool LessConstForm::applyRule(SplitVarnode& i, PcodeOp* op, bool workishi, Funcdata& data)
-
-{
+bool LessConstForm::applyRule(SplitVarnode& i, PcodeOp* op, bool workishi, Funcdata& data) {
     if (!workishi)
         return false;
     if (i.getHi() == (Varnode*)0)
@@ -23683,9 +22681,7 @@ bool ShiftForm::verifyShiftAmount(void)
     return true;
 }
 
-bool ShiftForm::verifyLeft(Varnode* h, Varnode* l, PcodeOp* loop)
-
-{
+bool ShiftForm::verifyLeft(Varnode* h, Varnode* l, PcodeOp* loop) {
     hi = h;
     lo = l;
 
@@ -23721,9 +22717,7 @@ bool ShiftForm::verifyLeft(Varnode* h, Varnode* l, PcodeOp* loop)
     return false;
 }
 
-bool ShiftForm::verifyRight(Varnode* h, Varnode* l, PcodeOp* hiop)
-
-{
+bool ShiftForm::verifyRight(Varnode* h, Varnode* l, PcodeOp* hiop) {
     hi = h;
     lo = l;
     hishift = hiop;
@@ -23758,9 +22752,7 @@ bool ShiftForm::verifyRight(Varnode* h, Varnode* l, PcodeOp* hiop)
     return false;
 }
 
-bool ShiftForm::applyRuleLeft(SplitVarnode& i, PcodeOp* loop, bool workishi, Funcdata& data)
-
-{
+bool ShiftForm::applyRuleLeft(SplitVarnode& i, PcodeOp* loop, bool workishi, Funcdata& data) {
     if (workishi)
         return false;
     if (!i.hasBothPieces())
@@ -23778,9 +22770,7 @@ bool ShiftForm::applyRuleLeft(SplitVarnode& i, PcodeOp* loop, bool workishi, Fun
     return true;
 }
 
-bool ShiftForm::applyRuleRight(SplitVarnode& i, PcodeOp* hiop, bool workishi, Funcdata& data)
-
-{
+bool ShiftForm::applyRuleRight(SplitVarnode& i, PcodeOp* hiop, bool workishi, Funcdata& data) {
     if (!workishi)
         return false;
     if (!i.hasBothPieces())
@@ -24037,9 +23027,7 @@ bool MultForm::findResLo(void)
     return false;
 }
 
-bool MultForm::mapFromInSmallConst(Varnode* rhi)
-
-{
+bool MultForm::mapFromInSmallConst(Varnode* rhi) {
     if (!mapResHiSmallConst(rhi))
         return false;
     if (!findLoFromInSmallConst())
@@ -24079,9 +23067,7 @@ bool MultForm::replace(Funcdata& data)
     return true;
 }
 
-bool MultForm::verify(Varnode* h, Varnode* l, PcodeOp* hop)
-
-{
+bool MultForm::verify(Varnode* h, Varnode* l, PcodeOp* hop) {
     hi1 = h;
     lo1 = l;
     list<PcodeOp*>::const_iterator iter, enditer;
@@ -24111,9 +23097,7 @@ bool MultForm::verify(Varnode* h, Varnode* l, PcodeOp* hop)
     return false;
 }
 
-bool MultForm::applyRule(SplitVarnode& i, PcodeOp* hop, bool workishi, Funcdata& data)
-
-{
+bool MultForm::applyRule(SplitVarnode& i, PcodeOp* hop, bool workishi, Funcdata& data) {
     if (!workishi)
         return false;
     if (!i.hasBothPieces())
@@ -24130,9 +23114,7 @@ bool MultForm::applyRule(SplitVarnode& i, PcodeOp* hop, bool workishi, Funcdata&
 
 // Given a known double precis coming together with two other pieces (via phi-nodes)
 // Create a double precision phi-node
-bool PhiForm::verify(Varnode* h, Varnode* l, PcodeOp* hphi)
-
-{
+bool PhiForm::verify(Varnode* h, Varnode* l, PcodeOp* hphi) {
     hibase = h;
     lobase = l;
     hiphi = hphi;
@@ -24160,9 +23142,7 @@ bool PhiForm::verify(Varnode* h, Varnode* l, PcodeOp* hphi)
     return false;
 }
 
-bool PhiForm::applyRule(SplitVarnode& i, PcodeOp* hphi, bool workishi, Funcdata& data)
-
-{
+bool PhiForm::applyRule(SplitVarnode& i, PcodeOp* hphi, bool workishi, Funcdata& data) {
     if (!workishi)
         return false;
     if (!i.hasBothPieces())
@@ -24229,9 +23209,7 @@ bool IndirectForm::verify(Varnode* h, Varnode* l, PcodeOp* ind)
     return false;
 }
 
-bool IndirectForm::applyRule(SplitVarnode& i, PcodeOp* ind, bool workishi, Funcdata& data)
-
-{
+bool IndirectForm::applyRule(SplitVarnode& i, PcodeOp* ind, bool workishi, Funcdata& data) {
     if (!workishi)
         return false;
     if (!i.hasBothPieces())
@@ -24254,9 +23232,7 @@ bool IndirectForm::applyRule(SplitVarnode& i, PcodeOp* ind, bool workishi, Funcd
 /// \param l is the least significant input piece
 /// \param w is the preexisting logical whole
 /// \param cpy is the COPY of the most significant piece
-bool CopyForceForm::verify(Varnode* h, Varnode* l, Varnode* w, PcodeOp* cpy)
-
-{
+bool CopyForceForm::verify(Varnode* h, Varnode* l, Varnode* w, PcodeOp* cpy) {
     if (w == (Varnode*)0)
         return false;
     copyhi = cpy;
@@ -24304,9 +23280,7 @@ bool CopyForceForm::verify(Varnode* h, Varnode* l, Varnode* w, PcodeOp* cpy)
 /// \param cpy is a putative COPY
 /// \param workishi is \b true if the COPY is of the most significant piece
 /// \param data is the function
-bool CopyForceForm::applyRule(SplitVarnode& i, PcodeOp* cpy, bool workishi, Funcdata& data)
-
-{
+bool CopyForceForm::applyRule(SplitVarnode& i, PcodeOp* cpy, bool workishi, Funcdata& data) {
     if (!workishi)
         return false;
     if (!i.hasBothPieces())
@@ -24318,15 +23292,11 @@ bool CopyForceForm::applyRule(SplitVarnode& i, PcodeOp* cpy, bool workishi, Func
     return true;
 }
 
-void RuleDoubleIn::reset(Funcdata& data)
-
-{
+void RuleDoubleIn::reset(Funcdata& data) {
     data.setDoublePrecisRecovery(true); // Mark that we are doing double precision recovery
 }
 
-void RuleDoubleIn::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDoubleIn::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_SUBPIECE);
 }
 
@@ -24338,9 +23308,7 @@ void RuleDoubleIn::getOpList(vector<uint4>& oplist) const
 /// \param vn is the given Varnode
 /// \param subpieceOp is the SUBPIECE PcodeOp producing the Varnode
 /// \return 1 if the pieces are marked, 0 otherwise
-int4 RuleDoubleIn::attemptMarking(Varnode* vn, PcodeOp* subpieceOp)
-
-{
+int4 RuleDoubleIn::attemptMarking(Varnode* vn, PcodeOp* subpieceOp) {
     Varnode* whole = subpieceOp->getIn(0);
     if (whole->isTypeLock()) {
         if (!whole->getType()->isPrimitiveWhole())
@@ -24383,9 +23351,7 @@ int4 RuleDoubleIn::attemptMarking(Varnode* vn, PcodeOp* subpieceOp)
     return 1;
 }
 
-int4 RuleDoubleIn::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleDoubleIn::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* outvn = op->getOut();
     if (!outvn->isPrecisLo()) {
         if (outvn->isPrecisHi())
@@ -24408,9 +23374,7 @@ int4 RuleDoubleIn::applyOp(PcodeOp* op, Funcdata& data)
     return 0;
 }
 
-void RuleDoubleOut::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDoubleOut::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PIECE);
 }
 
@@ -24422,9 +23386,7 @@ void RuleDoubleOut::getOpList(vector<uint4>& oplist) const
 /// \param vnlo is the least significant input
 /// \param pieceOp is the op reading the pieces
 /// \return 1 if the pieces are marked, 0 otherwise
-int4 RuleDoubleOut::attemptMarking(Varnode* vnhi, Varnode* vnlo, PcodeOp* pieceOp)
-
-{
+int4 RuleDoubleOut::attemptMarking(Varnode* vnhi, Varnode* vnlo, PcodeOp* pieceOp) {
     Varnode* whole = pieceOp->getOut();
     if (whole->isTypeLock()) {
         if (!whole->getType()->isPrimitiveWhole())
@@ -24459,9 +23421,7 @@ int4 RuleDoubleOut::attemptMarking(Varnode* vnhi, Varnode* vnlo, PcodeOp* pieceO
     return 1;
 }
 
-int4 RuleDoubleOut::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleDoubleOut::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* vnhi = op->getIn(0);
     Varnode* vnlo = op->getIn(1);
 
@@ -24498,9 +23458,7 @@ int4 RuleDoubleOut::applyOp(PcodeOp* op, Funcdata& data)
 /// \param op2 is the other given LOAD or STORE
 /// \param spc is the address space referred to by the LOAD/STOREs
 /// \param indirects if non-null is used to collect INDIRECTs caused by STOREs
-PcodeOp* RuleDoubleLoad::noWriteConflict(PcodeOp* op1, PcodeOp* op2, AddrSpace* spc, vector<PcodeOp*>* indirects)
-
-{
+PcodeOp* RuleDoubleLoad::noWriteConflict(PcodeOp* op1, PcodeOp* op2, AddrSpace* spc, vector<PcodeOp*>* indirects) {
     const BlockBasic* bb = op1->getParent();
 
     // Force the two ops to be in the same basic block
@@ -24565,15 +23523,11 @@ PcodeOp* RuleDoubleLoad::noWriteConflict(PcodeOp* op1, PcodeOp* op2, AddrSpace* 
     return op2;
 }
 
-void RuleDoubleLoad::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDoubleLoad::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_PIECE);
 }
 
-int4 RuleDoubleLoad::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleDoubleLoad::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp *loadlo, *loadhi; // Load from lowest address, highest (NOT significance)
     AddrSpace* spc;
     int4 size;
@@ -24642,15 +23596,11 @@ int4 RuleDoubleLoad::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void RuleDoubleStore::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleDoubleStore::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_STORE);
 }
 
-int4 RuleDoubleStore::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleDoubleStore::applyOp(PcodeOp* op, Funcdata& data) {
     PcodeOp *storelo, *storehi;
     AddrSpace* spc;
 
@@ -24727,9 +23677,7 @@ int4 RuleDoubleStore::applyOp(PcodeOp* op, Funcdata& data)
 /// \param op2 is the given ending PcodeOp of the range
 /// \param indirects is the list of PcodesOps whose output are tested
 /// \return \b true if no output in the list is used in the range
-bool RuleDoubleStore::testIndirectUse(PcodeOp* op1, PcodeOp* op2, const vector<PcodeOp*>& indirects)
-
-{
+bool RuleDoubleStore::testIndirectUse(PcodeOp* op1, PcodeOp* op2, const vector<PcodeOp*>& indirects) {
     if (op2->getSeqNum().getOrder() < op1->getSeqNum().getOrder()) {
         PcodeOp* tmp = op2;
         op2 = op1;
@@ -24774,9 +23722,7 @@ bool RuleDoubleStore::testIndirectUse(PcodeOp* op1, PcodeOp* op2, const vector<P
 /// \param data is the function owning the INDIRECTs
 /// \param newStore is the given new STORE PcodeOp
 /// \param indirects is the list of INDIRECT PcodeOps to reassign
-void RuleDoubleStore::reassignIndirects(Funcdata& data, PcodeOp* newStore, const vector<PcodeOp*>& indirects)
-
-{
+void RuleDoubleStore::reassignIndirects(Funcdata& data, PcodeOp* newStore, const vector<PcodeOp*>& indirects) {
     // Search for INDIRECT pairs.  The earlier is deleted.  The later gains the earlier's input.
     for (int4 i = 0; i < indirects.size(); ++i) {
         PcodeOp* op = indirects[i];
@@ -24840,9 +23786,7 @@ ArraySequence::ArraySequence(Funcdata& fdata, Datatype* ct, PcodeOp* root) : dat
 /// \param startOp is the starting op to check
 /// \param endOp is the ending op
 /// \return \b true if there is no interference, \b false if there is possible interference
-bool ArraySequence::interfereBetween(PcodeOp* startOp, PcodeOp* endOp)
-
-{
+bool ArraySequence::interfereBetween(PcodeOp* startOp, PcodeOp* endOp) {
     startOp = startOp->nextOp();
     while (startOp != endOp) {
         if (startOp->getEvalType() == PcodeOp::special) {
@@ -24860,9 +23804,7 @@ bool ArraySequence::interfereBetween(PcodeOp* startOp, PcodeOp* endOp)
 /// gap is found or until the earliest op is reached.  Similarly, walk forward until an interfering gap is found.
 /// Truncate the op array to be this smaller set.  If too many were truncated, return \b false.
 /// \return \b true if a maximal set of ops is found containing at the least the minimum number required
-bool ArraySequence::checkInterference(void)
-
-{
+bool ArraySequence::checkInterference(void) {
     sort(moveOps.begin(), moveOps.end()); // Sort ops based on basic block order
     int4 pos;
     for (pos = 0; pos < moveOps.size(); ++pos) {
@@ -24908,9 +23850,7 @@ bool ArraySequence::checkInterference(void)
 /// \param rootOff is the root offset
 /// \param bigEndian is \b true if constant inputs have big endian encoding
 /// \return the number of characters in the contiguous region
-int4 ArraySequence::formByteArray(int4 sz, int4 slot, uint8 rootOff, bool bigEndian)
-
-{
+int4 ArraySequence::formByteArray(int4 sz, int4 slot, uint8 rootOff, bool bigEndian) {
     byteArray.resize(sz, 0);
     vector<uint1> used(sz, 0);
     int4 elSize = charType->getSize();
@@ -24961,9 +23901,7 @@ int4 ArraySequence::formByteArray(int4 sz, int4 slot, uint8 rootOff, bool bigEnd
 /// doesn't exist, use a built-in \b memcpy function.  The id of the selected built-in function is returned.
 /// The value indicating either the number of characters or number of bytes being copied is also passed back.
 /// \param index will hold the number of elements being copied
-uint4 ArraySequence::selectStringCopyFunction(int4& index)
-
-{
+uint4 ArraySequence::selectStringCopyFunction(int4& index) {
     TypeFactory* types = data.getArch()->types;
     if (charType == types->getTypeChar(types->getSizeOfChar())) {
         index = numElements;
@@ -25032,9 +23970,7 @@ StringSequence::StringSequence(Funcdata& fdata, Datatype* ct, MapEntry* ent, Pco
 /// Otherwise earlier COPYs are skipped. No COPYs are collected after the first gap (entry with no COPY to it).
 /// \param size is the number of bytes in the memory region
 /// \return \b true to indicate legal COPY ops of constants were recovered.
-bool StringSequence::collectCopyOps(int4 size)
-
-{
+bool StringSequence::collectCopyOps(int4 size) {
     Address endAddr = startAddr + (size - 1); // startAddr - endAddr bounds the formal array
     Address beginAddr = startAddr;            // Start search for COPYs at the start of the array
     if (startAddr != rootAddr) {
@@ -25082,9 +24018,7 @@ bool StringSequence::collectCopyOps(int4 size)
 /// All the new Varnodes have the appropriate pointer data-type set.  The final Varnode holding the pointer to
 /// the memory region is returned.
 /// \param insertPoint is the point before which all new PTRSUBs and PTRADDs are inserted
-Varnode* StringSequence::constructTypedPointer(PcodeOp* insertPoint)
-
-{
+Varnode* StringSequence::constructTypedPointer(PcodeOp* insertPoint) {
     Varnode* spacePtr;
     AddrSpace* spc = rootAddr.getSpace();
     TypeFactory* types = data.getArch()->types;
@@ -25168,9 +24102,7 @@ Varnode* StringSequence::constructTypedPointer(PcodeOp* insertPoint)
 /// third parameter is the constant indicating the length of the string.  The \e user-op is inserted just before
 /// the last PcodeOp moving a character into the memory region.
 /// \return the constructed PcodeOp representing the \b memcpy
-PcodeOp* StringSequence::buildStringCopy(void)
-
-{
+PcodeOp* StringSequence::buildStringCopy(void) {
     PcodeOp* insertPoint = moveOps[0].op; // Earliest COPY in the block
     int4 numBytes = moveOps.size() * charType->getSize();
     Architecture* glb = data.getArch();
@@ -25237,9 +24169,7 @@ void StringSequence::removeForward(const WriteNode& curNode, map<PcodeOp*, list<
 /// the a CALLOTHER op.  If the COPYs feed into a PIECE op (as part of a CONCAT stack), the PIECE is removed
 /// as well, which may cascade into removal of other PIECE ops in the stack.
 /// \param replaceOp is the CALLOTHER op creating the INDIRECT effect
-void StringSequence::removeCopyOps(PcodeOp* replaceOp)
-
-{
+void StringSequence::removeCopyOps(PcodeOp* replaceOp) {
     map<PcodeOp*, list<WriteNode>::iterator> concatSet;
     list<WriteNode> points;
     vector<WriteNode> deadOps;
@@ -25275,9 +24205,7 @@ void StringSequence::removeCopyOps(PcodeOp* replaceOp)
 /// Otherwise, a CALLOTHER representing \b memcpy is constructed taking the string constant as its \e source pointer.
 /// The original COPY ops are removed.
 /// \return \b true if the transform succeeded and the CALLOTHER is created
-bool StringSequence::transform(void)
-
-{
+bool StringSequence::transform(void) {
     PcodeOp* memCpyOp = buildStringCopy();
     if (memCpyOp == (PcodeOp*)0)
         return false;
@@ -25286,9 +24214,7 @@ bool StringSequence::transform(void)
 }
 
 /// From a starting pointer to \b rootOp, backtrack through PTRADDs and COPYs to a putative root Varnode pointer.
-void HeapSequence::findBasePointer(void)
-
-{
+void HeapSequence::findBasePointer(void) {
     basePointer = rootOp->getIn(1);
     immedRead = rootOp;
     while (basePointer->isWritten()) {
@@ -25309,9 +24235,7 @@ void HeapSequence::findBasePointer(void)
 /// of any offsets.  If an earlier root exists, trace forward, through ops trying to match the offsets.
 /// For trace of ops whose offsets match exactly, the resulting Varnode is added to the list of duplicates.
 /// \param duplist will hold the list of duplicate Varnodes (including \b basePointer)
-void HeapSequence::findDuplicateBases(vector<Varnode*>& duplist)
-
-{
+void HeapSequence::findDuplicateBases(vector<Varnode*>& duplist) {
     if (!basePointer->isWritten()) {
         duplist.push_back(basePointer);
         return;
@@ -25368,9 +24292,7 @@ void HeapSequence::findDuplicateBases(vector<Varnode*>& duplist)
 /// Find STOREs with pointers derived from the \b basePointer and that are in the same
 /// basic block as the root STORE.  The root STORE is \e not included in the resulting set.
 /// \param stores holds the collected STOREs
-void HeapSequence::findInitialStores(vector<PcodeOp*>& stores)
-
-{
+void HeapSequence::findInitialStores(vector<PcodeOp*>& stores) {
     vector<Varnode*> ptradds;
     findDuplicateBases(ptradds);
     int4 pos = 0;
@@ -25408,9 +24330,7 @@ void HeapSequence::findInitialStores(vector<PcodeOp*>& stores)
 /// \param nonConst will hold the list of non-constant Varnodes in the tree
 /// \param maxDepth is the maximum recursion depth
 /// \return the sum of all constant offsets
-uint8 HeapSequence::calcAddElements(Varnode* vn, vector<Varnode*>& nonConst, int4 maxDepth)
-
-{
+uint8 HeapSequence::calcAddElements(Varnode* vn, vector<Varnode*>& nonConst, int4 maxDepth) {
     if (vn->isConstant())
         return vn->getOffset();
     if (!vn->isWritten() || vn->getDef()->code() != CPUI_INT_ADD || maxDepth == 0) {
@@ -25430,9 +24350,7 @@ uint8 HeapSequence::calcAddElements(Varnode* vn, vector<Varnode*>& nonConst, int
 /// \param vn is the given Varnode to trace back to the \b basePointer
 /// \param nonConst will hold the list of non-constant Varnodes being passed back
 /// \return the sum off constant offsets on the path in byte units
-uint8 HeapSequence::calcPtraddOffset(Varnode* vn, vector<Varnode*>& nonConst)
-
-{
+uint8 HeapSequence::calcPtraddOffset(Varnode* vn, vector<Varnode*>& nonConst) {
     uint8 res = 0;
     while (vn->isWritten()) {
         PcodeOp* op = vn->getDef();
@@ -25460,9 +24378,7 @@ uint8 HeapSequence::calcPtraddOffset(Varnode* vn, vector<Varnode*>& nonConst)
 /// \param op1 is the first set
 /// \param op2 is the second set
 /// \return \b true if and only if the sets are equal
-bool HeapSequence::setsEqual(const vector<Varnode*>& op1, const vector<Varnode*>& op2)
-
-{
+bool HeapSequence::setsEqual(const vector<Varnode*>& op1, const vector<Varnode*>& op2) {
     if (op1.size() != op2.size())
         return false;
     for (int4 i = 0; i < op1.size(); ++i) {
@@ -25474,9 +24390,7 @@ bool HeapSequence::setsEqual(const vector<Varnode*>& op1, const vector<Varnode*>
 
 /// \param op is the STORE to test
 /// \return \b true if the value being STOREd has the right size and type
-bool HeapSequence::testValue(PcodeOp* op)
-
-{
+bool HeapSequence::testValue(PcodeOp* op) {
     Varnode* vn = op->getIn(2);
     if (!vn->isConstant())
         return false;
@@ -25489,9 +24403,7 @@ bool HeapSequence::testValue(PcodeOp* op)
 /// The final set of STOREs will all be in the same basic block as the root STORE and have
 /// a greater than or equal offset.  If the minimum sequence size is reached, \b true is returned.
 /// \return \b true if the minimum number of STOREs is collected.
-bool HeapSequence::collectStoreOps(void)
-
-{
+bool HeapSequence::collectStoreOps(void) {
     vector<PcodeOp*> initStores;
     findInitialStores(initStores);
     if (initStores.size() + 1 < MINIMUM_SEQUENCE_LENGTH)
@@ -25524,9 +24436,7 @@ bool HeapSequence::collectStoreOps(void)
 /// third parameter is the constant indicating the length of the string.  The \e user-op is inserted just before
 /// the last PcodeOp moving a character into the memory region.
 /// \return the constructed PcodeOp representing the \b memcpy
-PcodeOp* HeapSequence::buildStringCopy(void)
-
-{
+PcodeOp* HeapSequence::buildStringCopy(void) {
     PcodeOp* insertPoint = moveOps[0].op; // Earliest STORE in the block
     Datatype* charPtrType = rootOp->getIn(1)->getTypeReadFacing(rootOp);
     int4 numBytes = numElements * charType->getSize();
@@ -25600,9 +24510,7 @@ PcodeOp* HeapSequence::buildStringCopy(void)
 /// the initial input and final output are gathered.
 /// \param indirects will hold the INDIRECT ops attached to sequence STOREs
 /// \param pairs will hold Varnode pairs where the first in the pair is the input and the second is the output
-void HeapSequence::gatherIndirectPairs(vector<PcodeOp*>& indirects, vector<IndirectPair>& pairs)
-
-{
+void HeapSequence::gatherIndirectPairs(vector<PcodeOp*>& indirects, vector<IndirectPair>& pairs) {
     for (int4 i = 0; i < moveOps.size(); ++i) {
         PcodeOp* op = moveOps[i].op->previousOp();
         while (op != (PcodeOp*)0) {
@@ -25640,9 +24548,7 @@ void HeapSequence::gatherIndirectPairs(vector<PcodeOp*>& indirects, vector<Indir
         indirects[i]->clearMark();
 }
 
-bool HeapSequence::IndirectPair::compareOutput(const IndirectPair* a, const IndirectPair* b)
-
-{
+bool HeapSequence::IndirectPair::compareOutput(const IndirectPair* a, const IndirectPair* b) {
     Varnode* vn1 = a->outVn;
     Varnode* vn2 = b->outVn;
     if (vn1->getSpace() != vn2->getSpace())
@@ -25659,9 +24565,7 @@ bool HeapSequence::IndirectPair::compareOutput(const IndirectPair* a, const Indi
 /// replace all their reads with a single representative Varnode.
 /// \param pairs is the list of INDIRECT pairs
 /// \return \b true if the deduplication succeeded
-bool HeapSequence::deduplicatePairs(vector<IndirectPair>& pairs)
-
-{
+bool HeapSequence::deduplicatePairs(vector<IndirectPair>& pairs) {
     if (pairs.empty())
         return true;
     vector<IndirectPair*> copy(pairs.size(), (IndirectPair*)0);
@@ -25702,9 +24606,8 @@ bool HeapSequence::deduplicatePairs(vector<IndirectPair>& pairs)
 /// \param indirects are the list of INDIRECTs cause by the STOREs
 /// \param indirectPairs are the flow pairs across the STOREs that need to be preserved
 /// \param replaceOp is the user-op replacement for the STOREs
-void HeapSequence::removeStoreOps(vector<PcodeOp*>& indirects, vector<IndirectPair>& indirectPairs, PcodeOp* replaceOp)
-
-{
+void HeapSequence::removeStoreOps(vector<PcodeOp*>& indirects, vector<IndirectPair>& indirectPairs,
+                                  PcodeOp* replaceOp) {
     vector<PcodeOp*> scratch;
     for (int4 i = 0; i < indirectPairs.size(); ++i) { // Unhook Varnodes we don't want destroyed
         data.opUnsetOutput(indirectPairs[i].outVn->getDef());
@@ -25757,9 +24660,7 @@ HeapSequence::HeapSequence(Funcdata& fdata, Datatype* ct, PcodeOp* root) : Array
 /// If successful \b true is returned.  The transform fails (only) if the accumulated bytes do not
 /// represent a legal unicode string.
 /// \return \b true if STOREs are successfully converted to a user-op with a string representation
-bool HeapSequence::transform(void)
-
-{
+bool HeapSequence::transform(void) {
     vector<PcodeOp*> indirects;
     vector<IndirectPair> indirectPairs;
     gatherIndirectPairs(indirects, indirectPairs);
@@ -25772,9 +24673,7 @@ bool HeapSequence::transform(void)
     return true;
 }
 
-void RuleStringCopy::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleStringCopy::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_COPY);
 }
 
@@ -25784,9 +24683,7 @@ void RuleStringCopy::getOpList(vector<uint4>& oplist) const
 /// Given a root COPY of a constant character, search for other COPYs in the same basic block that form a sequence
 /// of characters that can be interpreted as a single string.  Replace the sequence of COPYs with a single
 /// \b memcpy or \b wcsncpy user-op.
-int4 RuleStringCopy::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleStringCopy::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(0)->isConstant())
         return 0; // Constant
     Varnode* outvn = op->getOut();
@@ -25808,9 +24705,7 @@ int4 RuleStringCopy::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void RuleStringStore::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleStringStore::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_STORE);
 }
 
@@ -25820,9 +24715,7 @@ void RuleStringStore::getOpList(vector<uint4>& oplist) const
 /// Given a root STORE of a constant character, search for other STOREs in the same basic block off of the
 /// same base pointer that form a sequence a sequence that can be interpreted as a single string.  Replace
 /// the STOREs with a single \b strncpy or \b wcsncpy user-op.
-int4 RuleStringStore::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleStringStore::applyOp(PcodeOp* op, Funcdata& data) {
     if (!op->getIn(2)->isConstant())
         return 0; // Constant
     Varnode* ptrvn = op->getIn(1);
@@ -25895,9 +24788,7 @@ BitFieldNodeState::BitFieldNodeState(const BitFieldNodeState& copy, const BitRan
 /// Holes between bitfields can also have a BitFieldNodeState.
 /// \param vn is the given Varnode
 /// \param followHoles is \b true if a record for each hole should be created
-void BitFieldTransform::establishFields(Varnode* vn, bool followHoles)
-
-{
+void BitFieldTransform::establishFields(Varnode* vn, bool followHoles) {
     int4 vnBitSize = vn->getSize() * 8;
     BitRange bitrange(initialOffset, vn->getSize(), 0, vnBitSize, isBigEndian);
     vector<BitFieldTriple> overlap;
@@ -25934,9 +24825,7 @@ void BitFieldTransform::establishFields(Varnode* vn, bool followHoles)
 /// \param f is the containing function
 /// \param dt is the bitfield data-type
 /// \param off is any initial byte offset into the data-type for the root Varnode
-BitFieldTransform::BitFieldTransform(Funcdata* f, Datatype* dt, int4 off)
-
-{
+BitFieldTransform::BitFieldTransform(Funcdata* f, Datatype* dt, int4 off) {
     func = f;
     parentStruct = (TypeStruct*)0;
     containerSize = -1;
@@ -25966,9 +24855,7 @@ const vector<uint4> BitFieldInsertTransform::allowedFinalWrites = {
 /// later in the same basic block, return \b true
 /// \param state is the field
 /// \return \b true if a partial field has been overwritten
-bool BitFieldInsertTransform::isOverwrittenPartial(const BitFieldNodeState& state)
-
-{
+bool BitFieldInsertTransform::isOverwrittenPartial(const BitFieldNodeState& state) {
     if (state.field != (const TypeBitField*)0)
         return false; // Field is not partial
     if (state.bitsField.byteSize > sizeof(uintb))
@@ -25982,9 +24869,7 @@ bool BitFieldInsertTransform::isOverwrittenPartial(const BitFieldNodeState& stat
     return false;
 }
 
-bool BitFieldInsertTransform::checkPulledOriginalValue(BitFieldNodeState& state)
-
-{
+bool BitFieldInsertTransform::checkPulledOriginalValue(BitFieldNodeState& state) {
     if (!state.node->isWritten())
         return false;
     PcodeOp* op = state.node->getDef();
@@ -26004,9 +24889,7 @@ bool BitFieldInsertTransform::checkPulledOriginalValue(BitFieldNodeState& state)
 /// This can be either the result of the initial LOAD or the mapped storage location being read directly.
 /// \param vn is the given Varnode to check
 /// \return \b true if it is the original value
-bool BitFieldInsertTransform::checkOriginalBase(Varnode* vn)
-
-{
+bool BitFieldInsertTransform::checkOriginalBase(Varnode* vn) {
     if (finalWriteOp->code() == CPUI_STORE) {
         if (!vn->isWritten())
             return false;
@@ -26031,9 +24914,7 @@ bool BitFieldInsertTransform::checkOriginalBase(Varnode* vn)
 
 /// \param state is the given Varnode
 /// \return \b true if the Varnode contains the \e original \e value for the bitfield(s)
-bool BitFieldInsertTransform::isOriginalValue(BitFieldNodeState& state)
-
-{
+bool BitFieldInsertTransform::isOriginalValue(BitFieldNodeState& state) {
     if (state.bitsField.leastSigBit != state.origLeastSigBit)
         return false;
     if (state.node == originalValue)
@@ -26046,9 +24927,7 @@ bool BitFieldInsertTransform::isOriginalValue(BitFieldNodeState& state)
 /// If the state is not following a specific field, \b false is returned.
 /// \param state gives the constant Varnode and field
 /// \return \b true if an InsertRecord was created
-bool BitFieldInsertTransform::addConstantWrite(BitFieldNodeState& state)
-
-{
+bool BitFieldInsertTransform::addConstantWrite(BitFieldNodeState& state) {
     uintb value = state.node->getOffset();
     state.node = (Varnode*)0;
     if (state.field == (const TypeBitField*)0) {
@@ -26070,9 +24949,7 @@ bool BitFieldInsertTransform::addConstantWrite(BitFieldNodeState& state)
 /// The state will no longer be followed.
 /// \param state describes the field
 /// \return \b true if an InsertRecord was created
-bool BitFieldInsertTransform::addZeroOut(BitFieldNodeState& state)
-
-{
+bool BitFieldInsertTransform::addZeroOut(BitFieldNodeState& state) {
     state.node = (Varnode*)0;
     if (state.field == (const TypeBitField*)0) {
         return false;
@@ -26082,9 +24959,7 @@ bool BitFieldInsertTransform::addZeroOut(BitFieldNodeState& state)
 }
 
 /// \param state is the specific Varnode and field
-void BitFieldInsertTransform::addFieldWrite(BitFieldNodeState& state)
-
-{
+void BitFieldInsertTransform::addFieldWrite(BitFieldNodeState& state) {
     Datatype* dt = state.field->type;
     if (dt->getSize() != state.node->getSize())
         dt = (Datatype*)0;
@@ -26100,9 +24975,7 @@ void BitFieldInsertTransform::addFieldWrite(BitFieldNodeState& state)
 /// \param state is the field being followed
 /// \param op is the INT_AND
 /// \return \b true if the field is followed or zeroed out
-bool BitFieldInsertTransform::handleAndBack(BitFieldNodeState& state, PcodeOp* op)
-
-{
+bool BitFieldInsertTransform::handleAndBack(BitFieldNodeState& state, PcodeOp* op) {
     Varnode* cvn = op->getIn(1);
     if (!cvn->isConstant())
         return false;
@@ -26126,9 +24999,7 @@ bool BitFieldInsertTransform::handleAndBack(BitFieldNodeState& state, PcodeOp* o
 /// \param state is the field being followed
 /// \param op is the INT_OR
 /// \return \b true if the field is followed through a single input
-bool BitFieldInsertTransform::handleOrBack(BitFieldNodeState& state, PcodeOp* op)
-
-{
+bool BitFieldInsertTransform::handleOrBack(BitFieldNodeState& state, PcodeOp* op) {
     if (state.bitsField.byteSize > sizeof(uintb))
         return false;
     uintb mask = state.bitsField.getMask();
@@ -26150,9 +25021,7 @@ bool BitFieldInsertTransform::handleOrBack(BitFieldNodeState& state, PcodeOp* op
     return true;
 }
 
-bool BitFieldInsertTransform::handleAddBack(BitFieldNodeState& state, PcodeOp* op)
-
-{
+bool BitFieldInsertTransform::handleAddBack(BitFieldNodeState& state, PcodeOp* op) {
     if (state.bitsField.byteSize > sizeof(uintb))
         return false;
     Varnode* vn0 = op->getIn(0);
@@ -26176,9 +25045,7 @@ bool BitFieldInsertTransform::handleAddBack(BitFieldNodeState& state, PcodeOp* o
 /// \param state is the field being followed
 /// \param op is the INT_LEFT
 /// \return \b true if the field is followed or been zeroed out
-bool BitFieldInsertTransform::handleLeftBack(BitFieldNodeState& state, PcodeOp* op)
-
-{
+bool BitFieldInsertTransform::handleLeftBack(BitFieldNodeState& state, PcodeOp* op) {
     Varnode* cvn = op->getIn(1);
     if (!cvn->isConstant())
         return false;
@@ -26203,9 +25070,7 @@ bool BitFieldInsertTransform::handleLeftBack(BitFieldNodeState& state, PcodeOp* 
 /// \param state is the field being followed
 /// \param op is the INT_RIGHT
 /// \return \b true if the field is followed
-bool BitFieldInsertTransform::handleRightBack(BitFieldNodeState& state, PcodeOp* op)
-
-{
+bool BitFieldInsertTransform::handleRightBack(BitFieldNodeState& state, PcodeOp* op) {
     Varnode* cvn = op->getIn(1);
     if (!cvn->isConstant())
         return false;
@@ -26228,9 +25093,7 @@ bool BitFieldInsertTransform::handleRightBack(BitFieldNodeState& state, PcodeOp*
 /// \param state is the field being followed
 /// \param op is the INT_ZEXT
 /// \return \b true if field is followed
-bool BitFieldInsertTransform::handleZextBack(BitFieldNodeState& state, PcodeOp* op)
-
-{
+bool BitFieldInsertTransform::handleZextBack(BitFieldNodeState& state, PcodeOp* op) {
     Varnode* vn = op->getIn(0);
     int4 truncAmount = op->getOut()->getSize() - vn->getSize();
     BitRange newRange(state.bitsField);
@@ -26250,9 +25113,7 @@ bool BitFieldInsertTransform::handleZextBack(BitFieldNodeState& state, PcodeOp* 
 /// \param state is the field being followed
 /// \param op is the INT_MULT
 /// \return \b true if field is followed or zeroed out
-bool BitFieldInsertTransform::handleMultBack(BitFieldNodeState& state, PcodeOp* op)
-
-{
+bool BitFieldInsertTransform::handleMultBack(BitFieldNodeState& state, PcodeOp* op) {
     Varnode* vn1 = op->getIn(1);
     if (!vn1->isConstant())
         return false;
@@ -26277,9 +25138,7 @@ bool BitFieldInsertTransform::handleMultBack(BitFieldNodeState& state, PcodeOp* 
 /// \param state is the field being followed
 /// \param op is the SUBPIECE
 /// \return \b true if field is followed
-bool BitFieldInsertTransform::handleSubpieceBack(BitFieldNodeState& state, PcodeOp* op)
-
-{
+bool BitFieldInsertTransform::handleSubpieceBack(BitFieldNodeState& state, PcodeOp* op) {
     Varnode* inVn = op->getIn(0);
     int4 extendAmount = inVn->getSize() - state.node->getSize();
     int4 sa = (int4)op->getIn(1)->getOffset() * 8;
@@ -26301,9 +25160,7 @@ bool BitFieldInsertTransform::handleSubpieceBack(BitFieldNodeState& state, Pcode
 /// \param state is the field being followed
 /// \param op is the call
 /// \return \b true if the return value can be treated as the \e original \e value
-bool BitFieldInsertTransform::testCallOriginal(BitFieldNodeState& state, PcodeOp* op)
-
-{
+bool BitFieldInsertTransform::testCallOriginal(BitFieldNodeState& state, PcodeOp* op) {
     if (!op->isCall())
         return false;
     if (finalWriteOp->code() == CPUI_STORE)
@@ -26334,9 +25191,7 @@ bool BitFieldInsertTransform::testCallOriginal(BitFieldNodeState& state, PcodeOp
 
 /// \param state is the field to follow backward
 /// \return \b true if there was no conflicting information
-bool BitFieldInsertTransform::processBackward(BitFieldNodeState& state)
-
-{
+bool BitFieldInsertTransform::processBackward(BitFieldNodeState& state) {
     while (state.node != (Varnode*)0) {
         if (state.node->isConstant()) {
             return addConstantWrite(state);
@@ -26418,9 +25273,7 @@ bool BitFieldInsertTransform::processBackward(BitFieldNodeState& state)
 }
 
 /// \return the bitfield data-type
-Datatype* BitFieldTransform::buildPartialType(void)
-
-{
+Datatype* BitFieldTransform::buildPartialType(void) {
     if (containerSize == parentStruct->getSize())
         return parentStruct;
     return func->getArch()->types->getTypePartialStruct(parentStruct, initialOffset, containerSize);
@@ -26433,9 +25286,7 @@ Datatype* BitFieldTransform::buildPartialType(void)
 /// \param bl is the given block
 /// \param range specifies the bits within the Varnode
 /// \return \b true if the bits are used
-bool BitFieldTransform::findOverwrite(Varnode* vn, BlockBasic* bl, const BitRange& range)
-
-{
+bool BitFieldTransform::findOverwrite(Varnode* vn, BlockBasic* bl, const BitRange& range) {
     Varnode* cvn;
     BitRange minRange = range;
     minRange.minimizeContainer();
@@ -26520,9 +25371,7 @@ bool BitFieldTransform::findOverwrite(Varnode* vn, BlockBasic* bl, const BitRang
 /// \param op is a preexisting p-code op to reconfigure, or null
 /// \param rec is the record describing the INSERT
 /// \return the configured INSERT op
-PcodeOp* BitFieldInsertTransform::setInsertInputs(PcodeOp* op, const InsertRecord& rec)
-
-{
+PcodeOp* BitFieldInsertTransform::setInsertInputs(PcodeOp* op, const InsertRecord& rec) {
     if (op == (PcodeOp*)0) {
         op = func->newOp(4, finalWriteOp->getAddr());
     } else {
@@ -26550,9 +25399,7 @@ PcodeOp* BitFieldInsertTransform::setInsertInputs(PcodeOp* op, const InsertRecor
 /// If necessary, a INT_RIGHT is performed on the (insertion value) input to INSERT.
 /// \param insertOp is the INSERT
 /// \param rec is the given InsertRecord
-void BitFieldInsertTransform::addFieldShift(PcodeOp* insertOp, const InsertRecord& rec)
-
-{
+void BitFieldInsertTransform::addFieldShift(PcodeOp* insertOp, const InsertRecord& rec) {
     if (rec.shiftAmount == 0)
         return;
     Varnode* valVn = insertOp->getIn(1);
@@ -26569,9 +25416,7 @@ void BitFieldInsertTransform::addFieldShift(PcodeOp* insertOp, const InsertRecor
 /// If so mark the LOAD as non-printing.
 /// \param loadOp is the LOAD
 /// \return \b true if the LOAD was marked as non-printing
-bool BitFieldInsertTransform::foldLoad(PcodeOp* loadOp) const
-
-{
+bool BitFieldInsertTransform::foldLoad(PcodeOp* loadOp) const {
     Varnode* outvn = loadOp->getOut();
     list<PcodeOp*>::const_iterator iter;
     for (iter = outvn->beginDescend(); iter != outvn->endDescend(); ++iter) {
@@ -26589,9 +25434,7 @@ bool BitFieldInsertTransform::foldLoad(PcodeOp* loadOp) const
 /// Check that the pointer into the given LOAD is defined by a PTRSUB and that all descendants of the pointer
 /// are LOADs or STOREs that have been absorbed.  If so mark the PTRSUB as non-printing.
 /// \param loadOp is the LOAD
-void BitFieldInsertTransform::foldPtrsub(PcodeOp* loadOp) const
-
-{
+void BitFieldInsertTransform::foldPtrsub(PcodeOp* loadOp) const {
     Varnode* vn = loadOp->getIn(1);
     if (!vn->isWritten())
         return;
@@ -26613,9 +25456,7 @@ void BitFieldInsertTransform::foldPtrsub(PcodeOp* loadOp) const
 /// Look for (first) two INSERT descendants of \e value being inserted.
 /// If these exist and are of the same form and in the same basic block, delete the second one.
 /// \param rec is the record referencing the INSERTed \e value
-void BitFieldInsertTransform::checkRedundancy(const InsertRecord& rec)
-
-{
+void BitFieldInsertTransform::checkRedundancy(const InsertRecord& rec) {
     if (rec.vn == (Varnode*)0)
         return;
     PcodeOp* immedOp = (PcodeOp*)0;
@@ -26701,9 +25542,7 @@ BitFieldInsertTransform::BitFieldInsertTransform(Funcdata* f, PcodeOp* op, Datat
 /// does not affect any of the known original value bits.
 /// \param mask is the set of bits that must come from the putative \e original \e value
 /// \return \b true if there is no interference
-bool BitFieldInsertTransform::verifyLoadStoreOriginalValue(uintb mask) const
-
-{
+bool BitFieldInsertTransform::verifyLoadStoreOriginalValue(uintb mask) const {
     PcodeOp* loadOp = originalValue->getDef();
     list<PcodeOp*>::const_iterator iter = finalWriteOp->getBasicIter();
     list<PcodeOp*>::const_iterator biter = finalWriteOp->getParent()->beginOp();
@@ -26742,9 +25581,7 @@ bool BitFieldInsertTransform::verifyLoadStoreOriginalValue(uintb mask) const
 /// does not affect any of the known original value bits
 /// \param mask is the set of bits that must come from the putative \e original \e value
 /// \return \b true if there is no interference
-bool BitFieldInsertTransform::verifyMappedOriginalValue(uintb mask) const
-
-{
+bool BitFieldInsertTransform::verifyMappedOriginalValue(uintb mask) const {
     list<PcodeOp*>::const_iterator iter = finalWriteOp->getBasicIter();
     list<PcodeOp*>::const_iterator biter = finalWriteOp->getParent()->beginOp();
     while (iter != biter) {
@@ -26776,9 +25613,7 @@ bool BitFieldInsertTransform::verifyMappedOriginalValue(uintb mask) const
 /// Collect all bits which are \b not being INSERTed to by \b this transform.
 /// These must be from the \e original \e value of the storage location.
 /// \return a mask representing any bits coming from the original value
-uintb BitFieldInsertTransform::constructOriginalValueMask(void) const
-
-{
+uintb BitFieldInsertTransform::constructOriginalValueMask(void) const {
     uintb mask = 0;
     for (list<InsertRecord>::const_iterator iter = insertList.begin(); iter != insertList.end(); ++iter) {
         const InsertRecord& rec(*iter);
@@ -26796,9 +25631,7 @@ uintb BitFieldInsertTransform::constructOriginalValueMask(void) const
 }
 
 /// \return \b true if putative original value bits are unaffected
-bool BitFieldInsertTransform::verifyOriginalValueBits(void) const
-
-{
+bool BitFieldInsertTransform::verifyOriginalValueBits(void) const {
     if (originalValue == (Varnode*)0)
         return true; // Not using original value bits
     uintb mask = constructOriginalValueMask();
@@ -26811,9 +25644,7 @@ bool BitFieldInsertTransform::verifyOriginalValueBits(void) const
 
 /// Follow all field in the \b workList back and try to match \e insert expressions.
 /// \return \b true if all fields match
-bool BitFieldInsertTransform::doTrace(void)
-
-{
+bool BitFieldInsertTransform::doTrace(void) {
     if (workList.empty())
         return false; // Nothing to follow
     while (!workList.empty()) {
@@ -26827,9 +25658,7 @@ bool BitFieldInsertTransform::doTrace(void)
     return verifyOriginalValueBits();
 }
 
-void BitFieldInsertTransform::apply(void)
-
-{
+void BitFieldInsertTransform::apply(void) {
     list<InsertRecord>::const_iterator iter;
     Datatype* partialType = buildPartialType();
     if (finalWriteOp->code() == CPUI_STORE) {
@@ -26914,9 +25743,7 @@ void BitFieldInsertTransform::apply(void)
 /// holding the effective extraction.  Otherwise the state.readVn will be redefined as an extraction for all reads.
 /// \param state holds the extracted Varnode and the position of the bitfield at the point of extraction
 /// \param op is the specific PcodeOp reading the extracted field or null
-BitFieldPullTransform::PullRecord::PullRecord(const BitFieldNodeState& state, PcodeOp* op)
-
-{
+BitFieldPullTransform::PullRecord::PullRecord(const BitFieldNodeState& state, PcodeOp* op) {
     type = normal;
     readVn = state.node;
     readOp = op;
@@ -26930,9 +25757,7 @@ BitFieldPullTransform::PullRecord::PullRecord(const BitFieldNodeState& state, Pc
 /// \param state holds the extracted Varnode and the position of the bitfield at the point of extraction
 /// \param op is the specific INT_EQUAL or INT_NOTEQUAL PcodeOp reading the extracted field
 /// \param val is a mask representing the bitfield within the Varnode
-BitFieldPullTransform::PullRecord::PullRecord(const BitFieldNodeState& state, PcodeOp* op, uintb val)
-
-{
+BitFieldPullTransform::PullRecord::PullRecord(const BitFieldNodeState& state, PcodeOp* op, uintb val) {
     type = equal;
     readVn = state.node;
     readOp = op;
@@ -26944,9 +25769,7 @@ BitFieldPullTransform::PullRecord::PullRecord(const BitFieldNodeState& state, Pc
 }
 
 /// \param op is the PcodeOp whose input pull is being aborted
-BitFieldPullTransform::PullRecord::PullRecord(PcodeOp* op)
-
-{
+BitFieldPullTransform::PullRecord::PullRecord(PcodeOp* op) {
     type = aborted;
     readVn = (Varnode*)0;
     readOp = op;
@@ -26960,9 +25783,7 @@ BitFieldPullTransform::PullRecord::PullRecord(PcodeOp* op)
 /// Sort based on the PcodeOp whose input is being pulled
 /// \param op2 is the record to compare with \b this
 /// \return \b true if \b this comes before \b op2
-bool BitFieldPullTransform::PullRecord::operator<(const PullRecord& op2) const
-
-{
+bool BitFieldPullTransform::PullRecord::operator<(const PullRecord& op2) const {
     if (readOp != (PcodeOp*)0 && op2.readOp != (PcodeOp*)0) {
         if (readOp != op2.readOp)
             return (readOp->getSeqNum() < op2.readOp->getSeqNum());
@@ -26976,9 +25797,7 @@ bool BitFieldPullTransform::PullRecord::operator<(const PullRecord& op2) const
 /// \param vn is the Varnode being read
 /// \param bitField is the bitfield being followed
 /// \return \b true if all consumed bits are in the bitfield
-bool BitFieldPullTransform::testConsumed(Varnode* vn, const BitRange& bitField)
-
-{
+bool BitFieldPullTransform::testConsumed(Varnode* vn, const BitRange& bitField) {
     if (bitField.byteSize > sizeof(uintb))
         return false;
     uintb mask = bitField.getMask();
@@ -26990,9 +25809,7 @@ bool BitFieldPullTransform::testConsumed(Varnode* vn, const BitRange& bitField)
 /// add the output as a new \e bitfield state and update usage information for original \b root bits.
 /// \param state is the current state of the \e bitfield and the Varnode holding it
 /// \param op is the INT_LEFT reading the \e bitfield Varnode
-void BitFieldPullTransform::handleLeftForward(const BitFieldNodeState& state, PcodeOp* op)
-
-{
+void BitFieldPullTransform::handleLeftForward(const BitFieldNodeState& state, PcodeOp* op) {
     if (op->getIn(0) != state.node)
         return;
     Varnode* cvn = op->getIn(1);
@@ -27016,9 +25833,7 @@ void BitFieldPullTransform::handleLeftForward(const BitFieldNodeState& state, Pc
 /// add the output as a new \e bitfield state and update usage information for original \b root bits.
 /// \param state is the current state of the \e bitfield and the Varnode holding it
 /// \param op is the INT_RIGHT or INT_SRIGHT reading the \e bitfield Varnode
-void BitFieldPullTransform::handleRightForward(const BitFieldNodeState& state, PcodeOp* op)
-
-{
+void BitFieldPullTransform::handleRightForward(const BitFieldNodeState& state, PcodeOp* op) {
     if (op->getIn(0) != state.node)
         return;
     Varnode* cvn = op->getIn(1);
@@ -27047,9 +25862,7 @@ void BitFieldPullTransform::handleRightForward(const BitFieldNodeState& state, P
 /// create a PullRecord for this particular read.
 /// \param state is the current state of the \e bitfield and the Varnode holding it
 /// \param op is the INT_AND reading the \e bitfield Varnode
-void BitFieldPullTransform::handleAndForward(const BitFieldNodeState& state, PcodeOp* op)
-
-{
+void BitFieldPullTransform::handleAndForward(const BitFieldNodeState& state, PcodeOp* op) {
     if (op->getIn(0) != state.node)
         return;
     if (state.bitsField.byteSize > sizeof(uintb))
@@ -27074,9 +25887,7 @@ void BitFieldPullTransform::handleAndForward(const BitFieldNodeState& state, Pco
 /// Add the output Varnode as a new \e bitfield state and update usage information for original \b root bits.
 /// \param state is the current state of the \e bitfield and the Varnode holding it
 /// \param op is the INT_ZEXT or INT_SEXT reading the \e bitfield Varnode
-void BitFieldPullTransform::handleExtForward(const BitFieldNodeState& state, PcodeOp* op)
-
-{
+void BitFieldPullTransform::handleExtForward(const BitFieldNodeState& state, PcodeOp* op) {
     Varnode* outvn = op->getOut();
     int4 diff = outvn->getSize() - state.node->getSize();
     bool newSignExt = (op->code() == CPUI_INT_SEXT) ? state.isSignExtended : false;
@@ -27093,9 +25904,7 @@ void BitFieldPullTransform::handleExtForward(const BitFieldNodeState& state, Pco
 /// for original \b root bits.
 /// \param state is the current state of the \e bitfield and the Varnode holding it
 /// \param op is the INT_MULT reading the \e bitfield Varnode
-void BitFieldPullTransform::handleMultForward(const BitFieldNodeState& state, PcodeOp* op)
-
-{
+void BitFieldPullTransform::handleMultForward(const BitFieldNodeState& state, PcodeOp* op) {
     if (op->getIn(0) != state.node)
         return;
     Varnode* vn1 = op->getIn(1);
@@ -27122,9 +25931,7 @@ void BitFieldPullTransform::handleMultForward(const BitFieldNodeState& state, Pc
 /// \e bitfield state and update usage information for original \b root bits.
 /// \param state is the current state of the \e bitfield and the Varnode holding it
 /// \param op is the SUBPIECE reading the \e bitfield Varnode
-void BitFieldPullTransform::handleSubpieceForward(const BitFieldNodeState& state, PcodeOp* op)
-
-{
+void BitFieldPullTransform::handleSubpieceForward(const BitFieldNodeState& state, PcodeOp* op) {
     if (op->getIn(0) != state.node)
         return;
     int4 leastTrunc = (int4)op->getIn(1)->getOffset();
@@ -27150,9 +25957,7 @@ void BitFieldPullTransform::handleSubpieceForward(const BitFieldNodeState& state
 /// The INSERT must only be inserting bits from the bitfield, in which case we create a PullRecord directly.
 /// \param state is the current state of the \e bitfield and the Varnode holding it
 /// \param op is the INSERT reading the \e bitfield Varnode
-void BitFieldPullTransform::handleInsertForward(const BitFieldNodeState& state, PcodeOp* op)
-
-{
+void BitFieldPullTransform::handleInsertForward(const BitFieldNodeState& state, PcodeOp* op) {
     if (op->getIn(1) != state.node)
         return; // Handle only if pull is value being inserted
     if (state.bitsField.leastSigBit != 0)
@@ -27169,9 +25974,7 @@ void BitFieldPullTransform::handleInsertForward(const BitFieldNodeState& state, 
 /// create a PullRecord indicating the comparison acts on the pulled bits.
 /// \param state is the current state of the \e bitfield and the Varnode holding it
 /// \param op is the comparison reading the \e bitfield Varnode
-void BitFieldPullTransform::handleLessForward(const BitFieldNodeState& state, PcodeOp* op)
-
-{
+void BitFieldPullTransform::handleLessForward(const BitFieldNodeState& state, PcodeOp* op) {
     if (!state.bitsField.isMostSignificant())
         return;
     int4 slot = op->getSlot(state.node);
@@ -27222,9 +26025,7 @@ void BitFieldPullTransform::handleLessForward(const BitFieldNodeState& state, Pc
 /// if the more significant bits are truncated from the inputs.
 /// \param state is the current state of the \e bitfield and the Varnode holding it
 /// \param op is the arithmetic/logical op
-void BitFieldPullTransform::handleLeastSigOp(const BitFieldNodeState& state, PcodeOp* op)
-
-{
+void BitFieldPullTransform::handleLeastSigOp(const BitFieldNodeState& state, PcodeOp* op) {
     if (state.bitsField.leastSigBit != 0)
         return; // Field must be in least significant bits
     if (testConsumed(op->getOut(), state.bitsField)) {
@@ -27234,9 +26035,7 @@ void BitFieldPullTransform::handleLeastSigOp(const BitFieldNodeState& state, Pco
 
 /// \param state is the current state of the \e bitfield and the Varnode holding it
 /// \param op is the INT_EQUAL or INT_NOTEQUAL comparison reading the \e bitfield Varnode
-void BitFieldPullTransform::handleEqualForward(const BitFieldNodeState& state, PcodeOp* op)
-
-{
+void BitFieldPullTransform::handleEqualForward(const BitFieldNodeState& state, PcodeOp* op) {
     Varnode* cvn = op->getIn(1);
     if (state.bitsField.byteSize > sizeof(uintb))
         return;
@@ -27251,9 +26050,7 @@ void BitFieldPullTransform::handleEqualForward(const BitFieldNodeState& state, P
 }
 
 /// \param state is the current state of the \e bitfield and the Varnode holding it
-void BitFieldPullTransform::processForward(BitFieldNodeState& state)
-
-{
+void BitFieldPullTransform::processForward(BitFieldNodeState& state) {
     list<PcodeOp*>::const_iterator iter;
     if (state.isFieldAligned() && state.doesSignExtensionMatch()) {
         pullList.emplace_back(state, (PcodeOp*)0);
@@ -27317,9 +26114,7 @@ void BitFieldPullTransform::processForward(BitFieldNodeState& state)
 /// \param iter points to the first PullRecord for the op
 /// \return an iterator pointing after all PullRecords for the op
 list<BitFieldPullTransform::PullRecord>::iterator
-BitFieldPullTransform::testCompareGroup(list<PullRecord>::iterator iter)
-
-{
+BitFieldPullTransform::testCompareGroup(list<PullRecord>::iterator iter) {
     list<PullRecord>::iterator curiter = iter;
     bool isAborted = false;
     uintb collectMask = 0; // Collect mask of all fields being tested
@@ -27344,9 +26139,7 @@ BitFieldPullTransform::testCompareGroup(list<PullRecord>::iterator iter)
 /// Create the ZPULL or SPULL op.  Duplicate the LOAD if necessary. Add an INT_LEFT if needed.
 /// \param rec is the given PullRecord
 /// \param state is state maintained across all transforms
-void BitFieldPullTransform::applyRecord(PullRecord& rec, TransformState& state)
-
-{
+void BitFieldPullTransform::applyRecord(PullRecord& rec, TransformState& state) {
     PcodeOp* modOp;
     if (rec.readOp == (PcodeOp*)0) {  // null here indicates readVn contains a complete pull
         modOp = rec.readVn->getDef(); // readVn always has a defining op
@@ -27413,9 +26206,7 @@ void BitFieldPullTransform::applyRecord(PullRecord& rec, TransformState& state)
 /// The PullRecords are \e not removed, but are converted to \e normal records so that
 /// the applyRecord() method can create the ZPULL or SPULL ops.
 /// \param rec must be the first PullRecord in \b pullList
-void BitFieldPullTransform::applyCompareRecord(const PullRecord& rec)
-
-{
+void BitFieldPullTransform::applyCompareRecord(const PullRecord& rec) {
     uintb origVal = rec.readOp->getIn(1)->getOffset();
     int4 num = 0;
     list<PullRecord>::iterator iter, enditer;
@@ -27477,9 +26268,7 @@ void BitFieldPullTransform::applyCompareRecord(const PullRecord& rec)
 /// If so mark the LOAD as non-printing.
 /// \param loadOp is the LOAD
 /// \return \b true if the LOAD was marked as non-printing
-bool BitFieldPullTransform::foldLoad(PcodeOp* loadOp) const
-
-{
+bool BitFieldPullTransform::foldLoad(PcodeOp* loadOp) const {
     Varnode* outvn = loadOp->getOut();
     list<PcodeOp*>::const_iterator iter;
     for (iter = outvn->beginDescend(); iter != outvn->endDescend(); ++iter) {
@@ -27494,9 +26283,7 @@ bool BitFieldPullTransform::foldLoad(PcodeOp* loadOp) const
 /// Check that the pointer into the given LOAD is defined by a PTRSUB and that all descendants of the pointer
 /// are LOADs that have been absorbed.  If so mark the PTRSUB as non-printing.
 /// \param loadOp is the LOAD
-void BitFieldPullTransform::foldPtrsub(PcodeOp* loadOp) const
-
-{
+void BitFieldPullTransform::foldPtrsub(PcodeOp* loadOp) const {
     Varnode* vn = loadOp->getIn(1);
     if (!vn->isWritten())
         return;
@@ -27533,9 +26320,7 @@ BitFieldPullTransform::BitFieldPullTransform(Funcdata* f, Varnode* r, Datatype* 
 
 /// Create a PullRecord at each pull point.
 /// \return \b true if any PullRecords were created
-bool BitFieldPullTransform::doTrace(void)
-
-{
+bool BitFieldPullTransform::doTrace(void) {
     while (!workList.empty()) {
         processForward(workList.front());
         workList.pop_front();
@@ -27556,9 +26341,7 @@ bool BitFieldPullTransform::doTrace(void)
 /// For each pull record, either:
 ///   - Redefine \b readVn with a ZPULL or SPULL.  Delete the original op defining \b readVn
 ///   - Create a Varnode for a specific \b readOp that effectively holds the pulled value
-void BitFieldPullTransform::apply(void)
-
-{
+void BitFieldPullTransform::apply(void) {
     TransformState state;
     state.count = 0;
     state.partialType = buildPartialType();
@@ -27577,15 +26360,11 @@ void BitFieldPullTransform::apply(void)
     }
 }
 
-void RuleBitFieldStore::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleBitFieldStore::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_STORE);
 }
 
-int4 RuleBitFieldStore::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleBitFieldStore::applyOp(PcodeOp* op, Funcdata& data) {
     Datatype* ptr = op->getIn(1)->getTypeReadFacing(op);
     int4 off;
     Datatype* dt = ptr->getPtrInto(off);
@@ -27603,17 +26382,13 @@ int4 RuleBitFieldStore::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void RuleBitFieldOut::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleBitFieldOut::getOpList(vector<uint4>& oplist) const {
     oplist.insert(oplist.end(), BitFieldInsertTransform::allowedFinalWrites.begin(),
                   BitFieldInsertTransform::allowedFinalWrites.end());
     oplist.push_back(CPUI_INDIRECT);
 }
 
-int4 RuleBitFieldOut::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleBitFieldOut::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* outvn = op->getOut();
     Datatype* dt = outvn->getTypeDefFacing();
     if (!dt->hasBitfields())
@@ -27625,15 +26400,11 @@ int4 RuleBitFieldOut::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void RuleBitFieldLoad::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleBitFieldLoad::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_LOAD);
 }
 
-int4 RuleBitFieldLoad::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleBitFieldLoad::applyOp(PcodeOp* op, Funcdata& data) {
     Datatype* ptr = op->getIn(1)->getTypeReadFacing(op);
     int4 off;
     Datatype* dt = ptr->getPtrInto(off);
@@ -27650,9 +26421,7 @@ int4 RuleBitFieldLoad::applyOp(PcodeOp* op, Funcdata& data)
     return 1;
 }
 
-void RuleBitFieldIn::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleBitFieldIn::getOpList(vector<uint4>& oplist) const {
     uint4 list[] = {CPUI_COPY,       CPUI_INT_EQUAL,     CPUI_INT_NOTEQUAL, CPUI_INT_SLESS, CPUI_INT_SLESSEQUAL,
                     CPUI_INT_LESS,   CPUI_INT_LESSEQUAL, CPUI_INT_ZEXT,     CPUI_INT_SEXT,  CPUI_INT_ADD,
                     CPUI_INT_NEGATE, CPUI_INT_AND,       CPUI_INT_LEFT,     CPUI_INT_RIGHT, CPUI_INT_SRIGHT,
@@ -27660,9 +26429,7 @@ void RuleBitFieldIn::getOpList(vector<uint4>& oplist) const
     oplist.insert(oplist.end(), list, list + 17);
 }
 
-int4 RuleBitFieldIn::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleBitFieldIn::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* invn = op->getIn(0);
     Datatype* dt = invn->getTypeReadFacing(op);
     if (!dt->hasBitfields())
@@ -27680,9 +26447,7 @@ int4 RuleBitFieldIn::applyOp(PcodeOp* op, Funcdata& data)
 /// \param rightOp is the INT_RIGHT or INT_SRIGHT op
 /// \param pullOp is the ZPULL or SPULL op
 /// \return 1 if a transform was performed, 0 otherwise
-int4 RulePullAbsorb::absorbRight(Funcdata& data, PcodeOp* rightOp, PcodeOp* pullOp)
-
-{
+int4 RulePullAbsorb::absorbRight(Funcdata& data, PcodeOp* rightOp, PcodeOp* pullOp) {
     list<PcodeOp*>::const_iterator iter;
     Varnode* outvn = rightOp->getOut();
     for (iter = outvn->beginDescend(); iter != outvn->endDescend(); ++iter) {
@@ -27704,9 +26469,7 @@ int4 RulePullAbsorb::absorbRight(Funcdata& data, PcodeOp* rightOp, PcodeOp* pull
 /// \param andOp is the INT_AND
 /// \param pullOp is the ZPULL or SPULL op
 /// \return 1 if a transform was performed, 0 otherwise
-int4 RulePullAbsorb::absorbRightAndCompZero(Funcdata& data, PcodeOp* rightOp, PcodeOp* andOp, PcodeOp* pullOp)
-
-{
+int4 RulePullAbsorb::absorbRightAndCompZero(Funcdata& data, PcodeOp* rightOp, PcodeOp* andOp, PcodeOp* pullOp) {
     if (pullOp->code() != CPUI_SPULL)
         return 0;
     Varnode* cvn = rightOp->getIn(1);
@@ -27749,9 +26512,7 @@ int4 RulePullAbsorb::absorbRightAndCompZero(Funcdata& data, PcodeOp* rightOp, Pc
 /// \param leftOp is the INT_LEFT op
 /// \param pullOp is the ZPULL or SPULL op
 /// \return 1 if a transform was performed, 0 otherwise
-int4 RulePullAbsorb::absorbLeft(Funcdata& data, PcodeOp* leftOp, PcodeOp* pullOp)
-
-{
+int4 RulePullAbsorb::absorbLeft(Funcdata& data, PcodeOp* leftOp, PcodeOp* pullOp) {
     list<PcodeOp*>::const_iterator iter;
     Varnode* outvn = leftOp->getOut();
     for (iter = outvn->beginDescend(); iter != outvn->endDescend(); ++iter) {
@@ -27777,9 +26538,7 @@ int4 RulePullAbsorb::absorbLeft(Funcdata& data, PcodeOp* leftOp, PcodeOp* pullOp
 /// \param leftOp is the INT_LEFT op
 /// \param pullOp is the ZPULL or SPULL op
 /// \return 1 if a transform was performed, 0 otherwise
-int4 RulePullAbsorb::absorbLeftRight(Funcdata& data, PcodeOp* rightOp, PcodeOp* leftOp, PcodeOp* pullOp)
-
-{
+int4 RulePullAbsorb::absorbLeftRight(Funcdata& data, PcodeOp* rightOp, PcodeOp* leftOp, PcodeOp* pullOp) {
     Varnode* leftcvn = leftOp->getIn(1);
     if (!leftcvn->isConstant())
         return 0;
@@ -27817,9 +26576,7 @@ int4 RulePullAbsorb::absorbLeftRight(Funcdata& data, PcodeOp* rightOp, PcodeOp* 
 /// \param leftOp is the INT_LEFT op
 /// \param pullOp is the ZPULL or SPULL op
 /// \return 1 if a transform was performed, 0 otherwise
-int4 RulePullAbsorb::absorbLeftAnd(Funcdata& data, PcodeOp* andOp, PcodeOp* leftOp, PcodeOp* pullOp)
-
-{
+int4 RulePullAbsorb::absorbLeftAnd(Funcdata& data, PcodeOp* andOp, PcodeOp* leftOp, PcodeOp* pullOp) {
     Varnode* shiftAmount = leftOp->getIn(1);
     if (!shiftAmount->isConstant())
         return 0;
@@ -27865,9 +26622,7 @@ int4 RulePullAbsorb::absorbLeftAnd(Funcdata& data, PcodeOp* andOp, PcodeOp* left
 /// \param andOp is the INT_AND op
 /// \param pullOp is the ZPULL or SPULL op
 /// \return 1 if a transform was performed, 0 otherwise
-int4 RulePullAbsorb::absorbAnd(Funcdata& data, PcodeOp* andOp, PcodeOp* pullOp)
-
-{
+int4 RulePullAbsorb::absorbAnd(Funcdata& data, PcodeOp* andOp, PcodeOp* pullOp) {
     Varnode* maskVn = andOp->getIn(1);
     if (!maskVn->isConstant())
         return 0;
@@ -27919,9 +26674,7 @@ int4 RulePullAbsorb::absorbAnd(Funcdata& data, PcodeOp* andOp, PcodeOp* pullOp)
 /// \param leftOp is the INT_LEFT op
 /// \param pullOp is the ZPULL or SPULL op
 /// \return 1 if transform performed, 0 otherwise
-int4 RulePullAbsorb::absorbCompare(Funcdata& data, PcodeOp* compOp, PcodeOp* leftOp, PcodeOp* pullOp)
-
-{
+int4 RulePullAbsorb::absorbCompare(Funcdata& data, PcodeOp* compOp, PcodeOp* leftOp, PcodeOp* pullOp) {
     int4 sa = 0;
     if (leftOp != (PcodeOp*)0) {
         Varnode* cvn = leftOp->getIn(1);
@@ -27998,9 +26751,7 @@ int4 RulePullAbsorb::absorbCompare(Funcdata& data, PcodeOp* compOp, PcodeOp* lef
 /// \param extOp is the INT_SEXT or INT_ZEXT op
 /// \param pullOp is the ZPULL or SPULL op
 /// \return 1 if transform performed, 0 otherwise
-int4 RulePullAbsorb::absorbExt(Funcdata& data, PcodeOp* extOp, PcodeOp* pullOp)
-
-{
+int4 RulePullAbsorb::absorbExt(Funcdata& data, PcodeOp* extOp, PcodeOp* pullOp) {
     bool pullSigned = pullOp->code() == CPUI_SPULL;
     bool extSigned = extOp->code() == CPUI_INT_SEXT;
     if (extSigned != pullSigned)
@@ -28024,9 +26775,7 @@ int4 RulePullAbsorb::absorbExt(Funcdata& data, PcodeOp* extOp, PcodeOp* pullOp)
 /// \param subOp is the SUBPIECE op
 /// \param pullOp is the ZPULL or SPULL op
 /// \return 1 if transform performed, 0 otherwise
-int4 RulePullAbsorb::absorbSubpiece(Funcdata& data, PcodeOp* subOp, PcodeOp* pullOp)
-
-{
+int4 RulePullAbsorb::absorbSubpiece(Funcdata& data, PcodeOp* subOp, PcodeOp* pullOp) {
     if (subOp->getIn(1)->getOffset() != 0)
         return 0;
     int4 bitsize = (int4)pullOp->getIn(2)->getOffset();
@@ -28053,9 +26802,7 @@ int4 RulePullAbsorb::absorbSubpiece(Funcdata& data, PcodeOp* subOp, PcodeOp* pul
 /// \param compOp is the INT_EQUAL or INT_NOTEQUAL op
 /// \param pullOp is the ZPULL or SPULL op
 /// \return 1 if transform performed, 0 otherwise
-int4 RulePullAbsorb::absorbCompZero(Funcdata& data, PcodeOp* compOp, PcodeOp* pullOp)
-
-{
+int4 RulePullAbsorb::absorbCompZero(Funcdata& data, PcodeOp* compOp, PcodeOp* pullOp) {
     Varnode* zvn = compOp->getIn(1);
     if (!zvn->constantMatch(0))
         return 0;
@@ -28098,16 +26845,12 @@ int4 RulePullAbsorb::absorbCompZero(Funcdata& data, PcodeOp* compOp, PcodeOp* pu
     return 1;
 }
 
-void RulePullAbsorb::getOpList(vector<uint4>& oplist) const
-
-{
+void RulePullAbsorb::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_ZPULL);
     oplist.push_back(CPUI_SPULL);
 }
 
-int4 RulePullAbsorb::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RulePullAbsorb::applyOp(PcodeOp* op, Funcdata& data) {
     list<PcodeOp*>::const_iterator iter;
     Varnode* outvn = op->getOut();
     for (iter = outvn->beginDescend(); iter != outvn->endDescend(); ++iter) {
@@ -28152,9 +26895,7 @@ int4 RulePullAbsorb::applyOp(PcodeOp* op, Funcdata& data)
 /// \param vn is the Varnode to test
 /// \param sa is the given shift amount
 /// \return the stripped Varnode or null
-Varnode* RuleInsertAbsorb::leftShiftVarnode(Varnode* vn, int sa)
-
-{
+Varnode* RuleInsertAbsorb::leftShiftVarnode(Varnode* vn, int sa) {
     if (!vn->isWritten())
         return (Varnode*)0;
     PcodeOp* multOp = vn->getDef();
@@ -28180,9 +26921,7 @@ Varnode* RuleInsertAbsorb::leftShiftVarnode(Varnode* vn, int sa)
 /// \param andOp is the INT_AND op
 /// \param insertOp is the INSERT op
 /// \return 1 if transform performed, 0 otherwise
-int4 RuleInsertAbsorb::absorbAnd(Funcdata& data, PcodeOp* andOp, PcodeOp* insertOp)
-
-{
+int4 RuleInsertAbsorb::absorbAnd(Funcdata& data, PcodeOp* andOp, PcodeOp* insertOp) {
     Varnode* cvn = andOp->getIn(1);
     if (!cvn->isConstant())
         return 0;
@@ -28198,9 +26937,7 @@ int4 RuleInsertAbsorb::absorbAnd(Funcdata& data, PcodeOp* andOp, PcodeOp* insert
 /// \brief Perform the transform:  `INSERT( (x << #c) >> #c, #p, #n )  =>  INSERT(x, #p, #n )`
 ///
 /// Also transform the variant: `INSERT( SUB( x << #c, #0) >> #c, #p, #n )  =>  INSERT(x, #p, #n)`
-int4 RuleInsertAbsorb::absorbRightLeft(Funcdata& data, PcodeOp* nextOp, PcodeOp* rightOp, PcodeOp* insertOp)
-
-{
+int4 RuleInsertAbsorb::absorbRightLeft(Funcdata& data, PcodeOp* nextOp, PcodeOp* rightOp, PcodeOp* insertOp) {
     PcodeOp* leftOp;
     if (nextOp->code() == CPUI_INT_LEFT)
         leftOp = nextOp;
@@ -28241,9 +26978,7 @@ int4 RuleInsertAbsorb::absorbRightLeft(Funcdata& data, PcodeOp* nextOp, PcodeOp*
 /// \param addOp is the INT_ADD op
 /// \param insertOp is the INSERT op
 /// \return 1 if transform performed, 0 otherwise
-int4 RuleInsertAbsorb::absorbShiftAdd(Funcdata& data, PcodeOp* rightOp, PcodeOp* addOp, PcodeOp* insertOp)
-
-{
+int4 RuleInsertAbsorb::absorbShiftAdd(Funcdata& data, PcodeOp* rightOp, PcodeOp* addOp, PcodeOp* insertOp) {
     int4 sa = (int4)rightOp->getIn(1)->getOffset();
     if (sa <= 0 || sa >= 8 * sizeof(uintb))
         return 0;
@@ -28282,9 +27017,7 @@ int4 RuleInsertAbsorb::absorbShiftAdd(Funcdata& data, PcodeOp* rightOp, PcodeOp*
 /// \param baseOp is one of INT_ADD, INT_AND, INT_OR, or INT_XOR.
 /// \param insertOp is the INSERT op
 /// \return 1 if transform performed, 0 otherwise
-int4 RuleInsertAbsorb::absorbNestedAnd(Funcdata& data, PcodeOp* baseOp, PcodeOp* insertOp)
-
-{
+int4 RuleInsertAbsorb::absorbNestedAnd(Funcdata& data, PcodeOp* baseOp, PcodeOp* insertOp) {
     if (baseOp->getOut()->loneDescend() != insertOp)
         return 0; // Result only used by INSERT
     for (int4 slot = 0; slot < 2; ++slot) {
@@ -28313,15 +27046,11 @@ int4 RuleInsertAbsorb::absorbNestedAnd(Funcdata& data, PcodeOp* baseOp, PcodeOp*
     return 0;
 }
 
-void RuleInsertAbsorb::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleInsertAbsorb::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INSERT);
 }
 
-int4 RuleInsertAbsorb::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleInsertAbsorb::applyOp(PcodeOp* op, Funcdata& data) {
     Varnode* inVn = op->getIn(1);
     if (!inVn->isWritten())
         return 0;
@@ -28422,9 +27151,7 @@ public:
 /// \param a is the first equation to compare
 /// \param b is the second
 /// \return true if the first equation comes before the second
-bool StackEqn::compare(const StackEqn& a, const StackEqn& b)
-
-{
+bool StackEqn::compare(const StackEqn& a, const StackEqn& b) {
     return (a.var1 < b.var1);
 }
 
@@ -28434,9 +27161,7 @@ bool StackEqn::compare(const StackEqn& a, const StackEqn& b)
 /// the \b soln array with the solutions.
 /// \param varnum is the index of the initial variable
 /// \param val is the solution for the variable
-void StackSolver::propagate(int4 varnum, int4 val)
-
-{
+void StackSolver::propagate(int4 varnum, int4 val) {
     if (soln[varnum] != 65535)
         return; // This variable already specified
     soln[varnum] = val;
@@ -28464,9 +27189,7 @@ void StackSolver::propagate(int4 varnum, int4 val)
     }
 }
 
-void StackSolver::duplicate(void)
-
-{
+void StackSolver::duplicate(void) {
     int4 size, i;
     StackEqn eqn;
 
@@ -28480,9 +27203,7 @@ void StackSolver::duplicate(void)
     stable_sort(eqs.begin(), eqs.end(), StackEqn::compare);
 }
 
-void StackSolver::solve(void)
-
-{
+void StackSolver::solve(void) {
     // Use guesses to resolve subsystems not uniquely determined
     int4 i, size, var1, var2, count, lastcount;
 
@@ -28516,9 +27237,7 @@ void StackSolver::solve(void)
 /// \param data is the function being analyzed
 /// \param id is the \e stack address space
 /// \param spcbase is the index, relative to the stack space, of the stack pointer
-void StackSolver::build(const Funcdata& data, AddrSpace* id, int4 spcbase)
-
-{
+void StackSolver::build(const Funcdata& data, AddrSpace* id, int4 spcbase) {
     const VarnodeData& spacebasedata(id->getSpacebase(spcbase));
     spacebase = Address(spacebasedata.space, spacebasedata.offset);
     VarnodeLocSet::const_iterator begiter, enditer;
@@ -28648,9 +27367,7 @@ void StackSolver::build(const Funcdata& data, AddrSpace* id, int4 spcbase)
 /// \param data is the function to analyze
 /// \param stackspace is the space associated with the stack-pointer
 /// \param spcbase is the index (relative to the stackspace) of the stack-pointer
-void ActionStackPtrFlow::analyzeExtraPop(Funcdata& data, AddrSpace* stackspace, int4 spcbase)
-
-{
+void ActionStackPtrFlow::analyzeExtraPop(Funcdata& data, AddrSpace* stackspace, int4 spcbase) {
     ProtoModel* myfp = data.getArch()->evalfp_called;
     if (myfp == (ProtoModel*)0)
         myfp = data.getArch()->defaultfp;
@@ -28718,9 +27435,7 @@ void ActionStackPtrFlow::analyzeExtraPop(Funcdata& data, AddrSpace* stackspace, 
 /// \param vn is the Varnode to check for relativeness
 /// \param constval is a reference for passing back the constant offset
 /// \return true if \b vn is stack relative
-bool ActionStackPtrFlow::isStackRelative(Varnode* spcbasein, Varnode* vn, uintb& constval)
-
-{
+bool ActionStackPtrFlow::isStackRelative(Varnode* spcbasein, Varnode* vn, uintb& constval) {
     if (spcbasein == vn) {
         constval = 0;
         return true;
@@ -28746,9 +27461,7 @@ bool ActionStackPtrFlow::isStackRelative(Varnode* spcbasein, Varnode* vn, uintb&
 /// \param loadop is the LOAD op to adjust
 /// \param storeop is the matching STORE op
 /// \return true if the adjustment is successful
-bool ActionStackPtrFlow::adjustLoad(Funcdata& data, PcodeOp* loadop, PcodeOp* storeop)
-
-{
+bool ActionStackPtrFlow::adjustLoad(Funcdata& data, PcodeOp* loadop, PcodeOp* storeop) {
     Varnode* vn = storeop->getIn(2);
     if (vn->isConstant())
         vn = data.newConstant(vn->getSize(), vn->getOffset());
@@ -28771,9 +27484,7 @@ bool ActionStackPtrFlow::adjustLoad(Funcdata& data, PcodeOp* loadop, PcodeOp* st
 /// \param loadop is the given LOAD op
 /// \param constz is the stack relative offset of the LOAD pointer
 /// \return 1 if we successfully change LOAD to COPY, 0 otherwise
-int4 ActionStackPtrFlow::repair(Funcdata& data, AddrSpace* id, Varnode* spcbasein, PcodeOp* loadop, uintb constz)
-
-{
+int4 ActionStackPtrFlow::repair(Funcdata& data, AddrSpace* id, Varnode* spcbasein, PcodeOp* loadop, uintb constz) {
     int4 loadsize = loadop->getOut()->getSize();
     BlockBasic* curblock = loadop->getParent();
     list<PcodeOp*>::iterator begiter = curblock->beginOp();
@@ -28824,9 +27535,7 @@ int4 ActionStackPtrFlow::repair(Funcdata& data, AddrSpace* id, Varnode* spcbasei
 /// \param id is the stack space
 /// \param spcbase is the index of the stack-pointer relative to the stack space
 /// \return the number of clogs that were repaired
-int4 ActionStackPtrFlow::checkClog(Funcdata& data, AddrSpace* id, int4 spcbase)
-
-{
+int4 ActionStackPtrFlow::checkClog(Funcdata& data, AddrSpace* id, int4 spcbase) {
     const VarnodeData& spacebasedata(id->getSpacebase(spcbase));
     Address spacebase = Address(spacebasedata.space, spacebasedata.offset);
     VarnodeLocSet::const_iterator begiter, enditer;
@@ -28884,9 +27593,7 @@ int4 ActionStackPtrFlow::checkClog(Funcdata& data, AddrSpace* id, int4 spcbase)
     return clogcount;
 }
 
-int4 ActionStackPtrFlow::apply(Funcdata& data)
-
-{
+int4 ActionStackPtrFlow::apply(Funcdata& data) {
     if (analysis_finished)
         return 0;
     if (stackspace == (AddrSpace*)0) {
@@ -28912,9 +27619,7 @@ int4 ActionStackPtrFlow::apply(Funcdata& data)
 /// \param vn is the given Varnode
 /// \param allowedLanes is used to determine if a putative lane size is allowed
 /// \param checkLanes collects the possible lane sizes
-void ActionLaneDivide::collectLaneSizes(Varnode* vn, const LanedRegister& allowedLanes, LanedRegister& checkLanes)
-
-{
+void ActionLaneDivide::collectLaneSizes(Varnode* vn, const LanedRegister& allowedLanes, LanedRegister& checkLanes) {
     list<PcodeOp*>::const_iterator iter = vn->beginDescend();
     int4 step = 0; // 0 = descendants, 1 = def, 2 = done
     if (iter == vn->endDescend()) {
@@ -28963,9 +27668,7 @@ void ActionLaneDivide::collectLaneSizes(Varnode* vn, const LanedRegister& allowe
 /// \param lanedRegister is acceptable set of lane sizes for the Varnode
 /// \param mode is the lane size search mode (0, 1, or 2)
 /// \return \b true if the Varnode (and its data-flow) was successfully split
-bool ActionLaneDivide::processVarnode(Funcdata& data, Varnode* vn, const LanedRegister& lanedRegister, int4 mode)
-
-{
+bool ActionLaneDivide::processVarnode(Funcdata& data, Varnode* vn, const LanedRegister& lanedRegister, int4 mode) {
     LanedRegister checkLanes; // Lanes we are going to try, initialized to no lanes
     bool allowDowncast = (mode > 0);
     if (mode < 2)
@@ -28993,9 +27696,7 @@ bool ActionLaneDivide::processVarnode(Funcdata& data, Varnode* vn, const LanedRe
     return false;
 }
 
-int4 ActionLaneDivide::apply(Funcdata& data)
-
-{
+int4 ActionLaneDivide::apply(Funcdata& data) {
     data.setLanedRegGenerated();
     map<VarnodeData, const LanedRegister*>::const_iterator iter;
     for (int4 mode = 0; mode < 3; ++mode) {
@@ -29032,9 +27733,7 @@ int4 ActionLaneDivide::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionSegmentize::apply(Funcdata& data)
-
-{
+int4 ActionSegmentize::apply(Funcdata& data) {
     int4 numops = data.getArch()->userops.numSegmentOps();
     if (numops == 0)
         return 0;
@@ -29084,16 +27783,12 @@ int4 ActionSegmentize::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionForceGoto::apply(Funcdata& data)
-
-{
+int4 ActionForceGoto::apply(Funcdata& data) {
     data.getOverride().applyForceGoto(data);
     return 0;
 }
 
-int4 ActionConstbase::apply(Funcdata& data)
-
-{
+int4 ActionConstbase::apply(Funcdata& data) {
     if (data.getBasicBlocks().getSize() == 0)
         return 0; // No blocks
     // Get start block, which is constructed to have nothing
@@ -29155,9 +27850,7 @@ int4 ActionConstbase::apply(Funcdata& data)
 /// \param out1 is one output
 /// \param out2 is the other output
 /// \return preference
-bool ActionMultiCse::preferredOutput(Varnode* out1, Varnode* out2)
-
-{
+bool ActionMultiCse::preferredOutput(Varnode* out1, Varnode* out2) {
     // Prefer the output that is used in a CPUI_RETURN
     list<PcodeOp*>::const_iterator iter, enditer;
     enditer = out1->endDescend();
@@ -29191,9 +27884,7 @@ bool ActionMultiCse::preferredOutput(Varnode* out1, Varnode* out2)
 /// \param bl is the parent block
 /// \param target is the given target CPUI_MULTIEQUAL
 /// \param in is the specific input Varnode
-PcodeOp* ActionMultiCse::findMatch(BlockBasic* bl, PcodeOp* target, Varnode* in)
-
-{
+PcodeOp* ActionMultiCse::findMatch(BlockBasic* bl, PcodeOp* target, Varnode* in) {
     list<PcodeOp*>::iterator iter = bl->beginOp();
 
     for (;;) {
@@ -29238,9 +27929,7 @@ PcodeOp* ActionMultiCse::findMatch(BlockBasic* bl, PcodeOp* target, Varnode* in)
 /// \param data is the function owning the block
 /// \param bl is the specific basic block
 /// return \b true if a CPUI_MULTIEQUAL was (successfully) deleted
-bool ActionMultiCse::processBlock(Funcdata& data, BlockBasic* bl)
-
-{
+bool ActionMultiCse::processBlock(Funcdata& data, BlockBasic* bl) {
     vector<Varnode*> vnlist;
     PcodeOp* targetop = (PcodeOp*)0;
     PcodeOp* pairop;
@@ -29296,9 +27985,7 @@ bool ActionMultiCse::processBlock(Funcdata& data, BlockBasic* bl)
     return false;
 }
 
-int4 ActionMultiCse::apply(Funcdata& data)
-
-{
+int4 ActionMultiCse::apply(Funcdata& data) {
     const BlockGraph& bblocks(data.getBasicBlocks());
     int4 sz = bblocks.getSize();
     for (int4 i = 0; i < sz; ++i) {
@@ -29309,9 +27996,7 @@ int4 ActionMultiCse::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionShadowVar::apply(Funcdata& data)
-
-{
+int4 ActionShadowVar::apply(Funcdata& data) {
     const BlockGraph& bblocks(data.getBasicBlocks());
     BlockBasic* bl;
     PcodeOp* op;
@@ -29379,9 +28064,7 @@ int4 ActionShadowVar::apply(Funcdata& data)
 /// \param vn is the constant we are searching from
 /// \param op is the PcodeOp reading the constant
 /// \return the discovered AddrSpace or null
-AddrSpace* ActionConstantPtr::searchForSpaceAttribute(Varnode* vn, PcodeOp* op)
-
-{
+AddrSpace* ActionConstantPtr::searchForSpaceAttribute(Varnode* vn, PcodeOp* op) {
     for (int4 i = 0; i < 3; ++i) {
         Datatype* dt = vn->getType();
         if (dt->getMetatype() == TYPE_PTR) {
@@ -29429,9 +28112,7 @@ AddrSpace* ActionConstantPtr::searchForSpaceAttribute(Varnode* vn, PcodeOp* op)
 /// \param op is the PcodeOp which uses the constant
 /// \param spaceList is the list of address spaces to select from
 /// \return the selected address space or null
-AddrSpace* ActionConstantPtr::selectInferSpace(Varnode* vn, PcodeOp* op, const vector<AddrSpace*>& spaceList)
-
-{
+AddrSpace* ActionConstantPtr::selectInferSpace(Varnode* vn, PcodeOp* op, const vector<AddrSpace*>& spaceList) {
     AddrSpace* resSpace = (AddrSpace*)0;
     if (vn->getType()->getMetatype() == TYPE_PTR) {
         AddrSpace* spc = ((TypePointer*)vn->getType())->getSpace();
@@ -29464,9 +28145,7 @@ AddrSpace* ActionConstantPtr::selectInferSpace(Varnode* vn, PcodeOp* op, const v
 /// \param op is the given COPY op
 /// \param data is the function
 /// \return \b true if we should try to infer
-bool ActionConstantPtr::checkCopy(PcodeOp* op, Funcdata& data)
-
-{
+bool ActionConstantPtr::checkCopy(PcodeOp* op, Funcdata& data) {
     Varnode* vn = op->getOut();
     PcodeOp* retOp = vn->loneDescend();
     if (retOp != (PcodeOp*)0 && retOp->code() == CPUI_RETURN && data.getFuncProto().isOutputLocked()) {
@@ -29591,9 +28270,7 @@ MapEntry* ActionConstantPtr::isPointer(AddrSpace* spc, Varnode* vn, PcodeOp* op,
     return entry;
 }
 
-int4 ActionConstantPtr::apply(Funcdata& data)
-
-{
+int4 ActionConstantPtr::apply(Funcdata& data) {
     if (!data.hasTypeRecoveryStarted())
         return 0;
 
@@ -29653,9 +28330,7 @@ int4 ActionConstantPtr::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionDeindirect::apply(Funcdata& data)
-
-{
+int4 ActionDeindirect::apply(Funcdata& data) {
     FuncCallSpecs* fc;
     PcodeOp* op;
     Varnode* vn;
@@ -29720,9 +28395,7 @@ int4 ActionDeindirect::apply(Funcdata& data)
 /// If given varnode is defined as zext(#0), simplify operations that read it.
 /// \param vn is the big varnode
 /// \param data is the function
-void ActionVarnodeProps::handleExtendedZero(Varnode* vn, Funcdata& data)
-
-{
+void ActionVarnodeProps::handleExtendedZero(Varnode* vn, Funcdata& data) {
     PcodeOp* zext = vn->getDef();
     if (zext->code() != CPUI_INT_ZEXT)
         return;
@@ -29773,9 +28446,7 @@ void ActionVarnodeProps::handleExtendedZero(Varnode* vn, Funcdata& data)
     }
 }
 
-int4 ActionVarnodeProps::apply(Funcdata& data)
-
-{
+int4 ActionVarnodeProps::apply(Funcdata& data) {
     Architecture* glb = data.getArch();
     bool cachereadonly = glb->readonlypropagate;
     int4 pass = data.getHeritagePass();
@@ -29844,9 +28515,7 @@ int4 ActionVarnodeProps::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionDirectWrite::apply(Funcdata& data)
-
-{
+int4 ActionDirectWrite::apply(Funcdata& data) {
     VarnodeLocSet::const_iterator iter;
     list<PcodeOp*>::const_iterator oiter;
     Varnode *vn, *dvn;
@@ -29926,9 +28595,7 @@ int4 ActionDirectWrite::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionExtraPopSetup::apply(Funcdata& data)
-
-{
+int4 ActionExtraPopSetup::apply(Funcdata& data) {
     FuncCallSpecs* fc;
     PcodeOp* op;
 
@@ -29965,9 +28632,7 @@ int4 ActionExtraPopSetup::apply(Funcdata& data)
 /// If the prototype is varargs (dotdotdot), set up recovery of variable Varnodes
 /// \param fc is the given sub-function
 /// \param data is the function being analyzed
-void ActionFuncLink::funcLinkInput(FuncCallSpecs* fc, Funcdata& data)
-
-{
+void ActionFuncLink::funcLinkInput(FuncCallSpecs* fc, Funcdata& data) {
     bool inputlocked = fc->isInputLocked();
     bool varargs = fc->isDotdotdot();
     AddrSpace* spacebase = fc->getSpacebase(); // Non-zero spacebase indicates we need a stackplaceholder
@@ -30039,9 +28704,7 @@ void ActionFuncLink::funcLinkInput(FuncCallSpecs* fc, Funcdata& data)
 /// If the prototype is unknown set-up the ParamActive, so that outputs will be "gathered"
 /// \param fc is the given sub-function
 /// \param data is the function being analyzed
-void ActionFuncLink::funcLinkOutput(FuncCallSpecs* fc, Funcdata& data)
-
-{
+void ActionFuncLink::funcLinkOutput(FuncCallSpecs* fc, Funcdata& data) {
     PcodeOp* callop = fc->getOp();
     if (callop->getOut() != (Varnode*)0) {
         // CALL ops are expected to have no output, but its possible an override has produced one
@@ -30093,9 +28756,7 @@ void ActionFuncLink::funcLinkOutput(FuncCallSpecs* fc, Funcdata& data)
         fc->initActiveOutput();
 }
 
-int4 ActionFuncLink::apply(Funcdata& data)
-
-{
+int4 ActionFuncLink::apply(Funcdata& data) {
     int4 i, size;
 
     size = data.numCalls();
@@ -30106,18 +28767,14 @@ int4 ActionFuncLink::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionFuncLinkOutOnly::apply(Funcdata& data)
-
-{
+int4 ActionFuncLinkOutOnly::apply(Funcdata& data) {
     int4 size = data.numCalls();
     for (int4 i = 0; i < size; ++i)
         ActionFuncLink::funcLinkOutput(data.getCallSpecs(i), data);
     return 0;
 }
 
-int4 ActionParamDouble::apply(Funcdata& data)
-
-{
+int4 ActionParamDouble::apply(Funcdata& data) {
     for (int4 i = 0; i < data.numCalls(); ++i) {
         FuncCallSpecs* fc = data.getCallSpecs(i);
         PcodeOp* op = fc->getOp();
@@ -30250,9 +28907,7 @@ int4 ActionParamDouble::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionActiveParam::apply(Funcdata& data)
-
-{
+int4 ActionActiveParam::apply(Funcdata& data) {
     int4 i;
     FuncCallSpecs* fc;
     AliasChecker aliascheck;
@@ -30297,9 +28952,7 @@ int4 ActionActiveParam::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionActiveReturn::apply(Funcdata& data)
-
-{
+int4 ActionActiveReturn::apply(Funcdata& data) {
     int4 i;
     FuncCallSpecs* fc;
 
@@ -30360,9 +29013,7 @@ int4 ActionActiveReturn::apply(Funcdata& data)
 /// \param active is the output parameter description
 /// \param retop is the given CPUI_RETURN
 /// \param data is the function being analyzed
-void ActionReturnRecovery::buildReturnOutput(ParamActive* active, PcodeOp* retop, Funcdata& data)
-
-{
+void ActionReturnRecovery::buildReturnOutput(ParamActive* active, PcodeOp* retop, Funcdata& data) {
     vector<Varnode*> newparam;
 
     newparam.push_back(retop->getIn(0));                // Keep the first param (the return indirect reference)
@@ -30433,9 +29084,7 @@ void ActionReturnRecovery::buildReturnOutput(ParamActive* active, PcodeOp* retop
     }
 }
 
-int4 ActionReturnRecovery::apply(Funcdata& data)
-
-{
+int4 ActionReturnRecovery::apply(Funcdata& data) {
     ParamActive* active = data.getActiveOutput();
     if (active != (ParamActive*)0) {
         PcodeOp* op;
@@ -30487,9 +29136,7 @@ int4 ActionReturnRecovery::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionRestrictLocal::apply(Funcdata& data)
-
-{
+int4 ActionRestrictLocal::apply(Funcdata& data) {
     FuncCallSpecs* fc;
     list<PcodeOp*>::const_iterator iter;
     PcodeOp* op;
@@ -30552,9 +29199,7 @@ int4 ActionRestrictLocal::apply(Funcdata& data)
 /// Count the number of inputs to \b op which have their mark set
 /// \param op is the PcodeOp to count
 /// \return the number of marks set
-uint4 ActionLikelyTrash::countMarks(PcodeOp* op)
-
-{
+uint4 ActionLikelyTrash::countMarks(PcodeOp* op) {
     uint4 res = 0;
     for (int4 i = 0; i < op->numInput(); ++i) {
         Varnode* vn = op->getIn(i);
@@ -30592,9 +29237,7 @@ uint4 ActionLikelyTrash::countMarks(PcodeOp* op)
 /// \param vn is the given Varnode
 /// \param indlist is the list to populate with CPUI_INDIRECT ops
 /// \return \b true if all flows look like trash
-bool ActionLikelyTrash::traceTrash(Varnode* vn, vector<PcodeOp*>& indlist)
-
-{
+bool ActionLikelyTrash::traceTrash(Varnode* vn, vector<PcodeOp*>& indlist) {
     vector<PcodeOp*> allroutes;  // Keep track of merging ops (with more than 1 input)
     vector<Varnode*> markedlist; // All varnodes we have visited on paths from -vn-
     list<PcodeOp*>::const_iterator iter, enditer;
@@ -30687,9 +29330,7 @@ bool ActionLikelyTrash::traceTrash(Varnode* vn, vector<PcodeOp*>& indlist)
     return istrash;
 }
 
-int4 ActionLikelyTrash::apply(Funcdata& data)
-
-{
+int4 ActionLikelyTrash::apply(Funcdata& data) {
     vector<PcodeOp*> indlist;
 
     vector<VarnodeData>::const_iterator iter, enditer;
@@ -30723,9 +29364,7 @@ int4 ActionLikelyTrash::apply(Funcdata& data)
 
 /// \param vn is the given Varnode
 /// \return \b true if it is a constant or a COPY of a constant
-bool ActionRestructureVarnode::isCopyConstant(Varnode* vn)
-
-{
+bool ActionRestructureVarnode::isCopyConstant(Varnode* vn) {
     if (vn->isConstant())
         return true;
     if (!vn->isWritten())
@@ -30739,9 +29378,7 @@ bool ActionRestructureVarnode::isCopyConstant(Varnode* vn)
 /// COPY or INT_ADD of constants.
 /// \param vn is the given Varnode to test
 /// \return \b true if the Varnode will be a constant
-bool ActionRestructureVarnode::isDelayedConstant(Varnode* vn)
-
-{
+bool ActionRestructureVarnode::isDelayedConstant(Varnode* vn) {
     if (vn->isConstant())
         return true;
     if (!vn->isWritten())
@@ -30763,9 +29400,7 @@ bool ActionRestructureVarnode::isDelayedConstant(Varnode* vn)
 /// This indicates that the switch value is produced indirectly, so we mark the earliest INDIRECT
 /// operation as \e not \e collapsible, to guarantee that the indirect value is not lost during analysis.
 /// \param op is the given BRANCHIND op
-void ActionRestructureVarnode::protectSwitchPathIndirects(PcodeOp* op)
-
-{
+void ActionRestructureVarnode::protectSwitchPathIndirects(PcodeOp* op) {
     PcodeOp* lastIndirect = (PcodeOp*)0;
     Varnode* curVn = op->getIn(0);
     while (curVn->isWritten()) {
@@ -30816,9 +29451,7 @@ void ActionRestructureVarnode::protectSwitchPathIndirects(PcodeOp* op)
 
 /// Run through BRANCHIND ops, treat them as switches and protect the data-flow path to the destination variable
 /// \param data is the function to examine
-void ActionRestructureVarnode::protectSwitchPaths(Funcdata& data)
-
-{
+void ActionRestructureVarnode::protectSwitchPaths(Funcdata& data) {
     const BlockGraph& bblocks(data.getBasicBlocks());
     for (int4 i = 0; i < bblocks.getSize(); ++i) {
         PcodeOp* op = bblocks.getBlock(i)->lastOp();
@@ -30830,9 +29463,7 @@ void ActionRestructureVarnode::protectSwitchPaths(Funcdata& data)
     }
 }
 
-int4 ActionRestructureVarnode::apply(Funcdata& data)
-
-{
+int4 ActionRestructureVarnode::apply(Funcdata& data) {
     ScopeLocal* l1 = data.getScopeLocal();
 
     bool aliasyes = (numpass != 0); // Alias calculations are not reliable on the first pass
@@ -30854,9 +29485,7 @@ int4 ActionRestructureVarnode::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionMappedLocalSync::apply(Funcdata& data)
-
-{
+int4 ActionMappedLocalSync::apply(Funcdata& data) {
     ScopeLocal* l1 = data.getScopeLocal();
 
     if (data.syncVarnodesWithSymbols(l1, true, true))
@@ -30868,9 +29497,7 @@ int4 ActionMappedLocalSync::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionDefaultParams::apply(Funcdata& data)
-
-{
+int4 ActionDefaultParams::apply(Funcdata& data) {
     int4 i, size;
     FuncCallSpecs* fc;
     ProtoModel* evalfp = data.getArch()->evalfp_called; // Special model used when evaluating called funcs
@@ -30905,9 +29532,7 @@ int4 ActionDefaultParams::apply(Funcdata& data)
 /// \param op is the LOAD/STORE acting on a pointer
 /// \param vn is the given value being used as a pointer
 /// \param data is the function containing the PcodeOp
-void ActionSetCasts::checkPointerIssues(PcodeOp* op, Varnode* vn, Funcdata& data)
-
-{
+void ActionSetCasts::checkPointerIssues(PcodeOp* op, Varnode* vn, Funcdata& data) {
     if (op->doesSpecialPrinting())
         return;
     Datatype* ptrtype = op->getIn(1)->getHighTypeReadFacing(op);
@@ -30942,9 +29567,7 @@ void ActionSetCasts::checkPointerIssues(PcodeOp* op, Varnode* vn, Funcdata& data
 /// \param curtype is the current data-type
 /// \param castStrategy is used to determine if the data-types are compatible
 /// \return \b true if a pointer to the first field makes sense
-bool ActionSetCasts::testStructOffset0(Datatype* reqtype, Datatype* curtype, CastStrategy* castStrategy)
-
-{
+bool ActionSetCasts::testStructOffset0(Datatype* reqtype, Datatype* curtype, CastStrategy* castStrategy) {
     if (curtype->getMetatype() != TYPE_PTR)
         return false;
     Datatype* highPtrTo = ((TypePointer*)curtype)->getPtrTo();
@@ -30983,9 +29606,7 @@ bool ActionSetCasts::testStructOffset0(Datatype* reqtype, Datatype* curtype, Cas
 /// \param slot is the index of the slot to test for resolution (-1 for output, >= 0 for input)
 /// \param data is the function
 /// \return \b true if the resolution was successfully changed and a CAST is not needed
-bool ActionSetCasts::tryResolutionAdjustment(Datatype* dt, PcodeOp* op, int4 slot, Funcdata& data)
-
-{
+bool ActionSetCasts::tryResolutionAdjustment(Datatype* dt, PcodeOp* op, int4 slot, Funcdata& data) {
     if (dt->needsResolution())
         return false;
     Varnode* vn = (slot < 0) ? op->getOut() : op->getIn(slot);
@@ -31019,9 +29640,7 @@ bool ActionSetCasts::tryResolutionAdjustment(Datatype* dt, PcodeOp* op, int4 slo
 /// \param op is the COPY
 /// \param data is the function
 /// \return \b true if an adjustment is made so that a CAST is no longer needed
-bool ActionSetCasts::tryResolutionCopy(PcodeOp* op, Funcdata& data)
-
-{
+bool ActionSetCasts::tryResolutionCopy(PcodeOp* op, Funcdata& data) {
     Varnode* outvn = op->getOut();
     if (outvn == (Varnode*)0)
         return false;
@@ -31067,9 +29686,7 @@ bool ActionSetCasts::tryResolutionCopy(PcodeOp* op, Funcdata& data)
 /// may be involved in.
 /// \param ct1 is the first data-type
 /// \param ct2 is the second data-type
-bool ActionSetCasts::isOpIdentical(Datatype* ct1, Datatype* ct2)
-
-{
+bool ActionSetCasts::isOpIdentical(Datatype* ct1, Datatype* ct2) {
     while ((ct1->getMetatype() == TYPE_PTR) && (ct2->getMetatype() == TYPE_PTR)) {
         ct1 = ((const TypePointer*)ct1)->getPtrTo();
         ct2 = ((const TypePointer*)ct2)->getPtrTo();
@@ -31088,9 +29705,7 @@ bool ActionSetCasts::isOpIdentical(Datatype* ct1, Datatype* ct2)
 /// \param data is the containing function
 /// \param castStrategy is used to determine if the cast is still necessary after resolution
 /// \return 1 if a PTRSUB is inserted, 0 otherwise
-int4 ActionSetCasts::resolveUnion(PcodeOp* op, int4 slot, Funcdata& data, CastStrategy* castStrategy)
-
-{
+int4 ActionSetCasts::resolveUnion(PcodeOp* op, int4 slot, Funcdata& data, CastStrategy* castStrategy) {
     Varnode* vn = op->getIn(slot);
     if (vn->isAnnotation())
         return 0;
@@ -31132,9 +29747,7 @@ int4 ActionSetCasts::resolveUnion(PcodeOp* op, int4 slot, Funcdata& data, CastSt
 /// \param data is the function being analyzed
 /// \param castStrategy is used to determine if the cast is necessary
 /// \return 1 if a cast inserted, 0 otherwise
-int4 ActionSetCasts::castOutput(PcodeOp* op, Funcdata& data, CastStrategy* castStrategy)
-
-{
+int4 ActionSetCasts::castOutput(PcodeOp* op, Funcdata& data, CastStrategy* castStrategy) {
     Datatype *outct, *ct, *tokenct;
     Varnode *vn, *outvn;
     PcodeOp* newop;
@@ -31224,9 +29837,7 @@ int4 ActionSetCasts::castOutput(PcodeOp* op, Funcdata& data, CastStrategy* castS
 /// \param ct is the data-type produced by the PTRSUB
 /// \param data is containing Function
 /// \return the new PTRSUB op
-PcodeOp* ActionSetCasts::insertPtrsubZero(PcodeOp* op, int4 slot, Datatype* ct, Funcdata& data)
-
-{
+PcodeOp* ActionSetCasts::insertPtrsubZero(PcodeOp* op, int4 slot, Datatype* ct, Funcdata& data) {
     Varnode* vn = op->getIn(slot);
     PcodeOp* newop = data.newOp(2, op->getAddr());
     Varnode* vnout = data.newUniqueOut(vn->getSize(), newop);
@@ -31249,9 +29860,7 @@ PcodeOp* ActionSetCasts::insertPtrsubZero(PcodeOp* op, int4 slot, Datatype* ct, 
 /// \param data is the function being analyzed
 /// \param castStrategy is used to determine if a cast is necessary
 /// \return 1 if a change is made, 0 otherwise
-int4 ActionSetCasts::castInput(PcodeOp* op, int4 slot, Funcdata& data, CastStrategy* castStrategy)
-
-{
+int4 ActionSetCasts::castInput(PcodeOp* op, int4 slot, Funcdata& data, CastStrategy* castStrategy) {
     Datatype* ct;
     Varnode *vn, *vnout, *vnin;
     PcodeOp* newop;
@@ -31315,9 +29924,7 @@ int4 ActionSetCasts::castInput(PcodeOp* op, int4 slot, Funcdata& data, CastStrat
     return 1;
 }
 
-int4 ActionSetCasts::apply(Funcdata& data)
-
-{
+int4 ActionSetCasts::apply(Funcdata& data) {
     list<PcodeOp*>::const_iterator iter;
     PcodeOp* op;
 
@@ -31380,9 +29987,7 @@ int4 ActionSetCasts::apply(Funcdata& data)
 /// Name the Varnode which seems to be the putative switch variable for an
 /// unrecovered jump-table with a special name.
 /// \param data is the function being analyzed
-void ActionNameVars::lookForBadJumpTables(Funcdata& data)
-
-{
+void ActionNameVars::lookForBadJumpTables(Funcdata& data) {
     int4 numfunc = data.numCalls();
     ScopeLocal* localmap = data.getScopeLocal();
     for (int4 i = 0; i < numfunc; ++i) {
@@ -31420,9 +30025,7 @@ void ActionNameVars::lookForBadJumpTables(Funcdata& data)
 /// \param param is function prototype symbol
 /// \param vn is the Varnode associated with the parameter
 /// \param recmap is the recommendation map
-void ActionNameVars::makeRec(ProtoParameter* param, Varnode* vn, map<HighVariable*, OpRecommend>& recmap)
-
-{
+void ActionNameVars::makeRec(ProtoParameter* param, Varnode* vn, map<HighVariable*, OpRecommend>& recmap) {
     if (!param->isNameLocked())
         return;
     if (param->isNameUndefined())
@@ -31469,9 +30072,7 @@ void ActionNameVars::makeRec(ProtoParameter* param, Varnode* vn, map<HighVariabl
 /// select from among these names.
 /// \param data is the function being analyzed
 /// \param varlist is a list of Varnodes representing HighVariables that need names
-void ActionNameVars::lookForFuncParamNames(Funcdata& data, const vector<Varnode*>& varlist)
-
-{
+void ActionNameVars::lookForFuncParamNames(Funcdata& data, const vector<Varnode*>& varlist) {
     int4 numfunc = data.numCalls();
     if (numfunc == 0)
         return;
@@ -31526,9 +30127,7 @@ void ActionNameVars::lookForFuncParamNames(Funcdata& data, const vector<Varnode*
 /// \param vn is the given \e spacebase Varnode
 /// \param data is the function containing the Varnode
 /// \param namerec is used to store any recovered Symbol without a name
-void ActionNameVars::linkSpacebaseSymbol(Varnode* vn, Funcdata& data, vector<Varnode*>& namerec)
-
-{
+void ActionNameVars::linkSpacebaseSymbol(Varnode* vn, Funcdata& data, vector<Varnode*>& namerec) {
     if (!vn->isConstant() && !vn->isInput())
         return;
     list<PcodeOp*>::const_iterator iter;
@@ -31551,9 +30150,7 @@ void ActionNameVars::linkSpacebaseSymbol(Varnode* vn, Funcdata& data, vector<Var
 /// name resolution.
 /// \param data is the given function
 /// \param namerec is the container for collecting Symbols with a name
-void ActionNameVars::linkSymbols(Funcdata& data, vector<Varnode*>& namerec)
-
-{
+void ActionNameVars::linkSymbols(Funcdata& data, vector<Varnode*>& namerec) {
     const AddrSpaceManager* manage = data.getArch();
     VarnodeLocSet::const_iterator iter, enditer;
     AddrSpace* spc;
@@ -31603,9 +30200,7 @@ void ActionNameVars::linkSymbols(Funcdata& data, vector<Varnode*>& namerec)
     }
 }
 
-int4 ActionNameVars::apply(Funcdata& data)
-
-{
+int4 ActionNameVars::apply(Funcdata& data) {
     vector<Varnode*> namerec;
 
     linkSymbols(data, namerec);
@@ -31632,9 +30227,7 @@ int4 ActionNameVars::apply(Funcdata& data)
 /// \param vn is the given Varnode
 /// \param maxref is the maximum number of references to consider before forcing explicitness
 /// \return -1 or -2 if given Varnode should be marked explicit, the number of descendants otherwise
-int4 ActionMarkExplicit::baseExplicit(Varnode* vn, int4 maxref)
-
-{
+int4 ActionMarkExplicit::baseExplicit(Varnode* vn, int4 maxref) {
     list<PcodeOp*>::const_iterator iter;
 
     PcodeOp* def = vn->getDef();
@@ -31724,9 +30317,7 @@ int4 ActionMarkExplicit::baseExplicit(Varnode* vn, int4 maxref)
 /// as \e explicit.
 /// \param multlist is the list Varnodes with multiple descendants
 /// \return the number Varnodes that were marked as explicit
-int4 ActionMarkExplicit::multipleInteraction(vector<Varnode*>& multlist)
-
-{
+int4 ActionMarkExplicit::multipleInteraction(vector<Varnode*>& multlist) {
     vector<Varnode*> purgelist;
 
     for (int4 i = 0; i < multlist.size(); ++i) {
@@ -31768,9 +30359,7 @@ int4 ActionMarkExplicit::multipleInteraction(vector<Varnode*>& multlist)
 
 /// Record the Varnode just encountered and set-up the next (backward) edges to traverse.
 /// \param v is the Varnode just encountered
-ActionMarkExplicit::OpStackElement::OpStackElement(Varnode* v)
-
-{
+ActionMarkExplicit::OpStackElement::OpStackElement(Varnode* v) {
     vn = v;
     slot = 0;
     slotback = 0;
@@ -31796,9 +30385,7 @@ ActionMarkExplicit::OpStackElement::OpStackElement(Varnode* v)
 /// calculate the number of explicit terms in an expression.
 /// \param vn is the given Varnode
 /// \param max is the maximum number of terms to allow
-void ActionMarkExplicit::processMultiplier(Varnode* vn, int4 max)
-
-{
+void ActionMarkExplicit::processMultiplier(Varnode* vn, int4 max) {
     vector<OpStackElement> opstack;
     Varnode* vncur;
     int4 finalcount = 0;
@@ -31834,9 +30421,7 @@ void ActionMarkExplicit::processMultiplier(Varnode* vn, int4 max)
 /// set special printing flags on the Varnode.
 /// \param data is the function being analyzed
 /// \param vn is the given Varnode
-void ActionMarkExplicit::checkNewToConstructor(Funcdata& data, Varnode* vn)
-
-{
+void ActionMarkExplicit::checkNewToConstructor(Funcdata& data, Varnode* vn) {
     PcodeOp* op = vn->getDef();
     BlockBasic* bb = op->getParent();
     PcodeOp* firstuse = (PcodeOp*)0;
@@ -31873,9 +30458,7 @@ void ActionMarkExplicit::checkNewToConstructor(Funcdata& data, Varnode* vn)
     data.opMarkNonPrinting(op);        // Don't print the new operator as stand-alone operation
 }
 
-int4 ActionMarkExplicit::apply(Funcdata& data)
-
-{
+int4 ActionMarkExplicit::apply(Funcdata& data) {
     VarnodeDefSet::const_iterator viter, enditer;
     vector<Varnode*> multlist; // implied varnodes with >1 descendants
     int4 maxref;
@@ -31914,9 +30497,7 @@ int4 ActionMarkExplicit::apply(Funcdata& data)
 /// \param vn1 is the first Varnode
 /// \param vn2 is the second Varnode
 /// \return false if the additive relationship holds
-bool ActionMarkImplied::isPossibleAliasStep(Varnode* vn1, Varnode* vn2)
-
-{
+bool ActionMarkImplied::isPossibleAliasStep(Varnode* vn1, Varnode* vn2) {
     Varnode* var[2];
     var[0] = vn1;
     var[1] = vn2;
@@ -31941,9 +30522,7 @@ bool ActionMarkImplied::isPossibleAliasStep(Varnode* vn1, Varnode* vn2)
 /// \param vn2 is the second Varnode
 /// \param depth is the maximum level to recurse
 /// \return true if its possible the Varnodes hold the same value
-bool ActionMarkImplied::isPossibleAlias(Varnode* vn1, Varnode* vn2, int4 depth)
-
-{
+bool ActionMarkImplied::isPossibleAlias(Varnode* vn1, Varnode* vn2, int4 depth) {
     if (vn1 == vn2)
         return true; // Definite alias
     if ((!vn1->isWritten()) || (!vn2->isWritten())) {
@@ -32019,9 +30598,7 @@ bool ActionMarkImplied::isPossibleAlias(Varnode* vn1, Varnode* vn2, int4 depth)
 /// \param data is the function being analyzed
 /// \param vn is the given Varnode
 /// \return \b true if there is a Cover violation
-bool ActionMarkImplied::checkImpliedCover(Funcdata& data, Varnode* vn)
-
-{
+bool ActionMarkImplied::checkImpliedCover(Funcdata& data, Varnode* vn) {
     PcodeOp *op, *storeop, *callop;
     Varnode* defvn;
     int4 i;
@@ -32063,9 +30640,7 @@ bool ActionMarkImplied::checkImpliedCover(Funcdata& data, Varnode* vn)
     return true;
 }
 
-int4 ActionMarkImplied::apply(Funcdata& data)
-
-{
+int4 ActionMarkImplied::apply(Funcdata& data) {
     VarnodeLocSet::const_iterator viter;
     list<PcodeOp*>::const_iterator oiter;
     Varnode *vn, *vncur, *outvn;
@@ -32148,9 +30723,7 @@ int4 ActionDoNothing::apply(Funcdata& data)
 /// For each input to \b bl, check if all other out edges go to the same \e out block as \b bl.
 /// \param bl is the block being removed
 /// \return \b true if a redundancy would be created
-bool ActionLateDoNothing::removingCreatesRedundancy(FlowBlock* bl)
-
-{
+bool ActionLateDoNothing::removingCreatesRedundancy(FlowBlock* bl) {
     FlowBlock* outbl = bl->getOut(0);
     for (int4 i = 0; i < bl->sizeIn(); ++i) {
         FlowBlock* inbl = bl->getIn(i);
@@ -32168,9 +30741,7 @@ bool ActionLateDoNothing::removingCreatesRedundancy(FlowBlock* bl)
     return false;
 }
 
-int4 ActionLateDoNothing::apply(Funcdata& data)
-
-{
+int4 ActionLateDoNothing::apply(Funcdata& data) {
     const BlockGraph& graph(data.getBasicBlocks());
     vector<BlockBasic*> removeList;
 
@@ -32197,9 +30768,7 @@ int4 ActionLateDoNothing::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionRedundBranch::apply(Funcdata& data)
-
-{
+int4 ActionRedundBranch::apply(Funcdata& data) {
     // Remove redundant branches, i.e. a CPUI_CBRANCH that falls thru and branches to the same place
     int4 i, j;
     const BlockGraph& graph(data.getBasicBlocks());
@@ -32238,9 +30807,7 @@ int4 ActionRedundBranch::apply(Funcdata& data)
     return 0; // Indicate full rule was applied
 }
 
-int4 ActionDeterminedBranch::apply(Funcdata& data)
-
-{
+int4 ActionDeterminedBranch::apply(Funcdata& data) {
     int4 i;
     const BlockGraph& graph(data.getBasicBlocks());
     BlockBasic* bb;
@@ -32266,9 +30833,7 @@ int4 ActionDeterminedBranch::apply(Funcdata& data)
 /// \param val is the new consume value
 /// \param vn is the Varnode to push to
 /// \param worklist is the current work-list
-inline void ActionDeadCode::pushConsumed(uintb val, Varnode* vn, vector<Varnode*>& worklist)
-
-{
+inline void ActionDeadCode::pushConsumed(uintb val, Varnode* vn, vector<Varnode*>& worklist) {
     uintb newval = (val | vn->getConsume()) & calc_mask(vn->getSize());
     if ((newval == vn->getConsume()) && vn->isConsumeVacuous())
         return;
@@ -32287,9 +30852,7 @@ inline void ActionDeadCode::pushConsumed(uintb val, Varnode* vn, vector<Varnode*
 /// \e consumed value is propagated  backward to the inputs of the op
 /// that produced it.
 /// \param worklist is the current stack of dirty Varnodes
-void ActionDeadCode::propagateConsumed(vector<Varnode*>& worklist)
-
-{
+void ActionDeadCode::propagateConsumed(vector<Varnode*>& worklist) {
     Varnode* vn = worklist.back();
     worklist.pop_back();
     uintb outc = vn->getConsume();
@@ -32514,9 +31077,7 @@ void ActionDeadCode::propagateConsumed(vector<Varnode*>& worklist)
 /// \param vn is the Varnode
 /// \param data is the function being analyzed
 /// \return true if the Varnode was eliminated
-bool ActionDeadCode::neverConsumed(Varnode* vn, Funcdata& data)
-
-{
+bool ActionDeadCode::neverConsumed(Varnode* vn, Funcdata& data) {
     if (vn->getSize() > sizeof(uintb))
         return false; // Not enough precision to really tell
     list<PcodeOp*>::const_iterator iter;
@@ -32546,9 +31107,7 @@ bool ActionDeadCode::neverConsumed(Varnode* vn, Funcdata& data)
 /// If the prototype is locked, assume parameters are entirely consumed.
 /// \param fc is the call specification for the given sub-function
 /// \param worklist will hold input Varnodes that can propagate their consume property
-void ActionDeadCode::markConsumedParameters(FuncCallSpecs* fc, vector<Varnode*>& worklist)
-
-{
+void ActionDeadCode::markConsumedParameters(FuncCallSpecs* fc, vector<Varnode*>& worklist) {
     PcodeOp* callOp = fc->getOp();
     pushConsumed(~((uintb)0), callOp->getIn(0), worklist); // In all cases the first operand is fully consumed
     if (fc->isInputLocked() || fc->isInputActive()) {      // If the prototype is locked in, or in active recovery
@@ -32577,9 +31136,7 @@ void ActionDeadCode::markConsumedParameters(FuncCallSpecs* fc, vector<Varnode*>&
 /// If there are no CPUI_RETURN ops, return 0
 /// \param data is the given function
 /// \return the bit mask of what is consumed
-uintb ActionDeadCode::gatherConsumedReturn(Funcdata& data)
-
-{
+uintb ActionDeadCode::gatherConsumedReturn(Funcdata& data) {
     if (data.getFuncProto().isOutputLocked() || data.getActiveOutput() != (ParamActive*)0)
         return ~((uintb)0);
     list<PcodeOp*>::const_iterator iter, enditer;
@@ -32609,9 +31166,7 @@ uintb ActionDeadCode::gatherConsumedReturn(Funcdata& data)
 /// \param data is the function being analyzed
 /// \param worklist is the container of consumed Varnodes to further process
 /// \return \b true if there was at least one LOAD added to the worklist
-bool ActionDeadCode::lastChanceLoad(Funcdata& data, vector<Varnode*>& worklist)
-
-{
+bool ActionDeadCode::lastChanceLoad(Funcdata& data, vector<Varnode*>& worklist) {
     if (data.getHeritagePass() > 1)
         return false;
     if (data.isJumptableRecoveryOn())
@@ -32636,9 +31191,7 @@ bool ActionDeadCode::lastChanceLoad(Funcdata& data, vector<Varnode*>& worklist)
     return res;
 }
 
-int4 ActionDeadCode::apply(Funcdata& data)
-
-{
+int4 ActionDeadCode::apply(Funcdata& data) {
     int4 i;
     list<PcodeOp*>::const_iterator iter;
     PcodeOp* op;
@@ -32780,9 +31333,7 @@ int4 ActionDeadCode::apply(Funcdata& data)
 /// \brief Clear all marks on the given list of PcodeOps
 ///
 /// \param opList is the given list
-void ActionConditionalConst::clearMarks(const vector<PcodeOp*>& opList)
-
-{
+void ActionConditionalConst::clearMarks(const vector<PcodeOp*>& opList) {
     for (int4 i = 0; i < opList.size(); ++i)
         opList[i]->clearMark();
 }
@@ -32795,9 +31346,7 @@ void ActionConditionalConst::clearMarks(const vector<PcodeOp*>& opList)
 /// \param phiNodeEdges is the list of edges to excise
 /// \param reachable will hold the list ops that have been reached
 void ActionConditionalConst::collectReachable(Varnode* vn, vector<PcodeOpNode>& phiNodeEdges,
-                                              vector<PcodeOp*>& reachable)
-
-{
+                                              vector<PcodeOp*>& reachable) {
     sort(phiNodeEdges.begin(), phiNodeEdges.end());
     int4 count = 0;
     if (vn->isWritten()) {
@@ -32845,9 +31394,7 @@ void ActionConditionalConst::collectReachable(Varnode* vn, vector<PcodeOpNode>& 
 /// MULTIEQUAL, INDIRECT, and COPY ops.  If it hits the alternate flow, return \b true.
 /// \param op is the given PcodeOp
 /// \return \b true is there is an alternate path
-bool ActionConditionalConst::flowToAlternatePath(PcodeOp* op)
-
-{
+bool ActionConditionalConst::flowToAlternatePath(PcodeOp* op) {
     if (op->isMark())
         return true;
     vector<Varnode*> markSet;
@@ -32892,9 +31439,7 @@ bool ActionConditionalConst::flowToAlternatePath(PcodeOp* op)
 /// \param i is the index of the specific edge to test
 /// \param result is the array of marks to be returned
 /// \return \b true if the selected edge flows together with any other edge
-bool ActionConditionalConst::flowTogether(const vector<PcodeOpNode>& edges, int4 i, vector<int4>& result)
-
-{
+bool ActionConditionalConst::flowTogether(const vector<PcodeOpNode>& edges, int4 i, vector<int4>& result) {
     vector<PcodeOp*> reachable;
     vector<PcodeOpNode> excise; // No edge excised
     collectReachable(edges[i].op->getOut(), excise, reachable);
@@ -32921,9 +31466,7 @@ bool ActionConditionalConst::flowTogether(const vector<PcodeOpNode>& edges, int4
 /// \param constVn is the constant to be assigned
 /// \param data is the function containing the block
 /// \return the new output Varnode of the COPY
-Varnode* ActionConditionalConst::placeCopy(PcodeOp* op, BlockBasic* bl, Varnode* constVn, Funcdata& data)
-
-{
+Varnode* ActionConditionalConst::placeCopy(PcodeOp* op, BlockBasic* bl, Varnode* constVn, Funcdata& data) {
     PcodeOp* lastOp = bl->lastOp();
     list<PcodeOp*>::iterator iter;
     Address addr;
@@ -32980,9 +31523,7 @@ void ActionConditionalConst::placeMultipleConstants(vector<PcodeOpNode>& phiNode
 /// If successful, create a ConstPoint to search for reads of this new constant.
 /// \param points is the set of points with the current point at the front
 /// \param op is p-code op to push the constant through
-void ActionConditionalConst::pushConstant(list<ConstPoint>& points, PcodeOp* op)
-
-{
+void ActionConditionalConst::pushConstant(list<ConstPoint>& points, PcodeOp* op) {
     if ((op->getEvalType() & PcodeOp::special) != 0)
         return;
     if (op->getOpcode()->isFloatingPointOp())
@@ -33023,9 +31564,7 @@ void ActionConditionalConst::pushConstant(list<ConstPoint>& points, PcodeOp* op)
 /// \param phiNodeEdges is the set of edges the Varnode is known to be constant on
 /// \param data is the function containing this data-flow
 void ActionConditionalConst::handlePhiNodes(Varnode* varVn, Varnode* constVn, vector<PcodeOpNode>& phiNodeEdges,
-                                            Funcdata& data)
-
-{
+                                            Funcdata& data) {
     vector<PcodeOp*> alternateFlow;
     vector<int4> results(phiNodeEdges.size(), 0);
     collectReachable(varVn, phiNodeEdges, alternateFlow);
@@ -33076,9 +31615,7 @@ void ActionConditionalConst::handlePhiNodes(Varnode* varVn, Varnode* constVn, ve
 /// \param slot is the input index of \b vn
 /// \param depth is the maximum depth to backtrack
 /// \return \b true if an alternate path to the Varnode is found
-bool ActionConditionalConst::testAlternatePath(Varnode* vn, PcodeOp* op, int4 slot, int4 depth)
-
-{
+bool ActionConditionalConst::testAlternatePath(Varnode* vn, PcodeOp* op, int4 slot, int4 depth) {
     for (int4 i = 0; i < op->numInput(); ++i) {
         if (i == slot)
             continue;
@@ -33112,9 +31649,7 @@ bool ActionConditionalConst::testAlternatePath(Varnode* vn, PcodeOp* op, int4 sl
 /// \param points is the list of ConstPoints
 /// \param useMultiequal is \b true if conditional constants can be applied to MULTIEQUAL ops
 /// \param data is the function being analyzed
-void ActionConditionalConst::propagateConstant(list<ConstPoint>& points, bool useMultiequal, Funcdata& data)
-
-{
+void ActionConditionalConst::propagateConstant(list<ConstPoint>& points, bool useMultiequal, Funcdata& data) {
     vector<PcodeOpNode> phiNodeEdges;
     while (!points.empty()) {
         ConstPoint& point(points.front());
@@ -33248,9 +31783,7 @@ void ActionConditionalConst::findConstCompare(list<ConstPoint>& points, Varnode*
     points.emplace_back(varVn, constVn, bl->getOut(constEdge), bl->getOutRevIndex(constEdge), blockDom[constEdge]);
 }
 
-int4 ActionConditionalConst::apply(Funcdata& data)
-
-{
+int4 ActionConditionalConst::apply(Funcdata& data) {
     bool useMultiequal = true;
     AddrSpace* stackSpace = data.getArch()->getStackSpace();
     if (stackSpace != (AddrSpace*)0) {
@@ -33283,9 +31816,7 @@ int4 ActionConditionalConst::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionSwitchNorm::apply(Funcdata& data)
-
-{
+int4 ActionSwitchNorm::apply(Funcdata& data) {
     for (int4 i = 0; i < data.numJumpTables(); ++i) {
         JumpTable* jt = data.getJumpTable(i);
         if (!jt->isLabelled()) {
@@ -33302,9 +31833,7 @@ int4 ActionSwitchNorm::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionNormalizeSetup::apply(Funcdata& data)
-
-{
+int4 ActionNormalizeSetup::apply(Funcdata& data) {
     FuncProto& fp(data.getFuncProto());
     fp.clearInput();
     fp.setModelLock(false); // This will cause the model to get reevaluated
@@ -33325,9 +31854,7 @@ int4 ActionNormalizeSetup::apply(Funcdata& data)
 /// \param invn is the given (small) input Varnode
 /// \param param is the matching symbol info for the Varnode
 /// \param topbl is the entry block for the function
-void ActionPrototypeTypes::extendInput(Funcdata& data, Varnode* invn, ProtoParameter* param, BlockBasic* topbl)
-
-{
+void ActionPrototypeTypes::extendInput(Funcdata& data, Varnode* invn, ProtoParameter* param, BlockBasic* topbl) {
     VarnodeData vdata;
     OpCode res = data.getFuncProto().assumedInputExtension(invn->getAddr(), invn->getSize(), vdata);
     if (res == CPUI_COPY)
@@ -33345,9 +31872,7 @@ void ActionPrototypeTypes::extendInput(Funcdata& data, Varnode* invn, ProtoParam
     data.opInsertBegin(op, topbl);
 }
 
-int4 ActionPrototypeTypes::apply(Funcdata& data)
-
-{
+int4 ActionPrototypeTypes::apply(Funcdata& data) {
     list<PcodeOp*>::const_iterator iter, iterend;
 
     // Set the evaluation prototype if we are not already locked
@@ -33448,9 +31973,7 @@ int4 ActionPrototypeTypes::apply(Funcdata& data)
 /// Sort by address, then by data-type size, then by data-type ordering.
 /// \param op2 is the reference to compare with
 /// \return \b true if \b this should be ordered before \b op2
-bool ActionInputPrototype::InputRef::operator<(const InputRef& op2) const
-
-{
+bool ActionInputPrototype::InputRef::operator<(const InputRef& op2) const {
     if (addr != op2.addr)
         return (addr < op2.addr);
     if (dataType == op2.dataType)
@@ -33462,9 +31985,7 @@ bool ActionInputPrototype::InputRef::operator<(const InputRef& op2) const
 
 /// Remove the later reference of any pairs that overlap.
 /// \param refs is the list of references
-void ActionInputPrototype::InputRef::dedup(list<InputRef>& refs)
-
-{
+void ActionInputPrototype::InputRef::dedup(list<InputRef>& refs) {
     list<InputRef>::const_iterator iter = refs.begin();
     if (iter == refs.end())
         return;
@@ -33489,9 +32010,7 @@ void ActionInputPrototype::InputRef::dedup(list<InputRef>& refs)
 /// store the address and data-type associated with the reference.  Sort and deup the references.
 /// \param refs will hold any collected parameter references
 /// \param data is the function
-void ActionInputPrototype::gatherParamSpacebaseRefs(list<InputRef>& refs, Funcdata& data)
-
-{
+void ActionInputPrototype::gatherParamSpacebaseRefs(list<InputRef>& refs, Funcdata& data) {
     AddrSpace* spcid = data.getScopeLocal()->getSpaceId();
     Varnode* spcvn = data.findSpacebaseInput(spcid);
     if (spcvn == (Varnode*)0)
@@ -33556,9 +32075,7 @@ void ActionInputPrototype::gatherParamSpacebaseRefs(list<InputRef>& refs, Funcda
 /// \param typeList accumulates a data-type per parameter trial
 /// \param data is the function
 void ActionInputPrototype::markActiveInputRefs(ParamActive& active, list<InputRef>& refs, vector<Datatype*>& typeList,
-                                               Funcdata& data)
-
-{
+                                               Funcdata& data) {
     for (list<InputRef>::const_iterator iter = refs.begin(); iter != refs.end(); ++iter) {
         if (data.hasInputIntersection((*iter).dataType->getSize(), (*iter).addr))
             continue;
@@ -33576,9 +32093,7 @@ void ActionInputPrototype::markActiveInputRefs(ParamActive& active, list<InputRe
 ///
 /// \param refs is the list of references
 /// \param data is the function
-void ActionInputPrototype::addRefOnlySymbols(list<InputRef>& refs, Funcdata& data)
-
-{
+void ActionInputPrototype::addRefOnlySymbols(list<InputRef>& refs, Funcdata& data) {
     for (list<InputRef>::const_iterator iter = refs.begin(); iter != refs.end(); ++iter) {
         if (data.getScopeLocal()->findOverlap((*iter).addr, (*iter).dataType->getSize()))
             continue;
@@ -33586,9 +32101,7 @@ void ActionInputPrototype::addRefOnlySymbols(list<InputRef>& refs, Funcdata& dat
     }
 }
 
-int4 ActionInputPrototype::apply(Funcdata& data)
-
-{
+int4 ActionInputPrototype::apply(Funcdata& data) {
     vector<Datatype*> typeList;
     ParamActive active(false);
     Varnode* vn;
@@ -33658,9 +32171,7 @@ int4 ActionInputPrototype::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionOutputPrototype::apply(Funcdata& data)
-
-{
+int4 ActionOutputPrototype::apply(Funcdata& data) {
     ProtoParameter* outparam = data.getFuncProto().getOutput();
     if ((!outparam->isTypeLocked()) || outparam->isSizeTypeLocked()) {
         PcodeOp* op = data.getFirstReturnOp();
@@ -33677,9 +32188,7 @@ int4 ActionOutputPrototype::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionUnjustifiedParams::apply(Funcdata& data)
-
-{
+int4 ActionUnjustifiedParams::apply(Funcdata& data) {
     VarnodeDefSet::const_iterator iter, enditer;
     FuncProto& proto(data.getFuncProto());
 
@@ -33728,9 +32237,7 @@ int4 ActionUnjustifiedParams::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionHideShadow::apply(Funcdata& data)
-
-{
+int4 ActionHideShadow::apply(Funcdata& data) {
     VarnodeDefSet::const_iterator iter, enditer;
     HighVariable* high;
 
@@ -33750,9 +32257,7 @@ int4 ActionHideShadow::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionDynamicMapping::apply(Funcdata& data)
-
-{
+int4 ActionDynamicMapping::apply(Funcdata& data) {
     ScopeLocal* localmap = data.getScopeLocal();
     list<DynamicEntry*>::iterator iter, enditer;
     iter = localmap->beginDynamic();
@@ -33767,9 +32272,7 @@ int4 ActionDynamicMapping::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionDynamicSymbols::apply(Funcdata& data)
-
-{
+int4 ActionDynamicSymbols::apply(Funcdata& data) {
     ScopeLocal* localmap = data.getScopeLocal();
     list<DynamicEntry*>::iterator iter, enditer;
     iter = localmap->beginDynamic();
@@ -33784,9 +32287,7 @@ int4 ActionDynamicSymbols::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionPrototypeWarnings::apply(Funcdata& data)
-
-{
+int4 ActionPrototypeWarnings::apply(Funcdata& data) {
     vector<string> overridemessages;
     data.getOverride().generateOverrideMessages(overridemessages, data.getArch());
     for (int4 i = 0; i < overridemessages.size(); ++i)
@@ -33836,9 +32337,7 @@ int4 ActionPrototypeWarnings::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionInternalStorage::apply(Funcdata& data)
-
-{
+int4 ActionInternalStorage::apply(Funcdata& data) {
     FuncProto& proto(data.getFuncProto());
     vector<VarnodeData>::const_iterator iter = proto.internalBegin();
     vector<VarnodeData>::const_iterator enditer = proto.internalEnd();
@@ -33879,9 +32378,7 @@ int4 ActionInternalStorage::apply(Funcdata& data)
 /// \param slot is the slot from which the data-type propagated
 /// \param ptralias if not NULL holds the pointer that aliased the target Varnode
 void ActionInferTypes::propagationDebug(Architecture* glb, Varnode* vn, const Datatype* newtype, PcodeOp* op, int4 slot,
-                                        Varnode* ptralias)
-
-{
+                                        Varnode* ptralias) {
     if (!TypeFactory::propagatedbg_on)
         return;
     ostringstream s;
@@ -33906,9 +32403,7 @@ void ActionInferTypes::propagationDebug(Architecture* glb, Varnode* vn, const Da
 /// Collect \e local data-type information on each Varnode inferred
 /// from the PcodeOps that read and write to it.
 /// \param data is the function being analyzed
-void ActionInferTypes::buildLocaltypes(Funcdata& data)
-
-{
+void ActionInferTypes::buildLocaltypes(Funcdata& data) {
     Datatype* ct;
     Varnode* vn;
     VarnodeLocSet::const_iterator iter;
@@ -33944,9 +32439,7 @@ void ActionInferTypes::buildLocaltypes(Funcdata& data)
 /// field, taking into account previous locks.
 /// \param data is the function being analyzed
 /// \return \b true if any Varnode's data-type changed from the last round of propagation
-bool ActionInferTypes::writeBack(Funcdata& data)
-
-{
+bool ActionInferTypes::writeBack(Funcdata& data) {
     bool change = false;
     Datatype* ct;
     Varnode* vn;
@@ -33977,9 +32470,7 @@ bool ActionInferTypes::writeBack(Funcdata& data)
 /// \param inslot indicates the edge's input Varnode
 /// \param outslot indicates the edge's output Varnode
 /// \return \b true if the data-type propagates
-bool ActionInferTypes::propagateTypeEdge(TypeFactory* typegrp, PcodeOp* op, int4 inslot, int4 outslot)
-
-{
+bool ActionInferTypes::propagateTypeEdge(TypeFactory* typegrp, PcodeOp* op, int4 inslot, int4 outslot) {
     Varnode *invn, *outvn;
 
     if (inslot == outslot)
@@ -34024,9 +32515,7 @@ bool ActionInferTypes::propagateTypeEdge(TypeFactory* typegrp, PcodeOp* op, int4
 }
 
 /// \param v is the root Varnode to iterate over
-PropagationState::PropagationState(Varnode* v)
-
-{
+PropagationState::PropagationState(Varnode* v) {
     vn = v;
     iter = vn->beginDescend();
     if (iter != vn->endDescend()) {
@@ -34047,9 +32536,7 @@ PropagationState::PropagationState(Varnode* v)
 /// PcodeOps of the root Varnode, then the defining PcodeOp.
 /// At the low level, this iterates from the output Varnode
 /// of the current PcodeOp then through all the input Varnodes
-void PropagationState::step(void)
-
-{
+void PropagationState::step(void) {
     slot += 1;
     if (slot < op->numInput())
         return;
@@ -34080,9 +32567,7 @@ void PropagationState::step(void)
 /// data-type on a Varnode, under the data-type ordering.
 /// \param typegrp is the TypeFactory for constructing transformed data-types
 /// \param vn is the Varnode holding the root data-type to push
-void ActionInferTypes::propagateOneType(TypeFactory* typegrp, Varnode* vn)
-
-{
+void ActionInferTypes::propagateOneType(TypeFactory* typegrp, Varnode* vn) {
     PropagationState* ptr;
     vector<PropagationState> state;
 
@@ -34114,9 +32599,7 @@ void ActionInferTypes::propagateOneType(TypeFactory* typegrp, Varnode* vn)
 /// \param data is the function being analyzed
 /// \param vn is the given Varnode
 /// \param addr is the aliased address
-void ActionInferTypes::propagateRef(Funcdata& data, Varnode* vn, const Address& addr)
-
-{
+void ActionInferTypes::propagateRef(Funcdata& data, Varnode* vn, const Address& addr) {
     Datatype* ct = vn->getTempType();
     if (ct->getMetatype() != TYPE_PTR)
         return;
@@ -34180,9 +32663,7 @@ void ActionInferTypes::propagateRef(Funcdata& data, Varnode* vn, const Address& 
 /// to other Varnodes in the address space at that offset.
 /// \param data is the function being analyzed
 /// \param spcvn is the spacebase register
-void ActionInferTypes::propagateSpacebaseRef(Funcdata& data, Varnode* spcvn)
-
-{
+void ActionInferTypes::propagateSpacebaseRef(Funcdata& data, Varnode* spcvn) {
     Datatype* spctype = spcvn->getType(); // This is an absolute property of the varnode, so not temptype
     if (spctype->getMetatype() != TYPE_PTR)
         return;
@@ -34228,9 +32709,7 @@ void ActionInferTypes::propagateSpacebaseRef(Funcdata& data, Varnode* spcvn)
 /// dead and is not a special halt.
 /// \param data is the function
 /// \return the representative CPUI_RETURN op or NULL
-PcodeOp* ActionInferTypes::canonicalReturnOp(Funcdata& data)
-
-{
+PcodeOp* ActionInferTypes::canonicalReturnOp(Funcdata& data) {
     PcodeOp* res = (PcodeOp*)0;
     Datatype* bestdt = (Datatype*)0;
     list<PcodeOp*>::const_iterator iter, iterend;
@@ -34260,9 +32739,7 @@ PcodeOp* ActionInferTypes::canonicalReturnOp(Funcdata& data)
 ///
 /// Since a function is intended to return a single data-type, data-types effectively
 /// propagate between the input Varnodes to CPUI_RETURN ops, if there are more than one.
-void ActionInferTypes::propagateAcrossReturns(Funcdata& data)
-
-{
+void ActionInferTypes::propagateAcrossReturns(Funcdata& data) {
     if (data.getFuncProto().isOutputLocked())
         return;
     PcodeOp* op = canonicalReturnOp(data);
@@ -34300,9 +32777,7 @@ void ActionInferTypes::propagateAcrossReturns(Funcdata& data)
     }
 }
 
-int4 ActionInferTypes::apply(Funcdata& data)
-
-{
+int4 ActionInferTypes::apply(Funcdata& data) {
     // Make sure spacebase is accurate or bases could get typed and then ptrarithed
     if (!data.hasTypeRecoveryStarted())
         return 0;
@@ -34349,9 +32824,7 @@ int4 ActionInferTypes::apply(Funcdata& data)
 
 /// Construct the \b universal Action that contains all possible components
 /// \param conf is the Architecture that will use the Action
-void ActionDatabase::universalAction(Architecture* conf)
-
-{
+void ActionDatabase::universalAction(Architecture* conf) {
     vector<Rule*>::iterator iter;
     ActionGroup* act;
     ActionGroup* actmainloop;
@@ -34663,9 +33136,7 @@ void ActionDatabase::universalAction(Architecture* conf)
 /// \brief Calculate boolean array of all address spaces that have had a heritage pass run.
 ///
 /// Used to test if all the links out of the iblock have been calculated.
-void ConditionalExecution::buildHeritageArray(void)
-
-{
+void ConditionalExecution::buildHeritageArray(void) {
     heritageyes.clear();
     Architecture* glb = fd->getArch();
     heritageyes.resize(glb->numSpaces(), false);
@@ -34685,9 +33156,7 @@ void ConditionalExecution::buildHeritageArray(void)
 ///
 /// The block must have 2 \b in edges and 2 \b out edges and a final CBRANCH op.
 /// \return \b true if \b iblock matches basic requirements
-bool ConditionalExecution::testIBlock(void)
-
-{
+bool ConditionalExecution::testIBlock(void) {
     if (iblock->sizeIn() != 2)
         return false;
     if (iblock->sizeOut() != 2)
@@ -34701,9 +33170,7 @@ bool ConditionalExecution::testIBlock(void)
 }
 
 /// \return \b true if configuration between \b initblock and \b iblock is correct
-bool ConditionalExecution::findInitPre(void)
-
-{
+bool ConditionalExecution::findInitPre(void) {
     FlowBlock* tmp = iblock->getIn(prea_inslot);
     FlowBlock* last = iblock;
     while ((tmp->sizeOut() == 1) && (tmp->sizeIn() == 1)) {
@@ -34729,9 +33196,7 @@ bool ConditionalExecution::findInitPre(void)
 /// The conditions must always have the same value or always have
 /// complementary values.
 /// \return \b true if the conditions are correlated
-bool ConditionalExecution::verifySameCondition(void)
-
-{
+bool ConditionalExecution::verifySameCondition(void) {
     PcodeOp* init_cbranch = initblock->lastOp();
     if (init_cbranch == (PcodeOp*)0)
         return false;
@@ -34752,9 +33217,7 @@ bool ConditionalExecution::verifySameCondition(void)
 /// \param vn is the given Varnode
 /// \param op is the given PcodeOp reading the Varnode
 /// \return \b false if it is not possible to move the defining op (because of the given op)
-bool ConditionalExecution::testMultiRead(Varnode* vn, PcodeOp* op)
-
-{
+bool ConditionalExecution::testMultiRead(Varnode* vn, PcodeOp* op) {
     if (op->getParent() == iblock) {
         if (op->code() == CPUI_COPY || op->code() == CPUI_SUBPIECE) // The copy-like tested separately
             return true; // If the COPY's output reads can be altered, then -vn- can be altered
@@ -34772,9 +33235,7 @@ bool ConditionalExecution::testMultiRead(Varnode* vn, PcodeOp* op)
 /// \param vn is the given Varnode
 /// \param op is the given PcodeOp reading the Varnode
 /// \return \b false if it is not possible to move the defining op (because of the given op)
-bool ConditionalExecution::testOpRead(Varnode* vn, PcodeOp* op)
-
-{
+bool ConditionalExecution::testOpRead(Varnode* vn, PcodeOp* op) {
     if (op->getParent() == iblock)
         return true;
     PcodeOp* writeOp = vn->getDef();
@@ -34798,9 +33259,7 @@ bool ConditionalExecution::testOpRead(Varnode* vn, PcodeOp* op)
 
 /// \param inbranch is the iblock incoming branch to pullback through
 /// \return the output of the previous pullback op, or null
-Varnode* ConditionalExecution::findPullback(int4 inbranch)
-
-{
+Varnode* ConditionalExecution::findPullback(int4 inbranch) {
     while (pullback.size() <= inbranch)
         pullback.push_back((Varnode*)0);
     return pullback[inbranch];
@@ -34812,9 +33271,7 @@ Varnode* ConditionalExecution::findPullback(int4 inbranch)
 /// \param op is the PcodeOp in the iblock being replaced
 /// \param inbranch is the direction to pullback from
 /// \return the output Varnode of the new op
-Varnode* ConditionalExecution::pullbackOp(PcodeOp* op, int4 inbranch)
-
-{
+Varnode* ConditionalExecution::pullbackOp(PcodeOp* op, int4 inbranch) {
     Varnode* invn = findPullback(inbranch); // Look for pullback constructed for a previous read
     if (invn != (Varnode*)0)
         return invn;
@@ -34848,9 +33305,7 @@ Varnode* ConditionalExecution::pullbackOp(PcodeOp* op, int4 inbranch)
 /// \param op is the PcodeOp whose output will get held
 /// \param bl is the block that will contain the new MULTIEQUAL
 /// \return the output Varnode of the new MULTIEQUAL
-Varnode* ConditionalExecution::getNewMulti(PcodeOp* op, BlockBasic* bl)
-
-{
+Varnode* ConditionalExecution::getNewMulti(PcodeOp* op, BlockBasic* bl) {
     PcodeOp* newop = fd->newOp(bl->sizeIn(), bl->getStart());
     Varnode* outvn = op->getOut();
     Varnode* newoutvn;
@@ -34874,9 +33329,7 @@ Varnode* ConditionalExecution::getNewMulti(PcodeOp* op, BlockBasic* bl)
 /// \param op is the given op in the \b iblock
 /// \param bl is the basic block of the read
 /// \return the replacement Varnode
-Varnode* ConditionalExecution::resolveRead(PcodeOp* op, BlockBasic* bl)
-
-{
+Varnode* ConditionalExecution::resolveRead(PcodeOp* op, BlockBasic* bl) {
     Varnode* res;
     if (bl->sizeIn() == 1) {
         // Since dominator is iblock, In(0) must be iblock
@@ -34891,9 +33344,7 @@ Varnode* ConditionalExecution::resolveRead(PcodeOp* op, BlockBasic* bl)
 /// \param op is the \b iblock op whose output is being read
 /// \param inbranch is the known direction of the reading op
 /// \return the replacement Varnode to use for the read
-Varnode* ConditionalExecution::resolveIblockRead(PcodeOp* op, int4 inbranch)
-
-{
+Varnode* ConditionalExecution::resolveIblockRead(PcodeOp* op, int4 inbranch) {
     if (op->code() == CPUI_COPY) {
         Varnode* vn = op->getIn(0);
         if (!vn->isWritten())
@@ -34919,9 +33370,7 @@ Varnode* ConditionalExecution::resolveIblockRead(PcodeOp* op, int4 inbranch)
 /// \param readop is the PcodeOp reading the output Varnode
 /// \param slot is the input slot being read
 /// \return the Varnode to use as a replacement
-Varnode* ConditionalExecution::getMultiequalRead(PcodeOp* op, PcodeOp* readop, int4 slot)
-
-{
+Varnode* ConditionalExecution::getMultiequalRead(PcodeOp* op, PcodeOp* readop, int4 slot) {
     BlockBasic* bl = readop->getParent();
     BlockBasic* inbl = (BlockBasic*)bl->getIn(slot);
     if (inbl != iblock)
@@ -34940,9 +33389,7 @@ Varnode* ConditionalExecution::getMultiequalRead(PcodeOp* op, PcodeOp* readop, i
 /// \param op is the given PcodeOp whose output we must replace
 /// \param bl is the given basic block (containing a read of the Varnode)
 /// \return the replacement Varnode
-Varnode* ConditionalExecution::getReplacementRead(PcodeOp* op, BlockBasic* bl)
-
-{
+Varnode* ConditionalExecution::getReplacementRead(PcodeOp* op, BlockBasic* bl) {
     map<int4, Varnode*>::const_iterator iter;
     iter = replacement.find(bl->getIndex());
     if (iter != replacement.end())
@@ -34969,9 +33416,7 @@ Varnode* ConditionalExecution::getReplacementRead(PcodeOp* op, BlockBasic* bl)
 /// The data-flow for the given op is reproduced in the new control-flow configuration.
 /// After completion of this method, the op can be removed.
 /// \param op is the given PcodeOp
-void ConditionalExecution::doReplacement(PcodeOp* op)
-
-{
+void ConditionalExecution::doReplacement(PcodeOp* op) {
     replacement.clear();
     pullback.clear();
     Varnode* vn = op->getOut();
@@ -35008,9 +33453,7 @@ void ConditionalExecution::doReplacement(PcodeOp* op)
 
 /// \param op is the PcodeOp within \b iblock to test
 /// \return \b true if it is removable
-bool ConditionalExecution::testRemovability(PcodeOp* op)
-
-{
+bool ConditionalExecution::testRemovability(PcodeOp* op) {
     list<PcodeOp*>::const_iterator iter;
     PcodeOp* readop;
     Varnode* vn;
@@ -35052,9 +33495,7 @@ bool ConditionalExecution::testRemovability(PcodeOp* op)
 /// The \b iblock has been fixed. Test all control-flow conditions, and test removability
 /// of all ops in the \b iblock.
 /// \return \b true if the configuration can be modified
-bool ConditionalExecution::verify(void)
-
-{
+bool ConditionalExecution::verify(void) {
     prea_inslot = 0;
     posta_outslot = 0;
 
@@ -35085,9 +33526,7 @@ bool ConditionalExecution::verify(void)
 
 /// Set up for testing ConditionalExecution on multiple iblocks
 /// \param f is the function to do testing on
-ConditionalExecution::ConditionalExecution(Funcdata* f)
-
-{
+ConditionalExecution::ConditionalExecution(Funcdata* f) {
     fd = f;
     buildHeritageArray(); // Cache an array depending on the particular heritage pass
 }
@@ -35101,9 +33540,7 @@ ConditionalExecution::ConditionalExecution(Funcdata* f)
 /// posta_block from being an \b iblock.
 /// \param ib is the trial \b iblock
 /// \return \b true if (some) configuration is recognized and can be modified
-bool ConditionalExecution::trial(BlockBasic* ib)
-
-{
+bool ConditionalExecution::trial(BlockBasic* ib) {
     iblock = ib;
     if (!verify())
         return false;
@@ -35111,9 +33548,7 @@ bool ConditionalExecution::trial(BlockBasic* ib)
 }
 
 /// We assume the last call to verify() returned \b true
-void ConditionalExecution::execute(void)
-
-{
+void ConditionalExecution::execute(void) {
     list<PcodeOp*>::iterator iter;
     PcodeOp* op;
     bool notdone;
@@ -35132,9 +33567,7 @@ void ConditionalExecution::execute(void)
     fd->removeFromFlowSplit(iblock, (posta_outslot != camethruposta_slot));
 }
 
-int4 ActionConditionalExe::apply(Funcdata& data)
-
-{
+int4 ActionConditionalExe::apply(Funcdata& data) {
     bool changethisround;
     int4 numhits = 0;
     int4 i;
@@ -35163,9 +33596,7 @@ int4 ActionConditionalExe::apply(Funcdata& data)
 ///
 /// \param vn is the given Varnode
 /// \return \b true if the expression producing \b vn matches the form
-bool RuleOrPredicate::MultiPredicate::discoverZeroSlot(Varnode* vn)
-
-{
+bool RuleOrPredicate::MultiPredicate::discoverZeroSlot(Varnode* vn) {
     if (!vn->isWritten())
         return false;
     op = vn->getDef();
@@ -35201,9 +33632,7 @@ bool RuleOrPredicate::MultiPredicate::discoverZeroSlot(Varnode* vn)
 /// controlling the CBRANCH is also controlling whether zero flows into
 /// the MULTIEQUAL output Varnode.
 /// \return \b true if a single controlling CBRANCH is found
-bool RuleOrPredicate::MultiPredicate::discoverCbranch(void)
-
-{
+bool RuleOrPredicate::MultiPredicate::discoverCbranch(void) {
     const FlowBlock* baseBlock = op->getParent();
     zeroBlock = baseBlock->getIn(zeroSlot);
     const FlowBlock* otherBlock = baseBlock->getIn(1 - zeroSlot);
@@ -35238,9 +33667,7 @@ bool RuleOrPredicate::MultiPredicate::discoverCbranch(void)
 /// \brief Does the \b condBlock \b true outgoing edge flow to the block that sets zero
 ///
 /// The \b zeroPathIsTrue variable is set based on the current configuration
-void RuleOrPredicate::MultiPredicate::discoverPathIsTrue(void)
-
-{
+void RuleOrPredicate::MultiPredicate::discoverPathIsTrue(void) {
     if (condBlock->getTrueOut() == zeroBlock)
         zeroPathIsTrue = true;
     else if (condBlock->getFalseOut() == zeroBlock)
@@ -35256,9 +33683,7 @@ void RuleOrPredicate::MultiPredicate::discoverPathIsTrue(void)
 /// causes execution to flow to where the output of MULTIEQUAL is set to zero.
 /// \param vn is the given Varnode
 /// \return \b true if the boolean expression has a matching form
-bool RuleOrPredicate::MultiPredicate::discoverConditionalZero(Varnode* vn)
-
-{
+bool RuleOrPredicate::MultiPredicate::discoverConditionalZero(Varnode* vn) {
     Varnode* boolvn = cbranch->getIn(1);
     if (!boolvn->isWritten())
         return false;
@@ -35286,9 +33711,7 @@ bool RuleOrPredicate::MultiPredicate::discoverConditionalZero(Varnode* vn)
     return true;
 }
 
-void RuleOrPredicate::getOpList(vector<uint4>& oplist) const
-
-{
+void RuleOrPredicate::getOpList(vector<uint4>& oplist) const {
     oplist.push_back(CPUI_INT_OR);
     oplist.push_back(CPUI_INT_XOR);
 }
@@ -35307,9 +33730,7 @@ void RuleOrPredicate::getOpList(vector<uint4>& oplist) const
 /// \param op is the INT_OR p-code op
 /// \param data is the function being analyzed
 /// \return 1 if the form was matched and simplified, 0 otherwise
-int4 RuleOrPredicate::checkSingle(Varnode* vn, MultiPredicate& branch, PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleOrPredicate::checkSingle(Varnode* vn, MultiPredicate& branch, PcodeOp* op, Funcdata& data) {
     if (vn->isFree())
         return 0;
     if (!branch.discoverCbranch())
@@ -35328,9 +33749,7 @@ int4 RuleOrPredicate::checkSingle(Varnode* vn, MultiPredicate& branch, PcodeOp* 
     return 1;
 }
 
-int4 RuleOrPredicate::applyOp(PcodeOp* op, Funcdata& data)
-
-{
+int4 RuleOrPredicate::applyOp(PcodeOp* op, Funcdata& data) {
     MultiPredicate branch0;
     MultiPredicate branch1;
     bool test0 = branch0.discoverZeroSlot(op->getIn(0));

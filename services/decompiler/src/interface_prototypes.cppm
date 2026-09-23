@@ -615,16 +615,12 @@ public:
 /// If the assign action could produce the trials as return value storage, return \b true
 /// \param active is the set of trials
 /// \return \b true if the trials form a return value
-inline bool ModelRule::fillinOutputMap(ParamActive* active) const
-
-{
+inline bool ModelRule::fillinOutputMap(ParamActive* active) const {
     return assign->fillinOutputMap(active);
 }
 
 /// \return \b true if the assign action can affect fillinOutputMap()
-inline bool ModelRule::canAffectFillinOutput(void) const
-
-{
+inline bool ModelRule::canAffectFillinOutput(void) const {
     return assign->canAffectFillinOutput();
 }
 
@@ -2896,9 +2892,7 @@ public:
 /// index holding the stackpointer placeholder, we subtract an additional 1.
 /// \param slot is the input index of the input Varnode
 /// \return the corresponding parameter trial
-inline const ParamTrial& ParamActive::getTrialForInputVarnode(int4 slot) const
-
-{
+inline const ParamTrial& ParamActive::getTrialForInputVarnode(int4 slot) const {
     slot -= ((stackplaceholder < 0) || (slot < stackplaceholder)) ? 1 : 2;
     return trial[slot];
 }
@@ -2908,25 +2902,19 @@ inline const ParamTrial& ParamActive::getTrialForInputVarnode(int4 slot) const
 /// \param op1 is the first record to compare
 /// \param op2 is the other record to compare
 /// \return \b true if \b this should be ordered before the other record
-inline bool EffectRecord::compareByAddress(const EffectRecord& op1, const EffectRecord& op2)
-
-{
+inline bool EffectRecord::compareByAddress(const EffectRecord& op1, const EffectRecord& op2) {
     if (op1.range.space != op2.range.space)
         return (op1.range.space->getIndex() < op2.range.space->getIndex());
     return (op1.range.offset < op2.range.offset);
 }
 
-inline bool EffectRecord::operator==(const EffectRecord& op2) const
-
-{
+inline bool EffectRecord::operator==(const EffectRecord& op2) const {
     if (range != op2.range)
         return false;
     return (type == op2.type);
 }
 
-inline bool EffectRecord::operator!=(const EffectRecord& op2) const
-
-{
+inline bool EffectRecord::operator!=(const EffectRecord& op2) const {
     if (range != op2.range)
         return true;
     return (type != op2.type);
@@ -3070,9 +3058,7 @@ public:
 /// \param a is the first HighVariable to compare
 /// \param b is the second HighVariable
 /// \return \b true if the first HighVariable should be ordered before the second
-inline bool Merge::compareHighByBlock(const HighVariable* a, const HighVariable* b)
-
-{
+inline bool Merge::compareHighByBlock(const HighVariable* a, const HighVariable* b) {
     int4 result = a->getCover().compareTo(b->getCover());
     if (result == 0) {
         Varnode* v1 = a->getInstance(0);
@@ -3333,9 +3319,7 @@ public:
 /// Compare based on the data-type, the \b slot, and the PcodeOp's unique id.
 /// \param op2 is the other edge to compare with \b this
 /// \return \b true if \b this should be ordered before the other edge
-inline bool ResolveEdge::operator<(const ResolveEdge& op2) const
-
-{
+inline bool ResolveEdge::operator<(const ResolveEdge& op2) const {
     if (typeId != op2.typeId)
         return (typeId < op2.typeId);
     if (encoding != op2.encoding)

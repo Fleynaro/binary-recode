@@ -46,9 +46,7 @@ const string Emit::EMPTY_STRING = "";
 ///
 /// \param num is the number of space characters to emit
 /// \param bump is the number of characters to indent if the spaces force a line break
-void Emit::spaces(int4 num, int4 bump)
-
-{
+void Emit::spaces(int4 num, int4 bump) {
     static const string spacearray[] = {"",       " ",       "  ",       "   ",       "    ",      "     ",
                                         "      ", "       ", "        ", "         ", "          "};
     if (num <= 10)
@@ -61,9 +59,7 @@ void Emit::spaces(int4 num, int4 bump)
     }
 }
 
-int4 Emit::openBraceIndent(const string& brace, brace_style style)
-
-{
+int4 Emit::openBraceIndent(const string& brace, brace_style style) {
     if (style == same_line)
         spaces(1);
     else if (style == skip_line) {
@@ -77,9 +73,7 @@ int4 Emit::openBraceIndent(const string& brace, brace_style style)
     return id;
 }
 
-void Emit::openBrace(const string& brace, brace_style style)
-
-{
+void Emit::openBrace(const string& brace, brace_style style) {
     if (style == same_line)
         spaces(1);
     else if (style == skip_line) {
@@ -91,9 +85,7 @@ void Emit::openBrace(const string& brace, brace_style style)
     print(brace);
 }
 
-EmitMarkup::~EmitMarkup(void)
-
-{
+EmitMarkup::~EmitMarkup(void) {
     if (encoder != (Encoder*)0)
         delete encoder;
 }
@@ -181,9 +173,7 @@ void EmitMarkup::endFuncProto(int4 id) {
     encoder->closeElement(ELEM_FUNCPROTO);
 }
 
-void EmitMarkup::tagVariable(const string& name, syntax_highlight hl, const Varnode* vn, const PcodeOp* op)
-
-{
+void EmitMarkup::tagVariable(const string& name, syntax_highlight hl, const Varnode* vn, const PcodeOp* op) {
     encoder->openElement(ELEM_VARIABLE);
     if (hl != no_color)
         encoder->writeUnsignedInteger(ATTRIB_COLOR, hl);
@@ -195,9 +185,7 @@ void EmitMarkup::tagVariable(const string& name, syntax_highlight hl, const Varn
     encoder->closeElement(ELEM_VARIABLE);
 }
 
-void EmitMarkup::tagOp(const string& name, syntax_highlight hl, const PcodeOp* op)
-
-{
+void EmitMarkup::tagOp(const string& name, syntax_highlight hl, const PcodeOp* op) {
     encoder->openElement(ELEM_OP);
     if (hl != no_color)
         encoder->writeUnsignedInteger(ATTRIB_COLOR, hl);
@@ -207,9 +195,7 @@ void EmitMarkup::tagOp(const string& name, syntax_highlight hl, const PcodeOp* o
     encoder->closeElement(ELEM_OP);
 }
 
-void EmitMarkup::tagFuncName(const string& name, syntax_highlight hl, const Funcdata* fd, const PcodeOp* op)
-
-{
+void EmitMarkup::tagFuncName(const string& name, syntax_highlight hl, const Funcdata* fd, const PcodeOp* op) {
     encoder->openElement(ELEM_FUNCNAME);
     if (hl != no_color)
         encoder->writeUnsignedInteger(ATTRIB_COLOR, hl);
@@ -219,9 +205,7 @@ void EmitMarkup::tagFuncName(const string& name, syntax_highlight hl, const Func
     encoder->closeElement(ELEM_FUNCNAME);
 }
 
-void EmitMarkup::tagType(const string& name, syntax_highlight hl, const Datatype* ct)
-
-{
+void EmitMarkup::tagType(const string& name, syntax_highlight hl, const Datatype* ct) {
     encoder->openElement(ELEM_TYPE);
     if (hl != no_color)
         encoder->writeUnsignedInteger(ATTRIB_COLOR, hl);
@@ -233,9 +217,7 @@ void EmitMarkup::tagType(const string& name, syntax_highlight hl, const Datatype
     encoder->closeElement(ELEM_TYPE);
 }
 
-void EmitMarkup::tagField(const string& name, syntax_highlight hl, const Datatype* ct, int4 o, const PcodeOp* op)
-
-{
+void EmitMarkup::tagField(const string& name, syntax_highlight hl, const Datatype* ct, int4 o, const PcodeOp* op) {
     encoder->openElement(ELEM_FIELD);
     if (hl != no_color)
         encoder->writeUnsignedInteger(ATTRIB_COLOR, hl);
@@ -253,9 +235,7 @@ void EmitMarkup::tagField(const string& name, syntax_highlight hl, const Datatyp
     encoder->closeElement(ELEM_FIELD);
 }
 
-void EmitMarkup::tagBitField(const string& name, syntax_highlight hl, const Datatype* ct, int4 id, const PcodeOp* op)
-
-{
+void EmitMarkup::tagBitField(const string& name, syntax_highlight hl, const Datatype* ct, int4 id, const PcodeOp* op) {
     encoder->openElement(ELEM_BITFIELD);
     if (hl != no_color)
         encoder->writeUnsignedInteger(ATTRIB_COLOR, hl);
@@ -272,9 +252,7 @@ void EmitMarkup::tagBitField(const string& name, syntax_highlight hl, const Data
     encoder->closeElement(ELEM_BITFIELD);
 }
 
-void EmitMarkup::tagComment(const string& name, syntax_highlight hl, const AddrSpace* spc, uintb off)
-
-{
+void EmitMarkup::tagComment(const string& name, syntax_highlight hl, const AddrSpace* spc, uintb off) {
     encoder->openElement(ELEM_COMMENT);
     if (hl != no_color)
         encoder->writeUnsignedInteger(ATTRIB_COLOR, hl);
@@ -284,9 +262,7 @@ void EmitMarkup::tagComment(const string& name, syntax_highlight hl, const AddrS
     encoder->closeElement(ELEM_COMMENT);
 }
 
-void EmitMarkup::tagLabel(const string& name, syntax_highlight hl, const AddrSpace* spc, uintb off)
-
-{
+void EmitMarkup::tagLabel(const string& name, syntax_highlight hl, const AddrSpace* spc, uintb off) {
     encoder->openElement(ELEM_LABEL);
     if (hl != no_color)
         encoder->writeUnsignedInteger(ATTRIB_COLOR, hl);
@@ -296,9 +272,7 @@ void EmitMarkup::tagLabel(const string& name, syntax_highlight hl, const AddrSpa
     encoder->closeElement(ELEM_LABEL);
 }
 
-void EmitMarkup::tagCaseLabel(const string& name, syntax_highlight hl, const PcodeOp* op, uintb value)
-
-{
+void EmitMarkup::tagCaseLabel(const string& name, syntax_highlight hl, const PcodeOp* op, uintb value) {
     encoder->openElement(ELEM_VALUE);
     if (hl != no_color)
         encoder->writeUnsignedInteger(ATTRIB_COLOR, hl);
@@ -309,9 +283,7 @@ void EmitMarkup::tagCaseLabel(const string& name, syntax_highlight hl, const Pco
     encoder->closeElement(ELEM_VALUE);
 }
 
-void EmitMarkup::print(const string& data, syntax_highlight hl)
-
-{
+void EmitMarkup::print(const string& data, syntax_highlight hl) {
     encoder->openElement(ELEM_SYNTAX);
     if (hl != no_color)
         encoder->writeUnsignedInteger(ATTRIB_COLOR, hl);
@@ -319,9 +291,7 @@ void EmitMarkup::print(const string& data, syntax_highlight hl)
     encoder->closeElement(ELEM_SYNTAX);
 }
 
-int4 EmitMarkup::openParen(const string& paren, int4 id)
-
-{
+int4 EmitMarkup::openParen(const string& paren, int4 id) {
     encoder->openElement(ELEM_SYNTAX);
     encoder->writeSignedInteger(ATTRIB_OPEN, id);
     encoder->writeString(ATTRIB_CONTENT, paren);
@@ -330,9 +300,7 @@ int4 EmitMarkup::openParen(const string& paren, int4 id)
     return 0;
 }
 
-void EmitMarkup::closeParen(const string& paren, int4 id)
-
-{
+void EmitMarkup::closeParen(const string& paren, int4 id) {
     encoder->openElement(ELEM_SYNTAX);
     encoder->writeSignedInteger(ATTRIB_CLOSE, id);
     encoder->writeString(ATTRIB_CONTENT, paren);
@@ -340,18 +308,14 @@ void EmitMarkup::closeParen(const string& paren, int4 id)
     parenlevel -= 1;
 }
 
-void EmitMarkup::setOutputStream(ostream* t)
-
-{
+void EmitMarkup::setOutputStream(ostream* t) {
     if (encoder != (Encoder*)0)
         delete encoder;
     s = t;
     encoder = new PackedEncode(*s);
 }
 
-void EmitMarkup::setPackedOutput(bool val)
-
-{
+void EmitMarkup::setPackedOutput(bool val) {
     if (encoder == (Encoder*)0)
         return;
     delete encoder;
@@ -367,9 +331,7 @@ int4 TokenSplit::countbase = 0;
 /// The API method matching the token type is called, feeding it content contained in
 /// the object.
 /// \param emit is the low-level emitter to output to
-void TokenSplit::print(Emit* emit) const
-
-{
+void TokenSplit::print(Emit* emit) const {
     switch (tagtype) {
         case docu_b: // beginDocument
             emit->beginDocument();
@@ -464,9 +426,7 @@ void TokenSplit::print(Emit* emit) const
 }
 
 #ifdef PRETTY_DEBUG
-void TokenSplit::printDebug(ostream& s) const
-
-{
+void TokenSplit::printDebug(ostream& s) const {
     switch (tagtype) {
         case docu_b: // beginDocument
             s << "docu_b";
@@ -576,9 +536,7 @@ EmitPrettyPrint::EmitPrettyPrint(void)
     resetDefaultsPrettyPrint();
 }
 
-EmitPrettyPrint::~EmitPrettyPrint(void)
-
-{
+EmitPrettyPrint::~EmitPrettyPrint(void) {
     delete lowlevel;
 }
 
@@ -588,9 +546,7 @@ EmitPrettyPrint::~EmitPrettyPrint(void)
 /// quickly reach a size that supports the biggest possible number of cached tokens.
 /// The current token queue is preserved and references into the queue are
 /// recalculated.
-void EmitPrettyPrint::expand(void)
-
-{
+void EmitPrettyPrint::expand(void) {
     int4 max = tokqueue.getMax();
     int4 left = tokqueue.bottomref();
     tokqueue.expand(200);
@@ -608,9 +564,7 @@ void EmitPrettyPrint::expand(void)
 /// (Permanently) adjust the current set of indent levels to guarantee a minimum
 /// amount of space and issue a line break.  This disrupts currently established indenting
 /// but makes sure that at least half the line is available for the next token.
-void EmitPrettyPrint::overflow(void)
-
-{
+void EmitPrettyPrint::overflow(void) {
     int4 half = maxlinesize / 2;
     for (int4 i = indentstack.size() - 1; i >= 0; --i) {
         if (indentstack[i] < half)
@@ -638,9 +592,7 @@ void EmitPrettyPrint::overflow(void)
 /// Content and markup is sent to the low-level emitter if appropriate. The
 /// \e indentlevel stack is adjusted as necessary depending on the token.
 /// \param tok is the given token to emit.
-void EmitPrettyPrint::print(const TokenSplit& tok)
-
-{
+void EmitPrettyPrint::print(const TokenSplit& tok) {
     int4 val = 0;
 
     switch (tok.getClass()) {
@@ -732,9 +684,7 @@ void EmitPrettyPrint::print(const TokenSplit& tok)
 /// and/or line breaks are forced.  The negative sizes are converted to positive and the
 /// corresponding group becomes \e committed, and the constituent content is emitted
 /// by this method.
-void EmitPrettyPrint::advanceleft(void)
-
-{
+void EmitPrettyPrint::advanceleft(void) {
     int4 l = tokqueue.bottom().getSize();
     while (l >= 0) {
         const TokenSplit& tok(tokqueue.bottom());
@@ -764,9 +714,7 @@ void EmitPrettyPrint::advanceleft(void)
 /// tokens a line break needs to be inserted and what its indent level will be. If the
 /// leftmost print group closes without needing a line break, all the content it contains
 /// is \e committed and is sent to the low-level emitter.
-void EmitPrettyPrint::scan(void)
-
-{
+void EmitPrettyPrint::scan(void) {
     if (tokqueue.empty()) // If we managed to overflow queue
         expand();         // Expand it
     // Delay creating reference until after the possible expansion
@@ -829,9 +777,7 @@ void EmitPrettyPrint::scan(void)
 
 /// Make sure there is whitespace after the last content token, inserting a zero-sized
 /// whitespace token if necessary, before emitting a \e start token.
-void EmitPrettyPrint::checkstart(void)
-
-{
+void EmitPrettyPrint::checkstart(void) {
     if (needbreak) {
         TokenSplit& tok(tokqueue.push());
         tok.spaces(0, 0);
@@ -842,9 +788,7 @@ void EmitPrettyPrint::checkstart(void)
 
 /// Make sure there is whitespace after the last content token, inserting a zero-sized
 /// whitespace token if necessary, before emitting a \e content token.
-void EmitPrettyPrint::checkstring(void)
-
-{
+void EmitPrettyPrint::checkstring(void) {
     if (needbreak) {
         TokenSplit& tok(tokqueue.push());
         tok.spaces(0, 0);
@@ -856,9 +800,7 @@ void EmitPrettyPrint::checkstring(void)
 /// Make sure there is some content either in the current print group or following the
 /// last line break, inserting an empty string token if necessary, before emitting
 /// an \e end token.
-void EmitPrettyPrint::checkend(void)
-
-{
+void EmitPrettyPrint::checkend(void) {
     if (!needbreak) {
         TokenSplit& tok(tokqueue.push());
         tok.print(EMPTY_STRING, EmitMarkup::no_color); // Add a blank string
@@ -870,9 +812,7 @@ void EmitPrettyPrint::checkend(void)
 /// Make sure there is some content either in the current print group or following the
 /// last line break, inserting an empty string token if necessary, before emitting
 /// a \e line \e break token.
-void EmitPrettyPrint::checkbreak(void)
-
-{
+void EmitPrettyPrint::checkbreak(void) {
     if (!needbreak) {
         TokenSplit& tok(tokqueue.push());
         tok.print(EMPTY_STRING, EmitMarkup::no_color); // Add a blank string
@@ -881,9 +821,7 @@ void EmitPrettyPrint::checkbreak(void)
     needbreak = false;
 }
 
-int4 EmitPrettyPrint::beginDocument(void)
-
-{
+int4 EmitPrettyPrint::beginDocument(void) {
     checkstart();
     TokenSplit& tok(tokqueue.push());
     int4 id = tok.beginDocument();
@@ -891,18 +829,14 @@ int4 EmitPrettyPrint::beginDocument(void)
     return id;
 }
 
-void EmitPrettyPrint::endDocument(int4 id)
-
-{
+void EmitPrettyPrint::endDocument(int4 id) {
     checkend();
     TokenSplit& tok(tokqueue.push());
     tok.endDocument(id);
     scan();
 }
 
-int4 EmitPrettyPrint::beginFunction(const Funcdata* fd)
-
-{
+int4 EmitPrettyPrint::beginFunction(const Funcdata* fd) {
 #ifdef PRETTY_DEBUG
     if (!tokqueue.empty())
         throw LowlevelError("Starting with non-empty token queue");
@@ -914,35 +848,27 @@ int4 EmitPrettyPrint::beginFunction(const Funcdata* fd)
     return id;
 }
 
-void EmitPrettyPrint::endFunction(int4 id)
-
-{
+void EmitPrettyPrint::endFunction(int4 id) {
     checkend();
     TokenSplit& tok(tokqueue.push());
     tok.endFunction(id);
     scan();
 }
 
-int4 EmitPrettyPrint::beginBlock(const FlowBlock* bl)
-
-{
+int4 EmitPrettyPrint::beginBlock(const FlowBlock* bl) {
     TokenSplit& tok(tokqueue.push());
     int4 id = tok.beginBlock(bl);
     scan();
     return id;
 }
 
-void EmitPrettyPrint::endBlock(int4 id)
-
-{
+void EmitPrettyPrint::endBlock(int4 id) {
     TokenSplit& tok(tokqueue.push());
     tok.endBlock(id);
     scan();
 }
 
-void EmitPrettyPrint::tagLine(void)
-
-{
+void EmitPrettyPrint::tagLine(void) {
     emitPending();
     checkbreak();
     TokenSplit& tok(tokqueue.push());
@@ -950,9 +876,7 @@ void EmitPrettyPrint::tagLine(void)
     scan();
 }
 
-void EmitPrettyPrint::tagLine(int4 indent)
-
-{
+void EmitPrettyPrint::tagLine(int4 indent) {
     emitPending();
     checkbreak();
     TokenSplit& tok(tokqueue.push());
@@ -960,9 +884,7 @@ void EmitPrettyPrint::tagLine(int4 indent)
     scan();
 }
 
-int4 EmitPrettyPrint::beginReturnType(const Varnode* vn)
-
-{
+int4 EmitPrettyPrint::beginReturnType(const Varnode* vn) {
     checkstart();
     TokenSplit& tok(tokqueue.push());
     int4 id = tok.beginReturnType(vn);
@@ -970,18 +892,14 @@ int4 EmitPrettyPrint::beginReturnType(const Varnode* vn)
     return id;
 }
 
-void EmitPrettyPrint::endReturnType(int4 id)
-
-{
+void EmitPrettyPrint::endReturnType(int4 id) {
     checkend();
     TokenSplit& tok(tokqueue.push());
     tok.endReturnType(id);
     scan();
 }
 
-int4 EmitPrettyPrint::beginVarDecl(const Symbol* sym)
-
-{
+int4 EmitPrettyPrint::beginVarDecl(const Symbol* sym) {
     checkstart();
     TokenSplit& tok(tokqueue.push());
     int4 id = tok.beginVarDecl(sym);
@@ -989,18 +907,14 @@ int4 EmitPrettyPrint::beginVarDecl(const Symbol* sym)
     return id;
 }
 
-void EmitPrettyPrint::endVarDecl(int4 id)
-
-{
+void EmitPrettyPrint::endVarDecl(int4 id) {
     checkend();
     TokenSplit& tok(tokqueue.push());
     tok.endVarDecl(id);
     scan();
 }
 
-int4 EmitPrettyPrint::beginStatement(const PcodeOp* op)
-
-{
+int4 EmitPrettyPrint::beginStatement(const PcodeOp* op) {
     checkstart();
     TokenSplit& tok(tokqueue.push());
     int4 id = tok.beginStatement(op);
@@ -1008,18 +922,14 @@ int4 EmitPrettyPrint::beginStatement(const PcodeOp* op)
     return id;
 }
 
-void EmitPrettyPrint::endStatement(int4 id)
-
-{
+void EmitPrettyPrint::endStatement(int4 id) {
     checkend();
     TokenSplit& tok(tokqueue.push());
     tok.endStatement(id);
     scan();
 }
 
-int4 EmitPrettyPrint::beginFuncProto(void)
-
-{
+int4 EmitPrettyPrint::beginFuncProto(void) {
     checkstart();
     TokenSplit& tok(tokqueue.push());
     int4 id = tok.beginFuncProto();
@@ -1027,54 +937,42 @@ int4 EmitPrettyPrint::beginFuncProto(void)
     return id;
 }
 
-void EmitPrettyPrint::endFuncProto(int4 id)
-
-{
+void EmitPrettyPrint::endFuncProto(int4 id) {
     checkend();
     TokenSplit& tok(tokqueue.push());
     tok.endFuncProto(id);
     scan();
 }
 
-void EmitPrettyPrint::tagVariable(const string& name, syntax_highlight hl, const Varnode* vn, const PcodeOp* op)
-
-{
+void EmitPrettyPrint::tagVariable(const string& name, syntax_highlight hl, const Varnode* vn, const PcodeOp* op) {
     checkstring();
     TokenSplit& tok(tokqueue.push());
     tok.tagVariable(name, hl, vn, op);
     scan();
 }
 
-void EmitPrettyPrint::tagOp(const string& name, syntax_highlight hl, const PcodeOp* op)
-
-{
+void EmitPrettyPrint::tagOp(const string& name, syntax_highlight hl, const PcodeOp* op) {
     checkstring();
     TokenSplit& tok(tokqueue.push());
     tok.tagOp(name, hl, op);
     scan();
 }
 
-void EmitPrettyPrint::tagFuncName(const string& name, syntax_highlight hl, const Funcdata* fd, const PcodeOp* op)
-
-{
+void EmitPrettyPrint::tagFuncName(const string& name, syntax_highlight hl, const Funcdata* fd, const PcodeOp* op) {
     checkstring();
     TokenSplit& tok(tokqueue.push());
     tok.tagFuncName(name, hl, fd, op);
     scan();
 }
 
-void EmitPrettyPrint::tagType(const string& name, syntax_highlight hl, const Datatype* ct)
-
-{
+void EmitPrettyPrint::tagType(const string& name, syntax_highlight hl, const Datatype* ct) {
     checkstring();
     TokenSplit& tok(tokqueue.push());
     tok.tagType(name, hl, ct);
     scan();
 }
 
-void EmitPrettyPrint::tagField(const string& name, syntax_highlight hl, const Datatype* ct, int4 o, const PcodeOp* op)
-
-{
+void EmitPrettyPrint::tagField(const string& name, syntax_highlight hl, const Datatype* ct, int4 o, const PcodeOp* op) {
     checkstring();
     TokenSplit& tok(tokqueue.push());
     tok.tagField(name, hl, ct, o, op);
@@ -1082,54 +980,42 @@ void EmitPrettyPrint::tagField(const string& name, syntax_highlight hl, const Da
 }
 
 void EmitPrettyPrint::tagBitField(const string& name, syntax_highlight hl, const Datatype* ct, int4 id,
-                                  const PcodeOp* op)
-
-{
+                                  const PcodeOp* op) {
     checkstring();
     TokenSplit& tok(tokqueue.push());
     tok.tagBitField(name, hl, ct, id, op);
     scan();
 }
 
-void EmitPrettyPrint::tagComment(const string& name, syntax_highlight hl, const AddrSpace* spc, uintb off)
-
-{
+void EmitPrettyPrint::tagComment(const string& name, syntax_highlight hl, const AddrSpace* spc, uintb off) {
     checkstring();
     TokenSplit& tok(tokqueue.push());
     tok.tagComment(name, hl, spc, off);
     scan();
 }
 
-void EmitPrettyPrint::tagLabel(const string& name, syntax_highlight hl, const AddrSpace* spc, uintb off)
-
-{
+void EmitPrettyPrint::tagLabel(const string& name, syntax_highlight hl, const AddrSpace* spc, uintb off) {
     checkstring();
     TokenSplit& tok(tokqueue.push());
     tok.tagLabel(name, hl, spc, off);
     scan();
 }
 
-void EmitPrettyPrint::tagCaseLabel(const string& name, syntax_highlight hl, const PcodeOp* op, uintb value)
-
-{
+void EmitPrettyPrint::tagCaseLabel(const string& name, syntax_highlight hl, const PcodeOp* op, uintb value) {
     checkstring();
     TokenSplit& tok(tokqueue.push());
     tok.tagCaseLabel(name, hl, op, value);
     scan();
 }
 
-void EmitPrettyPrint::print(const string& data, syntax_highlight hl)
-
-{
+void EmitPrettyPrint::print(const string& data, syntax_highlight hl) {
     checkstring();
     TokenSplit& tok(tokqueue.push());
     tok.print(data, hl);
     scan();
 }
 
-int4 EmitPrettyPrint::openParen(const string& paren, int4 id)
-
-{
+int4 EmitPrettyPrint::openParen(const string& paren, int4 id) {
     id = openGroup(); // Open paren automatically opens group
     TokenSplit& tok(tokqueue.push());
     tok.openParen(paren, id);
@@ -1138,9 +1024,7 @@ int4 EmitPrettyPrint::openParen(const string& paren, int4 id)
     return id;
 }
 
-void EmitPrettyPrint::closeParen(const string& paren, int4 id)
-
-{
+void EmitPrettyPrint::closeParen(const string& paren, int4 id) {
     checkstring();
     TokenSplit& tok(tokqueue.push());
     tok.closeParen(paren, id);
@@ -1148,9 +1032,7 @@ void EmitPrettyPrint::closeParen(const string& paren, int4 id)
     closeGroup(id);
 }
 
-int4 EmitPrettyPrint::openGroup(void)
-
-{
+int4 EmitPrettyPrint::openGroup(void) {
     checkstart();
     TokenSplit& tok(tokqueue.push());
     int4 id = tok.openGroup();
@@ -1158,18 +1040,14 @@ int4 EmitPrettyPrint::openGroup(void)
     return id;
 }
 
-void EmitPrettyPrint::closeGroup(int4 id)
-
-{
+void EmitPrettyPrint::closeGroup(int4 id) {
     checkend();
     TokenSplit& tok(tokqueue.push());
     tok.closeGroup(id);
     scan();
 }
 
-int4 EmitPrettyPrint::startComment(void)
-
-{
+int4 EmitPrettyPrint::startComment(void) {
     checkstart();
     TokenSplit& tok(tokqueue.push());
     int4 id = tok.startComment();
@@ -1177,18 +1055,14 @@ int4 EmitPrettyPrint::startComment(void)
     return id;
 }
 
-void EmitPrettyPrint::stopComment(int4 id)
-
-{
+void EmitPrettyPrint::stopComment(int4 id) {
     checkend();
     TokenSplit& tok(tokqueue.push());
     tok.stopComment(id);
     scan();
 }
 
-void EmitPrettyPrint::clear(void)
-
-{
+void EmitPrettyPrint::clear(void) {
     Emit::clear();
     lowlevel->clear();
     indentstack.clear();
@@ -1201,35 +1075,27 @@ void EmitPrettyPrint::clear(void)
     spaceremain = maxlinesize;
 }
 
-void EmitPrettyPrint::spaces(int4 num, int4 bump)
-
-{
+void EmitPrettyPrint::spaces(int4 num, int4 bump) {
     checkbreak();
     TokenSplit& tok(tokqueue.push());
     tok.spaces(num, bump);
     scan();
 }
 
-int4 EmitPrettyPrint::startIndent(void)
-
-{
+int4 EmitPrettyPrint::startIndent(void) {
     TokenSplit& tok(tokqueue.push());
     int4 id = tok.startIndent(indentincrement);
     scan();
     return id;
 }
 
-void EmitPrettyPrint::stopIndent(int4 id)
-
-{
+void EmitPrettyPrint::stopIndent(int4 id) {
     TokenSplit& tok(tokqueue.push());
     tok.stopIndent(id);
     scan();
 }
 
-void EmitPrettyPrint::flush(void)
-
-{
+void EmitPrettyPrint::flush(void) {
     while (!tokqueue.empty()) {
         TokenSplit& tok(tokqueue.popbottom());
         if (tok.getSize() < 0)
@@ -1246,9 +1112,7 @@ void EmitPrettyPrint::flush(void)
     lowlevel->flush();
 }
 
-void EmitPrettyPrint::setMarkup(bool val)
-
-{
+void EmitPrettyPrint::setMarkup(bool val) {
     ostream* t = lowlevel->getOutputStream();
     delete lowlevel;
     if (val)
@@ -1258,9 +1122,7 @@ void EmitPrettyPrint::setMarkup(bool val)
     lowlevel->setOutputStream(t);
 }
 
-void EmitPrettyPrint::setMaxLineSize(int4 val)
-
-{
+void EmitPrettyPrint::setMaxLineSize(int4 val) {
     if ((val < 20) || (val > 10000))
         throw LowlevelError("Bad maximum line size");
     maxlinesize = val;
@@ -1270,9 +1132,7 @@ void EmitPrettyPrint::setMaxLineSize(int4 val)
     clear();
 }
 
-void EmitPrettyPrint::resetDefaults(void)
-
-{
+void EmitPrettyPrint::resetDefaults(void) {
     lowlevel->resetDefaults();
     resetDefaultsInternal();
     resetDefaultsPrettyPrint();

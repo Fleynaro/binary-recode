@@ -346,3 +346,67 @@
 ### Final Follow-Up Decision
 
 - [x] No guard-removal findings require remediation; the separate historical medium findings above remain outside this change.
+
+## Review: Function-Brace Spacing Cleanup
+
+### Scope Confirmation
+
+- [x] Reviewed the follow-up source-format diff against the same base commit and worktree branch.
+- [x] Scope is the new dry-run-first script [`scripts/remove_decompiler_function_brace_blank_lines.ps1`](../../scripts/remove_decompiler_function_brace_blank_lines.ps1), its application to decompiler C++ source, and synchronized test/module documentation.
+- [x] **Date:** 2026-09-23.
+- [x] **Reviewer:** Kilo Code, self-review.
+- [x] **Assumptions:** Remove only empty separators between a recognized function declarator and a standalone `{`; preserve control-flow blocks, line endings, function contents, and generated-code raw-string goldens.
+- [x] **Areas not inspected:** Non-C++ files and the paired frontend worktree; the script is explicitly restricted to C/C++ source extensions under the decompiler root.
+
+### Source Inspection
+
+- [x] The script classifies declarator signatures, rejects control-flow headers, checks brace/signature indentation, and validates raw-string boundaries before producing edits.
+- [x] Dry run initially found 3,988 separators in 44 files; nine matches were inside C-output raw-string baselines. Those nine test strings were restored, raw-string exclusion was added, and the final dry run reports zero remaining source candidates.
+- [x] 3,979 source-code separators were removed across 43 files; the sample `TraceDAG::BadEdgeScore::compareFinal(...) const {` now matches the requested style.
+
+### Critical
+
+- [x] No findings.
+
+### High
+
+- [x] No findings.
+
+### Medium
+
+- [x] No findings.
+
+### Low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No findings in the function-brace cleanup require remediation.
+
+### Verified Strengths
+
+- [x] The transformation operates on C++ source files only and preserves raw-string golden output content.
+- [x] The reusable script supports a dry-run by default and requires `-Apply` to write changes.
+- [x] `format.bat decompiler` converted the cleaned two-line signature/body sequence into the requested signature-plus-brace layout.
+
+### Reviewed Areas With No Findings
+
+- [x] Updated source function formatting, C++ raw-string test fixtures, script reporting, and relative README link.
+- [x] No function implementation bodies or test expectations remain changed by the initial raw-string over-match.
+
+### Validation
+
+- [x] Final script dry run: zero remaining candidates.
+- [x] `format.bat decompiler`: passed.
+- [x] `build.bat decompiler`: 7/7 passed.
+- [x] Final `build.bat all`: 56/56 passed.
+- [x] `git diff HEAD --check`: passed.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No cleanup-specific issue remains. The script's raw-string exclusion is covered by its dry-run inventory and preserved golden test strings.
+
+### Final Follow-Up Decision
+
+- [x] No critical/high/medium/low findings require remediation for this follow-up.

@@ -27,9 +27,7 @@ namespace ghidra {
 /// \param outedge will hold the index of the edge (outgoing relative to returned FlowBlock)
 /// \param graph is the containing BlockGraph
 /// \return the current \e top of the edge or NULL
-FlowBlock* FloatingEdge::getCurrentEdge(int4& outedge, FlowBlock* graph)
-
-{
+FlowBlock* FloatingEdge::getCurrentEdge(int4& outedge, FlowBlock* graph) {
     while (top->getParent() != graph)
         top = top->getParent(); // Move up through collapse hierarchy to current graph
     while (bottom->getParent() != graph)
@@ -46,9 +44,7 @@ FlowBlock* FloatingEdge::getCurrentEdge(int4& outedge, FlowBlock* graph)
 /// body of the \b container loop. Mark these and put them in \b body list.
 /// \param container is a loop that contains \b this
 /// \param body will hold blocks in the body of the container that aren't in \b this
-void LoopBody::extendToContainer(const LoopBody& container, vector<FlowBlock*>& body) const
-
-{
+void LoopBody::extendToContainer(const LoopBody& container, vector<FlowBlock*>& body) const {
     int4 i = 0;
     if (!container.head->isMark()) { // container head may already be in subloop, if not
         container.head->setMark();   // add it to new body
@@ -98,9 +94,7 @@ void LoopBody::extendToContainer(const LoopBody& container, vector<FlowBlock*>& 
 /// If the loop has been completely collapsed, null is returned.
 /// \param graph is the containing control-flow structure
 /// \return the current loop \b tail or null
-FlowBlock* LoopBody::update(FlowBlock* graph)
-
-{
+FlowBlock* LoopBody::update(FlowBlock* graph) {
     while (head->getParent() != graph)
         head = head->getParent(); // Move up through collapse hierarchy to current graph
     FlowBlock* bottom;
@@ -123,9 +117,7 @@ FlowBlock* LoopBody::update(FlowBlock* graph)
 /// Collect all FlowBlock nodes that reach a \b tail of the loop without going through \b head.
 /// Put them in a list and mark them.
 /// \param body will contain the body nodes
-void LoopBody::findBase(vector<FlowBlock*>& body)
-
-{
+void LoopBody::findBase(vector<FlowBlock*>& body) {
     head->setMark();
     body.push_back(head);
     for (int4 j = 0; j < tails.size(); ++j) {
@@ -156,9 +148,7 @@ void LoopBody::findBase(vector<FlowBlock*>& body)
 /// \b only from \b head without hitting the \b exitblock.
 /// Assume \b body has been filled out by findBase() and that all these blocks have their mark set.
 /// \param body contains the current loop body and will be extended
-void LoopBody::extend(vector<FlowBlock*>& body) const
-
-{
+void LoopBody::extend(vector<FlowBlock*>& body) const {
     vector<FlowBlock*> trial;
     int4 i = 0;
     while (i < body.size()) {
@@ -191,9 +181,7 @@ void LoopBody::extend(vector<FlowBlock*>& body) const
 /// First build a set of trial exits, preferring from a \b tail, then from  \b head,
 /// then from the middle. If there is no containing loop, just return the first such exit we find.
 /// \param body is the list FlowBlock objects in the loop body, which we assume are marked.
-void LoopBody::findExit(const vector<FlowBlock*>& body)
-
-{
+void LoopBody::findExit(const vector<FlowBlock*>& body) {
     vector<FlowBlock*> trialexit;
     FlowBlock* tail;
 
@@ -257,9 +245,7 @@ void LoopBody::findExit(const vector<FlowBlock*>& body)
 /// and should have their exit edges preserved longer and be the target of the DAG path.
 /// Currently we look for a single \b tail that has an outgoing edge to the \b exitblock and
 /// make sure it is the first tail.
-void LoopBody::orderTails(void)
-
-{
+void LoopBody::orderTails(void) {
     if (tails.size() <= 1)
         return;
     if (exitblock == (FlowBlock*)0)
@@ -288,9 +274,7 @@ void LoopBody::orderTails(void)
 /// Put the edges in priority for removal,  middle exit at front, \e head exit, then \e tail exit.
 /// We assume all the FlowBlock nodes in \b body have been marked.
 /// \param body is list of nodes in \b this loop body
-void LoopBody::labelExitEdges(const vector<FlowBlock*>& body)
-
-{
+void LoopBody::labelExitEdges(const vector<FlowBlock*>& body) {
     vector<FlowBlock*> toexitblock;
     for (int4 i = uniquecount; i < body.size(); ++i) { // For non-head/tail nodes of graph
         FlowBlock* curblock = body[i];
@@ -349,9 +333,7 @@ void LoopBody::labelExitEdges(const vector<FlowBlock*>& body)
 /// Search for any loop contained by \b this and update is \b depth and \b immed_container field.
 /// \param body is the set of FlowBlock nodes making up this loop
 /// \param looporder is the list of known loops
-void LoopBody::labelContainments(const vector<FlowBlock*>& body, const vector<LoopBody*>& looporder)
-
-{
+void LoopBody::labelContainments(const vector<FlowBlock*>& body, const vector<LoopBody*>& looporder) {
     vector<LoopBody*> containlist;
 
     for (int4 i = 0; i < body.size(); ++i) {
@@ -386,9 +368,7 @@ void LoopBody::labelContainments(const vector<FlowBlock*>& body, const vector<Lo
 /// giving them the proper priority.
 /// \param likely will hold the exit edges in (reverse) priority order
 /// \param graph is the containing control-flow graph
-void LoopBody::emitLikelyEdges(list<FloatingEdge>& likely, FlowBlock* graph)
-
-{
+void LoopBody::emitLikelyEdges(list<FloatingEdge>& likely, FlowBlock* graph) {
     while (head->getParent() != graph)
         head = head->getParent();
     if (exitblock != (FlowBlock*)0) {
@@ -440,9 +420,7 @@ void LoopBody::emitLikelyEdges(list<FloatingEdge>& likely, FlowBlock* graph)
 
 /// Exit edges have their f_loop_exit_edge property set.
 /// \param graph is the containing control-flow structure
-void LoopBody::setExitMarks(FlowBlock* graph)
-
-{
+void LoopBody::setExitMarks(FlowBlock* graph) {
     list<FloatingEdge>::iterator iter;
     for (iter = exitedges.begin(); iter != exitedges.end(); ++iter) {
         int4 outedge;
@@ -454,9 +432,7 @@ void LoopBody::setExitMarks(FlowBlock* graph)
 
 /// This clears the f_loop_exit_edge on any edge exiting \b this loop.
 /// \param graph is the containing control-flow structure
-void LoopBody::clearExitMarks(FlowBlock* graph)
-
-{
+void LoopBody::clearExitMarks(FlowBlock* graph) {
     list<FloatingEdge>::iterator iter;
     for (iter = exitedges.begin(); iter != exitedges.end(); ++iter) {
         int4 outedge;
@@ -470,9 +446,7 @@ void LoopBody::clearExitMarks(FlowBlock* graph)
 /// from one into the other. Set the merged LoopBody \b head to NULL,
 /// for later clean up.
 /// \param looporder is the list of LoopBody records
-void LoopBody::mergeIdenticalHeads(vector<LoopBody*>& looporder)
-
-{
+void LoopBody::mergeIdenticalHeads(vector<LoopBody*>& looporder) {
     int4 i = 0;
     int4 j = i + 1;
 
@@ -496,9 +470,7 @@ void LoopBody::mergeIdenticalHeads(vector<LoopBody*>& looporder)
 /// \param a is the first LoopBody to compare
 /// \param b is the second LoopBody to compare
 /// \return \b true if the first LoopBody comes before the second
-bool LoopBody::compare_ends(LoopBody* a, LoopBody* b)
-
-{
+bool LoopBody::compare_ends(LoopBody* a, LoopBody* b) {
     int4 aindex = a->head->getIndex();
     int4 bindex = b->head->getIndex();
     if (aindex != bindex)
@@ -512,9 +484,7 @@ bool LoopBody::compare_ends(LoopBody* a, LoopBody* b)
 /// \param a is the first LoopBody to compare
 /// \param looptop is the second
 /// \return -1,0, or 1 if the first is ordered before, the same, or after the second
-int4 LoopBody::compare_head(LoopBody* a, FlowBlock* looptop)
-
-{
+int4 LoopBody::compare_head(LoopBody* a, FlowBlock* looptop) {
     int4 aindex = a->head->getIndex();
     int4 bindex = looptop->getIndex();
     if (aindex != bindex)
@@ -522,9 +492,7 @@ int4 LoopBody::compare_head(LoopBody* a, FlowBlock* looptop)
     return 0;
 }
 
-void TraceDAG::BranchPoint::createTraces(void)
-
-{
+void TraceDAG::BranchPoint::createTraces(void) {
     int4 sizeout = top->sizeOut();
     for (int4 i = 0; i < sizeout; ++i) {
         if (!top->isLoopDAGOut(i))
@@ -533,9 +501,7 @@ void TraceDAG::BranchPoint::createTraces(void)
     }
 }
 
-void TraceDAG::BranchPoint::markPath(void)
-
-{
+void TraceDAG::BranchPoint::markPath(void) {
     BranchPoint* cur = this;
     do {
         cur->ismark = !cur->ismark;
@@ -548,9 +514,7 @@ void TraceDAG::BranchPoint::markPath(void)
 /// We assume that \b this has had its path up to the root marked.
 /// \param op2 is the other BranchPoint
 /// \return the distance
-int4 TraceDAG::BranchPoint::distance(BranchPoint* op2)
-
-{
+int4 TraceDAG::BranchPoint::distance(BranchPoint* op2) {
     // find the common ancestor
     BranchPoint* cur = op2;
     do {
@@ -565,9 +529,7 @@ int4 TraceDAG::BranchPoint::distance(BranchPoint* op2)
 /// Get the first FlowBlock along the i-th BlockTrace path.
 /// \param i is the index of the path
 /// \return the first FlowBlock along the path
-FlowBlock* TraceDAG::BranchPoint::getPathStart(int4 i)
-
-{
+FlowBlock* TraceDAG::BranchPoint::getPathStart(int4 i) {
     int4 res = 0;
     int4 sizeout = top->sizeOut();
     for (int4 j = 0; j < sizeout; ++j) {
@@ -580,9 +542,7 @@ FlowBlock* TraceDAG::BranchPoint::getPathStart(int4 i)
     return (FlowBlock*)0;
 }
 
-TraceDAG::BranchPoint::BranchPoint(void)
-
-{
+TraceDAG::BranchPoint::BranchPoint(void) {
     parent = (BranchPoint*)0;
     depth = 0;
     pathout = -1;
@@ -590,9 +550,7 @@ TraceDAG::BranchPoint::BranchPoint(void)
     top = (FlowBlock*)0;
 }
 
-TraceDAG::BranchPoint::BranchPoint(BlockTrace* parenttrace)
-
-{
+TraceDAG::BranchPoint::BranchPoint(BlockTrace* parenttrace) {
     parent = parenttrace->top;
     depth = parent->depth + 1;
     pathout = parenttrace->pathout;
@@ -601,9 +559,7 @@ TraceDAG::BranchPoint::BranchPoint(BlockTrace* parenttrace)
     createTraces();
 }
 
-TraceDAG::BranchPoint::~BranchPoint(void)
-
-{
+TraceDAG::BranchPoint::~BranchPoint(void) {
     for (int4 i = 0; i < paths.size(); ++i)
         delete paths[i];
 }
@@ -611,9 +567,7 @@ TraceDAG::BranchPoint::~BranchPoint(void)
 /// \param t is the parent BranchPoint
 /// \param po is the index of the formal \e path out of the BranchPoint to \b this
 /// \param eo is the edge index out of the BranchPoints root FlowBlock
-TraceDAG::BlockTrace::BlockTrace(BranchPoint* t, int4 po, int4 eo)
-
-{
+TraceDAG::BlockTrace::BlockTrace(BranchPoint* t, int4 po, int4 eo) {
     flags = 0;
     top = t;
     pathout = po;
@@ -628,9 +582,7 @@ TraceDAG::BlockTrace::BlockTrace(BranchPoint* t, int4 po, int4 eo)
 /// \param root is the virtual BranchPoint
 /// \param po is the \e path out the BranchPoint to \b this
 /// \param bl is the first FlowBlock along the path
-TraceDAG::BlockTrace::BlockTrace(BranchPoint* root, int4 po, FlowBlock* bl)
-
-{
+TraceDAG::BlockTrace::BlockTrace(BranchPoint* root, int4 po, FlowBlock* bl) {
     flags = 0;
     top = root;
     pathout = po;
@@ -642,9 +594,7 @@ TraceDAG::BlockTrace::BlockTrace(BranchPoint* root, int4 po, FlowBlock* bl)
 
 /// \param op2 is the other BadEdgeScore to compare with \b this
 /// \return true if \b this is LESS likely to be the bad edge than \b op2
-bool TraceDAG::BadEdgeScore::compareFinal(const BadEdgeScore& op2) const
-
-{
+bool TraceDAG::BadEdgeScore::compareFinal(const BadEdgeScore& op2) const {
     if (siblingedge != op2.siblingedge)
         return (op2.siblingedge < siblingedge); // A bigger sibling edge is less likely to be the bad edge
     // A sibling edge is more important than a terminal edge.  Terminal edges have the most effect on
@@ -660,9 +610,7 @@ bool TraceDAG::BadEdgeScore::compareFinal(const BadEdgeScore& op2) const
 /// Comparator for grouping BlockTraces with the same exit block and parent BranchPoint
 /// \param op2 is the other BadEdgeScore to compare to
 /// \return \b true is \b this should be ordered before \b op2
-bool TraceDAG::BadEdgeScore::operator<(const BadEdgeScore& op2) const
-
-{
+bool TraceDAG::BadEdgeScore::operator<(const BadEdgeScore& op2) const {
     int4 thisind = exitproto->getIndex();
     int4 op2ind = op2.exitproto->getIndex();
     if (thisind != op2ind) // Sort on exit block being traced to
@@ -681,9 +629,7 @@ bool TraceDAG::BadEdgeScore::operator<(const BadEdgeScore& op2) const
 /// This adds the BlockTrace to the list of potential unstructured edges.
 /// Then patch up the BranchPoint/BlockTrace/pathout hierarchy.
 /// \param trace is the indicated BlockTrace to remove
-void TraceDAG::removeTrace(BlockTrace* trace)
-
-{
+void TraceDAG::removeTrace(BlockTrace* trace) {
     // Record that we should now treat this edge like goto
     likelygoto.emplace_back(trace->bottom, trace->destnode);                            // Create goto record
     trace->destnode->setVisitCount(trace->destnode->getVisitCount() + trace->edgelump); // Ignore edge(s)
@@ -719,9 +665,7 @@ void TraceDAG::removeTrace(BlockTrace* trace)
 /// For each conflicting BlockTrace, calculate the minimum distance between it and any other BlockTrace.
 /// \param start is the beginning of the list of conflicting BlockTraces (annotated as BadEdgeScore)
 /// \param end is the end of the list of conflicting BlockTraces
-void TraceDAG::processExitConflict(list<BadEdgeScore>::iterator start, list<BadEdgeScore>::iterator end)
-
-{
+void TraceDAG::processExitConflict(list<BadEdgeScore>::iterator start, list<BadEdgeScore>::iterator end) {
     list<BadEdgeScore>::iterator iter;
     BranchPoint* startbp;
 
@@ -755,9 +699,7 @@ void TraceDAG::processExitConflict(list<BadEdgeScore>::iterator start, list<BadE
 /// the BadEdgeScore class, then select the BlockTrace which is the most likely
 /// candidate for an unstructured edge.
 /// \return the BlockTrace corresponding to the unstructured edge
-TraceDAG::BlockTrace* TraceDAG::selectBadEdge(void)
-
-{
+TraceDAG::BlockTrace* TraceDAG::selectBadEdge(void) {
     list<BadEdgeScore> badedgelist;
     list<BlockTrace*>::const_iterator aiter;
     for (aiter = activetrace.begin(); aiter != activetrace.end(); ++aiter) {
@@ -811,9 +753,7 @@ TraceDAG::BlockTrace* TraceDAG::selectBadEdge(void)
 }
 
 /// \param trace is the BlockTrace to mark as \e active
-void TraceDAG::insertActive(BlockTrace* trace)
-
-{
+void TraceDAG::insertActive(BlockTrace* trace) {
     activetrace.push_back(trace);
     list<BlockTrace*>::iterator iter = activetrace.end();
     --iter;
@@ -823,9 +763,7 @@ void TraceDAG::insertActive(BlockTrace* trace)
 }
 
 /// \param trace is the BlockTrace to be unmarked
-void TraceDAG::removeActive(BlockTrace* trace)
-
-{
+void TraceDAG::removeActive(BlockTrace* trace) {
     activetrace.erase(trace->activeiter);
     trace->flags &= ~((uint4)BlockTrace::f_active);
     activecount -= 1;
@@ -835,9 +773,7 @@ void TraceDAG::removeActive(BlockTrace* trace)
 /// A FlowBlock node can only be \e opened if all the incoming edges have been traced.
 /// \param trace is the given BlockTrace to push
 /// \return \b true is the new node can be opened
-bool TraceDAG::checkOpen(BlockTrace* trace)
-
-{
+bool TraceDAG::checkOpen(BlockTrace* trace) {
     if (trace->isTerminal())
         return false; // Already been opened
     bool isroot = false;
@@ -866,9 +802,7 @@ bool TraceDAG::checkOpen(BlockTrace* trace)
 /// create a new BranchPoint at that node, and set up new sub-traces.
 /// \param parent is the given BlockTrace to split
 /// \return an iterator (within the \e active list) to the new BlockTrace objects
-list<TraceDAG::BlockTrace*>::iterator TraceDAG::openBranch(BlockTrace* parent)
-
-{
+list<TraceDAG::BlockTrace*>::iterator TraceDAG::openBranch(BlockTrace* parent) {
     BranchPoint* newbranch = new BranchPoint(parent);
     parent->derivedbp = newbranch;
     if (newbranch->paths.size() == 0) { // No new traces, return immediately to parent trace
@@ -893,9 +827,7 @@ list<TraceDAG::BlockTrace*>::iterator TraceDAG::openBranch(BlockTrace* parent)
 /// \param trace is the given BlockTrace
 /// \param exitblock will hold the passed back exit block
 /// \return \b true is the BlockTrace can be retired
-bool TraceDAG::checkRetirement(BlockTrace* trace, FlowBlock*& exitblock)
-
-{
+bool TraceDAG::checkRetirement(BlockTrace* trace, FlowBlock*& exitblock) {
     if (trace->pathout != 0)
         return false; // Only check, if this is the first sibling
     BranchPoint* bp = trace->top;
@@ -934,9 +866,7 @@ bool TraceDAG::checkRetirement(BlockTrace* trace, FlowBlock*& exitblock)
 /// \param bp is the given BranchPoint
 /// \param exitblock is unique exit FlowBlock (calculated by checkRetirement())
 /// \return an iterator to the next \e active BlockTrace to examine
-list<TraceDAG::BlockTrace*>::iterator TraceDAG::retireBranch(BranchPoint* bp, FlowBlock* exitblock)
-
-{
+list<TraceDAG::BlockTrace*>::iterator TraceDAG::retireBranch(BranchPoint* bp, FlowBlock* exitblock) {
     FlowBlock* edgeout_bl = (FlowBlock*)0;
     int4 edgelump_sum = 0;
 
@@ -973,9 +903,7 @@ list<TraceDAG::BlockTrace*>::iterator TraceDAG::retireBranch(BranchPoint* bp, Fl
 
 /// The \b visitcount field is only modified in removeTrace() whenever we put an edge
 /// in the \b likelygoto list.
-void TraceDAG::clearVisitCount(void)
-
-{
+void TraceDAG::clearVisitCount(void) {
     list<FloatingEdge>::const_iterator iter;
     for (iter = likelygoto.begin(); iter != likelygoto.end(); ++iter)
         (*iter).getBottom()->setVisitCount(0);
@@ -989,18 +917,14 @@ TraceDAG::TraceDAG(list<FloatingEdge>& lg) : likelygoto(lg) {
     finishblock = (FlowBlock*)0;
 }
 
-TraceDAG::~TraceDAG(void)
-
-{
+TraceDAG::~TraceDAG(void) {
     for (int4 i = 0; i < branchlist.size(); ++i)
         delete branchlist[i];
 }
 
 /// Given the registered root FlowBlocks, create the initial (virtual) BranchPoint
 /// and an associated BlockTrace for each root FlowBlock.
-void TraceDAG::initialize(void)
-
-{
+void TraceDAG::initialize(void) {
     BranchPoint* rootBranch = new BranchPoint(); // Create a virtual BranchPoint for all entry points
     branchlist.push_back(rootBranch);
 
@@ -1014,9 +938,7 @@ void TraceDAG::initialize(void)
 /// From the root BranchPoint, recursively push the trace. At any point where pushing
 /// is no longer possible, select an appropriate edge to remove and add it to the
 /// list of likely unstructured edges.  Then continue pushing the trace.
-void TraceDAG::pushBranches(void)
-
-{
+void TraceDAG::pushBranches(void) {
     FlowBlock* exitblock;
 
     current_activeiter = activetrace.begin();
@@ -1049,9 +971,7 @@ void TraceDAG::pushBranches(void)
 /// \param looptop is the top of the loop
 /// \param looporder is the ordered list of LoopBody records
 /// \return the LoopBody or NULL if none found
-LoopBody* LoopBody::find(FlowBlock* looptop, const vector<LoopBody*>& looporder)
-
-{
+LoopBody* LoopBody::find(FlowBlock* looptop, const vector<LoopBody*>& looporder) {
     int4 min = 0;
     int4 max = looporder.size() - 1;
     while (min <= max) {
@@ -1068,9 +988,7 @@ LoopBody* LoopBody::find(FlowBlock* looptop, const vector<LoopBody*>& looporder)
 }
 
 /// \param body is the list of FlowBlock nodes that have been marked
-void LoopBody::clearMarks(vector<FlowBlock*>& body)
-
-{
+void LoopBody::clearMarks(vector<FlowBlock*>& body) {
     for (int4 i = 0; i < body.size(); ++i)
         body[i]->clearMark();
 }
@@ -1081,9 +999,7 @@ void LoopBody::clearMarks(vector<FlowBlock*>& body)
 /// mark them and put them in a list/
 /// \param root is the given FlowBlock root
 /// \param body is the container to hold the list of reachable nodes
-void CollapseStructure::onlyReachableFromRoot(FlowBlock* root, vector<FlowBlock*>& body)
-
-{
+void CollapseStructure::onlyReachableFromRoot(FlowBlock* root, vector<FlowBlock*>& body) {
     vector<FlowBlock*> trial;
     int4 i = 0;
     root->setMark();
@@ -1113,9 +1029,7 @@ void CollapseStructure::onlyReachableFromRoot(FlowBlock* root, vector<FlowBlock*
 /// The FlowBlock objects in the \b body must all be marked.
 /// \param body is the list of FlowBlock objects in the body
 /// \return the number of edges that were marked as \e unstructured
-int4 CollapseStructure::markExitsAsGotos(vector<FlowBlock*>& body)
-
-{
+int4 CollapseStructure::markExitsAsGotos(vector<FlowBlock*>& body) {
     int4 changecount = 0;
     for (int4 i = 0; i < body.size(); ++i) {
         FlowBlock* bl = body[i];
@@ -1138,9 +1052,7 @@ int4 CollapseStructure::markExitsAsGotos(vector<FlowBlock*>& body)
 /// edges from that subset into another.  The exiting edges for this subset are marked
 /// as \e unstructured \e gotos and \b true is returned.
 /// \return true if any cross-over edges were found (and marked)
-bool CollapseStructure::clipExtraRoots(void)
-
-{
+bool CollapseStructure::clipExtraRoots(void) {
     for (int4 i = 1; i < graph.getSize(); ++i) { // Skip the canonical root
         FlowBlock* bl = graph.getBlock(i);
         if (bl->sizeIn() != 0)
@@ -1157,9 +1069,7 @@ bool CollapseStructure::clipExtraRoots(void)
 
 /// Identify all the distinct loops in the graph (via their back-edge) and create a LoopBody record.
 /// \param looporder is the container that will hold the LoopBody record for each loop
-void CollapseStructure::labelLoops(vector<LoopBody*>& looporder)
-
-{
+void CollapseStructure::labelLoops(vector<LoopBody*>& looporder) {
     for (int4 i = 0; i < graph.getSize(); ++i) {
         FlowBlock* bl = graph.getBlock(i);
         int4 sizein = bl->sizeIn();
@@ -1179,9 +1089,7 @@ void CollapseStructure::labelLoops(vector<LoopBody*>& looporder)
 /// Find the loop bodies, then:
 ///   - Label all edges which exit their loops.
 ///   - Generate a partial order on the loop bodies.
-void CollapseStructure::orderLoopBodies(void)
-
-{
+void CollapseStructure::orderLoopBodies(void) {
     vector<LoopBody*> looporder;
     labelLoops(looporder);
     if (!loopbody.empty()) {
@@ -1223,9 +1131,7 @@ void CollapseStructure::orderLoopBodies(void)
 /// Find the current innermost loop, make sure its \e likely \e goto edges are calculated.
 /// If there are no loops, make sure the \e likely \e goto edges are calculated for the final DAG.
 /// \return true if there are likely \e unstructured edges left to provide
-bool CollapseStructure::updateLoopBody(void)
-
-{
+bool CollapseStructure::updateLoopBody(void) {
     if (finaltrace) { // If we've already performed trace on DAG with no likely goto edges
         return false; // don't repeat the trace
     }
@@ -1288,9 +1194,7 @@ bool CollapseStructure::updateLoopBody(void)
 /// may involve updating which loop is currently innermost and throwing
 /// out potential edges whose endpoints have already been collapsed.
 /// \return the FlowBlock whose outgoing edge was marked \e unstructured or NULL
-FlowBlock* CollapseStructure::selectGoto(void)
-
-{
+FlowBlock* CollapseStructure::selectGoto(void) {
     while (updateLoopBody()) {
         while (likelyiter != likelygoto.end()) {
             int4 outedge;
@@ -1312,9 +1216,7 @@ FlowBlock* CollapseStructure::selectGoto(void)
 /// The final edge can be an exit or loopback
 /// \param bl is the given FlowBlock
 /// \return \b true if the structure was applied
-bool CollapseStructure::ruleBlockCat(FlowBlock* bl)
-
-{
+bool CollapseStructure::ruleBlockCat(FlowBlock* bl) {
     FlowBlock *outblock, *outbl2;
 
     if (bl->sizeOut() != 1)
@@ -1360,9 +1262,7 @@ bool CollapseStructure::ruleBlockCat(FlowBlock* bl)
 /// be \e exit or \e loopback
 /// \param bl is the given FlowBlock
 /// \return \b true if the structure was applied
-bool CollapseStructure::ruleBlockOr(FlowBlock* bl)
-
-{
+bool CollapseStructure::ruleBlockOr(FlowBlock* bl) {
     FlowBlock *orblock, *clauseblock;
     int4 i, j;
 
@@ -1433,9 +1333,7 @@ bool CollapseStructure::ruleBlockOr(FlowBlock* bl)
 /// The outgoing edges can be \e exit or \e loopbottom.
 /// \param bl is the given FlowBlock
 /// \return \b true if the structure was applied
-bool CollapseStructure::ruleBlockProperIf(FlowBlock* bl)
-
-{
+bool CollapseStructure::ruleBlockProperIf(FlowBlock* bl) {
     FlowBlock *clauseblock, *outblock;
     int4 i;
 
@@ -1483,9 +1381,7 @@ bool CollapseStructure::ruleBlockProperIf(FlowBlock* bl)
 /// The returning edges can be \e exit or \e loopback.
 /// \param bl is the given FlowBlock
 /// \return \b true if the structure was applied
-bool CollapseStructure::ruleBlockIfElse(FlowBlock* bl)
-
-{
+bool CollapseStructure::ruleBlockIfElse(FlowBlock* bl) {
     FlowBlock *tc, *fc, *outblock;
 
     if (bl->sizeOut() != 2)
@@ -1531,9 +1427,7 @@ bool CollapseStructure::ruleBlockIfElse(FlowBlock* bl)
 /// Create or update the BlockGoto or BlockMultiGoto structure.
 /// \param bl is the given FlowBlock
 /// \return \b true if the structure was applied
-bool CollapseStructure::ruleBlockGoto(FlowBlock* bl)
-
-{
+bool CollapseStructure::ruleBlockGoto(FlowBlock* bl) {
     int4 sizeout = bl->sizeOut();
     for (int4 i = 0; i < sizeout; ++i) {
         if (bl->isGotoOut(i)) {
@@ -1562,9 +1456,7 @@ bool CollapseStructure::ruleBlockGoto(FlowBlock* bl)
 /// starting with the given FlowBlock.
 /// \param bl is the given FlowBlock
 /// \return \b true if the structure was applied
-bool CollapseStructure::ruleBlockIfNoExit(FlowBlock* bl)
-
-{
+bool CollapseStructure::ruleBlockIfNoExit(FlowBlock* bl) {
     FlowBlock* clauseblock;
     int4 i;
 
@@ -1615,9 +1507,7 @@ bool CollapseStructure::ruleBlockIfNoExit(FlowBlock* bl)
 /// Any \e break or \e continue must have already been collapsed as some form of \e goto.
 /// \param bl is the given FlowBlock
 /// \return \b true if the structure was applied
-bool CollapseStructure::ruleBlockWhileDo(FlowBlock* bl)
-
-{
+bool CollapseStructure::ruleBlockWhileDo(FlowBlock* bl) {
     FlowBlock* clauseblock;
     int4 i;
 
@@ -1663,9 +1553,7 @@ bool CollapseStructure::ruleBlockWhileDo(FlowBlock* bl)
 /// Any \e break and \e continue must have already been collapsed as some form of \e goto.
 /// \param bl is the given FlowBlock
 /// \return \b true if the structure was applied
-bool CollapseStructure::ruleBlockDoWhile(FlowBlock* bl)
-
-{
+bool CollapseStructure::ruleBlockDoWhile(FlowBlock* bl) {
     int4 i;
 
     if (bl->sizeOut() != 2)
@@ -1692,9 +1580,7 @@ bool CollapseStructure::ruleBlockDoWhile(FlowBlock* bl)
 /// Try to find a loop structure with no exits, starting at the given FlowBlock.
 /// \param bl is the given FlowBlock
 /// \return \b true if the structure was applied
-bool CollapseStructure::ruleBlockInfLoop(FlowBlock* bl)
-
-{
+bool CollapseStructure::ruleBlockInfLoop(FlowBlock* bl) {
     if (bl->sizeOut() != 1)
         return false; // Must only be one way out
 
@@ -1723,9 +1609,7 @@ bool CollapseStructure::ruleBlockInfLoop(FlowBlock* bl)
 /// \param switchbl is the entry FlowBlock for the switch
 /// \param exitblock is the designated exit FlowBlock for the switch
 /// \return true if there are no \e skip edges
-bool CollapseStructure::checkSwitchSkips(FlowBlock* switchbl, FlowBlock* exitblock)
-
-{
+bool CollapseStructure::checkSwitchSkips(FlowBlock* switchbl, FlowBlock* exitblock) {
     if (exitblock == (FlowBlock*)0)
         return true;
 
@@ -1767,9 +1651,7 @@ bool CollapseStructure::checkSwitchSkips(FlowBlock* switchbl, FlowBlock* exitblo
 /// Try to find a switch structure, starting with the given FlowBlock.
 /// \param bl is the given FlowBlock
 /// \return \b true if the structure was applied
-bool CollapseStructure::ruleBlockSwitch(FlowBlock* bl)
-
-{
+bool CollapseStructure::ruleBlockSwitch(FlowBlock* bl) {
     if (!bl->isSwitchOut())
         return false;
     FlowBlock* exitblock = (FlowBlock*)0;
@@ -1860,9 +1742,7 @@ bool CollapseStructure::ruleBlockSwitch(FlowBlock* bl)
 /// with the given switch FlowBlock.
 /// \param bl is the given FlowBlock
 /// \return \b true if the structure was applied
-bool CollapseStructure::ruleCaseFallthru(FlowBlock* bl)
-
-{
+bool CollapseStructure::ruleCaseFallthru(FlowBlock* bl) {
     if (!bl->isSwitchOut())
         return false;
     int4 sizeout = bl->sizeOut();
@@ -1903,9 +1783,7 @@ bool CollapseStructure::ruleCaseFallthru(FlowBlock* bl)
 /// If handed a particular FlowBlock, try simplifying from that block first.
 /// \param targetbl is the FlowBlock to start from or NULL
 /// \return the count of \e isolated FlowBlocks (with no incoming or outgoing edges)
-int4 CollapseStructure::collapseInternal(FlowBlock* targetbl)
-
-{
+int4 CollapseStructure::collapseInternal(FlowBlock* targetbl) {
     int4 index;
     bool change, fullchange;
     int4 isolated_count;
@@ -1988,9 +1866,7 @@ int4 CollapseStructure::collapseInternal(FlowBlock* targetbl)
 }
 
 /// Simplify just the conditional AND/OR constructions.
-void CollapseStructure::collapseConditions(void)
-
-{
+void CollapseStructure::collapseConditions(void) {
     bool change;
     do {
         change = false;
@@ -2009,9 +1885,7 @@ CollapseStructure::CollapseStructure(BlockGraph& g) : graph(g) {
 }
 
 /// Collapse everything in the control-flow graph to isolated blocks with no inputs and outputs.
-void CollapseStructure::collapseAll(void)
-
-{
+void CollapseStructure::collapseAll(void) {
     int4 isolated_count;
 
     finaltrace = false;
@@ -2030,9 +1904,7 @@ void CollapseStructure::collapseAll(void)
 /// Compare based on the creation index of \b side1 first then \b side2
 /// \param op2 is the MergePair to compare to \b this
 /// \return \b true if \b this comes before \b op2
-bool ConditionalJoin::MergePair::operator<(const MergePair& op2) const
-
-{
+bool ConditionalJoin::MergePair::operator<(const MergePair& op2) const {
     uint4 s1 = side1->getCreateIndex();
     uint4 s2 = op2.side1->getCreateIndex();
     if (s1 != s2)
@@ -2044,9 +1916,7 @@ bool ConditionalJoin::MergePair::operator<(const MergePair& op2) const
 /// expressions are equivalent, up to Varnodes that need to be merged.
 /// Any Varnode pairs that need to be merged are put in the \b mergeneed map.
 /// \return \b true if there are matching conditions
-bool ConditionalJoin::findDups(void)
-
-{
+bool ConditionalJoin::findDups(void) {
     cbranch1 = block1->lastOp();
     if (cbranch1->code() != CPUI_CBRANCH)
         return false;
@@ -2098,9 +1968,7 @@ bool ConditionalJoin::findDups(void)
 /// \param exit is the exit block
 /// \param in1 is the index of the edge coming from \b block1
 /// \param in2 is the index of the edge coming from \b block2
-void ConditionalJoin::checkExitBlock(BlockBasic* exit, int4 in1, int4 in2)
-
-{
+void ConditionalJoin::checkExitBlock(BlockBasic* exit, int4 in1, int4 in2) {
     list<PcodeOp*>::const_iterator iter, enditer;
 
     iter = exit->beginOp();
@@ -2125,9 +1993,7 @@ void ConditionalJoin::checkExitBlock(BlockBasic* exit, int4 in1, int4 in2)
 /// \param exit is the exit block
 /// \param in1 is the index of the incoming edge from \b block1
 /// \param in2 is the index of the incoming edge from \b block2
-void ConditionalJoin::cutDownMultiequals(BlockBasic* exit, int4 in1, int4 in2)
-
-{
+void ConditionalJoin::cutDownMultiequals(BlockBasic* exit, int4 in1, int4 in2) {
     list<PcodeOp*>::const_iterator iter, enditer;
 
     int4 lo, hi;
@@ -2165,9 +2031,7 @@ void ConditionalJoin::cutDownMultiequals(BlockBasic* exit, int4 in1, int4 in2)
 
 /// Create a new Varnode and its defining MULTIEQUAL operation
 /// for each MergePair in the map.
-void ConditionalJoin::setupMultiequals(void)
-
-{
+void ConditionalJoin::setupMultiequals(void) {
     map<MergePair, Varnode*>::iterator iter;
 
     for (iter = mergeneed.begin(); iter != mergeneed.end(); ++iter) {
@@ -2186,9 +2050,7 @@ void ConditionalJoin::setupMultiequals(void)
 }
 
 /// Remove the other CBRANCH
-void ConditionalJoin::moveCbranch(void)
-
-{
+void ConditionalJoin::moveCbranch(void) {
     Varnode* vn1 = cbranch1->getIn(1);
     Varnode* vn2 = cbranch2->getIn(1);
     data.opUninsert(cbranch1);
@@ -2208,9 +2070,7 @@ void ConditionalJoin::moveCbranch(void)
 /// \param b1 is the BlockBasic exhibiting one side of the split
 /// \param b2 is the BlockBasic on the other side of the split
 /// \return \b true if the conditions for merging are met
-bool ConditionalJoin::match(BlockBasic* b1, BlockBasic* b2)
-
-{
+bool ConditionalJoin::match(BlockBasic* b1, BlockBasic* b2) {
     block1 = b1;
     block2 = b2;
     // Check for the ConditionalJoin block pattern
@@ -2243,9 +2103,7 @@ bool ConditionalJoin::match(BlockBasic* b1, BlockBasic* b2)
 }
 
 /// All the conditions have been met.  Go ahead and do the join.
-void ConditionalJoin::execute(void)
-
-{
+void ConditionalJoin::execute(void) {
     joinblock =
         data.nodeJoinCreateBlock(block1, block2, exita, exitb, (a_in1 > a_in2), (b_in1 > b_in2), cbranch1->getAddr());
     setupMultiequals();
@@ -2260,16 +2118,12 @@ void ConditionalJoin::clear(void)
     mergeneed.clear();
 }
 
-int4 ActionStructureTransform::apply(Funcdata& data)
-
-{
+int4 ActionStructureTransform::apply(Funcdata& data) {
     data.getStructure().finalTransform(data, allowOpMoves);
     return 0;
 }
 
-int4 ActionNormalizeBranches::apply(Funcdata& data)
-
-{
+int4 ActionNormalizeBranches::apply(Funcdata& data) {
     const BlockGraph& graph(data.getBasicBlocks());
     vector<PcodeOp*> fliplist;
 
@@ -2293,9 +2147,7 @@ int4 ActionNormalizeBranches::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionPreferComplement::apply(Funcdata& data)
-
-{
+int4 ActionPreferComplement::apply(Funcdata& data) {
     BlockGraph& graph(data.getStructure());
 
     if (graph.getSize() == 0)
@@ -2325,9 +2177,7 @@ int4 ActionPreferComplement::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionBlockStructure::apply(Funcdata& data)
-
-{
+int4 ActionBlockStructure::apply(Funcdata& data) {
     BlockGraph& graph(data.getStructure());
 
     // Check if already structured
@@ -2343,9 +2193,7 @@ int4 ActionBlockStructure::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionFinalStructure::apply(Funcdata& data)
-
-{
+int4 ActionFinalStructure::apply(Funcdata& data) {
     BlockGraph& graph(data.getStructure());
 
     graph.orderBlocks();
@@ -2362,9 +2210,7 @@ int4 ActionFinalStructure::apply(Funcdata& data)
 /// edge to a RETURN block.
 /// \param parent is a FlowBlock that ends in a RETURN operation
 /// \param vec will hold the \e goto blocks
-void ActionReturnSplit::gatherReturnGotos(FlowBlock* parent, vector<FlowBlock*>& vec)
-
-{
+void ActionReturnSplit::gatherReturnGotos(FlowBlock* parent, vector<FlowBlock*>& vec) {
     FlowBlock *bl, *ret;
 
     for (int4 i = 0; i < parent->sizeIn(); ++i) {
@@ -2397,9 +2243,7 @@ void ActionReturnSplit::gatherReturnGotos(FlowBlock* parent, vector<FlowBlock*>&
 /// is, the block is deemed too complicated to split.
 /// \param b is the given BasicBlock
 /// \return \b true if the block can be split
-bool ActionReturnSplit::isSplittable(BlockBasic* b)
-
-{
+bool ActionReturnSplit::isSplittable(BlockBasic* b) {
     list<PcodeOp*>::const_iterator iter;
     PcodeOp* op;
 
@@ -2424,9 +2268,7 @@ bool ActionReturnSplit::isSplittable(BlockBasic* b)
     return true;
 }
 
-int4 ActionReturnSplit::apply(Funcdata& data)
-
-{
+int4 ActionReturnSplit::apply(Funcdata& data) {
     PcodeOp* op;
     BlockBasic* parent;
     FlowBlock* bl;
@@ -2489,9 +2331,7 @@ int4 ActionReturnSplit::apply(Funcdata& data)
     return 0;
 }
 
-int4 ActionNodeJoin::apply(Funcdata& data)
-
-{
+int4 ActionNodeJoin::apply(Funcdata& data) {
     const BlockGraph& graph(data.getBasicBlocks());
     if (graph.getSize() == 0)
         return 0;

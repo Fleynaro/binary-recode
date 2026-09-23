@@ -56,9 +56,7 @@ ElementId ELEM_CONSUME_REMAINING = ElementId("consume_remaining", 288);
 /// \param point is the index of the first overlap
 /// \param big is the big overlapping Primitive
 /// \return the index of the next Primitive after the overlap or -1 if the overlap is invalid
-int4 PrimitiveExtractor::checkOverlap(vector<Primitive>& res, vector<Primitive>& small, int4 point, Primitive& big)
-
-{
+int4 PrimitiveExtractor::checkOverlap(vector<Primitive>& res, vector<Primitive>& small, int4 point, Primitive& big) {
     int4 endOff = big.offset + big.dt->getAlignSize();
     // If big data-type is a float, let smaller primitives override it, otherwise we keep the big primitive
     bool useSmall = big.dt->getMetatype() == TYPE_FLOAT;
@@ -89,9 +87,7 @@ int4 PrimitiveExtractor::checkOverlap(vector<Primitive>& res, vector<Primitive>&
 /// \param first is the first list of Primitives
 /// \param second is the second list
 /// \return \b true if a refinement was successfully constructed
-bool PrimitiveExtractor::commonRefinement(vector<Primitive>& first, vector<Primitive>& second)
-
-{
+bool PrimitiveExtractor::commonRefinement(vector<Primitive>& first, vector<Primitive>& second) {
     int4 firstPoint = 0;
     int4 secondPoint = 0;
     vector<Primitive> common;
@@ -141,9 +137,7 @@ bool PrimitiveExtractor::commonRefinement(vector<Primitive>& first, vector<Primi
 /// \param max is the maximum number primitives allowed for \b this extraction
 /// \param offset is the starting offset of the union within the parent
 /// \return \b true if a common refinement was found and appended
-bool PrimitiveExtractor::handleUnion(TypeUnion* dt, int4 max, int4 offset)
-
-{
+bool PrimitiveExtractor::handleUnion(TypeUnion* dt, int4 max, int4 offset) {
     if ((flags & union_invalid) != 0)
         return false;
     int4 num = dt->numDepend();
@@ -181,9 +175,7 @@ bool PrimitiveExtractor::handleUnion(TypeUnion* dt, int4 max, int4 offset)
 /// \param max is the maximum number of primitives to extract before giving up
 /// \param offset is the starting offset to associate with the first primitive
 /// \return \b true if all primitives were extracted
-bool PrimitiveExtractor::extract(Datatype* dt, int4 max, int4 offset)
-
-{
+bool PrimitiveExtractor::extract(Datatype* dt, int4 max, int4 offset) {
     switch (dt->getMetatype()) {
         case TYPE_UNKNOWN:
             flags |= unknown_element; ///< Mark that the data-type contains an unknown primitive
@@ -243,9 +235,7 @@ bool PrimitiveExtractor::extract(Datatype* dt, int4 max, int4 offset)
 /// \param unionIllegal is \b true if unions encountered during extraction are considered illegal
 /// \param offset is the starting offset to associate with the data-type
 /// \param max is the maximum number of primitives to extract before giving up
-PrimitiveExtractor::PrimitiveExtractor(Datatype* dt, bool unionIllegal, int offset, int4 max)
-
-{
+PrimitiveExtractor::PrimitiveExtractor(Datatype* dt, bool unionIllegal, int offset, int4 max) {
     flags = unionIllegal ? union_invalid : 0;
     if (!extract(dt, max, offset))
         flags |= invalid;
@@ -253,9 +243,7 @@ PrimitiveExtractor::PrimitiveExtractor(Datatype* dt, bool unionIllegal, int offs
 
 /// \param decoder is the given stream decoder
 /// \return the new data-type filter instance
-DatatypeFilter* DatatypeFilter::decodeFilter(Decoder& decoder)
-
-{
+DatatypeFilter* DatatypeFilter::decodeFilter(Decoder& decoder) {
     unique_ptr<DatatypeFilter> filter;
     uint4 elemId = decoder.openElement(ELEM_DATATYPE);
     string nm = decoder.readString(ATTRIB_NAME);
@@ -276,9 +264,7 @@ DatatypeFilter* DatatypeFilter::decodeFilter(Decoder& decoder)
 /// Parse the given string as a comma or space separated list of decimal integers,
 /// populating the \b sizes set.
 /// \param str is the given string to parse
-void SizeRestrictedFilter::initFromSizeList(const string& str)
-
-{
+void SizeRestrictedFilter::initFromSizeList(const string& str) {
     istringstream s(str);
     int4 val;
     for (;;) {
@@ -303,9 +289,7 @@ void SizeRestrictedFilter::initFromSizeList(const string& str)
     }
 }
 
-SizeRestrictedFilter::SizeRestrictedFilter(int4 min, int4 max)
-
-{
+SizeRestrictedFilter::SizeRestrictedFilter(int4 min, int4 max) {
     minSize = min;
     maxSize = max;
     if (maxSize == 0 && minSize >= 0) {
@@ -314,9 +298,7 @@ SizeRestrictedFilter::SizeRestrictedFilter(int4 min, int4 max)
     }
 }
 
-SizeRestrictedFilter::SizeRestrictedFilter(const SizeRestrictedFilter& op2)
-
-{
+SizeRestrictedFilter::SizeRestrictedFilter(const SizeRestrictedFilter& op2) {
     minSize = op2.minSize;
     maxSize = op2.maxSize;
     sizes = op2.sizes;
@@ -327,9 +309,7 @@ SizeRestrictedFilter::SizeRestrictedFilter(const SizeRestrictedFilter& op2)
 /// also check that the particular size is in the enumerated set.
 /// \param dt is the data-type to test
 /// \return \b true if the data-type meets the size restrictions
-bool SizeRestrictedFilter::filterOnSize(Datatype* dt) const
-
-{
+bool SizeRestrictedFilter::filterOnSize(Datatype* dt) const {
     if (maxSize == 0)
         return true; // maxSize of 0 means no size filtering is performed
     if (!sizes.empty()) {
@@ -338,9 +318,7 @@ bool SizeRestrictedFilter::filterOnSize(Datatype* dt) const
     return (dt->getSize() >= minSize && dt->getSize() <= maxSize);
 }
 
-void SizeRestrictedFilter::decode(Decoder& decoder)
-
-{
+void SizeRestrictedFilter::decode(Decoder& decoder) {
     for (;;) {
         uint4 attribId = decoder.getNextAttributeId();
         if (attribId == 0)
@@ -366,9 +344,7 @@ void SizeRestrictedFilter::decode(Decoder& decoder)
     }
 }
 
-MetaTypeFilter::MetaTypeFilter(type_metatype meta)
-
-{
+MetaTypeFilter::MetaTypeFilter(type_metatype meta) {
     metaType = meta;
 }
 
@@ -380,17 +356,13 @@ MetaTypeFilter::MetaTypeFilter(const MetaTypeFilter& op2) : SizeRestrictedFilter
     metaType = op2.metaType;
 }
 
-bool MetaTypeFilter::filter(Datatype* dt) const
-
-{
+bool MetaTypeFilter::filter(Datatype* dt) const {
     if (dt->getMetatype() != metaType)
         return false;
     return filterOnSize(dt);
 }
 
-HomogeneousAggregate::HomogeneousAggregate(type_metatype meta)
-
-{
+HomogeneousAggregate::HomogeneousAggregate(type_metatype meta) {
     metaType = meta;
     maxPrimitives = 4;
 }
@@ -406,9 +378,7 @@ HomogeneousAggregate::HomogeneousAggregate(const HomogeneousAggregate& op2) : Si
     maxPrimitives = op2.maxPrimitives;
 }
 
-bool HomogeneousAggregate::filter(Datatype* dt) const
-
-{
+bool HomogeneousAggregate::filter(Datatype* dt) const {
     type_metatype meta = dt->getMetatype();
     if (meta != TYPE_ARRAY && meta != TYPE_STRUCT)
         return false;
@@ -445,9 +415,7 @@ void HomogeneousAggregate::decode(Decoder& decoder) {
 /// Otherwise return null
 /// \param decoder is the given stream decoder
 /// \return the new qualifier instance or null
-QualifierFilter* QualifierFilter::decodeFilter(Decoder& decoder)
-
-{
+QualifierFilter* QualifierFilter::decodeFilter(Decoder& decoder) {
     unique_ptr<QualifierFilter> filter;
     uint4 elemId = decoder.peekElement();
     if (elemId == ELEM_VARARGS)
@@ -464,31 +432,23 @@ QualifierFilter* QualifierFilter::decodeFilter(Decoder& decoder)
 
 /// The AndFilter assumes ownership of all the filters in the array and the original vector is cleared
 /// \param filters is the list of filters pulled into \b this filter
-AndFilter::AndFilter(vector<QualifierFilter*> filters)
-
-{
+AndFilter::AndFilter(vector<QualifierFilter*> filters) {
     subQualifiers.swap(filters);
 }
 
-AndFilter::~AndFilter(void)
-
-{
+AndFilter::~AndFilter(void) {
     for (int4 i = 0; i < subQualifiers.size(); ++i)
         delete subQualifiers[i];
 }
 
-QualifierFilter* AndFilter::clone(void) const
-
-{
+QualifierFilter* AndFilter::clone(void) const {
     vector<QualifierFilter*> newFilters;
     for (int4 i = 0; i < subQualifiers.size(); ++i)
         newFilters.push_back(subQualifiers[i]->clone());
     return new AndFilter(newFilters);
 }
 
-bool AndFilter::filter(const PrototypePieces& proto, int4 pos) const
-
-{
+bool AndFilter::filter(const PrototypePieces& proto, int4 pos) const {
     for (int4 i = 0; i < subQualifiers.size(); ++i) {
         if (!subQualifiers[i]->filter(proto, pos))
             return false;
@@ -496,18 +456,14 @@ bool AndFilter::filter(const PrototypePieces& proto, int4 pos) const
     return true;
 }
 
-bool VarargsFilter::filter(const PrototypePieces& proto, int4 pos) const
-
-{
+bool VarargsFilter::filter(const PrototypePieces& proto, int4 pos) const {
     if (proto.firstVarArgSlot < 0)
         return false;
     pos -= proto.firstVarArgSlot;
     return (pos >= firstPos && pos <= lastPos);
 }
 
-void VarargsFilter::decode(Decoder& decoder)
-
-{
+void VarargsFilter::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_VARARGS);
     for (;;) {
         uint4 attribId = decoder.getNextAttributeId();
@@ -521,39 +477,29 @@ void VarargsFilter::decode(Decoder& decoder)
     decoder.closeElement(elemId);
 }
 
-bool PositionMatchFilter::filter(const PrototypePieces& proto, int4 pos) const
-
-{
+bool PositionMatchFilter::filter(const PrototypePieces& proto, int4 pos) const {
     return (pos == position);
 }
 
-void PositionMatchFilter::decode(Decoder& decoder)
-
-{
+void PositionMatchFilter::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_POSITION);
     position = decoder.readSignedInteger(ATTRIB_INDEX);
     decoder.closeElement(elemId);
 }
 
-DatatypeMatchFilter::~DatatypeMatchFilter(void)
-
-{
+DatatypeMatchFilter::~DatatypeMatchFilter(void) {
     if (typeFilter != (DatatypeFilter*)0)
         delete typeFilter;
 }
 
-QualifierFilter* DatatypeMatchFilter::clone(void) const
-
-{
+QualifierFilter* DatatypeMatchFilter::clone(void) const {
     DatatypeMatchFilter* res = new DatatypeMatchFilter();
     res->position = position;
     res->typeFilter = typeFilter->clone();
     return res;
 }
 
-bool DatatypeMatchFilter::filter(const PrototypePieces& proto, int4 pos) const
-
-{
+bool DatatypeMatchFilter::filter(const PrototypePieces& proto, int4 pos) const {
     // The position of the current parameter being assigned, pos, is NOT used
     Datatype* dt;
     if (position < 0)
@@ -566,18 +512,14 @@ bool DatatypeMatchFilter::filter(const PrototypePieces& proto, int4 pos) const
     return typeFilter->filter(dt);
 }
 
-void DatatypeMatchFilter::decode(Decoder& decoder)
-
-{
+void DatatypeMatchFilter::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_DATATYPE_AT);
     position = decoder.readSignedInteger(ATTRIB_INDEX);
     typeFilter = DatatypeFilter::decodeFilter(decoder);
     decoder.closeElement(elemId);
 }
 
-bool AssignAction::fillinOutputMap(ParamActive* active) const
-
-{
+bool AssignAction::fillinOutputMap(ParamActive* active) const {
     return false; // Default implementation for an inactive action
 }
 
@@ -588,9 +530,7 @@ bool AssignAction::fillinOutputMap(ParamActive* active) const
 /// \param decoder is the stream decoder
 /// \param res is the resource set for the new action
 /// \return the new action
-AssignAction* AssignAction::decodeAction(Decoder& decoder, const ParamListStandard* res)
-
-{
+AssignAction* AssignAction::decodeAction(Decoder& decoder, const ParamListStandard* res) {
     unique_ptr<AssignAction> action;
     uint4 elemId = decoder.peekElement();
     if (elemId == ELEM_GOTO_STACK)
@@ -641,9 +581,7 @@ AssignAction* AssignAction::decodePrecondition(Decoder& decoder, const ParamList
 /// \param decoder is the stream decoder
 /// \param res is the resource set for the new sideeffect
 /// \return the new sideeffect
-AssignAction* AssignAction::decodeSideeffect(Decoder& decoder, const ParamListStandard* res)
-
-{
+AssignAction* AssignAction::decodeSideeffect(Decoder& decoder, const ParamListStandard* res) {
     unique_ptr<AssignAction> action;
     uint4 elemId = decoder.peekElement();
 
@@ -680,9 +618,7 @@ void AssignAction::justifyPieces(vector<VarnodeData>& pieces, int4 offset, bool 
     vndata.size -= offset;
 }
 
-void GotoStack::initializeEntry(void)
-
-{
+void GotoStack::initializeEntry(void) {
     stackEntry = resource->getStackEntry();
     if (stackEntry == (const ParamEntry*)0)
         throw LowlevelError("Cannot find matching <pentry> for action: goto_stack");
@@ -710,9 +646,7 @@ uint4 GotoStack::assignAddress(Datatype* dt, const PrototypePieces& proto, int4 
     return success;
 }
 
-bool GotoStack::fillinOutputMap(ParamActive* active) const
-
-{
+bool GotoStack::fillinOutputMap(ParamActive* active) const {
     int4 count = 0;
     for (int4 i = 0; i < active->getNumTrials(); ++i) {
         ParamTrial& trial(active->getTrial(i));
@@ -728,9 +662,7 @@ bool GotoStack::fillinOutputMap(ParamActive* active) const
     return (count == 1);
 }
 
-void GotoStack::decode(Decoder& decoder)
-
-{
+void GotoStack::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_GOTO_STACK);
     decoder.closeElement(elemId);
     initializeEntry();
@@ -755,18 +687,14 @@ uint4 ConvertToPointer::assignAddress(Datatype* dt, const PrototypePieces& proto
     return responseCode;
 }
 
-void ConvertToPointer::decode(Decoder& decoder)
-
-{
+void ConvertToPointer::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_CONVERT_TO_PTR);
     decoder.closeElement(elemId);
 }
 
 /// Find the first ParamEntry matching the \b resourceType, and the ParamEntry
 /// corresponding to the \e stack if \b consumeFromStack is set.
-void MultiSlotAssign::initializeEntries(void)
-
-{
+void MultiSlotAssign::initializeEntries(void) {
     resource->extractTiles(tiles, resourceType);
     stackEntry = resource->getStackEntry();
     if (tiles.size() == 0)
@@ -875,9 +803,7 @@ uint4 MultiSlotAssign::assignAddress(Datatype* dt, const PrototypePieces& proto,
     return success;
 }
 
-bool MultiSlotAssign::fillinOutputMap(ParamActive* active) const
-
-{
+bool MultiSlotAssign::fillinOutputMap(ParamActive* active) const {
     int4 count = 0;
     int4 curGroup = -1;
     int4 partial = -1;
@@ -928,9 +854,7 @@ bool MultiSlotAssign::fillinOutputMap(ParamActive* active) const
     return true;
 }
 
-void MultiSlotAssign::decode(Decoder& decoder)
-
-{
+void MultiSlotAssign::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_JOIN);
     for (;;) {
         uint4 attribId = decoder.getNextAttributeId();
@@ -988,9 +912,7 @@ uint4 MultiMemberAssign::assignAddress(Datatype* dt, const PrototypePieces& prot
     return success;
 }
 
-bool MultiMemberAssign::fillinOutputMap(ParamActive* active) const
-
-{
+bool MultiMemberAssign::fillinOutputMap(ParamActive* active) const {
     int4 count = 0;
     int4 curGroup = -1;
     for (int4 i = 0; i < active->getNumTrials(); ++i) {
@@ -1019,9 +941,7 @@ bool MultiMemberAssign::fillinOutputMap(ParamActive* active) const
     return true;
 }
 
-void MultiMemberAssign::decode(Decoder& decoder)
-
-{
+void MultiMemberAssign::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_JOIN_PER_PRIMITIVE);
     for (;;) {
         uint4 attribId = decoder.getNextAttributeId();
@@ -1035,9 +955,7 @@ void MultiMemberAssign::decode(Decoder& decoder)
 }
 
 /// Find the first ParamEntry matching the \b baseType, and the first matching \b altType.
-void MultiSlotDualAssign::initializeEntries(void)
-
-{
+void MultiSlotDualAssign::initializeEntries(void) {
     resource->extractTiles(baseTiles, baseType);
     resource->extractTiles(altTiles, altType);
     stackEntry = resource->getStackEntry();
@@ -1079,9 +997,7 @@ int4 MultiSlotDualAssign::getFirstUnused(int4 iter, const vector<const ParamEntr
 /// \param off is the starting offset of the section
 /// \param index is the index of the first primitive in the section
 /// \return 0 for a base tile, 1 for an alternate tile, -1 for boundary overlaps
-int4 MultiSlotDualAssign::getTileClass(const PrimitiveExtractor& primitives, int4 off, int4& index) const
-
-{
+int4 MultiSlotDualAssign::getTileClass(const PrimitiveExtractor& primitives, int4 off, int4& index) const {
     int4 res = 1;
     int4 count = 0;
     int4 endBoundary = off + tileSize;
@@ -1214,9 +1130,7 @@ uint4 MultiSlotDualAssign::assignAddress(Datatype* dt, const PrototypePieces& pr
     return success;
 }
 
-bool MultiSlotDualAssign::fillinOutputMap(ParamActive* active) const
-
-{
+bool MultiSlotDualAssign::fillinOutputMap(ParamActive* active) const {
     int4 count = 0;
     int4 curGroup = -1;
     int4 partial = -1;
@@ -1272,9 +1186,7 @@ bool MultiSlotDualAssign::fillinOutputMap(ParamActive* active) const
     return true;
 }
 
-void MultiSlotDualAssign::decode(Decoder& decoder)
-
-{
+void MultiSlotDualAssign::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_JOIN_DUAL_CLASS);
     for (;;) {
         uint4 attribId = decoder.getNextAttributeId();
@@ -1310,9 +1222,7 @@ uint4 ConsumeAs::assignAddress(Datatype* dt, const PrototypePieces& proto, int4 
     return resource->assignAddressFallback(resourceType, dt, true, status, res);
 }
 
-bool ConsumeAs::fillinOutputMap(ParamActive* active) const
-
-{
+bool ConsumeAs::fillinOutputMap(ParamActive* active) const {
     int4 count = 0;
     for (int4 i = 0; i < active->getNumTrials(); ++i) {
         ParamTrial& trial(active->getTrial(i));
@@ -1332,9 +1242,7 @@ bool ConsumeAs::fillinOutputMap(ParamActive* active) const
     return (count > 0);
 }
 
-void ConsumeAs::decode(Decoder& decoder)
-
-{
+void ConsumeAs::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_CONSUME);
     resourceType = string2typeclass(decoder.readString(ATTRIB_STORAGE));
     decoder.closeElement(elemId);
@@ -1349,9 +1257,7 @@ uint4 HiddenReturnAssign::assignAddress(Datatype* dt, const PrototypePieces& pro
     return retCode; // Signal to assignMap to use TYPECLASS_HIDDENRET
 }
 
-void HiddenReturnAssign::decode(Decoder& decoder)
-
-{
+void HiddenReturnAssign::decode(Decoder& decoder) {
     retCode = hiddenret_specialreg;
     uint4 elemId = decoder.openElement(ELEM_HIDDEN_RETURN);
     for (;;) {
@@ -1373,9 +1279,7 @@ void HiddenReturnAssign::decode(Decoder& decoder)
 }
 
 /// Find the first ParamEntry matching the \b resourceType.
-void ConsumeExtra::initializeEntries(void)
-
-{
+void ConsumeExtra::initializeEntries(void) {
     resource->extractTiles(tiles, resourceType);
     if (tiles.size() == 0)
         throw LowlevelError("Could not find matching resources for action: consume_extra");
@@ -1409,9 +1313,7 @@ uint4 ConsumeExtra::assignAddress(Datatype* dt, const PrototypePieces& proto, in
     return success;
 }
 
-void ConsumeExtra::decode(Decoder& decoder)
-
-{
+void ConsumeExtra::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_CONSUME_EXTRA);
     for (;;) {
         uint4 attribId = decoder.getNextAttributeId();
@@ -1428,9 +1330,7 @@ void ConsumeExtra::decode(Decoder& decoder)
 }
 
 /// Find the first ParamEntry matching the \b resourceType.
-void ConsumeRemaining::initializeEntries(void)
-
-{
+void ConsumeRemaining::initializeEntries(void) {
     resource->extractTiles(tiles, resourceType);
     if (tiles.size() == 0)
         throw LowlevelError("Could not find matching resources for action: consume_remaining");
@@ -1458,18 +1358,14 @@ uint4 ConsumeRemaining::assignAddress(Datatype* dt, const PrototypePieces& proto
     return success;
 }
 
-void ConsumeRemaining::decode(Decoder& decoder)
-
-{
+void ConsumeRemaining::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_CONSUME_REMAINING);
     resourceType = string2typeclass(decoder.readString(ATTRIB_STORAGE));
     decoder.closeElement(elemId);
     initializeEntries();
 }
 
-void ExtraStack::initializeEntry(void)
-
-{
+void ExtraStack::initializeEntry(void) {
     stackEntry = resource->getStackEntry();
     if (stackEntry == (const ParamEntry*)0)
         throw LowlevelError("Cannot find matching <pentry> for action: extra_stack");
@@ -1520,9 +1416,7 @@ uint4 ExtraStack::assignAddress(Datatype* dt, const PrototypePieces& proto, int4
     return success;
 }
 
-void ExtraStack::decode(Decoder& decoder)
-
-{
+void ExtraStack::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_EXTRA_STACK);
     for (;;) {
         uint4 attribId = decoder.getNextAttributeId();
@@ -1537,9 +1431,7 @@ void ExtraStack::decode(Decoder& decoder)
     initializeEntry();
 }
 
-ModelRule::ModelRule(const ModelRule& op2, const ParamListStandard* res)
-
-{
+ModelRule::ModelRule(const ModelRule& op2, const ParamListStandard* res) {
     if (op2.filter != (DatatypeFilter*)0)
         filter = op2.filter->clone();
     else
@@ -1562,17 +1454,13 @@ ModelRule::ModelRule(const ModelRule& op2, const ParamListStandard* res)
 /// \param typeFilter is the data-type filter the rule applies before performing the action
 /// \param action is the action that will be applied
 /// \param res is the resource list to which \b this rule will be applied
-ModelRule::ModelRule(const DatatypeFilter& typeFilter, const AssignAction& action, const ParamListStandard* res)
-
-{
+ModelRule::ModelRule(const DatatypeFilter& typeFilter, const AssignAction& action, const ParamListStandard* res) {
     filter = typeFilter.clone();
     qualifier = (QualifierFilter*)0;
     assign = action.clone(res);
 }
 
-ModelRule::~ModelRule(void)
-
-{
+ModelRule::~ModelRule(void) {
     if (filter != (DatatypeFilter*)0)
         delete filter;
     if (qualifier != (QualifierFilter*)0)
@@ -1622,9 +1510,7 @@ uint4 ModelRule::assignAddress(Datatype* dt, const PrototypePieces& proto, int4 
 
 /// \param decoder is the stream decoder
 /// \param res is the parameter resource list owning \b this rule
-void ModelRule::decode(Decoder& decoder, const ParamListStandard* res)
-
-{
+void ModelRule::decode(Decoder& decoder, const ParamListStandard* res) {
     vector<QualifierFilter*> qualifiers;
     uint4 elemId = decoder.openElement(ELEM_RULE);
     filter = DatatypeFilter::decodeFilter(decoder);

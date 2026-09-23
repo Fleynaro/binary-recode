@@ -333,9 +333,7 @@ ElementId ELEM_SIGNATURES = ElementId("signatures", 267);
 ElementId ELEM_SIGSETTINGS = ElementId("sigsettings", 268);
 ElementId ELEM_VARSIG = ElementId("varsig", 269);
 
-static hashword hash_mixin(hashword val1, hashword val2)
-
-{
+static hashword hash_mixin(hashword val1, hashword val2) {
     uint4 hashhi = (uint4)(val1 >> 32);
     uint4 hashlo = (uint4)val1;
     for (int4 i = 0; i < 8; ++i) {
@@ -352,9 +350,7 @@ static hashword hash_mixin(hashword val1, hashword val2)
 }
 
 /// \param s is the given stream to write to
-void Signature::print(ostream& s) const
-
-{
+void Signature::print(ostream& s) const {
     s << '*';
     printOrigin(s);
     s << " = 0x" << hex << setw(8) << setfill('0') << sig << endl;
@@ -363,9 +359,7 @@ void Signature::print(ostream& s) const
 /// The underlying hashes of the two features are compared as unsigned values.
 /// \param op2 is the other feature to compare with \b this
 /// \return -1, 0, or 1 if \b this is ordered before, equal to, or after the other feature
-int4 Signature::compare(const Signature* op2) const
-
-{
+int4 Signature::compare(const Signature* op2) const {
     if (sig != op2->sig)
         return (sig < op2->sig) ? -1 : 1;
     return 0;
@@ -374,9 +368,7 @@ int4 Signature::compare(const Signature* op2) const
 /// A Varnode shadows another if it is defined by a COPY or INDIRECT op.  In this case, the
 /// \b shadow field is filled in by following any chain of COPY and INDIRECT ops back to their input Varnode.
 /// \param sigMap is the map from Varnode to its SignatureEntry overlay
-void SignatureEntry::calculateShadow(const map<int4, SignatureEntry*>& sigMap)
-
-{
+void SignatureEntry::calculateShadow(const map<int4, SignatureEntry*>& sigMap) {
     const Varnode* shadowVn = vn;
     for (;;) {
         op = shadowVn->getDef();
@@ -395,9 +387,7 @@ void SignatureEntry::calculateShadow(const map<int4, SignatureEntry*>& sigMap)
 /// CPOOLREF ops are distinguished by hashing in the CPoolRecord tag type.
 /// \param modifiers are the specific settings being used for signature generation
 /// \return the PcodeOp hash value or 0 if there is no effective PcodeOp
-hashword SignatureEntry::getOpHash(uint4 modifiers)
-
-{
+hashword SignatureEntry::getOpHash(uint4 modifiers) {
     if (op == (const PcodeOp*)0)
         return 0;
     OpCode opc = op->code();
@@ -412,9 +402,7 @@ hashword SignatureEntry::getOpHash(uint4 modifiers)
 /// This method computes its hash once up front, and it is not updated iteratively as
 /// with other SignatureEntry nodes.
 /// \param modifiers are the specific settings being used for signature generation
-void SignatureEntry::standaloneCopyHash(uint4 modifiers)
-
-{
+void SignatureEntry::standaloneCopyHash(uint4 modifiers) {
     hashword val = hashSize(vn, modifiers);
     val ^= 0xaf29e23b;
     if (vn->isPersist())
@@ -433,9 +421,7 @@ void SignatureEntry::standaloneCopyHash(uint4 modifiers)
 
 /// \param v is the Varnode being overlayed
 /// \param modifiers are the settings being used for signature generation
-SignatureEntry::SignatureEntry(Varnode* v, uint4 modifiers)
-
-{
+SignatureEntry::SignatureEntry(Varnode* v, uint4 modifiers) {
     vn = v;
     op = vn->getDef();
     inSize = 0;
@@ -502,9 +488,7 @@ SignatureEntry::SignatureEntry(Varnode* v, uint4 modifiers)
 
 /// Used for adding additional virtual nodes in a modified graph.  There is no actual backing Varnode.
 /// \param ind is the post-order index to associate with the virtual node
-SignatureEntry::SignatureEntry(int4 ind)
-
-{
+SignatureEntry::SignatureEntry(int4 ind) {
     vn = (Varnode*)0;
     op = (PcodeOp*)0;
     inSize = 0;
@@ -520,9 +504,7 @@ SignatureEntry::SignatureEntry(int4 ind)
 /// made for a \e persistent Varnode; it can be read through a single INDIRECT operation.
 /// \param vn is the given Varnode to test
 /// \return \b true if it is considered a stand-alone COPY
-bool SignatureEntry::testStandaloneCopy(Varnode* vn)
-
-{
+bool SignatureEntry::testStandaloneCopy(Varnode* vn) {
     PcodeOp* op = vn->getDef();
     const Varnode* invn = op->getIn(0);
     if (invn->isWritten())
@@ -557,9 +539,7 @@ bool SignatureEntry::testStandaloneCopy(Varnode* vn)
 ///   - the OpCode of the effective defining PcodeOp
 ///
 /// \param modifiers are the settings being used for signature generation
-void SignatureEntry::localHash(uint4 modifiers)
-
-{
+void SignatureEntry::localHash(uint4 modifiers) {
     hashword localhash;
 
     if (vn->isAnnotation()) {
@@ -610,9 +590,7 @@ void SignatureEntry::localHash(uint4 modifiers)
 /// The previous hash value for \b this node is mixed together with previous hash values from other given nodes.
 /// The result becomes the current hash value for \b this node.
 /// \param neigh is the list of given nodes to mix in
-void SignatureEntry::hashIn(vector<SignatureEntry*>& neigh)
-
-{
+void SignatureEntry::hashIn(vector<SignatureEntry*>& neigh) {
     hashword curhash = hash[1];
     if (isCommutative()) {
         hashword accum = 0;
@@ -642,9 +620,7 @@ void SignatureEntry::hashIn(vector<SignatureEntry*>& neigh)
 /// \param postOrder will hold the array of SignatureEntrys in post-order
 /// \param sigMap is the map from Varnode to its SignatureEntry overlay
 void SignatureEntry::noisePostOrder(const vector<SignatureEntry*>& rootlist, vector<SignatureEntry*>& postOrder,
-                                    map<int4, SignatureEntry*>& sigMap)
-
-{
+                                    map<int4, SignatureEntry*>& sigMap) {
     vector<DFSNode> stack;
     for (int4 i = 0; i < rootlist.size(); ++i) {
         stack.push_back(DFSNode());
@@ -684,9 +660,7 @@ void SignatureEntry::noisePostOrder(const vector<SignatureEntry*>& rootlist, vec
 /// relative to the modified \e noise graph.
 /// \param postOrder is the list of nodes in the \e noise graph in post-order
 /// \param sigMap is the map from Varnode to its SignatureEntry overlay
-void SignatureEntry::noiseDominator(vector<SignatureEntry*>& postOrder, map<int4, SignatureEntry*>& sigMap)
-
-{
+void SignatureEntry::noiseDominator(vector<SignatureEntry*>& postOrder, map<int4, SignatureEntry*>& sigMap) {
     SignatureEntry *b, *virtualRoot;
     virtualRoot = b = postOrder.back(); // The official start node
     b->shadow = b;
@@ -744,9 +718,7 @@ void SignatureEntry::noiseDominator(vector<SignatureEntry*>& postOrder, map<int4
 /// Indirectly copied varnodes are collapsed into their shadow base and will have a non-zero \b shadow
 /// field pointing to this base.
 /// \param sigMap is the map from Varnode to its SignatureEntry overlay
-void SignatureEntry::removeNoise(map<int4, SignatureEntry*>& sigMap)
-
-{
+void SignatureEntry::removeNoise(map<int4, SignatureEntry*>& sigMap) {
     vector<SignatureEntry*> rootlist;
     vector<SignatureEntry*> postOrder;
 
@@ -803,9 +775,7 @@ void SignatureEntry::removeNoise(map<int4, SignatureEntry*>& sigMap)
 /// The current hash value is set, incorporating the number of incoming edges and the number of outgoing
 /// edges, as integer values.
 /// \param modifiers are the settings being used for signature generation
-void BlockSignatureEntry::localHash(uint4 modifiers)
-
-{
+void BlockSignatureEntry::localHash(uint4 modifiers) {
     hashword localhash = bl->sizeIn();
     localhash <<= 8;
     localhash |= bl->sizeOut();
@@ -816,9 +786,7 @@ void BlockSignatureEntry::localHash(uint4 modifiers)
 /// The result becomes the current hash value for \b this node.
 /// The given nodes \e must correspond one-to-one with incoming blocks of \b this.
 /// \param neigh is the list of nodes coming in to \b this
-void BlockSignatureEntry::hashIn(vector<BlockSignatureEntry*>& neigh)
-
-{
+void BlockSignatureEntry::hashIn(vector<BlockSignatureEntry*>& neigh) {
     hashword curhash = hash[1];
     hashword accum = 0xbafabaca;
     hashword tmphash;
@@ -839,9 +807,7 @@ void BlockSignatureEntry::hashIn(vector<BlockSignatureEntry*>& neigh)
 /// The hash value is encoded to the stream, along with any descriptive information about
 /// how the feature was formed.
 /// \param encoder is the stream encoder
-void Signature::encode(Encoder& encoder) const
-
-{
+void Signature::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_GENSIG);
     encoder.writeUnsignedInteger(ATTRIB_HASH, getHash());
     encoder.closeElement(ELEM_GENSIG);
@@ -849,17 +815,13 @@ void Signature::encode(Encoder& encoder) const
 
 /// The hash value corresponding to \b this feature is read from the stream.
 /// \param decoder is the stream decoder
-void Signature::decode(Decoder& decoder)
-
-{
+void Signature::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_GENSIG);
     sig = decoder.readUnsignedInteger(ATTRIB_HASH);
     decoder.closeElement(elemId);
 }
 
-void VarnodeSignature::encode(Encoder& encoder) const
-
-{
+void VarnodeSignature::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_VARSIG);
     encoder.writeUnsignedInteger(ATTRIB_HASH, getHash());
     vn->encode(encoder);
@@ -868,9 +830,7 @@ void VarnodeSignature::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_VARSIG);
 }
 
-void BlockSignature::encode(Encoder& encoder) const
-
-{
+void BlockSignature::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_BLOCKSIG);
     encoder.writeUnsignedInteger(ATTRIB_HASH, getHash());
     encoder.writeSignedInteger(ATTRIB_INDEX, bl->getIndex());
@@ -882,26 +842,20 @@ void BlockSignature::encode(Encoder& encoder) const
     encoder.closeElement(ELEM_BLOCKSIG);
 }
 
-void CopySignature::encode(Encoder& encoder) const
-
-{
+void CopySignature::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_COPYSIG);
     encoder.writeUnsignedInteger(ATTRIB_HASH, getHash());
     encoder.writeSignedInteger(ATTRIB_INDEX, bl->getIndex());
     encoder.closeElement(ELEM_COPYSIG);
 }
 
-void CopySignature::printOrigin(ostream& s) const
-
-{
+void CopySignature::printOrigin(ostream& s) const {
     s << "Copies in ";
     bl->printHeader(s);
 }
 
 /// Clear any Signature objects specifically
-void SigManager::clearSignatures(void)
-
-{
+void SigManager::clearSignatures(void) {
     for (int4 i = 0; i < sigs.size(); ++i)
         delete sigs[i];
     sigs.clear();
@@ -909,25 +863,19 @@ void SigManager::clearSignatures(void)
 
 /// Clear all resources consumed by the manager, including Signature objects and other resources
 /// used for generating features. The manager is ready for another round of signature generation.
-void SigManager::clear(void)
-
-{
+void SigManager::clear(void) {
     clearSignatures();
 }
 
 /// \param f is the function being set
-void SigManager::setCurrentFunction(const Funcdata* f)
-
-{
+void SigManager::setCurrentFunction(const Funcdata* f) {
     fd = f;
 }
 
 /// The hash value associated with any features currently held by the manager
 /// are written to the provided container.  The hash values are sorted.
 /// \param feature will contain the collected hash values
-void SigManager::getSignatureVector(vector<uint4>& feature) const
-
-{
+void SigManager::getSignatureVector(vector<uint4>& feature) const {
     feature.resize(sigs.size(), 0);
     for (uint4 i = 0; i < sigs.size(); ++i)
         feature[i] = sigs[i]->getHash();
@@ -935,9 +883,7 @@ void SigManager::getSignatureVector(vector<uint4>& feature) const
 }
 
 /// \return the overall hash value
-hashword SigManager::getOverallHash(void) const
-
-{
+hashword SigManager::getOverallHash(void) const {
     vector<uint4> feature;
     getSignatureVector(feature);
     hashword pool = 0x12349876abacab;
@@ -949,9 +895,7 @@ hashword SigManager::getOverallHash(void) const
 /// A brief description of each feature and the hash value itself are printed to the
 /// stream, one feature per line.
 /// \param s is the character stream to write to
-void SigManager::print(ostream& s) const
-
-{
+void SigManager::print(ostream& s) const {
     vector<Signature*>::const_iterator iter;
     for (iter = sigs.begin(); iter != sigs.end(); ++iter)
         (*iter)->print(s);
@@ -959,9 +903,7 @@ void SigManager::print(ostream& s) const
 
 /// Full details about all features currently stored in \b this manager are written to the stream.
 /// \param encoder is the stream encoder
-void SigManager::encode(Encoder& encoder) const
-
-{
+void SigManager::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_SIGNATUREDESC);
     vector<Signature*>::const_iterator iter;
     for (iter = sigs.begin(); iter != sigs.end(); ++iter)
@@ -970,16 +912,12 @@ void SigManager::encode(Encoder& encoder) const
 }
 
 /// \param newvalue are the settings to be used
-void SigManager::setSettings(uint4 newvalue)
-
-{
+void SigManager::setSettings(uint4 newvalue) {
     settings = newvalue;
 }
 
 /// The (previously computed) final hash value for all Varnodes are emitted as VarnodeSignature features.
-void GraphSigManager::collectVarnodeSigs(void)
-
-{
+void GraphSigManager::collectVarnodeSigs(void) {
     SignatureEntry* entry;
     Signature* vsig;
 
@@ -998,9 +936,7 @@ void GraphSigManager::collectVarnodeSigs(void)
 /// generating cross-expression features.  If there are stand-alone COPYs in the basic block, these are combined into
 /// a single feature that is invariant under reordering of the COPYs.  Finally a feature is generated that contains
 /// pure control-flow information about the basic block.
-void GraphSigManager::collectBlockSigs(void)
-
-{
+void GraphSigManager::collectBlockSigs(void) {
     map<int4, BlockSignatureEntry*>::const_iterator iter;
     for (iter = blockmap.begin(); iter != blockmap.end(); ++iter) {
         BlockSignatureEntry* entry = (*iter).second;
@@ -1110,9 +1046,7 @@ void GraphSigManager::collectBlockSigs(void)
     }
 }
 
-void GraphSigManager::varnodeClear(void)
-
-{
+void GraphSigManager::varnodeClear(void) {
     map<int4, SignatureEntry*>::iterator iter;
 
     for (iter = sigmap.begin(); iter != sigmap.end(); ++iter)
@@ -1121,9 +1055,7 @@ void GraphSigManager::varnodeClear(void)
     sigmap.clear();
 }
 
-void GraphSigManager::blockClear(void)
-
-{
+void GraphSigManager::blockClear(void) {
     map<int4, BlockSignatureEntry*>::iterator iter;
 
     for (iter = blockmap.begin(); iter != blockmap.end(); ++iter)
@@ -1133,9 +1065,7 @@ void GraphSigManager::blockClear(void)
 
 /// Every basic block in the current function is allocated a BlockSignatureEntry and
 /// local hash information is calculation in preparation for iterating.
-void GraphSigManager::initializeBlocks(void)
-
-{
+void GraphSigManager::initializeBlocks(void) {
     const BlockGraph& blockgraph(fd->getBasicBlocks());
     for (int4 i = 0; i < blockgraph.getSize(); ++i) {
         BlockBasic* bl = (BlockBasic*)blockgraph.getBlock(i);
@@ -1146,9 +1076,7 @@ void GraphSigManager::initializeBlocks(void)
 }
 
 /// \return \b true if the settings are valid for \b this manager
-bool GraphSigManager::testSettings(uint4 val)
-
-{
+bool GraphSigManager::testSettings(uint4 val) {
     if (val == 0)
         return false; // 0 setting is not allowed
     // Allowed setting bits
@@ -1172,17 +1100,13 @@ GraphSigManager::GraphSigManager(void)
     maxvarnode = 0;
 }
 
-void GraphSigManager::clear(void)
-
-{
+void GraphSigManager::clear(void) {
     varnodeClear();
     blockClear();
     SigManager::clear();
 }
 
-void GraphSigManager::initializeFromStream(istream& s)
-
-{
+void GraphSigManager::initializeFromStream(istream& s) {
     int4 mymaxiter;
 
     s.unsetf(ios::dec | ios::hex | ios::oct); // Let user specify base
@@ -1193,9 +1117,7 @@ void GraphSigManager::initializeFromStream(istream& s)
         maxiter = mymaxiter;
 }
 
-void GraphSigManager::setCurrentFunction(const Funcdata* f)
-
-{
+void GraphSigManager::setCurrentFunction(const Funcdata* f) {
     SigManager::setCurrentFunction(f);
 
     VarnodeLocSet::const_iterator iter;
@@ -1221,9 +1143,7 @@ void GraphSigManager::setCurrentFunction(const Funcdata* f)
     }
 }
 
-void GraphSigManager::flipVarnodes(void)
-
-{
+void GraphSigManager::flipVarnodes(void) {
     map<int4, SignatureEntry*>::iterator iter;
 
     for (iter = sigmap.begin(); iter != sigmap.end(); ++iter) {
@@ -1232,9 +1152,7 @@ void GraphSigManager::flipVarnodes(void)
     }
 }
 
-void GraphSigManager::flipBlocks(void)
-
-{
+void GraphSigManager::flipBlocks(void) {
     map<int4, BlockSignatureEntry*>::iterator iter;
 
     for (iter = blockmap.begin(); iter != blockmap.end(); ++iter) {
@@ -1245,9 +1163,7 @@ void GraphSigManager::flipBlocks(void)
 
 /// Run through every Varnode (via its SignatureEntry overlay) and combine its current hash value
 /// with the current hash value of the Varnode inputs to its effective defining PcodeOp.
-void GraphSigManager::signatureIterate(void)
-
-{
+void GraphSigManager::signatureIterate(void) {
     int4 j;
     SignatureEntry *entry, *vnentry;
     vector<SignatureEntry*> neigh;
@@ -1272,9 +1188,7 @@ void GraphSigManager::signatureIterate(void)
 
 /// Run through every basic block (via its BlockSignatureEntry overlay) and combine its current hash value
 /// with the current hash value of the incoming basic blocks.
-void GraphSigManager::signatureBlockIterate(void)
-
-{
+void GraphSigManager::signatureBlockIterate(void) {
     vector<BlockSignatureEntry*> neigh;
 
     flipBlocks();
@@ -1294,9 +1208,7 @@ void GraphSigManager::signatureBlockIterate(void)
     }
 }
 
-void GraphSigManager::generate(void)
-
-{
+void GraphSigManager::generate(void) {
     int4 minusone, firsthalf, secondhalf;
 
     minusone = maxiter - 1;
@@ -1330,9 +1242,7 @@ void GraphSigManager::generate(void)
 /// into bad data or unimplemented instructions, an error condition is encoded to the stream.
 /// \param fd is the function to extract features from
 /// \param encoder is the stream encoder to write output to
-void simpleSignature(Funcdata* fd, Encoder& encoder)
-
-{
+void simpleSignature(Funcdata* fd, Encoder& encoder) {
     GraphSigManager sigmanager;
 
     //  sigmanager.setMaxVarnode(100000);
@@ -1368,9 +1278,7 @@ void simpleSignature(Funcdata* fd, Encoder& encoder)
 /// written to the encoder. The function must have been previously decompiled.
 /// \param fd is the function to extract features from
 /// \param encoder is the stream encoder to write output to
-void debugSignature(Funcdata* fd, Encoder& encoder)
-
-{
+void debugSignature(Funcdata* fd, Encoder& encoder) {
     GraphSigManager sigmanager;
 
     sigmanager.setCurrentFunction(fd);

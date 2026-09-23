@@ -25,9 +25,7 @@ namespace ghidra {
 /// an array with a single element, or a pointer to one of these data-types.
 /// The object is set up initially to resolve to the parent.
 /// \param unresType is the original unresolved data-type
-ResolvedUnion::ResolvedUnion(Datatype* unresType)
-
-{
+ResolvedUnion::ResolvedUnion(Datatype* unresType) {
     baseType = unresType;
     if (baseType->getMetatype() == TYPE_PTR)
         baseType = ((TypePointer*)baseType)->getPtrTo();
@@ -41,9 +39,7 @@ ResolvedUnion::ResolvedUnion(Datatype* unresType)
 /// \param unresType is the data-type that needs resolution
 /// \param fldNum is the index of the particular field to resolve to (or -1 to resolve to \b unresType)
 /// \param typegrp is a TypeFactory used to construct the resolved data-type of the field
-ResolvedUnion::ResolvedUnion(Datatype* unresType, int4 fldNum, TypeFactory& typegrp)
-
-{
+ResolvedUnion::ResolvedUnion(Datatype* unresType, int4 fldNum, TypeFactory& typegrp) {
     baseType = unresType;
     fieldNum = fldNum;
     lock = false;
@@ -75,9 +71,7 @@ ResolvedUnion::ResolvedUnion(Datatype* unresType, int4 fldNum, TypeFactory& type
     }
 }
 
-ResolvedUnion::ResolvedUnion(const ResolvedUnion& op, Datatype* res)
-
-{
+ResolvedUnion::ResolvedUnion(const ResolvedUnion& op, Datatype* res) {
     baseType = op.baseType;
     fieldNum = op.fieldNum;
     lock = op.lock;
@@ -86,9 +80,7 @@ ResolvedUnion::ResolvedUnion(const ResolvedUnion& op, Datatype* res)
 
 /// \param op is the new resolution
 /// \return \b true if any change is made
-bool ResolvedUnion::update(const ResolvedUnion& op)
-
-{
+bool ResolvedUnion::update(const ResolvedUnion& op) {
     if (lock && fieldNum != op.fieldNum)
         return false; // Lock protects the fieldNum resolution not the resolved data-type
     if (fieldNum == op.fieldNum && resolve == op.resolve)
@@ -101,9 +93,7 @@ bool ResolvedUnion::update(const ResolvedUnion& op)
 /// \param unresType is the data-type that needs to be resolved
 /// \param op is the PcodeOp reading/writing the data-type
 /// \param slot is the slot (>=0 for input, -1 for output) accessing the data-type
-ResolveEdge::ResolveEdge(const Datatype* unresType, const PcodeOp* op, int4 slot)
-
-{
+ResolveEdge::ResolveEdge(const Datatype* unresType, const PcodeOp* op, int4 slot) {
     opTime = op->getTime();
     encoding = slot;
     if (unresType->getMetatype() == TYPE_PTR) {
@@ -115,9 +105,7 @@ ResolveEdge::ResolveEdge(const Datatype* unresType, const PcodeOp* op, int4 slot
         typeId = unresType->getId();
 }
 
-ResolveEdge::ResolveEdge(const Datatype* unresType, const Address& addr, int4 slot)
-
-{
+ResolveEdge::ResolveEdge(const Datatype* unresType, const Address& addr, int4 slot) {
     opTime = addr.getOffset();
     encoding = 0x2000;
     if (unresType->getMetatype() == TYPE_PTR)
@@ -137,9 +125,7 @@ const int4 ScoreUnionFields::maxTrials = 1024;
 /// \param op is the given PcodeOp
 /// \param inslot is given input slot
 /// \return \b true if \b op is doing array arithmetic with elements at least as large as the union
-bool ScoreUnionFields::testArrayArithmetic(PcodeOp* op, int4 inslot)
-
-{
+bool ScoreUnionFields::testArrayArithmetic(PcodeOp* op, int4 inslot) {
     if (op->code() == CPUI_INT_ADD) {
         Varnode* vn = op->getIn(1 - inslot);
         if (vn->isConstant()) {
@@ -166,9 +152,7 @@ bool ScoreUnionFields::testArrayArithmetic(PcodeOp* op, int4 inslot)
 /// \param inslot is -1 if the union is the output, >=0 if the union is an input to the op
 /// \param parent is the parent union or pointer to union
 /// \return \b true if the union should \e not be resolved to a field
-bool ScoreUnionFields::testSimpleCases(PcodeOp* op, int4 inslot, Datatype* parent)
-
-{
+bool ScoreUnionFields::testSimpleCases(PcodeOp* op, int4 inslot, Datatype* parent) {
     if (op->isMarker() && inslot < 0)
         return true; // Propagate raw union across MULTIEQUAL and INDIRECT
     if (parent->getMetatype() == TYPE_PTR) {
@@ -185,9 +169,7 @@ bool ScoreUnionFields::testSimpleCases(PcodeOp* op, int4 inslot, Datatype* paren
 /// \param ct is the trial data-type
 /// \param lockType is the locked data-type
 /// \return the score
-int4 ScoreUnionFields::scoreLockedType(Datatype* ct, Datatype* lockType)
-
-{
+int4 ScoreUnionFields::scoreLockedType(Datatype* ct, Datatype* lockType) {
     int score = 0;
 
     if (lockType == ct)
@@ -225,9 +207,7 @@ int4 ScoreUnionFields::scoreLockedType(Datatype* ct, Datatype* lockType)
 /// \param proto is the function prototype (may be null)
 /// \param paramSlot is the input slot of the trial data-type
 /// \return the score
-int4 ScoreUnionFields::scoreParameter(Datatype* ct, const FuncProto* proto, int4 paramSlot)
-
-{
+int4 ScoreUnionFields::scoreParameter(Datatype* ct, const FuncProto* proto, int4 paramSlot) {
     if (proto != (const FuncProto*)0 && proto->isInputLocked() && proto->numParams() > paramSlot) {
         return scoreLockedType(ct, proto->getParam(paramSlot)->getType());
     }
@@ -241,9 +221,7 @@ int4 ScoreUnionFields::scoreParameter(Datatype* ct, const FuncProto* proto, int4
 /// \param ct is the trial data-type
 /// \param proto is the function prototype (may be null)
 /// \return the score
-int4 ScoreUnionFields::scoreReturnType(Datatype* ct, const FuncProto* proto)
-
-{
+int4 ScoreUnionFields::scoreReturnType(Datatype* ct, const FuncProto* proto) {
     if (proto != (FuncProto*)0 && proto->isOutputLocked()) {
         return scoreLockedType(ct, proto->getOutputType());
     }
@@ -261,9 +239,7 @@ int4 ScoreUnionFields::scoreReturnType(Datatype* ct, const FuncProto* proto)
 /// \param vn is the Varnode holding the value being loaded or stored
 /// \param score is used to pass back the score
 /// \return the data-type of the value or null
-Datatype* ScoreUnionFields::derefPointer(const Trial& trial, Varnode* vn, int4& score)
-
-{
+Datatype* ScoreUnionFields::derefPointer(const Trial& trial, Varnode* vn, int4& score) {
     score = 0;
     if (trial.fitType->getMetatype() == TYPE_PTR) {
         Datatype* ptrto = ((TypePointer*)trial.fitType)->getPtrTo();
@@ -291,9 +267,7 @@ Datatype* ScoreUnionFields::derefPointer(const Trial& trial, Varnode* vn, int4& 
 /// \param ct is the data-type to associate with the trial
 /// \param scoreIndex is the field index to score the trial against
 /// \param max is the biggest offset that can be added to the data-type as a pointer
-void ScoreUnionFields::newTrialsDown(Varnode* vn, Datatype* ct, int4 scoreIndex, int4 max)
-
-{
+void ScoreUnionFields::newTrialsDown(Varnode* vn, Datatype* ct, int4 scoreIndex, int4 max) {
     VisitMark mark(vn, scoreIndex);
     if (!visited.insert(mark).second)
         return; // Already visited this Varnode
@@ -317,9 +291,7 @@ void ScoreUnionFields::newTrialsDown(Varnode* vn, Datatype* ct, int4 scoreIndex,
 /// \param ct is the data-type to associate with the trial
 /// \param scoreIndex is the field index to score the trial against
 /// \param max is the biggest offset that can be added to the data-type as a pointer
-void ScoreUnionFields::newTrials(PcodeOp* op, int4 slot, Datatype* ct, int4 scoreIndex, int4 max)
-
-{
+void ScoreUnionFields::newTrials(PcodeOp* op, int4 slot, Datatype* ct, int4 scoreIndex, int4 max) {
     Varnode* vn = op->getIn(slot);
     VisitMark mark(vn, scoreIndex);
     if (!visited.insert(mark).second)
@@ -349,9 +321,7 @@ void ScoreUnionFields::newTrials(PcodeOp* op, int4 slot, Datatype* ct, int4 scor
 /// Varnode of its PcodeOp.
 /// \param trial is the given trial
 /// \param lastLevel is \b true if the method should skip building new trials
-void ScoreUnionFields::scoreTrialDown(const Trial& trial, bool lastLevel)
-
-{
+void ScoreUnionFields::scoreTrialDown(const Trial& trial, bool lastLevel) {
     if (trial.direction == Trial::fit_up)
         return;                       // Trial doesn't push in this direction
     Datatype* resType = (Datatype*)0; // Assume by default we don't propagate
@@ -714,9 +684,7 @@ void ScoreUnionFields::scoreTrialDown(const Trial& trial, bool lastLevel)
         newTrialsDown(trial.op->getOut(), resType, trial.scoreIndex, maxLength);
 }
 
-void ScoreUnionFields::scoreTrialUp(const Trial& trial, bool lastLevel)
-
-{
+void ScoreUnionFields::scoreTrialUp(const Trial& trial, bool lastLevel) {
     if (trial.direction == Trial::fit_down)
         return; // Trial doesn't push in this direction
     int score = 0;
@@ -931,9 +899,7 @@ void ScoreUnionFields::scoreTrialUp(const Trial& trial, bool lastLevel)
 /// \param offset is the number of bytes truncated off the start of the data-type
 /// \param scoreIndex is the field being scored
 /// \return the data-type to recurse or null
-Datatype* ScoreUnionFields::scoreTruncation(Datatype* ct, Varnode* vn, int4 offset, int4 scoreIndex)
-
-{
+Datatype* ScoreUnionFields::scoreTruncation(Datatype* ct, Varnode* vn, int4 offset, int4 scoreIndex) {
     int4 score;
     if (ct->getMetatype() == TYPE_UNION) {
         TypeUnion* unionDt = (TypeUnion*)ct;
@@ -980,9 +946,7 @@ Datatype* ScoreUnionFields::scoreTruncation(Datatype* ct, Varnode* vn, int4 offs
 /// Assume the constant has no data-type of its own to match against.
 /// Evaluate if the constant looks like an integer or pointer etc. and score the trial data-type against that.
 /// \param trial is the trial of the constant Varnode
-void ScoreUnionFields::scoreConstantFit(const Trial& trial)
-
-{
+void ScoreUnionFields::scoreConstantFit(const Trial& trial) {
     int4 size = trial.vn->getSize();
     uintb val = trial.vn->getOffset();
     type_metatype meta = trial.fitType->getMetatype();
@@ -1029,9 +993,7 @@ void ScoreUnionFields::scoreConstantFit(const Trial& trial)
 /// Run through each trial in the current list and compute a score.  If the trial recurses and this is
 /// \e not the final pass, build new trials for the recursion.
 /// \param lastPass is \b true if this is the last pass
-void ScoreUnionFields::runOneLevel(bool lastPass)
-
-{
+void ScoreUnionFields::runOneLevel(bool lastPass) {
     list<Trial>::const_iterator iter;
     for (iter = trialCurrent.begin(); iter != trialCurrent.end(); ++iter) {
         trialCount += 1;
@@ -1043,9 +1005,7 @@ void ScoreUnionFields::runOneLevel(bool lastPass)
     }
 }
 
-void ScoreUnionFields::computeBestIndex(void)
-
-{
+void ScoreUnionFields::computeBestIndex(void) {
     int4 bestScore = scores[0];
     int4 bestIndex = 0;
     for (int4 i = 1; i < scores.size(); ++i) {
@@ -1061,9 +1021,7 @@ void ScoreUnionFields::computeBestIndex(void)
 /// Try to fit each possible field over multiple levels of the data-flow.
 /// Return the index of the highest scoring field or -1 if the union data-type
 /// itself is the best fit.
-void ScoreUnionFields::run(void)
-
-{
+void ScoreUnionFields::run(void) {
     trialCount = 0;
     for (int4 pass = 0; pass < maxPasses; ++pass) {
         if (trialCurrent.empty())
@@ -1220,9 +1178,7 @@ ScoreUnionFields::ScoreUnionFields(Funcdata& fd, TypeUnion* unionType, int4 offs
 /// \param dt is the data-type needing resolution
 /// \param op is the PcodeOp reading/writing the resolved data-type
 /// \param slot is the edge index of the resolution
-void ResolveCache::addResolution(int4 key, Datatype* dt, PcodeOp* op, int4 slot)
-
-{
+void ResolveCache::addResolution(int4 key, Datatype* dt, PcodeOp* op, int4 slot) {
     if (!dt->needsResolution())
         return;
     const ResolvedUnion* res = data.getUnionResolution(dt, op, slot);
@@ -1237,9 +1193,7 @@ void ResolveCache::addResolution(int4 key, Datatype* dt, PcodeOp* op, int4 slot)
 /// \param key is the context id
 /// \param dt is the given data-type needing resolution
 /// \return the resolved form of the data-type
-Datatype* ResolveCache::resolve(int4 key, Datatype* dt) const
-
-{
+Datatype* ResolveCache::resolve(int4 key, Datatype* dt) const {
     list<Record>::const_iterator iter;
     for (iter = resolveList.begin(); iter != resolveList.end(); ++iter) {
         if ((*iter).match(key, dt)) {
@@ -1261,9 +1215,7 @@ Datatype* ResolveCache::resolve(int4 key, Datatype* dt) const
 /// \param vn is the new Varnode inheriting the resolution
 /// \param op is the PcodeOp reading/writing the Varnode
 /// \param slot is the read/write edge
-void ResolveCache::inheritResolution(int4 key, Datatype* dt, int4 off, Varnode* vn, PcodeOp* op, int4 slot) const
-
-{
+void ResolveCache::inheritResolution(int4 key, Datatype* dt, int4 off, Varnode* vn, PcodeOp* op, int4 slot) const {
     if (!dt->needsResolution())
         return;
     Datatype* parent = dt;

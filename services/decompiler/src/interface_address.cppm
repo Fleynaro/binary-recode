@@ -984,9 +984,7 @@ inline char Address::getShortcut(void) const {
 /// address space pointer and the offset
 /// \param op2 is the Address being assigned
 /// \return a reference to altered address
-inline Address& Address::operator=(const Address& op2)
-
-{
+inline Address& Address::operator=(const Address& op2) {
     base = op2.base;
     offset = op2.offset;
     return *this;
@@ -1089,9 +1087,7 @@ inline bool Address::isValidRange(uint8 size) const {
 /// \param op is the start of the range to check
 /// \param size is the size of the range
 /// \return an integer indicating how overlap occurs
-inline int4 Address::overlapJoin(int4 skip, const Address& op, int4 size) const
-
-{
+inline int4 Address::overlapJoin(int4 skip, const Address& op, int4 size) const {
     return op.getSpace()->overlapJoin(op.getOffset(), size, base, offset, skip);
 }
 
@@ -1194,9 +1190,7 @@ inline uintb pcode_left(uintb val, int4 sa) {
 /// whatever is smallest.
 /// \param val is the given value
 /// \return the minimal mask
-inline uintb minimalmask(uintb val)
-
-{
+inline uintb minimalmask(uintb val) {
     if (val > 0xffffffff)
         return ~((uintb)0);
     if (val > 0xffff)
@@ -1212,9 +1206,7 @@ inline uintb minimalmask(uintb val)
 /// \param val is the value to be sign-extended
 /// \param bit is the index of the bit to extend from (0=least significant bit)
 /// \return the sign extended value
-inline intb sign_extend(intb val, int4 bit)
-
-{
+inline intb sign_extend(intb val, int4 bit) {
     int4 sa = 8 * sizeof(intb) - (bit + 1);
     val = (val << sa) >> sa;
     return val;
@@ -1226,9 +1218,7 @@ inline intb sign_extend(intb val, int4 bit)
 /// \param val is the value to be zero extended
 /// \param bit is the index of the bit to extend from (0=least significant bit)
 /// \return the extended value
-inline intb zero_extend(intb val, int4 bit)
-
-{
+inline intb zero_extend(intb val, int4 bit) {
     int4 sa = sizeof(intb) * 8 - (bit + 1);
     return (intb)(((uintb)val << sa) >> sa);
 }

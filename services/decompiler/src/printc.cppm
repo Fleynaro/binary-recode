@@ -26,9 +26,7 @@ namespace ghidra {
 /// using formal labels with the \b case keyword and a ':' terminator.
 /// \param casenum is the given index of the \e case block
 /// \param switchbl is the root block of the switch
-void PrintC::emitSwitchCase(int4 casenum, const BlockSwitch* switchbl)
-
-{
+void PrintC::emitSwitchCase(int4 casenum, const BlockSwitch* switchbl) {
     int4 i, num;
     uintb val;
     const Datatype* ct;
@@ -61,9 +59,7 @@ void PrintC::emitSwitchCase(int4 casenum, const BlockSwitch* switchbl)
 
 /// Emits the switch graph and cases using BlockSwitch dispatch metadata.
 
-void PrintC::emitBlockSwitch(const BlockSwitch* bl)
-
-{
+void PrintC::emitBlockSwitch(const BlockSwitch* bl) {
     FlowBlock* bl2;
 
     pushMod();

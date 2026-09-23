@@ -109,9 +109,7 @@ ElementId ELEM_RANK = ElementId("rank", 108);
 //
 
 inline constexpr int4 max_depth = 10;
-void ParamMeasure::walkforward(WalkState& state, PcodeOp* ignoreop, Varnode* vn)
-
-{
+void ParamMeasure::walkforward(WalkState& state, PcodeOp* ignoreop, Varnode* vn) {
     state.depth += 1;
     if (state.depth >= max_depth) {
         state.depth -= 1;
@@ -166,9 +164,7 @@ void ParamMeasure::walkforward(WalkState& state, PcodeOp* ignoreop, Varnode* vn)
     state.depth -= 1;
 }
 
-void ParamMeasure::walkbackward(WalkState& state, PcodeOp* ignoreop, Varnode* vn)
-
-{
+void ParamMeasure::walkbackward(WalkState& state, PcodeOp* ignoreop, Varnode* vn) {
     if (vn->isInput()) {
         updaterank(THISFNPARAM, state.best);
         return;
@@ -218,9 +214,7 @@ void ParamMeasure::walkbackward(WalkState& state, PcodeOp* ignoreop, Varnode* vn
     }
 }
 
-void ParamMeasure::calculateRank(bool best, Varnode* basevn, PcodeOp* ignoreop)
-
-{
+void ParamMeasure::calculateRank(bool best, Varnode* basevn, PcodeOp* ignoreop) {
     WalkState state;
     state.best = best;
     state.depth = 0;
@@ -238,9 +232,7 @@ void ParamMeasure::calculateRank(bool best, Varnode* basevn, PcodeOp* ignoreop)
         walkbackward(state, ignoreop, basevn);
 }
 
-void ParamMeasure::encode(Encoder& encoder, ElementId& tag, bool moredetail) const
-
-{
+void ParamMeasure::encode(Encoder& encoder, ElementId& tag, bool moredetail) const {
     encoder.openElement(tag);
     encoder.openElement(ELEM_ADDR);
     vndata.space->encodeAttributes(encoder, vndata.offset, vndata.size);
@@ -254,18 +246,14 @@ void ParamMeasure::encode(Encoder& encoder, ElementId& tag, bool moredetail) con
     encoder.closeElement(tag);
 }
 
-void ParamMeasure::savePretty(ostream& s, bool moredetail) const
-
-{
+void ParamMeasure::savePretty(ostream& s, bool moredetail) const {
     s << "  Space: " << vndata.space->getName() << "\n";
     s << "  Addr: " << vndata.offset << "\n";
     s << "  Size: " << vndata.size << "\n";
     s << "  Rank: " << rank << "\n";
 }
 
-ParamIDAnalysis::ParamIDAnalysis(Funcdata* fd_in, bool justproto)
-
-{
+ParamIDAnalysis::ParamIDAnalysis(Funcdata* fd_in, bool justproto) {
     fd = fd_in;
     if (justproto) { // We only provide info on the recovered prototype
         const FuncProto& fproto(fd->getFuncProto());
@@ -313,9 +301,7 @@ ParamIDAnalysis::ParamIDAnalysis(Funcdata* fd_in, bool justproto)
     }
 }
 
-void ParamIDAnalysis::encode(Encoder& encoder, bool moredetail) const
-
-{
+void ParamIDAnalysis::encode(Encoder& encoder, bool moredetail) const {
     encoder.openElement(ELEM_PARAMMEASURES);
     encoder.writeString(ATTRIB_NAME, fd->getName());
     fd->getAddress().encode(encoder);
@@ -340,9 +326,7 @@ void ParamIDAnalysis::encode(Encoder& encoder, bool moredetail) const
     encoder.closeElement(ELEM_PARAMMEASURES);
 }
 
-void ParamIDAnalysis::savePretty(ostream& s, bool moredetail) const
-
-{
+void ParamIDAnalysis::savePretty(ostream& s, bool moredetail) const {
     s << "Param Measures\nFunction: " << fd->getName() << "\nAddress: 0x" << hex << fd->getAddress().getOffset()
       << "\n";
     s << "Model: " << fd->getFuncProto().getModelName() << "\nExtrapop: " << fd->getFuncProto().getExtraPop() << "\n";

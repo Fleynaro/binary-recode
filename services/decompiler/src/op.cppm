@@ -60,9 +60,7 @@ void IopSpace::printRaw(ostream& s, uintb offset) const
     bl->getStart().printRaw(s);
 }
 
-void IopSpace::decode(Decoder& decoder)
-
-{
+void IopSpace::decode(Decoder& decoder) {
     throw LowlevelError("Should never decode iop space from stream");
 }
 
@@ -93,9 +91,7 @@ PcodeOp::PcodeOp(int4 s, const SeqNum& sq)
 /// \param firstSlot is the first instance of the Varnode in \b this input list
 /// \param iter is the specific descendant iterator producing \b this
 /// \return the slot corresponding to the iterator
-int4 PcodeOp::getRepeatSlot(const Varnode* vn, int4 firstSlot, list<PcodeOp*>::const_iterator iter) const
-
-{
+int4 PcodeOp::getRepeatSlot(const Varnode* vn, int4 firstSlot, list<PcodeOp*>::const_iterator iter) const {
     int4 count = 1;
     for (list<PcodeOp*>::const_iterator oiter = vn->beginDescend(); oiter != iter; ++oiter) {
         if ((*oiter) == this)
@@ -116,9 +112,7 @@ int4 PcodeOp::getRepeatSlot(const Varnode* vn, int4 firstSlot, list<PcodeOp*>::c
 
 /// Can this be collapsed to a copy op, i.e. are all inputs constants
 /// \return \b true if this op can be callapsed
-bool PcodeOp::isCollapsible(void) const
-
-{
+bool PcodeOp::isCollapsible(void) const {
     if ((flags & PcodeOp::nocollapse) != 0)
         return false;
     if (!isAssignment())
@@ -134,9 +128,7 @@ bool PcodeOp::isCollapsible(void) const
 }
 
 /// \param slot is the specific input edge being marked
-void PcodeOp::setCopyImmed(int4 slot)
-
-{
+void PcodeOp::setCopyImmed(int4 slot) {
     FlowBlock* inbl = parent->getIn(slot);
     int4 outedge = parent->getInRevIndex(slot);
     inbl->setImmedCopyEdge(outedge);
@@ -145,9 +137,7 @@ void PcodeOp::setCopyImmed(int4 slot)
 
 /// \param slot is the specific input edge to test
 /// \return \b true if an immediate COPY has been propagated along the edge
-bool PcodeOp::hasCopyImmed(int4 slot) const
-
-{
+bool PcodeOp::hasCopyImmed(int4 slot) const {
     if ((addlflags & immed_copy) != 0) {
         FlowBlock* inbl = parent->getIn(slot);
         int4 outedge = parent->getInRevIndex(slot);
@@ -159,9 +149,7 @@ bool PcodeOp::hasCopyImmed(int4 slot) const
 /// Produce a hash of the following attributes: output size, the opcode, and the identity
 /// of each input varnode.  This is suitable for determining if two PcodeOps calculate identical values
 /// \return the calculated hash or 0 if the op is not cse hashable
-uintm PcodeOp::getCseHash(void) const
-
-{
+uintm PcodeOp::getCseHash(void) const {
     uintm hash;
     if ((getEvalType() & (PcodeOp::unary | PcodeOp::binary)) == 0)
         return ((uintm)0);
@@ -184,9 +172,7 @@ uintm PcodeOp::getCseHash(void) const
 /// This is the full test of matching indicated by getCseHash
 /// \param op is the PcodeOp to compare with this
 /// \return \b true if the two ops are a common subexpression match
-bool PcodeOp::isCseMatch(const PcodeOp* op) const
-
-{
+bool PcodeOp::isCseMatch(const PcodeOp* op) const {
     if ((getEvalType() & (PcodeOp::unary | PcodeOp::binary)) == 0)
         return false;
     if ((op->getEvalType() & (PcodeOp::unary | PcodeOp::binary)) == 0)
@@ -216,9 +202,7 @@ bool PcodeOp::isCseMatch(const PcodeOp* op) const
 /// a specified \e point operation. This currently only tests for movement within a basic block.
 /// \param point is the specified point to move \b this after
 /// \return \b true if the move is possible
-bool PcodeOp::isMoveable(const PcodeOp* point) const
-
-{
+bool PcodeOp::isMoveable(const PcodeOp* point) const {
     if (this == point)
         return true; // No movement necessary
     bool movingLoad = false;
@@ -322,9 +306,7 @@ bool PcodeOp::isMoveable(const PcodeOp* point) const
 /// Set the behavioral class (opcode) of this operation. For most applications this should only be called
 /// by the PcodeOpBank.  This is fairly low-level but does cache various boolean flags associated with the opcode
 /// \param t_op is the behavioural class to set
-void PcodeOp::setOpcode(TypeOp* t_op)
-
-{
+void PcodeOp::setOpcode(TypeOp* t_op) {
     flags &= ~(PcodeOp::branch | PcodeOp::call | PcodeOp::coderef | PcodeOp::commutative | PcodeOp::returns |
                PcodeOp::nocollapse | PcodeOp::marker | PcodeOp::booloutput | PcodeOp::unary | PcodeOp::binary |
                PcodeOp::ternary | PcodeOp::special | PcodeOp::has_callspec | PcodeOp::return_copy);
@@ -335,9 +317,7 @@ void PcodeOp::setOpcode(TypeOp* t_op)
 /// Make sure there are exactly \e num input slots for this op.
 /// All slots, regardless of the total being increased or decreased, are set to \e null.
 /// \param num is the number of inputs to set
-void PcodeOp::setNumInputs(int4 num)
-
-{
+void PcodeOp::setNumInputs(int4 num) {
     inrefs.resize(num);
     for (int4 i = 0; i < num; ++i)
         inrefs[i] = (Varnode*)0;
@@ -346,9 +326,7 @@ void PcodeOp::setNumInputs(int4 num)
 /// Remove the input Varnode in a specific slot.  The slot is eliminated and all Varnodes beyond this
 /// slot are renumbered.  All the other Varnodes are otherwise undisturbed.
 /// \param slot is the index of the Varnode to remove
-void PcodeOp::removeInput(int4 slot)
-
-{
+void PcodeOp::removeInput(int4 slot) {
     for (int4 i = slot + 1; i < inrefs.size(); ++i)
         inrefs[i - 1] = inrefs[i];
     inrefs.pop_back();
@@ -356,9 +334,7 @@ void PcodeOp::removeInput(int4 slot)
 
 /// Insert space for a new Varnode before \e slot.  The new space is filled with \e null.
 /// \param slot is index of the slot where the new space is inserted
-void PcodeOp::insertInput(int4 slot)
-
-{
+void PcodeOp::insertInput(int4 slot) {
     inrefs.push_back((Varnode*)0);
     for (int4 i = inrefs.size() - 1; i > slot; --i)
         inrefs[i] = inrefs[i - 1];
@@ -368,9 +344,7 @@ void PcodeOp::insertInput(int4 slot)
 // Find the next op in sequence from this op.  This is usually in the same basic block, but this
 // routine will follow flow into successive blocks during its search, so long as there is only one path
 // \return the next PcodeOp or \e null
-PcodeOp* PcodeOp::nextOp(void) const
-
-{
+PcodeOp* PcodeOp::nextOp(void) const {
     list<PcodeOp*>::iterator iter;
     BlockBasic* p;
 
@@ -390,9 +364,7 @@ PcodeOp* PcodeOp::nextOp(void) const
 /// Find the previous op that flowed uniquely into this op, if it exists.  This routine will not search
 /// farther than the basic block containing this.
 /// \return the previous PcodeOp or \e null
-PcodeOp* PcodeOp::previousOp(void) const
-
-{
+PcodeOp* PcodeOp::previousOp(void) const {
     list<PcodeOp*>::iterator iter;
 
     if (basiciter == parent->beginOp())
@@ -407,9 +379,7 @@ PcodeOp* PcodeOp::previousOp(void) const
 /// the ops are still in the dead list.  The starting op may be from a different instruction if
 /// this op was from an instruction in a delay slot
 /// \return the starting PcodeOp
-PcodeOp* PcodeOp::target(void) const
-
-{
+PcodeOp* PcodeOp::target(void) const {
     PcodeOp* retop;
     list<PcodeOp*>::iterator iter;
     iter = isDead() ? insertiter : basiciter;
@@ -423,9 +393,7 @@ PcodeOp* PcodeOp::target(void) const
 
 /// Print an address and a raw representation of this op to the stream, suitable for console debugging apps
 /// \param s is the stream to print to
-void PcodeOp::printDebug(ostream& s) const
-
-{
+void PcodeOp::printDebug(ostream& s) const {
     s << start << ": ";
     if (isDead() || (parent == (BlockBasic*)0))
         s << "**";
@@ -436,9 +404,7 @@ void PcodeOp::printDebug(ostream& s) const
 /// Encode a description including: the opcode name, the sequence number, and separate elements
 /// providing a reference number for each input and output Varnode
 /// \param encoder is the stream encoder
-void PcodeOp::encode(Encoder& encoder) const
-
-{
+void PcodeOp::encode(Encoder& encoder) const {
     encoder.openElement(ELEM_OP);
     encoder.writeSignedInteger(ATTRIB_CODE, (int4)code());
     start.encode(encoder);
@@ -519,9 +485,7 @@ uintb PcodeOp::collapse(bool& markedInput) const {
 /// \param in is an array of input values
 /// \param evalError passes back \b false if there is no evaluation error
 /// \return the result of applying \b this operation to the input values
-uintb PcodeOp::executeSimple(uintb* in, bool& evalError) const
-
-{
+uintb PcodeOp::executeSimple(uintb* in, bool& evalError) const {
     uint4 evalType = getEvalType();
     uintb res;
     try {
@@ -544,9 +508,7 @@ uintb PcodeOp::executeSimple(uintb* in, bool& evalError) const
 /// Knowing that \b this PcodeOp has collapsed its constant inputs, one of which has
 /// symbol content, figure out if the symbol should propagate to the new given output constant.
 /// \param newConst is the given output constant
-void PcodeOp::collapseConstantSymbol(Varnode* newConst) const
-
-{
+void PcodeOp::collapseConstantSymbol(Varnode* newConst) const {
     const Varnode* copyVn = (const Varnode*)0;
     switch (code()) {
         case CPUI_SUBPIECE:
@@ -588,9 +550,7 @@ void PcodeOp::collapseConstantSymbol(Varnode* newConst) const
 /// produced by this op is guaranteed to have zero bits at every location in the nzmask calculated by this function.
 /// \param cliploop indicates the calculation shouldn't include inputs from known looping edges
 /// \return the calculated non-zero mask
-uintb PcodeOp::getNZMaskLocal(bool cliploop) const
-
-{
+uintb PcodeOp::getNZMaskLocal(bool cliploop) const {
     int4 sa, sz1, sz2, size;
     uintb resmask, val;
 
@@ -817,9 +777,7 @@ uintb PcodeOp::getNZMaskLocal(bool cliploop) const
 /// execution order.
 /// \param bop is the PcodeOp to compare this to
 /// \return -1, 0, or 1, depending on the comparison
-int4 PcodeOp::compareOrder(const PcodeOp* bop) const
-
-{
+int4 PcodeOp::compareOrder(const PcodeOp* bop) const {
     if (parent == bop->parent)
         return (start.getOrder() < bop->start.getOrder()) ? -1 : 1;
 
@@ -833,9 +791,7 @@ int4 PcodeOp::compareOrder(const PcodeOp* bop) const
 
 /// This must be a CPUI_INT_MULT and the second operand must be a constant -1.
 /// \return \b true if \b this multipies by -1
-bool PcodeOp::verifyMultNegOne(void) const
-
-{
+bool PcodeOp::verifyMultNegOne(void) const {
     if (opcode->getOpcode() != CPUI_INT_MULT)
         return false;
     const Varnode* in1 = getIn(1);
@@ -855,9 +811,7 @@ bool PcodeOp::verifyMultNegOne(void) const
 /// \param vn is the Varnode to test as a leaf
 /// \param relOffset is byte offset of the test Varnode within fully concatenated value (rooted at \b rootVn)
 /// \return \b true is the test Varnode is a leaf of the tree
-bool PieceNode::isLeaf(Varnode* rootVn, Varnode* vn, int4 relOffset)
-
-{
+bool PieceNode::isLeaf(Varnode* rootVn, Varnode* vn, int4 relOffset) {
     if (vn->isMapped() && rootVn->getSymbolEntry() != vn->getSymbolEntry()) {
         return true;
     }
@@ -882,9 +836,7 @@ bool PieceNode::isLeaf(Varnode* rootVn, Varnode* vn, int4 relOffset)
 /// backward path to it through PIECE operations. All Varnodes along the path, except the root, will be
 /// marked as isProtoPartial() or isAddrTied().
 /// \return the root of the CONCAT tree
-Varnode* PieceNode::findRoot(Varnode* vn)
-
-{
+Varnode* PieceNode::findRoot(Varnode* vn) {
     while (vn->isProtoPartial() || vn->isAddrTied()) {
         list<PcodeOp*>::const_iterator iter = vn->beginDescend();
         PcodeOp* pieceOp = (PcodeOp*)0;
@@ -923,9 +875,7 @@ Varnode* PieceNode::findRoot(Varnode* vn)
 /// \param op is the current PIECE op to explore as part of the tree
 /// \param baseOffset is the offset associated with the output of the current PIECE op wihtin the data-type
 /// \param rootOffset is the offset of the \b rootVn within the data-type
-void PieceNode::gatherPieces(vector<PieceNode>& stack, Varnode* rootVn, PcodeOp* op, int4 baseOffset, int4 rootOffset)
-
-{
+void PieceNode::gatherPieces(vector<PieceNode>& stack, Varnode* rootVn, PcodeOp* op, int4 baseOffset, int4 rootOffset) {
     for (int4 i = 0; i < 2; ++i) {
         Varnode* vn = op->getIn(i);
         int4 offset =
@@ -940,9 +890,7 @@ void PieceNode::gatherPieces(vector<PieceNode>& stack, Varnode* rootVn, PcodeOp*
 /// Add the PcodeOp to the list of ops with the same op-code. Currently only certain
 /// op-codes have a dedicated list.
 /// \param op is the given PcodeOp
-void PcodeOpBank::addToCodeList(PcodeOp* op)
-
-{
+void PcodeOpBank::addToCodeList(PcodeOp* op) {
     switch (op->code()) {
         case CPUI_STORE:
             op->codeiter = storelist.insert(storelist.end(), op);
@@ -964,9 +912,7 @@ void PcodeOpBank::addToCodeList(PcodeOp* op)
 /// Remove the PcodeOp from its list of ops with the same op-code. Currently only certain
 /// op-codes have a dedicated list.
 /// \param op is the given PcodeOp
-void PcodeOpBank::removeFromCodeList(PcodeOp* op)
-
-{
+void PcodeOpBank::removeFromCodeList(PcodeOp* op) {
     switch (op->code()) {
         case CPUI_STORE:
             storelist.erase(op->codeiter);
@@ -985,9 +931,7 @@ void PcodeOpBank::removeFromCodeList(PcodeOp* op)
     }
 }
 
-void PcodeOpBank::clearCodeLists(void)
-
-{
+void PcodeOpBank::clearCodeLists(void) {
     storelist.clear();
     loadlist.clear();
     returnlist.clear();
@@ -1000,9 +944,7 @@ void PcodeOpBank::clearCodeLists(void)
 /// \param inputs is the number of input slots
 /// \param pc is the Address to associate with the PcodeOp
 /// \return the newly allocated PcodeOp
-PcodeOp* PcodeOpBank::create(int4 inputs, const Address& pc)
-
-{
+PcodeOp* PcodeOpBank::create(int4 inputs, const Address& pc) {
     PcodeOp* op = new PcodeOp(inputs, SeqNum(pc, uniqid++));
     optree[op->getSeqNum()] = op;
     op->setFlag(PcodeOp::dead); // Start out life as dead
@@ -1016,9 +958,7 @@ PcodeOp* PcodeOpBank::create(int4 inputs, const Address& pc)
 /// \param inputs is the number of input slots
 /// \param sq is the specified sequence number
 /// \return the newly allocated PcodeOp
-PcodeOp* PcodeOpBank::create(int4 inputs, const SeqNum& sq)
-
-{
+PcodeOp* PcodeOpBank::create(int4 inputs, const SeqNum& sq) {
     PcodeOp* op;
     op = new PcodeOp(inputs, sq);
     if (sq.getTime() >= uniqid)
@@ -1030,9 +970,7 @@ PcodeOp* PcodeOpBank::create(int4 inputs, const SeqNum& sq)
     return op;
 }
 
-void PcodeOpBank::destroyDead(void)
-
-{
+void PcodeOpBank::destroyDead(void) {
     list<PcodeOp*>::iterator iter;
     PcodeOp* op;
 
@@ -1048,9 +986,7 @@ void PcodeOpBank::destroyDead(void)
 /// destroyed, in case pointer references still exist.  These will all still
 /// be marked as \e dead.
 /// \param op is the given PcodeOp to destroy
-void PcodeOpBank::destroy(PcodeOp* op)
-
-{
+void PcodeOpBank::destroy(PcodeOp* op) {
     if (!op->isDead())
         throw LowlevelError("Deleting integrated op");
 
@@ -1064,9 +1000,7 @@ void PcodeOpBank::destroy(PcodeOp* op)
 /// between the internal op-code specific lists.
 /// \param op is the given PcodeOp to change
 /// \param newopc is the new op-code object
-void PcodeOpBank::changeOpcode(PcodeOp* op, TypeOp* newopc)
-
-{
+void PcodeOpBank::changeOpcode(PcodeOp* op, TypeOp* newopc) {
     if (op->opcode != (TypeOp*)0)
         removeFromCodeList(op);
     op->setOpcode(newopc);
@@ -1076,9 +1010,7 @@ void PcodeOpBank::changeOpcode(PcodeOp* op, TypeOp* newopc)
 /// The PcodeOp is moved out of the \e dead list into the \e alive list.  The
 /// PcodeOp::isDead() method will now return \b false.
 /// \param op is the given PcodeOp to mark
-void PcodeOpBank::markAlive(PcodeOp* op)
-
-{
+void PcodeOpBank::markAlive(PcodeOp* op) {
     deadlist.erase(op->insertiter);
     op->clearFlag(PcodeOp::dead);
     op->insertiter = alivelist.insert(alivelist.end(), op);
@@ -1087,9 +1019,7 @@ void PcodeOpBank::markAlive(PcodeOp* op)
 /// The PcodeOp is moved out of the \e alive list into the \e dead list. The
 /// PcodeOp::isDead() method will now return \b true.
 /// \param op is the given PcodeOp to mark
-void PcodeOpBank::markDead(PcodeOp* op)
-
-{
+void PcodeOpBank::markDead(PcodeOp* op) {
     alivelist.erase(op->insertiter);
     op->setFlag(PcodeOp::dead);
     op->insertiter = deadlist.insert(deadlist.end(), op);
@@ -1098,9 +1028,7 @@ void PcodeOpBank::markDead(PcodeOp* op)
 /// The op is moved to right after a specified op in the \e dead list.
 /// \param op is the given PcodeOp to move
 /// \param prev is the specified op in the \e dead list
-void PcodeOpBank::insertAfterDead(PcodeOp* op, PcodeOp* prev)
-
-{
+void PcodeOpBank::insertAfterDead(PcodeOp* op, PcodeOp* prev) {
     if ((!op->isDead()) || (!prev->isDead()))
         throw LowlevelError("Dead move called on ops which aren't dead");
     deadlist.erase(op->insertiter);
@@ -1115,9 +1043,7 @@ void PcodeOpBank::insertAfterDead(PcodeOp* op, PcodeOp* prev)
 /// \param firstop is the first PcodeOp in the sequence to be moved
 /// \param lastop is the last PcodeOp in the sequence to be moved
 /// \param prev is the provided point to move to
-void PcodeOpBank::moveSequenceDead(PcodeOp* firstop, PcodeOp* lastop, PcodeOp* prev)
-
-{
+void PcodeOpBank::moveSequenceDead(PcodeOp* firstop, PcodeOp* lastop, PcodeOp* prev) {
     list<PcodeOp*>::iterator enditer = lastop->insertiter;
     ++enditer;
     list<PcodeOp*>::iterator previter = prev->insertiter;
@@ -1130,9 +1056,7 @@ void PcodeOpBank::moveSequenceDead(PcodeOp* firstop, PcodeOp* lastop, PcodeOp* p
 /// parameter analysis algorithms.
 /// \param firstop is the start of the range of incidental COPY ops
 /// \param lastop is the end of the range of incidental COPY ops
-void PcodeOpBank::markIncidentalCopy(PcodeOp* firstop, PcodeOp* lastop)
-
-{
+void PcodeOpBank::markIncidentalCopy(PcodeOp* firstop, PcodeOp* lastop) {
     list<PcodeOp*>::iterator iter = firstop->insertiter;
     list<PcodeOp*>::iterator enditer = lastop->insertiter;
     ++enditer;
@@ -1148,9 +1072,7 @@ void PcodeOpBank::markIncidentalCopy(PcodeOp* firstop, PcodeOp* lastop)
 /// yet been broken up into basic blocks. Take into account delay slots.
 /// \param addr is the given Address
 /// \return the targeted PcodeOp (or NULL)
-PcodeOp* PcodeOpBank::target(const Address& addr) const
-
-{
+PcodeOp* PcodeOpBank::target(const Address& addr) const {
     PcodeOpTree::const_iterator iter = optree.lower_bound(SeqNum(addr, 0));
     if (iter == optree.end())
         return (PcodeOp*)0;
@@ -1159,9 +1081,7 @@ PcodeOp* PcodeOpBank::target(const Address& addr) const
 
 /// \param num is the given sequence number
 /// \return the matching PcodeOp (or NULL)
-PcodeOp* PcodeOpBank::findOp(const SeqNum& num) const
-
-{
+PcodeOp* PcodeOpBank::findOp(const SeqNum& num) const {
     PcodeOpTree::const_iterator iter = optree.find(num);
     if (iter == optree.end())
         return (PcodeOp*)0;
@@ -1171,9 +1091,7 @@ PcodeOp* PcodeOpBank::findOp(const SeqNum& num) const
 /// If PcodeOps exist at the address, the one with the biggest getTime() is returned.
 /// \param addr is the given address
 /// \return the last PcodeOp at the address (or NULL)
-PcodeOp* PcodeOpBank::findLastOp(const Address& addr) const
-
-{
+PcodeOp* PcodeOpBank::findLastOp(const Address& addr) const {
     PcodeOpTree::const_iterator iter = optree.upper_bound(SeqNum(addr, ~((uintm)0)));
     if (iter != optree.begin()) {
         --iter;
@@ -1187,9 +1105,7 @@ PcodeOp* PcodeOpBank::findLastOp(const Address& addr) const
 /// The term \e fallthru in this context refers to p-code \e not assembly instructions.
 /// \param op is the given PcodeOp
 /// \return the fallthru PcodeOp
-PcodeOp* PcodeOpBank::fallthru(const PcodeOp* op) const
-
-{
+PcodeOp* PcodeOpBank::fallthru(const PcodeOp* op) const {
     PcodeOp* retop;
     if (op->isDead()) {
         // In this case we know an instruction is contiguous
@@ -1223,21 +1139,15 @@ PcodeOp* PcodeOpBank::fallthru(const PcodeOp* op) const
         return op->nextOp();
 }
 
-PcodeOpTree::const_iterator PcodeOpBank::begin(const Address& addr) const
-
-{
+PcodeOpTree::const_iterator PcodeOpBank::begin(const Address& addr) const {
     return optree.lower_bound(SeqNum(addr, 0));
 }
 
-PcodeOpTree::const_iterator PcodeOpBank::end(const Address& addr) const
-
-{
+PcodeOpTree::const_iterator PcodeOpBank::end(const Address& addr) const {
     return optree.upper_bound(SeqNum(addr, ~((uintm)0)));
 }
 
-list<PcodeOp*>::const_iterator PcodeOpBank::begin(OpCode opc) const
-
-{
+list<PcodeOp*>::const_iterator PcodeOpBank::begin(OpCode opc) const {
     switch (opc) {
         case CPUI_STORE:
             return storelist.begin();
@@ -1253,9 +1163,7 @@ list<PcodeOp*>::const_iterator PcodeOpBank::begin(OpCode opc) const
     return alivelist.end();
 }
 
-list<PcodeOp*>::const_iterator PcodeOpBank::end(OpCode opc) const
-
-{
+list<PcodeOp*>::const_iterator PcodeOpBank::end(OpCode opc) const {
     switch (opc) {
         case CPUI_STORE:
             return storelist.end();
@@ -1271,9 +1179,7 @@ list<PcodeOp*>::const_iterator PcodeOpBank::end(OpCode opc) const
     return alivelist.end();
 }
 
-void PcodeOpBank::clear(void)
-
-{
+void PcodeOpBank::clear(void) {
     list<PcodeOp*>::iterator iter;
 
     for (iter = alivelist.begin(); iter != alivelist.end(); ++iter)

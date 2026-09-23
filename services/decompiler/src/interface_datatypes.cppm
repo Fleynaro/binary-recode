@@ -1307,9 +1307,7 @@ public:
 /// zero clears any preexisting format.  Otherwise the value can be one of:
 /// 1=\b hex, 2=\b dec, 3=\b oct, 4=\b bin, 5=\b char
 /// \param format is the given format
-inline void Datatype::setDisplayFormat(uint4 format)
-
-{
+inline void Datatype::setDisplayFormat(uint4 format) {
     flags &= ~(uint4)force_format; // Clear preexisting
     flags |= (format << 12);
 }
@@ -1323,9 +1321,7 @@ inline void Datatype::setDisplayFormat(uint4 format)
 ///   - 5 for char
 ///
 /// \return the forced encoding type or zero
-inline uint4 Datatype::getDisplayFormat(void) const
-
-{
+inline uint4 Datatype::getDisplayFormat(void) const {
     return (flags & force_format) >> 12;
 }
 
@@ -1333,9 +1329,7 @@ inline uint4 Datatype::getDisplayFormat(void) const
 /// based on the specific size of \b this instance.  This contribution is removed, and the base id is returned.
 /// If the data-type is not \e variable \e length, the unaltered id is returned.
 /// \return the base id of the data-type
-inline uint8 Datatype::getUnsizedId(void) const
-
-{
+inline uint8 Datatype::getUnsizedId(void) const {
     if ((flags & variable_length) != 0) {
         return hashSize(id, size);
     }
@@ -1348,9 +1342,7 @@ inline uint8 Datatype::getUnsizedId(void) const
 /// and 1 indicates \b this is ordered later.
 /// \param op is the other data-type to compare with \b this
 /// \return -1, 0, or 1
-inline int4 Datatype::typeOrderFormal(const Datatype& op) const
-
-{
+inline int4 Datatype::typeOrderFormal(const Datatype& op) const {
     if (this == &op)
         return 0;
     if (metatype == TYPE_PARTIALUNION)
@@ -1368,9 +1360,7 @@ inline int4 Datatype::typeOrderFormal(const Datatype& op) const
 /// this construction as a sequence of separate assignments or as a single concatenation.
 /// Generally a TYPE_STRUCT or TYPE_ARRAY should be represented with separate assignments.
 /// \return \b true if the data-type is put together with multiple assignments
-inline bool Datatype::isPieceStructured(void) const
-
-{
+inline bool Datatype::isPieceStructured(void) const {
     //  if (metatype == TYPE_STRUCT || metatype == TYPE_ARRAY || metatype == TYPE_UNION ||
     //      metatype == TYPE_PARTIALUNION || metatype == TYPE_PARTIALSTRUCT)
     return (metatype <= TYPE_ARRAY);
@@ -1396,9 +1386,7 @@ inline TypeArray::TypeArray(int4 n, Datatype* ao)
 /// This TypePointerRel is not considered a formal data-type but is only used to provide extra
 /// context for the pointer during propagation.
 /// \param typegrp is the factory from which to fetch the base pointer
-inline void TypePointerRel::markEphemeral(TypeFactory& typegrp)
-
-{
+inline void TypePointerRel::markEphemeral(TypeFactory& typegrp) {
     stripped = typegrp.getTypePointer(size, ptrto, wordsize);
     flags |= has_stripped;
     // An ephemeral relative pointer that points to something unknown, propagates slightly
