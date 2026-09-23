@@ -22,6 +22,9 @@ public:
     /// Returns the revision represented by this query view.
     [[nodiscard]] virtual Revision current_revision() const = 0;
 
+    /// Returns the latest persisted event timestamp for an entity, in Unix milliseconds.
+    [[nodiscard]] virtual std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const = 0;
+
     /// Returns one instruction at an exact address.
     [[nodiscard]] virtual std::optional<Instruction> instruction_at(Address address) const = 0;
 

@@ -608,6 +608,7 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
     const auto breakpoint_search = service().handle(
         "search/global", object({{"query", breakpoint.at("id")}, {"filter", "breakpoints"}, {"requestId", "marker"}}));
     ASSERT_EQ(breakpoint_search.at("results").array().size(), 1U);
+    EXPECT_GT(breakpoint_search.at("results").array().front().at("lastModified").integer(), 0);
     EXPECT_EQ(service()
                   .handle("search/delete", object({{"id", breakpoint.at("id")}, {"kind", "breakpoints"}}))
                   .at("deletedId")
@@ -1468,9 +1469,12 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     EXPECT_NE(renamed_source.find("uint32_t param_2"), std::string::npos) << renamed_source;
 }
 
-/// Verifies global search correlation, function/type/field categories, empty queries, and immutable deletion errors.
+/// Verifies bounded empty-query pages, category totals, keyset continuation, and immutable deletion errors.
 TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto listing_entry = first_instruction_entry();
+    const auto listing_entry_id = listing_entry.at("id").string();
+    const auto listing_address = listing_entry.at("address").string();
     const auto import_search = service().handle(
         "search/global", object({{"query", "GetTickCount"}, {"filter", "functions"}, {"requestId", "rpc-import"}}));
     EXPECT_EQ(import_search.at("requestId").string(), "rpc-import");
@@ -1498,11 +1502,83 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     EXPECT_EQ(field_search.at("results").array().front().at("navigation").at("kind").string(), "source");
     EXPECT_GT(field_search.at("results").array().front().at("navigation").at("line").integer(), 0);
 
-    EXPECT_TRUE(service()
-                    .handle("search/global", object({{"query", "   "}, {"filter", "all"}, {"requestId", "rpc-empty"}}))
-                    .at("results")
-                    .array()
-                    .empty());
+    const auto bookmark = service().handle("listing/bookmark/create", object({{"entryId", listing_entry_id},
+                                                                              {"address", listing_address},
+                                                                              {"color", "blue"},
+                                                                              {"comment", "Recent marker"}}));
+    const auto breakpoint =
+        service().handle("listing/breakpoint/set",
+                         object({{"entryId", listing_entry_id}, {"address", listing_address}, {"enabled", true}}));
+    const auto defaults =
+        service().handle("search/global", object({{"query", "   "}, {"filter", "all"}, {"requestId", "rpc-empty"}}));
+    EXPECT_EQ(defaults.at("requestId").string(), "rpc-empty");
+    const auto& default_results = defaults.at("results").array();
+    ASSERT_FALSE(default_results.empty());
+    std::set<std::string> result_kinds;
+    std::map<std::string, std::size_t> default_group_counts;
+    for (const auto& result : default_results) {
+        result_kinds.insert(result.at("kind").string());
+        ++default_group_counts[result.at("kind").string()];
+        EXPECT_GE(result.at("lastModified").integer(), 0);
+    }
+    for (const auto& [group, count] : default_group_counts) {
+        static_cast<void>(group);
+        EXPECT_LE(count, 5U);
+    }
+    std::int64_t counted_results{};
+    for (const auto& [group, count] : defaults.at("categoryCounts").object()) {
+        static_cast<void>(group);
+        counted_results += count.integer();
+    }
+    EXPECT_EQ(defaults.at("totalCount").integer(), counted_results);
+    EXPECT_TRUE(result_kinds.contains("functions"));
+    EXPECT_TRUE(result_kinds.contains("types"));
+    EXPECT_TRUE(result_kinds.contains("fields"));
+    EXPECT_TRUE(result_kinds.contains("bookmarks"));
+    EXPECT_TRUE(result_kinds.contains("breakpoints"));
+    EXPECT_EQ(default_results.front().at("id").string(), breakpoint.at("id").string());
+    for (std::size_t index = 1; index < default_results.size(); ++index)
+        EXPECT_GE(default_results[index - 1].at("lastModified").integer(),
+                  default_results[index].at("lastModified").integer());
+    EXPECT_GT(bookmark.at("lastModified").integer(), 0);
+
+    const auto first_function_page = service().handle("search/global", object({{"query", ""},
+                                                                               {"filter", "all"},
+                                                                               {"categoryFilter", "all"},
+                                                                               {"pageCategory", "functions"},
+                                                                               {"limit", std::int64_t{2}},
+                                                                               {"requestId", "rpc-page-1"}}));
+    ASSERT_EQ(first_function_page.at("results").array().size(), 2U);
+    EXPECT_GT(first_function_page.at("categoryCounts").at("functions").integer(), 2);
+    const auto& first_page_results = first_function_page.at("results").array();
+    const auto& page_cursor = first_page_results.back();
+    const auto second_function_page = service().handle(
+        "search/global",
+        object({{"query", ""},
+                {"filter", "all"},
+                {"categoryFilter", "all"},
+                {"pageCategory", "functions"},
+                {"cursor", object({{"lastModified", page_cursor.at("lastModified")}, {"id", page_cursor.at("id")}})},
+                {"limit", std::int64_t{2}},
+                {"requestId", "rpc-page-2"}}));
+    const auto& second_page_results = second_function_page.at("results").array();
+    ASSERT_EQ(second_page_results.size(), 2U);
+    EXPECT_EQ(second_function_page.at("categoryCounts").at("functions").integer(),
+              first_function_page.at("categoryCounts").at("functions").integer());
+    EXPECT_NE(second_page_results.front().at("id").string(), page_cursor.at("id").string());
+    const auto next_timestamp = second_page_results.front().at("lastModified").integer();
+    const auto cursor_timestamp = page_cursor.at("lastModified").integer();
+    EXPECT_TRUE(next_timestamp < cursor_timestamp ||
+                (next_timestamp == cursor_timestamp &&
+                 second_page_results.front().at("id").string() > page_cursor.at("id").string()));
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "search/global",
+                object(
+                    {{"query", ""}, {"filter", "all"}, {"limit", std::int64_t{31}}, {"requestId", "rpc-page-limit"}}));
+        },
+        -32602, "Search page limit must be between 1 and 30");
     expect_rpc_error(
         [&] {
             return service().handle("search/global",
