@@ -41,7 +41,10 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   creates one temporary project and loads the real PE once, then covers lifecycle,
   analysis, listing, CFG/decompiler queries, source maps, markers, settings,
   search, framed transport, and data-type editor mutations. Type-file ownership
-  and generated source locations are checked as integration invariants.
+   and generated source locations are checked as integration invariants.
+- `type/update` accepts `relativePath` without `fileId` to reuse a matching
+  generated header or create a custom one. Rebinding preserves type ownership and
+  removes the prior header when the moved type was its last member.
 - The `recode_backend` executable is composed in the parent runtime CMake file.
 
 ## Validation

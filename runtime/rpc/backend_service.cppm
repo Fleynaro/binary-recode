@@ -3771,7 +3771,7 @@ private:
         return type_mutation_result(type.id, revision->value);
     }
 
-    /// Replaces one complete type descriptor atomically at the command boundary.
+    /// Updates a type and target binding, then removes its emptied previous header.
     [[nodiscard]] JsonValue type_update(const JsonValue& params) {
         if (!facade_)
             throw RpcError{-32001, "No project is open"};
@@ -3784,26 +3784,62 @@ private:
         auto type = parse_type_descriptor(params, *existing);
         type.id = id;
         const auto previous_file_id = existing->file_id;
+        const auto* requested_file_id = params.find("fileId");
+        const auto* requested_path = params.find("relativePath");
+        std::optional<core::DataTypeFileBinding> target_binding;
+        bool target_binding_changed = false;
+        std::string original_target_path;
+        if (requested_file_id != nullptr) {
+            if (!requested_file_id->is_string())
+                throw RpcError{-32602, "fileId must be a string"};
+        } else if (requested_path != nullptr) {
+            if (!requested_path->is_string())
+                throw RpcError{-32602, "relativePath must be a string"};
+            const auto path = validated_type_path(requested_path->string());
+            const auto bindings = facade_->query()->data_type_files();
+            const auto matching =
+                std::ranges::find(bindings, path, [](const auto& file) { return file.relative_path; });
+            if (matching != bindings.end()) {
+                type.file_id = matching->id;
+                target_binding = *matching;
+            } else {
+                std::string generated_id;
+                do {
+                    generated_id = "type-file." + id + "." + std::to_string(++marker_sequence_);
+                } while (std::ranges::any_of(bindings, [&](const auto& file) { return file.id == generated_id; }));
+                type.file_id = generated_id;
+                target_binding = core::DataTypeFileBinding{generated_id, path, {id}, true};
+                target_binding_changed = true;
+            }
+        }
         const auto new_file_id = type.file_id;
-        const auto revision = facade_->upsert_data_type(type);
+        if (!new_file_id.empty() && !target_binding) {
+            const auto bindings = facade_->query()->data_type_files();
+            const auto target = std::ranges::find(bindings, new_file_id, [](const auto& file) { return file.id; });
+            if (target == bindings.end())
+                throw RpcError{-32602, "Unknown target type file: " + new_file_id};
+            target_binding = *target;
+            original_target_path = target->relative_path;
+        }
+        if (requested_path != nullptr && requested_file_id != nullptr) {
+            if (!requested_path->is_string())
+                throw RpcError{-32602, "relativePath must be a string"};
+            if (!target_binding)
+                throw RpcError{-32602, "relativePath requires a generated type file"};
+            target_binding->relative_path = validated_type_path(requested_path->string());
+            target_binding_changed = target_binding_changed || target_binding->relative_path != original_target_path;
+        }
+        if (target_binding) {
+            if (std::ranges::find(target_binding->type_ids, id) == target_binding->type_ids.end()) {
+                target_binding->type_ids.push_back(id);
+                target_binding_changed = true;
+            }
+        }
+        const auto revision = target_binding_changed ? facade_->upsert_data_type_with_file(type, target_binding)
+                                                     : facade_->upsert_data_type(type);
         if (!revision)
             throw RpcError{-32001, revision.error().message};
         auto latest_revision = revision->value;
-        if (const auto* relative = params.find("relativePath"); relative != nullptr) {
-            if (!relative->is_string())
-                throw RpcError{-32602, "relativePath must be a string"};
-            const auto bindings = facade_->query()->data_type_files();
-            const auto binding =
-                std::ranges::find_if(bindings, [&](const auto& file) { return file.id == new_file_id; });
-            if (binding == bindings.end())
-                throw RpcError{-32602, "Unknown target type file: " + new_file_id};
-            auto updated = *binding;
-            updated.relative_path = validated_type_path(relative->string());
-            const auto file_revision = facade_->upsert_data_type_file(std::move(updated));
-            if (!file_revision)
-                throw RpcError{-32001, file_revision.error().message};
-            latest_revision = file_revision->value;
-        }
         if (previous_file_id != new_file_id) {
             auto bindings = facade_->query()->data_type_files();
             for (auto& binding : bindings) {
