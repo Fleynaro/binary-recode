@@ -13,6 +13,7 @@ import recode.runtime.analysis.scheduler;
 import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
 import recode.runtime.storage.projection;
+import recode.runtime.telemetry;
 import recode.runtime.workers.pool;
 import std;
 
@@ -43,6 +44,52 @@ TEST(RuntimeInfrastructureTest, WorkerPoolHonorsPriorityAndCancellation) {
     EXPECT_EQ(low->get(), 7);
     EXPECT_EQ(completed.load(), 1);
     EXPECT_EQ(pool.queued(), 0U);
+}
+
+/// Verifies generated logical operation IDs are distinct from transport correlation identifiers.
+TEST(RuntimeTelemetryTest, OperationIdentityIsStrongAndUniquelyGenerated) {
+    static_assert(!std::is_same_v<core::OperationId, core::CorrelationId>);
+    const auto first = telemetry::make_operation_id();
+    const auto second = telemetry::make_operation_id();
+    EXPECT_TRUE(first.value().starts_with("op_"));
+    EXPECT_NE(first, second);
+}
+
+/// Verifies W3C extraction preserves the parent trace and independent operation identity.
+TEST(RuntimeTelemetryTest, ExtractsW3CParentAndRejectsMalformedTraceContext) {
+    const core::OperationId operation_id{"op_test_operation"};
+    const auto extracted = telemetry::extract_context("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                                                      "vendor=value", operation_id);
+    ASSERT_TRUE(extracted.valid());
+    EXPECT_EQ(extracted.trace_id(), "4bf92f3577b34da6a3ce929d0e0e4736");
+    EXPECT_EQ(extracted.operation_id(), operation_id);
+
+    const auto invalid = telemetry::extract_context("not-a-traceparent", "", operation_id);
+    EXPECT_FALSE(invalid.valid());
+    EXPECT_EQ(invalid.operation_id(), operation_id);
+}
+
+/// Verifies a queued task restores both its parent trace and logical operation ID on a worker thread.
+TEST(RuntimeTelemetryTest, WorkerPoolRestoresCapturedTraceAndOperationContext) {
+    telemetry::initialize("runtime-test");
+    const core::OperationId operation_id{"op_worker_propagation"};
+    telemetry::Span parent{"test.operation", operation_id, telemetry::SpanKind::internal, "test"};
+    ASSERT_TRUE(parent.valid());
+    const auto parent_trace_id = parent.trace_id();
+    const auto snapshot = telemetry::capture_context(operation_id);
+
+    workers::WorkerPool pool(workers::WorkerPoolConfig{1, 2});
+    auto task = pool.submit(
+        core::ProjectId{"telemetry-project"}, core::contracts::WorkPriority::interactive,
+        [](core::contracts::CancellationToken) {
+            telemetry::Span child{"worker.context.verify"};
+            return std::pair{telemetry::current_operation_id().value(), child.trace_id()};
+        },
+        snapshot);
+    ASSERT_TRUE(task);
+    const auto [worker_operation_id, worker_trace_id] = task->get();
+    EXPECT_EQ(worker_operation_id, operation_id.value());
+    EXPECT_EQ(worker_trace_id, parent_trace_id);
 }
 
 /// Verifies framed event append, projection application, and idempotent replay state.

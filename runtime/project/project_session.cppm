@@ -11,6 +11,7 @@ import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
 import recode.runtime.storage.projection;
 import recode.runtime.workers.pool;
+import recode.runtime.telemetry;
 import recode.service.decompiler;
 import recode.service.pe_loader;
 import pe_loader;
@@ -179,9 +180,8 @@ public:
         type.name = requested_name;
         if (file) {
             const auto current_file = projection_->data_type_files();
-            const auto existing = std::ranges::find_if(current_file, [&](const auto& candidate) {
-                return candidate.id == file->id;
-            });
+            const auto existing =
+                std::ranges::find_if(current_file, [&](const auto& candidate) { return candidate.id == file->id; });
             file->revision = existing == current_file.end() ? state_.revision.value + count : existing->revision + 1;
         }
         std::vector<core::events::EventDraft> events;
@@ -239,19 +239,27 @@ public:
 
     /// Loads the primary PE, materializes regions, decodes the entry body, and commits all state changes.
     [[nodiscard]] core::Result<LoadSummary> load_primary_binary() {
+        const auto current_operation_id = telemetry::current_operation_id();
+        const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
+        telemetry::Span span{"project.load", operation_id, telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.program.id", config_.id.value());
         std::scoped_lock lock(mutex_);
-        if (state_.status == ProjectStatus::closed)
+        if (state_.status == ProjectStatus::closed) {
+            span.fail("Project is closed");
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        }
         state_.status = ProjectStatus::loading;
         const auto correlation = core::CorrelationId{core::make_identifier("load", next_operation_++)};
         auto loaded = loader_.load(config_.primary_artifact, config_.load_options);
         if (!loaded) {
             state_.status = ProjectStatus::failed;
+            span.fail("PE load failed");
             return std::unexpected(loaded.error());
         }
         auto image = loader_.open(config_.primary_artifact.locator, config_.load_options);
         if (!image) {
             state_.status = ProjectStatus::failed;
+            span.fail("PE image open failed");
             return std::unexpected(image.error());
         }
         image_ = std::move(*image);
@@ -266,17 +274,22 @@ public:
             drafts.push_back(core::events::symbol_state_changed(config_.id, symbol, correlation));
         if (const auto committed = commit(drafts, std::nullopt); !committed) {
             state_.status = ProjectStatus::failed;
+            span.fail("Initial project facts could not be committed");
             return std::unexpected(committed.error());
         }
         if (config_.sleigh_specification.empty())
             config_.sleigh_specification = std::filesystem::path(SLEIGH_RUNTIME_SPECIFICATION_DIR) / "x86-64.sla";
         auto decoder = sleigh_service::SleighService::open(config_.sleigh_specification, workers_);
-        if (!decoder)
+        if (!decoder) {
+            span.fail("Sleigh specification could not be loaded");
             return std::unexpected(decoder.error());
+        }
         decoder_ = std::move(*decoder);
         auto entry = image_->entry_point();
-        if (!entry)
+        if (!entry) {
+            span.fail("PE entry point could not be resolved");
             return std::unexpected(entry.error());
+        }
 
         /// Couples one PE export-derived function snapshot with its bounded decode batch.
         struct FunctionSeed {
@@ -332,12 +345,14 @@ public:
                 entry_name = symbol.name;
         if (const auto seeded = add_seed(*entry, std::move(entry_name)); !seeded) {
             state_.status = ProjectStatus::failed;
+            span.fail("PE entry-point decode failed");
             return std::unexpected(seeded.error());
         }
         for (const auto& symbol : loaded->exported_symbols)
             if (symbol.address && !symbol.name.empty())
                 if (const auto seeded = add_seed(*symbol.address, symbol.name); !seeded) {
                     state_.status = ProjectStatus::failed;
+                    span.fail("Exported-function decode failed");
                     return std::unexpected(seeded.error());
                 }
 
@@ -357,41 +372,61 @@ public:
                 listing.push_back(
                     core::events::function_state_changed(config_.id, seed.function, correlation, "sleigh"));
             }
-            if (const auto committed = commit(listing, std::nullopt); !committed)
+            if (const auto committed = commit(listing, std::nullopt); !committed) {
+                span.fail("Decoded project facts could not be committed");
                 return std::unexpected(committed.error());
+            }
             decompiler_ = std::make_shared<decompiler_service::DecompilerService>(config_.sleigh_specification,
                                                                                   projection_, image_, workers_);
             state_.status = ProjectStatus::ready;
+            span.attribute("recode.pe.region_count", static_cast<std::int64_t>(image_->regions().size()));
+            span.attribute("recode.sleigh.instruction_count", static_cast<std::int64_t>(decoded_instructions));
+            span.attribute("recode.function.seed_count", static_cast<std::int64_t>(seeds.size()));
+            span.result("ok");
             return LoadSummary{
                 state_.revision, image_->regions().size(), decoded_instructions, seeds.front().function.key, {}};
         }
         state_.status = ProjectStatus::ready;
+        span.attribute("recode.pe.region_count", static_cast<std::int64_t>(image_->regions().size()));
+        span.result("ok");
         return LoadSummary{state_.revision, image_->regions().size(), 0, std::nullopt, {}};
     }
 
     /// Starts a deterministic analysis-run lifecycle over the current revision.
     [[nodiscard]] core::Result<AnalysisSummary> analyze() {
+        const auto current_operation_id = telemetry::current_operation_id();
+        const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
+        telemetry::Span span{"project.analysis", operation_id, telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.program.id", config_.id.value());
         std::scoped_lock lock(mutex_);
-        if (state_.status == ProjectStatus::closed)
+        if (state_.status == ProjectStatus::closed) {
+            span.fail("Project is closed");
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        }
         // RPC workspace initialization may seed generated type records through
         // the same event store after the load snapshot was captured. Reconcile
         // the lifecycle revision immediately before the analysis transaction so
         // the start marker cannot use a stale optimistic-concurrency value.
         const auto current_revision = log_->last_revision(config_.id);
-        if (!current_revision)
+        if (!current_revision) {
+            span.fail("Project revision could not be read");
             return std::unexpected(current_revision.error());
+        }
         if (state_.revision.value != current_revision->value)
             state_.revision = *current_revision;
         state_.status = ProjectStatus::analyzing;
         const auto run = core::AnalysisRunId{core::make_identifier("analysis", next_operation_++)};
         const auto correlation = core::CorrelationId{core::make_identifier("analysis-correlation", next_operation_++)};
         const auto started = core::events::analysis_run_state_changed(config_.id, run, "started", correlation);
-        if (const auto committed = commit(std::span{&started, 1}, state_.revision); !committed)
+        if (const auto committed = commit(std::span{&started, 1}, state_.revision); !committed) {
+            span.fail("Analysis start could not be committed");
             return std::unexpected(committed.error());
+        }
         auto history = log_->read(config_.id, core::Revision{1});
-        if (!history)
+        if (!history) {
+            span.fail("Project event history could not be read");
             return std::unexpected(history.error());
+        }
         core::contracts::AnalysisSnapshot snapshot;
         snapshot.project = config_.id;
         snapshot.revision = state_.revision;
@@ -405,22 +440,28 @@ public:
         snapshot.memory = image_;
         snapshot.decoder = decoder_;
         auto operation = std::make_shared<core::contracts::OperationControl>();
-        auto report = scheduler_.run(
-            snapshot, core::events::EventBatch{history->events},
-            core::contracts::OperationContext{config_.id, state_.revision, operation->cancellation(), operation});
-        if (!report)
+        auto report =
+            scheduler_.run(snapshot, core::events::EventBatch{history->events},
+                           core::contracts::OperationContext{config_.id, state_.revision, operation->cancellation(),
+                                                             operation, operation_id});
+        if (!report) {
+            span.fail("Dependency-aware analysis scheduler failed");
             return std::unexpected(report.error());
+        }
         auto legacy_image = pe::PeLoader::load_file(config_.primary_artifact.locator);
-        if (!legacy_image)
+        if (!legacy_image) {
+            span.fail("Legacy analyzer profile could not load the PE image");
             return std::unexpected(core::Error::make(core::DiagnosticCode::parse_failure,
                                                      "Legacy analyzer profile could not load the primary PE: " +
                                                          legacy_image.error().message));
+        }
         legacy::AnalysisContext legacy_context(std::move(*legacy_image), config_.sleigh_specification.string());
         configure_complete_legacy_profile(legacy_context);
         legacy::AutoAnalysisManager legacy_manager(legacy_context);
         legacy_manager.register_builtin_analyzers();
         const auto legacy_result = legacy_manager.analyze();
         if (!legacy_result.completed || !legacy_result.errors.empty()) {
+            span.fail("Legacy analyzer profile failed");
             const auto details = std::accumulate(
                 legacy_result.errors.begin(), legacy_result.errors.end(), std::string{},
                 [](std::string left, const std::string& right) { return left.empty() ? right : left + "; " + right; });
@@ -429,11 +470,13 @@ public:
         }
         std::set<std::string> unique_legacy_analyzers(legacy_result.executed_analyzers.begin(),
                                                       legacy_result.executed_analyzers.end());
-        if (unique_legacy_analyzers.size() != 34U)
+        if (unique_legacy_analyzers.size() != 34U) {
+            span.fail("Legacy analyzer profile did not execute the complete analyzer set");
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                      "Complete legacy analyzer profile executed " +
                                                          std::to_string(unique_legacy_analyzers.size()) +
                                                          " unique analyzers; expected 34"));
+        }
         std::vector<core::events::EventDraft> promoted_mutations;
         if (config_.promote_legacy_analysis) {
             // The legacy context is the compatibility implementation of
@@ -495,23 +538,36 @@ public:
                              std::make_move_iterator(promoted_mutations.end()));
             if (const auto committed = commit(mutations, state_.revision); !committed) {
                 state_.status = ProjectStatus::failed;
+                span.fail("Analysis result commit failed");
                 return std::unexpected(committed.error());
             }
         }
         const auto finished = core::events::analysis_run_state_changed(config_.id, run, "completed", correlation);
-        if (const auto committed = commit(std::span{&finished, 1}, state_.revision); !committed)
+        if (const auto committed = commit(std::span{&finished, 1}, state_.revision); !committed) {
+            span.fail("Analysis completion could not be committed");
             return std::unexpected(committed.error());
+        }
         state_.status = ProjectStatus::ready;
+        span.attribute("recode.analysis.analyzer_count", static_cast<std::int64_t>(report->executed_analyzers.size()));
+        span.attribute("recode.analysis.diagnostic_count", static_cast<std::int64_t>(report->diagnostics.size()));
+        span.attribute("recode.analysis.legacy_analyzer_count",
+                       static_cast<std::int64_t>(unique_legacy_analyzers.size()));
+        span.result("ok");
         return AnalysisSummary{run, report->read_revision, state_.revision, report->executed_analyzers,
                                report->diagnostics};
     }
 
     /// Queues native decompilation of one current function snapshot.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>> decompile(core::FunctionKey function) {
+        const auto current_operation_id = telemetry::current_operation_id();
+        const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
+        telemetry::Span span{"project.decompile.prepare", operation_id, telemetry::SpanKind::internal, "project"};
         auto current = projection_->function_at(function.entry);
-        if (!current || !decompiler_)
+        if (!current || !decompiler_) {
+            span.fail("No current function/decompiler is available");
             return submit_error<core::Result<core::Decompilation>>(core::Error::make(
                 core::DiagnosticCode::resource_unavailable, "No decoded function/decompiler is available"));
+        }
         core::contracts::DecompileRequest request;
         request.function = *current;
         request.read_revision = projection_->checkpoint();
@@ -519,9 +575,13 @@ public:
             core::contracts::ProviderContext{std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
                                              image_, projection_, architecture_};
         auto operation = std::make_shared<core::contracts::OperationControl>();
-        return decompiler_->decompile(std::move(request),
-                                      core::contracts::OperationContext{config_.id, projection_->checkpoint(),
-                                                                        operation->cancellation(), operation});
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.function.id", current->key.entity.value());
+        span.attribute("recode.function.address", static_cast<std::int64_t>(current->key.entry.offset));
+        span.result("queued");
+        return decompiler_->decompile(
+            std::move(request), core::contracts::OperationContext{config_.id, projection_->checkpoint(),
+                                                                  operation->cancellation(), operation, operation_id});
     }
 
     /// Executes the command contract through the same project commit lane used by facade calls.
@@ -545,9 +605,16 @@ private:
     /// Appends drafts and applies them through the coordinator while updating lifecycle revision.
     [[nodiscard]] core::Result<core::contracts::AppendResult> commit(std::span<const core::events::EventDraft> drafts,
                                                                      std::optional<core::Revision> expected) {
+        telemetry::Span span{"project.event_commit", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "event_bus"};
+        span.attribute("recode.event.count", static_cast<std::int64_t>(drafts.size()));
         auto committed = coordinator_.commit(config_.id, drafts, expected);
-        if (committed)
+        if (committed) {
             state_.revision = committed->committed_revision;
+            span.result("ok");
+        } else {
+            span.fail("Project event batch commit failed");
+        }
         return committed;
     }
 

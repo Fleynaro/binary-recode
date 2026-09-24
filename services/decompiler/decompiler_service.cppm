@@ -2,6 +2,7 @@ export module recode.service.decompiler;
 
 import std;
 import recode.core;
+import recode.runtime.telemetry;
 import recode.runtime.workers.pool;
 import decompiler;
 import recode.decompiler;
@@ -9,6 +10,7 @@ import recode.decompiler;
 export namespace recode::services::decompiler {
 
 namespace core = recode::core;
+namespace telemetry = recode::runtime::telemetry;
 namespace runtime = recode::runtime;
 
 /// Supplies the processor mode required by the x86-64 SLA for provider reads.
@@ -350,6 +352,10 @@ public:
     /// Queues one decompilation while capturing only immutable request values.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
     decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context) override {
+        telemetry::Span span{"decompiler.queue", context.operation_id, telemetry::SpanKind::internal, "decompiler"};
+        span.attribute("recode.function.id", request.function.key.entity.value());
+        span.attribute("recode.function.address", std::to_string(request.function.key.entry.offset));
+        const auto captured_context = telemetry::capture_context(context.operation_id);
         auto submitted = pool_->submit(
             context.project, core::contracts::WorkPriority::interactive,
             [this, request = std::move(request)](core::contracts::CancellationToken token) mutable {
@@ -357,15 +363,23 @@ public:
                     return core::Result<core::Decompilation>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::cancelled, "Decompilation was cancelled before native analysis"))};
                 return decompile_now(request);
-            });
-        if (!submitted)
+            },
+            captured_context);
+        if (!submitted) {
+            span.fail("Decompiler worker queue rejected the request");
             throw std::runtime_error(submitted.error().message);
+        }
+        span.result("queued");
         return std::move(*submitted);
     }
 
     /// Runs the existing native flow/SSA/C printer pipeline synchronously.
     [[nodiscard]] core::Result<core::Decompilation>
     decompile_now(const core::contracts::DecompileRequest& request) override {
+        telemetry::Span span{"decompiler.request", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "decompiler"};
+        span.attribute("recode.function.id", request.function.key.entity.value());
+        span.attribute("recode.function.address", std::to_string(request.function.key.entry.offset));
         try {
             // The migrated native engine keeps process-global XML/attribute tables. The
             // public task contract remains asynchronous, but native sessions must be
@@ -373,14 +387,18 @@ public:
             static std::mutex native_pipeline_mutex;
             std::scoped_lock native_pipeline_lock(native_pipeline_mutex);
             const auto provider_memory = request.providers.memory ? request.providers.memory : memory_;
-            if (!provider_memory)
+            if (!provider_memory) {
+                span.fail("Decompiler memory provider is unavailable");
                 return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                          "Decompiler requires an IMemoryProvider contract"));
+            }
             const auto address_space = request.function.key.entry.space;
             auto legacy_memory = std::make_shared<LegacyMemoryProvider>(provider_memory, address_space);
-            if (!request.providers.pcode)
+            if (!request.providers.pcode) {
+                span.fail("Decompiler p-code provider is unavailable");
                 return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                          "Decompiler requires an IPCodeDecoder contract"));
+            }
             auto legacy_pcode =
                 std::make_shared<ContractPcodeProvider>(request.providers.pcode, provider_memory, address_space);
             const auto architecture =
@@ -399,14 +417,18 @@ public:
                 std::make_shared<QueryFlowProvider>(provider_project, request.function.key.entry.offset);
             recode::decompiler::Decompiler native{architecture, std::move(native_context)};
             const auto ranges = request.function.body.ranges();
-            if (ranges.empty())
+            if (ranges.empty()) {
+                span.fail("Function body is empty");
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Cannot decompile a function with an empty body"));
+            }
             const auto body_end =
                 std::ranges::max_element(ranges, {}, [](const auto& range) { return range.end.offset; });
-            if (body_end->end.offset == std::numeric_limits<std::uint64_t>::max())
+            if (body_end->end.offset == std::numeric_limits<std::uint64_t>::max()) {
+                span.fail("Function body exceeds the native address range");
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Function body is too close to the address-space limit"));
+            }
             // The native FunctionDescription range is exclusive and is bounded
             // to the decoded function body so neighboring exports are not read.
             const auto native_end = body_end->end.offset + 1U;
@@ -474,14 +496,28 @@ public:
                     instruction.clang_node_ids,
                 });
             }
+            span.attribute("recode.decompiler.raw_instruction_count",
+                           static_cast<std::int64_t>(decompilation.raw_instructions.size()));
+            span.attribute("recode.decompiler.high_pcode_bytes",
+                           static_cast<std::int64_t>(decompilation.high_pcode.size()));
+            span.attribute("recode.decompiler.markup_node_count",
+                           static_cast<std::int64_t>(decompilation.markup_nodes.size()));
+            span.attribute("recode.decompiler.pcode_operation_count",
+                           static_cast<std::int64_t>(decompilation.pcode_provenance.size()));
+            span.attribute("recode.decompiler.output_bytes", static_cast<std::int64_t>(decompilation.c_source.size()));
+            span.result("ok");
             return decompilation;
         } catch (const ghidra::DecoderError& error) {
+            span.fail("Native decompiler decoder failed; bounded fallback was used");
             return fallback(request, std::string("Native decompiler decoder failure: ") + error.explain);
         } catch (const ghidra::LowlevelError& error) {
+            span.fail("Native decompiler failed; bounded fallback was used");
             return fallback(request, std::string("Native decompiler failure: ") + error.explain);
         } catch (const std::exception& error) {
+            span.fail("Native decompiler range recovery was used");
             return fallback(request, std::string("Native decompiler range recovery used: ") + error.what());
         } catch (...) {
+            span.fail("Native decompiler range recovery was used after an unknown failure");
             return fallback(request, "Native decompiler range recovery used after an unknown native exception");
         }
     }

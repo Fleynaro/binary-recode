@@ -2,8 +2,8 @@
 
 The worker modules implement the single runtime-owned bounded pool required by [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md).
 
-- [`worker_pool.cppm`](worker_pool.cppm) owns worker threads, deterministic priority/sequence scheduling, queue backpressure, and shutdown.
+- [`worker_pool.cppm`](worker_pool.cppm) owns worker threads, deterministic priority/sequence scheduling, queue backpressure, shutdown, and explicit OpenTelemetry/operation-context snapshots retained by each work item.
 - [`task.cppm`](task.cppm) and [`cancellation.cppm`](cancellation.cppm) expose the core-owned task/cancellation contracts.
 - [`progress.cppm`](progress.cppm) provides a bounded operation-owned progress channel.
 
-Workers execute callables and do not know PE, Sleigh, FID, decompiler, analyzer, event, or projection business semantics. Project mutation remains in the runtime commit lane.
+Workers execute callables and do not know PE, Sleigh, FID, decompiler, analyzer, event, or projection business semantics. Queue delay, priority, worker index, completion, cancellation and failure are measured without per-item algorithm logs. Project mutation remains in the runtime commit lane.

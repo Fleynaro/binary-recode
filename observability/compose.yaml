@@ -1,0 +1,112 @@
+name: recode-observability
+
+services:
+  tempo:
+    image: grafana/tempo:latest@sha256:1ce31d6d7ffab62189685e8c47881d4a561c5d38bd0dbd66e40ca83cef07923d
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - ./tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    expose:
+      - "3200"
+      - "4318"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/tempo", "-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+
+  loki:
+    image: grafana/loki:latest@sha256:1107dd5274e0ada47e42472b7a7e71f3b2a2fe878878108f3e2f9e51528f0193
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    volumes:
+      - ./loki.yaml:/etc/loki/loki.yaml:ro
+      - loki-data:/loki
+    expose:
+      - "3100"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest@sha256:fd328de2552466ad78385e1b1289c3f2402b1c45f265b252aab1955b42845ac1
+    command: ["--config=/etc/otelcol-contrib/collector.yaml"]
+    volumes:
+      - ./collector/config.yaml:/etc/otelcol-contrib/collector.yaml:ro
+    ports:
+      - "127.0.0.1:4318:4318"
+    expose:
+      - "13133"
+    depends_on:
+      tempo:
+        condition: service_healthy
+      loki:
+        condition: service_started
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  grafana:
+    image: grafana/grafana:latest@sha256:ac461fb352abc50da10a51c7d02462e9c05488f11f53f14b3ad79a8145f638a0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in the repository-root .env file}
+      GF_SERVER_ROOT_URL: http://127.0.0.1:${GRAFANA_PORT:-3001}/
+      GF_USERS_DEFAULT_THEME: dark
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      tempo:
+        condition: service_healthy
+      loki:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          wget -q -O /dev/null http://127.0.0.1:3000/api/health &&
+          wget -q -O /dev/null http://loki:3100/ready &&
+          wget -q -O /dev/null http://tempo:3200/ready &&
+          wget -q -O /dev/null http://otel-collector:13133/
+      interval: 10s
+      timeout: 3s
+      retries: 15
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+
+  grafana-mcp-bootstrap:
+    profiles: ["mcp-bootstrap"]
+    image: node:22-alpine@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402
+    entrypoint: ["node", "/bootstrap/bootstrap_grafana_mcp.mjs"]
+    environment:
+      GRAFANA_API_URL: http://grafana:3000
+      GRAFANA_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in the repository-root .env file}
+      GRAFANA_TOKEN_FILE: /secrets/grafana-mcp-token
+    volumes:
+      - ./bootstrap_grafana_mcp.mjs:/bootstrap/bootstrap_grafana_mcp.mjs:ro
+      - ./.secrets:/secrets
+    depends_on:
+      grafana:
+        condition: service_healthy
+    restart: "no"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  grafana-data:
+  loki-data:
+  tempo-data:

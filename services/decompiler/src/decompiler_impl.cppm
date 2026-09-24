@@ -4,6 +4,7 @@ module;
 
 module decompiler;
 import std;
+import recode.runtime.telemetry;
 import recode.decompiler;
 import recode.decompiler.signature;
 import sleigh_runtime;
@@ -13,6 +14,7 @@ import sleigh_runtime;
 // source files mapped by services/decompiler/CMakeLists.txt.
 
 namespace recode::decompiler {
+namespace telemetry = recode::runtime::telemetry;
 namespace detail {
 
 /// Returns the stable numeric encoding of a canonical p-code opcode.
@@ -2204,9 +2206,14 @@ Decompiler& Decompiler::operator=(Decompiler&&) noexcept = default;
 
 /// Runs the original Funcdata pipeline and captures its diagnostic representations.
 DecompilationResult Decompiler::decompile(const FunctionDescription& function) const {
+    telemetry::Span decompile_span{"decompiler.native", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "decompiler"};
+    decompile_span.attribute("recode.function.address", std::to_string(function.entry));
     if (function.end <= function.entry) {
+        decompile_span.fail("Function body range is invalid");
         throw std::invalid_argument("FunctionDescription requires an end address greater than entry");
     }
+    decompile_span.attribute("recode.function.body_bytes", static_cast<std::int64_t>(function.end - function.entry));
     DecompilationResult result;
     const auto decode_body = [&](const FunctionDescription& body) {
         if (body.end <= body.entry) {
@@ -2245,12 +2252,23 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         }
     }
     std::map<std::uint64_t, std::vector<Instruction>> decoded_bodies;
+    telemetry::Span decode_span{"decompiler.decode_bodies", telemetry::current_operation_id(),
+                                telemetry::SpanKind::internal, "decompiler"};
     for (const FunctionDescription& body : bodies) {
         if (!decoded_bodies.emplace(body.entry, decode_body(body)).second) {
+            decode_span.fail("Function provider returned duplicate body entries");
             throw std::invalid_argument("FunctionProvider returned duplicate function entries");
         }
     }
     result.raw_instructions = decoded_bodies.at(function.entry);
+    std::size_t total_decoded_instructions{};
+    for (const auto& [address, body] : decoded_bodies) {
+        static_cast<void>(address);
+        total_decoded_instructions += body.size();
+    }
+    decode_span.attribute("recode.decompiler.body_count", static_cast<std::int64_t>(decoded_bodies.size()));
+    decode_span.attribute("recode.decompiler.instruction_count", static_cast<std::int64_t>(total_decoded_instructions));
+    decode_span.result("ok");
 
     ghidra::AddrSpace* code_space = state_->architecture->getDefaultCodeSpace();
     const ghidra::Address entry(code_space, function.entry);
@@ -2488,6 +2506,8 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             }
         }
     }
+    telemetry::Span flow_span{"decompiler.flow_recovery", telemetry::current_operation_id(),
+                              telemetry::SpanKind::internal, "decompiler"};
     ghidra::FunctionSymbol* symbol = native_functions.at(function.entry);
     ghidra::Funcdata* data = symbol->getFunction();
     const std::string function_name = symbol->getName();
@@ -2510,6 +2530,8 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             ->followFlow(ghidra::Address(code_space, body.entry), ghidra::Address(code_space, body.end));
     }
     data->followFlow(entry, ghidra::Address(code_space, function.end));
+    flow_span.attribute("recode.decompiler.body_count", static_cast<std::int64_t>(bodies.size()));
+    flow_span.result("ok");
 
     if (state_->context.variables) {
         for (const VariableDescription& variable : state_->context.variables->variables_at(function.entry)) {
@@ -2530,12 +2552,18 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     }
 
     std::ostringstream raw;
+    telemetry::Span raw_pcode_span{"decompiler.raw_pcode.capture", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "decompiler"};
     data->printRaw(raw);
     result.raw_pcode = raw.str();
+    raw_pcode_span.attribute("recode.decompiler.raw_pcode_bytes", static_cast<std::int64_t>(result.raw_pcode.size()));
+    raw_pcode_span.result("ok");
 
     ghidra::Action* action = state_->architecture->allacts.getCurrent();
     std::string previous_action;
     if (function.generate_signature) {
+        telemetry::Span signature_span{"decompiler.signature.normalize", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "decompiler"};
         // Ported from Ghidra/Features/Decompiler/src/decompile/cpp/signature_ghidra.cc:
         // SignaturesAt runs only normalize before GraphSigManager. Capture the
         // BSim result at that boundary, then restore the caller's action and
@@ -2564,7 +2592,11 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 if (!call_address.isInvalid())
                     result.signature_call_addresses.push_back(call_address.getOffset());
             }
+            signature_span.attribute("recode.decompiler.signature_feature_count",
+                                     static_cast<std::int64_t>(result.signature_features.size()));
+            signature_span.result("ok");
         } catch (...) {
+            signature_span.fail("Signature normalization failed");
             state_->architecture->allacts.setCurrent(previous_action);
             throw;
         }
@@ -2576,8 +2608,11 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         data->followFlow(entry, ghidra::Address(code_space, function.end));
     }
     if (action != nullptr) {
+        telemetry::Span action_span{"decompiler.native_action_pipeline", telemetry::current_operation_id(),
+                                    telemetry::SpanKind::internal, "decompiler"};
         action->reset(*data);
         action->perform(*data);
+        action_span.result("ok");
     }
     // Install provider-owned dynamic constant formats after native action
     // analysis and before C printing. This is the same lifecycle point used by
@@ -2658,6 +2693,8 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         }
     }
 
+    telemetry::Span artifact_span{"decompiler.graph_ast_provenance", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "decompiler"};
     std::ostringstream high;
     data->printVarnodeTree(high);
     result.high_pcode = high.str();
@@ -2669,6 +2706,15 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     data->printLocalRange(ast);
     result.ast = ast.str();
     detail::capture_native_provenance(*data, result);
+    artifact_span.attribute("recode.decompiler.high_pcode_bytes", static_cast<std::int64_t>(result.high_pcode.size()));
+    artifact_span.attribute("recode.decompiler.control_flow_bytes",
+                            static_cast<std::int64_t>(result.control_flow.size()));
+    artifact_span.attribute("recode.decompiler.ast_bytes", static_cast<std::int64_t>(result.ast.size()));
+    artifact_span.attribute("recode.decompiler.provenance_operation_count",
+                            static_cast<std::int64_t>(result.pcode_provenance.size()));
+    artifact_span.result("ok");
+    telemetry::Span rendering_span{"decompiler.c_render", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "decompiler"};
     std::ostringstream c_output;
     // Provider declarations are source-level metadata rather than native
     // engine objects. Emit each supplied declaration once before the function
@@ -2687,7 +2733,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     state_->architecture->print->setFlat(false);
     state_->architecture->print->docFunction(data);
     result.c_source = c_output.str();
+    rendering_span.attribute("recode.decompiler.output_bytes", static_cast<std::int64_t>(result.c_source.size()));
+    rendering_span.result("ok");
     if (!function.capture_provenance) {
+        decompile_span.result("ok");
         return result;
     }
 
@@ -2696,6 +2745,8 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     // existing architecture-owned printer retains its established lifecycle;
     // `EmitMarkup` writes the authoritative `varref`/`opref` edges and no
     // C-text parsing is involved in this snapshot.
+    telemetry::Span markup_span{"decompiler.markup_render", telemetry::current_operation_id(),
+                                telemetry::SpanKind::internal, "decompiler"};
     std::ostringstream markup_output;
     std::unique_ptr<ghidra::PrintLanguage> markup_print(
         ghidra::PrintLanguageCapability::getDefault()->buildLanguage(state_->architecture.get()));
@@ -2708,6 +2759,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     markup_print->docFunction(data);
     result.clang_markup = markup_output.str();
     detail::capture_structured_clang_provenance(result);
+    markup_span.attribute("recode.decompiler.markup_bytes", static_cast<std::int64_t>(result.clang_markup.size()));
+    markup_span.attribute("recode.decompiler.markup_node_count", static_cast<std::int64_t>(result.clang_nodes.size()));
+    markup_span.result("ok");
+    decompile_span.result("ok");
     return result;
 }
 

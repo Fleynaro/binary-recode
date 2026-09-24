@@ -5,6 +5,7 @@ import analyzer_cancellation_token;
 import analyzer_context;
 import analyzer_registry;
 import analyzer_types;
+import recode.runtime.telemetry;
 import std;
 
 // MSVC does not emit inline definitions from independently compiled named
@@ -16,6 +17,8 @@ import std;
 #endif
 
 export namespace recode::analyzer {
+
+namespace telemetry = recode::runtime::telemetry;
 
 class AutoAnalysisManager;
 
@@ -86,6 +89,8 @@ public:
     // Relevant methods: startAnalysis(), scheduleAnalysis(), and the event-driven
     // AnalysisTaskList/AnalysisScheduler dispatch loop.
     [[nodiscard]] AnalysisResult analyze(std::span<const Address> seeds) {
+        telemetry::Span analysis_span{"analysis.legacy_profile", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "analyzer"};
         struct PendingTask {
             std::size_t index{};
             std::int32_t priority{};
@@ -108,6 +113,7 @@ public:
         AnalysisResult result;
         if (cancellation_.is_cancelled()) {
             result.cancelled = true;
+            analysis_span.result("cancelled");
             context_.pending_events_.clear();
             for (const auto& analyzer : registry_.analyzers()) {
                 analyzer->analysis_ended(context_, true);
@@ -130,6 +136,7 @@ public:
             }
         }
         if (!result.errors.empty()) {
+            analysis_span.fail("Legacy analyzer prerequisites are invalid");
             // A rejected analysis setup is still a completed lifecycle attempt. Ghidra
             // notifies analyzers when a run ends, including runs that cannot start because
             // their analysis graph is invalid.
@@ -202,6 +209,10 @@ public:
             scheduled.erase(task.index);
             auto events = std::move(pending[task.index]);
             pending.erase(task.index);
+            telemetry::Span analyzer_span{"analysis.legacy_analyzer", telemetry::current_operation_id(),
+                                          telemetry::SpanKind::internal, "analyzer"};
+            analyzer_span.attribute("recode.analysis.analyzer_id", task.name);
+            analyzer_span.attribute("recode.analysis.input_event_count", static_cast<std::int64_t>(events.size()));
             try {
                 std::vector<AnalysisEvent> added;
                 std::vector<AnalysisEvent> removed;
@@ -215,7 +226,14 @@ public:
                     registry_.analyzers()[task.index]->removed(context_, removed, cancellation_);
                 }
                 result.executed_analyzers.push_back(task.name);
+                analyzer_span.attribute("recode.analysis.added_event_count", static_cast<std::int64_t>(added.size()));
+                analyzer_span.attribute("recode.analysis.removed_event_count",
+                                        static_cast<std::int64_t>(removed.size()));
+                analyzer_span.result("ok");
             } catch (const std::exception& error) {
+                analyzer_span.fail("Legacy analyzer threw an exception");
+                telemetry::log(telemetry::Severity::error, "analyzer", "Legacy analyzer failed",
+                               std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name}});
                 result.errors.push_back(task.name + ": " + error.what());
             }
             dispatch(std::exchange(context_.pending_events_, std::vector<AnalysisEvent>{}));
@@ -241,6 +259,10 @@ public:
             }
         }
         cancellation_.reset();
+        analysis_span.attribute("recode.analysis.analyzer_count",
+                                static_cast<std::int64_t>(result.executed_analyzers.size()));
+        analysis_span.attribute("recode.analysis.error_count", static_cast<std::int64_t>(result.errors.size()));
+        analysis_span.result(result.completed ? "ok" : result.cancelled ? "cancelled" : "error");
         return result;
     }
 

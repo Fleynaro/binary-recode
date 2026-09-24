@@ -18,7 +18,7 @@ target_sources(recode_bsim PUBLIC
 )
 target_compile_features(recode_bsim PUBLIC cxx_std_23)
 target_compile_definitions(recode_bsim PUBLIC BSIM_RESOURCE_DIRECTORY="${CMAKE_CURRENT_SOURCE_DIR}/resources")
-target_link_libraries(recode_bsim PUBLIC ReCode::Core)
+target_link_libraries(recode_bsim PUBLIC ReCode::Core ReCode::RuntimeTelemetry)
 
 add_library(recode_bsim_decompiler_adapter STATIC)
 add_library(ReCode::BsimDecompilerAdapter ALIAS recode_bsim_decompiler_adapter)

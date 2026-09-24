@@ -16,6 +16,6 @@ target_sources(recode_pe_loader_service PUBLIC
 )
 add_library(ReCode::PeLoaderService ALIAS recode_pe_loader_service)
 target_link_libraries(recode_pe_loader_service PUBLIC
-    ReCode::Core ReCode::TranslationEngine pe_loader
+    ReCode::Core ReCode::TranslationEngine ReCode::RuntimeTelemetry pe_loader
 )
 target_compile_features(recode_pe_loader_service PUBLIC cxx_std_23)

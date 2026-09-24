@@ -7,6 +7,10 @@
     "gtest",
     "pugixml",
     "zlib",
-    "sqlite3"
+    "sqlite3",
+    {
+      "name": "opentelemetry-cpp",
+      "features": ["otlp-http"]
+    }
   ]
 }

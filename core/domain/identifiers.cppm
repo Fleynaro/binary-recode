@@ -52,6 +52,8 @@ struct CorrelationIdTag;
 struct CausationIdTag;
 /// Tags one automatic analysis run.
 struct AnalysisRunIdTag;
+/// Tags one user-visible logical operation independently of its distributed trace.
+struct OperationIdTag;
 
 /// Stable project identifier.
 using ProjectId = StrongIdentifier<ProjectIdTag>;
@@ -69,6 +71,8 @@ using CorrelationId = StrongIdentifier<CorrelationIdTag>;
 using CausationId = StrongIdentifier<CausationIdTag>;
 /// Stable analysis-run identifier.
 using AnalysisRunId = StrongIdentifier<AnalysisRunIdTag>;
+/// Stable identifier for one logical user operation across frontend, backend, and queued work.
+using OperationId = StrongIdentifier<OperationIdTag>;
 
 /// Represents a monotonically increasing position in one project's event log.
 struct Revision {

@@ -2,11 +2,13 @@ export module recode.service.pe_loader;
 
 import std;
 import recode.core;
+import recode.runtime.telemetry;
 import pe_loader;
 
 export namespace recode::services::pe_loader {
 
 namespace core = recode::core;
+namespace telemetry = recode::runtime::telemetry;
 
 /// Owns one immutable checked PE image for memory/provider consumers.
 class PeImage final : public core::contracts::IMemoryProvider {
@@ -70,19 +72,41 @@ public:
     /// Parses an artifact and returns serializable generic load facts.
     [[nodiscard]] core::Result<core::contracts::PeLoadResult>
     load(const core::BinaryArtifact& artifact, const core::contracts::LoadOptions& options) override {
+        telemetry::Span span{"pe_loader.load", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "pe_loader"};
+        span.attribute("recode.program.id", artifact.id.value());
         auto image = parse(artifact.locator, options);
-        if (!image)
+        if (!image) {
+            span.fail("PE load failed validation");
             return std::unexpected(image.error());
-        return make_result(artifact, **image);
+        }
+        auto result = make_result(artifact, **image);
+        if (!result) {
+            span.fail("PE facts could not be materialized");
+            return result;
+        }
+        span.attribute("recode.pe.region_count", static_cast<std::int64_t>(result->memory_regions.size()));
+        span.attribute("recode.pe.import_count", static_cast<std::int64_t>(result->details.imports.size()));
+        span.attribute("recode.pe.export_count", static_cast<std::int64_t>(result->exported_symbols.size()));
+        span.attribute("recode.pe.relocation_count", static_cast<std::int64_t>(result->relocations.size()));
+        span.result("ok");
+        return result;
     }
 
     /// Opens an artifact as an immutable memory provider for decoder/decompiler services.
     [[nodiscard]] core::Result<std::shared_ptr<PeImage>> open(const std::filesystem::path& path,
                                                               const core::contracts::LoadOptions& options = {}) const {
+        telemetry::Span span{"pe_loader.open_image", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "pe_loader"};
         auto image = parse(path, options);
-        if (!image)
+        if (!image) {
+            span.fail("PE image open failed validation");
             return std::unexpected(image.error());
+        }
         auto regions = make_regions(**image);
+        span.attribute("recode.pe.region_count", static_cast<std::int64_t>(regions.size()));
+        span.attribute("recode.pe.image_bytes", static_cast<std::int64_t>((*image)->image_size()));
+        span.result("ok");
         return std::make_shared<PeImage>(std::move(*image), std::move(regions));
     }
 
@@ -90,14 +114,23 @@ private:
     /// Parses one file through the existing checked PE implementation.
     [[nodiscard]] static core::Result<std::shared_ptr<pe::LoadedPeImage>>
     parse(const std::filesystem::path& path, const core::contracts::LoadOptions& options) {
+        telemetry::Span span{"pe_loader.parse", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "pe_loader"};
         pe::LoadOptions parser_options;
         parser_options.strict = options.strict;
         parser_options.parse_directories = options.parse_directories;
         parser_options.maximum_image_size = options.maximum_image_size;
         auto image = pe::PeLoader::load_file(path, parser_options);
-        if (!image)
+        if (!image) {
+            span.fail("PE parser rejected the input image");
             return std::unexpected(core::Error::make(core::DiagnosticCode::parse_failure, image.error().message,
                                                      "Verify the executable path and PE format."));
+        }
+        span.attribute("recode.pe.image_bytes", static_cast<std::int64_t>(image->image_size()));
+        span.attribute("recode.pe.region_count", static_cast<std::int64_t>(image->memory_regions().size()));
+        span.attribute("recode.pe.import_module_count", static_cast<std::int64_t>(image->imports().size()));
+        span.attribute("recode.pe.export_count", static_cast<std::int64_t>(image->exported_symbols().size()));
+        span.result("ok");
         return std::make_shared<pe::LoadedPeImage>(std::move(*image));
     }
 

@@ -14,7 +14,7 @@ Binary ReCode is the autonomous C++23 implementation. Feature code is owned by `
 
 ## Build
 
-Requirements are MSVC with C++23, CMake 3.28+, Ninja, vcpkg, and the packages in [`vcpkg.json`](vcpkg.json): GTest, pugixml, SQLite3, and zlib.
+Requirements are MSVC with C++23, CMake 3.28+, Ninja, vcpkg, and the packages in [`vcpkg.json`](vcpkg.json): GTest, pugixml, SQLite3, zlib, and `opentelemetry-cpp[otlp-http]`.
 
 When configuring through VS Code CMake Tools, select a Visual Studio MSVC x64
 kit rather than an LLVM/Clang kit, then use **CMake: Delete Cache and
@@ -45,3 +45,21 @@ The executable pipeline loads a PE through [`services/pe_loader`](services/pe_lo
 The decompiler source list is explicit in [`services/decompiler/CMakeLists.txt`](services/decompiler/CMakeLists.txt), including `src/fspec.cppm`; its tests live in [`services/decompiler/tests`](services/decompiler/tests).
 
 Run `format.bat` and `tidy.bat` from this directory to format and validate the migrated C++ modules. MSVC module consumers are reported as skipped by tidy because clang-tidy cannot consume `.ifc` files directly.
+
+## Observability
+
+### Start and log in
+
+1. Run `observability.bat` from the repository root. It starts the pinned Grafana, Loki, Tempo, and OpenTelemetry Collector containers and provisions the MCP Viewer account.
+2. Open `http://127.0.0.1:3001` and log in with username `admin`. The password is the value of `GRAFANA_ADMIN_PASSWORD` in the repository-root `.env` file. The launcher creates this file with a random local password if it does not exist; open `.env` in the repository root to read it. The password is not printed in the terminal and `.env` is Git-ignored.
+3. If `.env` already existed, the launcher preserves it. Ensure it contains a non-empty `GRAFANA_ADMIN_PASSWORD` entry. Changing that value after Grafana has initialized its persistent volume does not reset the existing Grafana password.
+
+The Grafana UI port is `GRAFANA_PORT` in `.env` (defaults to `3001`). Datasources and the **ReCode Observability** dashboard are provisioned automatically. `GRAFANA_SERVICE_ACCOUNT_TOKEN` is a separate read-only Viewer token generated for MCP in the ignored `observability/.secrets/grafana-mcp-token`; it is not the Grafana UI password and should not be shared or committed.
+
+The Grafana MCP server is registered for Kilo in [`.kilo/kilo.jsonc`](.kilo/kilo.jsonc). Install `uv`/`uvx` and restart Kilo to load it; the launcher passes the Viewer token only to the MCP process.
+
+### Find a user operation
+
+Filter Loki for its logical ID with `{service_name="recode-backend"} | recode_operation_id = "op_<uuid>"`. Open the matching Tempo trace by trace ID, or query it with `{ resource.service.name = "recode-backend" } | span.recode.operation_id = "op_<uuid>"`. The dashboard has an Operation ID field and views for both logs and traces. Validate the read-only MCP connection with `node observability\verify_grafana_mcp.mjs <operation_id> <trace_id> --verify-pipeline-spans`.
+
+Stop the stack while preserving stored data with `docker compose --env-file .env -f observability\compose.yaml down`. Adding `-v` deletes the local Grafana/Loki/Tempo volumes and all saved telemetry.

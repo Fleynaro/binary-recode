@@ -8,6 +8,7 @@ export module recode.service.debugger.win_ttd.recorder;
 
 import std;
 import recode.core;
+import recode.runtime.telemetry;
 
 // Porting references:
 // * Microsoft Time Travel Debugging documentation for `ttd.exe -launch`.
@@ -18,6 +19,7 @@ export namespace recode::services::debugger::win_ttd::recorder {
 
 namespace core = recode::core;
 namespace api = recode::core::contracts;
+namespace telemetry = recode::runtime::telemetry;
 
 /// Builds a quoted Windows command-line argument according to CommandLineToArgvW rules.
 [[nodiscard]] inline std::wstring quote_argument(std::wstring_view value) {
@@ -88,7 +90,11 @@ public:
     /// Starts TTD, waits for completion, and reports the produced trace.
     [[nodiscard]] api::Task<core::Result<core::trace_recording::RecordingResult>>
     record(core::trace_recording::RecordingRequest request, api::OperationContext context) override {
+        telemetry::Span span{"debugger.ttd.record.schedule", context.operation_id, telemetry::SpanKind::internal,
+                             "debugger"};
+        const auto captured_context = telemetry::capture_context(context.operation_id);
         if (request.program.empty() || request.output_trace.empty()) {
+            span.fail("TTD recording paths are incomplete");
             auto promise = std::make_shared<std::promise<core::Result<core::trace_recording::RecordingResult>>>();
             promise->set_value(std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument, "TTD recording requires a program and output trace path.")));
@@ -96,6 +102,7 @@ public:
                 promise->get_future().share(), std::make_shared<api::OperationControl>()};
         }
         if (!is_run_path(request.output_trace)) {
+            span.fail("TTD output path does not use the supported extension");
             auto promise = std::make_shared<std::promise<core::Result<core::trace_recording::RecordingResult>>>();
             promise->set_value(std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument, "Windows TTD recording requires a .run output path.")));
@@ -104,6 +111,7 @@ public:
         }
         std::error_code path_error;
         if (std::filesystem::exists(request.output_trace, path_error)) {
+            span.fail("TTD output path already exists");
             auto promise = std::make_shared<std::promise<core::Result<core::trace_recording::RecordingResult>>>();
             promise->set_value(std::unexpected(
                 core::Error::make(core::DiagnosticCode::conflict,
@@ -113,6 +121,7 @@ public:
         }
         const auto output_parent = request.output_trace.parent_path();
         if (!output_parent.empty() && !std::filesystem::is_directory(output_parent, path_error)) {
+            span.fail("TTD output directory is unavailable");
             auto promise = std::make_shared<std::promise<core::Result<core::trace_recording::RecordingResult>>>();
             promise->set_value(std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -121,6 +130,7 @@ public:
                 promise->get_future().share(), std::make_shared<api::OperationControl>()};
         }
         if (!request.options.empty()) {
+            span.fail("TTD recorder options are unsupported");
             auto promise = std::make_shared<std::promise<core::Result<core::trace_recording::RecordingResult>>>();
             promise->set_value(std::unexpected(core::Error::make(
                 core::DiagnosticCode::unsupported,
@@ -145,10 +155,15 @@ public:
             }
         }
         if (!accepted)
+            span.result("rejected");
+        if (!accepted)
             return api::Task<core::Result<core::trace_recording::RecordingResult>>{std::move(future), control};
         control->set_status(api::OperationStatus::running);
         worker_ = std::jthread{[this, request = std::move(request), context = std::move(context), task_cancellation,
-                                control, promise](std::stop_token) mutable -> void {
+                                captured_context, control, promise](std::stop_token) mutable -> void {
+            telemetry::ContextScope active_context{captured_context};
+            telemetry::Span worker_span{"debugger.ttd.record", captured_context.operation_id(),
+                                        telemetry::SpanKind::internal, "debugger"};
             core::Result<core::trace_recording::RecordingResult> result;
             try {
                 result = run(std::move(request), std::move(context), task_cancellation);
@@ -164,6 +179,10 @@ public:
                 !result ? (task_cancellation.stop_requested() ? api::OperationStatus::cancelled
                                                               : api::OperationStatus::failed)
                         : (result->cancelled ? api::OperationStatus::cancelled : api::OperationStatus::completed));
+            if (!result)
+                worker_span.fail("TTD recording failed");
+            else
+                worker_span.result(result->cancelled ? "cancelled" : "ok");
             promise->set_value(std::move(result));
             std::scoped_lock lock(mutex_);
             active_ = false;
@@ -172,6 +191,7 @@ public:
 #endif
             cancellation_requested_ = false;
         }};
+        span.result("queued");
         return api::Task<core::Result<core::trace_recording::RecordingResult>>{std::move(future), control};
     }
 

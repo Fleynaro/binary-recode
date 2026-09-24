@@ -113,8 +113,12 @@ desktop.ini
 *.bak
 
 # Local environment and tool state
+.env
+.env.*
+!.env.example
 .env.local
 .env.*.local
+/observability/.secrets/
 
 # Personal workspace notes
 TODO.md

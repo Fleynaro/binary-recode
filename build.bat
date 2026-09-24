@@ -412,6 +412,12 @@ if "%FULL_BUILD%"=="1" (
 )
 if errorlevel 1 exit /b 1
 
+if "%RUN_TESTS%"=="1" if "%FULL_BUILD%"=="1" (
+    rem Test executables are intentionally opt-in feature targets and must be built before full CTest discovery.
+    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_all_test_executables --parallel
+    if errorlevel 1 exit /b 1
+)
+
 if "%RUN_TESTS%"=="1" if "%AUTO_TTD_TRACE%"=="1" call :prepare_ttd_trace
 if errorlevel 1 exit /b 1
 

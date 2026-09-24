@@ -2,12 +2,14 @@ export module recode.service.sleigh;
 
 import std;
 import recode.core;
+import recode.runtime.telemetry;
 import recode.runtime.workers.pool;
 import sleigh_runtime;
 
 export namespace recode::services::sleigh {
 
 namespace core = recode::core;
+namespace telemetry = recode::runtime::telemetry;
 namespace runtime = recode::runtime;
 
 /// Adapts the stateful Sleigh decoder into a mutex-protected canonical decoder service.
@@ -50,25 +52,42 @@ public:
     [[nodiscard]] core::contracts::Task<core::Result<core::contracts::DecodeBatchResult>>
     decode_batch(const core::contracts::DecodeBatchRequest& request,
                  core::contracts::OperationContext context) const override {
+        telemetry::Span span{"sleigh.decode_batch", context.operation_id, telemetry::SpanKind::internal, "sleigh"};
+        span.attribute("recode.sleigh.request_count", static_cast<std::int64_t>(request.requests.size()));
+        const auto captured_context = telemetry::capture_context(context.operation_id);
         auto submitted = pool_->submit(
             context.project, core::contracts::WorkPriority::analysis,
             [this, request](core::contracts::CancellationToken token) {
+                telemetry::Span batch_span{"sleigh.decode_batch.execute", telemetry::current_operation_id(),
+                                           telemetry::SpanKind::internal, "sleigh"};
+                batch_span.attribute("recode.sleigh.request_count", static_cast<std::int64_t>(request.requests.size()));
                 core::contracts::DecodeBatchResult result;
                 result.instructions.reserve(request.requests.size());
                 for (const auto& item : request.requests) {
-                    if (token.stop_requested())
+                    if (token.stop_requested()) {
+                        batch_span.result("cancelled");
                         return core::Result<core::contracts::DecodeBatchResult>{std::unexpected(
                             core::Error::make(core::DiagnosticCode::cancelled, "Sleigh batch decode was cancelled"))};
+                    }
                     auto decoded = decode(item);
-                    if (!decoded)
+                    if (!decoded) {
+                        batch_span.fail("Sleigh instruction decoding failed");
                         return core::Result<core::contracts::DecodeBatchResult>{std::unexpected(decoded.error())};
+                    }
                     result.instructions.push_back(std::move(*decoded));
                 }
                 std::ranges::sort(result.instructions, {}, [](const auto& instruction) { return instruction.address; });
+                batch_span.attribute("recode.sleigh.decoded_count",
+                                     static_cast<std::int64_t>(result.instructions.size()));
+                batch_span.result("ok");
                 return core::Result<core::contracts::DecodeBatchResult>{std::move(result)};
-            });
-        if (!submitted)
+            },
+            captured_context);
+        if (!submitted) {
+            span.fail("Sleigh worker queue rejected the decode batch");
             throw std::runtime_error(submitted.error().message);
+        }
+        span.result("queued");
         return std::move(*submitted);
     }
 

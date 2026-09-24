@@ -16,9 +16,13 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - [`json.cppm`](json.cppm) provides the small UTF-8-aware JSON value/parser used
   by the process adapter.
 - [`transport.cppm`](transport.cppm) implements binary stdin/stdout framing and
-  protocol-safe diagnostics.
-- [`server.cppm`](server.cppm) validates envelopes, serializes dispatch, and
-  writes responses without interleaving frames.
+  protocol-safe stderr diagnostics, with sanitized structured OTel transport logs.
+- [`server.cppm`](server.cppm) validates envelopes, dispatches requests in wire
+  order, and writes responses without interleaving frames. This preserves
+  project/analysis mutations before dependent queries.
+- The dispatcher extracts W3C `traceparent`/`tracestate` and the independent
+  logical operation ID from the reserved object-valued `params.__recode` member;
+  it never adds this metadata to persisted project events.
 - [`backend_service.cppm`](backend_service.cppm) materializes readonly function
    sources under `recode/functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` and the matching
    `.h`, where `<ENTRY>` is the uppercase hexadecimal entry offset without the
@@ -32,7 +36,7 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
    without duplicate direct type includes. Source-map matching uses
    address-derived paths rather than mutable entity IDs, and call-site entries
    retain the callee entity for F12 navigation.
-- Project and binary paths are normalized to absolute generic paths at the RPC
+ - Project and binary paths are normalized to absolute generic paths at the RPC
   boundary. Closing a project removes backend-owned generated sources and clears
   markers, source artifacts, rename overlays, and listing indexes while retaining
   extension-owned persisted settings.
@@ -56,9 +60,9 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 Transport and real-backend integration tests are registered with the runtime test
 target. Run `build.bat rpc` to build the target and execute the test group. The
 suite includes an executable-level case that closes stdin after sending framed
-requests; this is the supported process smoke check. A standalone CTest entry
-that launches `recode-backend` without input is intentionally not registered,
-because the production server must wait for RPC input until stdin reaches EOF.
+requests. The full `build.bat all` workflow builds every registered test target
+before CTest, and [`../../scripts/recode_app_smoke.cmake`](../../scripts/recode_app_smoke.cmake)
+provides EOF to the smoke test so the production server exits gracefully.
 The executable must keep stdout exclusively framed JSON-RPC and write diagnostics
 to stderr. The real-backend suite requires the checked-in PE fixture and writes
 the fixture to a stable build-local `runtime/rpc/tests/fixtures/` path during

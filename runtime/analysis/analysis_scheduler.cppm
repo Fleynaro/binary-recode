@@ -5,6 +5,7 @@ import recode.core;
 import recode.runtime.analysis.registry;
 import recode.runtime.analysis.coalescer;
 import recode.runtime.workers.pool;
+import recode.runtime.telemetry;
 
 export namespace recode::runtime::analysis {
 
@@ -31,24 +32,46 @@ public:
     [[nodiscard]] core::Result<SchedulerReport> run(const core::contracts::AnalysisSnapshot& snapshot,
                                                     const core::events::EventBatch& events,
                                                     core::contracts::OperationContext context) {
+        telemetry::Span span{"analysis.scheduler", context.operation_id, telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.program.id", snapshot.project.value());
+        span.attribute("recode.analysis.input_event_count", static_cast<std::int64_t>(events.events.size()));
         auto ordered = registry_->ordered();
-        if (!ordered)
+        if (!ordered) {
+            span.fail("Analyzer dependency order could not be resolved");
             return std::unexpected(ordered.error());
+        }
         SchedulerReport report{snapshot.revision};
         for (const auto& analyzer : *ordered) {
             const auto descriptor = analyzer->descriptor();
             if (!triggered(descriptor, events))
                 continue;
+            telemetry::Span analyzer_span{"analysis.analyzer", context.operation_id, telemetry::SpanKind::internal,
+                                          "analyzer"};
+            analyzer_span.attribute("recode.analysis.analyzer_id", descriptor.stable_id);
+            analyzer_span.attribute("recode.analysis.input_event_count",
+                                    static_cast<std::int64_t>(events.events.size()));
             auto task = analyzer->analyze(snapshot, events, context);
             auto result = task.get();
-            if (!result)
+            if (!result) {
+                analyzer_span.fail("Analyzer returned an error");
+                span.fail("Scheduled analyzer returned an error");
                 return std::unexpected(result.error());
+            }
+            analyzer_span.attribute("recode.analysis.command_count",
+                                    static_cast<std::int64_t>(result->commands.size()));
+            analyzer_span.attribute("recode.analysis.diagnostic_count",
+                                    static_cast<std::int64_t>(result->diagnostics.size()));
+            analyzer_span.result("ok");
             report.executed_analyzers.push_back(descriptor.stable_id);
             report.commands.insert(report.commands.end(), result->commands.begin(), result->commands.end());
             report.diagnostics.insert(report.diagnostics.end(), result->diagnostics.begin(), result->diagnostics.end());
             report.affected_entities.insert(report.affected_entities.end(), result->affected_entities.begin(),
                                             result->affected_entities.end());
         }
+        span.attribute("recode.analysis.analyzer_count", static_cast<std::int64_t>(report.executed_analyzers.size()));
+        span.attribute("recode.analysis.command_count", static_cast<std::int64_t>(report.commands.size()));
+        span.attribute("recode.analysis.diagnostic_count", static_cast<std::int64_t>(report.diagnostics.size()));
+        span.result("ok");
         return report;
     }
 

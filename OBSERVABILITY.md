@@ -1,0 +1,196 @@
+# ReCode Observability Design
+
+## Purpose And Refinement
+
+This design targets the implementation in the paired backend and frontend checkouts, not the older `NEW/` layout named in the task brief. The backend source is at the repository root. The frontend is the sibling `re-vscode` checkout.
+
+The first source pass established the actual user-operation path:
+
+```text
+React store / feature
+  -> WebviewRpcClient.postMessage
+  -> ProtocolBridge in the VS Code extension host
+  -> BackendClient and vscode-jsonrpc
+  -> framed JSON-RPC over child-process stdin/stdout
+  -> runtime/rpc/Server dispatch thread
+  -> BackendService
+  -> ProjectFacade / ProjectSession
+  -> PE loader, Sleigh, analysis services, decompiler, event/projection services
+  -> shared bounded WorkerPool for queued decompilation and service work
+  -> JSON-RPC response / source-change notification
+  -> extension host and React state/UI
+```
+
+The initial source state had no tracing SDK or W3C propagation. `OperationContext` then carried project, revision, cancellation and task state, while the worker pool queued only a callable and control object. The RPC server initially used a thread per frame even though the project service serializes backend service access. A production subprocess test reproduced a race in which `highPcode/get` overtook its preceding `project/create`/`analysis/start`; the final dispatcher consumes frames in wire order. Long-running algorithm/decompiler work remains on explicit worker context snapshots. The analysis flow is not one generic analyzer loop: project load parses the PE and seeds exports through Sleigh; analysis runs the newer scheduler and then the legacy analyzer manager, requiring the 34-analyzer invariant before promoting results. Decompilation is a queued service call whose native engine returns raw instructions/p-code, transformed p-code, data-flow, control-flow, AST and C output. These are the boundaries to instrument.
+
+### Critical review and refinement of the initial design
+
+- A thread-local active span alone cannot represent queued jobs: `WorkerPool::submit` must snapshot a value-owned telemetry context into each `WorkItem`, and the worker must restore it with RAII before creating its worker span.
+- The W3C `trace_id` identifies a technical trace, not a user operation. The frontend-generated logical operation ID must survive multiple RPCs belonging to one operation and remain independent of the trace/span IDs.
+- `vscode-jsonrpc` owns request envelope serialization, so application metadata will travel in a reserved `__recode` member of the existing object-valued `params`; no second transport or JSON-RPC method is introduced. Backend method handlers ignore the reserved member.
+- Function IDs, program IDs, addresses, operation IDs and trace IDs are useful query fields but unsuitable Loki index labels. Only bounded dimensions such as service, environment, severity and component are label candidates; all identities remain OTLP span/log attributes or structured metadata.
+- The legacy analyzer and native decompiler have meaningful aggregate/stage boundaries but hot internal loops over instructions, p-code and varnodes. Those loops will expose counts/durations on enclosing spans rather than create per-item spans.
+- The event bus is currently synchronous. Its commit/publication span should remain nested in the initiating request; the reusable explicit context wrapper will support queued callbacks without claiming that the current event bus is asynchronous.
+- A second pass through [`services/decompiler/src/decompiler_impl.cppm`](services/decompiler/src/decompiler_impl.cppm) confirms the native engine is one synchronous entry point with concrete `decode_body`, `followFlow`, raw p-code, optional normalize/signature, action, graph/AST/provenance, C-rendering and optional markup boundaries. There are no public callbacks for each internal heritage/type/structure pass, so those passes remain under an aggregate native-action span rather than adding invasive hooks to every rule.
+- The current frontend contracts have no operation lifecycle or propagation fields: [`WebviewRpcRequest`](../re-vscode/contracts/src/index.ts) contains only method and params, and `BackendClient` owns JSON-RPC serialization. The design therefore requires explicit `operationStart`/`operationEnd` Webview messages plus an optional operation ID on an RPC request; the extension host owns the span lifetime and the backend metadata remains in `params.__recode`.
+- The production subprocess test demonstrated nondeterministic per-frame scheduling could overtake dependent project/analysis requests. Since `BackendService` already serializes mutations, the corrected RPC server handles frames in input order; CPU-heavy analysis/decompilation remains asynchronous in the explicitly instrumented worker pool.
+- The pinned vcpkg baseline contains `opentelemetry-cpp` (observed 1.28.0) and its `otlp-http` feature. Use the existing manifest/CMake toolchain; do not add a separate C++ dependency manager or gRPC stack.
+
+The refined design below is therefore a focused distributed trace with structured logs, explicit worker context snapshots, local OTLP fan-out, and domain-level operation IDs. An OpenTelemetry Collector is justified: it decouples both SDKs from Tempo/Loki, batches exports, centralizes bounded label/resource policy, and provides one stable local OTLP endpoint.
+
+## Architecture
+
+```text
+React / TypeScript Webview
+  - create a strong logical operation_id at user-action boundary
+  - keep it through related RPCs and UI result/error state
+  - send operationStart/operationEnd and operationId-bearing RPC messages
+              | postMessage: operation lifecycle + JSON-RPC method/params
+              v
+VS Code extension host (service.name=recode-vscode)
+  - OTel JS SDK; operation root and RPC client spans/logs
+  - structured diagnostics and notification/error records
+  - inject traceparent/tracestate in reserved RPC params metadata
+              | vscode-jsonrpc; Content-Length framing unchanged
+              v
+C++ backend (service.name=recode-backend)
+  - extract W3C context; RPC server span and structured log
+  - ReCode RAII span/log wrappers; project/service/stage spans
+  - capture OTel + operation context in every queued WorkItem
+  - aggregate-only hot-path diagnostics
+              | OTLP/HTTP (traces and logs)
+              v
+OTel Collector
+       +------+------+
+       v             v
+     Tempo          Loki
+       +------Grafana------+
+                 |
+       read-only Grafana MCP server
+                 |
+              AI agent
+```
+
+The browser Webview does not export telemetry directly. It creates/retains operation identity and forwards it over the already trusted extension-host message boundary. An `operationStart` message is acknowledged only after the extension host has created and registered a root span; each RPC names that operation ID, and `operationEnd` closes the root with its final outcome after awaited work settles. The extension-host OpenTelemetry SDK owns exported frontend/RPC spans, avoiding Webview CSP/CORS dependencies and token exposure. The backend receives a W3C parent generated by the extension host and creates true server/service child spans. Direct extension-host commands without a Webview operation use one generated root per RPC.
+
+### Operation lifecycle and propagation
+
+1. A meaningful UI action creates a strong `core::OperationId` with opaque `op_<uuid>` value. A grouped action (for example, project creation followed by the authoritative workspace refresh, or analysis followed by refreshed workspace state) creates it once and passes it explicitly to all included RPC requests.
+2. `operationStart` causes the extension host to start/register the operation root and acknowledge its operation/trace IDs. Each RPC call is a client child span with method, result/error and duration attributes. `operationEnd` closes the root when the UI action settles, including partial failure; the host retains context by operation ID rather than relying on one mutable global current operation.
+3. The extension host injects W3C `traceparent` and optional `tracestate` together with `recode.operation_id` into the reserved `params.__recode` metadata. IDs and trace headers are validated and bounded at both trust boundaries. RPC request IDs remain transport correlation only.
+4. The C++ RPC dispatcher extracts the context and starts `rpc.server`; the same operation ID is attached to server and child spans/logs. The ID is not substituted for the W3C trace ID.
+5. Service calls add nested spans under the RPC span. `OperationContext` carries the strong domain operation ID where the runtime creates queued work. `WorkerPool::submit` captures an explicit telemetry-context value plus operation ID; the `WorkItem` retains it until execution and the worker restores it before starting `worker.execute`. Completion, cancellation, rejection, exceptions and queue delay are recorded.
+6. Events published synchronously during a commit inherit the active operation. Any future event/callback queue must capture and restore the same value context as the worker pool.
+7. RPC responses/errors carry operation and trace IDs to the Webview, which also retains the IDs from its operation scope. UI errors and operation-status views expose compact copy actions. Operation ID remains visible even if telemetry export is unavailable.
+
+Standalone C++ calls and tests without incoming metadata start a local root span and generate an operation ID. Missing/invalid remote trace context is a recoverable propagation failure: the request still executes as a new trace, and the invalid header is not trusted.
+
+## Telemetry Data Model
+
+### Resource attributes
+
+Both SDKs set `service.name`, `service.version`, `deployment.environment` and `telemetry.sdk.language`. Service names are stable (`recode-vscode`, `recode-backend`); the environment defaults to `development`. The Collector retains resource identity when exporting.
+
+### ReCode attributes
+
+| Attribute | Meaning | Placement |
+|---|---|---|
+| `recode.operation_id` | Opaque logical user-operation identifier | Every operation/RPC/service/worker span and related log; UI error/status state |
+| `recode.operation.type` | Bounded action name such as `analysis.start` or `decompiler.get` | Operation root, relevant logs |
+| `recode.component` | Stable component (`rpc`, `project`, `pe_loader`, `sleigh`, `analyzer`, `function_id`, `decompiler`, `bsim`, `worker_pool`, `event_bus`, `debugger`) | Spans and logs |
+| `recode.program.id` | Stable project/image identity when available | Relevant spans and logs, never a Loki label |
+| `recode.function.id` | Stable function entity ID | Function-specific spans/logs, never a Loki label |
+| `recode.function.address` | Canonical hexadecimal entry address | Function-specific spans/logs, never a Loki label |
+| `recode.analysis.analyzer_id` | Stable analyzer identifier | Per-analyzer span and aggregate logs |
+| `recode.worker.name` | Bounded worker identity/index | Worker spans/logs |
+| `recode.result` | Bounded outcome (`ok`, `error`, `cancelled`, `rejected`, `partial`, `skipped`) | Span and completion log |
+
+W3C `trace_id`, `span_id` and trace flags retain their standard OTel representation. Durations use span timestamps and standard `server.address`/`rpc.method`/`rpc.system` attributes when applicable. Counts are aggregate numeric span attributes (for example decoded instructions, blocks, p-code operations, analyzer count and output bytes).
+
+### Spans, events, logs, baggage and RPC metadata
+
+- Spans describe operation, RPC, service, algorithm-stage and worker boundaries; only low-volume, semantically useful boundaries are emitted.
+- Span events describe state transitions, skipped stages, fallback paths and aggregate completion/failure details. No event is emitted per instruction, p-code operation or varnode.
+- Structured logs use OTel severity, body and typed attributes. Error logs include operation ID, trace/span identity, service/component, stable error code and sanitized message. Request bodies, binary bytes, source text, credentials and arbitrary paths are not logged by default.
+- Baggage is not used for high-cardinality or sensitive ReCode identity. Context crosses the local RPC boundary in reserved application metadata and crosses queues in an explicit captured context value.
+- RPC metadata carries operation ID, traceparent and optional tracestate. It is excluded from domain DTOs and never persisted with program events.
+
+### Logging policy and cardinality
+
+`TRACE` is opt-in algorithm diagnostics; `DEBUG` is bounded internal decisions; `INFO` is meaningful lifecycle and aggregate success; `WARN` is recoverable anomaly/fallback; `ERROR` is failed operation or unexpected exception. The default is `INFO`. A global environment level and per-component overrides permit temporary focused verbosity. No hot-loop logging is allowed. Loki indexes only low-cardinality service/environment/severity/component dimensions; trace, operation, project, function and address values remain structured metadata for exact filtering and correlation.
+
+## Trace Boundaries
+
+- Frontend: logical operation lifetime, RPC client request/result/error, long-running analysis state transitions, and user-visible notification/error state. React renders/hooks are not instrumented.
+- JSON-RPC: request validation/dispatch, method/outcome, response and transport errors. Stdout remains exclusively framed RPC; diagnostics remain on stderr.
+- Project runtime: workspace/project open/close, PE parse/load, initial function seeding, analysis run and commit/projection publication.
+- PE loader: parse/open, header/section/resource work at available service boundaries, image size/region/import/export aggregate counts, and parse failure.
+- Sleigh: specification initialization and decode batch; aggregate decoded/failure counts and cancellation. No span per instruction.
+- Analyzers: analysis pipeline and one span per actual analyzer execution, with stable analyzer name, event/input/output counts, elapsed time and failure. No span per event/address.
+- Function ID: queued match, hash, database lookup and bounded candidate count.
+- Decompiler: queued request, provider preparation and bounded body decode, symbol/type installation, native `followFlow` CFG/raw-p-code construction, optional normalize/signature pass, the aggregate native action/SSA/type/structure/control-flow pipeline, graph/AST/provenance capture, C generation, optional markup emission and final status/counts. The provider frontend exposes raw instructions, raw/high p-code, data-flow, control-flow, AST, C source, markup and provenance aggregates. Native inner rule/varnode operations remain unspanned because the engine does not expose narrower callbacks.
+- Worker pool: queue rejection, queue wait, execution, completion/cancellation/failure, bounded priority and worker index.
+- Debugger: process/session lifecycle, launch/attach/continue/step/pause and stop/error transitions when the service is invoked; no per-debug-event flood.
+- Event/projection: batch commit, projection application, synchronous subscriber publication and recovery/replay boundaries.
+
+Missing, unsupported, cached, fallback and skipped stages are expressed on enclosing spans as an outcome/reason attribute or span event rather than disappearing from the trace.
+
+## Structured Logs And Correlation
+
+Backend stderr remains a human-readable fallback and never contaminates stdout. OTel logs are emitted separately to the Collector with resource and active span context. Frontend structured logs carry the same operation/trace fields. Errors and completion records include stable error/result categories and sanitized messages; binary input content and full RPC parameter/result payloads are excluded.
+
+Tempo is provisioned as a Grafana datasource. Loki is provisioned with OTLP resource mapping that indexes only stable low-cardinality dimensions and retains high-cardinality OTel attributes as structured metadata. Grafana trace-to-logs queries constrain by service and trace ID; logs-to-traces use the structured trace ID field. Agents can start from `recode.operation_id`, query Loki structured metadata for the exact value, open the matching trace ID, inspect the failing/slow span, and pivot back to its logs. The full path/address/function identity stays available on the trace without polluting Loki's index.
+
+## Local Infrastructure And Retention
+
+Docker Compose runs Grafana, Tempo, Loki and the OTel Collector from immutable image digests. SDKs send OTLP/HTTP to the Collector; it batches and fans traces to Tempo and structured logs to Loki. The Collector is a stable local endpoint/policy boundary, not another application-facing service. Datasources, trace/log links and the `ReCode Observability` dashboard are provisioned from [`observability/grafana/provisioning`](observability/grafana/provisioning). Data is stored in named persistent volumes with bounded retention (Tempo 72 hours; Loki 7 days); Grafana and OTLP ports bind to loopback. The Collector uses a memory limiter and bounded send queues.
+
+Local setup does not require manual datasource/dashboard creation. [`observability/prepare_local_env.mjs`](observability/prepare_local_env.mjs) creates a random repository-root `.env` password without overwriting an existing file or printing the password. [`observability/bootstrap_grafana_mcp.mjs`](observability/bootstrap_grafana_mcp.mjs) then provisions a Grafana Viewer service account and stores its token only in ignored `observability/.secrets/`; the token is never emitted to logs.
+
+```powershell
+node observability/prepare_local_env.mjs
+docker compose --env-file .env -f observability/compose.yaml up -d --wait
+docker compose --env-file .env -f observability/compose.yaml --profile mcp-bootstrap run --rm grafana-mcp-bootstrap
+```
+
+Open `http://127.0.0.1:3001` with user `admin` and the local password in the ignored `.env`. Port 3001 avoids the existing service already bound to local port 3000; override `GRAFANA_PORT` and `GRAFANA_URL` together if necessary. Stop the stack without deleting persisted traces/logs with `docker compose --env-file .env -f observability/compose.yaml down`. `down -v` intentionally deletes all local Grafana, Tempo and Loki data.
+
+## Grafana MCP
+
+The project [`.kilo/kilo.jsonc`](.kilo/kilo.jsonc) registers the official `mcp-grafana` v1.5.1 server through [`observability/grafana_mcp.mjs`](observability/grafana_mcp.mjs). The launcher reads the ignored Viewer-token file and uses `uvx --from mcp-grafana==1.5.1`; the token is not placed in project Kilo configuration or forwarded to the model. It explicitly enables only `datasource,loki,tempo` tools, disables writes and the raw API proxy, enforces Loki query cost/range guardrails, and disables usage statistics.
+
+The read-only workflow supports datasource discovery, dashboard lookup, Loki LogQL queries and Tempo trace searches. Use a Loki query such as `{service_name="recode-backend"} | recode_operation_id = "op_<uuid>"` to find an operation, then open its trace ID or query Tempo with `{ resource.service.name = "recode-backend" } | span.recode.operation_id = "op_<uuid>"`. The provisioned dashboard exposes both query paths. [`observability/verify_grafana_mcp.mjs`](observability/verify_grafana_mcp.mjs) performs an actual MCP initialize/tools-list, validates provisioned datasources and dashboard, and executes bounded Loki/Tempo queries; optional operation and trace IDs narrow the lookup.
+
+## Configuration
+
+The implementation uses these environment variables (and will keep the repository's environment-variable table synchronized):
+
+| Variable | Purpose / default |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP Collector endpoint; local default `http://127.0.0.1:4318` |
+| `OTEL_SERVICE_NAME` | SDK service identity; backend/frontend defaults are `recode-backend` and `recode-vscode` |
+| `OTEL_RESOURCE_ATTRIBUTES` | Standard resource attributes, including `deployment.environment=development` |
+| `RECODE_LOG_LEVEL` | Global minimum structured log level; default `INFO` |
+| `RECODE_LOG_LEVELS` | Comma-separated component overrides such as `decompiler=DEBUG,sleigh=INFO` |
+| `GRAFANA_ADMIN_PASSWORD` | Generated local Grafana admin password stored only in the ignored repository-root `.env` |
+| `GRAFANA_URL` | Optional Grafana MCP endpoint override; local default is derived from `GRAFANA_PORT` |
+| `GRAFANA_PORT` | Grafana loopback host port; local default `3001` |
+| `GRAFANA_SERVICE_ACCOUNT_TOKEN` | Read-only Grafana Viewer token populated from an ignored token file only in the MCP process environment; never committed |
+
+The C++ package is `opentelemetry-cpp[otlp-http]` through vcpkg/CMake, and the extension uses OpenTelemetry JS SDK/API/exporters in its existing extension-host package. Missing Collector availability must never break analysis; exporter failures are reported to stderr while work continues. `.env`, the Viewer token and all local telemetry data are excluded from Git.
+
+## Validation Plan
+
+- C++ tests: span creation/lifetime/status/attributes, generated operation IDs, W3C extraction/injection, nested spans, structured log metadata, explicit worker context propagation, cancellation/exception outcomes, and RPC dispatch propagation.
+- Frontend tests: operation ID creation/reuse, W3C header/metadata bridging, JSON-RPC request lifecycle and errors, operation-ID display/copy, and grouped-operation lifetime.
+- Real integration: use the checked-in real PE fixture to create/load a project, run analysis and decompile a known function; assert one operation/trace spans frontend RPC, backend RPC, project/service and worker boundaries. Send a second safe invalid-PE operation and assert a failed span and correlated error log retain its operation ID.
+- Infrastructure: start Compose, wait for all health checks, verify Collector OTLP ingestion, query Tempo and Loki by operation ID/trace ID, and run `node observability/verify_grafana_mcp.mjs [operation_id]` through the configured read-only Grafana MCP server. Record any unavailable capability instead of claiming unperformed validation.
+- Build/test: use focused backend RPC/runtime/service builds, frontend typecheck/unit/integration checks, then the full integration checks required by the project rules if time and environment permit. Run C++ format/tidy wrappers and inspect all changed code, tests and docs.
+
+## Validation Record
+
+- `build.bat all` completed the complete C++ target graph and all 56 registered CTest tests; the final CTest run passed in 278.61 seconds.
+- Extension and Webview TypeScript typechecks, extension tests, 127 Webview tests, and both production builds passed.
+- The real extension-host OpenTelemetry SDK called the native stdio JSON-RPC server with propagated W3C context. The integration exercised the checked-in PE through project creation/load, native analysis, and decompilation, then exercised a separate invalid-PE failure.
+- The loopback Compose stack started Grafana, Tempo, Loki, and Collector with the Viewer token bootstrap. The official Grafana MCP v1.5.1 stdio server was invoked directly; datasource/dashboard discovery, an operation-filtered Loki query, a Tempo trace lookup, and required native span names were verified.
+- The all-module clang-tidy wrapper encountered vcpkg GoogleTest source units it could not parse; focused selectors pass their wrappers but clang-tidy skips the MSVC C++ module consumers. This remains a static-analysis limitation, not a clean analysis result.

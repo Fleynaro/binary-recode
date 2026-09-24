@@ -12,6 +12,15 @@
       "type": "remote",
       "url": "http://localhost:3000/mcp",
       "enabled": false
+    },
+    "grafana": {
+      "type": "local",
+      "command": [
+        "node",
+        "observability/grafana_mcp.mjs"
+      ],
+      "enabled": true,
+      "timeout": 60000
     }
   },
   "indexing": {

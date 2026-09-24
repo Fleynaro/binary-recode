@@ -9,6 +9,7 @@ module;
 export module recode.runtime.rpc.transport;
 
 import recode.runtime.rpc.json;
+import recode.runtime.telemetry;
 import std;
 
 export namespace recode::runtime::rpc {
@@ -65,6 +66,7 @@ public:
     /// Writes a human-readable diagnostic without contaminating stdout.
     void log(std::string_view message) {
         const std::scoped_lock lock(diagnostic_mutex_);
+        telemetry::log(telemetry::Severity::warning, "rpc.transport", "JSON-RPC transport diagnostic");
         diagnostics_ << "[backend] " << message << '\n' << std::flush;
     }
 

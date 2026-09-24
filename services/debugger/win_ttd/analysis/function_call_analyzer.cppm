@@ -9,6 +9,7 @@ export module recode.service.debugger.win_ttd.analysis;
 
 import std;
 import recode.core;
+import recode.runtime.telemetry;
 
 // Microsoft reference: TEST/debugger/TTD/ReplayApi/TraceAnalysis/TraceAnalysis.cpp.
 // The implementation follows its TLS -> continuity queue -> progress merge model.
@@ -18,6 +19,7 @@ export namespace recode::services::debugger::win_ttd::analysis {
 namespace core = recode::core;
 namespace api = recode::core::contracts;
 namespace model = recode::core;
+namespace telemetry = recode::runtime::telemetry;
 
 namespace detail {
 
@@ -303,29 +305,46 @@ public:
     /// Starts one asynchronous analysis operation owned by its returned Task.
     [[nodiscard]] api::Task<core::Result<model::FunctionCallStatistics>>
     analyze(model::TraceAnalysisRequest request, api::OperationContext context) override {
+        telemetry::Span span{"debugger.trace_analysis.schedule", context.operation_id, telemetry::SpanKind::internal,
+                             "debugger"};
+        const auto captured_context = telemetry::capture_context(context.operation_id);
         auto control = std::make_shared<api::OperationControl>();
         const auto cancellation = control->cancellation();
-        auto future = std::async(std::launch::async,
-                                 [request = std::move(request), context = std::move(context), cancellation,
-                                  control]() mutable -> core::Result<model::FunctionCallStatistics> {
-                                     control->set_status(api::OperationStatus::running);
+        auto future =
+            std::async(std::launch::async,
+                       [request = std::move(request), context = std::move(context), cancellation, captured_context,
+                        control]() mutable -> core::Result<model::FunctionCallStatistics> {
+                           telemetry::ContextScope active_context{captured_context};
+                           telemetry::Span worker_span{"debugger.trace_analysis", captured_context.operation_id(),
+                                                       telemetry::SpanKind::internal, "debugger"};
+                           control->set_status(api::OperationStatus::running);
 #if !defined(RECODE_HAS_TTD_REPLAY)
-                                     static_cast<void>(request);
-                                     static_cast<void>(context);
-                                     control->set_status(api::OperationStatus::failed);
-                                     return std::unexpected(detail::unsupported());
+                           static_cast<void>(request);
+                           static_cast<void>(context);
+                           control->set_status(api::OperationStatus::failed);
+                           worker_span.result("unsupported");
+                           return std::unexpected(detail::unsupported());
 #else
                                      if (context.cancellation.stop_requested() || cancellation.stop_requested()) {
-                                         control->set_status(api::OperationStatus::cancelled);
-                                         return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                          control->set_status(api::OperationStatus::cancelled);
+                                          worker_span.result("cancelled");
+                                          return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                                                   "Trace analysis was cancelled."));
                                      }
-                                     auto result = detail::run_analysis(request, cancellation);
-                                     control->set_status(!result ? api::OperationStatus::failed
-                                                                  : api::OperationStatus::completed);
-                                     return result;
+                                      auto result = detail::run_analysis(request, cancellation);
+                                      control->set_status(!result ? api::OperationStatus::failed
+                                                                   : api::OperationStatus::completed);
+                                      if (result) {
+                                          worker_span.attribute("recode.trace_analysis.function_count",
+                                                                static_cast<std::int64_t>(result->functions.size()));
+                                          worker_span.result("ok");
+                                      } else {
+                                          worker_span.fail("TTD function-call analysis failed");
+                                      }
+                                      return result;
 #endif
-                                 });
+                       });
+        span.result("queued");
         return api::Task<core::Result<model::FunctionCallStatistics>>{future.share(), std::move(control)};
     }
 };

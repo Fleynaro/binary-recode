@@ -6,6 +6,7 @@ This module adapts Microsoft's standalone TTD Replay API to the portable replay 
 - [`tests`](tests) validates the factory, lifecycle errors, and real `.run` replay when `TTD_TEST_TRACE` and the Microsoft runtime are available.
 - [`tests/data`](tests/data) owns the multi-thread recording debuggee used by `ttd_all` and trace-analysis tests; it is independent of the live-debugger fixture tree.
 - [`recorder`](recorder) contains the Windows `ITraceRecorder` adapter and its focused tests; it shares this service's TTD dependency/bootstrap boundary while keeping recording separate from replay contracts.
+- Recorder and function-call analysis tasks retain operation/trace context explicitly across their background thread/future and expose lifecycle, completion, cancellation, and result-count spans.
 - [`CMakeLists.txt`](CMakeLists.txt) optionally discovers `Microsoft.TimeTravelDebugging.Apis`; the service remains buildable without the package and reports a structured unsupported diagnostic.
 - [`setup_dependencies.bat`](setup_dependencies.bat) is the provisioning implementation; the recommended single entry point is `build.bat ttd_setup`, which invokes it through the CMake target `recode_win_ttd_setup`.
 - `TTD_APIS_PACKAGE_DIR` selects the restored NuGet API package and `TTD_RUNTIME_DIR` optionally supplies `TTDReplay.dll` and `TTDReplayCPU.dll` for test/runtime output.

@@ -9,6 +9,7 @@ export module recode.service.debugger.win_dbg_eng;
 
 import std;
 import recode.core;
+import recode.runtime.telemetry;
 
 // Implementation references:
 // * Ghidra/Debug/Debugger-agent-dbgeng/src/main/py/src/ghidradbg/util.py
@@ -30,6 +31,7 @@ export namespace recode::services::debugger::win_dbg_eng {
 namespace core = recode::core;
 namespace api = recode::core::contracts;
 namespace model = recode::core::debugger;
+namespace telemetry = recode::runtime::telemetry;
 
 namespace detail {
 
@@ -474,27 +476,42 @@ private:
     /// Creates the type-erased completion callback shared by execution and pause waiters.
     template <class Value, class Finish>
     [[nodiscard]] PendingWait make_pending_wait(std::shared_ptr<std::promise<core::Result<Value>>> promise,
-                                                std::shared_ptr<api::OperationControl> control, Finish finish) {
+                                                std::shared_ptr<api::OperationControl> control, Finish finish,
+                                                telemetry::ContextSnapshot context) {
         return PendingWait{
             control,
-            [promise, control, finish = std::move(finish)](const model::StopReason& reason) mutable {
+            [promise, control, finish = std::move(finish), context](const model::StopReason& reason) mutable {
+                telemetry::ContextScope active_context{context};
+                telemetry::Span span{"debugger.stop_completion", context.operation_id(), telemetry::SpanKind::internal,
+                                     "debugger"};
+                span.attribute("recode.debugger.stop_kind", static_cast<std::int64_t>(reason.kind));
                 if (control->cancellation().stop_requested()) {
                     control->set_status(api::OperationStatus::cancelled);
                     promise->set_value(std::unexpected(
                         core::Error::make(core::DiagnosticCode::cancelled, "Debugger operation was cancelled")));
+                    span.result("cancelled");
                     return;
                 }
                 try {
                     auto result = finish(reason);
                     control->set_status(result ? api::OperationStatus::completed : api::OperationStatus::failed);
+                    if (result)
+                        span.result("ok");
+                    else
+                        span.fail("Debugger stop completion failed");
                     promise->set_value(std::move(result));
                 } catch (...) {
                     control->set_status(api::OperationStatus::failed);
+                    span.fail("Debugger stop completion raised an exception");
                     promise->set_exception(std::current_exception());
                 }
             },
-            [promise, control](core::Error error) mutable {
+            [promise, control, context](core::Error error) mutable {
+                telemetry::ContextScope active_context{context};
+                telemetry::Span span{"debugger.stop_failure", context.operation_id(), telemetry::SpanKind::internal,
+                                     "debugger"};
                 control->set_status(api::OperationStatus::failed);
+                span.fail("Debugger wait ended with an error");
                 promise->set_value(std::unexpected(std::move(error)));
             }};
     }
@@ -503,18 +520,31 @@ private:
     template <class Value, class Begin, class Finish>
     [[nodiscard]] api::Task<core::Result<Value>> enqueue_wait(Begin begin, Finish finish,
                                                               api::OperationContext context) {
+        const auto current_operation_id =
+            context.operation_id.empty() ? telemetry::current_operation_id() : context.operation_id;
+        const auto context_snapshot = telemetry::capture_context(current_operation_id);
+        const auto enqueued_at = std::chrono::steady_clock::now();
         auto control = context.operation ? context.operation : std::make_shared<api::OperationControl>();
         auto promise = std::make_shared<std::promise<core::Result<Value>>>();
         auto future = promise->get_future().share();
-        Command command = [this, begin = std::move(begin), finish = std::move(finish), promise, control]() mutable {
+        Command command = [this, begin = std::move(begin), finish = std::move(finish), promise, control,
+                           context_snapshot, enqueued_at]() mutable {
+            telemetry::ContextScope active_context{context_snapshot};
+            telemetry::Span span{"debugger.command", context_snapshot.operation_id(), telemetry::SpanKind::internal,
+                                 "debugger"};
+            const auto queue_wait =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - enqueued_at);
+            span.attribute("recode.debugger.queue_wait_ms", static_cast<std::int64_t>(queue_wait.count()));
             if (control->cancellation().stop_requested()) {
                 control->set_status(api::OperationStatus::cancelled);
+                span.result("cancelled");
                 promise->set_value(std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                                      "Debugger operation was cancelled before start")));
                 return;
             }
             if (pending_) {
                 control->set_status(api::OperationStatus::rejected);
+                span.result("rejected");
                 promise->set_value(std::unexpected(core::Error::make(
                     core::DiagnosticCode::conflict, "Another debugger execution operation is already waiting")));
                 return;
@@ -523,24 +553,37 @@ private:
             auto started = begin();
             if (!started) {
                 control->set_status(api::OperationStatus::failed);
+                span.fail("DbgEng rejected the command start");
                 promise->set_value(std::unexpected(started.error()));
                 return;
             }
-            pending_ = make_pending_wait<Value>(promise, control, std::move(finish));
+            pending_ = make_pending_wait<Value>(promise, control, std::move(finish), context_snapshot);
             arm_deadline();
+            span.result("waiting_for_stop");
         };
-        enqueue(std::move(command), promise);
+        enqueue(std::move(command), promise, context_snapshot);
         return api::Task<core::Result<Value>>{std::move(future), std::move(control)};
     }
 
     /// Enqueues pause as an interrupt that can target an already-running wait.
     [[nodiscard]] api::Task<core::Result<model::StopReason>> enqueue_pause(api::OperationContext context) {
+        const auto current_operation_id =
+            context.operation_id.empty() ? telemetry::current_operation_id() : context.operation_id;
+        const auto context_snapshot = telemetry::capture_context(current_operation_id);
+        const auto enqueued_at = std::chrono::steady_clock::now();
         auto control = context.operation ? context.operation : std::make_shared<api::OperationControl>();
         auto promise = std::make_shared<std::promise<core::Result<model::StopReason>>>();
         auto future = promise->get_future().share();
-        Command command = [this, promise, control]() mutable {
+        Command command = [this, promise, control, context_snapshot, enqueued_at]() mutable {
+            telemetry::ContextScope active_context{context_snapshot};
+            telemetry::Span span{"debugger.pause", context_snapshot.operation_id(), telemetry::SpanKind::internal,
+                                 "debugger"};
+            const auto queue_wait =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - enqueued_at);
+            span.attribute("recode.debugger.queue_wait_ms", static_cast<std::int64_t>(queue_wait.count()));
             if (control->cancellation().stop_requested()) {
                 control->set_status(api::OperationStatus::cancelled);
+                span.result("cancelled");
                 promise->set_value(std::unexpected(
                     core::Error::make(core::DiagnosticCode::cancelled, "Debugger pause was cancelled before start")));
                 return;
@@ -548,6 +591,7 @@ private:
             if (pending_) {
                 if (state() != model::SessionState::running || !waiting_for_event_) {
                     control->set_status(api::OperationStatus::rejected);
+                    span.result("rejected");
                     promise->set_value(std::unexpected(core::Error::make(
                         core::DiagnosticCode::conflict, "Debugger pause conflicts with another pending operation")));
                     return;
@@ -564,12 +608,15 @@ private:
                 control->set_status(api::OperationStatus::running);
                 pause_pending_ = make_pending_wait<model::StopReason>(
                     promise, control,
-                    [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; });
+                    [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
+                    context_snapshot);
                 arm_deadline();
+                span.result("waiting_for_stop");
                 return;
             }
             if (state() == model::SessionState::stopped) {
                 control->set_status(api::OperationStatus::completed);
+                span.result("ok");
                 promise->set_value(core::Result<model::StopReason>{model::StopReason{
                     model::StopReasonKind::pause, {}, {}, current_thread_id_, {}, "Target was already stopped"}});
                 return;
@@ -578,15 +625,18 @@ private:
             auto started = begin_execution(detail::execution_break, model::StopReasonKind::pause);
             if (!started) {
                 control->set_status(api::OperationStatus::failed);
+                span.fail("DbgEng rejected the pause request");
                 promise->set_value(std::unexpected(started.error()));
                 return;
             }
             pending_ = make_pending_wait<model::StopReason>(
                 promise, control,
-                [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; });
+                [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
+                context_snapshot);
             arm_deadline();
+            span.result("waiting_for_stop");
         };
-        enqueue(std::move(command), promise);
+        enqueue(std::move(command), promise, context_snapshot);
         return api::Task<core::Result<model::StopReason>>{std::move(future), std::move(control)};
     }
 
@@ -601,12 +651,23 @@ private:
     /// Wraps an immediate command in the repository Task result type.
     template <class Value, class Callable>
     [[nodiscard]] api::Task<core::Result<Value>> enqueue_immediate(Callable callable, api::OperationContext context) {
+        const auto current_operation_id =
+            context.operation_id.empty() ? telemetry::current_operation_id() : context.operation_id;
+        const auto context_snapshot = telemetry::capture_context(current_operation_id);
+        const auto enqueued_at = std::chrono::steady_clock::now();
         auto control = context.operation ? context.operation : std::make_shared<api::OperationControl>();
         auto promise = std::make_shared<std::promise<core::Result<Value>>>();
         auto future = promise->get_future().share();
-        Command command = [callable = std::move(callable), promise, control]() mutable {
+        Command command = [callable = std::move(callable), promise, control, context_snapshot, enqueued_at]() mutable {
+            telemetry::ContextScope active_context{context_snapshot};
+            telemetry::Span span{"debugger.query", context_snapshot.operation_id(), telemetry::SpanKind::internal,
+                                 "debugger"};
+            const auto queue_wait =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - enqueued_at);
+            span.attribute("recode.debugger.queue_wait_ms", static_cast<std::int64_t>(queue_wait.count()));
             if (control->cancellation().stop_requested()) {
                 control->set_status(api::OperationStatus::cancelled);
+                span.result("cancelled");
                 promise->set_value(std::unexpected(
                     core::Error::make(core::DiagnosticCode::cancelled, "Debugger query was cancelled before start")));
                 return;
@@ -615,19 +676,25 @@ private:
             try {
                 auto result = callable();
                 control->set_status(result ? api::OperationStatus::completed : api::OperationStatus::failed);
+                if (result)
+                    span.result("ok");
+                else
+                    span.fail("Debugger query returned an error");
                 promise->set_value(std::move(result));
             } catch (...) {
                 control->set_status(api::OperationStatus::failed);
+                span.fail("Debugger query raised an exception");
                 promise->set_exception(std::current_exception());
             }
         };
-        enqueue(std::move(command), promise);
+        enqueue(std::move(command), promise, context_snapshot);
         return api::Task<core::Result<Value>>{std::move(future), std::move(control)};
     }
 
     /// Places a command on the engine queue or resolves its promise with a queue error.
     template <class ResultType>
-    void enqueue(Command command, const std::shared_ptr<std::promise<ResultType>>& promise) {
+    void enqueue(Command command, const std::shared_ptr<std::promise<ResultType>>& promise,
+                 telemetry::ContextSnapshot context = telemetry::capture_context()) {
         {
             std::scoped_lock lock(queue_mutex_);
             if (stopping_.load(std::memory_order_acquire)) {
@@ -636,7 +703,12 @@ private:
                 return;
             }
             commands_.push_back(
-                QueuedCommand{std::move(command), [promise] {
+                QueuedCommand{std::move(command), [promise, context] {
+                                  telemetry::ContextScope active_context{context};
+                                  telemetry::Span span{"debugger.command.rejected", context.operation_id(),
+                                                       telemetry::SpanKind::internal, "debugger"};
+                                  span.result("rejected");
+                                  span.attribute("recode.result.reason", "session_shutting_down");
                                   promise->set_value(std::unexpected(core::Error::make(
                                       core::DiagnosticCode::project_closed, "Debugger session is shutting down")));
                               }});

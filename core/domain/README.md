@@ -9,6 +9,7 @@ This directory contains immutable, serializable vocabulary shared by the C++23 s
 - `DecodedInstruction` is the transient numeric-address boundary; [`instruction.cppm`](instruction.cppm) remains the space-aware listing/persistence snapshot. [`services/sleigh/sleigh_runtime.cppm`](../../services/sleigh/sleigh_runtime.cppm) and [`services/decompiler/src/decompiler.cppm`](../../services/decompiler/src/decompiler.cppm) must alias the transient values instead of declaring service DTOs.
 - [`instruction.cppm`](instruction.cppm) owns `materialize_decoded_instruction()`, the only raw-decoder-to-listing promotion boundary. Runtime ingestion uses it before emitting listing events; contracts keep raw decoder results separate from persisted identity-bearing instructions.
 - Project snapshots are represented by [`memory_region.cppm`](memory_region.cppm), [`function.cppm`](function.cppm), [`reference.cppm`](reference.cppm), [`symbol.cppm`](symbol.cppm), and the data-type modules.
+- Strong identities, including [`OperationId`](identifiers.cppm), are defined in [`identifiers.cppm`](identifiers.cppm); operation identity is distinct from a trace ID, request ID, and project revision.
 - [`data_type.cppm`](data_type.cppm) contains stable-ID fields, enum members,
   function-signature parameters, and generated-file bindings. Complete event
   encoding is implemented by [`../events/type_events.cppm`](../events/type_events.cppm)

@@ -2,9 +2,13 @@ export module recode.runtime.rpc.server;
 
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.transport;
+import recode.runtime.telemetry;
+import recode.core.identifiers;
 import std;
 
 export namespace recode::runtime::rpc {
+
+namespace core = recode::core;
 
 /// Represents a JSON-RPC error that can be returned without losing its code or
 /// structured diagnostic data.
@@ -29,8 +33,7 @@ private:
     std::optional<JsonValue> data_;
 };
 
-/// Dispatches framed JSON-RPC requests while preserving response IDs and
-/// serializing mutations through the caller-provided handler.
+/// Dispatches framed JSON-RPC requests in wire order while preserving response IDs.
 class Server final {
 public:
     using Handler = std::function<JsonValue(std::string_view method, const JsonValue& params)>;
@@ -40,21 +43,14 @@ public:
 
     /// Reads and dispatches until clean input EOF, returning a process status.
     [[nodiscard]] int run() {
-        std::vector<std::jthread> workers;
+        telemetry::initialize("recode-backend");
         while (true) {
             const auto body = transport_.read_body();
             if (!body)
-                return 0;
+                break;
             try {
                 const auto request = JsonValue::parse(*body);
-                // Request handlers own their response write. Transport output
-                // locking keeps frames intact while allowing searches and
-                // lifecycle requests to complete out of order.
-                workers.emplace_back([this, request]() { dispatch(request); });
-                if (workers.size() > 128U) {
-                    workers.front().join();
-                    workers.erase(workers.begin());
-                }
+                dispatch(request);
             } catch (const RpcError& error) {
                 transport_.log(error.what());
                 write_error(nullptr, error);
@@ -63,6 +59,8 @@ public:
                 write_error(nullptr, RpcError{-32700, error.what()});
             }
         }
+        telemetry::shutdown();
+        return 0;
     }
 
     /// Publishes a protocol notification after the underlying model is stable.
@@ -93,23 +91,64 @@ private:
         const auto* params = request.find("params");
         const JsonValue empty_params{JsonValue::Object{}};
         const auto& actual_params = params == nullptr ? empty_params : *params;
+        const auto* telemetry_metadata = actual_params.find("__recode");
+        const auto* operation_member =
+            telemetry_metadata == nullptr ? nullptr : telemetry_metadata->find("operation_id");
+        const auto* traceparent_member =
+            telemetry_metadata == nullptr ? nullptr : telemetry_metadata->find("traceparent");
+        const auto* tracestate_member =
+            telemetry_metadata == nullptr ? nullptr : telemetry_metadata->find("tracestate");
+        const auto operation_text =
+            operation_member != nullptr && operation_member->is_string() ? operation_member->string() : std::string{};
+        const auto traceparent = traceparent_member != nullptr && traceparent_member->is_string()
+                                     ? traceparent_member->string()
+                                     : std::string{};
+        const auto tracestate = tracestate_member != nullptr && tracestate_member->is_string()
+                                    ? tracestate_member->string()
+                                    : std::string{};
+        const auto context = telemetry::extract_context(traceparent, tracestate, core::OperationId{operation_text});
+        telemetry::ContextScope operation_scope{context};
+        const std::string method_name = method->string().substr(0, 128U);
+        telemetry::Span span{"rpc.server", context.operation_id(), telemetry::SpanKind::server, "rpc", &context};
+        span.attribute("rpc.system", "jsonrpc");
+        span.attribute("rpc.method", method_name);
         try {
             const auto result = handler_(method->string(), actual_params);
+            span.result("ok");
+            telemetry::log(telemetry::Severity::debug, "rpc", "JSON-RPC request completed",
+                           std::array{telemetry::Field{"rpc.method", method_name},
+                                      telemetry::Field{"recode.result", std::string{"ok"}}});
             if (id != nullptr) {
                 transport_.write(object({{"jsonrpc", "2.0"}, {"id", *id}, {"result", result}}));
                 if (after_response_)
                     after_response_(method->string(), result);
             }
         } catch (const RpcError& error) {
+            span.fail("JSON-RPC request failed");
+            telemetry::log(telemetry::Severity::error, "rpc", "JSON-RPC request failed",
+                           std::array{telemetry::Field{"rpc.method", method_name},
+                                      telemetry::Field{"rpc.error.code", error.code()}});
             if (id != nullptr)
                 write_error(id, error);
             else
                 transport_.log(error.what());
         } catch (const std::exception& error) {
+            span.fail("Backend request raised an exception");
+            telemetry::log(telemetry::Severity::error, "rpc", "Backend request raised an exception",
+                           std::array{telemetry::Field{"rpc.method", method_name},
+                                      telemetry::Field{"recode.error.type", std::string{"exception"}}});
             if (id != nullptr)
-                write_error(id, RpcError{-32001, error.what()});
+                write_error(id, RpcError{-32001, "Backend request failed"});
             else
-                transport_.log(error.what());
+                transport_.log("Backend notification handler failed");
+        } catch (...) {
+            span.fail("Backend request raised a non-standard exception");
+            telemetry::log(telemetry::Severity::error, "rpc", "Backend request raised a non-standard exception",
+                           std::array{telemetry::Field{"rpc.method", method_name}});
+            if (id != nullptr)
+                write_error(id, RpcError{-32001, "Backend request failed"});
+            else
+                transport_.log("Backend notification handler failed");
         }
     }
 

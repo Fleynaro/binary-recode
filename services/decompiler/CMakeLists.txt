@@ -75,7 +75,7 @@ target_sources(recode_decompiler_frontend
 target_include_directories(recode_decompiler_frontend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(recode_decompiler_frontend PUBLIC cxx_std_23)
 target_link_libraries(recode_decompiler_frontend PUBLIC ReCode::Core ReCode::Decompiler ReCode::SleighRuntime
-                                                            PRIVATE pugixml::pugixml)
+                                                            PRIVATE pugixml::pugixml ReCode::RuntimeTelemetry)
 
 add_executable(decompiler_cli cli/decompiler_cli.cppm)
 set_target_properties(decompiler_cli PROPERTIES OUTPUT_NAME "recode_decompiler")

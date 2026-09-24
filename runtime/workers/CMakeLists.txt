@@ -14,5 +14,5 @@ target_sources(recode_runtime_workers
         FILES ${RECODE_RUNTIME_WORKER_MODULES}
 )
 add_library(ReCode::RuntimeWorkers ALIAS recode_runtime_workers)
-target_link_libraries(recode_runtime_workers PUBLIC ReCode::Core)
+target_link_libraries(recode_runtime_workers PUBLIC ReCode::Core ReCode::RuntimeTelemetry)
 target_compile_features(recode_runtime_workers PUBLIC cxx_std_23)

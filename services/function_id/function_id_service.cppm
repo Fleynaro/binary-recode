@@ -2,6 +2,7 @@ export module recode.service.function_id;
 
 import std;
 import recode.core;
+import recode.runtime.telemetry;
 import recode.runtime.workers.pool;
 import function_id;
 
@@ -9,6 +10,7 @@ export namespace recode::services::function_id {
 
 namespace core = recode::core;
 namespace runtime = recode::runtime;
+namespace telemetry = recode::runtime::telemetry;
 
 /// Adapts one immutable packed Function ID database to the core database contract.
 class FunctionIdDatabaseService final : public core::contracts::IFunctionIdDatabase {
@@ -68,17 +70,26 @@ public:
     [[nodiscard]] core::contracts::Task<core::Result<core::FunctionIdResult>>
     identify(core::FunctionSnapshot function, core::FunctionIdOptions options,
              core::contracts::OperationContext context) override {
-        auto submitted =
-            pool_->submit(context.project, core::contracts::WorkPriority::analysis,
-                          [this, function = std::move(function),
-                           options = std::move(options)](core::contracts::CancellationToken token) {
-                              if (token.stop_requested())
-                                  return core::Result<core::FunctionIdResult>{std::unexpected(core::Error::make(
-                                      core::DiagnosticCode::cancelled, "Function ID identification was cancelled"))};
-                              return identify_now(function, options);
-                          });
-        if (!submitted)
+        telemetry::Span span{"function_id.identify.schedule", context.operation_id, telemetry::SpanKind::internal,
+                             "function_id"};
+        span.attribute("recode.function.id", function.key.entity.value());
+        span.attribute("recode.function.address", std::to_string(function.key.entry.offset));
+        const auto captured_context = telemetry::capture_context(context.operation_id);
+        auto submitted = pool_->submit(
+            context.project, core::contracts::WorkPriority::analysis,
+            [this, function = std::move(function),
+             options = std::move(options)](core::contracts::CancellationToken token) {
+                if (token.stop_requested())
+                    return core::Result<core::FunctionIdResult>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::cancelled, "Function ID identification was cancelled"))};
+                return identify_now(function, options);
+            },
+            captured_context);
+        if (!submitted) {
+            span.fail("Function ID worker queue rejected the request");
             throw std::runtime_error(submitted.error().message);
+        }
+        span.result("queued");
         return std::move(*submitted);
     }
 
@@ -86,6 +97,10 @@ private:
     /// Hashes query instructions and translates immutable packed candidates.
     [[nodiscard]] core::Result<core::FunctionIdResult> identify_now(const core::FunctionSnapshot& function,
                                                                     const core::FunctionIdOptions& options) const {
+        const auto operation_id = telemetry::current_operation_id();
+        telemetry::Span span{"function_id.identify", operation_id, telemetry::SpanKind::internal, "function_id"};
+        span.attribute("recode.function.id", function.key.entity.value());
+        span.attribute("recode.function.address", std::to_string(function.key.entry.offset));
         std::vector<fid::Instruction> instructions;
         for (const auto& instruction : query_->instructions()) {
             if (instruction.key.address.offset < function.key.entry.offset)
@@ -106,17 +121,31 @@ private:
             }
             instructions.push_back(std::move(candidate));
         }
+        span.attribute("recode.function.instruction_count", static_cast<std::int64_t>(instructions.size()));
+        telemetry::Span hash_span{"function_id.hash", operation_id, telemetry::SpanKind::internal, "function_id"};
         auto hash = fid::Hasher::hash(instructions);
-        if (!hash)
+        if (!hash) {
+            hash_span.fail("Function ID hashing failed");
+            span.fail("Function ID hashing failed");
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported, hash.error().message));
+        }
+        hash_span.result("ok");
         core::FunctionIdResult result;
         result.function = function.key;
         result.hashes.full_hash = to_hex(hash->full_hash);
         result.hashes.specific_hash = to_hex(hash->specific_hash);
+        telemetry::Span lookup_span{"function_id.database_lookup", operation_id, telemetry::SpanKind::internal,
+                                    "function_id"};
         auto identified = database_->query(result.hashes);
-        if (!identified)
+        if (!identified) {
+            lookup_span.fail("Function ID database lookup failed");
+            span.fail("Function ID database lookup failed");
             return std::unexpected(identified.error());
+        }
         result.candidates = std::move(*identified);
+        lookup_span.attribute("recode.function_id.candidate_count",
+                              static_cast<std::int64_t>(result.candidates.size()));
+        lookup_span.result("ok");
         if (!result.candidates.empty()) {
             result.selected = result.candidates.front();
             result.label_threshold_met = result.selected->score >= options.label_threshold;
@@ -126,6 +155,8 @@ private:
                                                  query_->current_revision(),
                                                  {},
                                                  "Original packed Function ID scoring"};
+        span.attribute("recode.function_id.candidate_count", static_cast<std::int64_t>(result.candidates.size()));
+        span.result("ok");
         return result;
     }
 

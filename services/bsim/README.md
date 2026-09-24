@@ -37,6 +37,10 @@ At runtime, callers use the existing Sleigh and Decompiler services. The
 Decompiler owns normalized SSA, GraphSigManager, signature settings, and
 feature generation; BSim consumes only its value-owned result.
 
+Runtime telemetry covers resource loading/fallback, signature validation,
+vectorization and cosine comparison. Function identities and hashes remain
+trace attributes rather than high-cardinality Loki labels.
+
 ## Vectors
 
 Features remain a sorted sequence, including duplicates. The vector coalesces

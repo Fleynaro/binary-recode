@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: ReCode
+    orgId: 1
+    folder: ReCode
+    type: file
+    disableDeletion: true
+    editable: false
+    options:
+      path: /var/lib/grafana/dashboards

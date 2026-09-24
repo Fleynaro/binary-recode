@@ -45,6 +45,18 @@ The project uses environment variables. Keep this table up to date.
 |---|---|
 | `GHIDRA_INSTALL_DIR` | Path to the installed Ghidra software. |
 | `GHIDRA_SOURCE_DIR` | Root directory of the original Ghidra source tree used for porting, behavior comparison, and source-level reference. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP Collector base endpoint; local default is `http://127.0.0.1:4318`. |
+| `OTEL_SERVICE_NAME` | Optional service identity override; backend and extension defaults are `recode-backend` and `recode-vscode`. |
+| `OTEL_RESOURCE_ATTRIBUTES` | Standard comma-separated OpenTelemetry resource attributes, including `deployment.environment`. |
+| `RECODE_LOG_LEVEL` | Minimum structured log severity (`TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`); defaults to `INFO`. |
+| `RECODE_LOG_LEVELS` | Optional comma-separated component severity overrides, for example `decompiler=DEBUG,sleigh=INFO`. |
+| `GRAFANA_ADMIN_PASSWORD` | Local-only Grafana administrator password used by the Compose bootstrap; provide it through an untracked `.env` file. |
+| `GRAFANA_URL` | Grafana MCP endpoint override; local default is `http://127.0.0.1:${GRAFANA_PORT}`. |
+| `GRAFANA_PORT` | Loopback Grafana host port for the local Compose stack; defaults to `3001`. |
+| `GRAFANA_SERVICE_ACCOUNT_TOKEN` | Dedicated read-only Grafana Viewer token consumed by the local Grafana MCP server; never commit it. |
+| `GRAFANA_API_URL` | Container-local Grafana API base URL used only by the read-only MCP-token bootstrap; defaults to `http://grafana:3000`. |
+| `GRAFANA_TOKEN_FILE` | Container-local path for the ignored read-only MCP token file; defaults to `/secrets/grafana-mcp-token`. |
+| `RECODE_BACKEND_EXECUTABLE` | Optional integration-test override for the native backend executable; defaults to the sibling checkout build output. |
 
 - Never hard-code environment-variable values in source code.
 - When adding a new environment variable, add it to the table above and document its purpose.

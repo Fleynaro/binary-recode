@@ -105,12 +105,14 @@ private:
     std::shared_ptr<OperationControl> control_;
 };
 
-/// Carries project identity and cancellation state into a service invocation.
+/// Carries project, cancellation, and logical operation identity into a service invocation.
 struct OperationContext {
     ProjectId project;
     Revision read_revision;
     CancellationToken cancellation;
     std::shared_ptr<OperationControl> operation;
+    /// Logical identity for distributed tracing; it is not a trace or JSON-RPC request ID.
+    OperationId operation_id;
 };
 
 } // namespace recode::core::contracts

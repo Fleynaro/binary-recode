@@ -1,4 +1,24 @@
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
+find_package(opentelemetry-cpp CONFIG REQUIRED COMPONENTS api sdk exporters_otlp_http)
+
+add_library(recode_runtime_telemetry STATIC)
+target_sources(recode_runtime_telemetry PUBLIC
+    FILE_SET cxx_modules TYPE CXX_MODULES
+    BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
+    FILES telemetry.cppm
+)
+add_library(ReCode::RuntimeTelemetry ALIAS recode_runtime_telemetry)
+target_link_libraries(recode_runtime_telemetry PUBLIC
+    ReCode::Core
+    ReCode::Std
+    opentelemetry-cpp::api
+    opentelemetry-cpp::trace
+    opentelemetry-cpp::logs
+    opentelemetry-cpp::resources
+    opentelemetry-cpp::otlp_http_exporter
+    opentelemetry-cpp::otlp_http_log_record_exporter
+)
+target_compile_features(recode_runtime_telemetry PUBLIC cxx_std_23)
 
 add_subdirectory(workers)
 
