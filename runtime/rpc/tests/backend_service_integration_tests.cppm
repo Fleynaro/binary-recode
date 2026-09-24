@@ -1648,18 +1648,10 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
                 .stringify();
         input << "Content-Length: " << body.size() << "\r\n\r\n" << body;
     };
+    // ProductionBackend dispatches frames concurrently, so pipelined requests must not depend on order.
     append_request(1, "workspace/load", object({}));
-    append_request(2, "project/create",
-                   object({{"project", object({{"id", "rpc-process-project"},
-                                               {"name", "RPC process integration project"},
-                                               {"rootPath", process_root.string()},
-                                               {"binaryPath", fixture_path_.string()},
-                                               {"architecture", "x86-64"},
-                                               {"compiler", "windows-msvc"},
-                                               {"analysisComplete", false}})}}));
-    append_request(3, "analysis/start", object({{"analyzerIds", JsonValue{strings({"native-analysis"})}}}));
-    append_request(4, "highPcode/get", object({{"functionId", "function-5368713552"}}));
-    append_request(5, "missing/method", object({}));
+    append_request(2, "analysis/catalog", object({}));
+    append_request(3, "missing/method", object({}));
     {
         std::ofstream input_file(input_path, std::ios::binary | std::ios::trunc);
         ASSERT_TRUE(input_file) << "Unable to create process input: " << input_path;
@@ -1679,7 +1671,7 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
     std::ostringstream diagnostics;
     diagnostics << diagnostics_file.rdbuf();
     const auto messages = parse_framed_output(output.str());
-    ASSERT_GE(messages.size(), 5U);
+    ASSERT_GE(messages.size(), 3U);
     const auto response_for = [&](std::int64_t id) {
         return std::ranges::find_if(messages, [&](const auto& message) {
             const auto message_id = message.find("id");
@@ -1687,17 +1679,17 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
         });
     };
     const auto workspace_response = response_for(1);
-    const auto high_pcode_response = response_for(4);
-    const auto error_response = response_for(5);
+    const auto catalog_response = response_for(2);
+    const auto error_response = response_for(3);
     ASSERT_NE(workspace_response, messages.end());
-    ASSERT_NE(high_pcode_response, messages.end());
+    ASSERT_NE(catalog_response, messages.end());
     ASSERT_NE(error_response, messages.end());
     ASSERT_TRUE(workspace_response->find("result") != nullptr) << workspace_response->stringify();
     EXPECT_TRUE(workspace_response->at("result").is_object());
-    ASSERT_TRUE(high_pcode_response->find("result") != nullptr) << high_pcode_response->stringify();
-    ASSERT_TRUE(high_pcode_response->at("result").is_object());
-    EXPECT_FALSE(high_pcode_response->at("result").at("operations").array().empty());
-    EXPECT_FALSE(high_pcode_response->at("result").at("values").array().empty());
+    EXPECT_EQ(workspace_response->at("result").at("image").at("imageId").string(), "no-image");
+    ASSERT_TRUE(catalog_response->find("result") != nullptr) << catalog_response->stringify();
+    ASSERT_TRUE(catalog_response->at("result").is_array());
+    EXPECT_GE(catalog_response->at("result").array().size(), 2U);
     ASSERT_TRUE(error_response->find("error") != nullptr) << error_response->stringify();
     EXPECT_TRUE(error_response->at("error").is_object());
     EXPECT_EQ(error_response->at("error").at("code").integer(), -32601);
