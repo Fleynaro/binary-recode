@@ -352,16 +352,25 @@ public:
     /// Queues one decompilation while capturing only immutable request values.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
     decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context) override {
+        const auto function_id = request.function.key.entity.value();
+        const auto function_address = std::to_string(request.function.key.entry.offset);
         telemetry::Span span{"decompiler.queue", context.operation_id, telemetry::SpanKind::internal, "decompiler"};
-        span.attribute("recode.function.id", request.function.key.entity.value());
-        span.attribute("recode.function.address", std::to_string(request.function.key.entry.offset));
+        span.attribute("recode.function.id", function_id);
+        span.attribute("recode.function.address", function_address);
         const auto captured_context = telemetry::capture_context(context.operation_id);
         auto submitted = pool_->submit(
             context.project, core::contracts::WorkPriority::interactive,
-            [this, request = std::move(request)](core::contracts::CancellationToken token) mutable {
-                if (token.stop_requested())
+            // Queued cancellations are useful lifecycle diagnostics; native hot paths stay aggregate-only.
+            [this, request = std::move(request), function_id,
+             function_address](core::contracts::CancellationToken token) mutable {
+                if (token.stop_requested()) {
+                    telemetry::log(telemetry::Severity::debug, "decompiler",
+                                   "Decompilation cancelled before native analysis",
+                                   std::array{telemetry::Field{"recode.function.id", function_id},
+                                              telemetry::Field{"recode.function.address", function_address}});
                     return core::Result<core::Decompilation>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::cancelled, "Decompilation was cancelled before native analysis"))};
+                }
                 return decompile_now(request);
             },
             captured_context);
@@ -370,16 +379,28 @@ public:
             throw std::runtime_error(submitted.error().message);
         }
         span.result("queued");
+        telemetry::log(telemetry::Severity::debug, "decompiler", "Decompilation queued",
+                       std::array{telemetry::Field{"recode.function.id", function_id},
+                                  telemetry::Field{"recode.function.address", function_address}});
         return std::move(*submitted);
     }
 
     /// Runs the existing native flow/SSA/C printer pipeline synchronously.
     [[nodiscard]] core::Result<core::Decompilation>
     decompile_now(const core::contracts::DecompileRequest& request) override {
+        const auto function_id = request.function.key.entity.value();
+        const auto function_address = std::to_string(request.function.key.entry.offset);
         telemetry::Span span{"decompiler.request", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "decompiler"};
-        span.attribute("recode.function.id", request.function.key.entity.value());
-        span.attribute("recode.function.address", std::to_string(request.function.key.entry.offset));
+        span.attribute("recode.function.id", function_id);
+        span.attribute("recode.function.address", function_address);
+        // Keep request validation errors useful without logging binary or provider payloads.
+        const auto log_failure = [&](std::string_view error_code) {
+            telemetry::log(telemetry::Severity::error, "decompiler", "Decompilation could not start",
+                           std::array{telemetry::Field{"recode.function.id", function_id},
+                                      telemetry::Field{"recode.function.address", function_address},
+                                      telemetry::Field{"recode.error.code", std::string{error_code}}});
+        };
         try {
             // The migrated native engine keeps process-global XML/attribute tables. The
             // public task contract remains asynchronous, but native sessions must be
@@ -389,6 +410,7 @@ public:
             const auto provider_memory = request.providers.memory ? request.providers.memory : memory_;
             if (!provider_memory) {
                 span.fail("Decompiler memory provider is unavailable");
+                log_failure("memory_provider_unavailable");
                 return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                          "Decompiler requires an IMemoryProvider contract"));
             }
@@ -396,6 +418,7 @@ public:
             auto legacy_memory = std::make_shared<LegacyMemoryProvider>(provider_memory, address_space);
             if (!request.providers.pcode) {
                 span.fail("Decompiler p-code provider is unavailable");
+                log_failure("pcode_provider_unavailable");
                 return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                          "Decompiler requires an IPCodeDecoder contract"));
             }
@@ -419,6 +442,7 @@ public:
             const auto ranges = request.function.body.ranges();
             if (ranges.empty()) {
                 span.fail("Function body is empty");
+                log_failure("empty_function_body");
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Cannot decompile a function with an empty body"));
             }
@@ -426,6 +450,7 @@ public:
                 std::ranges::max_element(ranges, {}, [](const auto& range) { return range.end.offset; });
             if (body_end->end.offset == std::numeric_limits<std::uint64_t>::max()) {
                 span.fail("Function body exceeds the native address range");
+                log_failure("function_body_address_overflow");
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Function body is too close to the address-space limit"));
             }
@@ -506,18 +531,47 @@ public:
                            static_cast<std::int64_t>(decompilation.pcode_provenance.size()));
             span.attribute("recode.decompiler.output_bytes", static_cast<std::int64_t>(decompilation.c_source.size()));
             span.result("ok");
+            telemetry::log(
+                telemetry::Severity::debug, "decompiler", "Decompilation completed",
+                std::array{telemetry::Field{"recode.function.id", function_id},
+                           telemetry::Field{"recode.function.address", function_address},
+                           telemetry::Field{"recode.decompiler.raw_instruction_count",
+                                            static_cast<std::int64_t>(decompilation.raw_instructions.size())},
+                           telemetry::Field{"recode.decompiler.pcode_operation_count",
+                                            static_cast<std::int64_t>(decompilation.pcode_provenance.size())},
+                           telemetry::Field{"recode.decompiler.output_bytes",
+                                            static_cast<std::int64_t>(decompilation.c_source.size())}});
             return decompilation;
         } catch (const ghidra::DecoderError& error) {
             span.fail("Native decompiler decoder failed; bounded fallback was used");
+            telemetry::log(telemetry::Severity::warning, "decompiler",
+                           "Native decode failed; listing fallback was used",
+                           std::array{telemetry::Field{"recode.function.id", function_id},
+                                      telemetry::Field{"recode.function.address", function_address},
+                                      telemetry::Field{"recode.decompiler.failure_stage", std::string{"decoder"}}});
             return fallback(request, std::string("Native decompiler decoder failure: ") + error.explain);
         } catch (const ghidra::LowlevelError& error) {
             span.fail("Native decompiler failed; bounded fallback was used");
+            telemetry::log(
+                telemetry::Severity::warning, "decompiler", "Native analysis failed; listing fallback was used",
+                std::array{telemetry::Field{"recode.function.id", function_id},
+                           telemetry::Field{"recode.function.address", function_address},
+                           telemetry::Field{"recode.decompiler.failure_stage", std::string{"native_analysis"}}});
             return fallback(request, std::string("Native decompiler failure: ") + error.explain);
         } catch (const std::exception& error) {
             span.fail("Native decompiler range recovery was used");
+            telemetry::log(telemetry::Severity::warning, "decompiler",
+                           "Native pipeline failed; listing fallback was used",
+                           std::array{telemetry::Field{"recode.function.id", function_id},
+                                      telemetry::Field{"recode.function.address", function_address},
+                                      telemetry::Field{"recode.decompiler.failure_stage", std::string{"exception"}}});
             return fallback(request, std::string("Native decompiler range recovery used: ") + error.what());
         } catch (...) {
             span.fail("Native decompiler range recovery was used after an unknown failure");
+            telemetry::log(telemetry::Severity::error, "decompiler", "Native pipeline raised an unknown exception",
+                           std::array{telemetry::Field{"recode.function.id", function_id},
+                                      telemetry::Field{"recode.function.address", function_address},
+                                      telemetry::Field{"recode.decompiler.failure_stage", std::string{"unknown"}}});
             return fallback(request, "Native decompiler range recovery used after an unknown native exception");
         }
     }

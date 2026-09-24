@@ -176,3 +176,57 @@
 
 - [ ] Runtime findings `CRITICAL-001`, `HIGH-001` through `HIGH-003`, and `MEDIUM-001` through `MEDIUM-004` remain open.
 - [x] Listing projection now persists/replays hash-critical bytes, masks, and operand object facts; full `\build.bat all` passed 49/49 tests.
+
+## Review Addendum: TRACE Filter API (2026-09-24)
+
+- Reviewer: Kilo.
+- Reviewed diff: `runtime/telemetry.cppm` changes based on `bca051e` on branch `re/observability-logs`; the decompiler consumer is reviewed separately in [`../services/decompiler/REVIEW_REPORT.md`](../services/decompiler/REVIEW_REPORT.md#review-addendum-internal-trace-pipeline-2026-09-24).
+- Assumptions: `RECODE_LOG_LEVELS` is read during telemetry initialization and component overrides are exact-name filters; this change must preserve default INFO filtering and avoid throwing from the filter query.
+- [x] Scope confirmed: severity parsing, `minimum_severity`, `enabled()`, and `log()` in [`telemetry.cppm`](telemetry.cppm).
+- [x] Source and integration-test behavior inspected.
+- [x] Validation status recorded below.
+- Files not inspected: live collector delivery, Grafana/Loki query configuration, and unrelated runtime subsystems from the earlier review above.
+
+### critical
+- [x] No findings.
+
+### high
+- [x] No findings.
+
+### medium
+- [x] No findings.
+
+### low
+- [x] No findings.
+
+## Verified Strengths
+
+- [x] `enabled()` delegates to the same global/component severity selection used by `log()`.
+- [x] Filter lookup failures return disabled rather than throwing into the decompiler.
+- [x] The call-site uses the existing component name `decompiler`, so `RECODE_LOG_LEVELS=decompiler=TRACE` activates it without a new setting.
+
+## Reviewed Areas With No Findings
+
+- [x] Default level remains INFO and existing TRACE parsing is unchanged.
+- [x] The decompiler module dependency is private to the implementation target.
+
+## Validation Results
+
+- [x] `format.bat runtime`: passed.
+- [x] `build.bat decompiler` and `build.bat project`: passed, including final integration testing.
+- [x] TRACE-enabled project integration test passed 1/1 in 23.10 seconds.
+- [x] `tidy.bat runtime --check`: wrapper completed; clang-tidy processed 0 files and skipped 103 MSVC module consumers.
+- [x] Final `git diff --check`: passed.
+
+## Unresolved Questions And Residual Risks
+
+- [x] No unresolved API/filter questions.
+- [x] clang-tidy cannot inspect the MSVC module interface, and no live log-export query was run.
+
+## Remediation Tracking
+
+- [x] No findings in this telemetry-filter change require remediation. The older runtime findings above are out of scope and remain separately tracked.
+
+## Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this addendum are proposed for remediation.
