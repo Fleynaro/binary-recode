@@ -1,88 +1,53 @@
-# Strict PE Loader API Audit
+# Review Report: PE Loader Logging
 
-## Scope
-
-- [x] Reviewed [`src/pe_loader.cppm`](src/pe_loader.cppm), its public `LoadedPeImage` address/memory APIs, and analyzer callers under [`../analyzers/`](../analyzers/).
-- [x] Compared section mapping and forwarded-export behavior with [`PeLoader.java`](../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/PeLoader.java).
-- [x] Reviewer: Kilo.
-- [x] Review date: 2026-09-15.
-- [x] Review type: strict read-only source audit; no implementation or configuration changes were made.
-- [x] Validation included `git diff --check`, `GHIDRA_INSTALL_DIR` verification, and `ctest --test-dir build -N`.
-- [x] Current core-contract boundary addendum reviewed; its detailed findings are recorded in [`../REVIEW_REPORT.md`](../REVIEW_REPORT.md) and [`../../core/contracts/REVIEW_REPORT.md`](../../core/contracts/REVIEW_REPORT.md).
+- Review date: 2026-09-24
+- Reviewer: Kilo
+- Reviewed diff: working-tree changes based on `08a5162` on branch `re/observability-logs`
+- Assumptions: partial PE parsing is a recoverable condition; parser diagnostics should remain sanitized in structured logs.
+- [x] Scope confirmed: partial-result and parse-failure logging in [`pe_loader_service.cppm`](pe_loader_service.cppm).
+- [x] Source inspected, including artifact ownership and returned parse status.
+- [x] Test setup inspected indirectly through the project runtime dependency graph; PE-specific test source was not inspected.
+- [x] Validation status recorded below.
+- Areas not inspected: all PE parser internals, PE-specific test cases, and live Collector/Grafana ingestion.
 
 ## Findings
+### critical
+- [x] No findings.
 
-### Critical
+### high
+- [x] No findings.
 
-No findings.
+### medium
+- [x] No findings.
 
-### High
-
-#### PE-HIGH-001: Section memory regions misrepresent raw-less and aligned PE section tails
-
-- [ ] Remediation complete.
-- Severity: high.
-- Title: The loader marks all section memory as initialized and uses unaligned loaded sizes.
-- Source: [`src/pe_loader.cppm:1675-1689`](src/pe_loader.cppm#L1675-L1689), [`src/pe_loader.cppm:1823-1842`](src/pe_loader.cppm#L1823-L1842), symbols `Parser::parse_sections` and `Parser::map_image`.
-- Affected component: `MemoryRegion::initialized`, section range coverage, ASCII/media/pointer scans, and Sleigh decoding at aligned virtual tails.
-- Technical evidence: `section.loaded_size` is assigned `max(virtual_size, raw_size)` rather than the SectionAlignment-rounded extent, and `MemoryRegion{..., true, false, ...}` hardcodes `initialized=true` for every section. The original loader uses `createInitializedBlock` for raw-backed bytes and `createUninitializedBlock` when no initialized block exists at [`PeLoader.java:645-682`](../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/PeLoader.java#L645-L682).
-- Expected behavior: a valid PE section with no raw bytes must expose its aligned virtual extent as uninitialized memory; a raw-backed section must retain the loader's aligned block extent. Consumers must be able to distinguish file-backed bytes from zero-filled/uninitialized tails.
-- Actual behavior: a raw-less `.bss`-style section of virtual size `0x10` and SectionAlignment `0x1000` exposes only `0x10` bytes and reports them initialized. Analyzer scans therefore treat virtual zero fill as loaded file data, while valid addresses in the aligned tail are rejected by `find_memory_region`.
-- Impact: false strings, media, and address tables can be created in uninitialized memory; code/data at valid aligned tail addresses cannot be decoded; PDB/RVA consumers see a memory model different from Ghidra.
-- Reproduction or failure scenario: load a PE section with `raw_size=0`, `virtual_size=0x10`, and `section_alignment=0x1000`. `memory_regions()` returns a `0x10`-byte initialized region instead of the uninitialized aligned block, and `read_memory`/`find_memory_region` disagree with the original memory model.
-- Root cause: virtual extent and initialization provenance were collapsed into one `loaded_size` field and a hardcoded initialization flag.
-- Recommended fix: retain separate aligned block extent, file-backed initialized extent, and uninitialized virtual extent in the loader API; construct region metadata from those facts and preserve gaps as distinct memory blocks where required.
-- Regression risks: changing ranges affects analyzer seed discovery and overlap tests; validate raw-backed tails, raw-less sections, zero virtual size sections, and SectionAlignment edge cases.
-- Relevant tests or validation: current PE tests cover ordinary mapped fixtures but no raw-less aligned section with assertions for `initialized` and full virtual extent.
-
-### Medium
-
-#### PE-MEDIUM-001: Forwarded exports have no external address-space side effect
-
-- [ ] Remediation complete.
-- Severity: medium.
-- Title: `ExportedSymbol::forwarded` is retained as metadata but not materialized as an external symbol/block.
-- Source: [`src/pe_loader.cppm:362-371`](src/pe_loader.cppm#L362-L371), [`src/pe_loader.cppm:719-722`](src/pe_loader.cppm#L719-L722), [`../analyzers/external_entry_references/src/external_entry_references.cppm:48-56`](../analyzers/external_entry_references/src/external_entry_references.cppm#L48-L56), symbols `ExportedSymbol` and `ExternalEntryReferencesAnalyzer`.
-- Affected component: forwarded DLL exports, external namespace resolution, external-entry references, and imported API identity.
-- Technical evidence: the loader stores a forwarder string and marks the export `forwarded`, but exposes only headers/sections as memory regions. The analyzer skips forwarded exports at line 52. Original `PeLoader` allocates an `EXTERNAL` block for forwarded exports at [`PeLoader.java:535-545`](../../../Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/PeLoader.java#L535-L545).
-- Expected behavior: forwarded exports should have a stable external address-space representation and a relation to the forwarder target, without being treated as local executable code.
-- Actual behavior: the forwarder is a string-only record; no external block, external symbol, or reference target exists in the native program model.
-- Impact: analyzers cannot create or resolve references to forwarded exports and the observable symbol table differs for PE DLLs using forwarders.
-- Reproduction or failure scenario: load a DLL whose export directory contains a forwarded export; `exported_symbols()` contains it, but `memory_regions()` and analyzer state contain no corresponding external location.
-- Root cause: the loader boundary models preferred-image PE memory only and omits Ghidra's external address space.
-- Recommended fix: add an explicit external address-space/export-forwarder model shared by the loader and analyzer context, with stable identity and reference semantics distinct from local VA addresses.
-- Regression risks: external addresses must never collide with preferred-image VAs or be passed to Sleigh as local code; add forwarded and non-forwarded export fixtures.
-- Relevant tests or validation: no current loader/analyzer integration test asserts the external-block side effect for forwarded exports.
-
-### Low
-
-No findings.
+### low
+- [x] No findings.
 
 ## Verified Strengths
-
-- [x] RVA, VA, and file-offset translations use checked arithmetic and return categorized errors.
-- [x] Directory parsing preserves partial-status diagnostics in non-strict mode.
-- [x] Import, delay-import, export, relocation, debug, exception, TLS, resource, certificate, and CLR records are exposed as immutable value views.
-- [x] `GHIDRA_INSTALL_DIR` was verified as a valid installed Ghidra path.
+- [x] Partial metadata produces one bounded warning with counts and the returned artifact identity.
+- [x] Parse failure logs a stable code and does not expose the filesystem path or parser error payload.
+- [x] Complete parse success remains quiet at INFO to avoid duplicating the project load summary.
 
 ## Reviewed Areas With No Findings
+- [x] `PeLoaderService::load()` logs only the partial status branch after materializing the result.
+- [x] `PeLoaderService::parse()` preserves the returned error behavior.
 
-- [x] Checked image-base overflow handling in `rva_to_va` and `va_to_rva`.
-- [x] Complete-range checks in `find_memory_region` and `read_memory` for the ranges represented by the current region metadata.
-- [x] Strict versus partial parse-status plumbing.
+## Validation Results
+- [x] `format.bat pe`: passed.
+- [x] `build.bat project`: passed and compiled the PE loader dependency.
+- [x] `ctest --test-dir build --output-on-failure -R "^recode_project_tests$"`: passed; real executable load/decompilation path completed.
+- [x] `tidy.bat pe --check`: wrapper completed; 0 files processed and 5 module consumers skipped due to MSVC `.ifc` limitations.
+- [x] `git diff --check`: passed.
 
-## Validation
+## Unresolved Questions
+- [x] None.
 
-- [x] `git diff --check` completed without whitespace errors.
-- [x] `ctest --test-dir build -N` listed `pe_loader_tests` and the dependent analyzer tests.
-- [x] Runtime build/test execution completed in the authorized follow-up: `build.bat all`, 49/49 tests passed.
+## Residual Risks
+- [x] PE-specific tests and live telemetry ingestion were not run independently.
+- [x] clang-tidy skipped module sources; MSVC compilation covered the changed file.
 
-## Unresolved Questions And Residual Risks
+## Remediation Tracking
+- [x] No findings require remediation.
 
-- [ ] The exact native policy for representing an external address space must be coordinated with the shared analyzer context and reference model.
-- [ ] Malformed but accepted PE section alignment cases need dedicated fixtures before changing mapping semantics.
-
-## Follow-Up Decision
-
-- [x] Structured symbols/relocations and PE32 width mapping were implemented; exhaustive machine mapping remains a residual risk.
-- [ ] Remaining PE follow-up: explicit external-space policy and malformed section-alignment fixtures.
+## Final Follow-Up Decision
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

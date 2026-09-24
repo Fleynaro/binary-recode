@@ -383,12 +383,25 @@ public:
             span.attribute("recode.sleigh.instruction_count", static_cast<std::int64_t>(decoded_instructions));
             span.attribute("recode.function.seed_count", static_cast<std::int64_t>(seeds.size()));
             span.result("ok");
+            telemetry::log(
+                telemetry::Severity::info, "project", "Primary binary loaded",
+                std::array{
+                    telemetry::Field{"recode.program.id", config_.id.value()},
+                    telemetry::Field{"recode.pe.region_count", static_cast<std::int64_t>(image_->regions().size())},
+                    telemetry::Field{"recode.function.seed_count", static_cast<std::int64_t>(seeds.size())},
+                    telemetry::Field{"recode.sleigh.instruction_count",
+                                     static_cast<std::int64_t>(decoded_instructions)}});
             return LoadSummary{
                 state_.revision, image_->regions().size(), decoded_instructions, seeds.front().function.key, {}};
         }
         state_.status = ProjectStatus::ready;
         span.attribute("recode.pe.region_count", static_cast<std::int64_t>(image_->regions().size()));
         span.result("ok");
+        telemetry::log(
+            telemetry::Severity::info, "project", "Primary binary loaded without function seeds",
+            std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                       telemetry::Field{"recode.pe.region_count", static_cast<std::int64_t>(image_->regions().size())},
+                       telemetry::Field{"recode.function.seed_count", std::int64_t{0}}});
         return LoadSummary{state_.revision, image_->regions().size(), 0, std::nullopt, {}};
     }
 
@@ -462,6 +475,13 @@ public:
         const auto legacy_result = legacy_manager.analyze();
         if (!legacy_result.completed || !legacy_result.errors.empty()) {
             span.fail("Legacy analyzer profile failed");
+            telemetry::log(
+                telemetry::Severity::error, "analysis", "Legacy analyzer profile failed",
+                std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                           telemetry::Field{"recode.analysis.analyzer_count",
+                                            static_cast<std::int64_t>(legacy_result.executed_analyzers.size())},
+                           telemetry::Field{"recode.analysis.error_count",
+                                            static_cast<std::int64_t>(legacy_result.errors.size())}});
             const auto details = std::accumulate(
                 legacy_result.errors.begin(), legacy_result.errors.end(), std::string{},
                 [](std::string left, const std::string& right) { return left.empty() ? right : left + "; " + right; });
@@ -472,6 +492,11 @@ public:
                                                       legacy_result.executed_analyzers.end());
         if (unique_legacy_analyzers.size() != 34U) {
             span.fail("Legacy analyzer profile did not execute the complete analyzer set");
+            telemetry::log(telemetry::Severity::error, "analysis", "Legacy analyzer profile was incomplete",
+                           std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                      telemetry::Field{"recode.analysis.analyzer_count",
+                                                       static_cast<std::int64_t>(unique_legacy_analyzers.size())},
+                                      telemetry::Field{"recode.analysis.expected_analyzer_count", std::int64_t{34}}});
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                      "Complete legacy analyzer profile executed " +
                                                          std::to_string(unique_legacy_analyzers.size()) +
@@ -553,6 +578,14 @@ public:
         span.attribute("recode.analysis.legacy_analyzer_count",
                        static_cast<std::int64_t>(unique_legacy_analyzers.size()));
         span.result("ok");
+        telemetry::log(telemetry::Severity::info, "analysis", "Project analysis completed",
+                       std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                  telemetry::Field{"recode.analysis.analyzer_count",
+                                                   static_cast<std::int64_t>(report->executed_analyzers.size())},
+                                  telemetry::Field{"recode.analysis.diagnostic_count",
+                                                   static_cast<std::int64_t>(report->diagnostics.size())},
+                                  telemetry::Field{"recode.analysis.legacy_analyzer_count",
+                                                   static_cast<std::int64_t>(unique_legacy_analyzers.size())}});
         return AnalysisSummary{run, report->read_revision, state_.revision, report->executed_analyzers,
                                report->diagnostics};
     }

@@ -21,6 +21,8 @@ public:
         try {
             return std::shared_ptr<SleighService>(new SleighService(std::move(path), std::move(pool)));
         } catch (const std::exception& error) {
+            telemetry::log(telemetry::Severity::error, "sleigh", "Sleigh specification could not be initialized",
+                           std::array{telemetry::Field{"recode.error.code", std::string{"resource_unavailable"}}});
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::resource_unavailable, error.what(),
                                   "Verify that the compiled SLA resource exists and matches the language."));
@@ -72,6 +74,11 @@ public:
                     auto decoded = decode(item);
                     if (!decoded) {
                         batch_span.fail("Sleigh instruction decoding failed");
+                        telemetry::log(
+                            telemetry::Severity::error, "sleigh", "Sleigh batch decode failed",
+                            std::array{
+                                telemetry::Field{"recode.sleigh.address", std::to_string(item.address.offset)},
+                                telemetry::Field{"recode.error.code", std::string{"instruction_decode_failed"}}});
                         return core::Result<core::contracts::DecodeBatchResult>{std::unexpected(decoded.error())};
                     }
                     result.instructions.push_back(std::move(*decoded));

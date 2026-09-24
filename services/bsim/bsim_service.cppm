@@ -23,10 +23,11 @@ public:
 #endif
         }
         VectorFactory factory;
+        const auto resource = select_resource();
         try {
-            const auto configuration = load_weight_configuration(select_resource());
+            const auto configuration = load_weight_configuration(resource);
             factory.set(configuration.weights, configuration.lookup, configuration.settings);
-            selected_resource_ = select_resource().filename().string();
+            selected_resource_ = resource.filename().string();
             loaded_resource_ = true;
         } catch (const std::exception& error) {
             // The fallback is deterministic and keeps synthetic unit tests usable;
@@ -38,6 +39,12 @@ public:
             weights.set_significance_parameters(13.0, 0.2, 20.0, 0.2, 20.0, 1.0, 0.0);
             IDFLookup lookup;
             factory.set(weights, lookup, options_.settings);
+            recode::runtime::telemetry::log(
+                recode::runtime::telemetry::Severity::warning, "bsim",
+                "BSim resource unavailable; deterministic fallback weights are active",
+                std::array{
+                    recode::runtime::telemetry::Field{"recode.bsim.resource", resource.filename().string()},
+                    recode::runtime::telemetry::Field{"recode.result.reason", std::string{"resource_fallback"}}});
         }
         vector_factory_ = std::move(factory);
         span.attribute("recode.bsim.resource_loaded", loaded_resource_);

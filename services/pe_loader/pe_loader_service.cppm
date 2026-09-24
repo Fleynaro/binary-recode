@@ -90,6 +90,16 @@ public:
         span.attribute("recode.pe.export_count", static_cast<std::int64_t>(result->exported_symbols.size()));
         span.attribute("recode.pe.relocation_count", static_cast<std::int64_t>(result->relocations.size()));
         span.result("ok");
+        if (result->status == core::contracts::PeParseStatus::partial) {
+            telemetry::log(telemetry::Severity::warning, "pe_loader", "PE image was loaded with partial metadata",
+                           std::array{telemetry::Field{"recode.program.id", result->artifact.id.value()},
+                                      telemetry::Field{"recode.pe.region_count",
+                                                       static_cast<std::int64_t>(result->memory_regions.size())},
+                                      telemetry::Field{"recode.pe.import_count",
+                                                       static_cast<std::int64_t>(result->details.imports.size())},
+                                      telemetry::Field{"recode.pe.export_count",
+                                                       static_cast<std::int64_t>(result->exported_symbols.size())}});
+        }
         return result;
     }
 
@@ -123,6 +133,8 @@ private:
         auto image = pe::PeLoader::load_file(path, parser_options);
         if (!image) {
             span.fail("PE parser rejected the input image");
+            telemetry::log(telemetry::Severity::error, "pe_loader", "PE parser rejected the input image",
+                           std::array{telemetry::Field{"recode.error.code", std::string{"parse_failure"}}});
             return std::unexpected(core::Error::make(core::DiagnosticCode::parse_failure, image.error().message,
                                                      "Verify the executable path and PE format."));
         }
