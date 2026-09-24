@@ -99,6 +99,14 @@ The project uses environment variables. Keep this table up to date.
 - Run `NEW\format.bat [module]` to format the selected module in place. Agents must run only `NEW\tidy.bat [module] --check` for read-only clang-tidy validation and must not run the fix mode; applying clang-tidy fixes is reserved for the user. Before finalizing C++ changes, format the affected module and run its tidy check, then inspect the diff for unintended formatting or fixes.
 - When a function must be decompiled from supplied hex bytes, especially while developing or testing a new decompiler feature, use the standalone decompiler CLI rather than coupling the check to test fixtures or GoogleTest. Follow the argument grammar and reproducible examples in [`features/decompiler/cli/README.md`](features/decompiler/cli/README.md), and include the relevant `.sla`, address/range, hex bytes, and provider metadata in the command.
 
+## Feature Telemetry
+
+- Structured OpenTelemetry logs and spans are mandatory deliverables for every feature that introduces or changes runtime behavior. Add them as part of feature development; do not defer instrumentation as follow-up work.
+- Instrument meaningful operation, service, RPC, and worker boundaries with spans, and emit structured logs for important lifecycle transitions, outcomes, and failures. Correlate logs and spans with the operation ID and propagate the active context across RPC calls and queued or asynchronous work.
+- Record useful bounded attributes, result categories, and sanitized errors. Never include secrets, raw binary contents, or full request/response payloads; do not turn high-cardinality values into indexed labels.
+- Instrument aggregate and stage boundaries rather than hot per-item loops. Pure helpers do not need artificial spans or logs when their caller already instruments the meaningful operation.
+- Use the existing API in [`runtime/telemetry.cppm`](runtime/telemetry.cppm) and follow [`OBSERVABILITY.md`](OBSERVABILITY.md). Include focused telemetry/context-propagation coverage when the feature changes those contracts or boundaries.
+
 ## Code Quality
 
 - Write modern, clear, well-structured code with sound architecture.
