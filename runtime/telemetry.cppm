@@ -171,6 +171,9 @@ void shutdown() noexcept;
 void log(Severity severity, std::string_view component, std::string_view message,
          std::span<const Field> fields = {}) noexcept;
 
+/// Reports whether a component will emit the requested severity without creating a log record.
+[[nodiscard]] bool enabled(Severity severity, std::string_view component) noexcept;
+
 } // namespace recode::runtime::telemetry
 
 namespace recode::runtime::telemetry {
@@ -653,7 +656,7 @@ core::OperationId current_operation_id() {
 void log(Severity severity, std::string_view component, std::string_view message,
          std::span<const Field> fields) noexcept {
     auto& current = state();
-    if (!current.logger || static_cast<std::uint8_t>(severity) < static_cast<std::uint8_t>(minimum_severity(component)))
+    if (!enabled(severity, component))
         return;
     try {
         auto record = current.logger->CreateLogRecord();
@@ -679,6 +682,17 @@ void log(Severity severity, std::string_view component, std::string_view message
         current.logger->EmitLogRecord(std::move(record));
     } catch (...) {
         std::cerr << "ReCode structured log export failed.\n";
+    }
+}
+
+/// Applies the configured component/global filter without allocating an OTel record.
+bool enabled(Severity severity, std::string_view component) noexcept {
+    try {
+        const auto& current = state();
+        return current.logger &&
+               static_cast<std::uint8_t>(severity) >= static_cast<std::uint8_t>(minimum_severity(component));
+    } catch (...) {
+        return false;
     }
 }
 
