@@ -186,3 +186,55 @@ No findings.
 - [x] No critical, high, or medium findings were identified in this pagination diff; no remediation IDs are pending.
 
 ---
+
+## Additional Review: Function Header Parameter Interaction (2026-09-24)
+
+### Review Record
+
+- [x] Scope confirmed: reviewed the uncommitted header-parameter source-map change and regression test against backend baseline `14fb19e`.
+- [x] Sources inspected: [`backend_service.cppm`](backend_service.cppm), including function-header map construction and parameter signature token mapping.
+- [x] Tests inspected: [`backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm), including header symbol resolution, rename, type assignment, generated-header assertions, and fixture restoration.
+- [x] Validation status: final `build.bat rpc` run passed the complete RPC test target; formatting and whitespace checks passed. clang-tidy skipped MSVC module consumers.
+- Reviewer: Kilo. Assumptions: header parameter identity follows the existing stable `<function-id>.parameter.<ordinal>` contract, and the function signature is the source of truth for generated parameter names/types.
+- [x] Uninspected areas recorded: frontend command implementations were not modified; actual VS Code editor/menu execution was not tested because real e2e was excluded by the task.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] Header parameter entries use the same stable parameter IDs the rename and type mutation RPCs already consume.
+- [x] The entry carries current parameter name/type and function owner metadata, enabling the existing frontend's renameable/type-changeable context checks.
+- [x] The regression verifies initial resolution, rename persistence after regeneration, type-change persistence, and restoration of the shared fixture state.
+- [x] No unrelated backend source files were changed by formatting.
+
+### Unresolved Questions
+
+- [x] None requiring user confirmation for this source-map and mutation contract.
+
+### Validation And Residual Risks
+
+- [x] `cmd /c "build.bat rpc"`: final RPC CTest target passed (25 GoogleTest cases; 369.40 seconds). The preceding full-suite run failed one downstream test because the first version of this test left a shared fixture parameter renamed; the test now restores both name and type.
+- [x] Focused `recode_runtime_rpc_tests.exe --gtest_filter=BackendServiceIntegrationTest.GeneratedFunctionHeadersImportUsedPrimitiveAliases`: 1/1 passed in 59.16 seconds before the fixture-restoration addition; the final full run exercised the restored test.
+- [x] `cmd /c "format.bat rpc"` completed successfully; `git diff --check` passed.
+- [x] `cmd /c "tidy.bat rpc --check"` returned success but analyzed 0 files and skipped 13 MSVC module consumers because clang-tidy cannot consume the generated `.ifc` inputs.
+- [x] Actual F2 dispatch, native context-menu visibility, and the VS Code picker UI remain unverified because the user explicitly excluded real e2e tests; their existing frontend routes consume the now-resolvable parameter entity type.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium findings were identified in this diff; no remediation IDs are pending.
