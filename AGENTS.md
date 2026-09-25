@@ -57,6 +57,8 @@ The project uses environment variables. Keep this table up to date.
 | `GRAFANA_API_URL` | Container-local Grafana API base URL used only by the read-only MCP-token bootstrap; defaults to `http://grafana:3000`. |
 | `GRAFANA_TOKEN_FILE` | Container-local path for the ignored read-only MCP token file; defaults to `/secrets/grafana-mcp-token`. |
 | `RECODE_BACKEND_EXECUTABLE` | Optional integration-test override for the native backend executable; defaults to the sibling checkout build output. |
+| `RECODE_AUTOMATION_BRIDGE_PORT` | Optional loopback port for the authenticated VS Code workbench MCP bridge; defaults to `47777`. |
+| `RECODE_AUTOMATION_WORKSPACE` | Internal path passed from the automation launcher to WDIO for ready-mode workspaces; onboarding mode leaves it unset. |
 
 - Never hard-code environment-variable values in source code.
 - When adding a new environment variable, add it to the table above and document its purpose.

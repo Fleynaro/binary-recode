@@ -13,6 +13,26 @@
       "url": "http://localhost:3000/mcp",
       "enabled": false
     },
+    "wdio": {
+      "type": "local",
+      "command": [
+        "node",
+        "scripts/vscode_automation_mcp.mjs",
+        "wdio"
+      ],
+      "enabled": true,
+      "timeout": 30000
+    },
+    "vscode-workbench": {
+      "type": "local",
+      "command": [
+        "node",
+        "scripts/vscode_automation_mcp.mjs",
+        "workbench"
+      ],
+      "enabled": true,
+      "timeout": 30000
+    },
     "grafana": {
       "type": "local",
       "command": [
@@ -22,6 +42,10 @@
       "enabled": true,
       "timeout": 60000
     }
+  },
+  "permission": {
+    "wdio_start_session": "deny",
+    "wdio_launch_chrome": "deny"
   },
   "indexing": {
     "provider": "ollama",
