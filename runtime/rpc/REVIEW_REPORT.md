@@ -186,3 +186,60 @@ No findings.
 - [x] No critical, high, or medium findings were identified in this pagination diff; no remediation IDs are pending.
 
 ---
+
+## Additional Review: CALL Source Mapping (2026-09-25)
+
+### Review Record
+
+- [x] Scope confirmed: reviewed the uncommitted source-body mapping change and `GeneratedCallInstructionMapsToCallExpression` test against base commit `14fb19e6733d65e425d8c0e22df2ad85a5ba545d` on `re/call-selection-sync`.
+- [x] Source inspected: [`backend_service.cppm`](backend_service.cppm#L1943-L2000), especially the include prefix and markup token fallback.
+- [x] Test inspected: [`source_text_for_range`](tests/backend_service_integration_tests.cppm#L54-L76) and [`GeneratedCallInstructionMapsToCallExpression`](tests/backend_service_integration_tests.cppm#L722-L765).
+- [x] Assumption: markup tokens describe the decompiled C body; generated include paths are not valid source locations for instruction provenance.
+- [x] Areas not inspected: the user's exact binary is unavailable in the checked-in fixture; real E2E testing was excluded at the user's request.
+- Reviewer: Kilo.
+- Review date: 2026-09-25.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] `source_body_offset` is computed from the completed include prefix before that prefix is prepended to `artifact.source`.
+- [x] Both the forward and fallback markup lookups begin at or after the C body, so a callee name in a generated header path cannot capture a call-site address.
+- [x] The test checks the mapped text contains `FUN_140001180(` and excludes `#include`, rather than relying on generated line numbers.
+- [x] The source/test helper validates that its half-open range remains within the generated C text.
+- [x] No frontend source, environment variable, secret, or unrelated file changed in the paired frontend worktree.
+
+### Unresolved Questions
+
+- [x] None requiring a user decision. The existing PE fixture validates the mapping contract but does not reproduce the exact user's binary failure before the fix.
+
+### Validation And Residual Risks
+
+- [x] `format.bat rpc`: passed; 13 files scanned and only the intended source/test files changed.
+- [x] `build.bat rpc --no-test`: passed after the fix.
+- [x] `build.bat rpc`: passed; CTest reported 1/1 in 382.39 seconds, 382.87 seconds total.
+- [x] The focused GoogleTest passed before the fix in 44.719 seconds and was included in the post-fix RPC test target.
+- [x] `tidy.bat rpc --check`: exited successfully but processed zero files and skipped 13 MSVC module consumers due the `.ifc` limitation; compilation and runtime tests passed.
+- [x] `git diff --check`: passed. Real E2E tests were not run.
+- [x] Residual limitation: the exact user binary was unavailable, and the fixture test passes before the fix as well as after it; the fix is supported by the source-level finding that fallback previously searched in the include prefix.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium findings remain to remediate.
+- [x] No implementation beyond the approved source-mapping task was started.

@@ -54,6 +54,26 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
     throw std::runtime_error("listing page contains no instruction row");
 }
 
+/// Extracts one backend-provided half-open source range from generated text.
+[[nodiscard]] std::string source_text_for_range(std::string_view source, const JsonValue& range) {
+    std::vector<std::size_t> line_starts{0};
+    for (std::size_t offset = 0; offset < source.size(); ++offset)
+        if (source[offset] == '\n')
+            line_starts.push_back(offset + 1U);
+    const auto offset_for = [&](std::string_view line_key, std::string_view character_key) {
+        const auto line = static_cast<std::size_t>(range.at(line_key).integer());
+        const auto character = static_cast<std::size_t>(range.at(character_key).integer());
+        if (line >= line_starts.size() || line_starts[line] + character > source.size())
+            throw std::runtime_error("source-map range is outside generated source text");
+        return line_starts[line] + character;
+    };
+    const auto start = offset_for("startLine", "startCharacter");
+    const auto end = offset_for("endLine", "endCharacter");
+    if (end < start)
+        throw std::runtime_error("source-map range ends before it starts");
+    return std::string(source.substr(start, end - start));
+}
+
 /// Makes a generated source tree writable before temporary test-project cleanup.
 void make_tree_writable(const std::filesystem::path& root) {
     std::error_code error;
@@ -698,6 +718,50 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
                                                                     {"character", std::int64_t{0}}}));
         },
         -32602, "non-negative");
+}
+
+/// Verifies that a direct CALL instruction maps to its rendered call expression, not the caller declaration.
+TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpression) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x1400011B0");
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end());
+
+    std::ifstream generated_file(source_file->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(generated_file) << "Unable to read generated caller source";
+    const std::string source((std::istreambuf_iterator<char>(generated_file)), std::istreambuf_iterator<char>());
+    const auto source_map = service().handle("source/map", object({{"documentPath", source_file->at("absolutePath")}}));
+    const auto snapshot = service().handle("workspace/load", object({}));
+    const auto& functions = snapshot.at("functions").array();
+    const auto function = std::ranges::find_if(
+        functions, [&](const auto& candidate) { return candidate.at("id").string() == function_id; });
+    ASSERT_NE(function, functions.end());
+    const auto instructions = service().handle("instructions/get", object({{"imageId", image_id()},
+                                                                           {"startAddress", function->at("entry")},
+                                                                           {"endAddress", function->at("end")},
+                                                                           {"maxInstructions", std::int64_t{512}}}));
+
+    const auto call_instruction = std::ranges::find_if(instructions.at("instructions").array(), [](const auto& entry) {
+        return entry.at("mnemonic").string() == "CALL" &&
+               entry.at("operands").string().find("0x140001180") != std::string::npos;
+    });
+    ASSERT_NE(call_instruction, instructions.at("instructions").array().end())
+        << "fixture caller no longer contains the expected direct CALL";
+    const auto instruction_mapping =
+        std::ranges::find_if(source_map.at("instructionMappings").array(), [&](const auto& mapping) {
+            return std::ranges::any_of(mapping.at("addresses").array(), [&](const auto& address) {
+                return address.string() == call_instruction->at("address").string();
+            });
+        });
+    ASSERT_NE(instruction_mapping, source_map.at("instructionMappings").array().end())
+        << "direct CALL instruction has no generated source range";
+
+    const auto mapped_source = source_text_for_range(source, instruction_mapping->at("range"));
+    EXPECT_NE(mapped_source.find("FUN_140001180("), std::string::npos) << mapped_source;
+    EXPECT_EQ(mapped_source.find("#include"), std::string::npos) << mapped_source;
 }
 
 /// Verifies that cursor resolution distinguishes a field token from the same text inside its type name.

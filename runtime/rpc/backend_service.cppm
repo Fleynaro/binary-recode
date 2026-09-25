@@ -1953,6 +1953,8 @@ private:
                 includes += "#include \"" + include_path + "\"\n";
         }
         includes.push_back('\n');
+        // Markup belongs to the C body; header paths can repeat callee identifiers.
+        const auto source_body_offset = includes.size();
         artifact.source = includes + artifact.source;
 
         std::vector<std::size_t> line_starts{0};
@@ -1971,7 +1973,7 @@ private:
         };
         std::map<std::string, std::pair<std::size_t, std::size_t>> token_ranges;
         std::map<std::uint64_t, std::pair<std::size_t, std::size_t>> node_ranges;
-        std::size_t search_cursor = 0;
+        std::size_t search_cursor = source_body_offset;
         for (const auto& node : result->markup_nodes) {
             if (node.content.empty() || node.originating_addresses.empty())
                 continue;
@@ -1985,7 +1987,7 @@ private:
                     replace_identifier(std::move(effective_content), rename->second.first, rename->second.second);
             auto start = artifact.source.find(effective_content, search_cursor);
             if (start == std::string::npos)
-                start = artifact.source.find(effective_content);
+                start = artifact.source.find(effective_content, source_body_offset);
             if (start == std::string::npos)
                 continue;
             const auto end = start + effective_content.size();
