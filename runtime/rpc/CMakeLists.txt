@@ -2,6 +2,7 @@ set(RECODE_RUNTIME_RPC_MODULES
     json.cppm
     transport.cppm
     server.cppm
+    http_server.cppm
     backend_service.cppm
 )
 
@@ -17,6 +18,9 @@ target_sources(recode_runtime_rpc PUBLIC
 )
 add_library(ReCode::RuntimeRpc ALIAS recode_runtime_rpc)
 target_link_libraries(recode_runtime_rpc PUBLIC ReCode::RuntimeProject)
+if(WIN32)
+    target_link_libraries(recode_runtime_rpc PUBLIC ws2_32)
+endif()
 target_compile_features(recode_runtime_rpc PUBLIC cxx_std_23)
 target_compile_definitions(recode_runtime_rpc PUBLIC
     RECODE_BACKEND_BUILD_TIMESTAMP="${RECODE_BACKEND_BUILD_TIMESTAMP}"

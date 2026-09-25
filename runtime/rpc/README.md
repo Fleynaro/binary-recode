@@ -2,7 +2,8 @@
 
 This module is the process boundary between the real C++ runtime and the VS
 Code extension. It owns JSON-RPC 2.0 envelopes, UTF-8 JSON values,
-`Content-Length` framing, request dispatch, and serialized response writes.
+`Content-Length` framing, request dispatch, serialized response writes, and the
+agent-facing authenticated HTTP listener.
 
 The adapter deliberately does not own PE analysis or project state. Those
 responsibilities remain in [`../project/`](../project/),
@@ -17,12 +18,33 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   by the process adapter.
 - [`transport.cppm`](transport.cppm) implements binary stdin/stdout framing and
   protocol-safe stderr diagnostics, with sanitized structured OTel transport logs.
-- [`server.cppm`](server.cppm) validates envelopes, dispatches requests in wire
-  order, and writes responses without interleaving frames. This preserves
-  project/analysis mutations before dependent queries.
+- [`server.cppm`](server.cppm) validates envelopes, dispatches requests through
+  one shared processor for stdio and HTTP, and writes stdio frames without
+  interleaving.
+- [`http_server.cppm`](http_server.cppm) serves authenticated `POST /rpc` and
+  `GET /health`, chooses an ephemeral port by default, and atomically publishes
+  and removes one per-instance discovery record. The listener binds to
+  `127.0.0.1` by default, enforces bounded request sizes, and stores its random
+  bearer credential only in the per-user manifest.
+- [`API.md`](API.md) documents all runtime methods, parameter DTOs, result
+  contracts, transport/discovery behavior, telemetry metadata, and errors.
+- [`rpc-agent.bat`](rpc-agent.bat) with [`rpc-agent.ps1`](rpc-agent.ps1) is the
+  supported Windows agent entry point for discovery, authenticated requests,
+  and printing the API reference. It probes health so stale crash manifests are
+  not mistaken for running instances.
+- The mock executable does not link the native runtime module. In mock mode the
+  VS Code Extension Host exposes the same discovery/HTTP contract through
+  [`rpcAgentServer.ts`](../../../re-vscode/extension/src/rpcAgentServer.ts) and
+  forwards methods over its existing JSON-RPC `MessageConnection`; lifecycle
+  wiring and worktree selection are in
+  [`backendClient.ts`](../../../re-vscode/extension/src/backendClient.ts).
+- [`AGENTS.md`](AGENTS.md) defines the required API-document update workflow
+  when runtime methods or their behavior change.
 - The dispatcher extracts W3C `traceparent`/`tracestate` and the independent
   logical operation ID from the reserved object-valued `params.__recode` member;
-  it never adds this metadata to persisted project events.
+  it never adds this metadata to persisted project events. Every response
+  includes a `recode` extension with `trace_id` and `operation_id`, including
+  JSON-RPC failures, without wrapping the typed method result.
 - [`backend_service.cppm`](backend_service.cppm) materializes readonly function
    sources under `recode/functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` and the matching
    `.h`, where `<ENTRY>` is the uppercase hexadecimal entry offset without the
@@ -53,7 +75,10 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - `type/update` accepts `relativePath` without `fileId` to reuse a matching
   generated header or create a custom one. Rebinding preserves type ownership and
   removes the prior header when the moved type was its last member.
-- The `recode_backend` executable is composed in the parent runtime CMake file.
+- The `recode-backend` executable starts both transports: stdin/stdout remains
+  the extension's framed RPC channel, and HTTP remains available to local agents
+  for the process lifetime. On orderly process shutdown the listener removes
+  its own discovery record before telemetry exporters shut down.
 
 ## Validation
 
@@ -67,3 +92,10 @@ The executable must keep stdout exclusively framed JSON-RPC and write diagnostic
 to stderr. The real-backend suite requires the checked-in PE fixture and writes
 the fixture to a stable build-local `runtime/rpc/tests/fixtures/` path during
 post-build setup, then writes only to temporary project directories.
+
+Use `build.bat rpc` for the focused RPC tests. For manual agent access, run
+`runtime\rpc\rpc-agent.bat discover`, choose a live instance by worktree, then
+run `runtime\rpc\rpc-agent.bat call <instanceId> <method> [params-json]`.
+Run `runtime\rpc\rpc-agent.bat api` to print [`API.md`](API.md). The extension
+sets `RECODE_RPC_WORKSPACE` from the selected native backend executable so
+instances from paired worktrees are distinguishable.

@@ -1,0 +1,180 @@
+# Runtime JSON-RPC API
+
+This document is the agent-facing API reference for runtime methods exposed by real and mock backends. The complete field-level TypeScript DTO definitions live in [`contracts/src/index.ts`](../../../re-vscode/contracts/src/index.ts), especially `RpcMethods`, `RpcParams`, and `RpcResult`. Keep this document synchronized with that contract and the production dispatcher in [`backend_service.cppm`](backend_service.cppm); the maintenance rules are in [`AGENTS.md`](AGENTS.md).
+
+## Connect From an Agent
+
+Use [`rpc-agent.bat`](rpc-agent.bat) from the backend checkout. Do not guess a port or call a different VS Code instance by process name.
+
+```bat
+runtime\rpc\rpc-agent.bat discover
+runtime\rpc\rpc-agent.bat call <instance-id> project/status "{}"
+```
+
+The exact call syntax uses the method as one argument, including its slash:
+
+```bat
+runtime\rpc\rpc-agent.bat call <instance-id> project/status "{}"
+runtime\rpc\rpc-agent.bat call <instance-id> analysis/catalog "{}"
+runtime\rpc\rpc-agent.bat call-file <instance-id> type/create C:\Temp\agent-record.json
+runtime\rpc\rpc-agent.bat encode-file C:\Temp\agent-record.json
+runtime\rpc\rpc-agent.bat call-base64 <instance-id> type/create <params-json-base64>
+runtime\rpc\rpc-agent.bat api
+```
+
+`discover` lists every published backend with a stable `instanceId`, health, endpoint, PID, and backend worktree path. Choose the intended worktree's live instance and pass its complete ID to `call`. Multiple real and mock extension hosts are supported. The real C++ backend owns its HTTP listener; in mock mode the Extension Host provides an adapter which forwards requests over the existing JSON-RPC connection. A normal shutdown removes the owning process's manifest. If a process crashed or was force-terminated, discovery checks its recorded PID/process name and removes only the dead process's stale manifest; a still-running but temporarily unresponsive backend stays listed as `unresponsive`. `api` and `methods` print this file's path and contents without contacting a backend.
+
+The client requires PowerShell 5.1 or newer. Omit `params-json` for `{}`. Windows `cmd.exe` can strip quotes inside a JSON argument, so use `call-file` for a UTF-8 JSON file or `call-base64` for encoded JSON when parameters contain property-name/value quotes. `encode-file` converts a JSON file to the base64 form. For example, PowerShell can construct a typed request without nested command-line quoting:
+
+```powershell
+$params = @{ name = 'AgentRecord'; kind = 'struct'; size = 8; alignment = 4; relativePath = 'types/agent-record.h' } | ConvertTo-Json -Compress
+$encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($params))
+runtime\rpc\rpc-agent.bat call-base64 <instance-id> type/create $encoded
+```
+
+Calls use the runtime API directly, including mutations, so select the intended instance and project before making changes.
+
+## HTTP and Discovery Contract
+
+- `POST /rpc` accepts one UTF-8 JSON-RPC 2.0 request object and returns one JSON-RPC response object. HTTP status is `200` for a parsed JSON-RPC request, including JSON-RPC errors. Notifications without an `id` return `204 No Content`.
+- `GET /health` returns the listener state and instance ID. It is used only to distinguish a live discovery record from a stale one.
+- RPC calls require `Authorization: Bearer <authToken>`. The random token is stored in the owning discovery manifest, is not printed by `discover`, and must not be copied into logs or shared externally.
+- The server binds `127.0.0.1` and an OS-assigned ephemeral port by default. Host/port may be configured with environment variables below. Binding to a non-loopback interface increases exposure; keep the discovery directory private and do so only on a trusted network.
+- The backend or mock Extension Host publishes one atomically written JSON manifest per instance under `%LOCALAPPDATA%\ReCode\runtime-rpc` on Windows. On other platforms the default is `$XDG_STATE_HOME/recode/runtime-rpc`, then `$HOME/.local/state/recode/runtime-rpc`. `RECODE_RPC_DISCOVERY_DIR` overrides the location. A manifest contains protocol version, instance ID, PID, process name, host, port, worktree, start time, and the bearer token. A process removes only its own manifest during orderly shutdown; after a crash, the client checks `/health` and whether the recorded PID/process name still identifies its owner, pruning only dead-process records.
+- The frontend passes the backend checkout root as `RECODE_RPC_WORKSPACE`; when absent, the server records its current working directory. This distinguishes paired checkouts and Git worktrees even when multiple VS Code windows are open.
+- `runtime/rpc/rpc-agent.bat` reads the same discovery directory. If `RECODE_RPC_DISCOVERY_DIR` is customized, set it for both the backend and the agent shell.
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `RECODE_RPC_HTTP_HOST` | `127.0.0.1` | Address/interface for the HTTP listener. Hostnames and IPv4/IPv6 addresses accepted by the OS resolver are supported. |
+| `RECODE_RPC_HTTP_PORT` | `0` (ephemeral) | TCP port in `0..65535`; `0` asks the OS to select a free port. |
+| `RECODE_RPC_DISCOVERY_DIR` | Per-user path above | Directory used for per-instance discovery manifests. |
+| `RECODE_RPC_WORKSPACE` | Worktree derived from the selected backend executable | Worktree/check-out path displayed by discovery. The extension sets it for both real and mock backends. |
+
+For a mock backend, the adapter runs in the VS Code Extension Host and forwards every method through the existing stdio `MessageConnection`; it does not add mock-only RPC methods. The adapter instruments each forwarded call through extension telemetry and returns the span's actual `trace_id` with the caller's `operation_id`. The standalone mock executable does not run the native C++ telemetry provider, so mock calls are traceable through extension-host spans. The real C++ listener returns the native server span ID.
+
+## Request and Response Shape
+
+Request parameters use the same DTOs as the VS Code JSON-RPC stream. The reserved object `params.__recode` carries tracing metadata and is ignored by method-specific service logic:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "a-request-id",
+  "method": "project/status",
+  "params": {
+    "__recode": {
+      "operation_id": "op_example",
+      "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+      "tracestate": "vendor=value"
+    }
+  }
+}
+```
+
+The optional `tracestate` is omitted when empty. The agent client generates an operation ID and W3C trace context on every call. The response keeps the typed method payload in `result` and adds a bounded `recode` envelope extension:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "a-request-id",
+  "result": { "state": "closed", "analysisStatus": "not-analyzed" },
+  "recode": { "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "operation_id": "op_example" }
+}
+```
+
+Responses for valid dispatched requests have the same `recode` extension on success and method failure, so `trace_id` and `operation_id` remain available when a method fails. Parse and invalid-envelope errors that cannot establish a valid operation context may not include this extension. The API client prints both IDs before the full response; use `trace_id` to find the backend trace and `operation_id` to correlate structured logs and related spans. Errors use standard codes `-32700` (parse), `-32600` (invalid request), `-32601` (unknown method), `-32602` (invalid parameters), and `-32001` (backend failure). Domain errors may use other documented codes and optional `error.data`.
+
+Successful writes to source entities or data types also publish the existing `source/changed` notification on the frontend's stdio connection. The HTTP response itself remains the request/response contract; HTTP clients do not receive an asynchronous notification stream.
+
+## Method Reference
+
+Every method below is a JSON-RPC method name (not a REST route). Empty parameter objects are written as `{}`. Required/optional markers and field details are defined by the linked contract types. Unless stated otherwise, results are the named DTO from `contracts/src/index.ts`.
+
+### Workspace and Project
+
+| Method | Parameters | Result and behavior |
+|---|---|---|
+| `workspace/load` | `{}` | `WorkspaceSnapshot`: image identity/range/architecture, function summaries, backend version/build timestamp, and optional project/generated-source state. |
+| `workspace/initialize` | `WorkspaceInitializeRequest`: required `rootPath`; optional `project: ProjectDescriptor`. | `GeneratedSourceTree`: generated `recode` root, source version, and source files. Initializes or reconnects the workspace view. |
+| `project/status` | `{}` | `ProjectStatus`: `state` (`closed`/`open`), `analysisStatus` (`not-analyzed`/`ready`), and optional project descriptor. |
+| `project/create` | `{ project: ProjectDescriptor }`; descriptor fields: `id`, `name`, `rootPath`, `binaryPath`, `architecture`, `compiler`, optional `analysisComplete`. | `ProjectStatus`. Opens/loads the described binary project. |
+| `project/close` | `{}` | `ProjectStatus`. Closes the active project and clears its process-local generated-source and listing state. |
+
+### Analysis and Functions
+
+| Method | Parameters | Result and behavior |
+|---|---|---|
+| `analysis/catalog` | `{}` | `AnalyzerDefinition[]`, including settings/defaults exposed by each analyzer. |
+| `analysis/start` | `AnalysisStartRequest`: `analyzerIds: string[]`, `settings: Record<string, Record<string, boolean \| number \| string>>`. | `AnalysisResult`: analysis ID, completed status, ordered analyzer lifecycle/progress events. |
+| `function/get` | `{ functionId }` | `FunctionMetadata`: summary plus signature, namespace, parameter, and local metadata. |
+| `function/resolveAddress` | `{ imageId, address }` | `FunctionSummary` or `null` when no function owns the address. Address strings accept the contract's canonical address form. |
+| `function/dependencies` | `{ functionId }` | `FunctionId[]` for direct function dependencies. |
+| `cfg/get` | `{ functionId }` | `ControlFlowGraph`: entry block, basic blocks, typed edges, and version. |
+| `highPcode/get` | `{ functionId }` | `HighPcodeGraph`: operations, SSA values/uses, instruction mapping, rendered text, and version. |
+| `instructions/get` | `InstructionRangeRequest`: `imageId`, `startAddress`, `endAddress`, optional `maxInstructions`. | `InstructionRangeResponse`: instructions, range boundary flags, and version. |
+| `decompiler/get` | `{ functionId }` | `DecompilerDocument`: C source text and source version. |
+| `instruction/delete` | `DeleteInstructionRequest`: `imageId`, `functionId`, `address`. | `DeleteInstructionResponse`: deleted address, updated function metadata, instruction version, and CFG. |
+
+### Listing, Bookmarks, and Settings
+
+| Method | Parameters | Result and behavior |
+|---|---|---|
+| `listing/info` | `{ imageId }` | `ListingInfoResponse`: listing identity/count/address bounds/version and current `ListingSettings`. |
+| `listing/range` | `ListingRangeRequest`: `imageId`, `startPosition`, `count`, optional `requestToken`. | `ListingRangeResponse`: page entries and listing version. |
+| `listing/resolvePosition` | `ListingPositionRequest`: `imageId`, `address`. | `ListingPositionResponse`: position, entry ID, and canonical address. |
+| `listing/edges` | `ListingEdgesRequest`: `imageId`, `startPosition`, `endPosition`. | `ListingEdgesResponse`: visible jump/call/return edges and listing version. |
+| `listing/bookmarks` | `{}` | `Bookmark[]`. |
+| `listing/bookmark/create` | `BookmarkCreateRequest`: `entryId`, `address`, `color` (`blue`, `green`, `yellow`, `red`, `purple`), `comment`. | The created `Bookmark`. |
+| `listing/bookmark/update` | `BookmarkUpdateRequest`: `bookmarkId`, `color`, `comment`. | The updated `Bookmark`. |
+| `listing/bookmark/delete` | `{ bookmarkId }` | `{ bookmarkId }` for the removed bookmark. |
+| `listing/breakpoints` | `{}` | `Breakpoint[]`. |
+| `listing/breakpoint/set` | `BreakpointRequest`: `entryId`, `address`, `enabled`. | `Breakpoint` or `null` when disabling/removing it. |
+| `listing/settings/get` | `{}` | `ListingSettings`: visibility flags, `maxPCodeLines`, and address/bytes/code column widths. |
+| `listing/settings/set` | Full `ListingSettings` object. | The accepted `ListingSettings`. |
+
+### Generated Source and Symbols
+
+| Method | Parameters | Result and behavior |
+|---|---|---|
+| `source/tree` | `{}` | `GeneratedSourceTree`: generated files and current source version. |
+| `source/map` | `SourceMapRequest`: `documentPath`. | `SourceMapDocument`: source entity ranges and instruction mappings for that generated document. |
+| `source/resolveSymbol` | `ResolveSymbolRequest`: `documentPath`, zero-based `line`, zero-based `character`. | `ResolveSymbolResponse` or `null`; includes entity identity, range, edit target, owner/type metadata where available. Use this to resolve a symbol before editing it. |
+| `source/renameSymbol` | `RenameSymbolRequest`: `symbolId`, `newName`. | `MutationResponse`: entity ID, changed/removed/invalidated files, new source version. |
+| `source/setSymbolType` | `SetSymbolTypeRequest`: `symbolId`, `typeId`; optional `ownerTypeId`, `targetKind` (`field`, `parameter`, `return-type`, `typedef`). | `MutationResponse`. Use `source/resolveSymbol` or source-map data to get the exact editable entity ID. |
+| `source/setEnumValue` | `SetEnumValueRequest`: `symbolId`, signed 64-bit enum `value` encoded as a decimal string. | `MutationResponse`. |
+| `source/setComment` | `SetSymbolCommentRequest`: `symbolId`, `comment`; optional `ownerTypeId`. | `MutationResponse`. An empty comment clears the comment. |
+| `source/refreshEntity` | `RefreshEntityRequest`: `entityId`. | `MutationResponse` after regenerating the selected entity's source. |
+| `symbol/references` | `SymbolReferencesRequest`: `symbolId`. | `SourceLocationReference[]`, each containing document path, range, entity type/ID, and name. |
+
+### Data Types and Type Files
+
+`DataTypeKindWire` is one of `primitive`, `pointer`, `array`, `struct`, `union`, `enum`, `typedef`, or `function-signature`. A `TypeDetail` includes identity/name/kind, path/category/size/alignment, fields and enum values, optional pointer/array target metadata or function signature, dependency references, optional generated `fileBinding`, and revision. A field contains ID/name/type ID, byte offset/length, optional bit layout/ordinal/comment. Enum values are decimal strings to preserve signed 64-bit values. Generated type files are backend-owned read-only headers.
+
+| Method | Parameters | Result and behavior |
+|---|---|---|
+| `types/get` | `{}` | `TypeSummary[]`: all type IDs, names, kinds, fields, derived-type links, and optional path/revision/size/count metadata. |
+| `type/get` | `TypeGetRequest`: `typeId`; optional `revision`. | Full `TypeDetail` at the requested/current revision. |
+| `type/create` | `TypeCreateRequest`: required `name`, `kind`; optional `typeId`, `path`, `category`, `size`, `alignment`, `signed`, `elementTypeId`, `elementCount`, `targetTypeId`, `fields`, `enumValues`, `functionSignature`, `declaration`, `comment`, archive/UID/priority metadata, and file binding fields `fileId`, `relativePath`, `headerName`. | `TypeMutationResponse`: source changes, entity ID, revision, optional resulting `type`, `fileBinding`, and `impact`. Pass `relativePath` to create/use a generated header when no existing `fileId` is supplied. |
+| `type/update` | `TypeUpdateRequest`: required `typeId`; optional `expectedRevision` and the editable type/file-binding fields from `TypeCreateRequest`. | `TypeMutationResponse`. `expectedRevision` enables optimistic concurrency; a path without `fileId` reuses a matching header or creates one. |
+| `type/delete` | `TypeDeleteRequest`: `typeId`; optional `expectedRevision`, `dependencyPolicy` (`reject` or `replace-with-undefined`). | `TypeMutationResponse`; dependent types/functions and generated file changes are reported. |
+| `type/file/list` | `TypeFileListRequest`: optional `fileId`. | `TypeFileBinding[]`; each binding includes file ID, relative/absolute path, header name, ordered type IDs, read-only flag, and optional revision. |
+| `type/file/create` | `TypeFileCreateRequest`: required `relativePath`; optional `fileId`, `absolutePath`, `headerName`, initial ordered `typeIds`. | `TypeMutationResponse` including the generated binding and impacted source files. |
+| `type/file/update` | `TypeFileUpdateRequest`: required `fileId`; optional `expectedRevision`, `relativePath`, `headerName`, ordered `typeIds`. | `TypeMutationResponse`. |
+| `type/file/delete` | `TypeFileDeleteRequest`: `fileId`; optional `expectedRevision`, `reassignFileId`, `dependencyPolicy` (`reject` or `reassign`). | `TypeMutationResponse`. Deletion can be rejected when bound types cannot be safely reassigned. |
+| `type/impact` | `TypeImpactRequest`: `typeId`; optional `expectedRevision` and proposed `change: TypeUpdateRequest`. | `TypeImpact`: affected type/function/file IDs, generated paths, and typed references without applying the proposed change. |
+
+### Global Search
+
+| Method | Parameters | Result and behavior |
+|---|---|---|
+| `search/global` | `SearchRequest`: `query`, `filter` (`all`, `functions`, `types`, `fields`, `strings`, `bookmarks`, `breakpoints`), `requestId`; optional category filter, page category, keyset `cursor: { lastModified, id }`, and `limit`. | `SearchResponse`: echoed request ID, result page, completion flag, total count, and category counts. Page size is bounded by the backend (maximum 30). Each result includes its ID/kind/name/detail and a source/listing navigation target. |
+| `search/delete` | `SearchDeleteRequest`: `id`, concrete `kind` (not `all`). | `{ deletedId }`; immutable/native entities may reject deletion. |
+
+## Notifications
+
+The backend publishes `source/changed` on stdio after a successful source/type mutation. Its payload is `SourceChange`: `changedFiles`, `removedFiles`, `invalidatedFiles`, and `sourceVersion`. HTTP clients receive the mutation's same file/version data in its method result; notifications are not streamed over HTTP.
+
+## Contract Source and Changes
+
+The `RpcMethods` map is the source of truth for method names, parameter DTOs, and result DTOs in [`contracts/src/index.ts`](../../../re-vscode/contracts/src/index.ts). The native method routing and parameter validation are implemented in [`backend_service.cppm`](backend_service.cppm), while JSON-RPC envelope/error/telemetry behavior is implemented in [`server.cppm`](server.cppm). Mock forwarding and its agent HTTP adapter are implemented in [`extension/src/backendClient.ts`](../../../re-vscode/extension/src/backendClient.ts) and [`extension/src/rpcAgentServer.ts`](../../../re-vscode/extension/src/rpcAgentServer.ts). All successful mutations must continue to return the documented source invalidation metadata. Mock-only implementation differences do not add runtime RPC methods.

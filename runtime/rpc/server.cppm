@@ -50,43 +50,29 @@ public:
                 break;
             try {
                 const auto request = JsonValue::parse(*body);
-                dispatch(request);
+                if (const auto response = process(request, "stdio"))
+                    transport_.write(*response);
             } catch (const RpcError& error) {
                 transport_.log(error.what());
-                write_error(nullptr, error);
+                transport_.write(error_response(nullptr, error));
             } catch (const std::exception& error) {
                 transport_.log(error.what());
-                write_error(nullptr, RpcError{-32700, error.what()});
+                transport_.write(error_response(nullptr, RpcError{-32700, error.what()}));
             }
         }
-        telemetry::shutdown();
         return 0;
     }
 
-    /// Publishes a protocol notification after the underlying model is stable.
-    void notify(std::string_view method, JsonValue params) {
-        transport_.write(object({
-            {"jsonrpc", "2.0"},
-            {"method", std::string(method)},
-            {"params", std::move(params)},
-        }));
-    }
-
-    /// Registers a hook invoked after a successful response frame is written.
-    void set_after_response(std::function<void(std::string_view, const JsonValue&)> hook) {
-        after_response_ = std::move(hook);
-    }
-
-private:
-    /// Validates and dispatches one parsed request envelope.
-    void dispatch(const JsonValue& request) {
+    /// Processes one parsed request and returns a response without writing to the stdio transport.
+    [[nodiscard]] std::optional<JsonValue> process(const JsonValue& request, std::string_view transport_name) {
         if (!request.is_object())
-            throw RpcError{-32600, "JSON-RPC request must be an object"};
+            return error_response(nullptr, RpcError{-32600, "JSON-RPC request must be an object"});
         const auto* version = request.find("jsonrpc");
         const auto* method = request.find("method");
         if (version == nullptr || !version->is_string() || version->string() != "2.0" || method == nullptr ||
             !method->is_string())
-            throw RpcError{-32600, "invalid JSON-RPC envelope"};
+            return error_response(nullptr, RpcError{-32600, "invalid JSON-RPC envelope"});
+
         const auto* id = request.find("id");
         const auto* params = request.find("params");
         const JsonValue empty_params{JsonValue::Object{}};
@@ -112,48 +98,72 @@ private:
         telemetry::Span span{"rpc.server", context.operation_id(), telemetry::SpanKind::server, "rpc", &context};
         span.attribute("rpc.system", "jsonrpc");
         span.attribute("rpc.method", method_name);
+        span.attribute("rpc.transport", transport_name);
+        const auto response_metadata = [&] {
+            return object({{"trace_id", span.trace_id()}, {"operation_id", context.operation_id().value()}});
+        };
+
         try {
             const auto result = handler_(method->string(), actual_params);
             span.result("ok");
             telemetry::log(telemetry::Severity::debug, "rpc", "JSON-RPC request completed",
                            std::array{telemetry::Field{"rpc.method", method_name},
                                       telemetry::Field{"recode.result", std::string{"ok"}}});
-            if (id != nullptr) {
-                transport_.write(object({{"jsonrpc", "2.0"}, {"id", *id}, {"result", result}}));
-                if (after_response_)
-                    after_response_(method->string(), result);
-            }
+            if (id == nullptr)
+                return std::nullopt;
+            if (after_response_)
+                after_response_(method->string(), result);
+            return object({{"jsonrpc", "2.0"}, {"id", *id}, {"result", result}, {"recode", response_metadata()}});
         } catch (const RpcError& error) {
             span.fail("JSON-RPC request failed");
             telemetry::log(telemetry::Severity::error, "rpc", "JSON-RPC request failed",
                            std::array{telemetry::Field{"rpc.method", method_name},
                                       telemetry::Field{"rpc.error.code", error.code()}});
-            if (id != nullptr)
-                write_error(id, error);
-            else
+            if (id == nullptr) {
                 transport_.log(error.what());
-        } catch (const std::exception& error) {
+                return std::nullopt;
+            }
+            return error_response(id, error, response_metadata());
+        } catch (const std::exception&) {
             span.fail("Backend request raised an exception");
             telemetry::log(telemetry::Severity::error, "rpc", "Backend request raised an exception",
                            std::array{telemetry::Field{"rpc.method", method_name},
                                       telemetry::Field{"recode.error.type", std::string{"exception"}}});
-            if (id != nullptr)
-                write_error(id, RpcError{-32001, "Backend request failed"});
-            else
+            if (id == nullptr) {
                 transport_.log("Backend notification handler failed");
+                return std::nullopt;
+            }
+            return error_response(id, RpcError{-32001, "Backend request failed"}, response_metadata());
         } catch (...) {
             span.fail("Backend request raised a non-standard exception");
             telemetry::log(telemetry::Severity::error, "rpc", "Backend request raised a non-standard exception",
                            std::array{telemetry::Field{"rpc.method", method_name}});
-            if (id != nullptr)
-                write_error(id, RpcError{-32001, "Backend request failed"});
-            else
+            if (id == nullptr) {
                 transport_.log("Backend notification handler failed");
+                return std::nullopt;
+            }
+            return error_response(id, RpcError{-32001, "Backend request failed"}, response_metadata());
         }
     }
 
-    /// Writes one protocol error while retaining the caller's request ID.
-    void write_error(const JsonValue* id, const RpcError& error) {
+    /// Publishes a protocol notification after the underlying model is stable.
+    void notify(std::string_view method, JsonValue params) {
+        transport_.write(object({
+            {"jsonrpc", "2.0"},
+            {"method", std::string(method)},
+            {"params", std::move(params)},
+        }));
+    }
+
+    /// Registers a hook invoked after a successful response frame is written.
+    void set_after_response(std::function<void(std::string_view, const JsonValue&)> hook) {
+        after_response_ = std::move(hook);
+    }
+
+private:
+    /// Builds one protocol error response while retaining the caller's request ID.
+    [[nodiscard]] static JsonValue error_response(const JsonValue* id, const RpcError& error,
+                                                  std::optional<JsonValue> metadata = std::nullopt) {
         JsonValue::Object error_object;
         error_object.emplace("code", error.code());
         error_object.emplace("message", std::string(error.what()));
@@ -163,7 +173,9 @@ private:
         response.emplace("jsonrpc", "2.0");
         response.emplace("id", id == nullptr ? JsonValue{} : *id);
         response.emplace("error", JsonValue{std::move(error_object)});
-        transport_.write(JsonValue{std::move(response)});
+        if (metadata)
+            response.emplace("recode", std::move(*metadata));
+        return JsonValue{std::move(response)};
     }
 
     Transport& transport_;

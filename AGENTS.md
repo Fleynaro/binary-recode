@@ -59,6 +59,10 @@ The project uses environment variables. Keep this table up to date.
 | `RECODE_BACKEND_EXECUTABLE` | Optional integration-test override for the native backend executable; defaults to the sibling checkout build output. |
 | `RECODE_AUTOMATION_BRIDGE_PORT` | Optional loopback port for the authenticated VS Code workbench MCP bridge; defaults to `47777`. |
 | `RECODE_AUTOMATION_WORKSPACE` | Internal path passed from the automation launcher to WDIO for ready-mode workspaces; onboarding mode leaves it unset. |
+| `RECODE_RPC_HTTP_HOST` | JSON-RPC HTTP bind host for the native backend or mock Extension Host adapter; defaults to loopback `127.0.0.1`. |
+| `RECODE_RPC_HTTP_PORT` | JSON-RPC HTTP bind port; unset or `0` selects an ephemeral port recorded in discovery. |
+| `RECODE_RPC_DISCOVERY_DIR` | Optional shared directory for real/mock RPC instance manifests; backend and agent client must use the same directory. |
+| `RECODE_RPC_WORKSPACE` | Worktree path written into the RPC discovery manifest; the VS Code extension derives it from the selected backend executable. |
 
 - Never hard-code environment-variable values in source code.
 - When adding a new environment variable, add it to the table above and document its purpose.
@@ -71,6 +75,14 @@ The project uses environment variables. Keep this table up to date.
 - Whenever the user asks to create a new worktree, including for parallel work, agents **must** use [`scripts/create_agent_worktree.bat`](scripts/create_agent_worktree.bat) and must not use Kilo Code's built-in worktree or other single-repository worktree mechanisms. This repository is developed together with a frontend repository, and the custom script creates the isolated backend/frontend pair required for multi-repository tasks.
 - Run [`scripts/create_agent_worktree.bat`](scripts/create_agent_worktree.bat) with an optional name; without a name it selects the next available `worker-N` directory under `../../worktrees`. After creation, use the resulting paths and workspace metadata from the script rather than creating or reconstructing the worktree through Kilo Code.
 - When the user asks to remove a worktree for a task, agents **must** use [`scripts/remove_agent_worktree.bat`](scripts/remove_agent_worktree.bat) with the worktree name; do not remove the backend/frontend pair manually or through Kilo Code.
+
+## Runtime RPC Agent Access
+
+- To discover and control a running real or mock backend started by a VS Code extension host, use [`runtime/rpc/rpc-agent.bat`](runtime/rpc/rpc-agent.bat). This local script replaces an MCP integration for backend JSON-RPC access.
+- Run `runtime\rpc\rpc-agent.bat discover` to list live/stale instances, their endpoints, and backend worktree paths. Choose the intended live `instanceId` explicitly when multiple VS Code instances are listed.
+- Run `runtime\rpc\rpc-agent.bat call <instanceId> <method> [params-json]` to send any documented runtime method. Use `call-file` or `call-base64` for JSON objects with quoted fields because `cmd.exe` can strip nested quotes. Read [`runtime/rpc/API.md`](runtime/rpc/API.md) first; run `runtime\rpc\rpc-agent.bat api` to print it.
+- Include `recode.trace_id` and `recode.operation_id` from every failed response when investigating backend telemetry. Never expose discovery bearer tokens.
+- When adding or changing runtime RPC methods, follow [`runtime/rpc/AGENTS.md`](runtime/rpc/AGENTS.md) and update the API reference in the same change.
 
 ## PyGhidra Script Execution
 

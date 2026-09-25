@@ -56,6 +56,45 @@ TEST(RuntimeRpcServer, CorrelatesSuccessAndErrors) {
     EXPECT_NE(output.str().find("\"id\":2"), std::string::npos);
 }
 
+/// Verifies direct HTTP-style dispatch preserves JSON-RPC results and exposes trace correlation on success and failure.
+TEST(RuntimeRpcServer, DirectDispatchReturnsTelemetryMetadata) {
+    std::istringstream input;
+    std::ostringstream output;
+    std::ostringstream diagnostics;
+    Transport transport{input, output, diagnostics};
+    // The handler's echo path makes the HTTP-style result observable without involving stdio writes.
+    Server server{transport, [](std::string_view method, const JsonValue& params) -> JsonValue {
+                      if (method != "echo")
+                          throw RpcError{-32601, "unknown method"};
+                      return params.at("value");
+                  }};
+    // A known W3C parent makes the returned trace ID deterministic across success and error responses.
+    const auto request = [](std::string_view method) {
+        return object(
+            {{"jsonrpc", "2.0"},
+             {"id", std::int64_t{9}},
+             {"method", std::string(method)},
+             {"params",
+              object({{"value", "ready"},
+                      {"__recode",
+                       object({{"operation_id", "op_rpc_http_test"},
+                               {"traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}})}})}});
+    };
+
+    const auto success = server.process(request("echo"), "http");
+    ASSERT_TRUE(success.has_value());
+    EXPECT_EQ(success->at("result").string(), "ready");
+    EXPECT_EQ(success->at("recode").at("operation_id").string(), "op_rpc_http_test");
+    EXPECT_EQ(success->at("recode").at("trace_id").string(), "4bf92f3577b34da6a3ce929d0e0e4736");
+
+    const auto failure = server.process(request("missing"), "http");
+    ASSERT_TRUE(failure.has_value());
+    EXPECT_EQ(failure->at("error").at("code").integer(), -32601);
+    EXPECT_EQ(failure->at("recode").at("operation_id").string(), "op_rpc_http_test");
+    EXPECT_EQ(failure->at("recode").at("trace_id").string(), "4bf92f3577b34da6a3ce929d0e0e4736");
+    EXPECT_TRUE(output.str().empty());
+}
+
 /// Verifies the real listing presentation contract keeps bytes readable and
 /// does not discard instruction operands before the WebView receives them.
 TEST(RuntimeRpcListing, PresentationFieldsUseSpacedBytesAndOperands) {
