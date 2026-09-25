@@ -764,6 +764,52 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
     EXPECT_EQ(mapped_source.find("#include"), std::string::npos) << mapped_source;
 }
 
+/// Verifies an address-backed global rename updates every generated function that references it.
+TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunctions) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto& files = source_tree.at("files").array();
+    const auto function_id = function_id_at_entry("0x140001000");
+    const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
+        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_file, files.end());
+    const auto source_map =
+        service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
+    const auto global_symbol = std::ranges::find_if(source_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "global" &&
+               entry.at("entityId").string() == "global.ram.0x14000302C";
+    });
+    ASSERT_NE(global_symbol, source_map.at("entries").array().end());
+    const auto global_id = global_symbol->at("entityId").string();
+    const auto original_name = global_symbol->at("name").string();
+    EXPECT_FALSE(original_name.empty());
+    EXPECT_EQ(global_id, "global.ram.0x14000302C");
+
+    const auto renamed = service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", "lol"}}));
+    EXPECT_EQ(renamed.at("entityId").string(), global_id);
+    EXPECT_GE(renamed.at("changedFiles").array().size(), 3U);
+
+    for (const auto entry : {"0x140001000", "0x140001040", "0x140001060"}) {
+        const auto referenced_function = function_id_at_entry(entry);
+        const auto referenced_file = std::ranges::find_if(files, [&](const auto& file) {
+            return file.at("kind").string() == "function-source" && file.at("entityId").string() == referenced_function;
+        });
+        ASSERT_NE(referenced_file, files.end()) << entry;
+        std::ifstream generated_source(referenced_file->at("absolutePath").string(), std::ios::binary);
+        ASSERT_TRUE(generated_source) << "Unable to read generated source for " << entry;
+        const std::string source((std::istreambuf_iterator<char>(generated_source)), std::istreambuf_iterator<char>());
+        EXPECT_NE(source.find("lol"), std::string::npos) << source;
+        EXPECT_EQ(source.find(original_name), std::string::npos) << source;
+        const auto updated_map =
+            service().handle("source/map", object({{"documentPath", referenced_file->at("absolutePath")}}));
+        EXPECT_TRUE(std::ranges::any_of(updated_map.at("entries").array(), [&](const auto& entry) {
+            return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id &&
+                   entry.at("name").string() == "lol";
+        }));
+    }
+}
+
 /// Verifies that cursor resolution distinguishes a field token from the same text inside its type name.
 TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifierBoundaries) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
