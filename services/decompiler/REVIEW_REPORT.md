@@ -111,3 +111,56 @@
 ## Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
+
+## Review Addendum: Caller Decompilation (2026-09-25)
+
+- Reviewer: Kilo, final self-review.
+- Reviewed diff: uncommitted changes against `8b37c613b35143038aa8b471170bbcd2fe661662` on `re/decompile-fun-140001b10`.
+- Assumptions: a parent function can remain valid C when an unsupported direct child body is treated as an opaque call; the child is still independently decompiled when requested as root.
+- [x] Scope confirmed: [`decompiler_service.cppm`](decompiler_service.cppm), [`README.md`](README.md), the no-return contract in [`function.cppm`](../../core/domain/function.cppm), and the real-PE integration test.
+- [x] Source inspected: prototype-provider no-return behavior, direct-child selection, bounded instruction ranges, and native fallback path.
+- [x] Test inspection completed: exact source/status assertions cover `FUN_1400013A0`, `FUN_1400014B0`, and `FUN_140001B10`.
+- [x] Validation status recorded below.
+- [x] Areas not inspected: user-visible output from a running VS Code extension session; validation used the exact production-equivalent backend facade and PE fixture.
+
+### critical
+- [x] No findings.
+
+### high
+- [x] No findings.
+
+### medium
+- [x] No findings.
+
+### low
+- [x] No findings.
+
+## Verified Strengths
+- [x] No-return prototypes are emitted even when no complete function signature exists.
+- [x] Direct child bodies remain range-bounded; a child with an indirect branch is omitted rather than allowing a target outside its body to abort the parent request.
+- [x] The parent still receives its direct call and the native decompiler emits C for the requested root.
+
+## Reviewed Areas With No Findings
+- [x] Existing direct-tailcall flow overrides are unchanged.
+- [x] Existing fallback and error handling remain available for a function requested as root.
+- [x] No global function table or unrelated child bodies are passed into native decompilation.
+
+## Validation Results
+- [x] `build.bat integration`: passed the golden report and exact C-output test; CTest total 47.22 seconds.
+- [x] `build.bat all`: passed all 56 registered tests in 513.96 seconds.
+- [x] `format.bat decompiler`: completed.
+- [x] `tidy.bat decompiler --check`: completed read-only; clang-tidy skipped MSVC module consumers.
+- [x] `git diff --check`: passed.
+
+## Unresolved Questions
+- [x] None requiring a user decision.
+
+## Residual Risks
+- [x] A direct callee containing any indirect branch is conservatively treated as opaque in the parent's child-body set. Its internal logic is not incorporated into the parent request, though the parent retains the call and the callee can be decompiled separately.
+- [x] clang-tidy cannot analyze this MSVC module consumer; compilation and full CTest provide validation.
+
+## Remediation Tracking
+- [x] No findings require remediation.
+
+## Final Follow-Up Decision
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

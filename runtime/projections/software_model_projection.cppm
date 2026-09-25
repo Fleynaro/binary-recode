@@ -593,6 +593,7 @@ private:
             function.name = std::move(*name);
             function.body.add(core::AddressRange{function.key.entry, core::Address{function.key.entry.space, *end}});
             function.analysis_status = fields.contains("status") ? fields.at("status") : "materialized";
+            function.no_return = fields.contains("no_return") && fields.at("no_return") == "1";
             if (fields.contains("has_signature") && fields.at("has_signature") == "1") {
                 core::FunctionSignature signature;
                 signature.return_type = core::DataTypeId{fields.at("signature.return_type")};

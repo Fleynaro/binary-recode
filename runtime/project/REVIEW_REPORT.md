@@ -52,6 +52,59 @@
 ## Final Follow-Up Decision
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
 
+## Review Addendum: Additional Caller Decompilation (2026-09-25)
+
+- Reviewer: Kilo, final self-review.
+- Reviewed diff: uncommitted changes against `8b37c613b35143038aa8b471170bbcd2fe661662` on `re/decompile-fun-140001b10`.
+- Assumptions: production RPC projects promote legacy analyzer facts into canonical project events, and this is the path exercised by the real-PE integration test.
+- [x] Scope confirmed: [`project_session.cppm`](project_session.cppm), [`README.md`](README.md), no-return event persistence in [`function_events.cppm`](../../core/events/function_events.cppm), and the exact-address test in [`end_to_end_tests.cppm`](../../tests/integration/end_to_end_tests.cppm).
+- [x] Source inspected: analyzer-to-project conversion, function-event commit ordering, idempotency, and promotion gating were reviewed.
+- [x] Test inspection completed: the integration test asserts `engine_abort.no_return` before decompiling the target callers.
+- [x] Validation status recorded below.
+- [x] Areas not inspected: old persisted project databases from an installed frontend; historical event replay risk is documented below.
+
+### critical
+- [x] No findings.
+
+### high
+- [x] No findings.
+
+### medium
+- [x] No findings.
+
+### low
+- [x] No findings.
+
+## Verified Strengths
+- [x] PE unwind-body repair remains gated by `promote_legacy_analysis`; analyzer-only behavior is unchanged.
+- [x] The promoted `no_return` value is taken from the analyzed function and reaches the durable project snapshot.
+- [x] Stable snapshot idempotency distinguishes changes to the effective termination contract.
+
+## Reviewed Areas With No Findings
+- [x] `ProjectSession::analyze()` performs body repair and function promotion before committing the event batch.
+- [x] The project README reflects promotion behavior.
+- [x] The end-to-end regression uses the production-equivalent flag and exact executable fixture.
+
+## Validation Results
+- [x] `build.bat integration`: passed the full-pipeline golden and exact-address decompilation tests.
+- [x] `build.bat all`: passed all 56 registered tests in 513.96 seconds.
+- [x] `format.bat runtime`: completed.
+- [x] `tidy.bat runtime --check`: completed read-only; clang-tidy skipped MSVC module consumers.
+- [x] `git diff --check`: passed; only line-ending normalization warnings were emitted.
+
+## Unresolved Questions
+- [x] None requiring a user decision.
+
+## Residual Risks
+- [x] Existing project event streams without a no-return fact still need analysis replay to recompute that fact; idempotency now permits its updated snapshot to be persisted.
+- [x] clang-tidy could not inspect module consumers under the current MSVC `.ifc` setup.
+
+## Remediation Tracking
+- [x] No findings require remediation.
+
+## Final Follow-Up Decision
+- [x] No critical, high, or medium finding IDs are proposed for remediation.
+
 ## Review: FUN_140001B10 Backend Repair
 
 - Review date: 2026-09-24

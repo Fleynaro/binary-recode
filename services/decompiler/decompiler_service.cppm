@@ -90,25 +90,37 @@ private:
     core::AddressSpaceId address_space_;
 };
 
-/// Supplies only direct callees reachable from the requested root, avoiding a
-/// global child-function table that can mix unrelated native body ranges.
+/// Supplies directly called function bodies while keeping indirect child dispatchers opaque.
 class QueryFunctionProvider final : public recode::decompiler::FunctionProvider {
 public:
-    /// Captures the immutable query and root entry used for bounded call discovery.
+    /// Captures the immutable query and root entry used for bounded function discovery.
     QueryFunctionProvider(std::shared_ptr<const core::contracts::IProjectQuery> query, std::uint64_t root_entry)
         : query_(std::move(query)), root_entry_(root_entry) {}
 
-    /// Returns direct-call child bodies whose ranges are known by the projection.
+    /// Returns direct child bodies whose bounded code can be decoded independently.
     [[nodiscard]] std::vector<recode::decompiler::FunctionDescription> functions() const override {
-        const auto functions = query_ ? query_->functions() : std::vector<core::FunctionSnapshot>{};
+        if (!query_)
+            return {};
+        const auto functions = query_->functions();
         const auto root = std::ranges::find_if(
             functions, [&](const auto& function) { return function.key.entry.offset == root_entry_; });
         if (root == functions.end())
             return {};
+        const auto instructions = query_->instructions();
+        const auto contains_indirect_branch = [&](const core::FunctionSnapshot& candidate) {
+            for (const auto& instruction : instructions) {
+                const bool in_candidate_body = std::ranges::any_of(candidate.body.ranges(), [&](const auto& range) {
+                    return instruction.key.address.space == range.start.space &&
+                           instruction.key.address.offset >= range.start.offset &&
+                           instruction.key.address.offset <= range.end.offset;
+                });
+                if (in_candidate_body && instruction.flow.kind == core::FlowKind::indirect_branch)
+                    return true;
+            }
+            return false;
+        };
         std::set<std::uint64_t> callees;
-        if (!query_)
-            return {};
-        for (const auto& instruction : query_->instructions()) {
+        for (const auto& instruction : instructions) {
             const bool in_root_body = std::ranges::any_of(root->body.ranges(), [&](const auto& range) {
                 return instruction.key.address.space == range.start.space &&
                        instruction.key.address.offset >= range.start.offset &&
@@ -128,13 +140,16 @@ public:
                 instruction.assembly.substr(marker, end == std::string::npos ? std::string::npos : end - marker);
             std::uint64_t target{};
             const auto [parsed_end, parse_error] = std::from_chars(text.data(), text.data() + text.size(), target, 16);
-            if (parse_error == std::errc{} && parsed_end == text.data() + text.size())
+            if (parse_error != std::errc{} || parsed_end != text.data() + text.size() || target == root_entry_)
+                continue;
+            const auto child = std::ranges::find_if(
+                functions, [target](const auto& function) { return function.key.entry.offset == target; });
+            if (child != functions.end() && !child->body.ranges().empty() && !contains_indirect_branch(*child))
                 callees.insert(target);
         }
         std::vector<recode::decompiler::FunctionDescription> result;
         for (const auto& function : functions) {
-            if (function.key.entry.offset == root_entry_ || !callees.contains(function.key.entry.offset) ||
-                function.body.ranges().empty())
+            if (!callees.contains(function.key.entry.offset))
                 continue;
             const auto maximum = std::ranges::max_element(function.body.ranges(), {},
                                                           [](const auto& range) { return range.end.offset; });
@@ -263,13 +278,17 @@ public:
         const auto functions = query_->functions();
         const auto found = std::ranges::find_if(
             functions, [address](const auto& function) { return function.key.entry.offset == address; });
-        if (found == functions.end() || !found->signature)
+        if (found == functions.end())
             return std::nullopt;
         recode::decompiler::PrototypeDescription result;
+        result.no_return = found->no_return;
+        // A non-returning analyzer fact remains useful without a full signature.
+        if (!found->signature)
+            return result.no_return ? std::optional{std::move(result)} : std::nullopt;
         result.calling_convention =
             found->signature->calling_convention.name.empty() ? "default" : found->signature->calling_convention.name;
         result.return_type = found->signature->return_type.value();
-        result.no_return = found->signature->no_return;
+        result.no_return = result.no_return || found->signature->no_return;
         for (const auto& parameter : found->signature->parameters) {
             std::optional<recode::decompiler::Storage> storage;
             if (!parameter.storage.empty()) {
@@ -285,15 +304,14 @@ private:
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
 };
 
-/// Marks direct jumps into known function entries as bounded tail calls so the
-/// native flow engine does not search for the callee's operation in the root body.
+/// Marks direct jumps into known function entries as bounded tail calls for native flow analysis.
 class QueryFlowProvider final : public recode::decompiler::FlowProvider {
 public:
     /// Retains the immutable query and root address used to construct overrides.
     QueryFlowProvider(std::shared_ptr<const core::contracts::IProjectQuery> query, std::uint64_t root_entry)
         : query_(std::move(query)), root_entry_(root_entry) {}
 
-    /// Returns CALL_RETURN overrides for direct JMP/Jcc destinations that name a known function.
+    /// Returns CALL_RETURN overrides for direct jump destinations that name known functions.
     [[nodiscard]] std::optional<recode::decompiler::FlowDescription> flow_at(std::uint64_t address) const override {
         if (!query_)
             return std::nullopt;

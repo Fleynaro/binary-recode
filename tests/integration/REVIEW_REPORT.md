@@ -168,3 +168,55 @@
 
 - [x] Fix CRITICAL-001, HIGH-001, HIGH-002; [ ] continue HIGH-003.
 - [x] Re-ran the golden report and full suite after decompiler remediation; [ ] repeat after the analyzer/reference/data profile is expanded.
+
+## Review Addendum: Additional Function Decompilation (2026-09-25)
+
+- Reviewer: Kilo, final self-review.
+- Reviewed diff: uncommitted changes against `8b37c613b35143038aa8b471170bbcd2fe661662` on `re/decompile-fun-140001b10`.
+- Assumptions: this follow-up verifies that the named functions produce native C output; it does not claim semantic equivalence to Ghidra or execute the full VS Code extension.
+- [x] Scope confirmed: [`end_to_end_tests.cppm`](end_to_end_tests.cppm), the generated-report baseline at [`FullPeRuntimePipelineProducesProjectionAndReport.md`](reports/FullPeRuntimePipelineProducesProjectionAndReport.md), and the project/decompiler data consumed by the test.
+- [x] Source inspected: exact function lookup, status/output assertions, `engine_abort` no-return assertion, and golden diff.
+- [x] Test inspection completed: both new functions plus the previously fixed `FUN_140001B10` are decompiled from the real PE under production-equivalent promotion.
+- [x] Validation status recorded below.
+- [x] Areas not inspected: live extension source/debug session and C semantic equivalence of each generated body.
+
+### critical
+- [x] No findings.
+
+### high
+- [x] No findings.
+
+### medium
+- [x] No findings.
+
+### low
+- [x] No findings.
+
+## Verified Strengths
+- [x] The regression fails if a named function is missing, decompilation status is not complete, C output is empty, or no statement terminator is present.
+- [x] The B10-specific return and RET checks remain in the shared test.
+- [x] The golden report change is limited to the new `no_return` serialization field.
+
+## Reviewed Areas With No Findings
+- [x] The test reuses the real executable and ProjectFacade pipeline instead of synthesizing bytes or mocking the backend.
+- [x] The test checks all three functions independently so one failure does not hide later results.
+
+## Validation Results
+- [x] `build.bat integration`: passed, including the generated-versus-fixed report comparison and the exact-function test.
+- [x] `build.bat all`: passed all 56 registered tests in 513.96 seconds.
+- [x] `format.bat tests`: completed.
+- [x] `tidy.bat tests --check`: completed read-only; clang-tidy skipped MSVC module consumers.
+- [x] `git diff --check`: passed.
+
+## Unresolved Questions
+- [x] None affecting the requested verification.
+
+## Residual Risks
+- [x] Assertions verify native C output shape/status, not behavioral equivalence of every generated statement.
+- [x] The VS Code extension was not rerun; the exact backend path and real PE fixture were exercised directly.
+
+## Remediation Tracking
+- [x] No findings from this addendum require remediation.
+
+## Final Follow-Up Decision
+- [x] No critical, high, or medium finding IDs are proposed for remediation in this addendum.

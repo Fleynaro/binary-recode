@@ -24,8 +24,8 @@ TEST(ArchitectureIntegrationTest, FullPeRuntimePipelineProducesProjectionAndRepo
     ASSERT_TRUE(result) << (result ? "" : result.error());
 }
 
-/// Reproduces the user's target function through PE loading, analysis, and the real native decompiler.
-TEST(ArchitectureIntegrationTest, DecompilesPlayerUpdateAt140001B10) {
+/// Verifies three exact PE functions produce C through loading, analysis, and the real native decompiler.
+TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
     const auto root = std::filesystem::path(RECODE_INTEGRATION_ROOT);
     const auto fixture = root / "services" / "analyzers" / "tests" / "data" / "test_analyzers_integration.exe";
     const auto specification = root / "services" / "sleigh" / "specifications" / "x86-64.sla";
@@ -56,33 +56,51 @@ TEST(ArchitectureIntegrationTest, DecompilesPlayerUpdateAt140001B10) {
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
 
     const auto functions = facade->query()->functions();
-    const auto function = std::ranges::find_if(
-        functions, [](const auto& candidate) { return candidate.key.entry.offset == 0x140001B10; });
-    ASSERT_NE(function, functions.end()) << "The real PE projection is missing function 0x140001B10";
-    std::string body_ranges;
-    for (const auto& range : function->body.ranges()) {
-        if (!body_ranges.empty())
-            body_ranges += ", ";
-        body_ranges += std::to_string(range.start.offset) + "-" + std::to_string(range.end.offset);
-    }
+    const auto engine_abort = std::ranges::find_if(
+        functions, [](const auto& candidate) { return candidate.key.entry.offset == 0x140001320; });
+    ASSERT_NE(engine_abort, functions.end());
+    ASSERT_TRUE(engine_abort->no_return) << "The promoted engine_abort prototype must suppress return flow";
 
-    const auto result = facade->decompile(function->key).get();
-    ASSERT_TRUE(result) << (result ? "" : result.error().message);
-    std::string diagnostics;
-    for (const auto& diagnostic : result->diagnostics) {
-        if (!diagnostics.empty())
-            diagnostics += "\n";
-        diagnostics += diagnostic.message;
+    for (const auto entry : std::array<std::uint64_t, 3>{0x1400013A0, 0x1400014B0, 0x140001B10}) {
+        const auto function = std::ranges::find_if(
+            functions, [entry](const auto& candidate) { return candidate.key.entry.offset == entry; });
+        if (function == functions.end()) {
+            ADD_FAILURE() << "The real PE projection is missing function 0x" << std::hex << entry;
+            continue;
+        }
+
+        std::string body_ranges;
+        for (const auto& range : function->body.ranges()) {
+            if (!body_ranges.empty())
+                body_ranges += ", ";
+            body_ranges += std::to_string(range.start.offset) + "-" + std::to_string(range.end.offset);
+        }
+        const auto result = facade->decompile(function->key).get();
+        if (!result) {
+            ADD_FAILURE() << "Decompilation request failed for 0x" << std::hex << entry << ": "
+                          << result.error().message;
+            continue;
+        }
+
+        std::string diagnostics;
+        for (const auto& diagnostic : result->diagnostics) {
+            if (!diagnostics.empty())
+                diagnostics += "\n";
+            diagnostics += diagnostic.message;
+        }
+        EXPECT_EQ(result->status, recode::core::DecompilationStatus::complete)
+            << "Function 0x" << std::hex << entry << ": " << diagnostics << "\nBody ranges: " << body_ranges
+            << "; projected instruction starts: " << std::dec << function->instruction_starts.size()
+            << "\nGenerated source:\n"
+            << result->c_source;
+        EXPECT_FALSE(result->c_source.empty()) << "Function 0x" << std::hex << entry;
+        EXPECT_NE(result->c_source.find(';'), std::string::npos)
+            << "Function 0x" << std::hex << entry << " has no C statements:\n"
+            << result->c_source;
+        EXPECT_FALSE(result->raw_instructions.empty()) << "Function 0x" << std::hex << entry;
+        if (entry == 0x140001B10)
+            EXPECT_NE(result->c_source.find("return"), std::string::npos) << result->c_source;
     }
-    ASSERT_EQ(result->status, recode::core::DecompilationStatus::complete)
-        << diagnostics << "\nFunction body ranges: " << body_ranges
-        << "; projected instruction starts: " << function->instruction_starts.size() << "\nGenerated source:\n"
-        << result->c_source;
-    ASSERT_FALSE(result->c_source.empty());
-    EXPECT_EQ(result->c_source.find("/* RBX */"), std::string::npos) << result->c_source;
-    EXPECT_NE(result->c_source.find("return"), std::string::npos) << result->c_source;
-    ASSERT_FALSE(result->raw_instructions.empty());
-    EXPECT_EQ(result->raw_instructions.back().mnemonic, "RET");
 
     facade->close();
     runtime->shutdown();

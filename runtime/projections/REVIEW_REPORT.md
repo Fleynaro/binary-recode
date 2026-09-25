@@ -61,3 +61,54 @@ Date: 2026-09-23. Reviewer: Kilo. Reviewed diff: uncommitted worktree changes ag
 ## Final Follow-Up Decision
 
 - [x] No remediation is pending because no findings were identified.
+
+## Review Addendum: No-Return Projection (2026-09-25)
+
+- Reviewer: Kilo, final self-review.
+- Reviewed diff: uncommitted changes against `8b37c613b35143038aa8b471170bbcd2fe661662` on `re/decompile-fun-140001b10`.
+- Assumptions: old function events may omit `no_return`; absence must retain the domain default, while new events preserve the explicit analyzer fact.
+- [x] Scope confirmed: [`software_model_projection.cppm`](software_model_projection.cppm), [`README.md`](README.md), and function-event encoding in [`function_events.cppm`](../../core/events/function_events.cppm).
+- [x] Source inspected: `FunctionStateChanged` decoding, optional field behavior, and function snapshot assignment were reviewed.
+- [x] Test inspection completed: event codec and real-PE caller tests verify persisted state reaches the decompiler.
+- [x] Validation status recorded below.
+- [x] Areas not inspected: replay of a production user database from a pre-change release.
+
+### critical
+- [x] No findings.
+
+### high
+- [x] No findings.
+
+### medium
+- [x] No findings.
+
+### low
+- [x] No findings.
+
+## Verified Strengths
+- [x] Missing legacy payload fields default to `false`, preserving backward-readable event data.
+- [x] New event payloads round-trip `no_return` for calls without a complete signature.
+
+## Reviewed Areas With No Findings
+- [x] Function entity upsert, address/range parsing, and other projection fields are unchanged.
+- [x] No changes were made to unrelated memory, symbol, reference, or type projections.
+
+## Validation Results
+- [x] `build.bat integration`: passed the project query and decompilation assertions.
+- [x] `build.bat all`: passed all 56 registered tests in 513.96 seconds.
+- [x] `format.bat runtime`: completed.
+- [x] `tidy.bat runtime --check`: completed read-only; C++ module consumers were skipped by clang-tidy.
+- [x] `git diff --check`: passed.
+
+## Unresolved Questions
+- [x] None affecting the current event parser contract.
+
+## Residual Risks
+- [x] Older persisted events cannot reconstruct a no-return fact they never stored until analysis is rerun; the new idempotency key permits the refreshed event to replace that state.
+- [x] clang-tidy is unavailable for this MSVC module consumer.
+
+## Remediation Tracking
+- [x] No findings require remediation.
+
+## Final Follow-Up Decision
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

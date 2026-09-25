@@ -536,6 +536,7 @@ public:
                                                  core::Address{core::AddressSpaceId{"ram"}, entry}};
                 function.name = legacy_function.name.empty() ? "FUN_" + std::to_string(entry) : legacy_function.name;
                 function.analysis_status = "analyzed";
+                function.no_return = legacy_function.no_return;
                 for (const auto& range : legacy_function.body_ranges)
                     function.body.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, range.start},
                                                          core::Address{core::AddressSpaceId{"ram"}, range.end}});
