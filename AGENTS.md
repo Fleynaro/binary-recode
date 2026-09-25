@@ -28,6 +28,12 @@
 - Record failed commands and their durations rather than hiding them. Distinguish code failures from environmental, dependency, infrastructure, and parallel-worktree issues. If timing cannot be measured exactly, mark it as an estimate and state how it was obtained.
 - Keep reports factual and concise enough to remain useful for future process optimization. Never include secrets, credentials, or machine-specific values that should not be committed.
 
+## Command Timeouts
+
+- Never run a potentially long or unbounded command synchronously without setting a finite timeout. This includes builds, test suites, package installation, scripts, and commands that wait on external services; choose a timeout that allows normal completion but prevents an indefinite wait.
+- When a command may exceed the synchronous timeout, start it asynchronously and monitor the returned process/session identifier instead of waiting indefinitely.
+- For asynchronous work, define an overall deadline, check status or logs at bounded intervals, and use only finite sleeps between checks. Do not poll or sleep in an unbounded loop; stop or terminate work that exceeds its deadline and report the timeout and available diagnostics.
+
 ## C++ Project Documentation
 
 - The C++ project developed alongside Ghidra is a separate project, even though it resides in the same repository. Document it in its own directories, not in `/docs`.
