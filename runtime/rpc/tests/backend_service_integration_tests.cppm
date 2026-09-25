@@ -1297,7 +1297,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePa
     EXPECT_EQ(function_source.find("../"), std::string::npos) << function_source;
 }
 
-/// Verifies decompiled primitive aliases such as int4 import the seeded primitives header in function declarations.
+/// Verifies generated headers map parameter names for rename and type-change actions as well as importing primitive
+/// aliases.
 TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiveAliases) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
@@ -1323,9 +1324,71 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
 
     std::ifstream file(function_header->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(file) << "Unable to read generated function header";
-    const std::string header((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    std::string header((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    file.close();
     EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
     EXPECT_NE(header.find("int4 param_1"), std::string::npos) << header;
+
+    const auto parameter_name = header.find("param_1");
+    ASSERT_NE(parameter_name, std::string::npos) << header;
+    const auto parameter_line = static_cast<std::int64_t>(
+        std::count(header.begin(), header.begin() + static_cast<std::ptrdiff_t>(parameter_name), '\n'));
+    const auto line_start = header.rfind('\n', parameter_name);
+    const auto parameter_character =
+        static_cast<std::int64_t>(parameter_name - (line_start == std::string::npos ? 0U : line_start + 1U));
+    auto parameter_symbol =
+        service().handle("source/resolveSymbol", object({{"documentPath", function_header->at("absolutePath")},
+                                                         {"line", parameter_line},
+                                                         {"character", parameter_character}}));
+    ASSERT_FALSE(parameter_symbol.is_null()) << "Header parameter name did not resolve";
+    EXPECT_EQ(parameter_symbol.at("entityType").string(), "parameter");
+    EXPECT_EQ(parameter_symbol.at("entityId").string(), function_id + ".parameter.0");
+    EXPECT_EQ(parameter_symbol.at("name").string(), "param_1");
+
+    const auto renamed = service().handle(
+        "source/renameSymbol", object({{"symbolId", parameter_symbol.at("entityId")}, {"newName", "decodedValue"}}));
+    EXPECT_EQ(renamed.at("entityId").string(), function_id + ".parameter.0");
+
+    std::ifstream renamed_file(function_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(renamed_file) << "Unable to read regenerated function header";
+    std::string renamed_header((std::istreambuf_iterator<char>(renamed_file)), std::istreambuf_iterator<char>());
+    renamed_file.close();
+    EXPECT_NE(renamed_header.find("int4 decodedValue"), std::string::npos) << renamed_header;
+
+    const auto renamed_name = renamed_header.find("decodedValue");
+    ASSERT_NE(renamed_name, std::string::npos) << renamed_header;
+    const auto renamed_line = static_cast<std::int64_t>(
+        std::count(renamed_header.begin(), renamed_header.begin() + static_cast<std::ptrdiff_t>(renamed_name), '\n'));
+    const auto renamed_line_start = renamed_header.rfind('\n', renamed_name);
+    const auto renamed_character = static_cast<std::int64_t>(
+        renamed_name - (renamed_line_start == std::string::npos ? 0U : renamed_line_start + 1U));
+    parameter_symbol =
+        service().handle("source/resolveSymbol", object({{"documentPath", function_header->at("absolutePath")},
+                                                         {"line", renamed_line},
+                                                         {"character", renamed_character}}));
+    ASSERT_FALSE(parameter_symbol.is_null()) << "Renamed header parameter name did not resolve";
+    EXPECT_EQ(parameter_symbol.at("entityId").string(), function_id + ".parameter.0");
+    EXPECT_EQ(parameter_symbol.at("name").string(), "decodedValue");
+
+    const auto retyped = service().handle("source/setSymbolType", object({{"symbolId", parameter_symbol.at("entityId")},
+                                                                          {"targetKind", "parameter"},
+                                                                          {"ownerTypeId", function_id},
+                                                                          {"newTypeId", "type.int8"}}));
+    EXPECT_EQ(retyped.at("entityId").string(), function_id + ".parameter.0");
+
+    std::ifstream retyped_file(function_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(retyped_file) << "Unable to read regenerated function header after type change";
+    const std::string retyped_header((std::istreambuf_iterator<char>(retyped_file)), std::istreambuf_iterator<char>());
+    retyped_file.close();
+    EXPECT_NE(retyped_header.find("int8 decodedValue"), std::string::npos) << retyped_header;
+
+    // The RPC suite shares one project across scenarios, so restore its original parameter name and type.
+    static_cast<void>(service().handle("source/setSymbolType", object({{"symbolId", function_id + ".parameter.0"},
+                                                                       {"targetKind", "parameter"},
+                                                                       {"ownerTypeId", function_id},
+                                                                       {"newTypeId", "type.int4"}})));
+    static_cast<void>(service().handle("source/renameSymbol",
+                                       object({{"symbolId", function_id + ".parameter.0"}, {"newName", "param_1"}})));
 }
 
 /// Verifies custom structure-pointer headers are imported by the function header, not duplicated in its source.

@@ -2493,7 +2493,7 @@ private:
                         {"name", function.name},
                     }));
                 }
-                append_function_signature_type_entries(entries, function, header, artifact.signature);
+                append_function_signature_type_entries(entries, function, header, artifact.signature, 0U, true);
             } else {
                 entries = artifact.entries;
                 mappings = artifact.instruction_mappings;
@@ -2856,11 +2856,14 @@ private:
         return signature;
     }
 
-    /// Maps generated function return and parameter type tokens to their owning editable symbols.
+    /// Maps generated function return and parameter types, optionally including declaration parameter names.
+    /// search_start skips leading implementation includes, while include_parameter_names is used for standalone
+    /// headers.
     void append_function_signature_type_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
                                                 std::string_view source,
                                                 const std::optional<core::FunctionSignature>& signature,
-                                                std::size_t search_start = 0U) const {
+                                                std::size_t search_start = 0U,
+                                                bool include_parameter_names = false) const {
         if (!facade_ || !signature)
             return;
         const auto function_id = function.key.entity.value();
@@ -2935,9 +2938,18 @@ private:
             const auto segment = source.substr(segment_start, segment_end - segment_start);
             const auto name_position = find_identifier(segment, parameter.name);
             const auto token = type_token(parameter.type.value());
+            const auto parameter_id = function_id + ".parameter." + std::to_string(index);
+            if (include_parameter_names && name_position) {
+                entries.push_back(object({{"range", range_for(segment_start + *name_position,
+                                                              segment_start + *name_position + parameter.name.size())},
+                                          {"entityType", "parameter"},
+                                          {"entityId", parameter_id},
+                                          {"name", parameter.name},
+                                          {"typeId", parameter.type.value()},
+                                          {"ownerTypeId", function_id}}));
+            }
             if (name_position && token) {
                 if (const auto type_position = find_identifier(segment.substr(0, *name_position), *token)) {
-                    const auto parameter_id = function_id + ".parameter." + std::to_string(index);
                     make_entry(segment_start + *type_position, segment_start + *type_position + token->size(),
                                parameter.type.value(), function_id, parameter_id, parameter.name);
                 }
