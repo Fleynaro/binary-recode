@@ -56,6 +56,84 @@ TEST(RuntimeRpcServer, CorrelatesSuccessAndErrors) {
     EXPECT_NE(output.str().find("\"id\":2"), std::string::npos);
 }
 
+/// Verifies every mutating API method belongs to the notification set and representative queries do not.
+TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
+    constexpr std::array writes{
+        std::string_view{"workspace/initialize"},
+        std::string_view{"project/create"},
+        std::string_view{"project/close"},
+        std::string_view{"analysis/start"},
+        std::string_view{"instruction/delete"},
+        std::string_view{"listing/bookmark/create"},
+        std::string_view{"listing/bookmark/update"},
+        std::string_view{"listing/bookmark/delete"},
+        std::string_view{"listing/breakpoint/set"},
+        std::string_view{"listing/settings/set"},
+        std::string_view{"source/renameSymbol"},
+        std::string_view{"source/setSymbolType"},
+        std::string_view{"source/setEnumValue"},
+        std::string_view{"source/setComment"},
+        std::string_view{"source/refreshEntity"},
+        std::string_view{"type/create"},
+        std::string_view{"type/update"},
+        std::string_view{"type/delete"},
+        std::string_view{"type/file/create"},
+        std::string_view{"type/file/update"},
+        std::string_view{"type/file/delete"},
+        std::string_view{"search/delete"},
+    };
+    for (const auto method : writes)
+        EXPECT_TRUE(Server::is_write_method(method)) << method;
+    EXPECT_FALSE(Server::is_write_method("workspace/load"));
+    EXPECT_FALSE(Server::is_write_method("project/status"));
+    EXPECT_FALSE(Server::is_write_method("listing/bookmarks"));
+    EXPECT_FALSE(Server::is_write_method("search/global"));
+}
+
+/// Verifies every generated-source mutation has the detailed invalidation event in addition to write completion.
+TEST(RuntimeRpcServer, ClassifiesAllSourceChangeMethods) {
+    constexpr std::array source_changes{
+        std::string_view{"source/renameSymbol"},  std::string_view{"source/setSymbolType"},
+        std::string_view{"source/setEnumValue"},  std::string_view{"source/setComment"},
+        std::string_view{"source/refreshEntity"}, std::string_view{"type/create"},
+        std::string_view{"type/update"},          std::string_view{"type/delete"},
+        std::string_view{"type/file/create"},     std::string_view{"type/file/update"},
+        std::string_view{"type/file/delete"},
+    };
+    for (const auto method : source_changes) {
+        EXPECT_TRUE(Server::is_source_change_method(method)) << method;
+        EXPECT_TRUE(Server::is_write_method(method)) << method;
+    }
+    EXPECT_FALSE(Server::is_source_change_method("listing/bookmark/create"));
+    EXPECT_FALSE(Server::is_source_change_method("project/close"));
+}
+
+/// Verifies successful writes publish events even for JSON-RPC notifications without response IDs.
+TEST(RuntimeRpcServer, PublishesWriteCompletionForRequestsAndNotifications) {
+    // Reuses the same successful mutation with and without an envelope ID to cover HTTP notifications.
+    const auto completed = [&](std::optional<std::int64_t> id) {
+        std::ostringstream frame;
+        frame << "{\"jsonrpc\":\"2.0\",\"method\":\"source/setComment\",\"params\":{\"value\":\"ok\"}";
+        if (id.has_value())
+            frame << ",\"id\":" << *id;
+        frame << '}';
+        std::istringstream input;
+        std::ostringstream output;
+        std::ostringstream diagnostics;
+        Transport transport{input, output, diagnostics};
+        Server server{transport, [](std::string_view, const JsonValue&) { return object({{"updated", true}}); }};
+        const auto request = JsonValue::parse(frame.str());
+        const auto response = server.process(request, "http");
+        EXPECT_EQ(response.has_value(), id.has_value());
+        EXPECT_NE(output.str().find("\"method\":\"rpc/writeCompleted\""), std::string::npos);
+        EXPECT_NE(output.str().find("\"method\":\"source/setComment\""), std::string::npos);
+        EXPECT_NE(output.str().find("\"operationId\":\"op_"), std::string::npos);
+    };
+
+    completed(71);
+    completed(std::nullopt);
+}
+
 /// Verifies direct HTTP-style dispatch preserves JSON-RPC results and exposes trace correlation on success and failure.
 TEST(RuntimeRpcServer, DirectDispatchReturnsTelemetryMetadata) {
     std::istringstream input;

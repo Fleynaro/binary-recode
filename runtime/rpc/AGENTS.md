@@ -7,6 +7,7 @@
 - Keep the method table synchronized with [`../../../re-vscode/contracts/src/index.ts`](../../../re-vscode/contracts/src/index.ts), especially `RpcMethods`, request/result interfaces, and notifications. Keep the documented native validation synchronized with the `BackendService` dispatcher and handlers.
 - If the transport, discovery, telemetry, or security behavior changes in [`server.cppm`](server.cppm), [`http_server.cppm`](http_server.cppm), [`transport.cppm`](transport.cppm), or the mock adapter [`rpcAgentServer.ts`](../../../re-vscode/extension/src/rpcAgentServer.ts), update the corresponding transport sections of `API.md` and the module [`README.md`](README.md).
 - Add or update focused RPC tests in [`tests/rpc_tests.cppm`](tests/rpc_tests.cppm) or [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm) when behavior or contracts change. Keep the test module README synchronized when its workflow changes.
+- Keep the `Server::is_write_method` and `Server::is_source_change_method` registries synchronized with `contracts/src/index.ts`; every successful write must publish `rpc/writeCompleted` on frontend stdio, while every generated-source mutation must also publish `source/changed`.
 - Before completion, compare all method names in `BackendService::handle` with the method reference; verify typed request/result links still resolve; run `..\..\build.bat rpc`; and review the final diff for undocumented changes.
 
 ## Agent Runtime Access

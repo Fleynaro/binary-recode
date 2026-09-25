@@ -64,3 +64,67 @@ No findings.
 ## Follow-Up Decision
 
 - [x] No critical, high, or medium findings require remediation. No finding fixes are proposed.
+
+---
+
+## Additional Review: Universal Write Completion Events (2026-09-25)
+
+### Review Record
+
+- [x] Scope confirmed: reviewed the uncommitted external-write event diff in `runtime/rpc` against current `HEAD`.
+- [x] Reviewer/date: Kilo implementation agent, 2026-09-25.
+- [x] Sources inspected: [`server.cppm`](server.cppm), [`main.cpp`](main.cpp), [`backend_service.cppm`](backend_service.cppm), [`API.md`](API.md), and [`README.md`](README.md).
+- [x] Tests inspected: write-method registry, source-change registry, request/notification event emission in [`tests/rpc_tests.cppm`](tests/rpc_tests.cppm), and the source mutation integration test in [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm).
+- [x] Validation status: final `build.bat rpc` passed; format and diff checks passed. `tidy.bat rpc --check` skipped all 15 MSVC module consumers.
+- [x] Assumptions: each listed RPC method is state-changing according to `BackendService::handle`; the GUI's stdio transport is the intended event recipient for HTTP writes in the same process.
+- [x] Areas not inspected/executed: real VS Code E2E was intentionally excluded; delivery after a disconnected frontend is not persisted or replayed.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] `Server::is_write_method` classifies all 22 state-changing methods, and tests also ensure representative reads are excluded.
+- [x] `Server::is_source_change_method` covers all 11 source/type mutations; the main hook keeps precise generated-file metadata separate from the universal method/operation event.
+- [x] Completion publication occurs after successful dispatch for requests and notifications without IDs, and notification I/O errors do not rewrite the committed RPC outcome.
+- [x] HTTP and stdio share `Server::process`, so external writes publish on the existing frontend stdio connection.
+
+### Reviewed Areas With No Findings
+
+- [x] Registry completeness against [`BackendService::handle`](backend_service.cppm) and the typed method table.
+- [x] Error and notification paths in [`Server::process`](server.cppm).
+- [x] Payload field spelling/correlation and documentation in [`API.md`](API.md).
+
+### Validation Results
+
+- [x] `build.bat rpc` passed three times; final run passed CTest `recode_runtime_rpc_tests`.
+- [x] `format.bat rpc` completed and `git diff --check` passed.
+- [x] `tidy.bat rpc --check` ran three times but processed 0 files because MSVC `.ifc` module consumers are unsupported by the wrapper's clang-tidy setup.
+
+### Unresolved Questions
+
+- [x] None blocking the reviewed implementation.
+
+### Residual Risks
+
+- [x] Notification delivery is best-effort and not durable across frontend disconnects; the current protocol has no event replay or acknowledgement mechanism.
+- [x] The write and source-change registries must be updated when a state-changing method is added; the RPC maintenance rules and tests now record this requirement.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium findings were identified; no remediation IDs are pending.

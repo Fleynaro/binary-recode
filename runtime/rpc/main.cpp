@@ -17,18 +17,16 @@ int main() {
     Server server{transport,
                   [&](std::string_view method, const JsonValue& params) { return service.handle(method, params); }};
     active_server = &server;
-    server.set_after_response([&](std::string_view method, const JsonValue& result) {
-        if (active_server == nullptr ||
-            !(method == "source/renameSymbol" || method == "source/setSymbolType" || method == "source/refreshEntity" ||
-              method == "type/create" || method == "type/update" || method == "type/delete" ||
-              method == "type/file/create" || method == "type/file/update" || method == "type/file/delete"))
+    // Adds precise generated-file invalidation alongside the server's universal write event.
+    server.set_write_completed_hook([&](std::string_view method, const JsonValue& result) {
+        if (active_server == nullptr)
             return;
-        active_server->notify("source/changed", object({
-                                                    {"changedFiles", result.at("changedFiles")},
-                                                    {"removedFiles", result.at("removedFiles")},
-                                                    {"invalidatedFiles", result.at("invalidatedFiles")},
-                                                    {"sourceVersion", result.at("sourceVersion")},
-                                                }));
+        if (!Server::is_source_change_method(method))
+            return;
+        active_server->notify("source/changed", object({{"changedFiles", result.at("changedFiles")},
+                                                        {"removedFiles", result.at("removedFiles")},
+                                                        {"invalidatedFiles", result.at("invalidatedFiles")},
+                                                        {"sourceVersion", result.at("sourceVersion")}}));
     });
     HttpServer http_server{server};
     int exit_code = 1;

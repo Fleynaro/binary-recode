@@ -85,7 +85,7 @@ The optional `tracestate` is omitted when empty. The agent client generates an o
 
 Responses for valid dispatched requests have the same `recode` extension on success and method failure, so `trace_id` and `operation_id` remain available when a method fails. Parse and invalid-envelope errors that cannot establish a valid operation context may not include this extension. The API client prints both IDs before the full response; use `trace_id` to find the backend trace and `operation_id` to correlate structured logs and related spans. Errors use standard codes `-32700` (parse), `-32600` (invalid request), `-32601` (unknown method), `-32602` (invalid parameters), and `-32001` (backend failure). Domain errors may use other documented codes and optional `error.data`.
 
-Successful writes to source entities or data types also publish the existing `source/changed` notification on the frontend's stdio connection. The HTTP response itself remains the request/response contract; HTTP clients do not receive an asynchronous notification stream.
+Every successful state-changing method publishes `rpc/writeCompleted` on the frontend's stdio connection, regardless of whether the request arrived over stdio or HTTP. The event carries the RPC method and its operation/trace IDs; it is emitted for JSON-RPC notifications without an `id` as well. This lets the extension update visible state and show its native completion notification for externally initiated writes. `source/changed` remains the generated-source invalidation event and is emitted for source/type mutations with file/version metadata. HTTP callers still receive only their ordinary request/response result; HTTP does not provide a server-push stream. A notification write event is best-effort and does not change the result of an already committed mutation if stdio publication fails.
 
 ## Method Reference
 
@@ -173,7 +173,9 @@ Every method below is a JSON-RPC method name (not a REST route). Empty parameter
 
 ## Notifications
 
-The backend publishes `source/changed` on stdio after a successful source/type mutation. Its payload is `SourceChange`: `changedFiles`, `removedFiles`, `invalidatedFiles`, and `sourceVersion`. HTTP clients receive the mutation's same file/version data in its method result; notifications are not streamed over HTTP.
+The backend publishes `rpc/writeCompleted` on stdio after every successful write method: `workspace/initialize`, `project/create`, `project/close`, `analysis/start`, `instruction/delete`, listing bookmark create/update/delete, `listing/breakpoint/set`, `listing/settings/set`, all `source/*` mutation methods, type and type-file create/update/delete, and `search/delete`. Its `RpcWriteCompleted` payload contains `method`, `operationId`, and `traceId`. The event is delivered over the existing frontend stdio connection even when an authenticated HTTP client initiated the write; HTTP itself remains request/response only.
+
+Successful source and data-type mutations additionally publish `source/changed` with `SourceChange`: `changedFiles`, `removedFiles`, `invalidatedFiles`, and `sourceVersion`. This includes enum-value and symbol-comment edits. HTTP callers receive the same source metadata in the mutation result.
 
 ## Contract Source and Changes
 

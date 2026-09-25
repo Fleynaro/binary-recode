@@ -19,8 +19,9 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - [`transport.cppm`](transport.cppm) implements binary stdin/stdout framing and
   protocol-safe stderr diagnostics, with sanitized structured OTel transport logs.
 - [`server.cppm`](server.cppm) validates envelopes, dispatches requests through
-  one shared processor for stdio and HTTP, and writes stdio frames without
-  interleaving.
+  one shared processor for stdio and HTTP, publishes completion events for all
+  successful writes (including JSON-RPC notifications without IDs), and writes
+  stdio frames without interleaving.
 - [`http_server.cppm`](http_server.cppm) serves authenticated `POST /rpc` and
   `GET /health`, chooses an ephemeral port by default, and atomically publishes
   and removes one per-instance discovery record. The listener binds to
@@ -45,6 +46,11 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   it never adds this metadata to persisted project events. Every response
   includes a `recode` extension with `trace_id` and `operation_id`, including
   JSON-RPC failures, without wrapping the typed method result.
+- Successful write requests publish `rpc/writeCompleted` to the frontend stdio
+  connection regardless of whether stdio or HTTP initiated the write. The
+  extension uses this event to refresh visible UI state and show the same native
+  VS Code completion toast; generated source/type mutations additionally retain
+  the detailed `source/changed` invalidation event.
 - [`backend_service.cppm`](backend_service.cppm) materializes readonly function
    sources under `recode/functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` and the matching
    `.h`, where `<ENTRY>` is the uppercase hexadecimal entry offset without the

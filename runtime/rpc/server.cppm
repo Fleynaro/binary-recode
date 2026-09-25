@@ -41,6 +41,48 @@ public:
     /// Binds one transport and one domain dispatch callback.
     Server(Transport& transport, Handler handler) : transport_(transport), handler_(std::move(handler)) {}
 
+    /// Returns whether a method mutates backend state and must publish a completion event.
+    [[nodiscard]] static bool is_write_method(std::string_view method) {
+        static constexpr std::array write_methods{
+            std::string_view{"workspace/initialize"},
+            std::string_view{"project/create"},
+            std::string_view{"project/close"},
+            std::string_view{"analysis/start"},
+            std::string_view{"instruction/delete"},
+            std::string_view{"listing/bookmark/create"},
+            std::string_view{"listing/bookmark/update"},
+            std::string_view{"listing/bookmark/delete"},
+            std::string_view{"listing/breakpoint/set"},
+            std::string_view{"listing/settings/set"},
+            std::string_view{"source/renameSymbol"},
+            std::string_view{"source/setSymbolType"},
+            std::string_view{"source/setEnumValue"},
+            std::string_view{"source/setComment"},
+            std::string_view{"source/refreshEntity"},
+            std::string_view{"type/create"},
+            std::string_view{"type/update"},
+            std::string_view{"type/delete"},
+            std::string_view{"type/file/create"},
+            std::string_view{"type/file/update"},
+            std::string_view{"type/file/delete"},
+            std::string_view{"search/delete"},
+        };
+        return std::ranges::find(write_methods, method) != write_methods.end();
+    }
+
+    /// Returns whether a write also changes generated files and requires source invalidation metadata.
+    [[nodiscard]] static bool is_source_change_method(std::string_view method) {
+        static constexpr std::array source_change_methods{
+            std::string_view{"source/renameSymbol"},  std::string_view{"source/setSymbolType"},
+            std::string_view{"source/setEnumValue"},  std::string_view{"source/setComment"},
+            std::string_view{"source/refreshEntity"}, std::string_view{"type/create"},
+            std::string_view{"type/update"},          std::string_view{"type/delete"},
+            std::string_view{"type/file/create"},     std::string_view{"type/file/update"},
+            std::string_view{"type/file/delete"},
+        };
+        return std::ranges::find(source_change_methods, method) != source_change_methods.end();
+    }
+
     /// Reads and dispatches until clean input EOF, returning a process status.
     [[nodiscard]] int run() {
         telemetry::initialize("recode-backend");
@@ -109,11 +151,11 @@ public:
             telemetry::log(telemetry::Severity::debug, "rpc", "JSON-RPC request completed",
                            std::array{telemetry::Field{"rpc.method", method_name},
                                       telemetry::Field{"recode.result", std::string{"ok"}}});
+            const auto metadata = response_metadata();
+            publish_write_completed(method->string(), result, metadata);
             if (id == nullptr)
                 return std::nullopt;
-            if (after_response_)
-                after_response_(method->string(), result);
-            return object({{"jsonrpc", "2.0"}, {"id", *id}, {"result", result}, {"recode", response_metadata()}});
+            return object({{"jsonrpc", "2.0"}, {"id", *id}, {"result", result}, {"recode", metadata}});
         } catch (const RpcError& error) {
             span.fail("JSON-RPC request failed");
             telemetry::log(telemetry::Severity::error, "rpc", "JSON-RPC request failed",
@@ -155,12 +197,36 @@ public:
         }));
     }
 
-    /// Registers a hook invoked after a successful response frame is written.
-    void set_after_response(std::function<void(std::string_view, const JsonValue&)> hook) {
-        after_response_ = std::move(hook);
+    /// Registers a hook for successful writes before the request response is returned.
+    void set_write_completed_hook(std::function<void(std::string_view, const JsonValue&)> hook) {
+        write_completed_hook_ = std::move(hook);
     }
 
 private:
+    /// Publishes a write event without turning a committed mutation into a failed RPC on transport errors.
+    void publish_write_completed(std::string_view method, const JsonValue& result, const JsonValue& metadata) {
+        if (!is_write_method(method))
+            return;
+        try {
+            notify("rpc/writeCompleted", object({{"method", std::string(method)},
+                                                 {"operationId", metadata.at("operation_id")},
+                                                 {"traceId", metadata.at("trace_id")}}));
+        } catch (...) {
+            telemetry::log(telemetry::Severity::error, "rpc", "Write completion event publication failed",
+                           std::array{telemetry::Field{"rpc.method", std::string(method)},
+                                      telemetry::Field{"recode.result", std::string{"notification_error"}}});
+        }
+        if (!write_completed_hook_)
+            return;
+        try {
+            write_completed_hook_(method, result);
+        } catch (...) {
+            telemetry::log(telemetry::Severity::error, "rpc", "Source invalidation event publication failed",
+                           std::array{telemetry::Field{"rpc.method", std::string(method)},
+                                      telemetry::Field{"recode.result", std::string{"notification_error"}}});
+        }
+    }
+
     /// Builds one protocol error response while retaining the caller's request ID.
     [[nodiscard]] static JsonValue error_response(const JsonValue* id, const RpcError& error,
                                                   std::optional<JsonValue> metadata = std::nullopt) {
@@ -180,7 +246,7 @@ private:
 
     Transport& transport_;
     Handler handler_;
-    std::function<void(std::string_view, const JsonValue&)> after_response_;
+    std::function<void(std::string_view, const JsonValue&)> write_completed_hook_;
 };
 
 } // namespace recode::runtime::rpc

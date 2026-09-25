@@ -1739,7 +1739,7 @@ TEST_F(BackendServiceIntegrationTest, FramedServerCorrelatesMutationAndNotificat
     Transport transport{input, output, diagnostics};
     Server server{transport,
                   [&](std::string_view method, const JsonValue& params) { return service().handle(method, params); }};
-    server.set_after_response([&](std::string_view method, const JsonValue& result) {
+    server.set_write_completed_hook([&](std::string_view method, const JsonValue& result) {
         if (method == "type/create")
             server.notify("source/changed", object({{"changedFiles", result.at("changedFiles")},
                                                     {"removedFiles", result.at("removedFiles")},
