@@ -20,7 +20,7 @@
         "scripts/vscode_automation_mcp.mjs",
         "wdio"
       ],
-      "enabled": true,
+      "enabled": false,
       "timeout": 30000
     },
     "vscode-workbench": {
@@ -30,7 +30,7 @@
         "scripts/vscode_automation_mcp.mjs",
         "workbench"
       ],
-      "enabled": true,
+      "enabled": false,
       "timeout": 30000
     },
     "grafana": {
