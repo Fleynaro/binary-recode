@@ -34,6 +34,7 @@ export namespace recode::core::events {
                                               {"name", function.name},
                                               {"end", end},
                                               {"status", function.analysis_status},
+                                              {"no_return", function.no_return ? "1" : "0"},
                                               {"has_signature", function.signature ? "1" : "0"}};
     if (function.signature) {
         fields.emplace("signature.return_type", function.signature->return_type.value());
@@ -50,8 +51,12 @@ export namespace recode::core::events {
             fields.emplace(prefix + "ordinal", std::to_string(parameter.ordinal));
         }
     }
-    if (idempotency_key.empty())
-        idempotency_key = "function-" + function.key.entity.value() + "-" + function.name + "-" + source;
+    if (idempotency_key.empty()) {
+        // A changed termination contract must not be deduplicated against an older function snapshot.
+        const bool no_return = function.no_return || (function.signature && function.signature->no_return);
+        idempotency_key = "function-" + function.key.entity.value() + "-" + function.name + "-" + source +
+                          "-noreturn-" + (no_return ? "1" : "0");
+    }
     return EventDraft{project,      "function", function.key.entity.value(), "FunctionStateChanged", 1, correlation,
                       std::nullopt, source,     std::move(idempotency_key),  encode_fields(fields)};
 }
