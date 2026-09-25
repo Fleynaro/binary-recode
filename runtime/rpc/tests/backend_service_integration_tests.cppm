@@ -221,8 +221,12 @@ protected:
         if (analyzed_)
             return analysis_error_.empty();
         try {
+            const auto catalog = service().handle("analysis/catalog", object({}));
+            JsonValue::Array analyzer_ids;
+            for (const auto& analyzer : catalog.array())
+                analyzer_ids.emplace_back(analyzer.at("id").string());
             analysis_result_ =
-                service().handle("analysis/start", object({{"analyzerIds", JsonValue{strings({"native-analysis"})}}}));
+                service().handle("analysis/start", object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}}}));
             analyzed_ = true;
         } catch (const std::exception& error) {
             analysis_error_ = error.what();
@@ -356,7 +360,7 @@ TEST_F(BackendServiceIntegrationTest, ReadinessAndInvalidLifecycleRequests) {
     expect_rpc_error(
         [&] {
             return empty_service.handle("analysis/start",
-                                        object({{"analyzerIds", JsonValue{strings({"native-analysis"})}}}));
+                                        object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}}}));
         },
         -32001, "No project");
     expect_rpc_error([&] { return empty_service.handle("missing/method", object({})); }, -32601, "Unknown method");
@@ -397,23 +401,44 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
 /// Verifies the real analyzer catalog, selection validation, lifecycle events, and projected revision.
 TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
     const auto catalog = service().handle("analysis/catalog", object({}));
-    ASSERT_GE(catalog.array().size(), 2U);
-    const auto pe_load = std::ranges::find_if(
-        catalog.array(), [](const auto& analyzer) { return analyzer.at("id").string() == "pe-load"; });
-    const auto native_analysis = std::ranges::find_if(
-        catalog.array(), [](const auto& analyzer) { return analyzer.at("id").string() == "native-analysis"; });
-    ASSERT_NE(pe_load, catalog.array().end());
-    ASSERT_NE(native_analysis, catalog.array().end());
-    EXPECT_TRUE(native_analysis->at("settings").array().empty());
+    ASSERT_EQ(catalog.array().size(), 29U);
+    EXPECT_TRUE(std::ranges::none_of(catalog.array(), [](const auto& analyzer) {
+        return analyzer.at("id").string() == "pe-load" || analyzer.at("id").string() == "native-analysis";
+    }));
+    const auto ascii_strings = std::ranges::find_if(
+        catalog.array(), [](const auto& analyzer) { return analyzer.at("id").string() == "ascii-strings"; });
+    ASSERT_NE(ascii_strings, catalog.array().end());
+    EXPECT_TRUE(std::ranges::any_of(ascii_strings->at("settings").array(), [](const auto& setting) {
+        return setting.at("id").string() == "minimumLength" && setting.at("kind").string() == "number";
+    }));
 
     expect_rpc_error([&] { return service().handle("analysis/start", object({})); }, -32602, "at least one");
     expect_rpc_error(
         [&] { return service().handle("analysis/start", object({{"analyzerIds", JsonValue{strings({"unknown"})}}})); },
         -32602, "Unsupported analyzer ID");
-    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    ASSERT_EQ(analysis_result_.at("status").string(), "completed");
-    EXPECT_FALSE(analysis_result_.at("analysisId").string().empty());
-    EXPECT_GT(analysis_result_.at("events").array().size(), 0U);
+    expect_rpc_error(
+        [&] {
+            return service().handle("analysis/start",
+                                    object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}},
+                                            {"settings", object({{"ascii-strings", object({{"missing", true}})}})}}));
+        },
+        -32602, "Unsupported setting");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "analysis/start",
+                object({{"analyzerIds", JsonValue{strings({"pdb-msdia", "pdb-universal"})}},
+                        {"settings", object({{"pdb-msdia", object({{"pdbPath", "msdia.pdb"}})},
+                                             {"pdb-universal", object({{"pdbPath", "universal.pdb"}})}})}}));
+        },
+        -32602, "same PDB path");
+    const auto selected_analysis = service().handle(
+        "analysis/start",
+        object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}},
+                {"settings", object({{"ascii-strings", object({{"minimumLength", std::int64_t{8}}})}})}}));
+    ASSERT_EQ(selected_analysis.at("status").string(), "completed");
+    ASSERT_EQ(selected_analysis.at("events").array().size(), 3U);
+    EXPECT_EQ(selected_analysis.at("events").array().front().at("analyzerId").string(), "ascii-strings");
     EXPECT_EQ(service().handle("project/status", object({})).at("analysisStatus").string(), "ready");
 }
 

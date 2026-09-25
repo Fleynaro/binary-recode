@@ -289,3 +289,51 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium findings were identified in this diff; no remediation IDs are pending.
+
+---
+
+## Analyzer Selection Review (2026-09-25)
+
+### Review Record
+
+- [x] Scope confirmed: reviewed the analyzer catalog, RPC request validation, and selected-options mapping against backend base `4eca538`.
+- [x] Sources inspected: [`backend_service.cppm`](backend_service.cppm) and [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm).
+- [x] Tests inspected: catalog completeness/no-PE-stage assertions, setting schema validation, and one selected analyzer with a custom setting.
+- [x] Assumptions: analyzer IDs are stable RPC identifiers; PE parsing is owned by project loading, not the analysis selection list.
+- [x] Areas not inspected: analyzer implementation algorithms and UI behavior outside the paired frontend report.
+- Reviewer: Kilo. Review date: 2026-09-25. Diff: uncommitted changes against `4eca538`.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings; remediation not applicable.
+
+#### high
+
+- [x] No findings; remediation not applicable.
+
+#### medium
+
+- [x] No findings in the RPC module; repeated-analysis revision risk is tracked in [`../project/REVIEW_REPORT.md`](../project/REVIEW_REPORT.md) as `MEDIUM-001`.
+
+#### low
+
+- [x] No findings; remediation not applicable.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] The catalog exposes 29 selectable analyzer modules and omits the PE parser and aggregate pseudo-profile.
+- [x] Selected IDs and setting keys are validated before native analysis; per-analyzer options map into `AnalysisOptions`, and incompatible provider-specific PDB paths are rejected.
+- [x] The no-argument full-profile route remains available for existing callers.
+
+### Validation And Residual Risks
+
+- [x] `build.bat rpc` with `GTEST_FILTER=BackendServiceIntegrationTest.NativeAnalysisCatalogAndExecution`: passed, one focused CTest target/test path.
+- [x] `format.bat rpc` and `git diff --check`: passed.
+- [x] `tidy.bat rpc --check`: exited successfully but skipped the MSVC module interfaces; see tool limitation below.
+- [x] Only the fresh-project first-run flow is covered here; repeated analysis has a project revision conflict documented in the project-module review.
+
+### Unresolved Questions And Final Follow-Up Decision
+
+- [x] No RPC contract decision remains open; no RPC finding requires remediation.

@@ -6,11 +6,13 @@ import recode.runtime.project.config;
 import recode.runtime.project.runtime_core;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
+import analyzer;
 import std;
 
 export namespace recode::runtime::rpc {
 
 namespace core = recode::core;
+namespace legacy = recode::analyzer;
 namespace api = recode::runtime::api;
 namespace project = recode::runtime::project;
 
@@ -881,14 +883,23 @@ private:
         return project_status();
     }
 
-    /// Runs the native analyzer profile and commits its real projection before
-    /// returning. Ready-mode workspaces use this same path as the analyzer UI.
+    /// Runs the established full profile for a project reopened as analyzed.
     void run_native_analysis() {
+        run_native_analysis_impl(std::nullopt);
+    }
+
+    /// Runs the user-selected native analyzer profile and commits its projection.
+    void run_native_analysis(legacy::AnalysisOptions options) {
+        run_native_analysis_impl(std::move(options));
+    }
+
+    /// Retries native analysis once after a stale revision, preserving the requested profile.
+    void run_native_analysis_impl(std::optional<legacy::AnalysisOptions> options) {
         if (!facade_)
             throw RpcError{-32001, "No project is open"};
-        auto analyzed = facade_->analyze();
+        auto analyzed = options ? facade_->analyze(*options) : facade_->analyze();
         if (!analyzed && analyzed.error().message.find("revision changed") != std::string::npos)
-            analyzed = facade_->analyze();
+            analyzed = options ? facade_->analyze(*options) : facade_->analyze();
         if (!analyzed)
             throw RpcError{-32001, "Native analysis failed: " + analyzed.error().message};
         analyzed_ = true;
@@ -896,45 +907,473 @@ private:
         write_descriptor();
     }
 
-    /// Returns descriptors for the real runtime analysis stages.
+    /// Creates one setting descriptor for the analyzer configuration dialog.
+    [[nodiscard]] static JsonValue analyzer_setting(std::string id, std::string label, std::string description,
+                                                    std::string kind, JsonValue default_value,
+                                                    JsonValue::Array options = {}) {
+        JsonValue::Object setting{{"id", std::move(id)},
+                                  {"label", std::move(label)},
+                                  {"description", std::move(description)},
+                                  {"kind", std::move(kind)},
+                                  {"defaultValue", std::move(default_value)}};
+        if (!options.empty())
+            setting.emplace("options", std::move(options));
+        return JsonValue{std::move(setting)};
+    }
+
+    /// Creates one selectable registered analyzer descriptor and its settings.
+    [[nodiscard]] static JsonValue analyzer_definition(std::string id, std::string name, std::string description,
+                                                       std::string detail, bool default_enabled,
+                                                       JsonValue::Array settings = {}) {
+        return object({{"id", std::move(id)},
+                       {"name", std::move(name)},
+                       {"description", std::move(description)},
+                       {"detail", std::move(detail)},
+                       {"defaultEnabled", default_enabled},
+                       {"settings", std::move(settings)}});
+    }
+
+    /// Returns the real built-in analyzer catalog; PE image parsing is a load step.
     [[nodiscard]] JsonValue analysis_catalog() const {
         return JsonValue::Array{
-            object({{"id", "pe-load"},
-                    {"name", "PE image loading"},
-                    {"description", "Load and validate PE sections, imports, and exports."},
-                    {"detail", "Runs during project creation."},
-                    {"defaultEnabled", true},
-                    {"settings", JsonValue::Array{}}}),
-            object({{"id", "native-analysis"},
-                    {"name", "Native analyzer profile"},
-                    {"description", "Run the registered C++ analyzer profile against the loaded PE."},
-                    {"detail", "Materializes discovered functions and instructions."},
-                    {"defaultEnabled", true},
-                    {"settings", JsonValue::Array{}}}),
+            analyzer_definition("aggressive-instruction-finder", "Aggressive Instruction Finder",
+                                "Searches undefined executable memory for likely instruction starts.",
+                                "Requires a sufficiently large known function set before searching.", false,
+                                {analyzer_setting("minimumFunctions", "Minimum known functions",
+                                                  "Begin aggressive discovery only after this many functions exist.",
+                                                  "number", std::int64_t{20})}),
+            analyzer_definition(
+                "apply-data-archives", "Apply Data Archives",
+                "Applies selected datatype archives to the loaded program.",
+                "Enter archive paths separated by semicolons. This analyzer is opt-in.", false,
+                {analyzer_setting("archivePaths", "Data archive paths",
+                                  "Filesystem paths to datatype archives, separated by semicolons.", "text", ""),
+                 analyzer_setting("applySourceLanguageArchives", "Apply processor archives",
+                                  "Include datatype archives associated with the source language.", "checkbox", true)}),
+            analyzer_definition(
+                "ascii-strings", "ASCII Strings", "Finds and defines printable ASCII strings.",
+                "String length, alignment, termination, and overlap policies are configurable.", true,
+                {analyzer_setting("minimumLength", "Minimum string length", "Ignore shorter strings.", "number",
+                                  std::int64_t{5}),
+                 analyzer_setting("alignment", "String alignment", "Required start alignment.", "select", "1",
+                                  {"1", "2", "4"}),
+                 analyzer_setting("requireNullTermination", "Require null termination",
+                                  "Only define strings with a null terminator.", "checkbox", true),
+                 analyzer_setting("searchAccessibleMemory", "Search accessible memory",
+                                  "Include readable, writable, or executable memory regions.", "checkbox", true),
+                 analyzer_setting("allowMiddleReferences", "Allow references into strings",
+                                  "Keep strings even when references target their interior.", "checkbox", true),
+                 analyzer_setting("allowExistingSubstrings", "Allow existing data overlaps",
+                                  "Permit string matches overlapping existing data.", "checkbox", true),
+                 analyzer_setting("endAlignment", "String end alignment", "Required alignment for string terminators.",
+                                  "number", std::int64_t{4}),
+                 analyzer_setting("forceModelReload", "Reload string model",
+                                  "Reload the configured string model before scanning.", "checkbox", false),
+                 analyzer_setting("modelFile", "String model file", "Path to the string recognition model.", "text",
+                                  "StringModel.sng"),
+                 analyzer_setting("createOneTime", "Create one-time strings",
+                                  "Create accepted strings only once per analysis run.", "checkbox", true)}),
+            analyzer_definition(
+                "call-convention-id", "Call Convention ID",
+                "Identifies explicit calling-convention information in decompiler output.",
+                "Only applies conventions emitted by the native decompiler.", false,
+                {analyzer_setting("decompilerTimeoutMs", "Decompiler timeout (ms)",
+                                  "Maximum time allowed for each decompiler request.", "number", std::int64_t{30000})}),
+            analyzer_definition("call-fixup-installer", "Call-Fixup Installer",
+                                "Applies known call-fixup behavior to matching external calls.",
+                                "Uses the built-in call-fixup rules for the loaded processor.", true),
+            analyzer_definition("constant-propagation", "Constant Propagation",
+                                "Tracks stable values through instruction and p-code flow.",
+                                "Provides value facts used by reference and address-table analyzers.", true),
+            analyzer_definition(
+                "condense-filler-bytes", "Condense Filler Bytes",
+                "Identifies repeated filler bytes following analyzed functions.",
+                "Automatically detects the dominant filler byte unless configured otherwise.", true,
+                {analyzer_setting("minimumLength", "Minimum filler length", "Ignore shorter undefined filler runs.",
+                                  "number", std::int64_t{1}),
+                 analyzer_setting("autoDetect", "Detect filler byte automatically",
+                                  "Choose the dominant adjacent byte value.", "checkbox", true),
+                 analyzer_setting("fillerByte", "Filler byte", "Byte value used when auto-detection is off.", "number",
+                                  std::int64_t{0})}),
+            analyzer_definition(
+                "create-address-tables", "Create Address Tables",
+                "Discovers contiguous pointer tables in initialized image memory.",
+                "Tables are opt-in because pointer-like data can produce false positives.", false,
+                {analyzer_setting("minimumEntries", "Minimum table entries",
+                                  "Require this many valid pointers in a table.", "number", std::int64_t{2}),
+                 analyzer_setting("alignment", "Pointer alignment", "Required byte alignment for table starts.",
+                                  "number", std::int64_t{4}),
+                 analyzer_setting("autoLabel", "Label discovered tables",
+                                  "Assign generated labels to recognized tables.", "checkbox", false),
+                 analyzer_setting("relocationGuide", "Use relocations as guidance",
+                                  "Prefer pointer candidates supported by relocations.", "checkbox", true),
+                 analyzer_setting("pointerAlignment", "Pointer alignment",
+                                  "Required alignment for table pointer values.", "number", std::int64_t{1}),
+                 analyzer_setting("minimumPointerAddress", "Minimum pointer address",
+                                  "Ignore pointers below this virtual address.", "number", std::int64_t{0x1024}),
+                 analyzer_setting("maximumDistance", "Maximum table distance",
+                                  "Maximum gap between candidate table entries.", "number", std::int64_t{0xffffff}),
+                 analyzer_setting("allowOffcuts", "Allow pointer offcuts",
+                                  "Accept pointers into the middle of known objects.", "checkbox", false)}),
+            analyzer_definition("data-reference", "Data Reference", "Finds references from code to data objects.",
+                                "Uses decoded operands, p-code, and known address facts.", true),
+            analyzer_definition(
+                "decompiler-parameter-id", "Decompiler Parameter ID",
+                "Recovers parameter and return-value information from decompiler output.",
+                "This additional decompiler pass is opt-in.", false,
+                {analyzer_setting("decompilerTimeoutMs", "Decompiler timeout (ms)",
+                                  "Maximum time allowed for each decompiler request.", "number", std::int64_t{30000})}),
+            analyzer_definition(
+                "decompiler-switch-analysis", "Decompiler Switch Analysis",
+                "Recovers switch tables and case edges from decompiler flow.",
+                "Switch recovery is opt-in and runs after initial disassembly.", false,
+                {analyzer_setting("decompilerTimeoutMs", "Decompiler timeout (ms)",
+                                  "Maximum time allowed for each decompiler request.", "number", std::int64_t{30000})}),
+            analyzer_definition(
+                "demangler-microsoft", "Microsoft Demangler", "Demangles Microsoft C++ symbol names and namespaces.",
+                "Applies recognized names and supported function signatures.", true,
+                {analyzer_setting("applyFunctionSignatures", "Apply function signatures",
+                                  "Apply supported signatures recovered from mangled names.", "checkbox", true),
+                 analyzer_setting("applyNamespaces", "Apply namespaces",
+                                  "Create namespace hierarchy from qualified names.", "checkbox", true)}),
+            analyzer_definition(
+                "disassemble-entry-points", "Disassemble Entry Points",
+                "Disassembles executable entry points and metadata-provided function starts.",
+                "Seeds initial function discovery from PE metadata.", true,
+                {analyzer_setting("respectExecuteFlag", "Restrict to executable regions",
+                                  "Do not disassemble memory without the PE execute permission.", "checkbox", true),
+                 analyzer_setting("maximumInstructions", "Maximum instructions",
+                                  "Upper bound on instructions decoded in this analysis run.", "number",
+                                  std::int64_t{100000})}),
+            analyzer_definition("embedded-media", "Embedded Media",
+                                "Finds validated embedded images, audio, and media payloads.",
+                                "Only recognized and structurally valid media formats are materialized.", true),
+            analyzer_definition("external-entry-references", "External Entry References",
+                                "Resolves calls and references to imported or external entry points.",
+                                "Uses the PE import table and external symbol model.", true),
+            analyzer_definition(
+                "function-id", "Function ID", "Matches function signatures against configured Function ID databases.",
+                "Uses the available database set and conservative match limits.", true,
+                {analyzer_setting("databasePaths", "Function ID database paths",
+                                  "Semicolon-separated paths to signature databases.", "text", ""),
+                 analyzer_setting("minimumInstructions", "Minimum instructions",
+                                  "Skip shorter functions during fingerprinting.", "number", std::int64_t{10}),
+                 analyzer_setting("maximumMatches", "Maximum candidate matches",
+                                  "Limit ambiguous candidates returned per function.", "number", std::int64_t{3})}),
+            analyzer_definition(
+                "function-start-search", "Function Start Search",
+                "Uses processor pattern files to find additional function boundaries.",
+                "Post-analysis searches can be enabled independently.", true,
+                {analyzer_setting("afterCode", "Search after code analysis",
+                                  "Run a follow-up function-start pass after code is defined.", "checkbox", false),
+                 analyzer_setting("afterData", "Search after data analysis",
+                                  "Run a follow-up function-start pass after data is defined.", "checkbox", false),
+                 analyzer_setting("patternRoot", "Processor pattern directory",
+                                  "Optional directory containing function-start pattern files.", "text", "")}),
+            analyzer_definition(
+                "non-returning-functions", "Non-Returning Functions",
+                "Identifies known and call-graph-inferred non-returning functions.",
+                "Known-name and call-site discovery can be enabled independently.", true,
+                {analyzer_setting("knownFunctions", "Mark known functions", "Use the built-in no-return function list.",
+                                  "checkbox", true),
+                 analyzer_setting("discoveredFunctions", "Discover from call sites",
+                                  "Infer no-return behavior from repeated caller evidence.", "checkbox", true),
+                 analyzer_setting("callSiteThreshold", "Minimum caller count",
+                                  "Require this many distinct callers for inferred functions.", "number",
+                                  std::int64_t{3}),
+                 analyzer_setting("noReturnNamesFile", "No-return names file",
+                                  "Optional file containing additional no-return function names.", "text", "")}),
+            analyzer_definition("pdb-universal", "PDB Universal", "Loads symbols and types from a PDB file.",
+                                "Provide a PDB path to enable this optional analyzer.", false,
+                                {analyzer_setting("pdbPath", "PDB path", "Path to the PDB file to load.", "text", "")}),
+            analyzer_definition("pdb-msdia", "PDB MSDIA", "Loads PDB records through Microsoft's DIA provider.",
+                                "Requires a compatible DIA installation and an explicit PDB path.", false,
+                                {analyzer_setting("pdbPath", "PDB path", "Path to the PDB file to load.", "text", "")}),
+            analyzer_definition("reference", "Reference", "Creates control-flow and operand references.",
+                                "Includes direct, indirect, and computed flow targets.", true),
+            analyzer_definition("scalar-operand-references", "Scalar Operand References",
+                                "Creates references for scalar operands that resolve to image addresses.",
+                                "Uses propagated constants to avoid register-relative false positives.", true),
+            analyzer_definition(
+                "shared-return-calls", "Shared Return Calls",
+                "Recognizes shared return sequences and call-return flow overrides.",
+                "The default policy limits conversion to contiguous function bodies.", true,
+                {analyzer_setting("contiguousOnly", "Require contiguous functions",
+                                  "Only apply to functions with contiguous bodies.", "checkbox", true),
+                 analyzer_setting("allowConditionalJumps", "Allow conditional jumps",
+                                  "Consider conditional shared-return jump patterns.", "checkbox", false)}),
+            analyzer_definition(
+                "stack", "Stack", "Recovers stack frames, variables, and stack references.",
+                "Optional stack parameters are disabled unless requested.", true,
+                {analyzer_setting("createParameters", "Create stack parameters",
+                                  "Treat positive stack offsets as function parameters.", "checkbox", false)}),
+            analyzer_definition("subroutine-references", "Subroutine References",
+                                "Follows control-flow calls and creates discovered function bodies.",
+                                "Seeds reachable callees during automatic analysis.", true),
+            analyzer_definition("variadic-function-signature-override", "Variadic Function Signature Override",
+                                "Infers variadic call signatures from format strings.",
+                                "Applies overrides only when a supported format string is validated.", false),
+            analyzer_definition("windows-pe-x86-propagate-external-parameters", "Windows PE x86 External Parameters",
+                                "Propagates parameter information to Windows PE x86 imports.",
+                                "Applies only to supported x86 calling conventions and imports.", true),
+            analyzer_definition("windows-resource-reference", "Windows Resource Reference",
+                                "Connects references to strings and records in the PE resource section.",
+                                "Requires a successfully parsed Windows resource directory.", true),
+            analyzer_definition("x86-constant-reference", "x86 Constant Reference",
+                                "Creates references for constant addresses used by x86 LEA instructions.",
+                                "Runs only for x86 and x86-64 images.", true),
         };
     }
 
-    /// Executes the selected native analysis and returns real lifecycle events.
+    /// Validates the request and maps selected analyzer settings to native options.
+    [[nodiscard]] legacy::AnalysisOptions selected_analysis_options(const JsonValue& params) const {
+        const auto* ids = params.find("analyzerIds");
+        if (ids == nullptr || !ids->is_array() || ids->array().empty())
+            throw RpcError{-32602, "analyzerIds must contain at least one analyzer"};
+        const auto* all_settings = params.find("settings");
+        if (all_settings != nullptr && !all_settings->is_object())
+            throw RpcError{-32602, "settings must be an object keyed by analyzer ID"};
+
+        legacy::AnalysisOptions options;
+        options.aggressive_instruction_finder = false;
+        options.apply_data_archives = false;
+        options.ascii_strings = false;
+        options.call_convention_id = false;
+        options.call_fixup_installer = false;
+        options.condense_filler_bytes = false;
+        options.constant_propagation = false;
+        options.create_address_tables = false;
+        options.data_reference = false;
+        options.decompiler_parameter_id = false;
+        options.decompiler_switch_analysis = false;
+        options.demangler_microsoft = false;
+        options.disassemble_entry_points = false;
+        options.embedded_media = false;
+        options.external_entry_references = false;
+        options.function_id = false;
+        options.function_start_search = false;
+        options.function_start_after_code = false;
+        options.function_start_after_data = false;
+        options.known_non_returning_functions = false;
+        options.discovered_non_returning_functions = false;
+        options.reference = false;
+        options.scalar_operand_references = false;
+        options.shared_return_calls = false;
+        options.stack = false;
+        options.subroutine_references = false;
+        options.variadic_function_signature_override = false;
+        options.windows_pe_x86_propagate_external_parameters = false;
+        options.windows_resource_reference = false;
+        options.x86_constant_reference = false;
+        options.maximum_disassembly_instructions = 200000U;
+        options.maximum_events = 300000U;
+
+        const auto catalog = analysis_catalog().array();
+        std::set<std::string> selected_ids;
+        for (const auto& item : ids->array()) {
+            if (!item.is_string())
+                throw RpcError{-32602, "analyzerIds must contain only strings"};
+            const auto& id = item.string();
+            const auto definition =
+                std::ranges::find(catalog, id, [](const JsonValue& entry) { return entry.at("id").string(); });
+            if (definition == catalog.end())
+                throw RpcError{-32602, "Unsupported analyzer ID: " + id};
+            selected_ids.insert(id);
+        }
+
+        for (const auto& id : selected_ids) {
+            const JsonValue* settings = all_settings == nullptr ? nullptr : all_settings->find(id);
+            if (settings != nullptr && !settings->is_object())
+                throw RpcError{-32602, "Analyzer settings must be an object: " + id};
+            const auto definition =
+                std::ranges::find(catalog, id, [](const JsonValue& entry) { return entry.at("id").string(); });
+            const auto& schema = definition->at("settings").array();
+            if (settings != nullptr) {
+                for (const auto& [key, value] : settings->object()) {
+                    static_cast<void>(value);
+                    if (std::ranges::none_of(schema,
+                                             [&](const JsonValue& entry) { return entry.at("id").string() == key; }))
+                        throw RpcError{-32602, "Unsupported setting '" + key + "' for analyzer '" + id + "'"};
+                }
+            }
+            const auto value = [&](std::string_view key) -> const JsonValue* {
+                return settings == nullptr ? nullptr : settings->find(key);
+            };
+            const auto boolean = [&](std::string_view key, bool fallback) {
+                const auto* setting = value(key);
+                if (setting == nullptr)
+                    return fallback;
+                if (!setting->is_boolean())
+                    throw RpcError{-32602, "Analyzer setting must be boolean: " + std::string(key)};
+                return setting->boolean();
+            };
+            const auto number = [&](std::string_view key, std::uint32_t fallback, std::uint32_t maximum = 0xffffffU) {
+                const auto* setting = value(key);
+                if (setting == nullptr)
+                    return fallback;
+                if (!setting->is_number() || setting->integer() < 0 ||
+                    static_cast<std::uint64_t>(setting->integer()) > maximum)
+                    throw RpcError{-32602,
+                                   "Analyzer setting must be a bounded non-negative integer: " + std::string(key)};
+                return static_cast<std::uint32_t>(setting->integer());
+            };
+            const auto address = [&](std::string_view key, std::uint64_t fallback) {
+                const auto* setting = value(key);
+                if (setting == nullptr)
+                    return fallback;
+                if (!setting->is_number() || setting->integer() < 0)
+                    throw RpcError{-32602,
+                                   "Analyzer address setting must be a non-negative integer: " + std::string(key)};
+                return static_cast<std::uint64_t>(setting->integer());
+            };
+            const auto text = [&](std::string_view key, std::string fallback = {}) {
+                const auto* setting = value(key);
+                if (setting == nullptr)
+                    return fallback;
+                if (!setting->is_string())
+                    throw RpcError{-32602, "Analyzer setting must be text: " + std::string(key)};
+                return setting->string();
+            };
+            if (id == "aggressive-instruction-finder") {
+                options.aggressive_instruction_finder = true;
+                options.aggressive_minimum_functions = std::max(20U, number("minimumFunctions", 20U));
+            } else if (id == "apply-data-archives") {
+                options.apply_data_archives = true;
+                options.apply_source_language_archives = boolean("applySourceLanguageArchives", true);
+                std::stringstream paths{text("archivePaths")};
+                for (std::string path; std::getline(paths, path, ';');)
+                    if (!path.empty())
+                        options.data_archive_paths.emplace_back(path);
+            } else if (id == "ascii-strings") {
+                options.ascii_strings = true;
+                options.ascii_minimum_length = std::max(1U, number("minimumLength", 5U));
+                const auto alignment = text("alignment");
+                if (alignment != "" && alignment != "1" && alignment != "2" && alignment != "4")
+                    throw RpcError{-32602, "Unsupported ASCII string alignment"};
+                options.ascii_alignment = alignment == "2" ? 2U : alignment == "4" ? 4U : 1U;
+                options.ascii_end_alignment = std::max(1U, number("endAlignment", 4U));
+                options.ascii_require_null_termination = boolean("requireNullTermination", true);
+                options.ascii_search_accessible_memory = boolean("searchAccessibleMemory", true);
+                options.ascii_allow_middle_references = boolean("allowMiddleReferences", true);
+                options.ascii_allow_existing_substrings = boolean("allowExistingSubstrings", true);
+                options.ascii_force_model_reload = boolean("forceModelReload", false);
+                options.ascii_model_file = text("modelFile", "StringModel.sng");
+                options.ascii_create_one_time = boolean("createOneTime", true);
+            } else if (id == "call-convention-id") {
+                options.call_convention_id = true;
+                options.decompiler_timeout = std::chrono::milliseconds(number("decompilerTimeoutMs", 30000U));
+            } else if (id == "call-fixup-installer")
+                options.call_fixup_installer = true;
+            else if (id == "constant-propagation")
+                options.constant_propagation = true;
+            else if (id == "condense-filler-bytes") {
+                options.condense_filler_bytes = true;
+                options.filler_minimum_length = std::max(1U, number("minimumLength", 1U));
+                options.filler_auto_detect = boolean("autoDetect", true);
+                options.filler_byte = static_cast<std::uint8_t>(number("fillerByte", 0U, 255U));
+            } else if (id == "create-address-tables") {
+                options.create_address_tables = true;
+                options.address_table_minimum_entries = std::max(2U, number("minimumEntries", 2U));
+                options.address_table_alignment = std::max(1U, number("alignment", 4U));
+                options.address_table_auto_label = boolean("autoLabel", false);
+                options.address_table_relocation_guide = boolean("relocationGuide", true);
+                options.address_table_pointer_alignment = std::max(1U, number("pointerAlignment", 1U));
+                options.address_table_minimum_pointer_address = address("minimumPointerAddress", 0x1024U);
+                options.address_table_maximum_distance = std::max(1U, number("maximumDistance", 0xffffffU));
+                options.address_table_allow_offcuts = boolean("allowOffcuts", false);
+            } else if (id == "data-reference")
+                options.data_reference = true;
+            else if (id == "decompiler-parameter-id") {
+                options.decompiler_parameter_id = true;
+                options.decompiler_timeout = std::chrono::milliseconds(number("decompilerTimeoutMs", 30000U));
+            } else if (id == "decompiler-switch-analysis") {
+                options.decompiler_switch_analysis = true;
+                options.decompiler_timeout = std::chrono::milliseconds(number("decompilerTimeoutMs", 30000U));
+            } else if (id == "demangler-microsoft") {
+                options.demangler_microsoft = true;
+                options.demangler_apply_function_signatures = boolean("applyFunctionSignatures", true);
+                options.demangler_apply_namespaces = boolean("applyNamespaces", true);
+            } else if (id == "disassemble-entry-points") {
+                options.disassemble_entry_points = true;
+                options.respect_execute_flag = boolean("respectExecuteFlag", true);
+                options.maximum_disassembly_instructions = number("maximumInstructions", 100000U, 16000000U);
+            } else if (id == "embedded-media")
+                options.embedded_media = true;
+            else if (id == "external-entry-references")
+                options.external_entry_references = true;
+            else if (id == "function-id") {
+                options.function_id = true;
+                options.function_id_minimum_instructions = number("minimumInstructions", 10U);
+                options.function_id_maximum_matches = number("maximumMatches", 3U);
+                std::stringstream paths{text("databasePaths")};
+                for (std::string path; std::getline(paths, path, ';');)
+                    if (!path.empty())
+                        options.fid_database_paths.emplace_back(path);
+            } else if (id == "function-start-search") {
+                options.function_start_search = true;
+                options.function_start_after_code = boolean("afterCode", false);
+                options.function_start_after_data = boolean("afterData", false);
+                options.pattern_root = text("patternRoot");
+            } else if (id == "non-returning-functions") {
+                options.known_non_returning_functions = boolean("knownFunctions", true);
+                options.discovered_non_returning_functions = boolean("discoveredFunctions", true);
+                options.non_return_threshold = number("callSiteThreshold", 3U);
+                options.no_return_names_file = text("noReturnNamesFile");
+            } else if (id == "pdb-universal") {
+                options.pdb_universal = true;
+                options.pdb_path = text("pdbPath");
+            } else if (id == "pdb-msdia") {
+                options.pdb_msdia = true;
+                options.pdb_path = text("pdbPath");
+            } else if (id == "reference")
+                options.reference = true;
+            else if (id == "scalar-operand-references")
+                options.scalar_operand_references = true;
+            else if (id == "shared-return-calls") {
+                options.shared_return_calls = true;
+                options.shared_return_assume_contiguous_functions_only = boolean("contiguousOnly", true);
+                options.shared_return_allow_conditional_jumps = boolean("allowConditionalJumps", false);
+            } else if (id == "stack") {
+                options.stack = true;
+                options.create_stack_parameters = boolean("createParameters", false);
+            } else if (id == "subroutine-references")
+                options.subroutine_references = true;
+            else if (id == "variadic-function-signature-override")
+                options.variadic_function_signature_override = true;
+            else if (id == "windows-pe-x86-propagate-external-parameters")
+                options.windows_pe_x86_propagate_external_parameters = true;
+            else if (id == "windows-resource-reference")
+                options.windows_resource_reference = true;
+            else if (id == "x86-constant-reference")
+                options.x86_constant_reference = true;
+        }
+        if (selected_ids.contains("pdb-msdia") && selected_ids.contains("pdb-universal")) {
+            const auto configured_pdb_path = [&](std::string_view id) {
+                const auto* analyzer_settings = all_settings == nullptr ? nullptr : all_settings->find(id);
+                const auto* path = analyzer_settings == nullptr ? nullptr : analyzer_settings->find("pdbPath");
+                return path == nullptr ? std::string{} : path->string();
+            };
+            if (configured_pdb_path("pdb-msdia") != configured_pdb_path("pdb-universal"))
+                throw RpcError{-32602, "Both PDB analyzers must use the same PDB path"};
+        }
+        return options;
+    }
+
+    /// Executes selected native analyzers and returns their lifecycle events.
     [[nodiscard]] JsonValue analysis_start(const JsonValue& params) {
         if (!facade_)
             throw RpcError{-32001, "No project is open"};
         const auto* ids = params.find("analyzerIds");
-        if (ids == nullptr || !ids->is_array() || ids->array().empty())
-            throw RpcError{-32602, "analyzerIds must contain at least one analyzer"};
-        for (const auto& id : ids->array()) {
-            if (!id.is_string() || (id.string() != "pe-load" && id.string() != "native-analysis"))
-                throw RpcError{-32602, "Unsupported analyzer ID"};
-        }
-        run_native_analysis();
+        const auto options = selected_analysis_options(params);
+        run_native_analysis(options);
         JsonValue::Array events;
         for (const auto& id : ids->array()) {
             events.push_back(
-                object({{"analyzerId", id.string()}, {"phase", "started"}, {"message", "Started native analyzer"}}));
-            events.push_back(object({{"analyzerId", id.string()},
-                                     {"phase", "progress"},
-                                     {"message", "Committed native analysis projection"}}));
+                object({{"analyzerId", id.string()}, {"phase", "started"}, {"message", "Started analyzer"}}));
             events.push_back(object(
-                {{"analyzerId", id.string()}, {"phase", "completed"}, {"message", "Native analyzer completed"}}));
+                {{"analyzerId", id.string()}, {"phase", "progress"}, {"message", "Committed analyzer results"}}));
+            events.push_back(
+                object({{"analyzerId", id.string()}, {"phase", "completed"}, {"message", "Analyzer completed"}}));
         }
         return object({
             {"analysisId", "analysis." + std::to_string(listing_version_)},

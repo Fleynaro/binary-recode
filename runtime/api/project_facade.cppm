@@ -2,6 +2,7 @@ export module recode.runtime.api.project;
 
 import std;
 import recode.core;
+import analyzer;
 import recode.runtime.project.config;
 import recode.runtime.project.runtime_core;
 import recode.runtime.project.session;
@@ -29,6 +30,11 @@ public:
     /// Runs the project analysis lifecycle and returns committed revision evidence.
     [[nodiscard]] core::Result<project::AnalysisSummary> analyze() {
         return session_->analyze();
+    }
+
+    /// Runs analysis using the caller's selected analyzer options.
+    [[nodiscard]] core::Result<project::AnalysisSummary> analyze(recode::analyzer::AnalysisOptions options) {
+        return session_->analyze(std::move(options));
     }
 
     /// Returns a current lifecycle snapshot.
