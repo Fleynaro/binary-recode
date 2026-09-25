@@ -93,3 +93,47 @@ No findings.
 ## Final Follow-up Decision
 
 - [ ] Fix `HIGH-BINDING-001` before treating the C++ binding as complete.
+
+---
+
+## Analyzer Options Forwarding Review (2026-09-25)
+
+- [x] Scope confirmed: reviewed the `Project::analyze(AnalysisOptions)` adapter in [`project.cppm`](project.cppm) against backend base `4eca538`.
+- [x] Source inspected: binding imports, overload resolution, and delegation to the project facade.
+- [x] Tests inspected: binding target compilation plus the native selected-analyzer RPC integration test.
+- [x] Assumptions: this overload is a typed adapter; analyzer option mapping belongs to the RPC/backend service.
+- [x] Areas not inspected: unrelated debugger binding behavior recorded in the historical review above.
+- Reviewer: Kilo. Reviewed diff: uncommitted changes against `4eca538`, 2026-09-25.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings in the analyzer-forwarding diff.
+
+#### high
+
+- [x] No findings in the analyzer-forwarding diff.
+
+#### medium
+
+- [x] No findings in the analyzer-forwarding diff.
+
+#### low
+
+- [x] No findings in the analyzer-forwarding diff.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] The existing no-argument binding remains available and the new overload forwards strongly typed options without duplicating policy.
+- [x] The analyzer module is available through the project facade build dependency.
+
+### Validation And Residual Risks
+
+- [x] `build.bat bindings --no-test` passed and `build.bat rpc` compiled the project facade.
+- [x] `format.bat bindings` and `git diff --check` passed.
+- [x] `tidy.bat bindings --check` completed; module consumers are skipped by the current clang-tidy wrapper.
+
+### Unresolved Questions And Final Follow-Up Decision
+
+- [x] No binding API decision remains open; no analyzer-forwarding finding requires remediation.

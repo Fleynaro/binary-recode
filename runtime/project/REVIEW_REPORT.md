@@ -52,6 +52,66 @@
 ## Final Follow-Up Decision
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
 
+---
+
+## Analyzer Selection Review (2026-09-25)
+
+### Review Record
+
+- [x] Scope confirmed: reviewed the selected `AnalysisOptions` overload and its lifecycle interaction against backend base `4eca538`.
+- [x] Sources inspected: [`project_session.cppm`](project_session.cppm) and RPC caller [`../rpc/backend_service.cppm`](../rpc/backend_service.cppm).
+- [x] Tests inspected: [`../rpc/tests/backend_service_integration_tests.cppm`](../rpc/tests/backend_service_integration_tests.cppm); it exercises selected analysis on a fresh project, while a repeated-run experiment is recorded below.
+- [x] Assumptions: initial project analysis is the requested onboarding flow; users may still invoke the RPC again through other callers.
+- [x] Areas not inspected: scheduler internals and all concurrent event-store writers.
+- Reviewer: Kilo. Review date: 2026-09-25. Diff: uncommitted changes against `4eca538`.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings; remediation not applicable.
+
+#### high
+
+- [x] No findings; remediation not applicable.
+
+#### medium
+
+### MEDIUM-001: Repeated project analysis can fail on an optimistic revision conflict
+
+- [ ] Remediation pending; this pre-existing lifecycle behavior is outside the fresh-project analyzer-selection scope.
+- Source: [`project_session.cppm:467-469`](project_session.cppm#L467-L469) and [`project_session.cppm:588-608`](project_session.cppm#L588-L608).
+- Component: `ProjectSession::analyze_impl` scheduler-to-result commit boundary.
+- Technical evidence: a second `analysis/start` after a successful first run failed with `Project revision changed before commit (expected 577, current 580)`; an earlier reproduction reported expected revision 611 versus current 802.
+- Expected behavior: a subsequent analysis request should either complete against a stable revision or return a deliberate “already analyzed/retry” result before partial commit.
+- Actual behavior: the scheduler/event writers advance the log after the analysis snapshot, and the legacy projection commit can lose its optimistic-revision race.
+- Impact: callers attempting to rerun selected analyzers on an already analyzed project receive a failure instead of refreshed analyzer results. The requested onboarding flow runs once on a new project and passes.
+- Reproduction: create/open a project, call `analysis/start` with `ascii-strings`, then call it again with `ascii-strings` in the same project session.
+- Root cause: asynchronous scheduler/event-store changes can continue across the snapshot-to-commit interval; a one-time revision refresh did not eliminate the race and was removed.
+- Recommended fix: coordinate scheduler quiescence and result commits, or retry the commit from a reconciled canonical snapshot; retain a regression that runs analysis twice.
+- Regression risks: retries must not duplicate non-idempotent event projections or mark partial runs completed.
+- Relevant validation: the fresh-project selected-analyzer RPC regression passes; the repeated-run experiment failed as described. The attempted post-scheduler revision refresh also failed and is not retained.
+
+#### low
+
+- [x] No findings; remediation not applicable.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] Both public analysis entry points share one implementation; the established complete-profile route remains intact.
+- [x] The selected profile is moved into the legacy analysis context and the full-profile-only analyzer-count assertion remains scoped to the no-argument path.
+
+### Validation And Residual Risks
+
+- [x] Focused selected analysis on a fresh project passed through the native RPC integration test.
+- [x] `format.bat runtime` and `git diff --check` passed; `tidy.bat runtime --check` skipped module interfaces.
+- [x] Full-project build was not run; the full RPC suite passed earlier, and the final regression was rerun with a focused GTest filter.
+
+### Unresolved Questions And Final Follow-Up Decision
+
+- [x] No decision is needed to complete the one-time onboarding flow.
+- [ ] `MEDIUM-001` remains a follow-up candidate for repeated analysis lifecycle work.
+
 ## Review Addendum: Additional Caller Decompilation (2026-09-25)
 
 - Reviewer: Kilo, final self-review.

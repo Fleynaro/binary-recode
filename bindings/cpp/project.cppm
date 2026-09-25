@@ -2,6 +2,7 @@ export module recode.bindings.cpp.project;
 
 import std;
 import recode.core;
+import analyzer;
 import recode.runtime.api.project;
 import recode.runtime.project.config;
 import recode.bindings.cpp.commands;
@@ -23,6 +24,11 @@ public:
     /// Runs scheduler-backed automatic analysis.
     [[nodiscard]] core::Result<AnalysisResult> analyze() {
         return facade_->analyze();
+    }
+
+    /// Runs analysis with an explicit native analyzer profile.
+    [[nodiscard]] core::Result<AnalysisResult> analyze(recode::analyzer::AnalysisOptions options) {
+        return facade_->analyze(std::move(options));
     }
 
     /// Returns a stable read-only query view.

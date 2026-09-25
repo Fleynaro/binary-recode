@@ -405,8 +405,18 @@ public:
         return LoadSummary{state_.revision, image_->regions().size(), 0, std::nullopt, {}};
     }
 
-    /// Starts a deterministic analysis-run lifecycle over the current revision.
+    /// Starts analysis with the established complete native profile.
     [[nodiscard]] core::Result<AnalysisSummary> analyze() {
+        return analyze_impl(std::nullopt);
+    }
+
+    /// Starts analysis with one caller-selected analyzer option profile.
+    [[nodiscard]] core::Result<AnalysisSummary> analyze(legacy::AnalysisOptions options) {
+        return analyze_impl(std::move(options));
+    }
+
+    /// Runs the project analysis lifecycle and commits the selected analyzer results.
+    [[nodiscard]] core::Result<AnalysisSummary> analyze_impl(std::optional<legacy::AnalysisOptions> selected_options) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.analysis", operation_id, telemetry::SpanKind::internal, "analysis"};
@@ -469,7 +479,10 @@ public:
                                                          legacy_image.error().message));
         }
         legacy::AnalysisContext legacy_context(std::move(*legacy_image), config_.sleigh_specification.string());
-        configure_complete_legacy_profile(legacy_context);
+        if (selected_options)
+            legacy_context.options() = std::move(*selected_options);
+        else
+            configure_complete_legacy_profile(legacy_context);
         legacy::AutoAnalysisManager legacy_manager(legacy_context);
         legacy_manager.register_builtin_analyzers();
         const auto legacy_result = legacy_manager.analyze();
@@ -490,7 +503,7 @@ public:
         }
         std::set<std::string> unique_legacy_analyzers(legacy_result.executed_analyzers.begin(),
                                                       legacy_result.executed_analyzers.end());
-        if (unique_legacy_analyzers.size() != 34U) {
+        if (!selected_options && unique_legacy_analyzers.size() != 34U) {
             span.fail("Legacy analyzer profile did not execute the complete analyzer set");
             telemetry::log(telemetry::Severity::error, "analysis", "Legacy analyzer profile was incomplete",
                            std::array{telemetry::Field{"recode.program.id", config_.id.value()},
