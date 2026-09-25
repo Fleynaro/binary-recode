@@ -19,9 +19,12 @@ When a user renames a global variable in decompiled code in the frontend, the ne
 - 2026-09-25 19:48 UTC: During integration, verified primary `main` already uses `DAT_<address>` globals and newer `set_write_completed_hook` RPC API; updated the global regression lookup to rely on its address-stable ID and observed initial name rather than `iRam...`.
 - 2026-09-25 20:02 UTC: Backend task commit `b678654` was merged into primary `main`. Resolved the RPC review-report conflict by preserving the current-main report and appending this task's review.
 - 2026-09-25 20:02 UTC: Built the merged RPC backend with `build.bat rpc --no-test`, then rebuilt the RPC test target and passed the filtered `GeneratedGlobalRenamePropagatesAcrossFunctions` case in 33.14 seconds.
+- 2026-09-25 20:02 UTC: Frontend task commit `acfdd31` was merged into primary `main`; the contract review conflict was resolved while preserving current-main history. Post-merge `pnpm typecheck` passed for contracts, webview, and extension.
+- 2026-09-25 20:07 UTC: Verified both merge commits, independent task-branch ancestry, clean task checkouts, and clean primary `main` branches; no remote updates were made.
 
 ## Implementation Details
 
+- The paired checkout paths were resolved from this session's earlier task worktree creation and execution report, then confirmed with `git rev-parse --show-toplevel` and the two repositories' `git worktree list --porcelain`: backend task `C:/RE/wt/variable-rename/re` on `re/variable-rename`, frontend task `C:/RE/wt/variable-rename/re-vscode` on `re-vscode/variable-rename`; derived workspace root `C:/RE`.
 - Backend RPC currently assigns every non-stack/non-unique decompiler varnode a function-scoped `.parameter.<create-index>` ID, and applies variable rename overlays only to source whose function ID prefixes that ID. As a result, RAM-backed global symbols are treated as function-local parameters and cannot propagate to other functions: [`runtime/rpc/backend_service.cppm`](../runtime/rpc/backend_service.cppm).
 - TypeScript source-map contract has no `global` source entity type: [`contracts/src/index.ts`](../../re-vscode/contracts/src/index.ts).
 - The user-provided screenshot shows the same `iRam000000014000302c` global reference in multiple `filler_engine_*` functions and points to it in both the listing and the decompiled function editor.
@@ -38,6 +41,7 @@ When a user renames a global variable in decompiled code in the frontend, the ne
 - `tidy.bat rpc --check` could not analyze MSVC C++ module units because clang-tidy cannot consume their `.ifc` files. The command exited successfully after skipping all 13 translation units; focused build and integration tests passed instead.
 - The first filtered CTest after `--no-test` used a stale executable, reported success while matching zero GoogleTests, and was rejected as validation. `--gtest_list_tests` confirmed the case was absent. Running the normal `build.bat rpc` wrapper rebuilt the test executable; the filter then matched and passed the regression.
 - Backend merge conflicted in the module review report only. The merge base, primary `main` report, and task report were inspected. Resolution retained the primary report content and appended the global-rename review before completing the merge.
+- Frontend merge conflicted in `contracts/REVIEW_REPORT.md`. The main and task versions were reviewed; existing primary review history and the new global-source contract review were retained, and the merged contract passed typechecking.
 
 ## Validation
 
@@ -51,6 +55,8 @@ When a user renames a global variable in decompiled code in the frontend, the ne
 - One `Get-Date -AsUTC` timestamp command failed because Windows PowerShell 5.1 does not support `-AsUTC`; `[DateTime]::UtcNow` provided the completion timestamp instead.
 - In primary backend after the merge, `& .\build.bat rpc --no-test` succeeded (exact duration was not emitted; estimated 2-3 minutes from the recorded tool-call interval and dependency-graph refresh). A filtered `& .\build.bat rpc` then passed the RPC CTest target 1/1 in 33.50 seconds; `GeneratedGlobalRenamePropagatesAcrossFunctions` took 33.14 seconds. `--gtest_list_tests` confirmed the regression is registered.
 - One pre-rebuild filtered CTest command took 0.05 seconds but matched zero tests because the binary was stale; this was diagnosed and not counted as test coverage. The first full RPC suite pass (389.79 seconds) preceded the name-agnostic test update; the filtered pass above validates the updated test on current `main`.
+- After the frontend merge, `pnpm typecheck` passed for contracts, webview, and extension. The filtered CTest result was the focused backend integration test; no full project test suite was run during integration.
+- Both primary checkouts were rechecked clean and on `main`; `merge-base --is-ancestor` passed independently for `re/variable-rename` and `re-vscode/variable-rename`. Both configured upstream comparisons were `2 0` immediately after merge (local ahead 2, behind 0); a report-only backend commit was then prepared to record final merge IDs.
 
 ## Performance and Process Reflection
 
@@ -62,10 +68,11 @@ When a user renames a global variable in decompiled code in the frontend, the ne
 - For a similar task, start the focused RPC build earlier and retain its process result until CTest exits; avoid launching a second build while an earlier test process may still hold the executable. The module-only clang-tidy check currently provides no coverage for these MSVC C++ module units.
 - The worktree pair was created in one script invocation; no parallel worktree conflicts are known.
 - Integration occurred later in a separate user-requested session; its additional compile/test time is recorded above rather than included in the original 32-minute 20-second implementation duration.
+- Integration session elapsed time was approximately 20 minutes from 19:48 UTC to the 20:07 UTC final ancestry/status checks; most was spent on merge-report conflict preservation, the focused C++ rebuild, and typechecking.
 
 ## Final Outcome
 
 - The frontend can rename an address-backed global once and the generated source-map identity/name and source text stay consistent across all references in other functions.
 - The backend behavior is covered by the real-PE RPC integration regression; frontend contracts, formatting, and focused compilation/tests passed.
 - No requirements were intentionally omitted. Remaining limitations are that the rename overlay remains process-local, the RPC integration suite is slow, and clang-tidy cannot inspect the MSVC module consumers in this environment.
-- Work was performed in the requested paired worktrees and is being integrated into their corresponding primary checkouts. Task commits: backend `b678654`, frontend `acfdd31`. The backend merge is complete; the frontend merge remains pending final integration and verification.
+- Work was performed in the requested paired worktrees and both task branches were integrated into their corresponding primary checkouts. Backend task/merge commits: `b678654` / `1e8f3ea`; frontend task/merge commits: `acfdd31` / `ba5360c`. The branches are local only; no remote branch was updated.
