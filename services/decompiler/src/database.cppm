@@ -2281,6 +2281,14 @@ bool ScopeInternal::isNameUsed(const string& nm, const Scope* op2) const {
     return par->isNameUsed(nm, op2);
 }
 
+/// Build a unique source name from a symbol's storage and varnode properties.
+///
+/// \param addr is the storage address used to derive the default name.
+/// \param pc is the use point for non-address-tied storage.
+/// \param ct is the symbol's recovered datatype, if available.
+/// \param index is the local-name sequence and may be advanced for uniqueness.
+/// \param flags are the varnode properties that determine the naming category.
+/// \return a scope-unique identifier, using DAT_ labels for unnamed globals in the default data space.
 string ScopeInternal::buildVariableName(const Address& addr, const Address& pc, Datatype* ct, int4& index,
                                         uint4 flags) const {
     ostringstream s;
@@ -2298,6 +2306,10 @@ string ScopeInternal::buildVariableName(const Address& addr, const Address& pc, 
             } else
                 s << "unaff_" << unaffname;
         }
+    } else if (((flags & (Varnode::persist | Varnode::addrtied)) != 0) &&
+               addr.getSpace() == glb->getDefaultDataSpace()) {
+        // Match Ghidra's listing label style instead of native iRam-style fallback names.
+        s << "DAT_" << hex << addr.getOffset();
     } else if ((flags & Varnode::persist) != 0) {
         string spacename;
         spacename = glb->translate->getRegisterName(addr.getSpace(), addr.getOffset(), sz);

@@ -10,6 +10,8 @@ use explicit machine-code bytes and expected C from their corresponding examples
 reading Markdown at runtime. The tests feed those bytes through the compiled Sleigh fixture at
 the module-level [`../../sleigh_runtime/specifications/x86-64.sla`](../../sleigh_runtime/specifications/x86-64.sla), then
 run the real native flow, SSA, actions, and C printer.
+The generated-global examples also verify Ghidra-style `DAT_<hex-address>` names for unnamed
+objects in the default data space while provider-supplied names remain intact.
 
 [`decompiler_test_support.cppm`](decompiler_test_support.cppm) contains the shared test-only
 infrastructure: table/callback metadata providers, deterministic p-code providers, architecture

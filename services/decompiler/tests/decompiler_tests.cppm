@@ -1108,14 +1108,14 @@ void * __cdecl malloc(size_t _Size)
       sVar4 = _Size;
     }
     do {
-      if (iRam0000000142ce8908 == 0) {
+      if (DAT_142ce8908 == 0) {
         _FF_MSGBANNER();
         FUN_141714a74(0x1e);
         __crtExitProcess(0xff);
       }
-      iVar2 = (*pcRam0000000141786328)(iRam0000000142ce8908,0,sVar4);
+      iVar2 = (*DAT_141786328)(DAT_142ce8908,0,sVar4);
       if (iVar2 != 0) goto code_r0x00014170f58e;
-      if (iRam0000000142ce9440 == 0) {
+      if (DAT_142ce9440 == 0) {
         puVar3 = __doserrno();
         *(undefined4 *)puVar3 = 0xc;
         break;
@@ -1200,7 +1200,7 @@ void __cdecl UndefinedFunction_141500d88(undefined8 *param_1)
   int4 iVar2;
   undefined1 axVar3 [16];
 
-  axVar3._0_4_ = *(float4 *)param_1[2] + fRam000000014183d5dc;
+  axVar3._0_4_ = *(float4 *)param_1[2] + DAT_14183d5dc;
   iVar2 = (int4)axVar3._0_4_;
   if ((iVar2 != -0x80000000) && ((float4)iVar2 != axVar3._0_4_)) {
     axVar3._4_4_ = axVar3._0_4_;
@@ -1213,6 +1213,8 @@ void __cdecl UndefinedFunction_141500d88(undefined8 *param_1)
 }
 )";
         EXPECT_EQ(without_trailing_whitespace(result.c_source), expected_c);
+        EXPECT_NE(result.c_source.find("DAT_14183d5dc"), std::string::npos);
+        EXPECT_EQ(result.c_source.find("fRam000000014183d5dc"), std::string::npos);
     } catch (const ghidra::LowlevelError& error) {
         FAIL() << error.explain;
     } catch (const std::exception& error) {
@@ -1261,8 +1263,8 @@ TEST(DecompilerExamples, Example9TlsContextUpdateEndToEnd) {
             FunctionDescription{"UndefinedFunction_141500e30", entry, entry + function_bytes.size()});
         ASSERT_FALSE(result.raw_instructions.empty());
         ASSERT_FALSE(result.c_source.empty());
-        // The minimal architecture has no named GS/TLS or global-data
-        // provider, so those values remain generated memory symbols.
+        // Without GS/TLS or global-data metadata, memory references use generated
+        // DAT_ labels rather than typed address-space fallback names.
         const std::string expected_c = R"(
 void __cdecl UndefinedFunction_141500e30(longlong param_1)
 
@@ -1270,8 +1272,8 @@ void __cdecl UndefinedFunction_141500e30(longlong param_1)
   int8 in_register_00000118;
 
   *(undefined4 *)
-   (*(int8 *)(*(int8 *)(*(int8 *)(in_register_00000118 + 0x58) + (uint8)uRam0000000142ce816c * 8) +
-             0x830) + 0x68) = **(undefined4 **)(param_1 + 0x10);
+   (*(int8 *)(*(int8 *)(*(int8 *)(in_register_00000118 + 0x58) + (uint8)DAT_142ce816c * 8) + 0x830)
+   + 0x68) = **(undefined4 **)(param_1 + 0x10);
   return;
 }
 )";
@@ -1385,18 +1387,18 @@ void __cdecl FUN_141500bb0(int param_1,int param_2)
     xVar7 = 1;
     uVar6 = uVar3;
     do {
-      uVar5 = (uint8)uRam0000000142bec258;
+      uVar5 = (uint8)DAT_142bec258;
       iVar4 = uVar5 * 3;
-      uRam0000000142bec258 = uRam0000000142bec258 + (int2)xVar7;
-      *(undefined8 *)(iRam0000000142bec250 + uVar5 * 0x18) = 0;
-      *(int4 *)(iRam0000000142bec250 + 8 + uVar5 * 0x18) = (int4)uVar3;
+      DAT_142bec258 = DAT_142bec258 + (int2)xVar7;
+      *(undefined8 *)(DAT_142bec250 + uVar5 * 0x18) = 0;
+      *(int4 *)(DAT_142bec250 + 8 + uVar5 * 0x18) = (int4)uVar3;
       axVar8._8_8_ = 0;
       axVar8._0_8_ = uVar6;
       uVar1 = SUB168(ZEXT816(8) * axVar8,0);
       if (SUB168(ZEXT816(8) * axVar8,8) != 0) {
         uVar1 = 0xffffffffffffffff;
       }
-      iVar2 = iRam0000000142bec250;
+      iVar2 = DAT_142bec250;
       uVar1 = FUN_140001044(uVar1);
       *(undefined8 *)(iVar2 + 0x10 + iVar4 * 8) = uVar1;
       param_1 = param_1 - (int4)xVar7;
@@ -1480,8 +1482,8 @@ TEST(DecompilerExamples, Example11GlobalSlotRegistrationEndToEnd) {
             decompiler.decompile(FunctionDescription{"FUN_141500c44", entry, entry + function_bytes.size()});
         ASSERT_FALSE(result.raw_instructions.empty());
         ASSERT_FALSE(result.c_source.empty());
-        // The slot-search control flow matches 11.md; generated global
-        // symbols and narrowed temporaries reflect the current port metadata.
+        // The slot-search control flow matches 11.md; DAT_ globals and narrowed
+        // temporaries reflect the current port metadata.
         const std::string expected_c = R"(
 ulonglong __cdecl FUN_141500c44(longlong param_1,int param_2)
 
@@ -1491,22 +1493,22 @@ ulonglong __cdecl FUN_141500c44(longlong param_1,int param_2)
   uint8 uVar2;
 
   if (*(int4 *)(param_1 + 0x58) == 0) {
-    in_RAX = (int8 *)(uint8)uRam0000000142bec258;
+    in_RAX = (int8 *)(uint8)DAT_142bec258;
     uVar2 = 0;
     iVar1 = 0;
-    if ((uint4)uRam0000000142bec258 != 0) {
-      in_RAX = piRam0000000142bec250;
+    if ((uint4)DAT_142bec258 != 0) {
+      in_RAX = DAT_142bec250;
       do {
         if ((*in_RAX == 0) && ((int4)in_RAX[1] == param_2)) {
           *(int *)(param_1 + 0x58) = param_2;
-          *(int8 *)(param_1 + 0xb0) = piRam0000000142bec250[uVar2 * 3 + 2];
-          piRam0000000142bec250[uVar2 * 3] = param_1;
+          *(int8 *)(param_1 + 0xb0) = DAT_142bec250[uVar2 * 3 + 2];
+          DAT_142bec250[uVar2 * 3] = param_1;
           return CONCAT71((unkint7)((uint8)in_RAX >> 8),1);
         }
         iVar1 = iVar1 + 1;
         uVar2 = (uint8)((int4)uVar2 + 1);
         in_RAX = in_RAX + 3;
-      } while (iVar1 < (int8)(uint8)(uint4)uRam0000000142bec258);
+      } while (iVar1 < (int8)(uint8)(uint4)DAT_142bec258);
     }
   }
   return (uint8)in_RAX & 0xffffffffffffff00;
