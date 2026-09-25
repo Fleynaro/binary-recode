@@ -1,6 +1,6 @@
 # Runtime RPC Change Review
 
-## Review Scope
+## Review Metadata and Scope
 
 - [x] Review date: 2026-09-25.
 - [x] Reviewer: Kilo implementation agent.
@@ -10,7 +10,6 @@
 - [x] Test inspection: direct dispatch correlation test in [`tests/rpc_tests.cppm`](tests/rpc_tests.cppm) and the existing native backend integration suite.
 - [x] Validation status: focused RPC suite and post-change `--no-test` build passed; clang-tidy skipped the module consumers as documented below.
 - [x] Files/areas not inspected: non-Windows runtime behavior was not executed; it was source-inspected only. Full C++ validation was not repeated after comment-only formatting and the additive manifest process-name field.
-
 ## Findings
 
 ### Critical
@@ -128,3 +127,81 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium findings were identified; no remediation IDs are pending.
+
+---
+
+## Additional Review: Global Variable Rename Across Functions (2026-09-25)
+
+### Review Record
+
+- [x] Scope confirmed: reviewed address-based identity, global rename overlays, source-map entries, project cleanup, and cross-function generated source behavior.
+- [x] Reviewer/date: Kilo, 2026-09-25.
+- [x] Source inspected: [`backend_service.cppm`](backend_service.cppm), including `global_symbol_id`, `generated_function_artifact`, and global rename handling in `source/renameSymbol`.
+- [x] Regression inspected: [`GeneratedGlobalRenamePropagatesAcrossFunctions`](tests/backend_service_integration_tests.cppm), using the real PE fixture's shared global at `0x14000302C`.
+- [x] Assumptions: RAM-space varnode `(space, offset)` is a stable identity for this address-backed global; the generic frontend rename route accepts the new `global` entity type.
+- [x] Validation status: the original RPC suite passed before the test was made independent of its default global spelling; the updated focused test passed against current `main` after the RPC test target was rebuilt.
+- [x] Areas not inspected/executed: VS Code UI E2E was not run; persistence across process restarts remains outside existing rename semantics.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- Global identity includes address space and canonical address, so references to the same RAM address in different functions resolve to one entity.
+- The rename overlay is applied to generated C and corresponding markup contents, keeping source text and source-map ranges synchronized.
+- Project close clears both global rename overlays and discovered global names.
+- The regression exercises three real-PE functions that refer to the same global and verifies both generated text and source-map identity/name after rename.
+- New helper and test declarations have English documentation comments.
+
+## Reviewed Areas With No Findings
+
+- [x] `global_symbol_id` identity construction in [`backend_service.cppm`](backend_service.cppm)
+- [x] Global overlay application and source-map token transformation in [`backend_service.cppm`](backend_service.cppm)
+- [x] Rename validation, duplicate-name handling, and project cleanup in [`backend_service.cppm`](backend_service.cppm)
+- [x] Cross-function real fixture coverage in [`backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm)
+- [x] Frontend source-map entity spelling in [`SourceEntityType`](../../../re-vscode/contracts/src/index.ts)
+
+## Validation Results
+
+- [x] `& .\format.bat rpc` passed and formatted 13 RPC files; the final diff contains only intended source/test changes.
+- [x] `& .\build.bat rpc` passed; `recode_runtime_rpc_tests` passed 1/1 in 389.79 seconds, including `GeneratedGlobalRenamePropagatesAcrossFunctions`.
+- [x] `git diff --check` passed for the backend worktree.
+- [x] `& .\tidy.bat rpc --check` exited successfully, but clang-tidy processed zero files and skipped all 13 translation units because the module units depend on MSVC `.ifc` files.
+- [x] Against current `main`, `& .\build.bat rpc --no-test` passed, then a normal `build.bat rpc` with `GTEST_FILTER=BackendServiceIntegrationTest.GeneratedGlobalRenamePropagatesAcrossFunctions` rebuilt the test target and passed 1/1 CTest target; the selected case took 33.14 seconds.
+- [x] An initial filtered CTest run used a stale test executable from the `--no-test` build and matched zero tests (0.05 seconds). `--gtest_list_tests` confirmed the case was missing; rebuilding with the normal RPC wrapper registered and passed it.
+- [x] No changes to telemetry boundaries or environment-variable contracts were needed.
+
+## Unresolved Questions
+
+- None for the requested behavior.
+
+## Residual Risks
+
+- The rename overlay remains in-memory and is discarded when the project closes, matching existing variable rename behavior.
+- `clang-tidy` could not inspect these C++ module units in this MSVC build; compilation, formatting, and integration coverage provide validation instead.
+- RAM-space varnodes are treated as globals; the real fixture verifies the expected address-backed case, but other address spaces are not covered by this regression.
+
+## Follow-Up and Sign-Off
+
+- Critical findings: 0
+- High findings: 0
+- Medium findings: 0
+- Low findings: 0
+- [x] Finding remediation status: no findings require remediation.
+- [x] Final follow-up decision: no critical, high, or medium fixes are proposed; low-severity follow-up is not required.
+- [x] Reviewer sign-off: implementation and focused regression meet the reviewed scope, with the stated static-analysis limitation.

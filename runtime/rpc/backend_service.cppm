@@ -170,6 +170,11 @@ private:
         return output.str();
     }
 
+    /// Builds a stable rename identity for one address-backed global variable.
+    [[nodiscard]] static std::string global_symbol_id(std::string_view space, std::uint64_t offset) {
+        return "global." + std::string(space) + "." + address_string(offset);
+    }
+
     /// Returns the current UTC Unix timestamp in milliseconds for service-owned entities.
     [[nodiscard]] std::uint64_t current_time_millis() {
         const auto wall_clock = static_cast<std::uint64_t>(
@@ -644,6 +649,8 @@ private:
         source_artifacts_.clear();
         function_renames_.clear();
         variable_renames_.clear();
+        global_renames_.clear();
+        global_symbol_names_.clear();
         parameter_symbol_names_.clear();
         source_revision_ = 0;
         listing_version_ = 0;
@@ -1936,6 +1943,10 @@ private:
         for (const auto& [variable_id, rename] : variable_renames_)
             if (variable_id.starts_with(function.key.entity.value() + "."))
                 artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
+        for (const auto& [global_id, rename] : global_renames_) {
+            static_cast<void>(global_id);
+            artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
+        }
         if (const auto rename = function_renames_.find(function.key.entity.value()); rename != function_renames_.end())
             artifact.source =
                 replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
@@ -1981,6 +1992,10 @@ private:
             for (const auto& [variable_id, rename] : variable_renames_)
                 if (variable_id.starts_with(function.key.entity.value() + "."))
                     effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
+            for (const auto& [global_id, rename] : global_renames_) {
+                static_cast<void>(global_id);
+                effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
+            }
             if (const auto rename = function_renames_.find(function.key.entity.value());
                 rename != function_renames_.end())
                 effective_content =
@@ -2312,19 +2327,30 @@ private:
             });
             if (varnode == result->varnode_provenance.end() || varnode->high_variable_name.empty())
                 continue;
-            const bool parameter = varnode->space != "stack" && varnode->space != "unique";
-            const auto symbol_id = function.key.entity.value() + (parameter ? ".parameter." : ".local.") +
-                                   std::to_string(varnode->create_index);
-            const auto rename = variable_renames_.find(symbol_id);
+            const bool global = varnode->space == "ram";
+            const bool parameter = !global && varnode->space != "stack" && varnode->space != "unique";
+            const auto symbol_id = global ? global_symbol_id(varnode->space, varnode->offset)
+                                          : function.key.entity.value() + (parameter ? ".parameter." : ".local.") +
+                                                std::to_string(varnode->create_index);
+            const auto global_rename = global ? global_renames_.find(symbol_id) : global_renames_.end();
+            const auto variable_rename = global ? variable_renames_.end() : variable_renames_.find(symbol_id);
             const auto symbol_name =
-                rename == variable_renames_.end() ? varnode->high_variable_name : rename->second.second;
-            parameter_symbol_names_[symbol_id] = symbol_name;
+                global ? (global_rename == global_renames_.end() ? varnode->high_variable_name
+                                                                 : global_rename->second.second)
+                       : (variable_rename == variable_renames_.end() ? varnode->high_variable_name
+                                                                     : variable_rename->second.second);
+            if (global)
+                global_symbol_names_.try_emplace(symbol_id, varnode->high_variable_name);
+            else
+                parameter_symbol_names_[symbol_id] = symbol_name;
             const auto range = node_ranges.find(node.id);
             if (range == node_ranges.end())
                 continue;
             artifact.entries.push_back(object({
                 {"range", range_for(range->second.first, range->second.second)},
-                {"entityType", parameter ? "parameter" : "local"},
+                {"entityType", global      ? "global"
+                               : parameter ? "parameter"
+                                           : "local"},
                 {"entityId", symbol_id},
                 {"name", symbol_name},
             }));
@@ -3269,6 +3295,21 @@ private:
                     throw RpcError{-32602, "A parameter with that name already exists in the function"};
                 variable_renames_[id] = {known->second, name};
                 parameter_symbol_names_[id] = name;
+                found_symbol = true;
+                ++source_revision_;
+                refresh_model();
+            }
+            if (const auto known = global_symbol_names_.find(id); known != global_symbol_names_.end()) {
+                const auto duplicate = std::ranges::any_of(global_symbol_names_, [&](const auto& candidate) {
+                    const auto current = global_renames_.find(candidate.first);
+                    const auto& current_name =
+                        current == global_renames_.end() ? candidate.second : current->second.second;
+                    return candidate.first != id && current_name == name;
+                });
+                if (duplicate)
+                    throw RpcError{-32602, "A global variable with that name already exists"};
+                const auto current = global_renames_.find(id);
+                global_renames_[id] = {current == global_renames_.end() ? known->second : current->second.first, name};
                 found_symbol = true;
                 ++source_revision_;
                 refresh_model();
@@ -4782,6 +4823,8 @@ private:
     mutable std::map<std::string, GeneratedFunctionArtifact> source_artifacts_;
     std::map<std::string, std::pair<std::string, std::string>> function_renames_;
     std::map<std::string, std::pair<std::string, std::string>> variable_renames_;
+    std::map<std::string, std::pair<std::string, std::string>> global_renames_;
+    mutable std::map<std::string, std::string> global_symbol_names_;
     mutable std::map<std::string, std::string> parameter_symbol_names_;
     bool analyzed_{};
     mutable std::mutex mutex_;
