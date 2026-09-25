@@ -502,6 +502,27 @@ public:
                                                          std::to_string(unique_legacy_analyzers.size()) +
                                                          " unique analyzers; expected 34"));
         }
+        std::size_t repaired_provider_function_count = 0;
+        if (config_.promote_legacy_analysis) {
+            // PE unwind entries start as one-byte placeholders; complete them
+            // only at the boundary that publishes analyzer facts to consumers.
+            std::vector<legacy::Address> incomplete_provider_entries;
+            for (const auto& [entry, function] : legacy_context.functions()) {
+                if (function.provider_end && function.body.size() == 1U)
+                    incomplete_provider_entries.push_back(entry);
+            }
+            for (const auto entry : incomplete_provider_entries)
+                repaired_provider_function_count += legacy_context.rebuild_function_body(entry) ? 1U : 0U;
+            if (repaired_provider_function_count > 0) {
+                span.attribute("recode.analysis.repaired_provider_function_count",
+                               static_cast<std::int64_t>(repaired_provider_function_count));
+                telemetry::log(
+                    telemetry::Severity::debug, "analysis", "Rebuilt provider-bounded function bodies for promotion",
+                    std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                               telemetry::Field{"recode.analysis.repaired_provider_function_count",
+                                                static_cast<std::int64_t>(repaired_provider_function_count)}});
+            }
+        }
         std::vector<core::events::EventDraft> promoted_mutations;
         if (config_.promote_legacy_analysis) {
             // The legacy context is the compatibility implementation of
