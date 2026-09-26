@@ -823,6 +823,49 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_NE(initial_global_contents.find(original_name), std::string::npos) << initial_global_contents;
     initial_global_header.close();
 
+    const auto global_header_path = global_file->at("absolutePath").string();
+    const auto global_header_map = service().handle("source/map", object({{"documentPath", global_header_path}}));
+    const auto& global_entries = global_header_map.at("entries").array();
+    /// Finds the editable global identifier range that should activate rename/F2.
+    const auto global_name_entry = std::ranges::find_if(global_entries, [&](const auto& entry) {
+        return entry.at("entityId").string() == global_id && entry.at("editTarget").string() == "name";
+    });
+    /// Finds the editable declared-type range that should activate type assignment/context actions.
+    const auto global_type_entry = std::ranges::find_if(global_entries, [&](const auto& entry) {
+        return entry.at("entityId").string() == global_id && entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(global_name_entry, global_entries.end());
+    ASSERT_NE(global_type_entry, global_entries.end());
+    EXPECT_EQ(global_type_entry->at("typeId").string(), "type.uint4");
+    const auto name_range = global_name_entry->at("range");
+    const auto resolved_global_name =
+        service().handle("source/resolveSymbol", object({{"documentPath", global_header_path},
+                                                         {"line", name_range.at("startLine")},
+                                                         {"character", name_range.at("startCharacter")}}));
+    ASSERT_FALSE(resolved_global_name.is_null());
+    EXPECT_EQ(resolved_global_name.at("editTarget").string(), "name");
+    const auto type_range = global_type_entry->at("range");
+    const auto resolved_global_type =
+        service().handle("source/resolveSymbol", object({{"documentPath", global_header_path},
+                                                         {"line", type_range.at("startLine")},
+                                                         {"character", type_range.at("startCharacter")}}));
+    ASSERT_FALSE(resolved_global_type.is_null());
+    EXPECT_EQ(resolved_global_type.at("editTarget").string(), "type");
+    EXPECT_EQ(resolved_global_type.at("entityType").string(), "global");
+
+    const auto type_changed = service().handle(
+        "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", "type.uint8"}, {"targetKind", "global"}}));
+    EXPECT_EQ(type_changed.at("entityId").string(), global_id);
+    EXPECT_TRUE(std::ranges::any_of(type_changed.at("changedFiles").array(),
+                                    [](const auto& path) { return path.string() == "globals/default.h"; }));
+    std::ifstream typed_global_header(global_header_path, std::ios::binary);
+    ASSERT_TRUE(typed_global_header);
+    const std::string typed_global_contents((std::istreambuf_iterator<char>(typed_global_header)),
+                                            std::istreambuf_iterator<char>());
+    EXPECT_NE(typed_global_contents.find("extern uint8 " + original_name + ";"), std::string::npos)
+        << typed_global_contents;
+    typed_global_header.close();
+
     const auto renamed = service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", "lol"}}));
     EXPECT_EQ(renamed.at("entityId").string(), global_id);
     EXPECT_GE(renamed.at("changedFiles").array().size(), 3U);

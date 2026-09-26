@@ -63,7 +63,10 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
    their decompiler markup references a RAM-backed global. Global declarations
    import their canonical type-file headers when type metadata is available and
    otherwise use a fixed-width integer type inferred from the referenced storage
-   size. The extension's F12 provider resolves global uses to these declarations.
+   size. Header source maps expose editable name and type tokens for F2 and
+   context-menu actions. Global type changes update the shared declaration and
+   are retained as backend-session overrides, like global rename overlays. The
+   extension's F12 provider resolves global uses to these declarations.
    The function header includes the canonical signature and local-variable type
    headers, plus `types/primitives.h` when the decompiled declaration uses
    primitive aliases such as `int4`. The source inherits those dependencies

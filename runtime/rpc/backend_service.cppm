@@ -535,6 +535,7 @@ private:
         std::ranges::sort(instructions_,
                           [](const auto& left, const auto& right) { return left.key.address < right.key.address; });
         source_artifacts_.clear();
+        generated_global_symbols_.clear();
         std::size_t next_function = 0;
         for (std::size_t instruction_index = 0; instruction_index < instructions_.size(); ++instruction_index) {
             const auto& instruction = instructions_[instruction_index];
@@ -652,7 +653,9 @@ private:
         function_renames_.clear();
         variable_renames_.clear();
         global_renames_.clear();
+        global_type_overrides_.clear();
         global_symbol_names_.clear();
+        generated_global_symbols_.clear();
         parameter_symbol_names_.clear();
         source_revision_ = 0;
         listing_version_ = 0;
@@ -1967,14 +1970,13 @@ private:
         if (globals_error)
             throw RpcError{-32001, "Unable to remove stale generated global source: " + globals_error.message()};
         std::vector<std::pair<const core::FunctionSnapshot*, const GeneratedFunctionArtifact*>> artifacts;
-        std::map<std::string, GeneratedGlobalSymbol> global_symbols;
         artifacts.reserve(functions_.size());
         for (const auto& function : functions_) {
             const auto& artifact = generated_function_artifact(function);
-            for (const auto& symbol : artifact.globals)
-                global_symbols.try_emplace(symbol.id, symbol);
             artifacts.emplace_back(&function, &artifact);
         }
+        auto global_symbols = collect_generated_global_symbols();
+        generated_global_symbols_ = global_symbols;
         const auto globals_relative_path = std::filesystem::path{"globals/default.h"};
         const auto globals_source_path = root / globals_relative_path;
         write_generated(globals_source_path, generated_global_file(global_symbols), error);
@@ -2370,6 +2372,104 @@ private:
         return result;
     }
 
+    /// Maps the storage width of an untyped global to its generated unsigned primitive type.
+    [[nodiscard]] static std::string primitive_global_type_id(std::uint32_t size) {
+        switch (size) {
+            case 1:
+                return "type.uint1";
+            case 2:
+                return "type.uint2";
+            case 4:
+                return "type.uint4";
+            case 8:
+                return "type.uint8";
+            default:
+                return {};
+        }
+    }
+
+    /// Creates editable name and type ranges for every global declaration in the shared header.
+    [[nodiscard]] JsonValue::Array
+    generated_global_source_entries(const std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
+        JsonValue::Array entries;
+        const auto source = generated_global_file(symbols);
+        std::vector<std::string> lines;
+        std::size_t line_start = 0;
+        while (line_start <= source.size()) {
+            const auto line_end = source.find('\n', line_start);
+            lines.push_back(
+                source.substr(line_start, line_end == std::string::npos ? std::string::npos : line_end - line_start));
+            if (line_end == std::string::npos)
+                break;
+            line_start = line_end + 1U;
+        }
+        for (const auto& [id, symbol] : symbols) {
+            const auto marker = "// <recode-global id=\"" + id + "\">";
+            // The marker immediately precedes the editable declaration in generated_global_file.
+            const auto marker_line =
+                std::ranges::find_if(lines, [&](const auto& candidate) { return candidate == marker; });
+            if (marker_line == lines.end())
+                continue;
+            const auto declaration_index = static_cast<std::size_t>(std::distance(lines.begin(), marker_line)) + 1U;
+            if (declaration_index >= lines.size())
+                continue;
+            const auto declaration = std::string_view{lines[declaration_index]};
+            const auto name_position = find_identifier(declaration, symbol.name);
+            if (!name_position)
+                continue;
+            const auto line = static_cast<std::uint32_t>(declaration_index);
+            entries.push_back(
+                object({{"range", source_range(line, static_cast<std::uint32_t>(*name_position), line,
+                                               static_cast<std::uint32_t>(*name_position + symbol.name.size()))},
+                        {"entityType", "global"},
+                        {"entityId", id},
+                        {"name", symbol.name},
+                        {"editTarget", "name"}}));
+
+            auto type_id = symbol.type_id.empty() ? primitive_global_type_id(symbol.size) : symbol.type_id;
+            if (type_id.empty())
+                type_id = "type.uint1";
+            auto type = facade_ ? facade_->query()->data_type(type_id) : std::nullopt;
+            if (!type)
+                continue;
+            const auto outer_type_kind = type->kind;
+            std::set<std::string> visited;
+            while ((type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) &&
+                   visited.insert(type->id).second) {
+                type = facade_->query()->data_type(type->element_type);
+                if (!type)
+                    break;
+            }
+            if (!type)
+                continue;
+            const auto type_position = find_identifier(declaration.substr(0, *name_position), type->name);
+            if (!type_position)
+                continue;
+            entries.push_back(
+                object({{"range", source_range(line, static_cast<std::uint32_t>(*type_position), line,
+                                               static_cast<std::uint32_t>(*type_position + type->name.size()))},
+                        {"entityType", "global"},
+                        {"entityId", id},
+                        {"name", symbol.name},
+                        {"typeId", type_id},
+                        {"typeKind", type_wire_kind(outer_type_kind)},
+                        {"editTarget", "type"}}));
+        }
+        return entries;
+    }
+
+    /// Matches the canonical global header by its root-relative or absolute generated path.
+    [[nodiscard]] bool is_global_header_path(std::string_view path) const {
+        std::string normalized{path};
+        std::ranges::replace(normalized, '\\', '/');
+        const auto relative = std::string_view{"globals/default.h"};
+        if (normalized == relative || normalized == "recode/globals/default.h")
+            return true;
+        auto absolute = (std::filesystem::path(descriptor_.rootPath) / "recode" / relative).generic_string();
+        std::ranges::replace(absolute, '\\', '/');
+        return normalized == absolute;
+    }
+
     /// Stores the generated C text and the exact ranges used by both navigation
     /// directions. The JSON arrays are cached because source/tree, source/map,
     /// and source/resolveSymbol must observe one immutable publication.
@@ -2384,6 +2484,30 @@ private:
         JsonValue::Array entries;
         JsonValue::Array instruction_mappings;
     };
+
+    /// Collects stable global declarations and applies process-local type overlays and width defaults.
+    [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol> collect_generated_global_symbols() const {
+        std::map<std::string, GeneratedGlobalSymbol> symbols;
+        for (const auto& function : functions_) {
+            const auto& artifact = generated_function_artifact(function);
+            for (const auto& source_symbol : artifact.globals) {
+                auto symbol = source_symbol;
+                if (const auto type = global_type_overrides_.find(symbol.id); type != global_type_overrides_.end())
+                    symbol.type_id = type->second;
+                else if (symbol.type_id.empty())
+                    symbol.type_id = primitive_global_type_id(symbol.size);
+                const auto [existing, inserted] = symbols.try_emplace(symbol.id, std::move(symbol));
+                if (!inserted) {
+                    if (const auto type = global_type_overrides_.find(source_symbol.id);
+                        type != global_type_overrides_.end())
+                        existing->second.type_id = type->second;
+                    else if (!source_symbol.type_id.empty())
+                        existing->second.type_id = source_symbol.type_id;
+                }
+            }
+        }
+        return symbols;
+    }
 
     /// Converts a half-open source range into the wire representation shared by
     /// the extension host and WebView.
@@ -3017,6 +3141,15 @@ private:
         const auto path = required_string(params, "documentPath");
         JsonValue::Array entries;
         JsonValue::Array mappings;
+        if (is_global_header_path(path)) {
+            if (generated_global_symbols_.empty())
+                generated_global_symbols_ = collect_generated_global_symbols();
+            entries = generated_global_source_entries(generated_global_symbols_);
+            return object({{"documentPath", path},
+                           {"sourceVersion", static_cast<std::int64_t>(source_version())},
+                           {"entries", std::move(entries)},
+                           {"instructionMappings", std::move(mappings)}});
+        }
         if (facade_) {
             for (const auto& file : facade_->query()->data_type_files()) {
                 if (path.find(file.relative_path) == std::string::npos)
@@ -3154,6 +3287,24 @@ private:
         std::string normalized_path = path;
         std::ranges::replace(normalized_path, '\\', '/');
         bool known_document = false;
+        if (is_global_header_path(normalized_path)) {
+            known_document = true;
+            // Reuse the editor source-map ranges so cursor resolution and F2/context selection stay aligned.
+            const auto mappings = source_map(object({{"documentPath", path}}));
+            for (const auto& entry : mappings.at("entries").array()) {
+                const auto& range = entry.at("range");
+                const auto start_line = range.at("startLine").integer();
+                const auto start_character = range.at("startCharacter").integer();
+                const auto end_line = range.at("endLine").integer();
+                const auto end_character = range.at("endCharacter").integer();
+                if (line < start_line || line > end_line || (line == start_line && character < start_character) ||
+                    (line == end_line && character >= end_character))
+                    continue;
+                auto result = entry.object();
+                result.emplace("documentPath", path);
+                return JsonValue{std::move(result)};
+            }
+        }
         if (facade_) {
             for (const auto& file : facade_->query()->data_type_files()) {
                 std::string normalized_relative_path = file.relative_path;
@@ -3616,6 +3767,28 @@ private:
                 params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
             if (!facade_ || !facade_->query()->data_type(target))
                 throw RpcError{-32602, "Unknown assigned data type: " + target};
+            if (target_kind == "global") {
+                if (!global_symbol_names_.contains(id))
+                    throw RpcError{-32602, "Unknown global variable: " + id};
+                const auto type = facade_->query()->data_type(target);
+                if (!type || type->kind == core::DataTypeKind::void_type || type->kind == core::DataTypeKind::unknown ||
+                    type->kind == core::DataTypeKind::function_definition)
+                    throw RpcError{-32602, "A global variable requires a concrete object data type"};
+                global_type_overrides_[id] = target;
+                ++source_revision_;
+                refresh_model();
+                auto result = type_mutation_result(id, source_version(), target);
+                // Keep notifications unique if the assigned type file is already in the impact set.
+                const auto append_global_header = [&](std::string_view key) {
+                    auto& paths = result.object().at(std::string{key}).array();
+                    if (std::ranges::none_of(paths,
+                                             [](const auto& path) { return path.string() == "globals/default.h"; }))
+                        paths.emplace_back("globals/default.h");
+                };
+                append_global_header("changedFiles");
+                append_global_header("invalidatedFiles");
+                return result;
+            }
             if (target_kind == "return-type") {
                 for (const auto& function : functions_) {
                     if (function.key.entity.value() != owner_type_id)
@@ -5434,7 +5607,9 @@ private:
     std::map<std::string, std::pair<std::string, std::string>> function_renames_;
     std::map<std::string, std::pair<std::string, std::string>> variable_renames_;
     std::map<std::string, std::pair<std::string, std::string>> global_renames_;
+    std::map<std::string, std::string> global_type_overrides_;
     mutable std::map<std::string, std::string> global_symbol_names_;
+    mutable std::map<std::string, GeneratedGlobalSymbol> generated_global_symbols_;
     mutable std::map<std::string, std::string> parameter_symbol_names_;
     bool analyzed_{};
     mutable std::mutex mutex_;

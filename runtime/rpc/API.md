@@ -138,10 +138,10 @@ Every method below is a JSON-RPC method name (not a REST route). Empty parameter
 | Method | Parameters | Result and behavior |
 |---|---|---|
 | `source/tree` | `{}` | `GeneratedSourceTree`: generated files and current source version. |
-| `source/map` | `SourceMapRequest`: `documentPath`. | `SourceMapDocument`: source entity ranges and instruction mappings for that generated document. |
-| `source/resolveSymbol` | `ResolveSymbolRequest`: `documentPath`, zero-based `line`, zero-based `character`. | `ResolveSymbolResponse` or `null`; includes entity identity, range, edit target, owner/type metadata where available. Use this to resolve a symbol before editing it. |
+| `source/map` | `SourceMapRequest`: `documentPath`. | `SourceMapDocument`: source entity ranges and instruction mappings for that generated document. `globals/default.h` maps both the global name (`editTarget: name`) and declared type (`editTarget: type`) to the stable global ID. |
+| `source/resolveSymbol` | `ResolveSymbolRequest`: `documentPath`, zero-based `line`, zero-based `character`. | `ResolveSymbolResponse` or `null`; includes entity identity, range, edit target, owner/type metadata where available. Global declaration names and types resolve as `entityType: global`; use this to resolve a symbol before editing it. |
 | `source/renameSymbol` | `RenameSymbolRequest`: `symbolId`, `newName`. | `MutationResponse`: entity ID, changed/removed/invalidated files, new source version. |
-| `source/setSymbolType` | `SetSymbolTypeRequest`: `symbolId`, `typeId`; optional `ownerTypeId`, `targetKind` (`field`, `parameter`, `return-type`, `typedef`). | `MutationResponse`. Use `source/resolveSymbol` or source-map data to get the exact editable entity ID. |
+| `source/setSymbolType` | `SetSymbolTypeRequest`: `symbolId`, `typeId`; optional `ownerTypeId`, `targetKind` (`field`, `parameter`, `return-type`, `typedef`, `global`). | `MutationResponse`. For `targetKind: global`, `symbolId` is the stable global ID; the selected type is applied to its declaration in `globals/default.h` and the header is invalidated. Global type overrides are process-local, matching global rename overlays. Use `source/resolveSymbol` or source-map data to get the exact editable entity ID. |
 | `source/setEnumValue` | `SetEnumValueRequest`: `symbolId`, signed 64-bit enum `value` encoded as a decimal string. | `MutationResponse`. |
 | `source/setComment` | `SetSymbolCommentRequest`: `symbolId`, `comment`; optional `ownerTypeId`. | `MutationResponse`. An empty comment clears the comment. |
 | `source/refreshEntity` | `RefreshEntityRequest`: `entityId`. | `MutationResponse` after regenerating the selected entity's source. |

@@ -321,3 +321,70 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium fixes are proposed from this review; no finding remediation IDs are pending.
+
+---
+
+## Interactive Global Declarations Review (2026-09-26)
+
+### Review Record
+
+- [x] Scope confirmed: reviewed editable global name/type source maps, `source/resolveSymbol`, global `source/setSymbolType`, overlay lifecycle, affected-file notifications, and native regression coverage.
+- [x] Reviewer/date: Kilo implementation agent, 2026-09-26.
+- [x] Diff reviewed: uncommitted changes against `HEAD` in [`backend_service.cppm`](backend_service.cppm), [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm), [`API.md`](API.md), and [`README.md`](README.md).
+- [x] Source inspection: `source_tree`, `source_map`, `source_resolve_symbol`, `source_mutation`, global declaration rendering, artifact refresh, and project close/reset paths.
+- [x] Test inspection: [`GeneratedGlobalRenamePropagatesAcrossFunctions`](tests/backend_service_integration_tests.cppm) now covers editable source-map ranges, cursor resolution, global type mutation, header invalidation, and rename propagation.
+- [x] Assumptions: global type assignment is a backend-session override because the current software-model projection has no persisted global data-object mutation API; supported type IDs must already exist in the project model.
+- [x] Areas not inspected: real-binary custom global typing, persistence across backend restart, and non-Windows compilation were not exercised.
+- [x] Validation status: the focused global test passed. The full RPC suite passed 28/31; the same three unrelated cases passed when rerun under a focused filter.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings; remediation not applicable.
+
+#### high
+
+- [x] No findings; remediation not applicable.
+
+#### medium
+
+- [x] No confirmed defects in this diff; process-local type assignment is explicitly documented and follows existing global rename-overlay lifetime.
+
+#### low
+
+- [x] No findings; remediation not applicable.
+
+### Verified Strengths
+
+- [x] Both declaration tokens retain the stable RAM global ID, while `editTarget` separates rename from type actions.
+- [x] Name/type source-map entries and cursor resolution share the same generated declaration ranges.
+- [x] Type assignment validates a concrete object type, refreshes cached artifacts, regenerates the header, and includes it in both changed and invalidated paths.
+- [x] Primitive-width defaults and custom canonical types use the same declaration/type-header rendering path.
+
+### Reviewed Areas With No Findings
+
+- [x] Global ID collection and type-overlay merge in [`backend_service.cppm`](backend_service.cppm).
+- [x] Header path recognition and zero-based range boundaries in [`backend_service.cppm`](backend_service.cppm).
+- [x] Global type mutation rejects void, unknown, and function-definition types before refreshing generated state.
+
+### Validation Results
+
+- [x] Focused `build.bat rpc` global declaration/type/rename regression passed.
+- [x] Full `build.bat rpc`: 28/31 passed on the full run; `HighPcodeQueryExposesStructuredSsaForKnownFunction`, `GeneratedCallInstructionMapsToCallExpression`, and `GeneratedFunctionIncludesUseRootRelativePaths` failed in suite context and passed together in the filtered rerun. No baseline-at-HEAD run was performed.
+- [x] `format.bat rpc` and native `git diff --check` passed.
+- [x] `tidy.bat rpc --check` skipped all 15 MSVC `.ifc` module consumers and analyzed zero files.
+
+### Unresolved Questions
+
+- [x] No API or editor-context decision remains open.
+
+### Residual Risks
+
+- [x] Type overrides are intentionally process-local; reconnect persistence would require a persisted global data-object/type-assignment model.
+- [x] `SoftwareModelProjection::data_objects()` currently returns an empty vector, so analyzed custom global type associations are not automatically available unless supplied by a later typed-data source.
+- [x] The three full-suite RPC failures remain without a baseline comparison; isolated passing runs indicate suite-order/environment sensitivity but do not prove pre-existing status.
+
+### Final Follow-Up Decision
+
+- [x] No confirmed critical, high, or medium findings require fixes; no remediation IDs are pending.
