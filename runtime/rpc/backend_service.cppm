@@ -363,7 +363,9 @@ private:
         });
     }
 
-    /// Converts one native function to metadata used by source/listing views.
+    /// Converts one native function into metadata used by source, listing, and prototype editing views.
+    /// @param function Canonical function snapshot to describe.
+    /// @return JSON metadata whose parameter names include active process-local rename overlays.
     [[nodiscard]] JsonValue function_metadata(const core::FunctionSnapshot& function) const {
         auto result = function_summary(function).object();
         auto signature = function.signature;
@@ -372,6 +374,13 @@ private:
             if (decompiled && !decompiled->c_source.empty())
                 signature = function_signature_for_source(function, decompiled->c_source);
         }
+        // Keep metadata reads consistent with source and source-map views for process-local parameter renames.
+        if (signature)
+            for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
+                const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                if (const auto rename = variable_renames_.find(parameter_id); rename != variable_renames_.end())
+                    signature->parameters[index].name = rename->second.second;
+            }
         result.emplace("signature", signature ? function_signature_text(function.name, *signature) : function.name);
         result.emplace("returnType", signature ? type_name_for_id(signature->return_type.value()) : "unknown");
         result.emplace("namespace", function.namespace_name);
@@ -699,8 +708,9 @@ private:
         });
     }
 
-    /// Refreshes the indexed instruction view from the canonical projection.
-    void refresh_model() {
+    /// Refreshes indexed views from the canonical projection and optionally preserves unaffected source artifacts.
+    /// @param preserve_source_artifacts Keeps cached generated source for entities outside a scoped overlay mutation.
+    void refresh_model(bool preserve_source_artifacts = false) {
         instructions_.clear();
         function_index_by_entry_.clear();
         instruction_index_by_address_.clear();
@@ -754,7 +764,8 @@ private:
         }
         for (std::size_t index = 0; index < instructions_.size(); ++index)
             instruction_index_by_address_.try_emplace(instructions_[index].key.address, index);
-        source_artifacts_.clear();
+        if (!preserve_source_artifacts)
+            source_artifacts_.clear();
         generated_global_symbols_.clear();
         std::size_t next_function = 0;
         for (std::size_t instruction_index = 0; instruction_index < instructions_.size(); ++instruction_index) {
@@ -804,6 +815,13 @@ private:
             image_id_ = "image." + descriptor_.id;
             listing_version_ = query->current_revision().value;
         }
+    }
+
+    /// Evicts generated source for one function after a parameter or local name overlay changes.
+    /// @param function_id Stable ID of the function whose source artifact must be regenerated.
+    void invalidate_function_source_artifacts(std::string_view function_id) {
+        const auto prefix = std::string{function_id} + ":";
+        std::erase_if(source_artifacts_, [&](const auto& artifact) { return artifact.first.starts_with(prefix); });
     }
 
     /// Writes the user-visible project descriptor after successful PE loading.
@@ -1827,6 +1845,12 @@ private:
             throw RpcError{-32602, committed.error().message};
         if (committed->status != core::contracts::CommandStatus::completed)
             throw RpcError{-32001, "Function prototype assignment did not complete"};
+        // A complete prototype replaces every parameter name, so discard stale process-local parameter overlays.
+        const auto parameter_prefix = function_id + ".parameter.";
+        std::erase_if(variable_renames_,
+                      [&](const auto& rename) { return rename.first.starts_with(parameter_prefix); });
+        std::erase_if(parameter_symbol_names_,
+                      [&](const auto& parameter) { return parameter.first.starts_with(parameter_prefix); });
         refresh_model();
         ++source_revision_;
         const auto revision = committed->committed_revision.value_or(core::Revision{source_version()});
@@ -3051,10 +3075,10 @@ private:
         return source;
     }
 
-    /// Returns the revision-sensitive cache key for one generated function artifact.
+    /// Returns the canonical-revision cache key; process-local overlays explicitly invalidate their affected artifacts.
     [[nodiscard]] std::string source_artifact_cache_key(const core::FunctionSnapshot& function) const {
         const auto revision = facade_ ? facade_->query()->current_revision().value : std::uint64_t{};
-        return function.key.entity.value() + ":" + std::to_string(revision) + ":" + std::to_string(source_revision_);
+        return function.key.entity.value() + ":" + std::to_string(revision);
     }
 
     /// Creates a generated C artifact from the native decompiler and maps
@@ -3593,10 +3617,25 @@ private:
             if (varnode == result->varnode_provenance.end() || varnode->high_variable_name.empty())
                 continue;
             const bool global = varnode->space == "ram";
-            const bool parameter = !global && varnode->space != "stack" && varnode->space != "unique";
+            std::optional<std::size_t> parameter_ordinal;
+            if (!global && artifact.signature) {
+                for (std::size_t index = 0; index < artifact.signature->parameters.size(); ++index) {
+                    const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                    const auto rename = variable_renames_.find(parameter_id);
+                    const auto& parameter_name = artifact.signature->parameters[index].name;
+                    const auto effective_name =
+                        rename == variable_renames_.end() ? parameter_name : rename->second.second;
+                    if (varnode->high_variable_name == parameter_name ||
+                        varnode->high_variable_name == effective_name) {
+                        parameter_ordinal = index;
+                        break;
+                    }
+                }
+            }
+            const bool parameter = parameter_ordinal.has_value();
             const auto symbol_id = global ? global_symbol_id(varnode->space, varnode->offset)
                                           : function.key.entity.value() + (parameter ? ".parameter." : ".local.") +
-                                                std::to_string(varnode->create_index);
+                                                std::to_string(parameter ? *parameter_ordinal : varnode->create_index);
             const auto global_rename = global ? global_renames_.find(symbol_id) : global_renames_.end();
             const auto variable_rename = global ? variable_renames_.end() : variable_renames_.find(symbol_id);
             const auto symbol_name =
@@ -3636,6 +3675,48 @@ private:
             {"values", artifact.high_pcode_values},
             {"instructions", artifact.high_pcode_instructions},
         });
+    }
+
+    /// Adds exact declaration-token source-map entries so generated C++ parameter names resolve to stable IDs.
+    /// @param entries Source-map entries to extend; this method appends one entry for each mapped parameter name.
+    /// @param function Function that owns the parameter identities.
+    /// @param source Generated declaration text used to calculate the token ranges.
+    /// @param signature Signature whose parameter order and types define stable ordinal IDs.
+    void append_function_parameter_name_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
+                                                std::string_view source,
+                                                const std::optional<core::FunctionSignature>& signature) const {
+        if (!signature || signature->parameters.empty())
+            return;
+        const auto name_offset = source.find(function.name);
+        if (name_offset == std::string_view::npos)
+            return;
+        const auto open = source.find('(', name_offset + function.name.size());
+        const auto close = open == std::string_view::npos ? std::string_view::npos : source.find(')', open + 1U);
+        if (open == std::string_view::npos || close == std::string_view::npos)
+            return;
+
+        auto segment_start = open + 1U;
+        for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
+            const auto comma = source.find(',', segment_start);
+            const auto segment_end = comma == std::string_view::npos || comma > close ? close : comma;
+            const auto segment = source.substr(segment_start, segment_end - segment_start);
+            const auto& parameter = signature->parameters[index];
+            const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+            const auto rename = variable_renames_.find(parameter_id);
+            const auto& effective_name = rename == variable_renames_.end() ? parameter.name : rename->second.second;
+            if (const auto name_position = find_identifier(segment, effective_name)) {
+                const auto [start_line, start_character] = source_position(source, segment_start + *name_position);
+                const auto [end_line, end_character] =
+                    source_position(source, segment_start + *name_position + effective_name.size());
+                entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
+                                          {"entityType", "parameter"},
+                                          {"entityId", parameter_id},
+                                          {"name", effective_name},
+                                          {"typeId", parameter.type.value()},
+                                          {"ownerTypeId", function.key.entity.value()}}));
+            }
+            segment_start = segment_end + 1U;
+        }
     }
 
     /// Produces the matching readonly function declaration header.
@@ -3692,6 +3773,9 @@ private:
             append_function_prototype_range_entry(entries, function, header, declaration_search_start);
         } else {
             entries = artifact.entries;
+            // Refresh the declaration parameter ranges from the signature snapshot as a stable F2 fallback.
+            append_function_parameter_name_entries(entries, function, artifact.source,
+                                                   artifact.signature ? artifact.signature : function.signature);
             mappings = artifact.instruction_mappings;
         }
         return object({{"documentPath", std::string{path}},
@@ -4136,6 +4220,10 @@ private:
                 continue;
             known_document = true;
             const auto mapped = source_map(object({{"documentPath", path}}));
+            const JsonValue* best_entry = nullptr;
+            std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
+            std::int64_t best_character_span = std::numeric_limits<std::int64_t>::max();
+            bool best_is_fallback = true;
             for (const auto& entry : mapped.at("entries").array()) {
                 const auto& range = entry.at("range");
                 const auto start_line = range.at("startLine").integer();
@@ -4144,11 +4232,29 @@ private:
                 const auto end_character = range.at("endCharacter").integer();
                 const bool after_start = line > start_line || (line == start_line && character >= start_character);
                 const bool before_end = line < end_line || (line == end_line && character < end_character);
-                if (after_start && before_end) {
-                    auto result = entry.object();
-                    result.emplace("documentPath", path);
-                    return JsonValue(std::move(result));
+                if (!after_start || !before_end)
+                    continue;
+
+                // Broad prototype ranges overlap parameter names and must not hide their precise identities.
+                const auto line_span = end_line - start_line;
+                const auto character_span =
+                    line_span == 0 ? end_character - start_character : std::numeric_limits<std::int64_t>::max();
+                const bool is_fallback =
+                    entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "prototype";
+                if (best_entry == nullptr || line_span < best_line_span ||
+                    (line_span == best_line_span && character_span < best_character_span) ||
+                    (line_span == best_line_span && character_span == best_character_span && best_is_fallback &&
+                     !is_fallback)) {
+                    best_entry = &entry;
+                    best_line_span = line_span;
+                    best_character_span = character_span;
+                    best_is_fallback = is_fallback;
                 }
+            }
+            if (best_entry != nullptr) {
+                auto result = best_entry->object();
+                result.emplace("documentPath", path);
+                return JsonValue(std::move(result));
             }
         }
         if (!known_document)
@@ -4777,11 +4883,15 @@ private:
                 });
                 if (duplicate)
                     throw RpcError{-32602, "A parameter with that name already exists in the function"};
-                variable_renames_[id] = {known->second, name};
+                auto original_name = known->second;
+                if (const auto existing = variable_renames_.find(id); existing != variable_renames_.end())
+                    original_name = existing->second.first;
+                variable_renames_[id] = {std::move(original_name), name};
                 parameter_symbol_names_[id] = name;
                 found_symbol = true;
                 ++source_revision_;
-                refresh_model();
+                refresh_model(true);
+                invalidate_function_source_artifacts(scope);
             }
             if (const auto known = global_symbol_names_.find(id); known != global_symbol_names_.end()) {
                 const auto duplicate = std::ranges::any_of(global_symbol_names_, [&](const auto& candidate) {
@@ -4831,10 +4941,15 @@ private:
                         });
                         if (duplicate)
                             throw RpcError{-32602, "A variable with that name already exists in the function"};
-                        variable_renames_[id] = {variable.name, name};
+                        auto original_name = variable.name;
+                        if (const auto existing = variable_renames_.find(id); existing != variable_renames_.end())
+                            original_name = existing->second.first;
+                        variable_renames_[id] = {std::move(original_name), name};
+                        const auto owner_function_id = function.key.entity.value();
                         found_symbol = true;
                         ++source_revision_;
-                        refresh_model();
+                        refresh_model(true);
+                        invalidate_function_source_artifacts(owner_function_id);
                         break;
                     }
                     if (function.signature) {
@@ -4848,10 +4963,15 @@ private:
                                                     [&](const auto& candidate) { return candidate.name == name; });
                             if (duplicate)
                                 throw RpcError{-32602, "A parameter with that name already exists in the function"};
-                            variable_renames_[id] = {function.signature->parameters[index].name, name};
+                            auto original_name = function.signature->parameters[index].name;
+                            if (const auto existing = variable_renames_.find(id); existing != variable_renames_.end())
+                                original_name = existing->second.first;
+                            variable_renames_[id] = {std::move(original_name), name};
+                            const auto owner_function_id = function.key.entity.value();
                             found_symbol = true;
                             ++source_revision_;
-                            refresh_model();
+                            refresh_model(true);
+                            invalidate_function_source_artifacts(owner_function_id);
                             break;
                         }
                     }
@@ -4866,9 +4986,11 @@ private:
         const auto local_separator = id.find(".local.");
         const auto owner_separator = parameter_separator != std::string::npos ? parameter_separator : local_separator;
         const auto owner_id = owner_separator == std::string::npos ? std::string{} : id.substr(0, owner_separator);
+        const bool scoped_variable_rename = operation == "rename" && owner_separator != std::string::npos;
         for (const auto& file : tree.at("files").array())
             if (file.at("entityId").string() == id || file.at("entityId").string() == owner_id ||
-                (operation == "rename" && file.at("kind").string().starts_with("function-")) ||
+                (operation == "rename" && !scoped_variable_rename &&
+                 file.at("kind").string().starts_with("function-")) ||
                 (operation == "rename" && file.at("kind").string() == "global-header" &&
                  global_symbol_names_.contains(id)))
                 changed.emplace_back(file.at("relativePath"));

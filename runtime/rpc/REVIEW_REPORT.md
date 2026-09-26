@@ -1,4 +1,4 @@
-# Runtime RPC Change Review
+﻿# Runtime RPC Change Review
 
 ## Review Metadata and Scope
 
@@ -550,3 +550,76 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
+
+
+## Function Parameter Rename and Cache Invalidation Self-Review (2026-09-26)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed the current uncommitted parameter rename, generated source-map, scoped cache invalidation, and function metadata changes in [backend_service.cppm](backend_service.cppm), plus their RPC integration coverage in [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm).
+- [x] Reviewed diff: current staged and unstaged worktree diff relative to HEAD, scoped to the two files listed above.
+- [x] Reviewer/date: Codex, 2026-09-26 UTC.
+- [x] Assumptions: parameter ordinal in the generated function signature is the stable identity shared by its declaration and decompiler references; process-local rename overlays are authoritative until a full prototype replacement or project reset.
+- [x] Source inspection: function_metadata, refresh_model, invalidate_function_source_artifacts, generated_function_artifact, append_function_parameter_name_entries, source resolution specificity, prototype replacement, and renameSymbol mutation paths in [backend_service.cppm](backend_service.cppm).
+- [x] Test inspection: GeneratedFunctionParameterRenameUsesStableSourceMapIdentity, RepeatedImplicitParameterRenamePreservesCanonicalName, and FunctionGetRecoversUndefinedDecompilerParametersForEditing in [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm).
+- [x] Validation status: final focused RPC selection passed 6/6; live RPC and Grafana checks passed; format passed; tidy skipped the unsupported module consumers as described below.
+- [x] Files/areas not inspected: the full frontend checkout and unrelated RPC handlers were outside this diff review. The complete 38-test RPC suite was not rerun after fixture cleanup.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] Parameter declaration tokens and body references use the same function.parameter.ordinal identity, and source resolution prefers the narrowest matching range.
+- [x] Repeated rename overlays retain the original generated parameter spelling while exposing the latest effective name.
+- [x] Parameter and local overlay mutations evict only the owning function's generated source artifact and preserve unrelated artifacts.
+- [x] function/get, decompiler/get, source/map, and source/resolveSymbol now expose the same active parameter name.
+- [x] Full prototype replacement clears stale parameter overlays; mutation tests restore the shared fixture state.
+
+### Reviewed Areas With No Findings
+
+- [x] Stable parameter ID construction and exact declaration-token ranges in backend_service.cppm.
+- [x] Scoped artifact invalidation, cache key, and changedFiles calculation for parameter/local renames.
+- [x] Metadata overlay application and complete prototype replacement cleanup.
+- [x] Regression assertions for param_1 -> lol -> obj, source-map identity, metadata consistency, and fixture restoration.
+
+### Validation Results
+
+- [x] Final filtered .\build.bat rpc selection: 6/6 tests passed in 85.96 seconds.
+- [x] Live ready frontend RPC sequence: the same parameter ended at obj in decompiler, metadata, prototype, and source-map results.
+- [x] Grafana Tempo/Loki: pre-fix rename traces processed 56 functions; the two final traces processed only function-5368715776 and the correlated Loki completion records had matching operation IDs.
+- [x] .\format.bat rpc: passed and formatted 15 files.
+- [x] .\tidy.bat rpc --check: exited 0, but processed 0 files and skipped 15 MSVC .ifc module consumers.
+- [x] git diff HEAD --check: passed.
+
+### Unresolved Questions
+
+- [x] No implementation decision blocks the fix. The full 38-test suite remains unrerun after fixture cleanup.
+
+### Residual Risks
+
+- [x] The complete RPC suite was not rerun after the shared fixture restoration change; focused coverage includes all six affected tests and the final live path.
+- [x] clang-tidy cannot analyze the MSVC C++ module consumers in this environment.
+
+### Remediation Tracking
+
+- [x] No findings require remediation.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium findings were identified. No finding IDs are proposed for remediation.

@@ -856,6 +856,151 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         -32602, "non-negative");
 }
 
+/// Verifies generated declarations and uses map to stable ordinal parameter IDs before and after a prototype edit.
+/// The fixture locates the analyzed test function, edits its prototype, then checks that the declared parameter token
+/// and later references resolve to the same ID that the F2 rename RPC consumes; it restores the shared prototype.
+TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStableSourceMapIdentity) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto snapshot = service().handle("workspace/load", object({}));
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
+        return candidate.at("entry").string() == "0x140001A00";
+    });
+    ASSERT_NE(function, snapshot.at("functions").array().end());
+    const auto function_id = function->at("id").string();
+    const auto original = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_NE(original.find("prototype"), nullptr);
+    const auto original_prototype = original.at("prototype");
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end());
+
+    const JsonValue::Array parameters{
+        object({{"id", "parameter.0"}, {"name", "objectArg"}, {"typeId", "type.int8"}, {"ordinal", std::int64_t{0}}}),
+        object({{"id", "parameter.1"}, {"name", "countArg"}, {"typeId", "type.int4"}, {"ordinal", std::int64_t{1}}}),
+    };
+    const auto prototype = object({{"returnTypeId", "type.void"},
+                                   {"callingConvention", "unknown"},
+                                   {"compilerSpecId", ""},
+                                   {"varargs", false},
+                                   {"noReturn", false},
+                                   {"inline", false},
+                                   {"thisCall", false},
+                                   {"parameters", JsonValue{parameters}}});
+    static_cast<void>(
+        service().handle("function/prototype/set", object({{"functionId", function_id}, {"prototype", prototype}})));
+    const auto updated_tree = service().handle("source/tree", object({}));
+    const auto updated_source_file = std::ranges::find_if(updated_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(updated_source_file, updated_tree.at("files").array().end());
+    const auto source_map =
+        service().handle("source/map", object({{"documentPath", updated_source_file->at("absolutePath")}}));
+    const auto first_parameter_id = function_id + ".parameter.0";
+    const auto declaration = std::ranges::find_if(source_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "parameter" && entry.at("entityId").string() == first_parameter_id &&
+               entry.at("name").string() == "objectArg";
+    });
+    ASSERT_NE(declaration, source_map.at("entries").array().end())
+        << "The generated signature must map its parameter name, not only the enclosing prototype";
+    const auto resolved_declaration = service().handle(
+        "source/resolveSymbol", object({{"documentPath", updated_source_file->at("absolutePath")},
+                                        {"line", declaration->at("range").at("startLine")},
+                                        {"character", declaration->at("range").at("startCharacter")}}));
+    ASSERT_FALSE(resolved_declaration.is_null());
+    EXPECT_EQ(resolved_declaration.at("entityType").string(), "parameter");
+    EXPECT_EQ(resolved_declaration.at("entityId").string(), first_parameter_id);
+
+    const auto renamed = service().handle("source/renameSymbol",
+                                          object({{"symbolId", first_parameter_id}, {"newName", "renamedObject"}}));
+    EXPECT_EQ(renamed.at("entityId").string(), first_parameter_id);
+    const auto decompiled = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    EXPECT_NE(decompiled.at("source").string().find("renamedObject"), std::string::npos)
+        << decompiled.at("source").string();
+    const auto renamed_map =
+        service().handle("source/map", object({{"documentPath", updated_source_file->at("absolutePath")}}));
+    const auto body_parameter = std::ranges::find_if(renamed_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "parameter" && entry.at("entityId").string() == first_parameter_id &&
+               entry.at("name").string() == "renamedObject";
+    });
+    ASSERT_NE(body_parameter, renamed_map.at("entries").array().end())
+        << "Every generated occurrence must retain the parameter's stable ordinal identity";
+    const auto restored = service().handle("function/prototype/set",
+                                           object({{"functionId", function_id}, {"prototype", original_prototype}}));
+    EXPECT_EQ(restored.at("entityId").string(), function_id);
+}
+
+/// Verifies `param_1` can be renamed to `lol` and then `obj` through RPC using the same stable parameter ID.
+/// The test uses the analyzed `FUN_140001A00` fixture, checks decompiler text, metadata, source maps, and the narrow
+/// changed-file set after each mutation, then restores the original prototype to isolate the shared RPC fixture.
+TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCanonicalName) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto snapshot = service().handle("workspace/load", object({}));
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
+        return candidate.at("entry").string() == "0x140001A00";
+    });
+    ASSERT_NE(function, snapshot.at("functions").array().end());
+    const auto function_id = function->at("id").string();
+    const auto first_parameter_id = function_id + ".parameter.0";
+    const auto original = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_NE(original.find("prototype"), nullptr);
+    const auto original_prototype = original.at("prototype");
+    const auto initial_tree = service().handle("source/tree", object({}));
+    const auto source_file = std::ranges::find_if(initial_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, initial_tree.at("files").array().end());
+    const auto initial_map =
+        service().handle("source/map", object({{"documentPath", source_file->at("absolutePath")}}));
+    const auto initial_parameter = std::ranges::find_if(initial_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "parameter" && entry.at("entityId").string() == first_parameter_id &&
+               entry.at("name").string() == "param_1";
+    });
+    ASSERT_NE(initial_parameter, initial_map.at("entries").array().end())
+        << "The generated first parameter must resolve to its stable ordinal before it can be renamed";
+
+    const auto renamed_to_lol =
+        service().handle("source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "lol"}}));
+    EXPECT_EQ(renamed_to_lol.at("entityId").string(), first_parameter_id);
+    ASSERT_EQ(renamed_to_lol.at("changedFiles").array().size(), 2U)
+        << "A parameter rename should publish only the owning function source and header";
+    const auto lol_source =
+        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+    EXPECT_NE(lol_source.find("lol"), std::string::npos) << lol_source;
+    EXPECT_EQ(lol_source.find("param_1"), std::string::npos) << lol_source;
+    const auto lol_metadata = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_EQ(lol_metadata.at("parameters").array().size(), 2U);
+    EXPECT_EQ(lol_metadata.at("parameters").array()[0].at("name").string(), "lol");
+    EXPECT_EQ(lol_metadata.at("prototype").at("parameters").array()[0].at("name").string(), "lol");
+
+    const auto renamed_to_obj =
+        service().handle("source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "obj"}}));
+    EXPECT_EQ(renamed_to_obj.at("entityId").string(), first_parameter_id);
+    ASSERT_EQ(renamed_to_obj.at("changedFiles").array().size(), 2U)
+        << "Repeated parameter renames must retain the same narrow source invalidation";
+    const auto obj_source =
+        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+    EXPECT_NE(obj_source.find("obj"), std::string::npos) << obj_source;
+    EXPECT_EQ(obj_source.find("lol"), std::string::npos) << obj_source;
+    EXPECT_EQ(obj_source.find("param_1"), std::string::npos) << obj_source;
+    const auto obj_metadata = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_EQ(obj_metadata.at("parameters").array().size(), 2U);
+    EXPECT_EQ(obj_metadata.at("parameters").array()[0].at("name").string(), "obj");
+    EXPECT_EQ(obj_metadata.at("prototype").at("parameters").array()[0].at("name").string(), "obj");
+
+    const auto final_map = service().handle("source/map", object({{"documentPath", source_file->at("absolutePath")}}));
+    const auto final_parameter = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "parameter" && entry.at("entityId").string() == first_parameter_id &&
+               entry.at("name").string() == "obj";
+    });
+    EXPECT_NE(final_parameter, final_map.at("entries").array().end())
+        << "The final generated declaration and body mappings must keep the second rename";
+    const auto restored = service().handle("function/prototype/set",
+                                           object({{"functionId", function_id}, {"prototype", original_prototype}}));
+    EXPECT_EQ(restored.at("entityId").string(), function_id);
+}
+
 /// Verifies prototype search finds signature types and functions while bounding the returned page.
 TEST_F(BackendServiceIntegrationTest, FunctionPrototypeSearchIsBackendFilteredAndBounded) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
