@@ -6,6 +6,10 @@ description: Commit both current worktrees and merge them into their primary mai
 
 Commit the current task's backend and frontend worktree changes with accurate conventional commit messages, then merge each branch into `main` in its corresponding primary checkout. Resolve merge conflicts carefully. Never remove either worktree or push changes as part of this command.
 
+## Argument
+
+`$ARGUMENTS` is an optional free-form comment from the user with additional context or instructions for integrating the task branches into the primary checkouts. For example, the user may describe changes made directly in a primary checkout and explain how the task changes should be adapted to keep behavior synchronized. Read and account for this comment before committing or merging, especially when inspecting primary-checkout changes, resolving conflicts, and choosing focused validation. Treat it as task-specific guidance, not as permission to bypass any safety check or overwrite unrelated work. If it conflicts with repository state, the safety rules below, or leaves the intended resolution ambiguous, stop and ask the user before proceeding.
+
 ## Procedure
 
 1. Resolve the backend checkout for the **currently executing task** using task/session/Agent Manager worktree context as the authority. If context provides a worktree ID, resolve it to the checkout path. Do not infer the task checkout from `environment_details`, the process working directory, or the workspace root when task context identifies another path. Record the resolved path and how it was determined. If context is absent or ambiguous, stop and ask the user to invoke the command from the intended task context.
