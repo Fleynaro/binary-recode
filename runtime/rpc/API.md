@@ -169,7 +169,7 @@ project returns `-32001`.
 | `source/setEnumValue` | `SetEnumValueRequest`: `symbolId`, signed 64-bit enum `value` encoded as a decimal string. | `MutationResponse`. |
 | `source/setComment` | `SetSymbolCommentRequest`: `symbolId`, `comment`; optional `ownerTypeId`. | `MutationResponse`. An empty comment clears the comment. |
 | `source/refreshEntity` | `RefreshEntityRequest`: `entityId`. | `MutationResponse` after regenerating the selected entity's source. |
-| `symbol/references` | `SymbolReferencesRequest`: `symbolId`. | `SourceLocationReference[]`, each containing document path, range, entity type/ID, and name. |
+| `symbol/references` | `SymbolReferencesRequest`: `symbolId`. | `SourceLocationReference[]`, each containing document path, exact range, entity type/ID, name, and `isDeclaration`. Results are gathered from generated source maps. Exact function names, global names, owned type/field declarations, and earliest local/parameter tokens are marked as declarations; global declaration type tokens are excluded from variable references. |
 
 ### Data Types and Type Files
 

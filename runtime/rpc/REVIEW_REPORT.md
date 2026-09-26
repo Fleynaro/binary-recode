@@ -388,3 +388,74 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No confirmed critical, high, or medium findings require fixes; no remediation IDs are pending.
+
+
+## Full C++ Navigation Review (2026-09-26)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed the uncommitted native reference lookup, direct function source-map path, API description, and navigation regressions.
+- [x] Reviewed diff: `re/code-navigation` against `108d8f1`; no commit was created.
+- [x] Reviewer/date: Codex, 2026-09-26.
+- [x] Source inspection: [`backend_service.cppm`](backend_service.cppm#L3526), including `generated_function_source_map` and `symbol_references`; [`API.md`](API.md#L172).
+- [x] Test inspection: [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm#L935), including generated global references, type-token references, and unknown-symbol handling.
+- [x] Assumptions: generated source-tree materialization and current source maps are the authority for VS Code navigation; standard VS Code reference results must return complete locations.
+- [x] Areas not inspected/executed: other operating systems and compiler toolchains were not executed; large production binaries were not performance-benchmarked.
+- [x] Validation status: full RPC CTest target passed before the final per-document streaming refactor; both affected navigation tests passed on the final code.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] Stable IDs and exact source-map ranges are returned for code symbols and generated type tokens.
+- [x] Declaration flags distinguish function prototypes/definitions, globals, type declarations, and earliest local/parameter declarations.
+- [x] Global type tokens retain type identity without being reported as references to the owning variable.
+- [x] Function maps use cached artifacts directly; one map is processed at a time to avoid a full duplicate copy of mapped function sources.
+
+### Reviewed Areas With No Findings
+
+- [x] Known-symbol validation includes address-derived globals discovered from decompiler output.
+- [x] Native generated global/type source-map entries preserve existing edit-target behavior.
+- [x] Response ordering and range de-duplication are deterministic for the generated document order.
+- [x] The API table describes the `isDeclaration` result contract.
+
+### Validation Results
+
+- [x] `cmd.exe /d /c build.bat rpc`: full RPC CTest target passed, 499.74 seconds.
+- [x] Final filtered `build.bat rpc` run passed `GeneratedGlobalRenamePropagatesAcrossFunctions` and `GeneratedTypeCursorResolutionUsesIdentifierBoundaries`, 48.35 seconds.
+- [x] `cmd.exe /d /c format.bat rpc`: passed.
+- [x] `cmd.exe /d /c tidy.bat rpc --check`: wrapper passed but processed zero files and skipped 15 MSVC `.ifc` module consumers.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions
+
+- [x] No API or identity decision blocks the implementation. The VS Code reference API consumes a complete result list, so this RPC currently returns all matches rather than pages.
+
+### Residual Risks
+
+- [x] Lookup cost scales with the number of generated source-map entries because references search across generated documents. The final implementation bounds additional map memory to one document at a time; high-fan-out symbols were not benchmarked against a large production binary.
+- [x] clang-tidy could not analyze the MSVC C++ module consumers in this environment; successful MSVC builds and tests are the available validation.
+
+### Final Summary and Follow-Up Decision
+
+- [x] Critical findings: 0. High findings: 0. Medium findings: 0. Low findings: 0.
+- [x] Critical/High/Medium Fix Plan: no finding IDs require remediation.
+- [x] Medium/Low Follow-up: measure lookup latency on a large real project if users report slow high-fan-out reference searches.
+- [x] Validation Coverage: native build, full RPC suite, final focused regressions, format, diff check, and documented clang-tidy limitation.
+- [x] Reviewer Sign-off: no confirmed defects in this diff; no remediation IDs are pending.

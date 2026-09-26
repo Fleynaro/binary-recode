@@ -951,6 +951,18 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     const auto original_name = global_symbol->at("name").string();
     EXPECT_FALSE(original_name.empty());
     EXPECT_EQ(global_id, "global.ram.0x14000302C");
+    const auto symbol_references = service().handle("symbol/references", object({{"symbolId", global_id}}));
+    bool has_global_declaration = false;
+    bool has_function_use = false;
+    for (const auto& reference : symbol_references.array()) {
+        ASSERT_TRUE(reference.find("isDeclaration"));
+        if (reference.at("documentPath").string().ends_with("globals/default.h"))
+            has_global_declaration = reference.at("isDeclaration").boolean();
+        if (reference.at("documentPath").string().ends_with(".cpp") && !reference.at("isDeclaration").boolean())
+            has_function_use = true;
+    }
+    EXPECT_TRUE(has_global_declaration);
+    EXPECT_TRUE(has_function_use);
     /// Selects the canonical shared header so this regression can inspect its declaration and rename update.
     const auto global_file = std::ranges::find_if(files, [](const auto& file) {
         return file.at("kind").string() == "global-header" && file.at("relativePath").string() == "globals/default.h";
@@ -1080,6 +1092,13 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     EXPECT_EQ(type_symbol.at("entityId").string(), "type.player.field.id");
     EXPECT_EQ(type_symbol.at("editTarget").string(), "type");
     EXPECT_EQ(type_symbol.at("fieldId").string(), "type.player.field.id");
+    const auto field_type_references =
+        service().handle("symbol/references", object({{"symbolId", type_symbol.at("typeId")}}));
+    EXPECT_TRUE(std::ranges::any_of(field_type_references.array(), [&](const auto& reference) {
+        return reference.at("documentPath").string() == path &&
+               reference.at("range").at("startLine").integer() == line_number &&
+               !reference.at("isDeclaration").boolean();
+    }));
 
     const auto field_symbol =
         service().handle("source/resolveSymbol", object({{"documentPath", path},

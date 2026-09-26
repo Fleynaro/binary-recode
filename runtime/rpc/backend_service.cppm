@@ -2772,7 +2772,7 @@ private:
         }
     }
 
-    /// Creates editable name and type ranges for every global declaration in the shared header.
+    /// Maps each global name and declared type separately while preserving the global's editable type range.
     [[nodiscard]] JsonValue::Array
     generated_global_source_entries(const std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
         JsonValue::Array entries;
@@ -2838,6 +2838,14 @@ private:
                         {"typeId", type_id},
                         {"typeKind", type_wire_kind(outer_type_kind)},
                         {"editTarget", "type"}}));
+            // Keep the referenced type identity separate from the global's editable type token for navigation.
+            entries.push_back(
+                object({{"range", source_range(line, static_cast<std::uint32_t>(*type_position), line,
+                                               static_cast<std::uint32_t>(*type_position + type->name.size()))},
+                        {"entityType", "type"},
+                        {"entityId", type->id},
+                        {"name", type->name},
+                        {"typeId", type_id}}));
         }
         return entries;
     }
@@ -3514,7 +3522,28 @@ private:
         return header + "void " + function.name + "();\n";
     }
 
-    /// Returns a source map for one generated function document.
+    /// Creates a source-map DTO for a known function document without searching every function path.
+    [[nodiscard]] JsonValue generated_function_source_map(const core::FunctionSnapshot& function,
+                                                          std::string_view path) const {
+        JsonValue::Array entries;
+        JsonValue::Array mappings;
+        const auto& artifact = generated_function_artifact(function);
+        if (std::filesystem::path(path).extension() == ".h") {
+            const auto header = generated_function_header(function, artifact.source);
+            append_function_prototype_name_entry(entries, function, header);
+            append_function_signature_type_entries(entries, function, header, artifact.signature, 0U, true);
+            append_function_prototype_range_entry(entries, function, header);
+        } else {
+            entries = artifact.entries;
+            mappings = artifact.instruction_mappings;
+        }
+        return object({{"documentPath", std::string{path}},
+                       {"sourceVersion", static_cast<std::int64_t>(source_version())},
+                       {"entries", std::move(entries)},
+                       {"instructionMappings", std::move(mappings)}});
+    }
+
+    /// Returns a source map for one generated source, using the direct function map for known function paths.
     [[nodiscard]] JsonValue source_map(const JsonValue& params) const {
         const auto path = required_string(params, "documentPath");
         JsonValue::Array entries;
@@ -3561,6 +3590,36 @@ private:
                     }
                     return std::nullopt;
                 };
+                // Maps named type tokens independently from the field/signature owner so references keep type identity.
+                const auto append_type_reference = [&](std::string_view referenced_type_id, std::size_t line_index,
+                                                       std::size_t search_start, std::size_t search_end,
+                                                       std::string_view child_id) -> std::optional<std::size_t> {
+                    auto referenced_type = facade_->query()->data_type(referenced_type_id);
+                    std::set<std::string> visited_type_ids;
+                    while (referenced_type &&
+                           (referenced_type->kind == core::DataTypeKind::pointer ||
+                            referenced_type->kind == core::DataTypeKind::array) &&
+                           visited_type_ids.insert(referenced_type->id).second)
+                        referenced_type = facade_->query()->data_type(referenced_type->element_type);
+                    if (!referenced_type || line_index >= lines.size())
+                        return std::nullopt;
+                    const auto type_position = find_identifier(lines[line_index], referenced_type->name, search_start);
+                    if (!type_position || *type_position + referenced_type->name.size() > search_end)
+                        return std::nullopt;
+                    const auto type_end = *type_position + referenced_type->name.size();
+                    entries.push_back(object({{"range", source_range(static_cast<std::uint32_t>(line_index),
+                                                                     static_cast<std::uint32_t>(*type_position),
+                                                                     static_cast<std::uint32_t>(line_index),
+                                                                     static_cast<std::uint32_t>(type_end))},
+                                              {"entityType", "type"},
+                                              {"entityId", referenced_type->id},
+                                              {"name", referenced_type->name},
+                                              {"typeId", std::string{referenced_type_id}},
+                                              {"editTarget", "type"}}));
+                    if (!child_id.empty())
+                        entries.back().object().emplace("fieldId", std::string{child_id});
+                    return type_end;
+                };
                 for (const auto& type_id : file.type_ids) {
                     const auto type = facade_->query()->data_type(type_id);
                     if (!type || type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array)
@@ -3578,18 +3637,55 @@ private:
                     const auto section_end = next_marker == lines.end()
                                                  ? lines.size()
                                                  : static_cast<std::size_t>(std::distance(lines.begin(), next_marker));
-                    if (const auto range = token_range(type->name, marker_line + 1U, section_end))
-                        entries.push_back(object(
-                            {{"range", *range}, {"entityType", "type"}, {"entityId", type->id}, {"name", type->name}}));
-                    for (const auto& field : type->fields)
-                        if (const auto range = token_range(field.name, marker_line + 1U, section_end))
-                            entries.push_back(object({{"range", *range},
+                    const auto type_name_range = token_range(type->name, marker_line + 1U, section_end);
+                    if (type_name_range)
+                        entries.push_back(object({{"range", *type_name_range},
+                                                  {"entityType", "type"},
+                                                  {"entityId", type->id},
+                                                  {"name", type->name}}));
+                    const auto declaration_line = marker_line + 1U;
+                    const auto declaration_name = find_identifier(lines[declaration_line], type->name);
+                    if (type->kind == core::DataTypeKind::typedef_type && declaration_name)
+                        append_type_reference(type->element_type, declaration_line,
+                                              *declaration_name + type->name.size(), lines[declaration_line].size(),
+                                              {});
+                    if (type->kind == core::DataTypeKind::function_definition && type->function_signature &&
+                        declaration_name) {
+                        auto type_cursor = *declaration_name + type->name.size();
+                        const auto return_end =
+                            append_type_reference(type->function_signature->return_type, declaration_line, type_cursor,
+                                                  lines[declaration_line].size(), {});
+                        if (return_end)
+                            type_cursor = *return_end;
+                        for (const auto& parameter : type->function_signature->parameters) {
+                            const auto parameter_name =
+                                find_identifier(lines[declaration_line], parameter.name, type_cursor);
+                            if (!parameter_name)
+                                continue;
+                            append_type_reference(parameter.type_id, declaration_line, type_cursor, *parameter_name,
+                                                  parameter.id);
+                            type_cursor = *parameter_name + parameter.name.size();
+                        }
+                    }
+                    for (const auto& field : type->fields) {
+                        const auto field_range = token_range(field.name, marker_line + 1U, section_end);
+                        if (field_range)
+                            entries.push_back(object({{"range", *field_range},
                                                       {"entityType", "field"},
                                                       {"entityId", field.id},
                                                       {"name", field.name},
                                                       {"typeId", field.type_id},
                                                       {"parentTypeId", type->id},
                                                       {"fieldId", field.id}}));
+                        if (!field_range)
+                            continue;
+                        const auto field_line = static_cast<std::size_t>(field_range->at("startLine").integer());
+                        const auto field_position =
+                            static_cast<std::size_t>(field_range->at("startCharacter").integer());
+                        // The related field ID preserves Change Type on this token while references use the type ID.
+                        static_cast<void>(
+                            append_type_reference(field.type_id, field_line, 0U, field_position, field.id));
+                    }
                     for (const auto& value : type->enum_values)
                         if (const auto range = token_range(value.name, marker_line + 1U, section_end))
                             entries.push_back(object({{"range", *range},
@@ -3620,17 +3716,7 @@ private:
             const auto extension = std::filesystem::path(path).extension().string();
             if (!is_function_document_path(path, function, extension))
                 continue;
-            const auto& artifact = generated_function_artifact(function);
-            if (std::filesystem::path(path).extension() == ".h") {
-                const auto header = generated_function_header(function, artifact.source);
-                append_function_prototype_name_entry(entries, function, header);
-                append_function_signature_type_entries(entries, function, header, artifact.signature, 0U, true);
-                append_function_prototype_range_entry(entries, function, header);
-            } else {
-                entries = artifact.entries;
-                mappings = artifact.instruction_mappings;
-            }
-            break;
+            return generated_function_source_map(function, path);
         }
         return object({{"documentPath", path},
                        {"sourceVersion", static_cast<std::int64_t>(source_version())},
@@ -5935,15 +6021,162 @@ private:
         return dependencies;
     }
 
-    /// Returns source references from the current canonical projection.
+    /// Returns exact generated source ranges for one stable entity and marks declaration locations.
     [[nodiscard]] JsonValue symbol_references(const JsonValue& params) const {
         const auto symbol_id = required_string(params, "symbolId");
         if (!facade_)
             throw RpcError{-32001, "No project is open"};
-        for (const auto& symbol : facade_->query()->symbols())
-            if (symbol.id.value() == symbol_id)
-                return JsonValue::Array{};
-        throw RpcError{-32602, "Unknown symbol"};
+        // Stable IDs may belong to canonical type children or generated locals, not only indexed code symbols.
+        auto known_symbol = std::ranges::any_of(facade_->query()->symbols(),
+                                                [&](const auto& symbol) { return symbol.id.value() == symbol_id; });
+        const auto data_types = facade_->query()->data_types();
+        for (const auto& type : data_types) {
+            known_symbol =
+                known_symbol || type.id == symbol_id ||
+                std::ranges::any_of(type.fields, [&](const auto& field) { return field.id == symbol_id; }) ||
+                std::ranges::any_of(type.enum_values, [&](const auto& value) { return value.id == symbol_id; });
+            if (type.function_signature)
+                for (const auto& parameter : type.function_signature->parameters)
+                    known_symbol = known_symbol || parameter.id == symbol_id;
+        }
+        for (const auto& function : functions_) {
+            known_symbol = known_symbol || function.key.entity.value() == symbol_id ||
+                           std::ranges::any_of(function.variables,
+                                               [&](const auto& variable) { return variable.id.value() == symbol_id; });
+            if (function.signature)
+                for (std::size_t index = 0; index < function.signature->parameters.size(); ++index)
+                    known_symbol = known_symbol ||
+                                   function.key.entity.value() + ".parameter." + std::to_string(index) == symbol_id;
+        }
+        // Address-derived globals are discovered from decompiler markup, not the canonical symbol index.
+        if (!known_symbol && generated_global_symbols_.empty())
+            generated_global_symbols_ = collect_generated_global_symbols();
+        known_symbol =
+            known_symbol || global_symbol_names_.contains(symbol_id) || generated_global_symbols_.contains(symbol_id);
+        if (!known_symbol)
+            throw RpcError{-32602, "Unknown symbol"};
+
+        const auto root = std::filesystem::path(descriptor_.rootPath) / "recode";
+        std::map<std::string, std::set<std::string>> type_declarations;
+        for (const auto& file : facade_->query()->data_type_files()) {
+            const auto path = (root / file.relative_path).generic_string();
+            auto& declarations = type_declarations[path];
+            for (const auto& type_id : file.type_ids) {
+                declarations.insert(type_id);
+                const auto type = facade_->query()->data_type(type_id);
+                if (!type)
+                    continue;
+                for (const auto& field : type->fields)
+                    declarations.insert(field.id);
+                for (const auto& value : type->enum_values)
+                    declarations.insert(value.id);
+                if (type->function_signature)
+                    for (const auto& parameter : type->function_signature->parameters)
+                        declarations.insert(parameter.id);
+            }
+        }
+        JsonValue::Array references;
+        std::set<std::tuple<std::string, std::int64_t, std::int64_t, std::int64_t, std::int64_t>> seen_ranges;
+        // Processes one map at a time so references do not duplicate every function's complete source map in memory.
+        const auto append_document_references = [&](std::string_view document_path, std::string_view kind,
+                                                    const JsonValue::Array& entries) {
+            std::optional<std::tuple<std::int64_t, std::int64_t, std::int64_t, std::int64_t>>
+                first_variable_declaration;
+            // Generated C++ declares locals and parameters before their uses, so the earliest exact mapped token is
+            // the declaration when no dedicated edit-target marker exists.
+            for (const auto& entry : entries) {
+                const auto entity_type = entry.at("entityType").string();
+                if (entry.at("entityId").string() != symbol_id ||
+                    (entity_type != "local" && entity_type != "parameter"))
+                    continue;
+                const auto& range = entry.at("range");
+                const auto candidate = std::tuple{range.at("startLine").integer(), range.at("startCharacter").integer(),
+                                                  range.at("endLine").integer(), range.at("endCharacter").integer()};
+                if (!first_variable_declaration || candidate < *first_variable_declaration)
+                    first_variable_declaration = candidate;
+            }
+            for (const auto& entry : entries) {
+                const auto entity_type = entry.at("entityType").string();
+                const auto entity_id = entry.at("entityId").string();
+                const auto* edit_target = entry.find("editTarget");
+                bool matches_entity = entity_id == symbol_id;
+                bool matches_referenced_type = false;
+                auto reference_entity_type = entity_type;
+                auto reference_name = entry.at("name").string();
+                const bool type_token = entity_type == "type" || (kind == "global-header" && edit_target != nullptr &&
+                                                                  edit_target->string() == "type");
+                if (type_token && (edit_target == nullptr || edit_target->string() == "type")) {
+                    const auto* mapped_type_id = entry.find("typeId");
+                    const auto referenced_type_id =
+                        edit_target != nullptr && mapped_type_id != nullptr ? mapped_type_id->string() : entity_id;
+                    auto referenced_type = facade_->query()->data_type(referenced_type_id);
+                    std::set<std::string> visited_type_ids;
+                    while (referenced_type &&
+                           (referenced_type->kind == core::DataTypeKind::pointer ||
+                            referenced_type->kind == core::DataTypeKind::array) &&
+                           visited_type_ids.insert(referenced_type->id).second)
+                        referenced_type = facade_->query()->data_type(referenced_type->element_type);
+                    if (referenced_type && referenced_type->id == symbol_id) {
+                        matches_referenced_type = true;
+                        reference_entity_type = "type";
+                        reference_name = referenced_type->name;
+                    }
+                }
+                // A global's declared type shares its stable global ID but is not a reference to the variable.
+                if (kind == "global-header" && entity_type == "global" && matches_entity && edit_target != nullptr &&
+                    edit_target->string() == "type")
+                    matches_entity = false;
+                if (!matches_entity && !matches_referenced_type)
+                    continue;
+                const auto& range = entry.at("range");
+                // Function source maps contain both the exact function name and a larger fallback edit range.
+                if (edit_target != nullptr && edit_target->string() == "prototype" &&
+                    (range.at("startLine").integer() != range.at("endLine").integer() ||
+                     range.at("endCharacter").integer() - range.at("startCharacter").integer() !=
+                         static_cast<std::int64_t>(reference_name.size())))
+                    continue;
+                const bool is_declaration =
+                    (edit_target != nullptr && edit_target->string() == "prototype") ||
+                    (kind == "function-header" && entity_type == "parameter") ||
+                    (kind == "global-header" && edit_target != nullptr && edit_target->string() == "name") ||
+                    (kind == "type-header" && edit_target == nullptr &&
+                     type_declarations[std::string{document_path}].contains(symbol_id)) ||
+                    ((entity_type == "local" || entity_type == "parameter") && first_variable_declaration &&
+                     *first_variable_declaration ==
+                         std::tuple{range.at("startLine").integer(), range.at("startCharacter").integer(),
+                                    range.at("endLine").integer(), range.at("endCharacter").integer()});
+                const auto path = std::string{document_path};
+                const auto key = std::tuple{path, range.at("startLine").integer(), range.at("startCharacter").integer(),
+                                            range.at("endLine").integer(), range.at("endCharacter").integer()};
+                if (!seen_ranges.insert(key).second)
+                    continue;
+                references.push_back(object({{"documentPath", path},
+                                             {"range", range},
+                                             {"entityType", reference_entity_type},
+                                             {"entityId", symbol_id},
+                                             {"name", reference_name},
+                                             {"isDeclaration", is_declaration}}));
+            }
+        };
+
+        const auto global_path = (root / "globals" / "default.h").generic_string();
+        const auto global_map = source_map(object({{"documentPath", global_path}}));
+        append_document_references(global_path, "global-header", global_map.at("entries").array());
+        for (const auto& file : facade_->query()->data_type_files()) {
+            const auto path = (root / file.relative_path).generic_string();
+            const auto map = source_map(object({{"documentPath", path}}));
+            append_document_references(path, "type-header", map.at("entries").array());
+        }
+        for (const auto& function : functions_) {
+            const auto source_path = (root / function_source_relative_path(function, ".cpp")).generic_string();
+            const auto header_path = (root / function_source_relative_path(function, ".h")).generic_string();
+            // Direct artifact maps avoid rescanning the complete function index for each source document.
+            const auto& artifact = generated_function_artifact(function);
+            append_document_references(source_path, "function-source", artifact.entries);
+            const auto header_map = generated_function_source_map(function, header_path);
+            append_document_references(header_path, "function-header", header_map.at("entries").array());
+        }
+        return references;
     }
 
     /// Validates an image ID parameter against the loaded image.
