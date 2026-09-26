@@ -120,3 +120,48 @@ The PE/Sleigh field-loss finding is in the adapters, not in the core DTO declara
 
 ## Final Follow-Up Decision
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
+
+## Parallel Batch Decompilation Self-Review (2026-09-26)
+
+- [x] Scope confirmed: the batch callback contract in [`contracts/decompiler.cppm`](contracts/decompiler.cppm) and bounded instruction-range query in [`contracts/project_query.cppm`](contracts/project_query.cppm).
+- [x] Reviewer: Kilo, implementation self-review. Reviewed diff: uncommitted changes against `33c23a7` on `re/batch-decomp`.
+- [x] Assumptions: the callback span is borrowed only for the callback duration; function keys and query ranges use normalized project addresses.
+- [x] Source inspection: public result/consumer lifetime and query contracts were compared with their runtime implementations.
+- [x] Test inspection: the project test checks range membership and ordered batch results across multiple waves.
+- [x] Areas not inspected: external downstream implementations of `IProjectQuery` outside this repository.
+
+### Findings By Severity
+
+#### critical
+- [x] No findings in this diff; remediation not applicable.
+
+#### high
+- [x] No findings in this diff; remediation not applicable.
+
+#### medium
+- [x] No findings in this diff; remediation not applicable.
+
+#### low
+- [x] No findings in this diff; remediation not applicable.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] Batch result ownership is explicitly borrowed and bounded to one wave.
+- [x] Range queries specify deterministic address order and return only requested instructions.
+- [x] Existing unrelated core findings above are unchanged and outside this review scope.
+
+### Validation Results
+
+- [x] `build.bat project`, `build.bat rpc`, and `build.bat decompiler` passed; full `build.bat all` is tracked in the task report.
+- [x] Final `build.bat all`: 56/56 CTest targets passed in 355.64 seconds.
+- [x] `tidy.bat core --check` completed but processed zero files because the wrapper skips MSVC module consumers.
+- [x] `git diff --check` passed.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No blocking question remains; downstream `IProjectQuery` implementations would need to implement the additive range query.
+- [x] No benchmark with 100,000 synthetic function keys was run; bounded-wave correctness is covered by project tests.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.

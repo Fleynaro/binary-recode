@@ -97,6 +97,11 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     }
     const auto functions = (*facade)->query()->functions();
     ASSERT_FALSE(functions.empty());
+    const auto function_instructions = (*facade)->query()->instructions_in(functions.front().body);
+    ASSERT_FALSE(function_instructions.empty());
+    EXPECT_TRUE(std::ranges::all_of(function_instructions, [&](const auto& instruction) {
+        return functions.front().body.contains(instruction.key.address);
+    }));
     const auto revision_before_rename = (*facade)->state().revision;
     const core::contracts::CommandRequest rename{
         core::CommandId{"rename-command"},
@@ -141,6 +146,29 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     // can resolve a C token back to one or more machine instructions.
     EXPECT_FALSE(result->markup_nodes.empty());
     EXPECT_FALSE(result->instruction_provenance.empty());
+    std::vector<core::FunctionKey> batch_keys;
+    const auto batch_count = std::min<std::size_t>(5, functions.size());
+    batch_keys.reserve(batch_count);
+    for (std::size_t index = 0; index < batch_count; ++index)
+        batch_keys.push_back(functions[index].key);
+    std::vector<std::size_t> wave_sizes;
+    std::vector<core::EntityId> batched_functions;
+    // The two-worker runtime must emit bounded waves and retain request order across wave boundaries.
+    const auto batch =
+        (*facade)->decompile_batch(batch_keys, [&](std::size_t offset, std::span<const core::Decompilation> wave) {
+            EXPECT_EQ(offset, batched_functions.size());
+            wave_sizes.push_back(wave.size());
+            for (const auto& decompilation : wave) {
+                EXPECT_FALSE(decompilation.c_source.empty());
+                batched_functions.push_back(decompilation.function.entity);
+            }
+            return core::Result<void>{};
+        });
+    ASSERT_TRUE(batch) << (batch ? "" : batch.error().message);
+    ASSERT_EQ(batched_functions.size(), batch_keys.size());
+    ASSERT_EQ(wave_sizes, (std::vector<std::size_t>{2, 2, 1}));
+    for (std::size_t index = 0; index < batch_keys.size(); ++index)
+        EXPECT_EQ(batched_functions[index], batch_keys[index].entity);
     (*facade)->close();
     runtime->shutdown();
     std::error_code error;

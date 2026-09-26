@@ -52,6 +52,51 @@
 ## Final Follow-Up Decision
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
 
+## Parallel Batch Decompilation Self-Review (2026-09-26)
+
+- [x] Scope confirmed: `ProjectSession::decompile_batch()`, priority-aware single-function submission, wave draining, and bounded callback result storage in [`project_session.cppm`](project_session.cppm).
+- [x] Reviewer: Kilo, implementation self-review. Reviewed diff: uncommitted changes against `33c23a7` on `re/batch-decomp`.
+- [x] Assumptions: the owning session/facade remains alive until the synchronous batch orchestration returns; callback code does not retain the borrowed result span.
+- [x] Source inspected: request preparation, queue submission, task draining, failure propagation, and telemetry summary.
+- [x] Tests inspected: [`tests/project_tests.cppm`](tests/project_tests.cppm) verifies `2+2+1` waves, order, and nonempty artifacts.
+- [x] Areas not inspected: cancellation of the entire project while a third-party caller invokes the new API directly.
+
+### Findings By Severity
+
+#### critical
+- [x] No findings in this diff.
+
+#### high
+- [x] No findings in this diff.
+
+#### medium
+- [x] No findings in this diff.
+
+#### low
+- [x] No findings in this diff.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] The code drains a complete submitted wave before propagating either a submission or worker error.
+- [x] Shared-future tasks are released before artifact conversion, avoiding retention of duplicate completed results.
+- [x] Background priority lets queued interactive work outrank bulk source materialization.
+
+### Validation Results
+
+- [x] `build.bat project` passed; `recode_project_tests` passed in 20.31 seconds on final code.
+- [x] RPC cold source-tree suite and native decompiler suite passed.
+- [x] `tidy.bat runtime --check` skipped module consumers; `git diff --check` passed.
+- [x] `build.bat all`: full build passed; 56/56 CTest targets passed in 355.64 seconds.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No API decision remains open; callers must keep the consumer synchronous because its span is borrowed.
+- [x] No 100,000-function synthetic load benchmark was run.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
+
 ---
 
 ## Analyzer Selection Review (2026-09-25)

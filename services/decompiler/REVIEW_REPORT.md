@@ -52,6 +52,52 @@
 ## Final Follow-Up Decision
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
 
+## Native Parallel Decompilation Self-Review (2026-09-26)
+
+- [x] Scope confirmed: task-local native decompilation, analyzed-P-code reuse, provider indexes, type snapshots, and process-global registry protection in [`decompiler_service.cppm`](decompiler_service.cppm) and [`src`](src).
+- [x] Reviewer: Kilo, implementation self-review. Reviewed diff: uncommitted changes against `33c23a7` on `re/batch-decomp`.
+- [x] Assumptions: each native request owns its architecture/function state; identifier tables are immutable after one-time initialization; projected P-code belongs to the current revision.
+- [x] Sources inspected: service providers, `Architecture` initialization, markup token state, and grammar parser state.
+- [x] Tests inspected: real-project multi-wave batch test, complete RPC source-tree test, and native decompiler test target.
+- [x] Areas not inspected: ThreadSanitizer execution, every imported upstream Ghidra global, and architectures outside the tested PE/Sleigh fixture.
+
+### Findings By Severity
+
+#### critical
+- [x] No confirmed findings in this diff.
+
+#### high
+- [x] No confirmed findings in this diff.
+
+#### medium
+- [x] No confirmed findings in this diff.
+
+#### low
+- [x] No confirmed findings in this diff.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] The whole-function mutex is removed only after registry initialization is one-time, markup counters are thread-local, and the parser's active parse pointer is thread-local.
+- [x] Project type descriptors are indexed once per revision and shared read-only; project lookups use shared projection locks.
+- [x] Analyzed P-code is reused to avoid serialized Sleigh decoding when available; missing snapshots retain the existing decoder fallback.
+
+### Validation Results
+
+- [x] `build.bat decompiler` passed all 7 registered decompiler targets.
+- [x] `build.bat project` passed the native pipeline and batch integration test.
+- [x] `build.bat rpc` passed the cold source-tree suite; `build.bat rpc --no-test` passed after final RPC cleanup.
+- [x] `tidy.bat decompiler --check` skipped module consumers; `git diff --check` passed.
+- [x] `build.bat all`: full build passed; 56/56 CTest targets passed in 355.64 seconds.
+
+### Unresolved Questions And Residual Risks
+
+- [x] Missing projected P-code still falls back to the shared Sleigh decoder and may serialize that decode path.
+- [x] No controlled before/after speed benchmark or 100,000-function synthetic stress run was performed; timing claims are intentionally not made.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
+
 ## Review Addendum: Internal TRACE Pipeline (2026-09-24)
 
 - Reviewer: Kilo.

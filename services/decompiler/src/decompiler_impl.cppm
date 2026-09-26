@@ -2220,12 +2220,17 @@ std::expected<Instruction, ProviderError> SleighPcodeProvider::decode(std::uint6
     return result;
 }
 
+/// Initializes process-wide capability registries once before concurrent native sessions are created.
+static void initialize_native_capabilities_once() {
+    static std::once_flag capability_initialization;
+    std::call_once(capability_initialization, [] { ghidra::CapabilityPoint::initializeAll(); });
+}
+
 /// Constructs the provider-backed native decompiler.
 Decompiler::Decompiler(ArchitectureDescription description, std::shared_ptr<PcodeProvider> provider,
                        std::shared_ptr<MemoryProvider> memory) {
     ghidra::forcePrintCLanguageRegistration();
-    static std::once_flag capability_initialization;
-    std::call_once(capability_initialization, [] { ghidra::CapabilityPoint::initializeAll(); });
+    initialize_native_capabilities_once();
     ProviderContext context;
     context.pcode = std::move(provider);
     context.memory = std::move(memory);
@@ -2235,8 +2240,7 @@ Decompiler::Decompiler(ArchitectureDescription description, std::shared_ptr<Pcod
 /// Constructs the provider-backed native decompiler with all external services.
 Decompiler::Decompiler(ArchitectureDescription description, ProviderContext context) {
     ghidra::forcePrintCLanguageRegistration();
-    static std::once_flag capability_initialization;
-    std::call_once(capability_initialization, [] { ghidra::CapabilityPoint::initializeAll(); });
+    initialize_native_capabilities_once();
     if (!context.pcode) {
         throw std::invalid_argument("A p-code provider is required");
     }
@@ -2254,6 +2258,7 @@ Decompiler& Decompiler::operator=(Decompiler&&) noexcept = default;
 
 /// Runs the original Funcdata pipeline and captures its diagnostic representations.
 DecompilationResult Decompiler::decompile(const FunctionDescription& function) const {
+    ghidra::TokenSplit::resetCountBase();
     telemetry::Span decompile_span{"decompiler.native", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "decompiler"};
     decompile_span.attribute("recode.function.address", std::to_string(function.entry));

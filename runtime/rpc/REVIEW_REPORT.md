@@ -505,3 +505,48 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
+
+## Parallel Source-Tree Decompilation Self-Review (2026-09-26)
+
+- [x] Scope confirmed: batched cold artifact materialization and function/instruction indexes in [`backend_service.cppm`](backend_service.cppm).
+- [x] Reviewer: Kilo, implementation self-review. Reviewed diff: uncommitted changes against `33c23a7` on `re/batch-decomp`.
+- [x] Assumptions: `BackendService::handle` serializes cache and snapshot mutation; completed decompilation spans preserve the input function order.
+- [x] Source inspected: source-tree cache lookup, wave callback, artifact construction, index refresh, and existing dispatch lock.
+- [x] Test inspected: [`backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm) checks complete source/header output counts.
+- [x] Areas not inspected: frontend rendering performance on very large real projects.
+
+### Findings By Severity
+
+#### critical
+- [x] No findings in this diff.
+
+#### high
+- [x] No findings in this diff.
+
+#### medium
+- [x] No findings in this diff.
+
+#### low
+- [x] No findings in this diff.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] Missing artifacts are submitted in bounded waves and each completed result is materialized before the next wave.
+- [x] The backend dispatch lock protects mutable source caches while workers access only project/decompiler services.
+- [x] Function ownership and branch/provenance lookups avoid rescanning all project instructions for each function.
+
+### Validation Results
+
+- [x] `build.bat rpc` passed; `recode_runtime_rpc_tests` passed in 261.19 seconds.
+- [x] `build.bat rpc --no-test` passed after the final warning cleanup.
+- [x] `tidy.bat rpc --check` skipped module consumers; `git diff --check` passed.
+- [x] `build.bat all`: full build passed; 56/56 CTest targets passed in 355.64 seconds.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No blocking protocol question remains; `source/tree` retains its existing response shape.
+- [x] No large-project before/after throughput percentage was measured; cold integration coverage uses the repository fixture.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.

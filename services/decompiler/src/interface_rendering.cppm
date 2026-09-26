@@ -1005,21 +1005,26 @@ private:
     // Additional markup elements for token
     const PcodeOp* op; ///< Pcode-op associated with \b this token
     union {
-        const Varnode* vn;    ///< Associated Varnode
-        const FlowBlock* bl;  ///< Associated Control-flow
-        const Funcdata* fd;   ///< Associated Function
-        const Datatype* ct;   ///< Associated Data-type
-        const AddrSpace* spc; ///< Associated Address
-        const Symbol* symbol; ///< Associated Symbol being displayed
-    } ptr_second;             ///< Additional markup associated with the token
-    uintb off;                ///< Offset associated either with address or field markup
-    int4 indentbump;          ///< Amount to indent if a line breaks
-    int4 numspaces;           ///< Number of spaces in a whitespace token (\e tokenbreak)
-    int4 size;                ///< Number of content characters or other size information
-    int4 count;               ///< Associated id (for matching begin/end pairs)
-    static int4 countbase;    ///< Static counter for uniquely assigning begin/end pair ids.
+        const Varnode* vn;              ///< Associated Varnode
+        const FlowBlock* bl;            ///< Associated Control-flow
+        const Funcdata* fd;             ///< Associated Function
+        const Datatype* ct;             ///< Associated Data-type
+        const AddrSpace* spc;           ///< Associated Address
+        const Symbol* symbol;           ///< Associated Symbol being displayed
+    } ptr_second;                       ///< Additional markup associated with the token
+    uintb off;                          ///< Offset associated either with address or field markup
+    int4 indentbump;                    ///< Amount to indent if a line breaks
+    int4 numspaces;                     ///< Number of spaces in a whitespace token (\e tokenbreak)
+    int4 size;                          ///< Number of content characters or other size information
+    int4 count;                         ///< Associated id (for matching begin/end pairs)
+    static thread_local int4 countbase; ///< Per-worker counter for unique begin/end pair ids.
 public:
     TokenSplit(void) {} ///< Constructor
+
+    /// Resets token IDs at the start of one independently rendered decompilation.
+    static void resetCountBase(void) {
+        countbase = 0;
+    }
 
     /// \brief Create a "begin document" command
     ///

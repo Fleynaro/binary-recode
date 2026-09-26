@@ -23,12 +23,12 @@ struct WorkerPoolConfig {
 class WorkerPool final {
 public:
     /// Starts the configured worker threads and bounded queue.
-    explicit WorkerPool(WorkerPoolConfig config = {}) : capacity_(config.queue_capacity) {
+    explicit WorkerPool(WorkerPoolConfig config = {})
+        : capacity_(config.queue_capacity), worker_count_(std::max<std::size_t>(1, config.worker_count)) {
         if (capacity_ == 0)
             throw std::invalid_argument("Worker pool queue capacity must be positive");
-        const auto count = std::max<std::size_t>(1, config.worker_count);
-        workers_.reserve(count);
-        for (std::size_t index = 0; index < count; ++index)
+        workers_.reserve(worker_count_);
+        for (std::size_t index = 0; index < worker_count_; ++index)
             workers_.emplace_back([this, index] { worker_loop(index); });
     }
 
@@ -43,10 +43,16 @@ public:
     /// Prevents copying a thread-owning pool.
     WorkerPool& operator=(const WorkerPool&) = delete;
 
-    /// Queues a callable with a cancellation token and an explicit parent context snapshot.
+    /// Queues a callable with cancellation and captured context; optional capacity waiting is for bounded batches.
+    ///
+    /// `project` and `priority` label and schedule the operation; `context` propagates telemetry. When
+    /// `wait_for_capacity` is true, only the submitting caller waits for queue space.
+    /// It returns a task or a diagnostic if the pool is stopping or a non-blocking queue is full.
+    /// Waiting callers are notified when a worker removes an item and do not occupy worker threads.
     template <class Callable>
     [[nodiscard]] auto submit(core::ProjectId project, WorkPriority priority, Callable&& callable,
-                              telemetry::ContextSnapshot context = telemetry::capture_context())
+                              telemetry::ContextSnapshot context = telemetry::capture_context(),
+                              bool wait_for_capacity = false)
         -> core::Result<contracts::Task<std::invoke_result_t<Callable, contracts::CancellationToken>>> {
         using ResultType = std::invoke_result_t<Callable, contracts::CancellationToken>;
         auto control = std::make_shared<contracts::OperationControl>();
@@ -115,7 +121,12 @@ public:
             }
         };
         {
-            std::scoped_lock lock(mutex_);
+            std::unique_lock lock(mutex_);
+            if (wait_for_capacity && queue_.size() >= capacity_) {
+                ++capacity_waiters_;
+                capacity_condition_.wait(lock, [&] { return stopping_ || queue_.size() < capacity_; });
+                --capacity_waiters_;
+            }
             if (stopping_) {
                 telemetry::Span span{"worker.submit", context.operation_id(), telemetry::SpanKind::internal,
                                      "worker_pool"};
@@ -154,6 +165,26 @@ public:
         return queue_.size();
     }
 
+    /// Returns the fixed number of worker threads available for bounded fan-out.
+    ///
+    /// It returns the positive worker count, which remains stable until pool destruction.
+    [[nodiscard]] std::size_t worker_count() const noexcept {
+        return worker_count_;
+    }
+
+    /// Returns the maximum number of not-yet-running queue entries.
+    ///
+    /// It returns the configured queue capacity, excluding currently running workers.
+    [[nodiscard]] std::size_t queue_capacity() const noexcept {
+        return capacity_;
+    }
+
+    /// Returns the number of external submitters currently blocked on queue capacity.
+    [[nodiscard]] std::size_t waiting_for_capacity() const noexcept {
+        std::scoped_lock lock(mutex_);
+        return capacity_waiters_;
+    }
+
     /// Stops accepting work and joins workers exactly once.
     void shutdown() noexcept {
         {
@@ -163,6 +194,7 @@ public:
             stopping_ = true;
         }
         condition_.notify_all();
+        capacity_condition_.notify_all();
         for (auto& worker : workers_)
             if (worker.joinable())
                 worker.join();
@@ -204,13 +236,17 @@ private:
                 item = std::move(*iterator);
                 queue_.erase(iterator);
             }
+            capacity_condition_.notify_one();
             item.function(worker_index);
         }
     }
 
     std::size_t capacity_;
+    std::size_t worker_count_;
     mutable std::mutex mutex_;
     std::condition_variable condition_;
+    std::condition_variable capacity_condition_;
+    std::size_t capacity_waiters_{};
     std::vector<std::thread> workers_;
     std::vector<WorkItem> queue_;
     std::uint64_t sequence_{};

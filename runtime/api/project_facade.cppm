@@ -95,6 +95,15 @@ public:
         return session_->decompile(std::move(function));
     }
 
+    /// Decompiles functions in bounded waves and consumes each result span before releasing its storage.
+    ///
+    /// `functions` retain input ordering; the consumer receives a non-retainable span and its first input index.
+    /// It returns an error if a function fails or the consumer rejects a completed wave.
+    [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionKey> functions,
+                                                     const core::contracts::DecompilationBatchConsumer& consume_wave) {
+        return session_->decompile_batch(functions, consume_wave);
+    }
+
     /// Executes one typed command through the project commit lane.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     execute(const core::contracts::CommandRequest& request) {

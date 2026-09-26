@@ -230,3 +230,48 @@
 ## Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs from this addendum are proposed for remediation.
+
+## Parallel Batch Decompilation Self-Review (2026-09-26)
+
+- [x] Scope confirmed: bounded worker-pool scheduling, queue-capacity waiting, shared-reader projection access, and RPC-facing batch orchestration in the runtime.
+- [x] Reviewer: Kilo, implementation self-review. Reviewed diff: uncommitted changes against `33c23a7` on `re/batch-decomp`.
+- [x] Assumptions: `BackendService::handle` serializes mutable RPC cache access; batch consumers run on the orchestration thread after each wave has completed.
+- [x] Sources inspected: [`workers/worker_pool.cppm`](workers/worker_pool.cppm), [`project/project_session.cppm`](project/project_session.cppm), [`projections/software_model_projection.cppm`](projections/software_model_projection.cppm), and [`rpc/backend_service.cppm`](rpc/backend_service.cppm).
+- [x] Tests inspected: project wave-order test and cold source-tree integration test.
+- [x] Areas not inspected: external runtime clients and concurrency under sanitizers.
+
+### Findings By Severity
+
+#### critical
+- [x] No findings in this diff; historical runtime findings above remain separately scoped.
+
+#### high
+- [x] No findings in this diff.
+
+#### medium
+- [x] No findings in this diff.
+
+#### low
+- [x] No findings in this diff.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] Queue fan-out is bounded by worker count and queue capacity; queue-space waiting blocks the caller, not a worker.
+- [x] Shared projection reads can proceed concurrently while event writes retain exclusive locking.
+- [x] Worker wakeups and queue-capacity waiters use separate condition variables to avoid broadcast wakeups during batch dequeue.
+- [x] RPC source generation drains each wave and consumes ordered results before advancing.
+
+### Validation Results
+
+- [x] Focused project/RPC/decompiler tests passed; the cold RPC integration suite completed in 261.19 seconds.
+- [x] `build.bat all`: full build passed and 56/56 CTest targets passed in 355.64 seconds.
+- [x] Runtime clang-tidy wrapper completed but skipped MSVC module consumers; `git diff --check` passed.
+
+### Unresolved Questions And Residual Risks
+
+- [x] The shared Sleigh decoder remains serialized only for instructions absent from analyzed P-code snapshots.
+- [x] The source tree was validated with the repository fixture; no synthetic 100,000-function stress or speedup-ratio benchmark was run.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.

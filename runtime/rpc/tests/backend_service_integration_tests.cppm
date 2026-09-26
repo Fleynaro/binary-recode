@@ -751,6 +751,12 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto tree = service().handle("source/tree", object({}));
     const auto& files = tree.at("files").array();
+    const auto generated_sources =
+        std::ranges::count_if(files, [](const auto& file) { return file.at("kind").string() == "function-source"; });
+    const auto generated_headers =
+        std::ranges::count_if(files, [](const auto& file) { return file.at("kind").string() == "function-header"; });
+    EXPECT_GT(generated_sources, 0);
+    EXPECT_EQ(generated_sources, generated_headers);
     const auto type_file = std::ranges::find_if(files, [](const auto& file) {
         return file.at("kind").string() == "type-header" && !file.at("typeIds").array().empty();
     });

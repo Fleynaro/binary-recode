@@ -427,7 +427,7 @@ namespace ghidra {
 
 extern int grammarlex(void);
 extern int grammarerror(const char* str);
-static CParse* parse;
+static thread_local CParse* parse;
 
 #ifndef YY_CAST
 #ifdef __cplusplus

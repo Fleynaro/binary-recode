@@ -77,3 +77,47 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 
 - [ ] Implement the listed missing tests before treating this directory coverage as complete.
 - [ ] No source or test implementation changes were authorized.
+
+## Parallel Decompilation Test Self-Review (2026-09-26)
+
+- [x] Scope confirmed: batch-wave, output-order, and body-range assertions added to [`project_tests.cppm`](project_tests.cppm).
+- [x] Reviewer: Kilo, implementation self-review. Reviewed diff: uncommitted changes against `33c23a7` on `re/batch-decomp`.
+- [x] Assumptions: the real PE fixture has at least one analyzed instruction and enough functions to exercise multiple two-worker waves.
+- [x] Test source inspected: the callback validates offsets, output presence, wave bounds, and final key order.
+- [x] Implementation sources inspected: the facade/session batch APIs and projection range query.
+- [x] Areas not inspected: stress behavior on a generated 100,000-function synthetic project and sanitizer race detection.
+
+### Findings By Severity
+
+#### critical
+- [x] No findings in this diff.
+
+#### high
+- [x] No findings in this diff.
+
+#### medium
+- [x] No findings in this diff.
+
+#### low
+- [x] No findings in this diff.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] The test crosses wave boundaries and verifies that the stream preserves input ordering.
+- [x] The range query assertion rejects instructions outside the requested function body.
+- [x] Historical broader fixture-coverage recommendations above remain outside this focused regression.
+
+### Validation Results
+
+- [x] `build.bat project`: passed; `recode_project_tests` passed in 20.31 seconds on final code.
+- [x] `build.bat rpc` and `build.bat decompiler`: passed their focused suites.
+- [x] `git diff --check`: passed.
+- [x] `build.bat all`: 56/56 CTest targets passed in 355.64 seconds.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No blocking question remains; current coverage proves bounded waves, not a quantitative throughput ratio.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.

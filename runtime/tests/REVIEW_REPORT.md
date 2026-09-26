@@ -77,3 +77,46 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 
 - [ ] Implement the listed missing tests before treating this directory coverage as complete.
 - [ ] No source or test implementation changes were authorized.
+
+## Worker-Pool Capacity Regression Self-Review (2026-09-26)
+
+- [x] Scope confirmed: one-slot queue backpressure and wakeup test in [`runtime_tests.cppm`](runtime_tests.cppm).
+- [x] Reviewer: Kilo, implementation self-review. Reviewed diff: uncommitted changes against `33c23a7` on `re/batch-decomp`.
+- [x] Assumptions: the single worker is held by a test barrier while the only queue slot is occupied; a capacity waiter must remain blocked until dequeue.
+- [x] Test inspection: the test observes the blocked-producer count before releasing the worker, then checks all task results and uses bounded waits for cleanup.
+- [x] Implementation inspection: the worker condition and producer capacity condition are distinct; dequeue notifies one producer and shutdown notifies all waiters.
+- [x] Areas not inspected: simultaneous full-queue producers across multiple projects.
+
+### Findings By Severity
+
+#### critical
+- [x] No findings in this diff.
+
+#### high
+- [x] No findings in this diff.
+
+#### medium
+- [x] No findings in this diff.
+
+#### low
+- [x] No findings in this diff.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] The regression distinguishes waiting on a full queue from submitting only after a slot becomes available.
+- [x] Failure paths release the blocked worker and join the producer before returning.
+- [x] Existing worker priority/context tests remain unchanged.
+
+### Validation Results
+
+- [x] `build.bat runtime` passed after this change; `recode_runtime_tests` passed in 0.17 seconds (0.52 seconds total CTest).
+- [x] The final primary `NEW\build.bat all` validation is required by the integration task.
+- [x] `git diff --check` passed.
+
+### Unresolved Questions And Residual Risks
+
+- [x] The test covers one blocked producer and one worker; multi-producer contention is not stress-tested.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.

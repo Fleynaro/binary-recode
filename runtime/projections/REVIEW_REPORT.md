@@ -112,3 +112,46 @@ Date: 2026-09-23. Reviewer: Kilo. Reviewed diff: uncommitted worktree changes ag
 
 ## Final Follow-Up Decision
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
+
+## Parallel Decompilation Projection Self-Review (2026-09-26)
+
+- [x] Scope confirmed: shared-reader locking and `instructions_in()` range lookup in [`software_model_projection.cppm`](software_model_projection.cppm), plus the [`project_query.cppm`](../../core/contracts/project_query.cppm) contract.
+- [x] Reviewer: Kilo, implementation self-review. Reviewed diff: uncommitted changes against `33c23a7` on `re/batch-decomp`.
+- [x] Assumptions: all projection mutations take the same exclusive shared-mutex lock; stored instruction ranges use inclusive end addresses.
+- [x] Source inspection: read methods, write methods, index lookup, and range iteration were checked together.
+- [x] Test inspection: project integration asserts every returned instruction belongs to the requested body.
+- [x] Areas not inspected: cross-process persistence or sanitizer instrumentation.
+
+### Findings By Severity
+
+#### critical
+- [x] No findings in this diff.
+
+#### high
+- [x] No findings in this diff.
+
+#### medium
+- [x] No findings in this diff.
+
+#### low
+- [x] No findings in this diff.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] Query methods use shared locks while event application retains exclusive locking.
+- [x] Range traversal begins at `lower_bound` for each normalized address range and filters by address space.
+- [x] Existing event replay and rollback behavior is unchanged.
+
+### Validation Results
+
+- [x] Focused project, RPC, and full-suite builds passed; timing is recorded in the task report.
+- [x] `tidy.bat runtime --check` skipped module consumers; `git diff --check` passed.
+- [x] `build.bat all`: full build passed; 56/56 CTest targets passed in 355.64 seconds.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No blocking question remains; the API intentionally returns value snapshots rather than live references.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.

@@ -209,3 +209,48 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium findings were identified in the Global Search diff; no remediation IDs are pending.
+
+## Parallel Decompilation Contract Self-Review (2026-09-26)
+
+- [x] Scope confirmed: [`decompiler.cppm`](decompiler.cppm) batch-consumer alias and [`project_query.cppm`](project_query.cppm) range-query contract.
+- [x] Reviewer: Kilo, implementation self-review. Reviewed diff: uncommitted changes against `33c23a7` on `re/batch-decomp`.
+- [x] Assumptions: result spans are callback-scoped; normalized `AddressRangeSet` ranges are inclusive as defined by the existing address-range contract.
+- [x] Source inspection completed for contract signatures and runtime implementations.
+- [x] Test inspection completed for ordered wave consumption and instruction-body membership coverage.
+- [x] Areas not inspected: external plug-in code implementing these interfaces.
+
+### Findings By Severity
+
+#### critical
+- [x] No findings in this diff; remediation not applicable.
+
+#### high
+- [x] No findings in this diff; remediation not applicable.
+
+#### medium
+- [x] No findings in this diff; remediation not applicable.
+
+#### low
+- [x] No findings in this diff; remediation not applicable.
+
+### Verified Strengths And Reviewed Areas
+
+- [x] The batch consumer documents the borrowed-span lifetime and first-input offset.
+- [x] The range query preserves core address-space identity and has deterministic output ordering.
+- [x] Existing debugger contract findings in this report are historical and unrelated to the reviewed declarations.
+
+### Validation Results
+
+- [x] Focused project, RPC, and native decompiler builds/tests passed; see the task report for command results and durations.
+- [x] Final `build.bat all`: 56/56 CTest targets passed in 355.64 seconds.
+- [x] `tidy.bat core --check` completed but skipped C++ module consumers under the repository's MSVC wrapper.
+- [x] `git diff --check` passed.
+
+### Unresolved Questions And Residual Risks
+
+- [x] Repository-local implementations are complete; out-of-repository interface implementations were not enumerated.
+- [x] No 100,000-function stress benchmark was run.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.

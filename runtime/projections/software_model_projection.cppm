@@ -136,7 +136,7 @@ public:
 
     /// Returns the current applied event sequence.
     [[nodiscard]] core::Revision checkpoint() const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         return revision_;
     }
 
@@ -166,28 +166,28 @@ public:
 
     /// Returns the most recent durable event timestamp for one aggregate identity.
     [[nodiscard]] std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         const auto iterator = last_modified_at_.find(std::string{entity_id});
         return iterator == last_modified_at_.end() ? std::nullopt : std::optional{iterator->second};
     }
 
     /// Returns a copy of one exact instruction.
     [[nodiscard]] std::optional<core::Instruction> instruction_at(core::Address address) const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         const auto iterator = instructions_.find(address);
         return iterator == instructions_.end() ? std::nullopt : std::optional{iterator->second};
     }
 
     /// Returns a copy of one function at its entry.
     [[nodiscard]] std::optional<core::FunctionSnapshot> function_at(core::Address address) const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         const auto iterator = functions_.find(address);
         return iterator == functions_.end() ? std::nullopt : std::optional{iterator->second};
     }
 
     /// Returns a copy of the function whose body contains an address.
     [[nodiscard]] std::optional<core::FunctionSnapshot> function_containing(core::Address address) const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         for (const auto& [unused, function] : functions_)
             if (function.body.contains(address))
                 return function;
@@ -196,7 +196,7 @@ public:
 
     /// Returns all function snapshots in entry order.
     [[nodiscard]] std::vector<core::FunctionSnapshot> functions() const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         std::vector<core::FunctionSnapshot> result;
         result.reserve(functions_.size());
         for (const auto& [unused, function] : functions_)
@@ -206,11 +206,26 @@ public:
 
     /// Returns all instruction snapshots in address order.
     [[nodiscard]] std::vector<core::Instruction> instructions() const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         std::vector<core::Instruction> result;
         result.reserve(instructions_.size());
         for (const auto& [unused, instruction] : instructions_)
             result.push_back(instruction);
+        return result;
+    }
+
+    /// Copies only instructions within the requested normalized ranges under one projection lock.
+    [[nodiscard]] std::vector<core::Instruction> instructions_in(const core::AddressRangeSet& ranges) const override {
+        std::shared_lock lock(mutex_);
+        std::vector<core::Instruction> result;
+        for (const auto& range : ranges.ranges()) {
+            auto iterator = instructions_.lower_bound(range.start);
+            while (iterator != instructions_.end() && iterator->first.space == range.start.space &&
+                   iterator->first.offset <= range.end.offset) {
+                result.push_back(iterator->second);
+                ++iterator;
+            }
+        }
         return result;
     }
 
@@ -221,7 +236,7 @@ public:
 
     /// Returns copies of references from one address.
     [[nodiscard]] std::vector<core::Reference> references_from(core::Address address) const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         std::vector<core::Reference> result;
         for (const auto& reference : references_)
             if (reference.source == address)
@@ -231,7 +246,7 @@ public:
 
     /// Returns all symbols in stable entity order.
     [[nodiscard]] std::vector<core::Symbol> symbols() const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         std::vector<core::Symbol> result;
         for (const auto& [unused, symbol] : symbols_)
             result.push_back(symbol);
@@ -240,7 +255,7 @@ public:
 
     /// Returns all mapped regions in stable entity order.
     [[nodiscard]] std::vector<core::MemoryRegion> memory_regions() const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         std::vector<core::MemoryRegion> result;
         for (const auto& [unused, region] : regions_)
             result.push_back(region);
@@ -249,7 +264,7 @@ public:
 
     /// Returns all canonical data types in deterministic stable-ID order.
     [[nodiscard]] std::vector<core::DataTypeDescriptor> data_types() const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         std::vector<core::DataTypeDescriptor> result;
         result.reserve(types_.size());
         for (const auto& [unused, type] : types_)
@@ -259,14 +274,14 @@ public:
 
     /// Returns one canonical data type by stable identity.
     [[nodiscard]] std::optional<core::DataTypeDescriptor> data_type(std::string_view id) const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         const auto iterator = types_.find(std::string{id});
         return iterator == types_.end() ? std::nullopt : std::optional{iterator->second};
     }
 
     /// Returns all generated type-file bindings in deterministic path order.
     [[nodiscard]] std::vector<core::DataTypeFileBinding> data_type_files() const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         std::vector<core::DataTypeFileBinding> result;
         result.reserve(type_files_.size());
         for (const auto& [unused, file] : type_files_)
@@ -683,7 +698,7 @@ private:
     }
 
     core::ProjectId project_;
-    mutable std::mutex mutex_;
+    mutable std::shared_mutex mutex_;
     core::Revision revision_;
     std::set<core::EventId> applied_events_;
     std::map<core::Address, core::Instruction> instructions_;

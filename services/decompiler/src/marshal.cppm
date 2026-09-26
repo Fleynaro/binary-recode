@@ -49,19 +49,22 @@ AttributeId::AttributeId(const string& nm, uint4 i, int4 scope) : name(nm) {
         getList().push_back(this);
 }
 
-/// Fill the hashtable mapping attribute names to their id, from registered attribute objects
+/// Fills the attribute lookup table once so concurrent architecture initialization never mutates shared state.
 void AttributeId::initialize(void) {
-    vector<AttributeId*>& thelist(getList());
-    for (int4 i = 0; i < thelist.size(); ++i) {
-        AttributeId* attrib = thelist[i];
+    static std::once_flag initialize_once;
+    std::call_once(initialize_once, [] {
+        vector<AttributeId*>& thelist(getList());
+        for (int4 i = 0; i < thelist.size(); ++i) {
+            AttributeId* attrib = thelist[i];
 #ifdef CPUI_DEBUG
-        if (lookupAttributeId.find(attrib->name) != lookupAttributeId.end())
-            throw DecoderError(attrib->name + " attribute registered more than once");
+            if (lookupAttributeId.find(attrib->name) != lookupAttributeId.end())
+                throw DecoderError(attrib->name + " attribute registered more than once");
 #endif
-        lookupAttributeId[attrib->name] = attrib->id;
-    }
-    thelist.clear();
-    thelist.shrink_to_fit();
+            lookupAttributeId[attrib->name] = attrib->id;
+        }
+        thelist.clear();
+        thelist.shrink_to_fit();
+    });
 }
 
 unordered_map<string, uint4> ElementId::lookupElementId;
@@ -85,19 +88,22 @@ ElementId::ElementId(const string& nm, uint4 i, int4 scope) : name(nm) {
         getList().push_back(this);
 }
 
-/// Fill the hashtable mapping element names to their id, from registered element objects
+/// Fills the element lookup table once so concurrent architecture initialization never mutates shared state.
 void ElementId::initialize(void) {
-    vector<ElementId*>& thelist(getList());
-    for (int4 i = 0; i < thelist.size(); ++i) {
-        ElementId* elem = thelist[i];
+    static std::once_flag initialize_once;
+    std::call_once(initialize_once, [] {
+        vector<ElementId*>& thelist(getList());
+        for (int4 i = 0; i < thelist.size(); ++i) {
+            ElementId* elem = thelist[i];
 #ifdef CPUI_DEBUG
-        if (lookupElementId.find(elem->name) != lookupElementId.end())
-            throw DecoderError(elem->name + " element registered more than once");
+            if (lookupElementId.find(elem->name) != lookupElementId.end())
+                throw DecoderError(elem->name + " element registered more than once");
 #endif
-        lookupElementId[elem->name] = elem->id;
-    }
-    thelist.clear();
-    thelist.shrink_to_fit();
+            lookupElementId[elem->name] = elem->id;
+        }
+        thelist.clear();
+        thelist.shrink_to_fit();
+    });
 }
 
 XmlDecode::~XmlDecode(void) {

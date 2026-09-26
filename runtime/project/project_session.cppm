@@ -644,8 +644,16 @@ public:
                                report->diagnostics};
     }
 
-    /// Queues native decompilation of one current function snapshot.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>> decompile(core::FunctionKey function) {
+    /// Queues native decompilation of one current function snapshot at the requested priority.
+    ///
+    /// `function` identifies the current snapshot; `priority` controls worker scheduling, and
+    /// `wait_for_capacity` blocks only this caller while a full queue drains.
+    /// It returns a task; a missing function snapshot produces a failed task.
+    /// The request is queued as one worker operation and may outlive this method call.
+    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
+    decompile(core::FunctionKey function,
+              core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
+              bool wait_for_capacity = false) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.decompile.prepare", operation_id, telemetry::SpanKind::internal, "project"};
@@ -666,9 +674,95 @@ public:
         span.attribute("recode.function.id", current->key.entity.value());
         span.attribute("recode.function.address", static_cast<std::int64_t>(current->key.entry.offset));
         span.result("queued");
-        return decompiler_->decompile(
-            std::move(request), core::contracts::OperationContext{config_.id, projection_->checkpoint(),
-                                                                  operation->cancellation(), operation, operation_id});
+        return decompiler_->decompile(std::move(request),
+                                      core::contracts::OperationContext{config_.id, projection_->checkpoint(),
+                                                                        operation->cancellation(), operation,
+                                                                        operation_id},
+                                      priority, wait_for_capacity);
+    }
+
+    /// Decompiles function keys in bounded worker-pool waves and preserves their input order.
+    ///
+    /// `functions` are submitted in order and `consume_wave` receives each bounded result span with its first index.
+    /// It returns an error on submission, worker, or consumer failure after draining the active wave.
+    /// The consumer span is valid only for its call, so no project-sized result vector is retained.
+    [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionKey> functions,
+                                                     const core::contracts::DecompilationBatchConsumer& consume_wave) {
+        telemetry::Span span{"project.decompile.batch", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.decompiler.batch_function_count", static_cast<std::int64_t>(functions.size()));
+        if (functions.empty()) {
+            span.result("empty");
+            return {};
+        }
+        if (!consume_wave) {
+            span.fail("Batch result consumer is unavailable");
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Batch decompilation requires a result consumer"));
+        }
+        const auto wave_size = std::max<std::size_t>(1, std::min(workers_->worker_count(), workers_->queue_capacity()));
+        span.attribute("recode.decompiler.batch_wave_size", static_cast<std::int64_t>(wave_size));
+        for (std::size_t offset = 0; offset < functions.size(); offset += wave_size) {
+            const auto count = std::min(wave_size, functions.size() - offset);
+            std::vector<core::contracts::Task<core::Result<core::Decompilation>>> tasks;
+            tasks.reserve(count);
+            std::optional<core::Error> submission_error;
+            for (std::size_t index = 0; index < count; ++index) {
+                try {
+                    tasks.push_back(
+                        decompile(functions[offset + index], core::contracts::WorkPriority::background, true));
+                } catch (const std::exception& error) {
+                    submission_error = core::Error::make(core::DiagnosticCode::resource_unavailable, error.what());
+                    break;
+                } catch (...) {
+                    submission_error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Batch decompilation could not queue a worker task");
+                    break;
+                }
+            }
+            std::vector<core::Result<core::Decompilation>> wave_results;
+            wave_results.reserve(tasks.size());
+            for (const auto& task : tasks) {
+                try {
+                    auto result = task.get();
+                    if (!result && !submission_error)
+                        submission_error = result.error();
+                    wave_results.push_back(std::move(result));
+                } catch (const std::exception& error) {
+                    if (!submission_error)
+                        submission_error = core::Error::make(core::DiagnosticCode::resource_unavailable, error.what());
+                    wave_results.push_back(std::unexpected(*submission_error));
+                } catch (...) {
+                    if (!submission_error)
+                        submission_error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                             "Batch decompilation worker raised an unknown exception");
+                    wave_results.push_back(std::unexpected(*submission_error));
+                }
+            }
+            // Shared futures retain their results until destruction, so release them before conversion/output work.
+            tasks.clear();
+            if (submission_error) {
+                span.fail("A bounded batch failed to submit or decompile");
+                return std::unexpected(std::move(*submission_error));
+            }
+            std::vector<core::Decompilation> completed_wave;
+            completed_wave.reserve(wave_results.size());
+            for (auto& result : wave_results)
+                completed_wave.push_back(std::move(*result));
+            auto consumed = consume_wave(offset, completed_wave);
+            if (!consumed) {
+                span.fail("Batch result consumer rejected a completed wave");
+                return std::unexpected(consumed.error());
+            }
+        }
+        span.attribute("recode.decompiler.batch_completed_count", static_cast<std::int64_t>(functions.size()));
+        span.result("completed");
+        telemetry::log(
+            telemetry::Severity::info, "decompiler", "Function decompilation batch completed",
+            std::array{
+                telemetry::Field{"recode.decompiler.batch_function_count", static_cast<std::int64_t>(functions.size())},
+                telemetry::Field{"recode.decompiler.batch_wave_size", static_cast<std::int64_t>(wave_size)}});
+        return {};
     }
 
     /// Executes the command contract through the same project commit lane used by facade calls.

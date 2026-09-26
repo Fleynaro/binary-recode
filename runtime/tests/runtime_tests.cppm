@@ -46,6 +46,67 @@ TEST(RuntimeInfrastructureTest, WorkerPoolHonorsPriorityAndCancellation) {
     EXPECT_EQ(pool.queued(), 0U);
 }
 
+/// Verifies a bounded-batch submitter sleeps outside the worker pool and wakes as a queue slot is released.
+TEST(RuntimeInfrastructureTest, WorkerPoolCapacityWaiterWakesAfterDequeue) {
+    workers::WorkerPool pool(workers::WorkerPoolConfig{1, 1});
+    const core::ProjectId project{"worker-capacity-project"};
+    std::promise<void> worker_started;
+    std::promise<void> release_worker;
+    auto release_signal = release_worker.get_future().share();
+    auto active =
+        pool.submit(project, core::contracts::WorkPriority::background, [&](core::contracts::CancellationToken) {
+            worker_started.set_value();
+            release_signal.wait();
+            return 1;
+        });
+    ASSERT_TRUE(active);
+    auto worker_started_signal = worker_started.get_future();
+    const auto worker_status = worker_started_signal.wait_for(std::chrono::seconds{2});
+    if (worker_status != std::future_status::ready) {
+        release_worker.set_value();
+        FAIL() << "Worker did not start within the bounded test deadline";
+        return;
+    }
+
+    auto queued = pool.submit(project, core::contracts::WorkPriority::background,
+                              [](core::contracts::CancellationToken) { return 2; });
+    if (!queued) {
+        release_worker.set_value();
+        FAIL() << queued.error().message;
+    }
+
+    std::promise<void> waiter_finished;
+    auto waiter_finished_signal = waiter_finished.get_future();
+    std::optional<core::contracts::Task<int>> deferred_task;
+    std::optional<core::Error> deferred_error;
+    std::thread submitter([&] {
+        auto deferred = pool.submit(
+            project, core::contracts::WorkPriority::background, [](core::contracts::CancellationToken) { return 3; },
+            telemetry::capture_context(), true);
+        if (deferred)
+            deferred_task.emplace(std::move(*deferred));
+        else
+            deferred_error.emplace(deferred.error());
+        waiter_finished.set_value();
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while (pool.waiting_for_capacity() == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    const auto waiter_blocked = pool.waiting_for_capacity() == 1;
+
+    release_worker.set_value();
+    if (waiter_finished_signal.wait_for(std::chrono::seconds{2}) != std::future_status::ready)
+        pool.shutdown();
+    submitter.join();
+
+    EXPECT_TRUE(waiter_blocked);
+    ASSERT_FALSE(deferred_error.has_value());
+    ASSERT_TRUE(deferred_task.has_value());
+    EXPECT_EQ(active->get(), 1);
+    EXPECT_EQ(queued->get(), 2);
+    EXPECT_EQ(deferred_task->get(), 3);
+}
+
 /// Verifies generated logical operation IDs are distinct from transport correlation identifiers.
 TEST(RuntimeTelemetryTest, OperationIdentityIsStrongAndUniquelyGenerated) {
     static_assert(!std::is_same_v<core::OperationId, core::CorrelationId>);

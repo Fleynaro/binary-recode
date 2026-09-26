@@ -2,6 +2,7 @@ export module recode.core.contracts.project_query;
 
 import std;
 import recode.core.address;
+import recode.core.address_range;
 import recode.core.data_object;
 import recode.core.function;
 import recode.core.identifiers;
@@ -39,6 +40,10 @@ public:
 
     /// Returns all current instructions in deterministic address order.
     [[nodiscard]] virtual std::vector<Instruction> instructions() const = 0;
+
+    /// Returns matching instructions in address order without copying unrelated project instructions.
+    /// It returns one copied instruction per projected address contained by the normalized ranges.
+    [[nodiscard]] virtual std::vector<Instruction> instructions_in(const AddressRangeSet& ranges) const = 0;
 
     /// Returns all current data objects.
     [[nodiscard]] virtual std::vector<DataObject> data_objects() const = 0;

@@ -58,12 +58,30 @@ public:
     /// Retains canonical decoder and memory contracts for one native task.
     ContractPcodeProvider(std::shared_ptr<const core::contracts::IPCodeDecoder> decoder,
                           std::shared_ptr<const core::contracts::IMemoryProvider> memory,
+                          std::shared_ptr<const core::contracts::IProjectQuery> query,
                           core::AddressSpaceId address_space)
-        : decoder_(std::move(decoder)), memory_(std::move(memory)), address_space_(std::move(address_space)) {}
+        : decoder_(std::move(decoder)), memory_(std::move(memory)), query_(std::move(query)),
+          address_space_(std::move(address_space)) {}
 
-    /// Reads a bounded instruction through the core decoder and converts its p-code values.
+    /// Reuses analyzed p-code and falls back to the shared Sleigh decoder for missing instructions.
+    /// `address` is a code-space offset; a provider error is returned when memory access or decoding fails.
     [[nodiscard]] std::expected<recode::decompiler::Instruction, recode::decompiler::ProviderError>
     decode(std::uint64_t address) const override {
+        if (query_) {
+            if (auto instruction = query_->instruction_at(core::Address{address_space_, address});
+                instruction && !instruction->pcode.operations.empty()) {
+                core::DecodedInstruction decoded;
+                decoded.address = address;
+                decoded.length = instruction->length;
+                decoded.bytes = instruction->bytes.values();
+                decoded.mnemonic = instruction->mnemonic;
+                decoded.assembly = instruction->assembly;
+                decoded.is_x86 = instruction->architecture == "x86";
+                decoded.pcode = instruction->pcode.operations;
+                normalize_memory_selectors(decoded);
+                return decoded;
+            }
+        }
         auto bytes = memory_->read(core::Address{address_space_, address}, 16);
         if (!bytes)
             return std::unexpected(recode::decompiler::ProviderError{bytes.error().message});
@@ -74,19 +92,25 @@ public:
         auto decoded = decoder_->decode(request);
         if (!decoded)
             return std::unexpected(recode::decompiler::ProviderError{decoded.error().message});
-        // The Sleigh adapter records LOAD/STORE's legacy address-space selector
-        // as a pointer into its own native runtime. That pointer is not valid in
-        // the separately constructed decompiler architecture, so retain the
-        // canonical space name and let the native adapter create its own selector.
-        for (auto& operation : decoded->pcode)
-            if (operation.memory_space && !operation.inputs.empty() && operation.inputs.front().space.name() == "const")
-                operation.inputs.erase(operation.inputs.begin());
+        normalize_memory_selectors(*decoded);
         return *decoded;
     }
 
 private:
+    /// Removes a selector tied to the shared Sleigh runtime before importing operations into a private architecture.
+    static void normalize_memory_selectors(core::DecodedInstruction& decoded) {
+        // The Sleigh adapter records LOAD/STORE's legacy address-space selector
+        // as a pointer into its own native runtime. That pointer is not valid in
+        // the separately constructed decompiler architecture, so retain the
+        // canonical space name and let the native adapter create its own selector.
+        for (auto& operation : decoded.pcode)
+            if (operation.memory_space && !operation.inputs.empty() && operation.inputs.front().space.name() == "const")
+                operation.inputs.erase(operation.inputs.begin());
+    }
+
     std::shared_ptr<const core::contracts::IPCodeDecoder> decoder_;
     std::shared_ptr<const core::contracts::IMemoryProvider> memory_;
+    std::shared_ptr<const core::contracts::IProjectQuery> query_;
     core::AddressSpaceId address_space_;
 };
 
@@ -94,63 +118,35 @@ private:
 class QueryFunctionProvider final : public recode::decompiler::FunctionProvider {
 public:
     /// Captures the immutable query and root entry used for bounded function discovery.
-    QueryFunctionProvider(std::shared_ptr<const core::contracts::IProjectQuery> query, std::uint64_t root_entry)
+    QueryFunctionProvider(std::shared_ptr<const core::contracts::IProjectQuery> query, core::Address root_entry)
         : query_(std::move(query)), root_entry_(root_entry) {}
 
     /// Returns direct child bodies whose bounded code can be decoded independently.
     [[nodiscard]] std::vector<recode::decompiler::FunctionDescription> functions() const override {
         if (!query_)
             return {};
-        const auto functions = query_->functions();
-        const auto root = std::ranges::find_if(
-            functions, [&](const auto& function) { return function.key.entry.offset == root_entry_; });
-        if (root == functions.end())
+        const auto root = query_->function_at(root_entry_);
+        if (!root)
             return {};
-        const auto instructions = query_->instructions();
-        const auto contains_indirect_branch = [&](const core::FunctionSnapshot& candidate) {
-            for (const auto& instruction : instructions) {
-                const bool in_candidate_body = std::ranges::any_of(candidate.body.ranges(), [&](const auto& range) {
-                    return instruction.key.address.space == range.start.space &&
-                           instruction.key.address.offset >= range.start.offset &&
-                           instruction.key.address.offset <= range.end.offset;
-                });
-                if (in_candidate_body && instruction.flow.kind == core::FlowKind::indirect_branch)
-                    return true;
-            }
-            return false;
-        };
-        std::set<std::uint64_t> callees;
-        for (const auto& instruction : instructions) {
-            const bool in_root_body = std::ranges::any_of(root->body.ranges(), [&](const auto& range) {
-                return instruction.key.address.space == range.start.space &&
-                       instruction.key.address.offset >= range.start.offset &&
-                       instruction.key.address.offset <= range.end.offset;
-            });
-            if (!in_root_body)
+        std::map<core::Address, core::FunctionSnapshot> callees;
+        for (const auto& instruction : query_->instructions_in(root->body)) {
+            if (!instruction.flow.target || instruction.flow.kind == core::FlowKind::indirect_branch ||
+                instruction.flow.kind == core::FlowKind::indirect_call || *instruction.flow.target == root->key.entry)
                 continue;
-            const auto mnemonic = instruction.mnemonic;
-            if (mnemonic != "CALL" && (mnemonic.empty() || mnemonic.front() != 'J'))
+            auto child = query_->function_at(*instruction.flow.target);
+            if (!child || child->body.empty())
                 continue;
-            const auto marker_start = instruction.assembly.find("0x");
-            if (marker_start == std::string::npos)
+            const auto child_instructions = query_->instructions_in(child->body);
+            if (std::ranges::any_of(child_instructions, [](const auto& candidate) {
+                    return candidate.flow.kind == core::FlowKind::indirect_branch;
+                }))
                 continue;
-            const auto marker = marker_start + 2U;
-            const auto end = instruction.assembly.find_first_not_of("0123456789abcdefABCDEF", marker);
-            const auto text =
-                instruction.assembly.substr(marker, end == std::string::npos ? std::string::npos : end - marker);
-            std::uint64_t target{};
-            const auto [parsed_end, parse_error] = std::from_chars(text.data(), text.data() + text.size(), target, 16);
-            if (parse_error != std::errc{} || parsed_end != text.data() + text.size() || target == root_entry_)
-                continue;
-            const auto child = std::ranges::find_if(
-                functions, [target](const auto& function) { return function.key.entry.offset == target; });
-            if (child != functions.end() && !child->body.ranges().empty() && !contains_indirect_branch(*child))
-                callees.insert(target);
+            callees.try_emplace(child->key.entry, std::move(*child));
         }
         std::vector<recode::decompiler::FunctionDescription> result;
-        for (const auto& function : functions) {
-            if (!callees.contains(function.key.entry.offset))
-                continue;
+        result.reserve(callees.size());
+        for (const auto& [unused, function] : callees) {
+            static_cast<void>(unused);
             const auto maximum = std::ranges::max_element(function.body.ranges(), {},
                                                           [](const auto& range) { return range.end.offset; });
             if (maximum->end.offset == std::numeric_limits<std::uint64_t>::max())
@@ -163,26 +159,35 @@ public:
 
 private:
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
-    std::uint64_t root_entry_{};
+    core::Address root_entry_;
+};
+
+/// Owns one revision's type descriptors and direct lookup indexes, built once and shared read-only by requests.
+struct ProjectTypeSnapshot final {
+    std::map<std::string, core::DataTypeDescriptor> by_id;
+    std::map<std::string, std::string> id_by_name;
 };
 
 /// Converts projected canonical data types into the provider descriptions used by native decompilation.
 class QueryTypeProvider final : public recode::decompiler::TypeProvider {
 public:
-    /// Captures the immutable project query for one decompilation task.
-    explicit QueryTypeProvider(std::shared_ptr<const core::contracts::IProjectQuery> query)
-        : query_(std::move(query)) {}
+    /// Retains the immutable type snapshot shared by every function in the current project revision.
+    explicit QueryTypeProvider(std::shared_ptr<const ProjectTypeSnapshot> types) : types_(std::move(types)) {}
 
     /// Resolves a canonical type ID or source name to native type metadata.
     [[nodiscard]] std::optional<recode::decompiler::TypeDescription> type_named(std::string_view name) const override {
-        if (!query_)
+        if (!types_)
             return std::nullopt;
-        const auto types = query_->data_types();
-        const auto found =
-            std::ranges::find_if(types, [name](const auto& type) { return type.id == name || type.name == name; });
-        if (found == types.end())
+        auto found = types_->by_id.find(std::string{name});
+        if (found == types_->by_id.end()) {
+            const auto named_id = types_->id_by_name.find(std::string{name});
+            if (named_id == types_->id_by_name.end())
+                return std::nullopt;
+            found = types_->by_id.find(named_id->second);
+        }
+        if (found == types_->by_id.end())
             return std::nullopt;
-        return describe(*found);
+        return describe(found->second);
     }
 
 private:
@@ -190,23 +195,26 @@ private:
     /// Wrapper descriptors keep stable IDs for RPC mutations, but their source spelling must remain
     /// structural so generated function declarations do not reference an undeclared `Ptr_*` alias.
     [[nodiscard]] std::string source_name(std::string_view type_id, std::set<std::string>& active) const {
-        if (!query_)
+        if (!types_)
             return std::string{type_id};
-        const auto type = query_->data_type(type_id);
-        if (!type || !active.insert(type->id).second)
-            return type ? type->name : std::string{type_id};
-        if (type->kind == core::DataTypeKind::pointer) {
-            const auto target = source_name(type->element_type, active);
-            active.erase(type->id);
+        const auto found = types_->by_id.find(std::string{type_id});
+        if (found == types_->by_id.end())
+            return std::string{type_id};
+        const auto& type = found->second;
+        if (!active.insert(type.id).second)
+            return type.name;
+        if (type.kind == core::DataTypeKind::pointer) {
+            const auto target = source_name(type.element_type, active);
+            active.erase(type.id);
             return target + "*";
         }
-        if (type->kind == core::DataTypeKind::array) {
-            const auto element = source_name(type->element_type, active);
-            active.erase(type->id);
-            return element + "[" + std::to_string(type->element_count) + "]";
+        if (type.kind == core::DataTypeKind::array) {
+            const auto element = source_name(type.element_type, active);
+            active.erase(type.id);
+            return element + "[" + std::to_string(type.element_count) + "]";
         }
-        const auto result = type->name;
-        active.erase(type->id);
+        const auto result = type.name;
+        active.erase(type.id);
         return result;
     }
 
@@ -261,25 +269,24 @@ private:
         return result;
     }
 
-    std::shared_ptr<const core::contracts::IProjectQuery> query_;
+    std::shared_ptr<const ProjectTypeSnapshot> types_;
 };
 
 /// Exposes projected function signatures as address-keyed native prototypes.
 class QueryPrototypeProvider final : public recode::decompiler::PrototypeProvider {
 public:
     /// Captures the immutable project query for one decompilation task.
-    explicit QueryPrototypeProvider(std::shared_ptr<const core::contracts::IProjectQuery> query)
-        : query_(std::move(query)) {}
+    QueryPrototypeProvider(std::shared_ptr<const core::contracts::IProjectQuery> query,
+                           core::AddressSpaceId address_space)
+        : query_(std::move(query)), address_space_(std::move(address_space)) {}
 
     /// Returns the current projected signature for a function entry.
     [[nodiscard]] std::optional<recode::decompiler::PrototypeDescription>
     prototype_at(std::uint64_t address) const override {
         if (!query_)
             return std::nullopt;
-        const auto functions = query_->functions();
-        const auto found = std::ranges::find_if(
-            functions, [address](const auto& function) { return function.key.entry.offset == address; });
-        if (found == functions.end())
+        const auto found = query_->function_at(core::Address{address_space_, address});
+        if (!found)
             return std::nullopt;
         recode::decompiler::PrototypeDescription result;
         result.no_return = found->no_return;
@@ -303,50 +310,30 @@ public:
 
 private:
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
+    core::AddressSpaceId address_space_;
 };
 
 /// Marks direct jumps into known function entries as bounded tail calls for native flow analysis.
 class QueryFlowProvider final : public recode::decompiler::FlowProvider {
 public:
     /// Retains the immutable query and root address used to construct overrides.
-    QueryFlowProvider(std::shared_ptr<const core::contracts::IProjectQuery> query, std::uint64_t root_entry)
-        : query_(std::move(query)), root_entry_(root_entry) {}
+    QueryFlowProvider(std::shared_ptr<const core::contracts::IProjectQuery> query, core::AddressSpaceId address_space)
+        : query_(std::move(query)), address_space_(std::move(address_space)) {}
 
     /// Returns CALL_RETURN overrides for direct jump destinations that name known functions.
     [[nodiscard]] std::optional<recode::decompiler::FlowDescription> flow_at(std::uint64_t address) const override {
         if (!query_)
             return std::nullopt;
-        const auto functions = query_->functions();
-        std::set<std::uint64_t> function_entries;
-        for (const auto& function : functions)
-            function_entries.insert(function.key.entry.offset);
-        const auto root =
-            std::ranges::find_if(functions, [&](const auto& function) { return function.key.entry.offset == address; });
-        if (root == functions.end())
+        const auto root = query_->function_at(core::Address{address_space_, address});
+        if (!root)
             return std::nullopt;
         recode::decompiler::FlowDescription description;
-        for (const auto& instruction : query_->instructions()) {
-            const bool in_root_body = std::ranges::any_of(root->body.ranges(), [&](const auto& range) {
-                return instruction.key.address.space == range.start.space &&
-                       instruction.key.address.offset >= range.start.offset &&
-                       instruction.key.address.offset <= range.end.offset;
-            });
-            if (!in_root_body)
+        for (const auto& instruction : query_->instructions_in(root->body)) {
+            if (instruction.mnemonic.empty() || instruction.mnemonic.front() != 'J' || !instruction.flow.target ||
+                instruction.flow.kind == core::FlowKind::indirect_branch ||
+                instruction.flow.kind == core::FlowKind::indirect_call || *instruction.flow.target == root->key.entry)
                 continue;
-            const auto mnemonic = instruction.mnemonic;
-            if (mnemonic != "JMP" && (mnemonic.empty() || mnemonic.front() != 'J'))
-                continue;
-            const auto marker_start = instruction.assembly.find("0x");
-            if (marker_start == std::string::npos)
-                continue;
-            const auto marker = marker_start + 2U;
-            const auto end = instruction.assembly.find_first_not_of("0123456789abcdefABCDEF", marker);
-            const auto text =
-                instruction.assembly.substr(marker, end == std::string::npos ? std::string::npos : end - marker);
-            std::uint64_t target{};
-            const auto [parsed_end, parse_error] = std::from_chars(text.data(), text.data() + text.size(), target, 16);
-            if (parse_error == std::errc{} && parsed_end == text.data() + text.size() && target != root_entry_ &&
-                function_entries.contains(target))
+            if (query_->function_at(*instruction.flow.target))
                 description.flow_overrides.push_back(
                     recode::decompiler::FlowOverrideDescription{instruction.key.address.offset, "callreturn"});
         }
@@ -355,7 +342,7 @@ public:
 
 private:
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
-    std::uint64_t root_entry_{};
+    core::AddressSpaceId address_space_;
 };
 
 /// Adapts project query/memory values to the native decompiler provider frontend.
@@ -371,6 +358,13 @@ public:
     /// Queues one decompilation while capturing only immutable request values.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
     decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context) override {
+        return decompile(std::move(request), std::move(context), core::contracts::WorkPriority::interactive, false);
+    }
+
+    /// Queues one decompilation with explicit batch scheduling and bounded-queue behavior.
+    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
+    decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context,
+              core::contracts::WorkPriority priority, bool wait_for_capacity) {
         const auto function_id = request.function.key.entity.value();
         const auto function_address = std::to_string(request.function.key.entry.offset);
         telemetry::Span span{"decompiler.queue", context.operation_id, telemetry::SpanKind::internal, "decompiler"};
@@ -378,7 +372,7 @@ public:
         span.attribute("recode.function.address", function_address);
         const auto captured_context = telemetry::capture_context(context.operation_id);
         auto submitted = pool_->submit(
-            context.project, core::contracts::WorkPriority::interactive,
+            context.project, priority,
             // Queued cancellations are useful lifecycle diagnostics; native hot paths stay aggregate-only.
             [this, request = std::move(request), function_id,
              function_address](core::contracts::CancellationToken token) mutable {
@@ -392,7 +386,7 @@ public:
                 }
                 return decompile_now(request);
             },
-            captured_context);
+            captured_context, wait_for_capacity);
         if (!submitted) {
             span.fail("Decompiler worker queue rejected the request");
             throw std::runtime_error(submitted.error().message);
@@ -421,11 +415,6 @@ public:
                                       telemetry::Field{"recode.error.code", std::string{error_code}}});
         };
         try {
-            // The migrated native engine keeps process-global XML/attribute tables. The
-            // public task contract remains asynchronous, but native sessions must be
-            // serialized until those tables become explicitly thread-safe.
-            static std::mutex native_pipeline_mutex;
-            std::scoped_lock native_pipeline_lock(native_pipeline_mutex);
             const auto provider_memory = request.providers.memory ? request.providers.memory : memory_;
             if (!provider_memory) {
                 span.fail("Decompiler memory provider is unavailable");
@@ -441,8 +430,9 @@ public:
                 return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                          "Decompiler requires an IPCodeDecoder contract"));
             }
-            auto legacy_pcode =
-                std::make_shared<ContractPcodeProvider>(request.providers.pcode, provider_memory, address_space);
+            const auto provider_project = request.providers.project ? request.providers.project : query_;
+            auto legacy_pcode = std::make_shared<ContractPcodeProvider>(request.providers.pcode, provider_memory,
+                                                                        provider_project, address_space);
             const auto architecture =
                 request.providers.architecture && !request.providers.architecture->registers.empty()
                     ? make_native_architecture(*request.providers.architecture)
@@ -450,13 +440,13 @@ public:
             recode::decompiler::ProviderContext native_context;
             native_context.pcode = legacy_pcode;
             native_context.memory = legacy_memory;
-            const auto provider_project = request.providers.project ? request.providers.project : query_;
-            native_context.types = std::make_shared<QueryTypeProvider>(provider_project);
-            native_context.prototypes = std::make_shared<QueryPrototypeProvider>(provider_project);
+            native_context.types = std::make_shared<QueryTypeProvider>(project_type_snapshot());
+            native_context.prototypes = std::make_shared<QueryPrototypeProvider>(provider_project, address_space);
             native_context.functions =
-                std::make_shared<QueryFunctionProvider>(provider_project, request.function.key.entry.offset);
-            native_context.flow =
-                std::make_shared<QueryFlowProvider>(provider_project, request.function.key.entry.offset);
+                std::make_shared<QueryFunctionProvider>(provider_project, request.function.key.entry);
+            native_context.flow = std::make_shared<QueryFlowProvider>(provider_project, address_space);
+            // Each request owns its Architecture and Funcdata; mutable identifier registries use call_once and
+            // rendering counters are thread-local, so independent native pipelines need no process-wide lock.
             recode::decompiler::Decompiler native{architecture, std::move(native_context)};
             const auto ranges = request.function.body.ranges();
             if (ranges.empty()) {
@@ -596,6 +586,29 @@ public:
     }
 
 private:
+    /// Builds or reuses the immutable type index matching the current project revision.
+    [[nodiscard]] std::shared_ptr<const ProjectTypeSnapshot> project_type_snapshot() const {
+        if (!query_)
+            return {};
+        std::scoped_lock lock(type_snapshot_mutex_);
+        for (;;) {
+            const auto revision = query_->current_revision().value;
+            if (type_snapshot_ && type_snapshot_revision_ == revision)
+                return type_snapshot_;
+            const auto descriptors = query_->data_types();
+            if (query_->current_revision().value != revision)
+                continue;
+            auto snapshot = std::make_shared<ProjectTypeSnapshot>();
+            for (auto type : descriptors) {
+                snapshot->id_by_name.try_emplace(type.name, type.id);
+                snapshot->by_id.emplace(type.id, std::move(type));
+            }
+            type_snapshot_revision_ = revision;
+            type_snapshot_ = std::move(snapshot);
+            return type_snapshot_;
+        }
+    }
+
     /// Converts canonical architecture facts into the native frontend description without inventing x86 metadata.
     [[nodiscard]] static recode::decompiler::ArchitectureDescription
     make_native_architecture(const core::ArchitectureDescription& source) {
@@ -662,6 +675,9 @@ private:
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     std::shared_ptr<const core::contracts::IMemoryProvider> memory_;
     std::shared_ptr<runtime::workers::WorkerPool> pool_;
+    mutable std::mutex type_snapshot_mutex_;
+    mutable std::optional<std::uint64_t> type_snapshot_revision_;
+    mutable std::shared_ptr<const ProjectTypeSnapshot> type_snapshot_;
 };
 
 } // namespace recode::services::decompiler

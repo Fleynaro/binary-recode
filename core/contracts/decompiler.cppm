@@ -30,6 +30,10 @@ struct DecompileRequest {
     bool include_control_flow{true};
 };
 
+/// Consumes one completed decompilation wave while its bounded result storage remains alive.
+/// The first value is the input offset; the span must not be retained after the callback returns.
+using DecompilationBatchConsumer = std::function<Result<void>(std::size_t, std::span<const Decompilation>)>;
+
 /// Runs the native decompiler against immutable providers.
 class IDecompiler {
 public:

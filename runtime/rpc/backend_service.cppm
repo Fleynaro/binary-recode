@@ -233,28 +233,28 @@ private:
     /// to renamed functions still include the correct stable header.
     [[nodiscard]] std::vector<const core::FunctionSnapshot*>
     called_functions(const core::FunctionSnapshot& function) const {
-        std::set<std::string> called_ids;
-        for (const auto& instruction : instructions_) {
-            if (!function.body.contains(instruction.key.address) || !instruction.flow.target)
-                continue;
+        const auto function_index = function_index_by_entry_.find(function.key.entry);
+        if (function_index == function_index_by_entry_.end())
+            return {};
+        std::set<std::size_t> callee_indices;
+        for (const auto instruction_index : function_instruction_indices_[function_index->second]) {
+            const auto& instruction = instructions_[instruction_index];
             const auto is_call = instruction.flow.kind == core::FlowKind::call ||
                                  instruction.flow.kind == core::FlowKind::conditional_call ||
-                                 instruction.flow.kind == core::FlowKind::indirect_call;
-            if (!is_call)
+                                 instruction.flow.kind == core::FlowKind::indirect_call ||
+                                 instruction.flow.kind == core::FlowKind::branch ||
+                                 instruction.flow.kind == core::FlowKind::conditional_branch;
+            if (!is_call || !instruction.flow.target)
                 continue;
-            const auto callee = std::ranges::find_if(functions_, [&](const auto& candidate) {
-                return candidate.key.entry == *instruction.flow.target && candidate.key.entity != function.key.entity;
-            });
-            if (callee != functions_.end())
-                called_ids.insert(callee->key.entity.value());
+            const auto callee = function_index_by_entry_.find(*instruction.flow.target);
+            if (callee != function_index_by_entry_.end() &&
+                functions_[callee->second].key.entity != function.key.entity)
+                callee_indices.insert(callee->second);
         }
         std::vector<const core::FunctionSnapshot*> result;
-        for (const auto& id : called_ids) {
-            const auto callee =
-                std::ranges::find(functions_, id, [](const auto& candidate) { return candidate.key.entity.value(); });
-            if (callee != functions_.end())
-                result.push_back(&*callee);
-        }
+        result.reserve(callee_indices.size());
+        for (const auto index : callee_indices)
+            result.push_back(&functions_[index]);
         std::ranges::sort(result, [](const auto* left, const auto* right) {
             return function_source_name(*left) < function_source_name(*right);
         });
@@ -702,6 +702,9 @@ private:
     /// Refreshes the indexed instruction view from the canonical projection.
     void refresh_model() {
         instructions_.clear();
+        function_index_by_entry_.clear();
+        instruction_index_by_address_.clear();
+        function_instruction_indices_.clear();
         instruction_pcode_cache_.clear();
         instruction_pcode_cache_order_.clear();
         functions_.clear();
@@ -734,6 +737,23 @@ private:
                           [](const auto& left, const auto& right) { return left.key.entry < right.key.entry; });
         std::ranges::sort(instructions_,
                           [](const auto& left, const auto& right) { return left.key.address < right.key.address; });
+        function_instruction_indices_.resize(functions_.size());
+        for (std::size_t function_index = 0; function_index < functions_.size(); ++function_index) {
+            const auto& function = functions_[function_index];
+            function_index_by_entry_.emplace(function.key.entry, function_index);
+            auto& owned_instructions = function_instruction_indices_[function_index];
+            for (const auto& range : function.body.ranges()) {
+                auto instruction = std::ranges::lower_bound(instructions_, range.start, {},
+                                                            [](const auto& value) { return value.key.address; });
+                while (instruction != instructions_.end() && instruction->key.address.space == range.start.space &&
+                       instruction->key.address.offset <= range.end.offset) {
+                    owned_instructions.push_back(static_cast<std::size_t>(instruction - instructions_.begin()));
+                    ++instruction;
+                }
+            }
+        }
+        for (std::size_t index = 0; index < instructions_.size(); ++index)
+            instruction_index_by_address_.try_emplace(instructions_[index].key.address, index);
         source_artifacts_.clear();
         generated_global_symbols_.clear();
         std::size_t next_function = 0;
@@ -843,6 +863,9 @@ private:
         facade_.reset();
         functions_.clear();
         instructions_.clear();
+        function_index_by_entry_.clear();
+        instruction_index_by_address_.clear();
+        function_instruction_indices_.clear();
         instruction_pcode_cache_.clear();
         instruction_pcode_cache_order_.clear();
         symbols_.clear();
@@ -2373,12 +2396,35 @@ private:
         }
         if (globals_error)
             throw RpcError{-32001, "Unable to remove stale generated global source: " + globals_error.message()};
+        std::vector<const core::FunctionSnapshot*> pending_functions;
+        std::vector<core::FunctionKey> pending_keys;
+        pending_functions.reserve(functions_.size());
+        pending_keys.reserve(functions_.size());
+        for (const auto& function : functions_) {
+            if (source_artifacts_.contains(source_artifact_cache_key(function)))
+                continue;
+            pending_functions.push_back(&function);
+            pending_keys.push_back(function.key);
+        }
+        if (!pending_keys.empty()) {
+            const auto completed = facade_->decompile_batch(
+                pending_keys, [&](std::size_t offset, std::span<const core::Decompilation> results) {
+                    if (offset > pending_functions.size() || results.size() > pending_functions.size() - offset)
+                        return core::Result<void>{
+                            std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                              "Decompiler returned a malformed batch range"))};
+                    for (std::size_t index = 0; index < results.size(); ++index)
+                        static_cast<void>(
+                            generated_function_artifact(*pending_functions[offset + index], &results[index]));
+                    return core::Result<void>{};
+                });
+            if (!completed)
+                throw RpcError{-32001, "Batch decompilation failed: " + completed.error().message};
+        }
         std::vector<std::pair<const core::FunctionSnapshot*, const GeneratedFunctionArtifact*>> artifacts;
         artifacts.reserve(functions_.size());
-        for (const auto& function : functions_) {
-            const auto& artifact = generated_function_artifact(function);
-            artifacts.emplace_back(&function, &artifact);
-        }
+        for (const auto& function : functions_)
+            artifacts.emplace_back(&function, &generated_function_artifact(function));
         auto global_symbols = collect_generated_global_symbols();
         generated_global_symbols_ = global_symbols;
         const auto globals_relative_path = std::filesystem::path{"globals/default.h"};
@@ -3005,27 +3051,38 @@ private:
         return source;
     }
 
+    /// Returns the revision-sensitive cache key for one generated function artifact.
+    [[nodiscard]] std::string source_artifact_cache_key(const core::FunctionSnapshot& function) const {
+        const auto revision = facade_ ? facade_->query()->current_revision().value : std::uint64_t{};
+        return function.key.entity.value() + ":" + std::to_string(revision) + ":" + std::to_string(source_revision_);
+    }
+
     /// Creates a generated C artifact from the native decompiler and maps
     /// Clang markup tokens back to their originating machine addresses. The
     /// token relation follows Ghidra's `Ghidra/Features/Decompiler/src/decompile/cpp/prettyprint.cc`
     /// `EmitMarkup::tagOp` and `EmitMarkup::beginStatement` contract.
     /// Returns a cached artifact whose reference remains valid until the source cache is cleared.
     [[nodiscard]] const GeneratedFunctionArtifact&
-    generated_function_artifact(const core::FunctionSnapshot& function) const {
-        const auto revision = facade_ ? facade_->query()->current_revision().value : std::uint64_t{};
-        const auto cache_key =
-            function.key.entity.value() + ":" + std::to_string(revision) + ":" + std::to_string(source_revision_);
+    generated_function_artifact(const core::FunctionSnapshot& function,
+                                const core::Decompilation* supplied_decompilation = nullptr) const {
+        const auto cache_key = source_artifact_cache_key(function);
         if (const auto cached = source_artifacts_.find(cache_key); cached != source_artifacts_.end())
             return cached->second;
         if (!facade_)
             throw RpcError{-32001, "No project is open"};
-        auto task = facade_->decompile(function.key);
-        if (!task.valid())
-            throw RpcError{-32001, "Decompiler task could not be queued for " + function.key.entity.value()};
-        const auto result = task.get();
-        if (!result)
-            throw RpcError{-32001,
-                           "Decompiler failed for " + function.key.entity.value() + ": " + result.error().message};
+        const core::Decompilation* result = supplied_decompilation;
+        std::optional<core::Decompilation> owned_decompilation;
+        if (!result) {
+            auto task = facade_->decompile(function.key);
+            if (!task.valid())
+                throw RpcError{-32001, "Decompiler task could not be queued for " + function.key.entity.value()};
+            auto decompiled = task.get();
+            if (!decompiled)
+                throw RpcError{-32001, "Decompiler failed for " + function.key.entity.value() + ": " +
+                                           decompiled.error().message};
+            owned_decompilation.emplace(std::move(*decompiled));
+            result = &*owned_decompilation;
+        }
         GeneratedFunctionArtifact artifact;
         artifact.source = result->c_source;
         artifact.signature = function_signature_for_source(function, result->c_source);
@@ -3235,23 +3292,25 @@ private:
             // while x86 emits the comparison immediately before it. Carry that
             // neighboring CMP/TEST address into the same source range so a C
             // condition selects the instruction users actually expect.
-            const auto current_instruction = std::ranges::find_if(instructions_, [&](const auto& candidate) {
-                return candidate.key.address.offset == provenance.address;
-            });
-            const auto is_branch =
-                current_instruction != instructions_.end() &&
-                (current_instruction->mnemonic.starts_with("J") || current_instruction->mnemonic.starts_with("B"));
+            const auto current_instruction =
+                instruction_index_by_address_.find(core::Address{function.key.entry.space, provenance.address});
+            const auto is_branch = current_instruction != instruction_index_by_address_.end() &&
+                                   (instructions_[current_instruction->second].mnemonic.starts_with("J") ||
+                                    instructions_[current_instruction->second].mnemonic.starts_with("B"));
             if (is_branch) {
-                auto previous = instructions_.end();
-                for (auto iterator = instructions_.begin(); iterator != instructions_.end(); ++iterator)
-                    if (function.body.contains(iterator->key.address) &&
-                        iterator->key.address.offset < provenance.address &&
-                        (iterator->mnemonic == "CMP" || iterator->mnemonic == "TEST" || iterator->mnemonic == "TST") &&
-                        (previous == instructions_.end() ||
-                         iterator->key.address.offset > previous->key.address.offset))
-                        previous = iterator;
-                if (previous != instructions_.end()) {
-                    const auto previous_address = address_string(previous->key.address);
+                const auto function_index = function_index_by_entry_.find(function.key.entry);
+                std::optional<std::size_t> previous;
+                if (function_index != function_index_by_entry_.end())
+                    for (const auto instruction_index : function_instruction_indices_[function_index->second]) {
+                        const auto& candidate = instructions_[instruction_index];
+                        if (candidate.key.address.offset < provenance.address &&
+                            (candidate.mnemonic == "CMP" || candidate.mnemonic == "TEST" ||
+                             candidate.mnemonic == "TST") &&
+                            (!previous || candidate.key.address.offset > instructions_[*previous].key.address.offset))
+                            previous = instruction_index;
+                    }
+                if (previous) {
+                    const auto previous_address = address_string(instructions_[*previous].key.address);
                     if (!std::ranges::any_of(addresses,
                                              [&](const auto& value) { return value.string() == previous_address; }))
                         addresses.emplace_back(previous_address);
@@ -6391,6 +6450,9 @@ private:
     std::vector<core::Symbol> symbols_;
     std::vector<ListingRow> listing_rows_;
     std::vector<std::size_t> instruction_positions_;
+    std::map<core::Address, std::size_t> function_index_by_entry_;
+    std::map<core::Address, std::size_t> instruction_index_by_address_;
+    std::vector<std::vector<std::size_t>> function_instruction_indices_;
     JsonValue::Array bookmarks_;
     JsonValue::Array breakpoints_;
     JsonValue settings_{default_settings()};
