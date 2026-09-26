@@ -889,6 +889,17 @@ public:
         }
     }
 
+    /// Resolves a register storage range through the shared compiled Sleigh translator.
+    std::string register_name(std::string_view space_name, std::uint64_t offset, std::uint32_t size) {
+        if (size == 0 || size > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max()))
+            return {};
+        std::scoped_lock runtime_lock(runtime_->mutex);
+        auto* space = runtime_->translator_->getSpaceByName(std::string(space_name));
+        if (space == nullptr)
+            return {};
+        return runtime_->translator_->getRegisterName(space, offset, static_cast<ghidra::int4>(size));
+    }
+
 private:
     std::filesystem::path sla_path_;
     ByteLoadImage image_;
@@ -916,6 +927,13 @@ std::expected<Instruction, DecodeError> Decoder::decode(std::uint64_t address, s
         return std::unexpected(DecodeError{"Cannot decode with a moved-from Decoder"});
     }
     return implementation_->decode(address, bytes, context);
+}
+
+/// Resolves an exact named storage range while protecting the shared translator state.
+std::string Decoder::register_name(std::string_view space_name, std::uint64_t offset, std::uint32_t size) {
+    if (!implementation_)
+        return {};
+    return implementation_->register_name(space_name, offset, size);
 }
 
 /// Converts a public opcode into the same names used by Ghidra's p-code text.

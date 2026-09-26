@@ -144,6 +144,25 @@ public:
         return projection_;
     }
 
+    /// Decodes one bounded instruction with the project-owned Sleigh instance.
+    [[nodiscard]] core::Result<core::DecodedInstruction>
+    decode_instruction(const core::contracts::DecodeRequest& request) const {
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed || !decoder_)
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::resource_unavailable, "Sleigh decoder is not initialized"));
+        return decoder_->decode(request);
+    }
+
+    /// Returns the processor register name for a project decoder storage range.
+    [[nodiscard]] std::string register_name(std::string_view space_name, std::uint64_t offset,
+                                            std::uint32_t size) const {
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed || !decoder_)
+            return {};
+        return decoder_->register_name(space_name, offset, size);
+    }
+
     /// Commits a complete canonical data-type snapshot through the event log.
     [[nodiscard]] core::Result<core::Revision> upsert_data_type(core::DataTypeDescriptor type,
                                                                 std::optional<core::Revision> expected = std::nullopt) {

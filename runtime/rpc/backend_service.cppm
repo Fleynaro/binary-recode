@@ -4,6 +4,7 @@ import recode.core;
 import recode.runtime.api.project;
 import recode.runtime.project.config;
 import recode.runtime.project.runtime_core;
+import recode.runtime.telemetry;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
 import analyzer;
@@ -15,6 +16,7 @@ namespace core = recode::core;
 namespace legacy = recode::analyzer;
 namespace api = recode::runtime::api;
 namespace project = recode::runtime::project;
+namespace telemetry = recode::runtime::telemetry;
 
 /// Adapts the native project facade and canonical projection to the frontend
 /// RPC DTOs. Presentation indexes and marker state stay process-local, while
@@ -136,6 +138,8 @@ public:
     }
 
 private:
+    static constexpr std::size_t instruction_pcode_cache_limit = 4096U;
+
     /// Converts a required JSON string member to a validated value.
     [[nodiscard]] static std::string required_string(const JsonValue& object, std::string_view key) {
         const auto* value = object.find(key);
@@ -440,28 +444,147 @@ private:
         return text;
     }
 
-    /// Converts one native PCode operation into the shared display DTO.
-    [[nodiscard]] static JsonValue pcode_operation(const core::PcodeOp& operation, std::string_view address) {
-        JsonValue::Array registers;
-        const auto append_register = [&](const core::StorageLocation& location) {
-            registers.push_back(object({{"name", location.space.name()},
-                                        {"description", location.space.name()},
-                                        {"width", static_cast<std::int64_t>(location.size * 8U)}}));
+    /// Converts one persisted native p-code operation into its interactive listing DTO.
+    [[nodiscard]] JsonValue pcode_operation(const core::PcodeOp& operation, std::string_view address,
+                                            std::size_t sequence_index) const {
+        JsonValue::Array varnodes;
+        std::set<std::string> seen_tokens;
+        std::map<std::tuple<std::string, std::uint64_t, std::uint32_t>, std::string> token_cache;
+        const auto token_for = [this, &token_cache](const core::StorageLocation& location) -> const std::string& {
+            const auto key = std::tuple{std::string(location.space.name()), location.offset, location.size};
+            const auto [entry, inserted] = token_cache.try_emplace(key);
+            if (inserted)
+                entry->second = pcode_storage_token(location);
+            return entry->second;
+        };
+        const bool memory_operation =
+            operation.memory_space.has_value() && operation.inputs.size() >= 2 &&
+            (operation.opcode == core::PcodeOpcode::load || operation.opcode == core::PcodeOpcode::store);
+        const auto first_visible_input = memory_operation ? std::size_t{1} : std::size_t{0};
+        const auto append_varnode = [&](const core::StorageLocation& location) {
+            const auto& token = token_for(location);
+            if (!seen_tokens.insert(token).second)
+                return;
+            const auto space = std::string(location.space.name());
+            const auto kind = space == "register" ? "register"
+                              : space == "unique" ? "unique"
+                              : space == "const"  ? "constant"
+                              : space == "ram"    ? "memory"
+                              : space == "stack"  ? "stack"
+                                                  : "other";
+            varnodes.push_back(object({{"token", token},
+                                       {"kind", kind},
+                                       {"space", space},
+                                       {"offset", address_string(location.offset)},
+                                       {"size", static_cast<std::int64_t>(location.size)}}));
         };
         if (operation.output)
-            append_register(*operation.output);
-        for (const auto& input : operation.inputs)
-            append_register(input);
+            append_varnode(*operation.output);
+        for (std::size_t index = first_visible_input; index < operation.inputs.size(); ++index)
+            append_varnode(operation.inputs[index]);
+
+        std::string text;
+        if (operation.output)
+            text = token_for(*operation.output) + " = ";
+        const bool indirect_call = operation.opcode == core::PcodeOpcode::call_ind && !operation.inputs.empty();
+        text += indirect_call ? "CALL" : std::string(core::pcode_opcode_name(operation.opcode));
+        if (indirect_call) {
+            const auto& target = operation.inputs.front();
+            const auto target_space = std::string(target.space.name());
+            text += target_space == "const" || target_space == "ram" ? " *[ram]" : " *";
+            text += token_for(target);
+            for (std::size_t index = 1; index < operation.inputs.size(); ++index) {
+                text += ", ";
+                text += token_for(operation.inputs[index]);
+            }
+        } else if (memory_operation) {
+            text += " ";
+            text += operation.memory_space->name();
+            text += "[";
+            text += token_for(operation.inputs[1]);
+            text += "]";
+            for (std::size_t index = 2; index < operation.inputs.size(); ++index) {
+                text += ", ";
+                text += token_for(operation.inputs[index]);
+            }
+        } else {
+            for (const auto& input : operation.inputs) {
+                text += " ";
+                text += token_for(input);
+            }
+        }
         return object({
-            {"id", "pcode." + std::string(address) + "." + std::to_string(operation.sequence_index)},
-            {"text", operation_text(operation)},
-            {"registers", std::move(registers)},
+            {"id", "pcode." + std::string(address) + "." + std::to_string(sequence_index)},
+            {"text", std::move(text)},
+            {"registers", JsonValue::Array{}},
+            {"varnodes", std::move(varnodes)},
         });
     }
 
-    /// Produces stable human-readable PCode text without changing native facts.
-    [[nodiscard]] static std::string operation_text(const core::PcodeOp& operation) {
-        return "op." + std::to_string(static_cast<std::uint32_t>(operation.opcode));
+    /// Formats a storage location with Ghidra-style register, temporary, constant, and memory symbols.
+    [[nodiscard]] std::string pcode_storage_token(const core::StorageLocation& location) const {
+        const auto space = std::string(location.space.name());
+        const auto hexadecimal_offset = std::format("0x{:x}", location.offset);
+        if (space == "register") {
+            if (facade_) {
+                const auto name = facade_->register_name(space, location.offset, location.size);
+                if (!name.empty())
+                    return name;
+            }
+            return std::format("register[{}:{}]", hexadecimal_offset, location.size);
+        }
+        if (space == "unique")
+            return std::format("$U{:x}:{}", location.offset, location.size);
+        if (space == "const") {
+            const auto value = location.offset <= 9 ? std::to_string(location.offset) : hexadecimal_offset;
+            return std::format("{}:{}", value, location.size);
+        }
+        if (space == "ram")
+            return std::format("ram[{}]:{}", hexadecimal_offset, location.size);
+        return std::format("{}[{}]:{}", space, hexadecimal_offset, location.size);
+    }
+
+    /// Returns the default processor context shared with the project's x86 decode path.
+    [[nodiscard]] core::ProcessorContext instruction_processor_context() const {
+        if (descriptor_.architecture.find("64") != std::string::npos ||
+            descriptor_.architecture.find("x64") != std::string::npos)
+            return core::ProcessorContext{{{"addrsize", 2}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 1}}};
+        return core::ProcessorContext{{{"addrsize", 1}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 0}}};
+    }
+
+    /// Returns one instruction's stored or lazily decoded p-code from the bounded FIFO project cache.
+    [[nodiscard]] JsonValue::Array instruction_pcode(const core::Instruction& instruction) const {
+        const auto key = address_string(instruction.key.address);
+        if (const auto cached = instruction_pcode_cache_.find(key); cached != instruction_pcode_cache_.end())
+            return cached->second;
+
+        JsonValue::Array result;
+        const auto append_operations = [&](const auto& operations) {
+            for (std::size_t index = 0; index < operations.size(); ++index)
+                result.push_back(pcode_operation(operations[index], key, index));
+        };
+        if (!instruction.pcode.operations.empty()) {
+            append_operations(instruction.pcode.operations);
+        } else if (facade_ && !instruction.bytes.empty()) {
+            const core::contracts::DecodeRequest request{instruction.key.address, instruction.bytes,
+                                                         instruction_processor_context()};
+            const auto decoded = facade_->decode_instruction(request);
+            if (decoded) {
+                append_operations(decoded->pcode);
+            } else {
+                telemetry::log(
+                    telemetry::Severity::warning, "listing", "Instruction p-code could not be decoded",
+                    std::array{telemetry::Field{"recode.error.code", std::string{"instruction_decode_failed"}}});
+            }
+        }
+
+        if (instruction_pcode_cache_.size() >= instruction_pcode_cache_limit) {
+            instruction_pcode_cache_.erase(instruction_pcode_cache_order_.front());
+            instruction_pcode_cache_order_.pop_front();
+        }
+        instruction_pcode_cache_order_.push_back(key);
+        instruction_pcode_cache_.emplace(key, result);
+        return result;
     }
 
     /// Returns the stable JSON identity for one native SSA Varnode snapshot.
@@ -546,9 +669,7 @@ private:
     /// Converts one instruction snapshot into the shared instruction DTO.
     [[nodiscard]] JsonValue instruction_value(const core::Instruction& instruction,
                                               const core::FunctionSnapshot* owner = nullptr) const {
-        JsonValue::Array pcode;
-        for (const auto& operation : instruction.pcode.operations)
-            pcode.push_back(pcode_operation(operation, address_string(instruction.key.address)));
+        auto pcode = instruction_pcode(instruction);
         return object({
             {"address", address_string(instruction.key.address)},
             {"bytes", bytes_string(instruction.bytes.view())},
@@ -580,6 +701,8 @@ private:
     /// Refreshes the indexed instruction view from the canonical projection.
     void refresh_model() {
         instructions_.clear();
+        instruction_pcode_cache_.clear();
+        instruction_pcode_cache_order_.clear();
         functions_.clear();
         symbols_.clear();
         listing_rows_.clear();
@@ -719,6 +842,8 @@ private:
         facade_.reset();
         functions_.clear();
         instructions_.clear();
+        instruction_pcode_cache_.clear();
+        instruction_pcode_cache_order_.clear();
         symbols_.clear();
         listing_rows_.clear();
         instruction_positions_.clear();
@@ -5882,6 +6007,8 @@ private:
     Descriptor descriptor_;
     std::vector<core::FunctionSnapshot> functions_;
     std::vector<core::Instruction> instructions_;
+    mutable std::map<std::string, JsonValue::Array> instruction_pcode_cache_;
+    mutable std::deque<std::string> instruction_pcode_cache_order_;
     std::vector<core::Symbol> symbols_;
     std::vector<ListingRow> listing_rows_;
     std::vector<std::size_t> instruction_positions_;

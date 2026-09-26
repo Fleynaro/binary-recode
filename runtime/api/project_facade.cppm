@@ -47,6 +47,18 @@ public:
         return session_->query();
     }
 
+    /// Decodes one bounded instruction through the project-scoped Sleigh service.
+    [[nodiscard]] core::Result<core::DecodedInstruction>
+    decode_instruction(const core::contracts::DecodeRequest& request) const {
+        return session_->decode_instruction(request);
+    }
+
+    /// Returns the processor register name for one storage range using the project's Sleigh decoder.
+    [[nodiscard]] std::string register_name(std::string_view space_name, std::uint64_t offset,
+                                            std::uint32_t size) const {
+        return session_->register_name(space_name, offset, size);
+    }
+
     /// Commits one complete data-type descriptor and returns its revision.
     [[nodiscard]] core::Result<core::Revision> upsert_data_type(core::DataTypeDescriptor type,
                                                                 std::optional<core::Revision> expected = std::nullopt) {

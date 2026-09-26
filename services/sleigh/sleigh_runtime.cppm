@@ -51,6 +51,9 @@ public:
     [[nodiscard]] std::expected<Instruction, DecodeError>
     decode(std::uint64_t address, std::span<const std::uint8_t> bytes, const ProcessorContext& context = {});
 
+    /// Returns the processor register name for one exact storage range, or an empty string.
+    [[nodiscard]] std::string register_name(std::string_view space_name, std::uint64_t offset, std::uint32_t size);
+
 private:
     class Implementation;
     std::unique_ptr<Implementation> implementation_;
