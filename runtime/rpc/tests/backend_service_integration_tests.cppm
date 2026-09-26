@@ -1702,11 +1702,16 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
     ASSERT_NE(original.find("prototype"), nullptr);
 
     const JsonValue::Array parameters{
-        object({{"id", "first"}, {"name", "input"}, {"typeId", "type.uint32"}, {"ordinal", std::int64_t{0}}}),
+        object({{"id", "first"},
+                {"name", "param_1"},
+                {"typeId", "type.uint32"},
+                {"ordinal", std::int64_t{0}},
+                {"comment", "Input value"}}),
         object({{"id", "second"}, {"name", "context"}, {"typeId", "type.uint32"}, {"ordinal", std::int64_t{1}}}),
         object({{"id", "third"}, {"name", "param_3"}, {"typeId", "type.uint32"}, {"ordinal", std::int64_t{2}}}),
     };
     const auto prototype = object({
+        {"comment", "Combines the supplied values"},
         {"returnTypeId", "type.uint32"},
         {"returnTypeName", "uint32_t"},
         {"callingConvention", "cdecl"},
@@ -1727,9 +1732,11 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
     EXPECT_EQ(current.at("callingConvention").string(), "cdecl");
     EXPECT_EQ(current.at("parameterCount").integer(), 3);
     EXPECT_EQ(current.at("prototype").at("compilerSpecId").string(), "windows");
+    EXPECT_EQ(current.at("prototype").at("comment").string(), "Combines the supplied values");
     EXPECT_TRUE(current.at("prototype").at("inline").boolean());
     ASSERT_EQ(current.at("prototype").at("parameters").array().size(), 3U);
     EXPECT_EQ(current.at("prototype").at("parameters").array()[2].at("name").string(), "param_3");
+    EXPECT_EQ(current.at("prototype").at("parameters").array()[0].at("comment").string(), "Input value");
 
     const auto source_tree = service().handle("source/tree", object({}));
     const auto header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
@@ -1741,6 +1748,58 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
     const std::string generated((std::istreambuf_iterator<char>(generated_header)), std::istreambuf_iterator<char>());
     generated_header.close();
     EXPECT_NE(generated.find("uint32_t param_3"), std::string::npos) << generated;
+    EXPECT_NE(generated.find("// Function comment: Combines the supplied values"), std::string::npos) << generated;
+    EXPECT_NE(generated.find("// Parameter comment (param_1): Input value"), std::string::npos) << generated;
+
+    const auto implementation = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(implementation, source_tree.at("files").array().end());
+    std::ifstream generated_source(implementation->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(generated_source);
+    const std::string implementation_text((std::istreambuf_iterator<char>(generated_source)),
+                                          std::istreambuf_iterator<char>());
+    generated_source.close();
+    EXPECT_NE(implementation_text.find("// Function comment: Combines the supplied values"), std::string::npos)
+        << implementation_text;
+    EXPECT_NE(implementation_text.find("// Parameter comment (param_1): Input value"), std::string::npos)
+        << implementation_text;
+
+    const auto header_map = service().handle("source/map", object({{"documentPath", header->at("absolutePath")}}));
+    const auto parameter_comment = std::ranges::find_if(header_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "parameter" && entry.find("editTarget") != nullptr &&
+               entry.at("editTarget").string() == "comment";
+    });
+    ASSERT_NE(parameter_comment, header_map.at("entries").array().end());
+    const auto resolved_parameter_comment = service().handle(
+        "source/resolveSymbol", object({{"documentPath", header->at("absolutePath")},
+                                        {"line", parameter_comment->at("range").at("startLine")},
+                                        {"character", parameter_comment->at("range").at("startCharacter")}}));
+    ASSERT_FALSE(resolved_parameter_comment.is_null());
+    EXPECT_EQ(resolved_parameter_comment.at("editTarget").string(), "comment");
+    EXPECT_EQ(resolved_parameter_comment.at("comment").string(), "Input value");
+
+    const auto implementation_map =
+        service().handle("source/map", object({{"documentPath", implementation->at("absolutePath")}}));
+    EXPECT_TRUE(std::ranges::any_of(implementation_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "parameter" && entry.find("editTarget") != nullptr &&
+               entry.at("editTarget").string() == "comment";
+    }));
+    const auto parameter_comment_update = service().handle(
+        "source/setComment", object({{"symbolId", parameter_comment->at("entityId")}, {"comment", "Updated input"}}));
+    EXPECT_EQ(parameter_comment_update.at("entityId").string(), parameter_comment->at("entityId").string());
+
+    const auto function_comment = std::ranges::find_if(header_map.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "function" && entry.find("editTarget") != nullptr &&
+               entry.at("editTarget").string() == "comment";
+    });
+    ASSERT_NE(function_comment, header_map.at("entries").array().end());
+    const auto function_comment_update = service().handle(
+        "source/setComment", object({{"symbolId", function_comment->at("entityId")}, {"comment", "Updated function"}}));
+    EXPECT_EQ(function_comment_update.at("entityId").string(), function_id);
+    const auto edited = service().handle("function/get", object({{"functionId", function_id}}));
+    EXPECT_EQ(edited.at("prototype").at("comment").string(), "Updated function");
+    EXPECT_EQ(edited.at("prototype").at("parameters").array()[0].at("comment").string(), "Updated input");
 
     const auto restored = service().handle(
         "function/prototype/set", object({{"functionId", function_id}, {"prototype", original.at("prototype")}}));

@@ -415,6 +415,7 @@ private:
         return object({{"returnTypeId", signature.return_type.value()},
                        {"returnTypeName", type_name_for_id(signature.return_type.value())},
                        {"parameters", std::move(parameters)},
+                       {"comment", signature.comment},
                        {"callingConvention", signature.calling_convention.name},
                        {"compilerSpecId", signature.calling_convention.compiler_spec_id},
                        {"varargs", signature.variadic},
@@ -1761,6 +1762,9 @@ private:
             if (decompiled && !decompiled->c_source.empty())
                 previous_signature = function_signature_for_source(function, decompiled->c_source);
         }
+        signature.comment = prototype->find("comment") == nullptr
+                                ? (previous_signature ? previous_signature->comment : std::string{})
+                                : descriptor_string(*prototype, "comment");
         if (previous_signature && previous_signature->calling_convention.name == signature.calling_convention.name &&
             previous_signature->calling_convention.compiler_spec_id == signature.calling_convention.compiler_spec_id) {
             if (previous_signature->return_type == signature.return_type)
@@ -2417,7 +2421,8 @@ private:
             const auto source_path = root / relative_source;
             const auto header_path = root / relative_header;
             write_generated(source_path, artifact.source, error);
-            write_generated(header_path, generated_function_header(function, artifact.source), error);
+            write_generated(header_path, generated_function_header(function, artifact.source, artifact.signature),
+                            error);
             files.push_back(object({{"relativePath", relative_source.generic_string()},
                                     {"absolutePath", source_path.generic_string()},
                                     {"kind", "function-source"},
@@ -2922,6 +2927,61 @@ private:
                        {"endCharacter", static_cast<std::int64_t>(end_character)}});
     }
 
+    /// Renders editable function and parameter documentation as stable single-line C++ comments.
+    [[nodiscard]] static std::string function_comment_text(const core::FunctionSignature& signature) {
+        /// Replaces source line breaks so one model comment always occupies one generated line.
+        const auto single_line = [](std::string_view value) {
+            std::string result{value};
+            for (auto& character : result)
+                if (character == '\r' || character == '\n')
+                    character = ' ';
+            return result;
+        };
+        std::string result;
+        if (!signature.comment.empty())
+            result += "// Function comment: " + single_line(signature.comment) + "\n";
+        for (const auto& parameter : signature.parameters)
+            if (!parameter.comment.empty())
+                result += "// Parameter comment (" + parameter.name + "): " + single_line(parameter.comment) + "\n";
+        return result;
+    }
+
+    /// Adds exact comment-line source-map targets for function and parameter comment editing.
+    void append_function_comment_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
+                                         const core::FunctionSignature& signature, std::string_view source) const {
+        /// Adds one exact generated comment range with the identity used by source/setComment.
+        const auto append = [&](std::string line, std::string_view entity_type, std::string_view entity_id,
+                                std::string_view name, std::string_view comment, std::size_t& search_start) {
+            for (auto& character : line)
+                if (character == '\r' || character == '\n')
+                    character = ' ';
+            const auto offset = source.find(line, search_start);
+            if (offset == std::string_view::npos)
+                return;
+            search_start = offset + line.size();
+            const auto [start_line, start_character] = source_position(source, offset);
+            const auto [end_line, end_character] = source_position(source, offset + line.size());
+            entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
+                                      {"entityType", std::string{entity_type}},
+                                      {"entityId", std::string{entity_id}},
+                                      {"name", std::string{name}},
+                                      {"editTarget", "comment"},
+                                      {"comment", std::string{comment}}}));
+        };
+        std::size_t search_start = 0;
+        if (!signature.comment.empty())
+            append("// Function comment: " + signature.comment, "function", function.key.entity.value(), function.name,
+                   signature.comment, search_start);
+        for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
+            const auto& parameter = signature.parameters[index];
+            if (parameter.comment.empty())
+                continue;
+            const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+            append("// Parameter comment (" + parameter.name + "): " + parameter.comment, "parameter", parameter_id,
+                   parameter.name, parameter.comment, search_start);
+        }
+    }
+
     /// Replaces identifier tokens without changing strings or longer names.
     [[nodiscard]] static std::string replace_identifier(std::string source, std::string_view old_name,
                                                         std::string_view new_name) {
@@ -3102,6 +3162,19 @@ private:
         // Markup belongs to the C body; header paths can repeat callee identifiers.
         const auto source_body_offset = includes.size();
         artifact.source = includes + artifact.source;
+        auto function_declaration_search_start = source_body_offset;
+        if (artifact.signature) {
+            const auto comments = function_comment_text(*artifact.signature);
+            if (!comments.empty()) {
+                const auto name_offset = artifact.source.find(function.name, source_body_offset);
+                if (name_offset != std::string::npos) {
+                    const auto line_start = artifact.source.rfind('\n', name_offset);
+                    const auto insertion = line_start == std::string::npos ? source_body_offset : line_start + 1U;
+                    artifact.source.insert(insertion, comments);
+                    function_declaration_search_start = insertion + comments.size();
+                }
+            }
+        }
 
         std::vector<std::size_t> line_starts{0};
         for (std::size_t index = 0; index < artifact.source.size(); ++index)
@@ -3119,7 +3192,7 @@ private:
         };
         std::map<std::string, std::pair<std::size_t, std::size_t>> token_ranges;
         std::map<std::uint64_t, std::pair<std::size_t, std::size_t>> node_ranges;
-        std::size_t search_cursor = source_body_offset;
+        std::size_t search_cursor = function_declaration_search_start;
         for (const auto& node : result->markup_nodes) {
             if (node.content.empty() || node.originating_addresses.empty())
                 continue;
@@ -3137,7 +3210,7 @@ private:
                     replace_identifier(std::move(effective_content), rename->second.first, rename->second.second);
             auto start = artifact.source.find(effective_content, search_cursor);
             if (start == std::string::npos)
-                start = artifact.source.find(effective_content, source_body_offset);
+                start = artifact.source.find(effective_content, function_declaration_search_start);
             if (start == std::string::npos)
                 continue;
             const auto end = start + effective_content.size();
@@ -3204,12 +3277,16 @@ private:
                  }()},
             }));
         }
-        const auto function_name_offset = artifact.source.find(function.name, includes.size());
-        append_function_prototype_name_entry(artifact.entries, function, artifact.source, includes.size());
+        const auto function_name_offset = artifact.source.find(function.name, function_declaration_search_start);
+        if (artifact.signature)
+            append_function_comment_entries(artifact.entries, function, *artifact.signature, artifact.source);
+        append_function_prototype_name_entry(artifact.entries, function, artifact.source,
+                                             function_declaration_search_start);
         append_function_signature_type_entries(artifact.entries, function, artifact.source, artifact.signature,
-                                               includes.size(), true);
+                                               function_declaration_search_start, true);
         // Keep precise parameter/type mappings first; the function declaration is the fallback edit target.
-        append_function_prototype_range_entry(artifact.entries, function, artifact.source, includes.size());
+        append_function_prototype_range_entry(artifact.entries, function, artifact.source,
+                                              function_declaration_search_start);
         // Preserve call-site identity in the same source-map entries used by
         // the mock backend.  The decompiler's `funcname` nodes carry the
         // rendered token and the originating call address, while the projected
@@ -3503,8 +3580,8 @@ private:
     }
 
     /// Produces the matching readonly function declaration header.
-    [[nodiscard]] std::string generated_function_header(const core::FunctionSnapshot& function,
-                                                        std::string_view source) const {
+    [[nodiscard]] std::string generated_function_header(const core::FunctionSnapshot& function, std::string_view source,
+                                                        const std::optional<core::FunctionSignature>& signature) const {
         const auto type_includes = function_type_header_includes(function, source);
         std::string header = "#pragma once\n\n";
         for (const auto& include_path : type_includes)
@@ -3524,13 +3601,15 @@ private:
                 while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.back())))
                     declaration.pop_back();
                 if (!declaration.empty())
-                    return header + declaration + ";\n";
+                    return header + (signature ? function_comment_text(*signature) : std::string{}) + declaration +
+                           ";\n";
                 if (line_start == std::string::npos)
                     break;
                 line_end = line_start;
             }
         }
-        return header + "void " + function.name + "();\n";
+        return header + (signature ? function_comment_text(*signature) : std::string{}) + "void " + function.name +
+               "();\n";
     }
 
     /// Creates a source-map DTO for a known function document without searching every function path.
@@ -3540,10 +3619,18 @@ private:
         JsonValue::Array mappings;
         const auto& artifact = generated_function_artifact(function);
         if (std::filesystem::path(path).extension() == ".h") {
-            const auto header = generated_function_header(function, artifact.source);
-            append_function_prototype_name_entry(entries, function, header);
-            append_function_signature_type_entries(entries, function, header, artifact.signature, 0U, true);
-            append_function_prototype_range_entry(entries, function, header);
+            const auto header = generated_function_header(function, artifact.source, artifact.signature);
+            const auto comments = artifact.signature ? function_comment_text(*artifact.signature) : std::string{};
+            const auto comments_offset = comments.empty() ? std::string::npos : header.find(comments);
+            const auto declaration_search_start =
+                comments_offset == std::string::npos ? 0U : comments_offset + comments.size();
+            if (artifact.signature) {
+                append_function_comment_entries(entries, function, *artifact.signature, header);
+            }
+            append_function_prototype_name_entry(entries, function, header, declaration_search_start);
+            append_function_signature_type_entries(entries, function, header, artifact.signature,
+                                                   declaration_search_start, true);
+            append_function_prototype_range_entry(entries, function, header, declaration_search_start);
         } else {
             entries = artifact.entries;
             mappings = artifact.instruction_mappings;
@@ -4496,6 +4583,53 @@ private:
                         return type_mutation_result(id, revision->value, owner_id);
                     }
                 }
+            }
+            for (const auto& function : functions_) {
+                const auto function_id = function.key.entity.value();
+                const auto parameter_prefix = function_id + ".parameter.";
+                const bool is_function_comment = id == function_id;
+                const bool is_parameter_comment = id.starts_with(parameter_prefix);
+                if (!is_function_comment && !is_parameter_comment)
+                    continue;
+                auto signature = function.signature;
+                if (!signature) {
+                    const auto decompiled = facade_->decompile(function.key).get();
+                    if (decompiled && !decompiled->c_source.empty())
+                        signature = function_signature_for_source(function, decompiled->c_source);
+                }
+                if (!signature)
+                    throw RpcError{-32602, "Function comment target has no recoverable signature: " + id};
+                if (is_function_comment) {
+                    signature->comment = comment;
+                } else {
+                    const auto ordinal_text = std::string_view{id}.substr(parameter_prefix.size());
+                    std::size_t ordinal{};
+                    const auto [end, error] =
+                        std::from_chars(ordinal_text.data(), ordinal_text.data() + ordinal_text.size(), ordinal);
+                    if (error != std::errc{} || end != ordinal_text.data() + ordinal_text.size())
+                        throw RpcError{-32602, "Function parameter symbol ID has an invalid ordinal: " + id};
+                    if (ordinal >= signature->parameters.size())
+                        throw RpcError{-32602, "Function parameter ordinal is outside the recovered signature: " + id};
+                    signature->parameters[ordinal].comment = comment;
+                }
+                const core::contracts::CommandRequest request{
+                    core::CommandId{"rpc-set-function-comment-" + id + "-" + std::to_string(source_version())},
+                    core::ProjectId{descriptor_.id},
+                    core::CorrelationId{"rpc-set-function-comment-correlation-" + id},
+                    std::nullopt,
+                    facade_->query()->current_revision(),
+                    core::contracts::ExecutionMode::inline_mode,
+                    core::contracts::WorkPriority::interactive,
+                    core::contracts::AssignFunctionSignature{function.key, std::move(*signature)}};
+                const auto committed = facade_->execute(request);
+                if (!committed)
+                    throw RpcError{-32602, committed.error().message};
+                if (committed->status != core::contracts::CommandStatus::completed)
+                    throw RpcError{-32001, "Function comment assignment did not complete"};
+                refresh_model();
+                ++source_revision_;
+                const auto revision = committed->committed_revision.value_or(core::Revision{source_version()});
+                return type_mutation_result(id, revision.value, function_id);
             }
             throw RpcError{-32602, "Unknown comment target: " + id};
         }

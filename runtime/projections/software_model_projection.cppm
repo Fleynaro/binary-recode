@@ -596,6 +596,8 @@ private:
             function.no_return = fields.contains("no_return") && fields.at("no_return") == "1";
             if (fields.contains("has_signature") && fields.at("has_signature") == "1") {
                 core::FunctionSignature signature;
+                if (fields.contains("signature.comment"))
+                    signature.comment = fields.at("signature.comment");
                 signature.return_type = core::DataTypeId{fields.at("signature.return_type")};
                 signature.calling_convention.name = fields.at("signature.calling_convention");
                 if (fields.contains("signature.compiler_spec_id"))

@@ -22,9 +22,11 @@ struct CallingConvention {
     std::string compiler_spec_id;
 };
 
-/// Stores a complete immutable function signature proposal or snapshot.
+/// Stores an immutable function prototype, including its documentation and ABI assignments.
 struct FunctionSignature {
     std::vector<FunctionParameter> parameters;
+    /// User documentation rendered above the generated function declaration.
+    std::string comment;
     DataTypeId return_type;
     std::vector<StorageLocation> return_storage;
     CallingConvention calling_convention;

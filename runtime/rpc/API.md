@@ -121,13 +121,15 @@ Every method below is a JSON-RPC method name (not a REST route). Empty parameter
 `FunctionMetadata.prototype` is present when the native or decompiled declaration
 can be recovered. The prototype shape contains `returnTypeId`, `returnTypeName`,
 ordered `parameters` (`id`, `name`, `typeId`, `displayType`, `ordinal`, and
-optional `comment`), `callingConvention`, optional `compilerSpecId`, and the
-`varargs`, `noReturn`, `inline`, and `thisCall` flags. `function/prototype/set`
+optional `comment`), optional function-level `comment`, `callingConvention`,
+optional `compilerSpecId`, and the `varargs`, `noReturn`, `inline`, and `thisCall`
+flags. `function/prototype/set`
 validates referenced type IDs and C++ parameter identifiers, then executes
 `AssignFunctionSignature`. Compatible existing ABI storage is retained for
 unchanged parameters; storage is not reused after calling-convention or type
 changes. The prototype is function state and does not create a visible
-function-signature datatype.
+function-signature datatype. Omitting the function-level comment preserves its
+saved value; an empty string clears it.
 
 When decompiler output contains width-only types such as `undefined`,
 `undefined1`, or `undefined8`, the backend exposes matching `unknown` type descriptors in the primitive catalog.
@@ -167,12 +169,12 @@ project returns `-32001`.
 | Method | Parameters | Result and behavior |
 |---|---|---|
 | `source/tree` | `{}` | `GeneratedSourceTree`: generated files and current source version. |
-| `source/map` | `SourceMapRequest`: `documentPath`. | `SourceMapDocument`: source entity ranges and instruction mappings for that generated document. `globals/default.h` maps both the global name (`editTarget: name`) and declared type (`editTarget: type`) to the stable global ID. |
-| `source/resolveSymbol` | `ResolveSymbolRequest`: `documentPath`, zero-based `line`, zero-based `character`. | `ResolveSymbolResponse` or `null`; includes entity identity, range, edit target, owner/type metadata where available. Global declaration names and types resolve as `entityType: global`; use this to resolve a symbol before editing it. |
+| `source/map` | `SourceMapRequest`: `documentPath`. | `SourceMapDocument`: source entity ranges and instruction mappings for that generated document. Function and parameter comment lines use `editTarget: comment` and carry the current comment value. `globals/default.h` maps both the global name (`editTarget: name`) and declared type (`editTarget: type`) to the stable global ID. |
+| `source/resolveSymbol` | `ResolveSymbolRequest`: `documentPath`, zero-based `line`, zero-based `character`. | `ResolveSymbolResponse` or `null`; includes entity identity, range, edit target, owner/type metadata where available. Comment targets include the current comment value. Global declaration names and types resolve as `entityType: global`; use this to resolve a symbol before editing it. |
 | `source/renameSymbol` | `RenameSymbolRequest`: `symbolId`, `newName`. | `MutationResponse`: entity ID, changed/removed/invalidated files, new source version. |
 | `source/setSymbolType` | `SetSymbolTypeRequest`: `symbolId`, `typeId`; optional `ownerTypeId`, `targetKind` (`field`, `parameter`, `return-type`, `typedef`, `global`). | `MutationResponse`. For `targetKind: global`, `symbolId` is the stable global ID; the selected type is applied to its declaration in `globals/default.h` and the header is invalidated. Global type overrides are process-local, matching global rename overlays. Use `source/resolveSymbol` or source-map data to get the exact editable entity ID. |
 | `source/setEnumValue` | `SetEnumValueRequest`: `symbolId`, signed 64-bit enum `value` encoded as a decimal string. | `MutationResponse`. |
-| `source/setComment` | `SetSymbolCommentRequest`: `symbolId`, `comment`; optional `ownerTypeId`. | `MutationResponse`. An empty comment clears the comment. |
+| `source/setComment` | `SetSymbolCommentRequest`: `symbolId`, `comment`; optional `ownerTypeId`. | `MutationResponse`. Updates data-type comments, ordinary function comments, or function-parameter comments using their source-map IDs. An empty comment clears the comment. |
 | `source/refreshEntity` | `RefreshEntityRequest`: `entityId`. | `MutationResponse` after regenerating the selected entity's source. |
 | `symbol/references` | `SymbolReferencesRequest`: `symbolId`. | `SourceLocationReference[]`, each containing document path, exact range, entity type/ID, name, and `isDeclaration`. Results are gathered from generated source maps. Exact function names, global names, owned type/field declarations, and earliest local/parameter tokens are marked as declarations; global declaration type tokens are excluded from variable references. |
 
