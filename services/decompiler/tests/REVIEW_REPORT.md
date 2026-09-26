@@ -268,3 +268,90 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs from this focused test diff are proposed for remediation.
+
+## Test Review Addendum: Upstream XML Case Coverage Audit (2026-09-26)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: compare the new original-byte regressions and the current XML manifest/map in [`decompiler_datatests.cppm`](decompiler_datatests.cppm#L649) against high-count original XML fixtures.
+- [x] Reviewed diff: working-tree changes against base commit `fe951c10f27d4fb427f60f74fda3cea3d31c6734`; no commit was created.
+- [x] Date/reviewer: 2026-09-26, Codex, implementation self-review.
+- [x] Assumptions: every XML `<stringmatch>` is an individual expected outcome; a semantic test may cover a subset, but the file-level manifest must not imply that one small case covers the rest of a fixture without saying so.
+- [x] Source inspection: the new `bitfields.xml`, `divopt.xml`, and `modulo.xml` byte fixtures, assertions, manifest entries, and executable mappings were inspected.
+- [x] Test inspection: the existing union and switch tests were compared with their original XML assertion and symbol counts.
+- [x] Validation status recorded below.
+- [x] Areas not inspected assertion-by-assertion: the remaining XML files outside the high-yield cases listed here; their file names and manifest statuses were inventoried.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+### DATATEST-MEDIUM-001: High-count union and switch XML fixtures are represented by narrow synthetic tests
+
+- [ ] **Remediation status:** Open; exact original-byte coverage for these two fixture families remains follow-up work.
+- **Affected component:** `services/decompiler/tests` XML datatest coverage manifest and executable test map.
+- **Source references:** [`ProviderUnionFieldSelection`](decompiler_datatests.cppm#L1756), [`PortedSwitchMaskAndMultiCaseSemantics`](decompiler_datatests.cppm#L2868), and their partial manifest rows at [`switchmask.xml`](decompiler_datatests.cppm#L3292) and [`union_datatype.xml`](decompiler_datatests.cppm#L3301). Original sources: `Ghidra/Features/Decompiler/src/decompile/datatests/union_datatype.xml` and `Ghidra/Features/Decompiler/src/decompile/datatests/switchmask.xml` under `GHIDRA_SOURCE_DIR`.
+- **Technical evidence:** `union_datatype.xml` contains 33 `<stringmatch>` assertions across 13 function symbols, while `ProviderUnionFieldSelection` uses a two-byte `mov eax,[rcx]; ret` fixture and checks a single overlapping-union load. `switchmask.xml` contains 30 `<stringmatch>` assertions for two functions, including modulo-10 dispatch and a larger 26-case match; the mapped test constructs separate synthetic switch fixtures with four masked cases and seven arithmetic cases instead of replaying the original bytes.
+- **Expected behavior:** Manifest coverage should distinguish a partial semantic example from complete coverage of an XML fixture, and important original outcomes should have executable assertions against representative original bytes.
+- **Actual behavior:** Both XML files are marked portable and each is associated with one synthetic test; the manifest now explicitly says that their original outcomes are not replayed in full. The manifest test confirms only that those tests are registered; it does not validate the original match counts or cases.
+- **Impact:** Regressions in other union member selections, nested union fields, the modulo-derived switch, or higher switch cases can leave the suite green while the manifest suggests those source fixtures are covered.
+- **Reproduction or failure scenario:** Change native union typing for a field or nested union not used by `ProviderUnionFieldSelection`, or break switch recovery for the larger original case set while retaining the synthetic 4-case/7-case shapes. Current mapped tests can still pass.
+- **Root cause:** `DatatestManifestEntry::ported` is file-level and `portable_datatest_coverage` records test names but not the XML functions or `<stringmatch>` cases those tests cover.
+- **Recommended fix:** Add original-byte tests and provider metadata for the omitted functions/cases, or extend the manifest to record partial coverage and per-case evidence before marking a fixture fully covered.
+- **Regression risks:** Union fixtures need stable type layout, external symbols, and global data metadata; switch fixtures need correct dispatch data and function ranges. Keep byte ranges exact and tests independent of external database state.
+- **Relevant tests or validation:** `ProviderUnionFieldSelection`, `PortedSwitchMaskAndMultiCaseSemantics`, and the passing 7-target focused CTest run (168 `decompiler_tests` cases) were inspected; none asserts the missing original cases.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [ ] `DATATEST-MEDIUM-001` remains open for a follow-up original-byte fixture pass.
+- [x] No critical or high findings require remediation.
+
+### Verified Strengths
+
+- [x] The new `OriginalBitfieldsCoverAllXmlFunctions` test runs all eight original bitfield functions and preserves the prior synthetic provider-boundary test separately.
+- [x] Four exact `divopt.xml` functions now assert all 68 original division/modulo cases.
+- [x] The exact `modulo.xml` function now asserts all 40 signed/unsigned constant-modulo and mask cases.
+- [x] The executable map now supports several test names for one multi-function XML file and rejects duplicate `(file, test)` pairs.
+- [x] Byte-range comparisons against the upstream XML passed for every newly embedded fixture.
+
+### Reviewed Areas With No Findings
+
+- [x] New test comments describe original-byte provenance and expected behavior.
+- [x] The focused CTest target remains registered through the existing `decompiler_tests` target; no CMake changes were needed.
+- [x] Test setup uses provider metadata and embedded memory rather than loading external project databases at runtime.
+
+### Validation Results
+
+- [x] `build.bat decompiler`: final run passed 7/7 registered targets; the `decompiler_tests` executable passed all 168 cases.
+- [x] Selected new XML regressions: 6/6 passed in 6.786 seconds of GoogleTest time.
+- [x] `format.bat decompiler`: passed.
+- [x] `git diff --check`: passed.
+- [x] `tidy.bat decompiler --check`: exited successfully but processed 0 files and skipped 128 MSVC module consumers.
+
+### Unresolved Questions
+
+- [x] No implementation question blocks the tests added in this change.
+- [ ] The exact function-by-function coverage status for the rest of the 89-file XML corpus remains to be established.
+
+### Residual Risks
+
+- [x] `union_datatype.xml` and `switchmask.xml` remain explicitly identified coverage gaps; other XML files with multiple functions or many `<stringmatch>` assertions may have similar partial mappings.
+- [x] A full-project `NEW\build.bat all` run was not performed; the focused decompiler build and tests passed.
+- [x] clang-tidy could not analyze MSVC module consumers with `.ifc` files.
+
+### Final Follow-Up Decision
+
+- [x] Keep `DATATEST-MEDIUM-001` open; do not describe the 89-file upstream corpus as fully ported or exhaustively asserted.
+- [ ] No critical or high findings are proposed. Offer the user a follow-up to implement `DATATEST-MEDIUM-001`.

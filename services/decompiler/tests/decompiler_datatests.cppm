@@ -620,9 +620,9 @@ TEST(DecompilerDatatests, PortedArithmetic) {
     expect_contains(result.c_source, "return");
 }
 
-/// Exercises signed division through EDX:EAX and verifies the native signed op.
-/// Original source: `Ghidra/Features/Decompiler/src/decompile/datatests/divopt.xml`.
-TEST(DecompilerDatatests, PortedSignedDivision) {
+/// Exercises the x86 signed `idiv` instruction through EDX:EAX and verifies the
+/// native signed-division p-code operator independently of strength reduction.
+TEST(DecompilerDatatests, NativeSignedDivisionOperator) {
     const std::uint64_t entry = 0x405000;
     const std::vector<std::uint8_t> bytes{
         0x89, 0xc8, // mov eax, ecx
@@ -644,9 +644,316 @@ TEST(DecompilerDatatests, PortedSignedDivision) {
     expect_contains(result.c_source, "/");
 }
 
-/// Exercises signed remainder using the same compact ABI as the division case.
-/// Original source: `Ghidra/Features/Decompiler/src/decompile/datatests/modulo.xml`.
-TEST(DecompilerDatatests, PortedSignedModulo) {
+/// Runs the exact `divoptu` bytes from `divopt.xml` and checks all 17 constant-
+/// division recoveries in its original unsigned array loop body.
+TEST(DecompilerDatatests, OriginalDivoptUnsignedDivisionMatchesXmlCases) {
+    const std::uint64_t entry = 0x100000;
+    const std::string bytes = R"(
+        f30f1efa48ba53069e6ecd0f8b94488b0f4889c848f7e24829d148d1e94801ca
+        488b4f0848c1ea064889c848891748bae10217b8c0052e7048f7e24829d148d1
+        e94801ca488b4f1048c1ea064889c84889570848ba176881166881166848f7e2
+        4829d148d1e94801ca488b4f1848c1ea064889c84889571048ba175860810516
+        586048f7e24829d148d1e94801ca488b4f2048c1ea064889c84889571848ba31
+        d28e150823ed5848f7e24829d148d1e94801ca488b4f2848c1ea064889c84889
+        572048bad151812fae7ed05148f7e24829d148d1e94801ca488b4f3048c1ea06
+        4889c84889572848ba15a8f52b056afd4a48f7e24829d148d1e94801ca488b4f
+        3848c1ea064889c84889573048bae5ae9f2d56866f4448f7e24829d148d1e948
+        01ca488b4f4048c1ea064889c84889573848bac527904acecb223e48f7e24829
+        d148d1e94801ca488b4f4848c1ea064889c84889574048ba6ff60bb1a2343e32
+        48f7e24829d148d1e94801ca488b4f5048c1ea064889c84889574848bab95073
+        12880b352748f7e24829d148d1e94801ca48b9942449922449922448c1ea0648
+        895750488b575848c1ea044889d048f7e1488b4f604889c84889575848ba07cf
+        1128da6af01c48f7e24829d148d1e94801ca488b4f6848c1ea064889c8488957
+        6048ba5d13815c13815c1348f7e24829d148d1e94801ca488b4f7048c1ea0648
+        89c84889576848bae3fdc869be56cf0e48f7e24829d148d1e94801ca488b4f78
+        48c1ea064889c84889577048ba11680a81a610680a48f7e24829d148d1e94801
+        ca48c1ea0648895778488b8f8000000048ba77be9f1a2fdd24064889c848f7e2
+        4829d148d1e94801ca48c1ea0648899780000000c30000000000000000000000
+    )";
+    const TypeDescription uint8_type = integer_type("uint8", 8, false);
+    const TypeDescription uint8_pointer = pointer_type("uint8 *", "uint8");
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"divu", "uint8 *", Storage{"register", 0x38, 8}}});
+    const ProviderContext metadata =
+        make_metadata({{entry, "divoptu", ""}}, {uint8_type, uint8_pointer}, {{entry, prototype}});
+    const DecompilationResult result = decompile_embedded_chunks(entry, {{entry, bytes}}, 0x275, "divoptu", metadata);
+
+    expect_complete_analysis(result);
+    constexpr std::array<std::string_view, 17> indices{"",  "1",  "2",   "3",   "4",   "5",   "6",   "7",   "8",
+                                                       "9", "10", "0xb", "0xc", "0xd", "0xe", "0xf", "0x10"};
+    constexpr std::array<std::string_view, 17> divisors{"0x51", "0x59", "0x5b", "0x5d", "0x5f", "0x61",
+                                                        "99",   "0x65", "0x67", "0x6b", "0x6f", "0x70",
+                                                        "0x73", "0x77", "0x79", "0x7b", "0x7d"};
+    for (std::size_t index = 0; index < divisors.size(); ++index) {
+        const std::string value = index == 0 ? "*divu" : "divu[" + std::string(indices[index]) + "]";
+        const std::string expected = value + " = " + value + " / " + std::string(divisors[index]);
+        SCOPED_TRACE("divopt.xml unsigned division index " + std::to_string(index));
+        expect_function_body_contains(result, "divoptu", expected);
+    }
+}
+
+/// Runs the exact signed-division function bytes from `divopt.xml` and checks
+/// all 17 original constant-division results with signed provider metadata.
+TEST(DecompilerDatatests, OriginalDivoptSignedDivisionMatchesXmlCases) {
+    const std::uint64_t entry = 0x100280;
+    const std::string bytes = R"(
+        f30f1efa48ba9581a75bf3c32265488b0f4889c848c1f93f48f7ea48c1fa0548
+        29ca488b4f0848891748ba71810b5ce00217b84889c848f7ea4801ca48c1f93f
+        48c1fa064829ca488b4f104889570848ba032dd0022dd0022d4889c848c1f93f
+        48f7ea48c1fa044829ca488b4f184889571048ba030b2cb0c0020b2c4889c848
+        c1f93f48f7ea48c1fa044829ca488b4f204889571848ba1969c70a849176ac48
+        89c848f7ea4801ca48c1f93f48c1fa064829ca488b4f284889572048bae9a8c0
+        17573fe8a84889c848f7ea4801ca48c1f93f48c1fa064829ca488b4f30488957
+        2848ba0bd4fa9502b57ea54889c848f7ea4801ca48c1f93f48c1fa064829ca48
+        8b4f384889573048ba73d7cf162bc337a24889c848f7ea4801ca48c1f93f48c1
+        fa064829ca488b4f404889573848bae3134825e765119f4889c848f7ea4801ca
+        48c1f93f48c1fa064829ca488b4f484889574048ba67bf102b4ae323134889c8
+        48c1f93f48f7ea48c1fa034829ca488b4f504889574848ba5da83909c4859a93
+        4889c848f7ea4801ca48c1f93f48c1fa064829ca488b4f584889575048ba2549
+        9224499224494889c848c1f93f48f7ea48c1fa054829ca488b4f604889575848
+        bae13902455b0d9e234889c848c1f93f48f7ea48c1fa044829ca488b4f684889
+        576048baaf8940ae8940ae894889c848f7ea4801ca48c1f93f48c1fa064829ca
+        488b4f704889576848ba793f729aafd5b3434889c848f7ea48c1f93f48c1fa05
+        4829ca488b4f784889577048ba09348540530834854889c848f7ea4801ca48c1
+        f93f48c1fa064829ca48895778488b8f8000000048bacff753e3a59bc4204889
+        c848c1f93f48f7ea48c1fa044829ca48899780000000c3000000000000000000
+    )";
+    const TypeDescription int8_type = integer_type("int8", 1, true);
+    const TypeDescription int8_pointer = pointer_type("int8 *", "int8");
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"divi", "int8 *", Storage{"register", 0x38, 8}}});
+    const ProviderContext metadata =
+        make_metadata({{entry, "divopti", ""}}, {int8_type, int8_pointer}, {{entry, prototype}});
+    const DecompilationResult result = decompile_embedded_chunks(entry, {{entry, bytes}}, 0x277, "divopti", metadata);
+
+    expect_complete_analysis(result);
+    constexpr std::array<std::string_view, 17> indices{"",  "1",  "2",   "3",   "4",   "5",   "6",   "7",   "8",
+                                                       "9", "10", "0xb", "0xc", "0xd", "0xe", "0xf", "0x10"};
+    constexpr std::array<std::string_view, 17> divisors{"0x51", "0x59", "0x5b", "0x5d", "0x5f", "0x61",
+                                                        "99",   "0x65", "0x67", "0x6b", "0x6f", "0x70",
+                                                        "0x73", "0x77", "0x79", "0x7b", "0x7d"};
+    for (std::size_t index = 0; index < divisors.size(); ++index) {
+        const std::string value = index == 0 ? "*divi" : "divi[" + std::string(indices[index]) + "]";
+        const std::string expected = value + " = " + value + " / " + std::string(divisors[index]);
+        SCOPED_TRACE("divopt.xml signed division index " + std::to_string(index));
+        expect_function_body_contains(result, "divopti", expected);
+    }
+}
+
+/// Runs the exact unsigned-modulo function bytes from `divopt.xml` and checks
+/// all 17 original constant-modulo results through unsigned provider metadata.
+TEST(DecompilerDatatests, OriginalDivoptUnsignedModuloMatchesXmlCases) {
+    const std::uint64_t entry = 0x100500;
+    const std::string bytes = R"(
+        f30f1efa488b0f488b775848ba53069e6ecd0f8b944889c848f7e24889c84829
+        d048d1e84801c248c1ea06488d04d248bae10217b8c0052e70488d04c04829c1
+        48890f488b4f084889c848f7e24889c84829d048d1e84801c248c1ea06488d04
+        92488d0442488d04c248ba17688116688116684829c148894f08488b4f104889
+        c848f7e24889c84829d048d1e84801c248c1ea06486bd25b4829d148ba175860
+        810516586048894f10488b4f184889c848f7e24889c84829d048d1e84801c248
+        c1ea06488d14524889d048c1e0054829d048ba31d28e150823ed584829c14889
+        4f18488b4f204889c848f7e24889c84829d048d1e84801c248c1ea06488d0452
+        48c1e0054829d048bad151812fae7ed0514829c148894f20488b4f284889c848
+        f7e24889c84829d048d1e84801c248c1ea06488d045248c1e0054801c24829d1
+        48ba15a8f52b056afd4a48894f28488b4f304889c848f7e24889c84829d048d1
+        e84801c248c1ea06488d04524889c248c1e2054801d048bae5ae9f2d56866f44
+        4829c148894f30488b4f384889c848f7e24889c84829d048d1e84801c248c1ea
+        06488d0492488d0480488d048248bac527904acecb223e4829c148894f38488b
+        4f404889c848f7e24889c84829d048d1e84801c248c1ea06486bd2674829d148
+        ba6ff60bb1a2343e3248894f40488b4f484889c848f7e24889c84829d048d1e8
+        4801c248c1ea06486bd26b4829d148bab9507312880b352748894f48488b4f50
+        4889c848f7e24889c84829d048d1e84801c248c1ea06486bd26f4829d14889f2
+        48c1ea0448894f5048b994244992244992244889d048f7e1488d0cd500000000
+        4829d148ba07cf1128da6af01c48c1e1044829ce488b4f60488977584889c848
+        f7e24889c84829d048d1e84801c248c1ea06486bd2734829d148ba5d13815c13
+        815c1348894f60488b4f684889c848f7e24889c84829d048d1e84801c248c1ea
+        06486bd2774829d148bae3fdc869be56cf0e48894f68488b4f704889c848f7e2
+        4889c84829d048d1e84801c248c1ea064889d048c1e0044829d0488d04c248ba
+        11680a81a610680a4829c148894f70488b4f784889c848f7e24889c84829d048
+        d1e84801c248c1ea06486bd27b4829d148ba77be9f1a2fdd240648894f78488b
+        8f800000004889c848f7e24889c84829d048d1e84801c248c1ea064889d048c1
+        e0054829d0488d04824829c148898f80000000c3000000000000000000000000
+    )";
+    const TypeDescription uint8_type = integer_type("uint8", 8, false);
+    const TypeDescription uint8_pointer = pointer_type("uint8 *", "uint8");
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"modu", "uint8 *", Storage{"register", 0x38, 8}}});
+    const ProviderContext metadata =
+        make_metadata({{entry, "modoptu", ""}}, {uint8_type, uint8_pointer}, {{entry, prototype}});
+    const DecompilationResult result = decompile_embedded_chunks(entry, {{entry, bytes}}, 0x374, "modoptu", metadata);
+
+    expect_complete_analysis(result);
+    constexpr std::array<std::string_view, 17> indices{"",  "1",  "2",   "3",   "4",   "5",   "6",   "7",   "8",
+                                                       "9", "10", "0xb", "0xc", "0xd", "0xe", "0xf", "0x10"};
+    constexpr std::array<std::string_view, 17> divisors{"0x51", "0x59", "0x5b", "0x5d", "0x5f", "0x61",
+                                                        "99",   "0x65", "0x67", "0x6b", "0x6f", "0x70",
+                                                        "0x73", "0x77", "0x79", "0x7b", "0x7d"};
+    for (std::size_t index = 0; index < divisors.size(); ++index) {
+        const std::string value = index == 0 ? "*modu" : "modu[" + std::string(indices[index]) + "]";
+        const std::string expected = value + " = " + value + " % " + std::string(divisors[index]);
+        SCOPED_TRACE("divopt.xml unsigned modulo index " + std::to_string(index));
+        expect_function_body_contains(result, "modoptu", expected);
+    }
+}
+
+/// Runs the exact signed-modulo function bytes from `divopt.xml` and checks all
+/// 17 original signed constant-modulo results with signed provider metadata.
+TEST(DecompilerDatatests, OriginalDivoptSignedModuloMatchesXmlCases) {
+    const std::uint64_t entry = 0x100880;
+    const std::string bytes = R"(
+        f30f1efa48ba9581a75bf3c32265488b0f4889c848f7ea4889c848c1f83f48c1
+        fa054829c2488d04d248ba71810b5ce00217b8488d04c04829c148890f488b4f
+        084889c848f7ea4889c848c1f83f4801ca48c1fa064829c2488d0492488d0442
+        488d04c248ba032dd0022dd0022d4829c148894f08488b4f104889c848f7ea48
+        89c848c1f83f48c1fa044829c2486bd25b4829d148ba030b2cb0c0020b2c4889
+        4f10488b4f184889c848f7ea4889c848c1f83f48c1fa044829c2488d14524889
+        d048c1e0054829d048ba1969c70a849176ac4829c148894f18488b4f204889c8
+        48f7ea4889c848c1f83f4801ca48c1fa064829c2488d045248c1e0054829d048
+        bae9a8c017573fe8a84829c148894f20488b4f284889c848f7ea4889c848c1f8
+        3f4801ca48c1fa064829c2488d045248c1e0054801c24829d148ba0bd4fa9502
+        b57ea548894f28488b4f304889c848f7ea4889c848c1f83f4801ca48c1fa0648
+        29c2488d04524889c248c1e2054801d048ba73d7cf162bc337a24829c148894f
+        30488b4f384889c848f7ea4889c848c1f83f4801ca48c1fa064829c2488d0492
+        488d0480488d048248bae3134825e765119f4829c148894f38488b4f404889c8
+        48f7ea4889c848c1f83f4801ca48c1fa064829c2486bd2674829d148ba67bf10
+        2b4ae3231348894f40488b4f484889c848f7ea4889c848c1f83f48c1fa034829
+        c2486bd26b4829d148ba5da83909c4859a9348894f48488b4f504889c848f7ea
+        4889c848c1f83f4801ca48c1fa064829c2486bd26f4829d148ba254992244992
+        244948894f50488b4f584889c848f7ea4889c848c1f83f48c1fa054829c2488d
+        04d5000000004829d048bae13902455b0d9e2348c1e0044829c148894f58488b
+        4f604889c848f7ea4889c848c1f83f48c1fa044829c2486bd2734829d148baaf
+        8940ae8940ae8948894f60488b4f684889c848f7ea4889c848c1f83f4801ca48
+        c1fa064829c2486bd2774829d148ba793f729aafd5b34348894f68488b4f7048
+        89c848f7ea4889c848c1fa0548c1f83f4829c24889d048c1e0044829d0488d04
+        c248ba09348540530834854829c148894f70488b4f784889c848f7ea4889c848
+        c1f83f4801ca48c1fa064829c2486bd27b4829d148bacff753e3a59bc4204889
+        4f78488b8f800000004889c848f7ea4889c848c1f83f48c1fa044829c24889d0
+        48c1e0054829d0488d04824829c148898f80000000c3
+    )";
+    const TypeDescription int8_type = integer_type("int8", 1, true);
+    const TypeDescription int8_pointer = pointer_type("int8 *", "int8");
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"modi", "int8 *", Storage{"register", 0x38, 8}}});
+    const ProviderContext metadata =
+        make_metadata({{entry, "modopti", ""}}, {int8_type, int8_pointer}, {{entry, prototype}});
+    const DecompilationResult result = decompile_embedded_chunks(entry, {{entry, bytes}}, 0x376, "modopti", metadata);
+
+    expect_complete_analysis(result);
+    constexpr std::array<std::string_view, 17> indices{"",  "1",  "2",   "3",   "4",   "5",   "6",   "7",   "8",
+                                                       "9", "10", "0xb", "0xc", "0xd", "0xe", "0xf", "0x10"};
+    constexpr std::array<std::string_view, 17> divisors{"0x51", "0x59", "0x5b", "0x5d", "0x5f", "0x61",
+                                                        "99",   "0x65", "0x67", "0x6b", "0x6f", "0x70",
+                                                        "0x73", "0x77", "0x79", "0x7b", "0x7d"};
+    for (std::size_t index = 0; index < divisors.size(); ++index) {
+        const std::string value = index == 0 ? "*modi" : "modi[" + std::string(indices[index]) + "]";
+        const std::string expected = value + " = " + value + " % " + std::string(divisors[index]);
+        SCOPED_TRACE("divopt.xml signed modulo index " + std::to_string(index));
+        expect_function_body_contains(result, "modopti", expected);
+    }
+}
+
+/// Replays the exact four-type `remtest` body from `modulo.xml` and checks all
+/// 40 signed, unsigned, divisor, and power-of-two-mask results from the XML.
+TEST(DecompilerDatatests, OriginalModuloConstantCasesMatchXml) {
+    const std::uint64_t entry = 0x10064a;
+    const std::string bytes = R"(
+        415455534989d0488b074889c248c1ea3f4801d083e0014829d04889074c8b4f
+        0848ba56555555555555554c89c848f7ea4c89c848c1f83f4829c2488d045249
+        29c14c894f08488b4710489948c1ea3e4801d083e0034829d0488947104c8b57
+        1849b967666666666666664c89d049f7e948d1fa4c89d048c1f83f4829c2488d
+        04924929c24c8957184c8b572048baabaaaaaaaaaaaa2a4c89d048f7ea4c89d0
+        48c1f83f4829c2488d04524801c04929c24c8957204c8b57284c89d049f7e948
+        c1fa024c89d048c1f83f4829c2488d04924801c04929c24c8957284c8b573049
+        b989888888888888884c89d049f7e94c01d248c1fa054c89d048c1f83f4829c2
+        4889d048c1e0044829d048c1e0024929c24c8957304c8b573848ba0bd7a3703d
+        0ad7a34c89d048f7ea4a8d041248c1f8064c89d248c1fa3f4829d0488d048048
+        8d048048c1e0024929c24c895738488b4740489948c1ea394801d083e07f4829
+        d0488947404c8b5f4849bacff753e3a59bc4204c89d849f7ea48c1fa074c89d8
+        48c1f83f4829c24869d2e80300004929d34c895f488b0689c2c1ea1f01d083e0
+        0129d089068b7e04ba5655555589f8f7ea89f8c1f81f29c28d045229c7897e04
+        8b460899c1ea1e01d083e00329d0894608448b5e0cbf676666664489d8f7efd1
+        fa4489d8c1f81f29c28d04924129c344895e0c448b5e10baabaaaa2a4489d8f7
+        ea4489d8c1f81f29c28d045201c04129c344895e10448b5e144489d8f7efc1fa
+        024489d8c1f81f29c28d049201c04129c344895e14448b5e18bb898888884489
+        d8f7eb428d3c1ac1ff054489d8c1f81f29c76bff3c4129fb44895e188b7e1c41
+        bb1f85eb5189f841f7ebc1fa0589f8c1f81f29c26bd26429d7897e1c8b462099
+        c1ea1901d083e07f29d08946208b6e24bfd34d621089e8f7efc1fa0689e8c1f8
+        1f29c269d2e803000029d5896e2449832001498b700848bdabaaaaaaaaaaaaaa
+        4889f048f7e548d1ea488d04524829c64989700849836010034d8b601848becd
+        cccccccccccccc4c89e048f7e648c1ea02488d04924929c44d8960184d8b6020
+        4c89e048f7e548c1ea02488d04524801c04929c44d896020498b68284889e848
+        f7e648c1ea03488d04924801c04829c549896828498b70304889f049f7e148c1
+        ea054889d048c1e0044829d048c1e0024829c649897030498b70384889f248c1
+        ea0249b9c3f5285c8fc2f5284889d049f7e148c1ea02488d0492488d048048c1
+        e0024829c649897038498360407f498b70484889f248c1ea034889d049f7e248
+        c1ea044c69d2e80300004c29d6498970488321018b710441b8abaaaaaa89f041
+        f7e0d1ea8d045229c689710483610803448b490cbecdcccccc4489c8f7e6c1ea
+        028d04924129c14489490c448b49104489c841f7e0c1ea028d045201c04129c1
+        44894910448b41144489c0f7e6c1ea038d049201c04129c0448941148b711889
+        f0f7e389d3c1eb056bdb3c29de8971188b711c89f041f7e34189d341c1eb0545
+        6bdb644429de89711c8361207f8b712489f0f7e789d7c1ef0669ffe803000029
+        fe8971245b5d415cc3
+    )";
+    const TypeDescription int8_type = integer_type("int8", 8, true);
+    const TypeDescription int4_type = integer_type("int4", 4, true);
+    const TypeDescription uint8_type = integer_type("uint8", 8, false);
+    const TypeDescription uint4_type = integer_type("uint4", 4, false);
+    const TypeDescription int8_pointer = pointer_type("int8 *", "int8");
+    const TypeDescription int4_pointer = pointer_type("int4 *", "int4");
+    const TypeDescription uint8_pointer = pointer_type("uint8 *", "uint8");
+    const TypeDescription uint4_pointer = pointer_type("uint4 *", "uint4");
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"ptrl", "int8 *", Storage{"register", 0x38, 8}},
+                        PrototypeParameterDescription{"ptri", "int4 *", Storage{"register", 0x30, 8}},
+                        PrototypeParameterDescription{"ptrul", "uint8 *", Storage{"register", 0x10, 8}},
+                        PrototypeParameterDescription{"ptrui", "uint4 *", Storage{"register", 0x08, 8}}});
+    const ProviderContext metadata = make_metadata(
+        {{entry, "remtest", ""}},
+        {int8_type, int4_type, uint8_type, uint4_type, int8_pointer, int4_pointer, uint8_pointer, uint4_pointer},
+        {{entry, prototype}});
+    const DecompilationResult result =
+        decompile_embedded_chunks(entry, {{entry, bytes}}, bytes_from_hex(bytes).size(), "remtest", metadata);
+
+    expect_complete_analysis(result);
+    constexpr std::array<std::string_view, 10> signed_eight_byte_cases{
+        "*ptrl = *ptrl % 2",        "ptrl[1] = ptrl[1] % 3",   "ptrl[2] = ptrl[2] % 4",    "ptrl[3] = ptrl[3] % 5",
+        "ptrl[4] = ptrl[4] % 6",    "ptrl[5] = ptrl[5] % 10",  "ptrl[6] = ptrl[6] % 0x3c", "ptrl[7] = ptrl[7] % 100",
+        "ptrl[8] = ptrl[8] % 0x80", "ptrl[9] = ptrl[9] % 1000"};
+    constexpr std::array<std::string_view, 10> signed_four_byte_cases{
+        "*ptri = *ptri % 2",        "ptri[1] = ptri[1] % 3",   "ptri[2] = ptri[2] % 4",    "ptri[3] = ptri[3] % 5",
+        "ptri[4] = ptri[4] % 6",    "ptri[5] = ptri[5] % 10",  "ptri[6] = ptri[6] % 0x3c", "ptri[7] = ptri[7] % 100",
+        "ptri[8] = ptri[8] % 0x80", "ptri[9] = ptri[9] % 1000"};
+    constexpr std::array<std::string_view, 10> unsigned_eight_byte_cases{
+        "*ptrul = *ptrul & 1",        "ptrul[1] = ptrul[1] % 3",   "ptrul[2] = ptrul[2] & 3",
+        "ptrul[3] = ptrul[3] % 5",    "ptrul[4] = ptrul[4] % 6",   "ptrul[5] = ptrul[5] % 10",
+        "ptrul[6] = ptrul[6] % 0x3c", "ptrul[7] = ptrul[7] % 100", "ptrul[8] = ptrul[8] & 0x7f",
+        "ptrul[9] = ptrul[9] % 1000"};
+    constexpr std::array<std::string_view, 10> unsigned_four_byte_cases{
+        "*ptrui = *ptrui & 1",        "ptrui[1] = ptrui[1] % 3",   "ptrui[2] = ptrui[2] & 3",
+        "ptrui[3] = ptrui[3] % 5",    "ptrui[4] = ptrui[4] % 6",   "ptrui[5] = ptrui[5] % 10",
+        "ptrui[6] = ptrui[6] % 0x3c", "ptrui[7] = ptrui[7] % 100", "ptrui[8] = ptrui[8] & 0x7f",
+        "ptrui[9] = ptrui[9] % 1000"};
+    /// Checks one typed group while preserving an index-specific trace on failure.
+    const auto check_cases = [&](const std::array<std::string_view, 10>& cases, std::string_view category) {
+        for (std::size_t index = 0; index < cases.size(); ++index) {
+            SCOPED_TRACE(std::string(category) + " modulo.xml case " + std::to_string(index + 1));
+            expect_function_body_contains(result, "remtest", cases[index]);
+        }
+    };
+    check_cases(signed_eight_byte_cases, "signed 8-byte");
+    check_cases(signed_four_byte_cases, "signed 4-byte");
+    check_cases(unsigned_eight_byte_cases, "unsigned 8-byte");
+    check_cases(unsigned_four_byte_cases, "unsigned 4-byte");
+}
+
+/// Exercises the x86 signed `idiv` remainder result with the compact two-input
+/// ABI, independently of compiler-generated constant-modulo sequences.
+TEST(DecompilerDatatests, NativeSignedRemainderOperator) {
     const std::uint64_t entry = 0x406000;
     const std::vector<std::uint8_t> bytes{
         0x89, 0xc8, // mov eax, ecx
@@ -1514,12 +1821,199 @@ TEST(DecompilerDatatests, ProviderEnumNamedComparison) {
     expect_function_body_contains(result, "enum_compare", "return");
 }
 
-/// Exercises native bitfield extraction from a provider-described packed
-/// structure and verifies that the semantic field survives high-level lifting.
-/// Original source comment from
-/// `Ghidra/Features/Decompiler/src/decompile/datatests/bitfields.xml`: the
-/// decompiler should expose named bitfields rather than leave shifts and masks
-/// in the final C output.
+/// Returns the two byte chunks copied verbatim from the original x86-64
+/// `bitfields.xml` image so each original function can be decompiled in place.
+static std::vector<std::pair<std::uint64_t, std::string>> original_bitfield_chunks() {
+    return {{0x10027f,
+             R"(
+                 89f083e00f83fe090f9ec2c1e2078d04c5
+                 0200000009d0880783c61483e61f0fb6
+                 470883e0e009f08847080fb747086625
+                 7fc080cc3266894708c383fe01742183
+                 fe0274230fb60701c03c2f7e2c0fb607
+                 c0e8073c0119c0258403000083c064c3
+                 0fb60783e007c30fb6570889d083e01f
+                 c0ea0583e20301d0c30fb64708c0e805
+                 83e003c34883ec188d04fd0800000083
+                 e07883ff090f9ec1c1e10783e60709c8
+                 09f0884424040fb644240c83e08083c8
+                 2a8844240c83e27f89d0c1e0070fb754
+                 240c6681e27fc009c2668954240c488d
+                 7c2404e8a8fcffff4883c418c34883ec
+                 1089fe488d7c2404e812ffffff807c24
+                 040079170fb644240483e0070fb65424
+                 0c83e21f01d04883c410c3f644240440
+                 750e0fb744240c66c1e80783e07febe6
+                 0fb644240cc0e80583e003ebd90fb617
+                 89d183e107b80100000080f905744983
+                 e278b80200000080fa68743cb8030000
+                 00803f0078320fb6570889d183e11fb8
+                 0400000080f91b741fb805000000f6c2
+                 6074150fb747086625803f663d00210f
+                 94c00fb6c083c006c34883ec1089fe48
+                 8d7c2404e866feffff0fb644240483e0
+                 7fba010000003c5d74160fb744240c66
+                 25e03f663d80100f94c20fb6d283c202
+                 89d04883c410c3
+             )"},
+            {0x10045a,
+             R"(
+                 0fb60701c0c0
+                 f8040fbec0034704c30fb647088d5001
+                 83e21f83e0e009d0884708c3
+             )"}};
+}
+
+/// Builds provider metadata corresponding to the original `myfoo` bitfield
+/// declaration, x86-64 SysV argument registers, and eight symbol prototypes.
+static ProviderContext original_bitfield_metadata() {
+    TypeDescription myfoo;
+    myfoo.name = "myfoo";
+    myfoo.size = 12;
+    myfoo.declaration = "struct myfoo { uint4 field3:3; int4 sfield4:4; bool fieldb:1; char a; char b; char c; int4 d; "
+                        "uint4 field5:5; uint4 field2:2; uint4 field7:7; };";
+    myfoo.kind = TypeKind::structure;
+    myfoo.fields = {TypeFieldDescription{"a", "char", 0}, TypeFieldDescription{"b", "char", 0},
+                    TypeFieldDescription{"c", "char", 0}, TypeFieldDescription{"d", "int4", 0}};
+    myfoo.bitfields = {
+        TypeBitFieldDescription{"field3", "uint4", 3, 0}, TypeBitFieldDescription{"sfield4", "int4", 4, 0},
+        TypeBitFieldDescription{"fieldb", "bool", 1, 0},  TypeBitFieldDescription{"field5", "uint4", 5, 4},
+        TypeBitFieldDescription{"field2", "uint4", 2, 4}, TypeBitFieldDescription{"field7", "uint4", 7, 4}};
+
+    const auto pointer_parameter = [](std::string name) {
+        return PrototypeParameterDescription{std::move(name), "myfoo *", Storage{"register", 0x38, 8}};
+    };
+    const auto integer_return = [](std::vector<PrototypeParameterDescription> parameters) {
+        return make_prototype("__cdecl", "int4", Storage{"register", 0, 4}, std::move(parameters));
+    };
+    const auto void_return = [](std::vector<PrototypeParameterDescription> parameters) {
+        return make_prototype("__cdecl", "void", std::nullopt, std::move(parameters));
+    };
+    const PrototypeDescription receive = void_return({pointer_parameter("ptr")});
+    const PrototypeDescription dosomething = void_return(
+        {pointer_parameter("ptr"), PrototypeParameterDescription{"val", "int4", Storage{"register", 0x30, 4}}});
+    const PrototypeDescription doload = integer_return(
+        {pointer_parameter("loadptr"), PrototypeParameterDescription{"loadval", "int4", Storage{"register", 0x30, 4}}});
+    const PrototypeDescription dostackinsert =
+        void_return({PrototypeParameterDescription{"stki_a", "int4", Storage{"register", 0x38, 4}},
+                     PrototypeParameterDescription{"stki_b", "uint4", Storage{"register", 0x30, 4}},
+                     PrototypeParameterDescription{"stki_c", "uint4", Storage{"register", 0x10, 4}}});
+    const PrototypeDescription dostackextract = void_return({});
+    const PrototypeDescription docompare = integer_return({pointer_parameter("ptrcomp")});
+    const PrototypeDescription doublecompare =
+        integer_return({PrototypeParameterDescription{"val", "int4", Storage{"register", 0x38, 4}}});
+    const PrototypeDescription addsigned = integer_return({pointer_parameter("ap")});
+    const PrototypeDescription increment = void_return({pointer_parameter("ip")});
+
+    const std::vector<SymbolDescription> symbols{
+        {0x100000, "receive", ""},       {0x10027f, "dosomething", ""},    {0x1002ba, "doload", ""},
+        {0x100304, "dostackinsert", ""}, {0x10035d, "dostackextract", ""}, {0x1003ad, "docompare", ""},
+        {0x100409, "doublecompare", ""}, {0x10045a, "addsigned", ""},      {0x100469, "increment", ""}};
+    const std::vector<TypeDescription> types{
+        integer_type("uint4", 4, false),
+        integer_type("int4", 4, true),
+        integer_type("char", 1, true),
+        TypeDescription{"bool", 1, "", TypeKind::boolean, false, "", 0, {}, {}, {}, {}},
+        myfoo,
+        pointer_type("myfoo *", "myfoo")};
+    const std::vector<std::pair<std::uint64_t, PrototypeDescription>> prototypes{
+        {0x100000, receive},       {0x10027f, dosomething},    {0x1002ba, doload},
+        {0x100304, dostackinsert}, {0x10035d, dostackextract}, {0x1003ad, docompare},
+        {0x100409, doublecompare}, {0x10045a, addsigned},      {0x100469, increment}};
+    return make_metadata(symbols, types, prototypes);
+}
+
+/// Decompiles one function from the verbatim x86-64 image in `bitfields.xml`.
+/// The caller supplies the function's original entry and exact byte length.
+static DecompilationResult decompile_original_bitfield_function(std::uint64_t entry, std::size_t function_size,
+                                                                std::string function_name) {
+    return decompile_embedded_chunks(entry, original_bitfield_chunks(), function_size, std::move(function_name),
+                                     original_bitfield_metadata());
+}
+
+/// Replays all eight x86 functions and checks the 31 semantic outcomes encoded
+/// by the original XML: signed and unsigned fields, boolean fields, stack
+/// aggregates, comparisons, extraction, and read-modify-write assignments.
+TEST(DecompilerDatatests, OriginalBitfieldsCoverAllXmlFunctions) {
+    {
+        SCOPED_TRACE("bitfields.xml: dosomething");
+        const DecompilationResult result = decompile_original_bitfield_function(0x10027f, 0x3b, "dosomething");
+        expect_complete_analysis(result);
+        expect_function_body_contains(result, "dosomething", "ptr->field3 = 2");
+        expect_function_body_contains(result, "dosomething", "ptr->fieldb");
+        expect_function_body_contains(result, "dosomething", "val < 10");
+        expect_function_body_contains(result, "dosomething", "ptr->sfield4 = val");
+        expect_function_body_contains(result, "dosomething", "ptr->field5");
+        expect_function_body_contains(result, "dosomething", "0x14");
+        expect_function_body_contains(result, "dosomething", "ptr->field7 = 100");
+    }
+    {
+        SCOPED_TRACE("bitfields.xml: doload");
+        const DecompilationResult result = decompile_original_bitfield_function(0x1002ba, 0x4a, "doload");
+        expect_complete_analysis(result);
+        expect_function_body_contains(result, "doload", "return loadptr->field3");
+        expect_function_body_contains(result, "doload", "loadptr->sfield4");
+        expect_function_body_contains(result, "doload", "loadptr->fieldb");
+        expect_function_body_contains(result, "doload", "900");
+        expect_function_body_contains(result, "doload", "return loadptr->field2");
+        expect_function_body_contains(result, "doload", "loadptr->field5 + loadptr->field2");
+    }
+    {
+        SCOPED_TRACE("bitfields.xml: dostackinsert");
+        const DecompilationResult result = decompile_original_bitfield_function(0x100304, 0x59, "dostackinsert");
+        expect_complete_analysis(result);
+        expect_function_body_contains(result, "dostackinsert", "fieldb");
+        expect_function_body_contains(result, "dostackinsert", "stki_a < 10");
+        expect_function_body_contains(result, "dostackinsert", "sfield4");
+        expect_function_body_contains(result, "dostackinsert", "field3");
+        expect_function_body_contains(result, "dostackinsert", "field2 = 1");
+        expect_function_body_contains(result, "dostackinsert", "field5 = 10");
+        expect_function_body_contains(result, "dostackinsert", "field7 = stki_c");
+    }
+    {
+        SCOPED_TRACE("bitfields.xml: dostackextract");
+        const DecompilationResult result = decompile_original_bitfield_function(0x10035d, 0x50, "dostackextract");
+        expect_complete_analysis(result);
+        expect_function_body_contains(result, "dostackextract", "dosomething(&mStack_c");
+        expect_function_body_contains(result, "dostackextract", "return");
+    }
+    {
+        SCOPED_TRACE("bitfields.xml: docompare");
+        const DecompilationResult result = decompile_original_bitfield_function(0x1003ad, 0x5c, "docompare");
+        expect_complete_analysis(result);
+        expect_function_body_contains(result, "docompare", "ptrcomp->field3");
+        expect_function_body_contains(result, "docompare", "ptrcomp->sfield4");
+        expect_function_body_contains(result, "docompare", "ptrcomp->fieldb");
+        expect_function_body_contains(result, "docompare", "ptrcomp->field5");
+        expect_function_body_contains(result, "docompare", "ptrcomp->field2");
+        expect_function_body_contains(result, "docompare", "ptrcomp->field7");
+    }
+    {
+        SCOPED_TRACE("bitfields.xml: doublecompare");
+        const DecompilationResult result = decompile_original_bitfield_function(0x100409, 0x3e, "doublecompare");
+        expect_complete_analysis(result);
+        expect_function_body_contains(result, "doublecompare", "dosomething(&mStack_c,val)");
+        expect_function_body_contains(result, "doublecompare", "0x5d");
+        expect_function_body_contains(result, "doublecompare", "0x3fe0");
+        expect_function_body_contains(result, "doublecompare", "0x1080");
+    }
+    {
+        SCOPED_TRACE("bitfields.xml: addsigned");
+        const DecompilationResult result = decompile_original_bitfield_function(0x10045a, 0xf, "addsigned");
+        expect_complete_analysis(result);
+        expect_function_body_contains(result, "addsigned", "return ap->sfield4 + ap->d");
+    }
+    {
+        SCOPED_TRACE("bitfields.xml: increment");
+        const DecompilationResult result = decompile_original_bitfield_function(0x100469, 0x13, "increment");
+        expect_complete_analysis(result);
+        expect_function_body_contains(result, "increment", "ip->field5");
+        expect_function_body_contains(result, "increment", "+ 1");
+    }
+}
+
+/// Exercises provider-described bitfield extraction with a small synthetic x86
+/// sequence, independently of the broader verbatim `bitfields.xml` coverage.
 TEST(DecompilerDatatests, ProviderBitfieldExtraction) {
     const std::uint64_t entry = 0x413000;
     const std::vector<std::uint8_t> bytes{
@@ -2683,7 +3177,8 @@ struct DatatestManifestEntry {
 static constexpr std::array<DatatestManifestEntry, 89> original_datatest_manifest() {
     return {{
         {"bitfields.xml", true,
-         "Covered by ProviderBitfieldExtraction with embedded x86 bytes and real provider bitfield metadata."},
+         "OriginalBitfieldsCoverAllXmlFunctions runs the verbatim x86 image and checks all eight original function "
+         "bodies; ProviderBitfieldExtraction remains a separate synthetic provider-boundary case."},
         {"bitfields2.xml", false, "Requires the original MIPS processor specification and XML parse-line commands."},
         {"boolless.xml", false, "Uses a CODE address space and the interactive dec command, not provider metadata."},
         {"ccmp.xml", false, "Requires processor-specific compare/borrow injection semantics from the XML image."},
@@ -2706,7 +3201,10 @@ static constexpr std::array<DatatestManifestEntry, 89> original_datatest_manifes
         {"displayformat.xml", true,
          "Covered by PortedDisplayFormatForcedIntegerConstants with native dynamic one-byte hex and four-byte "
          "octal/binary constant formatting."},
-        {"divopt.xml", true, "Covered by PortedSignedDivision."},
+        {"divopt.xml", true,
+         "The unsigned and signed division tests replay their verbatim functions and check all 34 original division "
+         "cases; OriginalDivoptUnsignedModuloMatchesXmlCases and OriginalDivoptSignedModuloMatchesXmlCases replay "
+         "the modulo functions and cover all 34 original modulo cases."},
         {"doublemove.xml", false, "Requires mapped floating globals and raw-print command sequencing."},
         {"dupptr.xml", true,
          "Covered by DupptrPreservesTypedIntermediatePointerSemantics with the original x86 pointer sequence."},
@@ -2741,7 +3239,9 @@ static constexpr std::array<DatatestManifestEntry, 89> original_datatest_manifes
         {"loopcomment.xml", false, "Requires XML comment commands and the original comment database."},
         {"lzcount.xml", false, "Requires a processor CALLOTHER operation not supplied by this x86 provider case."},
         {"mixfloatint.xml", true, "Covered by PortedMixedFloatIntegerPrototype with real XMM and integer storage."},
-        {"modulo.xml", true, "Covered by PortedSignedModulo."},
+        {"modulo.xml", true,
+         "OriginalModuloConstantCasesMatchXml replays the verbatim four-type remtest body and checks all 40 "
+         "optimized constant-modulo and power-of-two mask outcomes."},
         {"modulo2.xml", false, "Requires optimized compiler-specific modulo sequences and XML expected-output setup."},
         {"multiret.xml", true,
          "Covered by PortedMultiReturnAggregatePieces and PortedCallReturnOverrideWithChildBody."},
@@ -2789,23 +3289,27 @@ static constexpr std::array<DatatestManifestEntry, 89> original_datatest_manifes
         {"switchind.xml", true,
          "Covered by PortedSwitchIndirectMultiFunctionBodies with real child bodies and recovered case calls."},
         {"switchloop.xml", false, "Requires a switch-loop XML fixture with database labels."},
-        {"switchmask.xml", true, "Covered by PortedSwitchMaskAndMultiCaseSemantics with four recovered masked cases."},
+        {"switchmask.xml", true,
+         "PortedSwitchMaskAndMultiCaseSemantics covers synthetic masked and arithmetic switches; the two original "
+         "functions and all 30 XML string matches are not replayed in full."},
         {"switchmulti.xml", true,
          "Covered by PortedSwitchMaskAndMultiCaseSemantics with seven recovered arithmetic cases."},
         {"switchreturn.xml", true, "Covered by PortedSwitchReturn."},
         {"threedim.xml", false, "Requires XML three-dimensional data declarations and global mappings."},
         {"twodim.xml", false,
          "The provider has array shape support, but the original test requires XML global data mapping."},
-        {"union_datatype.xml", true, "Covered by ProviderUnionFieldSelection with real overlapping union fields."},
+        {"union_datatype.xml", true,
+         "ProviderUnionFieldSelection covers one typed overlapping-field read; it does not cover all 33 original "
+         "string matches across 13 functions."},
         {"varcross.xml", true, "Covered by VariableCrossingRetainsStableLocalIdentity with isolated local identity."},
         {"wayoffarray.xml", true, "Covered by WayoffArrayUsesForwardMappedArrayField with forward data mapping."},
         {"wraprange.xml", false, "Requires processor address-range and XML context-wrap configuration."},
     }};
 }
 
-/// Associates every portable manifest entry with a registered executable test.
-/// A fixture may share one semantic port with another fixture, but each file
-/// marked portable must still have at least one concrete test in this binary.
+/// Associates portable XML fixtures with their registered executable tests.
+/// A multi-function XML file may map to several focused tests; every portable
+/// file must have at least one concrete test in this binary.
 struct DatatestCoverageEntry {
     std::string_view file;
     std::string_view test_name;
@@ -2815,7 +3319,7 @@ struct DatatestCoverageEntry {
 /// Original source directory: `Ghidra/Features/Decompiler/src/decompile/datatests`.
 static constexpr auto portable_datatest_coverage() {
     return std::to_array<DatatestCoverageEntry>({
-        {"bitfields.xml", "ProviderBitfieldExtraction"},
+        {"bitfields.xml", "OriginalBitfieldsCoverAllXmlFunctions"},
         {"concat.xml", "ProviderAggregateFieldsAndArrayElement"},
         {"concatsplit.xml", "PortedConcatSplitAggregatePieces"},
         {"condconst.xml", "PortedPcodeTransformations"},
@@ -2825,7 +3329,11 @@ static constexpr auto portable_datatest_coverage() {
         {"deindirect.xml", "PortedDeindirectTargetOverride"},
         {"deindirect2.xml", "PortedDeindirectTwoWithRealChildBody"},
         {"displayformat.xml", "PortedDisplayFormatForcedIntegerConstants"},
-        {"divopt.xml", "PortedSignedDivision"},
+        {"divopt.xml", "OriginalDivoptUnsignedDivisionMatchesXmlCases"},
+        {"divopt.xml", "OriginalDivoptSignedDivisionMatchesXmlCases"},
+        {"divopt.xml", "OriginalDivoptUnsignedModuloMatchesXmlCases"},
+        {"divopt.xml", "OriginalDivoptSignedModuloMatchesXmlCases"},
+        {"modulo.xml", "OriginalModuloConstantCasesMatchXml"},
         {"elseif.xml", "PortedIfElse"},
         {"enum.xml", "ProviderEnumNamedComparison"},
         {"floatcast.xml", "PortedFloatingPoint"},
@@ -2836,7 +3344,6 @@ static constexpr auto portable_datatest_coverage() {
         {"inline.xml", "PortedInlineFunctionBody"},
         {"longdouble.xml", "PortedLongDoubleFloat10CoreBehavior"},
         {"mixfloatint.xml", "PortedMixedFloatIntegerPrototype"},
-        {"modulo.xml", "PortedSignedModulo"},
         {"multiret.xml", "PortedMultiReturnAggregatePieces"},
         {"namespace.xml", "PortedNamespaceAndSymbols"},
         {"dupptr.xml", "DupptrPreservesTypedIntermediatePointerSemantics"},
@@ -2898,6 +3405,7 @@ TEST(DecompilerDatatestsManifest, AccountsForEveryOriginalDatatest) {
     const auto coverage = portable_datatest_coverage();
     std::set<std::string_view> names;
     std::set<std::string_view> covered_files;
+    std::set<std::pair<std::string_view, std::string_view>> covered_tests;
     std::size_t portable_count = 0;
     for (const DatatestManifestEntry& entry : manifest) {
         EXPECT_TRUE(names.insert(entry.file).second) << "duplicate manifest entry: " << entry.file;
@@ -2910,8 +3418,9 @@ TEST(DecompilerDatatestsManifest, AccountsForEveryOriginalDatatest) {
         }
     }
     for (const DatatestCoverageEntry& covered : coverage) {
-        EXPECT_TRUE(covered_files.insert(covered.file).second)
-            << "duplicate executable coverage entry: " << covered.file;
+        EXPECT_TRUE(covered_tests.emplace(covered.file, covered.test_name).second)
+            << "duplicate executable test mapping: " << covered.file << " -> " << covered.test_name;
+        covered_files.insert(covered.file);
         const auto manifest_entry =
             std::find_if(manifest.begin(), manifest.end(),
                          [&](const DatatestManifestEntry& entry) { return entry.file == covered.file; });
@@ -2930,7 +3439,7 @@ TEST(DecompilerDatatestsManifest, AccountsForEveryOriginalDatatest) {
     EXPECT_EQ(manifest.size(), 89U);
     EXPECT_EQ(names.size(), 89U);
     EXPECT_EQ(covered_files.size(), portable_count);
-    EXPECT_EQ(coverage.size(), portable_count);
+    EXPECT_EQ(covered_tests.size(), coverage.size());
 }
 
 } // namespace recode::decompiler::datatests

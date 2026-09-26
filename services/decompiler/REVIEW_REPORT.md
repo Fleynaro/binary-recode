@@ -52,6 +52,75 @@
 ## Final Follow-Up Decision
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
 
+## Review Addendum: Original XML Data-Test Regression Work (2026-09-26)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: inspect the runtime comparator fix in [`src/interface_actions.cppm`](src/interface_actions.cppm#L25788) and its trigger in the exact original bitfield fixtures in [`tests/decompiler_datatests.cppm`](tests/decompiler_datatests.cppm#L1937).
+- [x] Reviewed diff: working-tree changes against base commit `fe951c10f27d4fb427f60f74fda3cea3d31c6734`; no commit was created.
+- [x] Date/reviewer: 2026-09-26, Codex, implementation self-review.
+- [x] Assumptions: `PullRecord` ordering is consumed by `std::list::sort`; operation sequence numbers define order for records with non-null reads, while operationless records are intentionally ordered first.
+- [x] Source inspection: comparator, its call through `BitFieldPullTransform::doTrace`, and the native operation sequence fields were inspected.
+- [x] Test inspection: original `bitfields.xml` bytes, provider metadata, all eight function invocations, and the existing small provider-boundary test were inspected.
+- [x] Validation status recorded below.
+- [x] Areas not inspected: unrelated decompiler algorithms and the full project's `all` build; this addendum reviews only the source change and regressions in this task.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings in the reviewed runtime change.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No finding from this source review requires remediation.
+
+### Verified Strengths
+
+- [x] Identical operation pointers now compare equivalent, including the previously invalid pair of two null pointers.
+- [x] Null-backed records sort before non-null operations; non-null records compare by their sequence number.
+- [x] The comparator comment documents the strict-ordering invariant at its declaration.
+- [x] The original-byte bitfield test reaches the sort path that exposed the assertion, then completes all eight XML function cases.
+
+### Reviewed Areas With No Findings
+
+- [x] The fix preserves the prior null-before-non-null ordering.
+- [x] The operation-backed ordering remains based on the native p-code sequence number.
+- [x] No new shared state, ownership, or lifetime behavior was introduced.
+
+### Validation Results
+
+- [x] `build.bat decompiler`: final run passed all 7 registered targets; 168 `decompiler_tests` cases passed.
+- [x] Selected original XML regressions: 6/6 passed, including `OriginalBitfieldsCoverAllXmlFunctions`.
+- [x] `format.bat decompiler`: passed.
+- [x] `git diff --check`: passed.
+- [x] `tidy.bat decompiler --check`: wrapper exited successfully but clang-tidy skipped 128 MSVC module consumers and processed no files.
+
+### Unresolved Questions
+
+- [x] No unresolved question blocks the comparator fix.
+
+### Residual Risks
+
+- [x] The full-project build was not run; focused decompiler targets and tests passed.
+- [x] clang-tidy could not analyze the module consumers with their `.ifc` inputs, so compiler diagnostics and runtime regression tests are the substantive validation for this change.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this source diff are proposed for remediation.
+
 ## Native Parallel Decompilation Self-Review (2026-09-26)
 
 - [x] Scope confirmed: task-local native decompilation, analyzed-P-code reuse, provider indexes, type snapshots, and process-global registry protection in [`decompiler_service.cppm`](decompiler_service.cppm) and [`src`](src).
