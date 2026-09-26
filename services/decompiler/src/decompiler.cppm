@@ -477,7 +477,8 @@ struct ArchitectureDescription {
     std::uint32_t pointer_size = 8;
 };
 
-/// Provides the shared x86-64 provider description used by analyzer integrations targeting x86-64.sla.
+/// Provides an x86-64 provider description whose register offsets match the x86 Sleigh language.
+/// In particular, the extended integer registers start at 0x80 rather than following RDI contiguously.
 [[nodiscard]] inline ArchitectureDescription make_x86_64_architecture() {
     ArchitectureDescription result;
     result.name = "x86-64 analysis";
@@ -493,14 +494,14 @@ struct ArchitectureDescription {
                                       std::pair{std::string_view{"RBP"}, std::uint64_t{0x28}},
                                       std::pair{std::string_view{"RSI"}, std::uint64_t{0x30}},
                                       std::pair{std::string_view{"RDI"}, std::uint64_t{0x38}},
-                                      std::pair{std::string_view{"R8"}, std::uint64_t{0x40}},
-                                      std::pair{std::string_view{"R9"}, std::uint64_t{0x48}},
-                                      std::pair{std::string_view{"R10"}, std::uint64_t{0x50}},
-                                      std::pair{std::string_view{"R11"}, std::uint64_t{0x58}},
-                                      std::pair{std::string_view{"R12"}, std::uint64_t{0x60}},
-                                      std::pair{std::string_view{"R13"}, std::uint64_t{0x68}},
-                                      std::pair{std::string_view{"R14"}, std::uint64_t{0x70}},
-                                      std::pair{std::string_view{"R15"}, std::uint64_t{0x78}}};
+                                      std::pair{std::string_view{"R8"}, std::uint64_t{0x80}},
+                                      std::pair{std::string_view{"R9"}, std::uint64_t{0x88}},
+                                      std::pair{std::string_view{"R10"}, std::uint64_t{0x90}},
+                                      std::pair{std::string_view{"R11"}, std::uint64_t{0x98}},
+                                      std::pair{std::string_view{"R12"}, std::uint64_t{0xa0}},
+                                      std::pair{std::string_view{"R13"}, std::uint64_t{0xa8}},
+                                      std::pair{std::string_view{"R14"}, std::uint64_t{0xb0}},
+                                      std::pair{std::string_view{"R15"}, std::uint64_t{0xb8}}};
     for (const auto [name, offset] : registers)
         result.registers.push_back({std::string(name), {"register", offset, 8}});
     result.code_space = "ram";

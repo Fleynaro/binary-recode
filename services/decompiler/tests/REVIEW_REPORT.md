@@ -78,6 +78,70 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 - [ ] Implement the listed missing tests before treating this directory coverage as complete.
 - [ ] No source or test implementation changes were authorized.
 
+## Test Review Addendum: x86-64 Fastcall Regression Coverage (2026-09-26)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: review the two new x86-64 calling-convention and register-name regression cases and their CTest target ownership.
+- [x] Reviewed diff: the uncommitted task diff in [`decompiler_tests.cppm`](decompiler_tests.cppm#L297), against the current checkout base; no commit was created.
+- [x] Date/reviewer: 2026-09-26, Kilo Code, self-review.
+- [x] Assumptions: the compiled x86-64 Sleigh fixture uses R8 at register offset `0x80`; generated source should expose a declared third fastcall argument as `param_3`.
+- [x] Source inspection: new tests, their shared metadata/architecture builders, and registration in [`CMakeLists.txt`](CMakeLists.txt) were inspected.
+- [x] Validation status recorded below.
+- [x] Areas not inspected: SysV calling-convention behavior, floating-point x64 arguments, and 32-bit fastcall; they are outside the current test scope.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings in this test diff. Historical `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` remains open for broad component-contract coverage and is unrelated to these ABI regressions.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No findings introduced by these regression tests require remediation.
+- [x] Historical `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` was not changed or reclassified by this focused review.
+
+### Verified Strengths
+
+- [x] The fastcall test uses real machine bytes `42 8d 04 02 c3`, provider metadata with three parameters lacking explicit storage, and asserts that the third register value appears in the body expression.
+- [x] The name test proves an unmodeled R8 input emits `in_R8` and rejects the long raw-offset form.
+- [x] Both tests carry scenario comments explaining the ABI contract under test and run in the existing `decompiler_tests` target.
+
+### Reviewed Areas With No Findings
+
+- [x] Test setup and ownership of the sparse memory and Sleigh provider remain local to each case.
+- [x] Assertions check body-level usage, not only the presence of `param_3` in the function declaration.
+- [x] No fixture files, external binaries, or machine-specific paths were added.
+
+### Validation Results
+
+- [x] `build.bat decompiler`: passed; the existing `decompiler_tests` executable ran all 161 cases.
+- [x] `decompiler_tests.exe --gtest_filter=DecompilerExamples.X64*`: both new tests passed, 2/2.
+- [x] Focused CTest selection: all seven decompiler checks passed.
+- [x] Formatting completed through `format.bat decompiler`; `git diff --check` reported no whitespace errors.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No questions block the added tests.
+- [x] The tests intentionally cover the synthetic Windows-style x64 integer-register convention only; ABI cases outside this scope remain documented limitations.
+- [x] The historical medium-severity suite-coverage finding remains open and is not addressed by this change.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this focused test review are proposed for remediation.
+
 ## Review: Decompiler Module Refactor Test Changes
 
 ### Scope Confirmation

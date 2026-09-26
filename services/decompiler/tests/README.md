@@ -45,6 +45,10 @@ fixtures stored in [`../../sleigh_runtime/specifications`](../../sleigh_runtime/
 The selected source mappings are recorded in
 [`../../sleigh_runtime/specifications/README.md`](../../sleigh_runtime/specifications/README.md).
 
+The x86-64 end-to-end regressions in [`decompiler_tests.cppm`](decompiler_tests.cppm) verify that a
+`__fastcall` third parameter is bound to the `R8` register at offset `0x80`, and that an unmatched
+register input at that location is rendered as `in_R8` rather than a raw `in_register_...` name.
+
 The target is registered by [`CMakeLists.txt`](CMakeLists.txt) and is invoked from the parent
 feature build.
 

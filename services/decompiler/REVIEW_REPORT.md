@@ -112,6 +112,75 @@
 
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
 
+## Review Addendum: x86-64 Register Parameters (2026-09-26)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: review the shared x86-64 fallback register inventory, its native ABI parameter mapping, generated register-input naming, the new end-to-end tests, and the related documentation.
+- [x] Reviewed diff: uncommitted working-tree changes against the current checkout base; no commit was created for this task.
+- [x] Reviewer/date: Kilo Code, 2026-09-26.
+- [x] Assumptions: x86-64 Windows integer/pointer `__fastcall` uses `RCX`, `RDX`, `R8`, and `R9`; provider register storage offsets must agree with the compiled Sleigh language.
+- [x] Source inspection: `src/decompiler.cppm`, `tests/decompiler_tests.cppm`, test CMake registration, `README.md`, `GHIDRA_PORT.md`, and the original `Ghidra/Processors/x86/data/languages/ia.sinc` register declarations were inspected.
+- [x] Test inspection: both new real-Sleigh/native-decompiler regression cases and existing decompiler test ownership were inspected.
+- [x] Validation status recorded below.
+- [x] Areas not inspected: a live VS Code project session, SysV x86-64 argument assignment, floating-point positional register groups, 32-bit fastcall behavior, and a full-project test run.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings in the reviewed diff.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No findings from this diff require remediation.
+
+### Verified Strengths
+
+- [x] The fallback register map now places R8-R15 at `0x80`-`0xb8`, agreeing with `ia.sinc` and the actual decoded R8 storage.
+- [x] An explicit `__fastcall` prototype with omitted parameter storage binds `param_3` to R8 and emits `param_2 + param_3`.
+- [x] An unmatched R8 input is rendered as `in_R8`; the regression rejects the old `in_register_00000080` spelling.
+- [x] The port documentation explicitly limits its claim to the synthetic Windows-style x86-64 integer/pointer model and identifies unimplemented ABI cases.
+
+### Reviewed Areas With No Findings
+
+- [x] The function-local changes in [`src/decompiler.cppm`](src/decompiler.cppm#L481) preserve the existing register inventory order while correcting only the extended-register offsets.
+- [x] The new tests in [`tests/decompiler_tests.cppm`](tests/decompiler_tests.cppm#L297) exercise the compiled x86-64 SLA and native high-level decompiler rather than only testing a formatting helper.
+- [x] CTest continues to own the cases through [`tests/CMakeLists.txt`](tests/CMakeLists.txt); no additional target or fixture dependency was introduced.
+- [x] README, test README, and Ghidra port evidence describe behavior and known omissions consistently.
+
+### Validation Results
+
+- [x] `format.bat decompiler`: passed once (14.11 seconds).
+- [x] `build.bat decompiler`: passed (27.63 seconds); all seven focused decompiler CTest checks succeeded.
+- [x] Focused `ctest --test-dir build --output-on-failure -R "^(decompiler_tests|native_paramstore_tests|native_circlerange_tests|native_funcproto_tests|decompiler_architecture_tests|metadata_provider_tests|decompiler_cli_help)$"`: passed 7/7 in 4.46 seconds; `decompiler_tests` reports 161/161 Google Test cases passed.
+- [x] `decompiler_tests.exe --gtest_filter=DecompilerExamples.X64*`: both new cases passed (0.492 seconds).
+- [x] `tidy.bat decompiler --check`: exited successfully, but clang-tidy skipped all 128 MSVC module consumers because `.ifc` files are not parseable by this wrapper.
+- [x] `git diff --check`: passed; Git emitted only expected Markdown line-ending conversion warnings.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No implementation questions block this diff.
+- [x] Full-project tests were not run. The shared `LastTestsFailed.log` retains entries for out-of-scope `architecture_end_to_end_tests` and `recode_runtime_rpc_tests`; the focused decompiler selection passed and those entries were not investigated.
+- [x] clang-tidy could not analyze C++ module files; MSVC compilation and end-to-end tests provide the available code validation.
+- [x] Floating-point x64 argument groups, SysV x64, and 32-bit fastcall remain outside this fix and are documented as limitations.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this review are proposed for remediation.
+
 ## Review Addendum: Caller Decompilation (2026-09-25)
 
 - Reviewer: Kilo, final self-review.

@@ -15,6 +15,14 @@ The provider boundary uses the same `core::DecodedInstruction`, `core::StorageLo
 
 The service contract now carries the canonical `ArchitectureDescription` through [`../../core/contracts/decompiler.cppm`](../../core/contracts/decompiler.cppm). [`decompiler_service.cppm`](decompiler_service.cppm) maps supplied address spaces/registers and uses the function entry space for memory and decoder requests; the legacy x86 description is only a compatibility fallback when callers provide no architecture snapshot.
 
+## x86-64 Register Parameters
+
+The shared x86-64 fallback inventory in [`src/decompiler.cppm`](src/decompiler.cppm) now matches the register offsets declared by the original [`ia.sinc`](../../Ghidra/Processors/x86/data/languages/ia.sinc): `RAX` through `RDI` occupy offsets `0x00` through `0x38`, while `R8` through `R15` begin at `0x80` and advance by eight bytes. The previous contiguous `0x40` mapping disagreed with Sleigh p-code, so the native ABI model assigned the third Windows x64 integer argument to storage different from the instruction's `R8` input. The function then retained that input as an unrelated variable rather than using `param_3`.
+
+With matching locations, the provider compiler-spec model's `RCX`, `RDX`, `R8`, and `R9` inputs correctly bind x64 Windows fastcall integer parameters. Explicit `__fastcall` prototypes preserve that convention name and use the same x64 register layout as the architecture's default model. [`tests/decompiler_tests.cppm`](tests/decompiler_tests.cppm) covers both the screenshot-shaped third-argument case and the `in_R8` fallback name for an unmodeled register input.
+
+**Status:** Integer/pointer register parameters for the provider's Windows-style x86-64 model are covered. Floating-point positional register groups, SysV x86-64 ABI assignment, and 32-bit fastcall assignment are not changed by this fix and remain limitations of the synthetic provider compiler specification; no broader Ghidra ABI equivalence is claimed.
+
 The runtime-facing result is a canonical value and is revision-stamped. It does not expose `Funcdata`, `Architecture`, native varnodes, or C++ pointers to the project facade.
 
 The provider adapter preserves the canonical `memory_space` name while dropping Sleigh's process-local legacy selector pointer before native emission. This is required because Sleigh and the decompiler construct distinct native `AddrSpace` objects; comparing those pointers caused valid LOAD/STORE p-code to become `halt_baddata`. The service also applies the x86-64 processor context (`addrsize=2`, `opsize=1`, `rexprefix=0`, `longMode=1`) for PE32+ reads, and serializes native calls until the migrated global attribute tables are thread-safe.

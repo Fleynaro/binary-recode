@@ -294,6 +294,71 @@ long __cdecl StringLengthWorkerW(wchar_t * param_1,__uint64 param_2,__uint64 * p
     EXPECT_EQ(result.c_source, expected_c);
 }
 
+/// Verifies that an explicitly fastcall prototype binds its third argument to the x86-64 R8 input slot.
+TEST(DecompilerExamples, X64FastcallUsesR8ForThirdParameter) {
+    constexpr std::uint64_t entry = 0x140001070;
+    const std::vector<std::uint8_t> function_bytes{0x42, 0x8d, 0x04, 0x02, 0xc3}; // LEA EAX, [RDX+R8]; RET.
+    std::vector<std::uint8_t> image_bytes = function_bytes;
+    image_bytes.insert(image_bytes.end(), 16, 0x90); // Sleigh read-ahead padding.
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(image_bytes));
+    SleighPcodeProvider provider("x86-64.sla", memory, x86_64_context());
+    ArchitectureDescription architecture = make_x86_64_architecture();
+    architecture.calling_convention = "default";
+    ProviderContext providers;
+    providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
+    providers.memory = memory;
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .symbol(entry, "add")
+            .type(legacy_type("undefined8", 8, TypeKind::unsigned_integer))
+            .type(legacy_type("int4", 4, TypeKind::signed_integer))
+            .prototype(entry, make_prototype("__fastcall", "int4", storage("register", 0, 4),
+                                             {PrototypeParameterDescription{"param_1", "undefined8", std::nullopt},
+                                              PrototypeParameterDescription{"param_2", "int4", std::nullopt},
+                                              PrototypeParameterDescription{"param_3", "int4", std::nullopt}}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(std::move(architecture), std::move(providers));
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"add", entry, entry + function_bytes.size()});
+
+    ASSERT_FALSE(result.c_source.empty());
+    EXPECT_NE(result.c_source.find("__fastcall add"), std::string::npos);
+    EXPECT_NE(result.c_source.find("param_2 + param_3"), std::string::npos);
+    EXPECT_EQ(result.c_source.find("in_register_00000080"), std::string::npos);
+}
+
+/// Verifies that an unmatched x86-64 R8 input uses its register name instead of a raw storage offset.
+TEST(DecompilerExamples, X64IrregularRegisterInputUsesReadableName) {
+    constexpr std::uint64_t entry = 0x140001090;
+    const std::vector<std::uint8_t> function_bytes{0x42, 0x8d, 0x04, 0x02, 0xc3}; // LEA EAX, [RDX+R8]; RET.
+    std::vector<std::uint8_t> image_bytes = function_bytes;
+    image_bytes.insert(image_bytes.end(), 16, 0x90); // Sleigh read-ahead padding.
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(image_bytes));
+    SleighPcodeProvider provider("x86-64.sla", memory, x86_64_context());
+    ArchitectureDescription architecture = make_x86_64_architecture();
+    ProviderContext providers;
+    providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
+    providers.memory = memory;
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .symbol(entry, "unmatched_r8_input")
+            .type(legacy_type("int4", 4, TypeKind::signed_integer))
+            .prototype(entry, make_prototype("__fastcall", "int4", storage("register", 0, 4),
+                                             {PrototypeParameterDescription{"param_1", "int4", std::nullopt}}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(std::move(architecture), std::move(providers));
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"unmatched_r8_input", entry, entry + function_bytes.size()});
+
+    ASSERT_FALSE(result.c_source.empty());
+    EXPECT_NE(result.c_source.find("in_R8"), std::string::npos);
+    EXPECT_EQ(result.c_source.find("in_register_00000080"), std::string::npos);
+}
+
 /// Runs the Visual Studio `bsearch` example through the real decoder and
 /// decompiler, including provider-backed `__doserrno` and callback metadata.
 TEST(DecompilerExamples, Example2BsearchEndToEnd) {
