@@ -1728,6 +1728,68 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
     EXPECT_EQ(restored.at("entityId").string(), function_id);
 }
 
+/// Verifies inferred native `undefinedN` parameters are returned as editable width-preserving project types.
+TEST_F(BackendServiceIntegrationTest, FunctionGetRecoversUndefinedDecompilerParametersForEditing) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto snapshot = service().handle("workspace/load", object({}));
+    std::optional<std::string> recovered_function_id;
+    std::optional<std::string> recovered_placeholder;
+    const std::regex undefined_parameter(R"(\b(undefined(?:1|2|4|8)?)\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:,|\)))");
+    /// Bounds fixture-wide native decompilation work while still sampling enough unanalyzed functions.
+    constexpr std::size_t maximum_inspected_candidates = 48;
+    std::size_t inspected_candidates = 0;
+    std::string inspected_declarations;
+    std::string inspected_summaries;
+    std::size_t inspected_functions = 0;
+
+    // Only inspect functions whose summary proves that analysis left the canonical signature unset.
+    for (const auto& function : snapshot.at("functions").array()) {
+        if (inspected_functions++ < 12)
+            inspected_summaries += function.at("entry").string() +
+                                   " convention=" + function.at("callingConvention").string() +
+                                   " parameters=" + std::to_string(function.at("parameterCount").integer()) +
+                                   " blocks=" + std::to_string(function.at("blockCount").integer()) + "\n";
+        if (function.at("callingConvention").string() != "unknown" || function.at("parameterCount").integer() != 0)
+            continue;
+        if (inspected_candidates == maximum_inspected_candidates)
+            break;
+        ++inspected_candidates;
+        const auto decompiled = service().handle("decompiler/get", object({{"functionId", function.at("id")}}));
+        const auto source = decompiled.at("source").string();
+        const auto body_start = source.find('{');
+        const auto declaration = source.substr(0, body_start);
+        if (inspected_candidates <= 8)
+            inspected_declarations += function.at("entry").string() + ": " + declaration.substr(0, 180) + "\n";
+        std::smatch match;
+        if (std::regex_search(declaration, match, undefined_parameter)) {
+            recovered_function_id = function.at("id").string();
+            recovered_placeholder = match[1].str();
+            break;
+        }
+    }
+
+    ASSERT_TRUE(recovered_function_id.has_value())
+        << "The real fixture must contain an unanalyzed prototype with an undefined-width parameter after inspecting "
+        << inspected_candidates << " candidates. First declarations:\n"
+        << inspected_declarations << "First function summaries:\n"
+        << inspected_summaries;
+    const auto metadata = service().handle("function/get", object({{"functionId", *recovered_function_id}}));
+    ASSERT_NE(metadata.find("prototype"), nullptr) << "The recovered prototype must be exposed to the editor";
+    const auto& parameters = metadata.at("prototype").at("parameters").array();
+    ASSERT_FALSE(parameters.empty());
+    const auto placeholder_type = service().handle("type/get", object({{"typeId", "type." + *recovered_placeholder}}));
+    EXPECT_EQ(placeholder_type.at("kind").string(), "unknown");
+    const auto suffix = recovered_placeholder->substr(std::string_view{"undefined"}.size());
+    const auto placeholder_size = suffix.empty() ? 1LL : std::stoll(suffix);
+    EXPECT_EQ(placeholder_type.at("size").integer(), placeholder_size);
+    // The placeholder's stable ID must retain its spelling and storage width for subsequent user edits.
+    EXPECT_TRUE(std::ranges::any_of(parameters, [&](const auto& parameter) {
+        return parameter.at("displayType").string() == *recovered_placeholder &&
+               parameter.at("typeId").string() == "type." + *recovered_placeholder;
+    }));
+    EXPECT_EQ(metadata.at("parameterCount").integer(), static_cast<std::int64_t>(parameters.size()));
+}
+
 /// Verifies custom structure-pointer headers are imported by the function header, not duplicated in its source.
 TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsHeaderAndRegeneratesSource) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

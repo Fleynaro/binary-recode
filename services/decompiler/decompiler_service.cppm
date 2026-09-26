@@ -235,8 +235,9 @@ private:
                 return recode::decompiler::TypeKind::typedef_type;
             case core::DataTypeKind::enumeration:
                 return recode::decompiler::TypeKind::enumeration;
-            case core::DataTypeKind::function_definition:
             case core::DataTypeKind::unknown:
+                return recode::decompiler::TypeKind::unknown;
+            case core::DataTypeKind::function_definition:
                 return recode::decompiler::TypeKind::signed_integer;
         }
         return recode::decompiler::TypeKind::signed_integer;
