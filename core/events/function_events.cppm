@@ -37,6 +37,7 @@ export namespace recode::core::events {
                                               {"no_return", function.no_return ? "1" : "0"},
                                               {"has_signature", function.signature ? "1" : "0"}};
     if (function.signature) {
+        fields.emplace("signature.comment", function.signature->comment);
         fields.emplace("signature.return_type", function.signature->return_type.value());
         fields.emplace("signature.calling_convention", function.signature->calling_convention.name);
         fields.emplace("signature.compiler_spec_id", function.signature->calling_convention.compiler_spec_id);

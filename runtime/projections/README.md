@@ -2,7 +2,7 @@
 
 Projection code materializes current query state from committed event envelopes.
 
-- [`software_model_projection.cppm`](software_model_projection.cppm) provides immutable-copy queries for memory, instructions, functions, symbols, references, canonical data types, and generated type-file bindings. Function events preserve no-return analysis facts and complete function prototypes for decompiler providers. Type children are replayed from complete versioned snapshots and removed from bindings when their parent type is deleted.
+- [`software_model_projection.cppm`](software_model_projection.cppm) provides immutable-copy queries for memory, instructions, functions, symbols, references, canonical data types, and generated type-file bindings. Function events preserve no-return analysis facts and complete function prototypes, including function and parameter comments, for decompiler providers. Type children are replayed from complete versioned snapshots and removed from bindings when their parent type is deleted.
 - [`analysis_projection.cppm`](analysis_projection.cppm) tracks analysis-run status.
 - [`diagnostics_projection.cppm`](diagnostics_projection.cppm) keeps bounded diagnostics.
 - [`projection_coordinator.cppm`](projection_coordinator.cppm) is the sole append/apply/checkpoint/publication commit path.
