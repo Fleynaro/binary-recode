@@ -94,12 +94,17 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
 /// Verifies every generated-source mutation has the detailed invalidation event in addition to write completion.
 TEST(RuntimeRpcServer, ClassifiesAllSourceChangeMethods) {
     constexpr std::array source_changes{
-        std::string_view{"source/renameSymbol"},  std::string_view{"source/setSymbolType"},
+        std::string_view{"source/renameSymbol"},
+        std::string_view{"source/setSymbolType"},
         std::string_view{"function/prototype/set"},
-        std::string_view{"source/setEnumValue"},  std::string_view{"source/setComment"},
-        std::string_view{"source/refreshEntity"}, std::string_view{"type/create"},
-        std::string_view{"type/update"},          std::string_view{"type/delete"},
-        std::string_view{"type/file/create"},     std::string_view{"type/file/update"},
+        std::string_view{"source/setEnumValue"},
+        std::string_view{"source/setComment"},
+        std::string_view{"source/refreshEntity"},
+        std::string_view{"type/create"},
+        std::string_view{"type/update"},
+        std::string_view{"type/delete"},
+        std::string_view{"type/file/create"},
+        std::string_view{"type/file/update"},
         std::string_view{"type/file/delete"},
     };
     for (const auto method : source_changes) {

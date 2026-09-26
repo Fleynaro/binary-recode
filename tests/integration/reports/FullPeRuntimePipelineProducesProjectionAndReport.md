@@ -622,7 +622,7 @@
 void default filler_engine_a(void)
 
 {
-  iRam000000014000302c = iRam000000014000302c + 0x11;
+  DAT_14000302c = DAT_14000302c + 0x11;
   return;
 }
 
@@ -664,7 +664,7 @@ void default filler_engine_a(void)
 void default filler_engine_c(void)
 
 {
-  iRam000000014000302c = iRam000000014000302c + 0x33;
+  DAT_14000302c = DAT_14000302c + 0x33;
   return;
 }
 
@@ -706,7 +706,7 @@ void default filler_engine_c(void)
 void default filler_engine_d(void)
 
 {
-  iRam000000014000302c = iRam000000014000302c + 0x44;
+  DAT_14000302c = DAT_14000302c + 0x44;
   return;
 }
 
@@ -957,7 +957,7 @@ uint8 default update_entity(int8 *param_1)
   uVar1 = (**(code **)*param_1)();
   uVar3 = (uint8)uVar1;
   pcVar2 = (char *)(**(code **)(*param_1 + 8))(param_1);
-  uRam000000014000302c = uRam000000014000302c ^ (int4)*pcVar2;
+  DAT_14000302c = DAT_14000302c ^ (int4)*pcVar2;
   return uVar3 & 0xffffffff;
 }
 

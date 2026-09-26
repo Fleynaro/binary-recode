@@ -441,6 +441,10 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
     ASSERT_EQ(selected_analysis.at("events").array().size(), 3U);
     EXPECT_EQ(selected_analysis.at("events").array().front().at("analyzerId").string(), "ascii-strings");
     EXPECT_EQ(service().handle("project/status", object({})).at("analysisStatus").string(), "ready");
+
+    // Do not let this intentionally partial analyzer profile contaminate the shared full-analysis fixture.
+    const auto closed = service().handle("project/close", object({}));
+    EXPECT_EQ(closed.at("state").string(), "closed");
 }
 
 /// Verifies function summaries, address ownership, CFG edges, bounded instructions, dependencies, and decompilation.
