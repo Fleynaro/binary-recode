@@ -202,3 +202,69 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 ### Final Follow-Up Decision
 
 - [x] No test finding from this refactor requires remediation. Broader coverage work should be handled as a separate scoped change.
+
+## Test Review Addendum: Windows x64 Convention Resolution (2026-09-26)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: inspect the strengthened fastcall/R8 regression and the new table-driven test for every convention currently offered by the frontend.
+- [x] Reviewed diff: working-tree changes against `44007c015e71b9a43ceb99fabd2a8f57e971b18a` on `main`; no commit was created.
+- [x] Date/reviewer: 2026-09-26, Kilo Code, implementation self-review.
+- [x] Assumptions: test architecture is the synthetic Windows x64 RCX/RDX/R8/R9 model; every convention accepted by its compiler spec must not be reported as unknown.
+- [x] Source inspection: [`decompiler_tests.cppm`](decompiler_tests.cppm#L297) and target registration in [`CMakeLists.txt`](CMakeLists.txt) were inspected.
+- [x] Test setup inspection: compiled x86-64 SLA, sparse memory, provider prototype metadata, and C output assertions were inspected.
+- [x] Validation status recorded below.
+- [x] Areas not inspected: actual project-session persistence and live RPC; this test validates the native consumer boundary directly.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No new medium finding in this test diff. Historical `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` above remains open for broad component contract coverage and is unrelated to these focused ABI regressions.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No finding introduced by these tests requires remediation.
+- [x] Historical `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` was not changed or reclassified.
+
+### Verified Strengths
+
+- [x] The existing `X64FastcallUsesR8ForThirdParameter` now rejects the exact user-visible `WARNING: Unknown calling convention: __fastcall` while retaining the body-level `param_2 + param_3` assertion.
+- [x] The convention loop tests `default`, `__cdecl`, `__fastcall`, `__stdcall`, and `__thiscall` through actual native decompilation and checks that none emits an unknown-model warning.
+- [x] Existing readable `in_R8` fallback coverage remains in the same focused x64 test selection.
+
+### Reviewed Areas With No Findings
+
+- [x] Each convention iteration uses independent sparse memory, Sleigh provider, architecture, metadata, and decompiler lifetime.
+- [x] The loop's return-address spacing prevents fixtures from overlapping.
+- [x] The test remains in the existing registered `decompiler_tests` target and adds no external fixtures.
+- [x] Each new/modified test has a scenario comment explaining its contract.
+
+### Validation Results
+
+- [x] `build.bat decompiler`: all 7 focused CTest targets passed.
+- [x] `decompiler_tests.exe --gtest_filter=DecompilerExamples.X64*`: 3/3 passed, including both new/strengthened assertions.
+- [x] `format.bat decompiler`: completed successfully.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No unresolved test question blocks the implementation.
+- [x] The test confirms model recognition for `__thiscall`, not the original Ghidra model's distinct `thisbeforeretpointer` semantics; the implementation port document explicitly marks this as a limitation.
+- [x] Historical broad suite-coverage finding `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` remains open and is not addressed by this focused change.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this focused test diff are proposed for remediation.

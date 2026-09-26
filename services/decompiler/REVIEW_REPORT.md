@@ -112,6 +112,75 @@
 
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
 
+## Review Addendum: Windows x64 Calling-Convention Resolution (2026-09-26)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: inspect provider-generated x64 compiler-spec model registration, calling-convention resolution, warning behavior, R8 ABI behavior, and associated documentation.
+- [x] Reviewed diff: working-tree changes against `44007c015e71b9a43ceb99fabd2a8f57e971b18a` on `main`; no commit was created.
+- [x] Date/reviewer: 2026-09-26, Kilo Code, implementation self-review.
+- [x] Assumptions: this path is the synthetic Windows x64 ABI detected by RCX/RDX/R8/R9/RAX and RSP; conventional cdecl/fastcall/stdcall names share the Windows x64 register assignments.
+- [x] Source inspection: [`src/decompiler_impl.cppm`](src/decompiler_impl.cppm) model bootstrap and `resolve_provider_model`, plus original [`x86-64-win.cspec`](../../Ghidra/Processors/x86/data/languages/x86-64-win.cspec) were inspected.
+- [x] Test inspection: [`tests/decompiler_tests.cppm`](tests/decompiler_tests.cppm) R8 binding and convention-resolution cases were inspected.
+- [x] Validation status recorded below.
+- [x] Areas not inspected: a live extension-host RPC session, x86-32 convention behavior, SysV x64, and floating-point positional ABI groups.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No new finding in this implementation diff.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No finding introduced by this diff requires remediation.
+
+### Verified Strengths
+
+- [x] Explicit `__fastcall` now resolves to a real model instead of `UnknownProtoModel`, while preserving the Windows x64 register assignment for RCX/RDX/R8/R9.
+- [x] Aliases are emitted only in the provider's Windows x64 bootstrap; unrelated/generic processor models are not given invented ABI names.
+- [x] The explicit architecture convention name is preserved as the default model name, except that an empty name is normalized to the existing safe model name.
+- [x] The regression verifies both that the warning is absent and that the third integer argument remains bound to the R8 value.
+- [x] Documentation records the original cspec mapping and clearly calls out the synthetic `__thiscall` limitation.
+
+### Reviewed Areas With No Findings
+
+- [x] `<modelalias>` entries are appended after the default prototype and parsed by the existing native compiler-spec reader.
+- [x] Alias generation avoids duplicating the base model name.
+- [x] Unsupported names still use the native unknown-model fallback and warning rather than being silently aliased.
+- [x] The generic-architecture compiler-spec path is untouched.
+
+### Validation Results
+
+- [x] `format.bat decompiler`: passed; formatted the module.
+- [x] `build.bat decompiler`: passed all 7 registered CTest targets; CTest total 4.46 seconds.
+- [x] `build/services/decompiler/tests/decompiler_tests.exe --gtest_filter=DecompilerExamples.X64*`: passed 3/3 in 0.902 seconds.
+- [x] `tidy.bat decompiler --check`: wrapper completed, but clang-tidy skipped all 128 MSVC module consumers because `.ifc` inputs are unsupported.
+- [x] `git diff --check`: passed; only expected Markdown LF-to-CRLF notices were printed.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No open question blocks this change.
+- [x] Ghidra's x64 `__thiscall` has distinct `thisbeforeretpointer` behavior; this synthetic alias only guarantees a known model and the x64 register layout. The limitation is documented in [`GHIDRA_PORT.md`](GHIDRA_PORT.md).
+- [x] SysV x64, floating-point register groups, and x86-32 conventions are outside the tested provider model.
+- [x] clang-tidy could not analyze C++ modules; successful MSVC compilation and decompiler execution are the available validation.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
+
 ## Review Addendum: x86-64 Register Parameters (2026-09-26)
 
 ### Review Metadata and Scope

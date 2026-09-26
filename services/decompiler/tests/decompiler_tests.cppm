@@ -325,8 +325,40 @@ TEST(DecompilerExamples, X64FastcallUsesR8ForThirdParameter) {
 
     ASSERT_FALSE(result.c_source.empty());
     EXPECT_NE(result.c_source.find("__fastcall add"), std::string::npos);
+    EXPECT_EQ(result.c_source.find("WARNING: Unknown calling convention: __fastcall"), std::string::npos);
     EXPECT_NE(result.c_source.find("param_2 + param_3"), std::string::npos);
     EXPECT_EQ(result.c_source.find("in_register_00000080"), std::string::npos);
+}
+
+/// Verifies every Windows x64 convention exposed by the editor resolves to a known native model.
+TEST(DecompilerExamples, X64WindowsCallingConventionsAreKnown) {
+    constexpr std::array<std::string_view, 5> conventions{"default", "__cdecl", "__fastcall", "__stdcall",
+                                                          "__thiscall"};
+    for (std::size_t index = 0; index < conventions.size(); ++index) {
+        const std::uint64_t entry = 0x1400010a0 + index * 0x20;
+        std::vector<std::uint8_t> image_bytes{0xc3};     // RET.
+        image_bytes.insert(image_bytes.end(), 16, 0x90); // Sleigh read-ahead padding.
+        auto memory = std::make_shared<SparseMemory>(entry, std::move(image_bytes));
+        SleighPcodeProvider provider("x86-64.sla", memory, x86_64_context());
+        ArchitectureDescription architecture = make_x86_64_architecture();
+        architecture.calling_convention = "default";
+        ProviderContext providers;
+        providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
+        providers.memory = memory;
+        ProviderContext metadata =
+            MetadataBuilder{}
+                .symbol(entry, "convention_target")
+                .prototype(entry, make_prototype(std::string(conventions[index]), "void", std::nullopt, {}))
+                .build();
+        install_metadata(providers, metadata);
+
+        Decompiler decompiler(std::move(architecture), std::move(providers));
+        const DecompilationResult result =
+            decompiler.decompile(FunctionDescription{"convention_target", entry, entry + 1});
+
+        ASSERT_FALSE(result.c_source.empty()) << conventions[index];
+        EXPECT_EQ(result.c_source.find("WARNING: Unknown calling convention"), std::string::npos) << conventions[index];
+    }
 }
 
 /// Verifies that an unmatched x86-64 R8 input uses its register name instead of a raw storage offset.

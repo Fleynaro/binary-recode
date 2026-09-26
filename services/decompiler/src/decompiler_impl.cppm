@@ -1349,18 +1349,30 @@ private:
             // generated C output while allowing generic descriptions below.
             // The GCC compiler specification declares four-byte wchar_t; this
             // controls ArraySequence's wcsncpy-versus-memcpy selection.
+            const std::string legacy_model_name =
+                description_.calling_convention.empty() ? model_name : description_.calling_convention;
             specification_xml = "<compiler_spec><data_organization><wchar_size value=\"4\"/></data_organization>"
                                 "<global><range space=\"ram\"/></global>";
             specification_xml += "<stackpointer register=\"RSP\" space=\"ram\"/>";
             specification_xml += "<returnaddress><varnode space=\"stack\" offset=\"0\" size=\"8\"/></returnaddress>";
-            specification_xml += "<default_proto><prototype name=\"" + xml_escape(description_.calling_convention) +
+            specification_xml += "<default_proto><prototype name=\"" + xml_escape(legacy_model_name) +
                                  "\" extrapop=\"8\" stackshift=\"8\"><input>"
                                  "<pentry minsize=\"1\" maxsize=\"8\"><register name=\"RCX\"/></pentry>"
                                  "<pentry minsize=\"1\" maxsize=\"8\"><register name=\"RDX\"/></pentry>"
                                  "<pentry minsize=\"1\" maxsize=\"8\"><register name=\"R8\"/></pentry>"
                                  "<pentry minsize=\"1\" maxsize=\"8\"><register name=\"R9\"/></pentry>"
                                  "</input><output><pentry minsize=\"1\" maxsize=\"8\"><register name=\"RAX\"/>"
-                                 "</pentry></output></prototype></default_proto></compiler_spec>";
+                                 "</pentry></output></prototype></default_proto>";
+            // Ghidra's Windows x64 compiler spec aliases cdecl/stdcall to the
+            // fastcall register ABI; this provider model uses that same layout.
+            constexpr std::array<std::string_view, 3> windows_x64_conventions{"__cdecl", "__fastcall", "__stdcall"};
+            for (const std::string_view convention : windows_x64_conventions) {
+                if (convention != legacy_model_name) {
+                    specification_xml += "<modelalias name=\"" + xml_escape(convention) + "\" parent=\"" +
+                                         xml_escape(legacy_model_name) + "\"/>";
+                }
+            }
+            specification_xml += "</compiler_spec>";
         } else {
             specification_xml = "<compiler_spec><global><range space=\"" + data_space + "\"/></global>";
             if (getSpaceByName(description_.data_space) != nullptr) {
@@ -1875,9 +1887,9 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
 }
 
 /// Resolves a provider calling-convention name to a native model. The
-/// architecture default is used for the explicit `default` value; unknown
-/// names are cloned as native unknown models so the requested convention is
-/// still retained in generated declarations.
+/// architecture default is used for the explicit `default` value. Recognized
+/// conventions are registered by the provider compiler-spec bootstrap; any
+/// other name remains a native unknown model and is retained in declarations.
 static ghidra::ProtoModel* resolve_provider_model(ghidra::Architecture* architecture, std::string_view convention) {
     if (convention.empty() || convention == "default") {
         return architecture->defaultfp;

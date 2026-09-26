@@ -48,6 +48,8 @@ The selected source mappings are recorded in
 The x86-64 end-to-end regressions in [`decompiler_tests.cppm`](decompiler_tests.cppm) verify that a
 `__fastcall` third parameter is bound to the `R8` register at offset `0x80`, and that an unmatched
 register input at that location is rendered as `in_R8` rather than a raw `in_register_...` name.
+They also verify that all Windows x64 calling-convention choices exposed by the prototype editor
+resolve without an unknown-model warning.
 
 The target is registered by [`CMakeLists.txt`](CMakeLists.txt) and is invoked from the parent
 feature build.
