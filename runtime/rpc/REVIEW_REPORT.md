@@ -254,3 +254,70 @@ No findings.
 ### Unresolved Questions And Final Follow-Up Decision
 
 - [x] No RPC contract decision remains open; no RPC finding requires remediation.
+
+---
+
+## Generated Global Headers Review (2026-09-26)
+
+### Review Record
+
+- [x] Scope confirmed: reviewed generated global declarations, conditional function imports, rename invalidation, type-header dependencies, and extension-facing file metadata.
+- [x] Reviewer/date: Kilo implementation agent, 2026-09-26.
+- [x] Diff reviewed: uncommitted changes relative to `HEAD` in [`backend_service.cppm`](backend_service.cppm), [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm), and [`README.md`](README.md).
+- [x] Sources inspected: `source_tree`, `generated_function_artifact`, `generated_global_file`, and global rename handling in [`backend_service.cppm`](backend_service.cppm).
+- [x] Tests inspected: [`GeneratedGlobalRenamePropagatesAcrossFunctions`](tests/backend_service_integration_tests.cppm), including shared declarations, primitive header import, function includes, and rename result invalidation.
+- [x] Assumptions: RAM address-space varnodes are the globals supported by current source-map identity; current `data_objects()` may be empty, in which case fixed-width primitive aliases are the available type evidence.
+- [x] Areas not inspected/executed: non-Windows builds and a real analyzed binary with a canonical typed `DataObject` were not available; real E2E was excluded by request.
+- [x] Validation status: focused global regression and mock-backed VS Code navigation tests passed; the complete RPC suite has three repeatable failures that pass when run in isolation, documented below.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings; remediation not applicable.
+
+#### high
+
+- [x] No findings; remediation not applicable.
+
+#### medium
+
+- [x] No confirmed findings in the reviewed diff; custom global types are imported when canonical type metadata is present.
+
+#### low
+
+- [x] No findings; remediation not applicable.
+
+### Verified Strengths
+
+- [x] Global identities retain the existing stable `(space, address)` key and distinct globals are merged across function artifacts.
+- [x] Every function artifact is generated once per source-tree refresh; only functions with RAM-global markup receive `globals/default.h`.
+- [x] The global header imports `types/primitives.h` for storage-width fallback declarations and recursively includes canonical bound type headers when available.
+- [x] Global renames rewrite the shared declaration and include its path in `changedFiles`.
+
+### Reviewed Areas With No Findings
+
+- [x] Generated path cleanup, stable ordering, and readonly publication in [`backend_service.cppm`](backend_service.cppm).
+- [x] Include placement relative to existing own/callee headers and source-map ranges in [`backend_service.cppm`](backend_service.cppm).
+- [x] Fixture file handles are closed before rename regeneration in [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm).
+
+### Validation Results
+
+- [x] Focused `build.bat rpc` run for `GeneratedGlobalRenamePropagatesAcrossFunctions`: passed after final changes.
+- [x] `format.bat rpc` and backend `git diff --check`: passed.
+- [x] `tidy.bat rpc --check`: wrapper passed but skipped 15 MSVC `.ifc` module consumers and analyzed zero files.
+- [x] Full RPC suite: two runs each passed 28/31 cases and failed the same three unrelated existing cases (`HighPcodeQueryExposesStructuredSsaForKnownFunction`, `GeneratedCallInstructionMapsToCallExpression`, `GeneratedFunctionIncludesUseRootRelativePaths`). Those three cases passed together under a focused filter; no baseline-at-HEAD comparison was performed.
+
+### Unresolved Questions
+
+- [x] No API or path-layout decision blocks this implementation.
+
+### Residual Risks
+
+- [x] `SoftwareModelProjection::data_objects()` currently returns an empty vector, so production canonical custom-type imports for globals depend on future typed-data projection; globals without that metadata use imported primitive aliases inferred from storage width.
+- [x] Three unrelated RPC cases are order/environment-sensitive in the complete suite; isolated reruns passed, but the suite-level issue remains unverified against baseline.
+- [x] clang-tidy cannot parse MSVC `.ifc` module consumers in the current wrapper.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium fixes are proposed from this review; no finding remediation IDs are pending.

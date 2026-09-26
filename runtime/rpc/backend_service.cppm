@@ -1490,7 +1490,7 @@ private:
         if (!facade_)
             throw RpcError{-32001, "No project is open"};
         const auto& function = find_function(required_string(params, "functionId"));
-        const auto artifact = generated_function_artifact(function);
+        const auto& artifact = generated_function_artifact(function);
         return object({{"functionId", function.key.entity.value()},
                        {"language", "c"},
                        {"source", artifact.source},
@@ -1946,6 +1946,44 @@ private:
                     removed_files.emplace_back(relative);
             }
         }
+        std::error_code globals_error;
+        const auto globals_root = root / "globals";
+        std::filesystem::create_directories(globals_root, globals_error);
+        if (globals_error)
+            throw RpcError{-32001, "Unable to create generated global source directory: " + globals_error.message()};
+        for (const auto& entry : std::filesystem::directory_iterator(globals_root, globals_error)) {
+            if (globals_error)
+                break;
+            if (!entry.is_regular_file(globals_error) || entry.path().extension() != ".h" ||
+                entry.path() == globals_root / "default.h")
+                continue;
+            const auto relative = std::filesystem::relative(entry.path(), root, globals_error).generic_string();
+            if (globals_error)
+                break;
+            make_generated_writable(entry.path(), globals_error);
+            if (!globals_error && std::filesystem::remove(entry.path(), globals_error) && !globals_error)
+                removed_files.emplace_back(relative);
+        }
+        if (globals_error)
+            throw RpcError{-32001, "Unable to remove stale generated global source: " + globals_error.message()};
+        std::vector<std::pair<const core::FunctionSnapshot*, const GeneratedFunctionArtifact*>> artifacts;
+        std::map<std::string, GeneratedGlobalSymbol> global_symbols;
+        artifacts.reserve(functions_.size());
+        for (const auto& function : functions_) {
+            const auto& artifact = generated_function_artifact(function);
+            for (const auto& symbol : artifact.globals)
+                global_symbols.try_emplace(symbol.id, symbol);
+            artifacts.emplace_back(&function, &artifact);
+        }
+        const auto globals_relative_path = std::filesystem::path{"globals/default.h"};
+        const auto globals_source_path = root / globals_relative_path;
+        write_generated(globals_source_path, generated_global_file(global_symbols), error);
+        files.push_back(object({{"relativePath", globals_relative_path.generic_string()},
+                                {"absolutePath", globals_source_path.generic_string()},
+                                {"kind", "global-header"},
+                                {"entityId", "global-file.default"},
+                                {"entityName", "default"},
+                                {"language", "cpp"}}));
         std::set<std::string> active_function_paths;
         for (const auto& function : functions_) {
             active_function_paths.insert(function_source_relative_path(function, ".cpp").generic_string());
@@ -1967,14 +2005,15 @@ private:
                     removed_files.emplace_back(relative);
             }
         }
-        for (const auto& function : functions_) {
+        for (const auto& [function_pointer, artifact_pointer] : artifacts) {
+            const auto& function = *function_pointer;
+            const auto& artifact = *artifact_pointer;
             const auto relative_source = function_source_relative_path(function, ".cpp");
             const auto relative_header = function_source_relative_path(function, ".h");
             const auto directory = root / relative_source.parent_path();
             std::filesystem::create_directories(directory, error);
             const auto source_path = root / relative_source;
             const auto header_path = root / relative_header;
-            const auto artifact = generated_function_artifact(function);
             write_generated(source_path, artifact.source, error);
             write_generated(header_path, generated_function_header(function, artifact.source), error);
             files.push_back(object({{"relativePath", relative_source.generic_string()},
@@ -2235,6 +2274,102 @@ private:
         std::filesystem::permissions(path, status.permissions() & ~writable, error);
     }
 
+    /// Holds a source-tree snapshot of one global identity, its selected name, type, address, and storage size.
+    /// The value is owned by its function artifact; `(space, address)` is stable across all referencing functions.
+    struct GeneratedGlobalSymbol final {
+        std::string id;
+        std::string name;
+        std::string type_id;
+        std::string space;
+        std::uint64_t address{};
+        std::uint32_t size{};
+    };
+
+    /// Renders all discovered globals and imports the generated headers for their canonical types.
+    [[nodiscard]] std::string generated_global_file(const std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
+        std::string result = "// Generated by ReCode C++23 global projection.\n#pragma once\n";
+        std::set<std::string> dependencies;
+        const auto type_files =
+            facade_ ? facade_->query()->data_type_files() : std::vector<core::DataTypeFileBinding>{};
+        const auto primitive_file =
+            std::ranges::find(type_files, "type-file.primitives", &core::DataTypeFileBinding::id);
+        const bool has_primitive_file = primitive_file != type_files.end();
+        if (has_primitive_file)
+            dependencies.insert(std::filesystem::path(primitive_file->relative_path).generic_string());
+        else
+            result += "\n#include <cstdint>\n";
+        /// Recursively collects emitted type headers while avoiding cycles in malformed type graphs.
+        const std::function<void(std::string_view, std::set<std::string>&)> add_dependency =
+            [&](std::string_view type_id, std::set<std::string>& visited) {
+                if (!facade_ || !visited.insert(std::string{type_id}).second)
+                    return;
+                const auto type = facade_->query()->data_type(type_id);
+                if (!type)
+                    return;
+                if (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) {
+                    add_dependency(type->element_type, visited);
+                    return;
+                }
+                for (const auto& binding : type_files)
+                    if (std::ranges::find(binding.type_ids, type->id) != binding.type_ids.end()) {
+                        dependencies.insert(std::filesystem::path(binding.relative_path).generic_string());
+                        break;
+                    }
+                if (!type->element_type.empty())
+                    add_dependency(type->element_type, visited);
+                if (type->function_signature) {
+                    add_dependency(type->function_signature->return_type, visited);
+                    for (const auto& parameter : type->function_signature->parameters)
+                        add_dependency(parameter.type_id, visited);
+                }
+                for (const auto& field : type->fields)
+                    add_dependency(field.type_id, visited);
+            };
+        for (const auto& [unused, symbol] : symbols) {
+            static_cast<void>(unused);
+            if (!symbol.type_id.empty()) {
+                std::set<std::string> visited;
+                add_dependency(symbol.type_id, visited);
+            }
+        }
+        for (const auto& include_path : dependencies)
+            result += "#include \"" + include_path + "\"\n";
+        if (!dependencies.empty())
+            result.push_back('\n');
+
+        std::vector<const GeneratedGlobalSymbol*> ordered_symbols;
+        ordered_symbols.reserve(symbols.size());
+        for (const auto& [unused, symbol] : symbols) {
+            static_cast<void>(unused);
+            ordered_symbols.push_back(&symbol);
+        }
+        /// Orders declarations by address so output is stable regardless of function discovery order.
+        std::ranges::sort(ordered_symbols, [](const auto* left, const auto* right) {
+            return std::tie(left->space, left->address, left->name) <
+                   std::tie(right->space, right->address, right->name);
+        });
+        for (const auto* symbol : ordered_symbols) {
+            result += "// <recode-global id=\"" + symbol->id + "\">\nextern ";
+            const auto type = symbol->type_id.empty() ? std::nullopt : facade_->query()->data_type(symbol->type_id);
+            if (type && type->kind == core::DataTypeKind::array) {
+                result += source_type_spelling_for_id(type->element_type) + " " + symbol->name + "[" +
+                          std::to_string(type->element_count) + "]";
+            } else if (type && type->kind != core::DataTypeKind::void_type &&
+                       type->kind != core::DataTypeKind::unknown) {
+                result += source_type_spelling_for_id(symbol->type_id) + " " + symbol->name;
+            } else if (symbol->size == 1 || symbol->size == 2 || symbol->size == 4 || symbol->size == 8) {
+                const auto width = symbol->size * 8U;
+                result += has_primitive_file ? "uint" + std::to_string(symbol->size) + " " + symbol->name
+                                             : "std::uint" + std::to_string(width) + "_t " + symbol->name;
+            } else {
+                const auto byte_type = has_primitive_file ? "uint1 " : "std::uint8_t ";
+                result += byte_type + symbol->name + "[" + std::to_string(std::max(1U, symbol->size)) + "]";
+            }
+            result += ";\n// </recode-global>\n\n";
+        }
+        return result;
+    }
+
     /// Stores the generated C text and the exact ranges used by both navigation
     /// directions. The JSON arrays are cached because source/tree, source/map,
     /// and source/resolveSymbol must observe one immutable publication.
@@ -2245,6 +2380,7 @@ private:
         JsonValue::Array high_pcode_operations;
         JsonValue::Array high_pcode_values;
         JsonValue::Array high_pcode_instructions;
+        std::vector<GeneratedGlobalSymbol> globals;
         JsonValue::Array entries;
         JsonValue::Array instruction_mappings;
     };
@@ -2286,7 +2422,9 @@ private:
     /// Clang markup tokens back to their originating machine addresses. The
     /// token relation follows Ghidra's `Ghidra/Features/Decompiler/src/decompile/cpp/prettyprint.cc`
     /// `EmitMarkup::tagOp` and `EmitMarkup::beginStatement` contract.
-    [[nodiscard]] GeneratedFunctionArtifact generated_function_artifact(const core::FunctionSnapshot& function) const {
+    /// Returns a cached artifact whose reference remains valid until the source cache is cleared.
+    [[nodiscard]] const GeneratedFunctionArtifact&
+    generated_function_artifact(const core::FunctionSnapshot& function) const {
         const auto revision = facade_ ? facade_->query()->current_revision().value : std::uint64_t{};
         const auto cache_key =
             function.key.entity.value() + ":" + std::to_string(revision) + ":" + std::to_string(source_revision_);
@@ -2390,6 +2528,35 @@ private:
             artifact.source =
                 replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
 
+        std::map<std::string, GeneratedGlobalSymbol> globals;
+        const auto data_objects = facade_->query()->data_objects();
+        for (const auto& node : result->markup_nodes) {
+            if (!node.varnode_ref)
+                continue;
+            const auto varnode = std::ranges::find_if(result->varnode_provenance, [&](const auto& candidate) {
+                return candidate.create_index == *node.varnode_ref;
+            });
+            if (varnode == result->varnode_provenance.end() || varnode->space != "ram" ||
+                varnode->high_variable_name.empty())
+                continue;
+            const auto id = global_symbol_id(varnode->space, varnode->offset);
+            const auto rename = global_renames_.find(id);
+            const auto name = rename == global_renames_.end() ? varnode->high_variable_name : rename->second.second;
+            std::string type_id;
+            const core::Address address{core::AddressSpaceId{varnode->space}, varnode->offset};
+            // Only an object's first byte has its declared object type; interior addresses need width fallback.
+            const auto data_object = std::ranges::find_if(
+                data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
+            if (data_object != data_objects.end())
+                type_id = data_object->type.value();
+            globals.try_emplace(id, GeneratedGlobalSymbol{id, name, std::move(type_id), varnode->space, varnode->offset,
+                                                          varnode->size});
+        }
+        for (auto& [unused, global] : globals) {
+            static_cast<void>(unused);
+            artifact.globals.push_back(std::move(global));
+        }
+
         // The own declaration header carries the function's type dependencies.
         // Add only directly called function headers to avoid duplicate type includes.
         const auto callees = called_functions(function);
@@ -2402,6 +2569,8 @@ private:
             if (included_headers.insert(include_path).second)
                 includes += "#include \"" + include_path + "\"\n";
         }
+        if (!artifact.globals.empty() && included_headers.insert("globals/default.h").second)
+            includes += "#include \"globals/default.h\"\n";
         includes.push_back('\n');
         // Markup belongs to the C body; header paths can repeat callee identifiers.
         const auto source_body_offset = includes.size();
@@ -2794,14 +2963,14 @@ private:
                 {"name", symbol_name},
             }));
         }
-        source_artifacts_.emplace(cache_key, artifact);
-        return artifact;
+        source_artifacts_.emplace(cache_key, std::move(artifact));
+        return source_artifacts_.at(cache_key);
     }
 
     /// Returns the structured SSA graph and native text for one selected function.
     [[nodiscard]] JsonValue high_pcode_get(const JsonValue& params) const {
         const auto& function = find_function(required_string(params, "functionId"));
-        const auto artifact = generated_function_artifact(function);
+        const auto& artifact = generated_function_artifact(function);
         return object({
             {"functionId", function.key.entity.value()},
             {"version", static_cast<std::int64_t>(source_version())},
@@ -2940,7 +3109,7 @@ private:
             const auto extension = std::filesystem::path(path).extension().string();
             if (!is_function_document_path(path, function, extension))
                 continue;
-            const auto artifact = generated_function_artifact(function);
+            const auto& artifact = generated_function_artifact(function);
             if (std::filesystem::path(path).extension() == ".h") {
                 const auto header = generated_function_header(function, artifact.source);
                 const auto name_offset = header.find(function.name);
@@ -3451,7 +3620,7 @@ private:
                 for (const auto& function : functions_) {
                     if (function.key.entity.value() != owner_type_id)
                         continue;
-                    const auto artifact = generated_function_artifact(function);
+                    const auto& artifact = generated_function_artifact(function);
                     if (!artifact.signature)
                         throw RpcError{-32602, "Function return type has no recoverable signature: " + owner_type_id};
                     auto signature = *artifact.signature;
@@ -3823,7 +3992,9 @@ private:
         const auto owner_id = owner_separator == std::string::npos ? std::string{} : id.substr(0, owner_separator);
         for (const auto& file : tree.at("files").array())
             if (file.at("entityId").string() == id || file.at("entityId").string() == owner_id ||
-                (operation == "rename" && file.at("kind").string().starts_with("function-")))
+                (operation == "rename" && file.at("kind").string().starts_with("function-")) ||
+                (operation == "rename" && file.at("kind").string() == "global-header" &&
+                 global_symbol_names_.contains(id)))
                 changed.emplace_back(file.at("relativePath"));
         return object({{"entityId", id},
                        {"changedFiles", std::move(changed)},

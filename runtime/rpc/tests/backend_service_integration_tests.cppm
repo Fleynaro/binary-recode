@@ -789,7 +789,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
     EXPECT_EQ(mapped_source.find("#include"), std::string::npos) << mapped_source;
 }
 
-/// Verifies an address-backed global rename updates every generated function that references it.
+/// Verifies global declarations, per-function imports, and rename propagation across every use.
 TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunctions) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto source_tree = service().handle("source/tree", object({}));
@@ -802,18 +802,40 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     const auto source_map =
         service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
     const auto global_symbol = std::ranges::find_if(source_map.at("entries").array(), [](const auto& entry) {
-        return entry.at("entityType").string() == "global" &&
-               entry.at("entityId").string() == "global.ram.0x14000302C";
+        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == "global.ram.0x14000302C";
     });
     ASSERT_NE(global_symbol, source_map.at("entries").array().end());
     const auto global_id = global_symbol->at("entityId").string();
     const auto original_name = global_symbol->at("name").string();
     EXPECT_FALSE(original_name.empty());
     EXPECT_EQ(global_id, "global.ram.0x14000302C");
+    /// Selects the canonical shared header so this regression can inspect its declaration and rename update.
+    const auto global_file = std::ranges::find_if(files, [](const auto& file) {
+        return file.at("kind").string() == "global-header" && file.at("relativePath").string() == "globals/default.h";
+    });
+    ASSERT_NE(global_file, files.end());
+    std::ifstream initial_global_header(global_file->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(initial_global_header);
+    const std::string initial_global_contents((std::istreambuf_iterator<char>(initial_global_header)),
+                                              std::istreambuf_iterator<char>());
+    EXPECT_NE(initial_global_contents.find("#include \"types/primitives.h\""), std::string::npos)
+        << initial_global_contents;
+    EXPECT_NE(initial_global_contents.find(original_name), std::string::npos) << initial_global_contents;
+    initial_global_header.close();
 
     const auto renamed = service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", "lol"}}));
     EXPECT_EQ(renamed.at("entityId").string(), global_id);
     EXPECT_GE(renamed.at("changedFiles").array().size(), 3U);
+    /// Confirms clients are told to refresh the shared header after a global rename.
+    EXPECT_TRUE(std::ranges::any_of(renamed.at("changedFiles").array(),
+                                    [](const auto& path) { return path.string() == "globals/default.h"; }));
+    std::ifstream renamed_global_header(global_file->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(renamed_global_header);
+    const std::string renamed_global_contents((std::istreambuf_iterator<char>(renamed_global_header)),
+                                              std::istreambuf_iterator<char>());
+    EXPECT_NE(renamed_global_contents.find("lol"), std::string::npos) << renamed_global_contents;
+    EXPECT_EQ(renamed_global_contents.find(original_name), std::string::npos) << renamed_global_contents;
+    renamed_global_header.close();
 
     for (const auto entry : {"0x140001000", "0x140001040", "0x140001060"}) {
         const auto referenced_function = function_id_at_entry(entry);
@@ -824,6 +846,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         std::ifstream generated_source(referenced_file->at("absolutePath").string(), std::ios::binary);
         ASSERT_TRUE(generated_source) << "Unable to read generated source for " << entry;
         const std::string source((std::istreambuf_iterator<char>(generated_source)), std::istreambuf_iterator<char>());
+        EXPECT_NE(source.find("#include \"globals/default.h\""), std::string::npos) << source;
         EXPECT_NE(source.find("lol"), std::string::npos) << source;
         EXPECT_EQ(source.find(original_name), std::string::npos) << source;
         const auto updated_map =
