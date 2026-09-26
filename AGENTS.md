@@ -30,9 +30,10 @@
 
 ## Command Timeouts
 
-- Never run a potentially long or unbounded command synchronously without setting a finite timeout. This includes builds, test suites, package installation, scripts, and commands that wait on external services; choose a timeout that allows normal completion but prevents an indefinite wait.
-- When a command may exceed the synchronous timeout, start it asynchronously and monitor the returned process/session identifier instead of waiting indefinitely.
-- For asynchronous work, define an overall deadline, check status or logs at bounded intervals, and use only finite sleeps between checks. Do not poll or sleep in an unbounded loop; stop or terminate work that exceeds its deadline and report the timeout and available diagnostics.
+- Run potentially long commands synchronously with a finite timeout whenever the command runner supports it. This applies to builds, tests, package operations, scripts, and commands that wait on external services; choose a timeout that allows normal completion while bounding how long the agent waits.
+- Do not use asynchronous execution followed by repeated status checks, log polling, or sleeps as the routine way to run commands. Repeated polling consumes tokens and adds unnecessary steps, especially for tests; synchronous execution with a timeout is the default.
+- If the command runner cannot apply a timeout, or applying one would require substantial or fragile setup, run the command directly and accept the risk that it may hang. Do not introduce asynchronous polling merely to avoid that risk.
+- Use asynchronous execution only when synchronous execution is unavailable for a concrete reason and the task genuinely requires continuing while the command runs. If used, keep status checks to the minimum needed and avoid recurring polling loops.
 
 ## C++ Project Documentation
 
