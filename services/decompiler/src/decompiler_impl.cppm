@@ -1851,7 +1851,8 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
         cache.emplace(name, result);
         return apply_type_display_format(types, result, description.display_format);
     }
-    const ghidra::type_metatype metatype = description.kind == TypeKind::boolean            ? ghidra::TYPE_BOOL
+    const ghidra::type_metatype metatype = description.kind == TypeKind::unknown            ? ghidra::TYPE_UNKNOWN
+                                           : description.kind == TypeKind::boolean          ? ghidra::TYPE_BOOL
                                            : description.kind == TypeKind::floating_point   ? ghidra::TYPE_FLOAT
                                            : description.kind == TypeKind::unsigned_integer ? ghidra::TYPE_UINT
                                            : description.kind == TypeKind::signed_integer && !description.signed_value

@@ -97,7 +97,10 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   `function/prototype/set` replaces an ordinary function's `FunctionSignature`
   through `AssignFunctionSignature`. The prototype remains function state rather
   than creating a visible datatype; its generated declaration/header are
-  regenerated and reported as changed files.
+  regenerated and reported as changed files. Native decompiler placeholders
+  (`undefined`, `undefined1`, `undefined2`, `undefined4`, and `undefined8`) are
+  projected as editable unknown types so signature recovery can retain the
+  decompiler's parameter list until a user assigns more specific types.
 - The `recode-backend` target is composed by the parent runtime CMake file and
   starts both transports: stdin/stdout remains the extension's framed RPC
   channel, and HTTP remains available to local agents for the process lifetime.

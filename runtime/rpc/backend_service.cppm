@@ -957,6 +957,16 @@ private:
             make_type("type.uint32", "uint32_t", core::DataTypeKind::unsigned_integer, 4, "type-file.primitives"));
         types.push_back(
             make_type("type.uint64", "uint64_t", core::DataTypeKind::unsigned_integer, 8, "type-file.primitives"));
+        /// Adds width-preserving placeholders for native decompiler parameters whose signedness is unknown.
+        const auto add_unknown_width_type = [&](std::string_view name, std::uint32_t size) {
+            types.push_back(make_type("type." + std::string{name}, std::string{name}, core::DataTypeKind::unknown, size,
+                                      "type-file.primitives"));
+        };
+        add_unknown_width_type("undefined", 1);
+        add_unknown_width_type("undefined1", 1);
+        add_unknown_width_type("undefined2", 2);
+        add_unknown_width_type("undefined4", 4);
+        add_unknown_width_type("undefined8", 8);
         types.push_back(make_type("type.void", "void_t", core::DataTypeKind::void_type, 0, "type-file.primitives"));
         auto player_kind =
             make_type("type.player_kind", "PlayerKind", core::DataTypeKind::enumeration, 4, "type-file.player");
@@ -1011,12 +1021,13 @@ private:
             }
             return;
         }
-        const auto primitives = facade_->upsert_data_type_file(
-            core::DataTypeFileBinding{"type-file.primitives",
-                                      "types/primitives.h",
-                                      {"type.int1", "type.uint1", "type.int2", "type.uint2", "type.int4", "type.uint4",
-                                       "type.int8", "type.uint8", "type.uint32", "type.uint64", "type.void"},
-                                      true});
+        const auto primitives = facade_->upsert_data_type_file(core::DataTypeFileBinding{
+            "type-file.primitives",
+            "types/primitives.h",
+            {"type.int1", "type.uint1", "type.int2", "type.uint2", "type.int4", "type.uint4", "type.int8", "type.uint8",
+             "type.uint32", "type.uint64", "type.undefined", "type.undefined1", "type.undefined2", "type.undefined4",
+             "type.undefined8", "type.void"},
+            true});
         if (!primitives)
             throw RpcError{-32001, "Unable to seed primitive type file: " + primitives.error().message};
         const auto player_file = facade_->upsert_data_type_file(
@@ -4712,6 +4723,7 @@ private:
     [[nodiscard]] static core::DataTypeKind parse_type_kind(std::string_view value) {
         static const std::map<std::string_view, core::DataTypeKind> kinds{
             {"primitive", core::DataTypeKind::unsigned_integer},
+            {"unknown", core::DataTypeKind::unknown},
             {"void", core::DataTypeKind::void_type},
             {"boolean", core::DataTypeKind::boolean},
             {"signed_integer", core::DataTypeKind::signed_integer},

@@ -167,6 +167,7 @@ public:
 /// Classifies an externally supplied type declaration.
 enum class TypeKind {
     void_type,
+    unknown, ///< Preserves width-only types without asserting signedness or value semantics.
     boolean,
     signed_integer,
     unsigned_integer,

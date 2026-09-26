@@ -29,6 +29,8 @@ which is applied by [`decompiler_impl.cppm`](decompiler_impl.cppm) before native
 The x86 long-double and forced integer-format coverage is implemented in
 [`../tests/decompiler_datatests.cppm`](../tests/decompiler_datatests.cppm).
 
+Provider `TypeKind::unknown` descriptions materialize as native `TYPE_UNKNOWN` base types, preserving width-only names such as `undefined8` instead of treating them as signed integers. The editable-prototype regression is in [`../tests/metadata_provider_tests.cppm`](../tests/metadata_provider_tests.cppm).
+
 Set `FunctionDescription::capture_provenance` to request the additional
 viewer-oriented artifacts. `DecompilationResult` then exposes the native Clang XML markup, stable
 [`ClangMarkupNodeProvenance`](decompiler.cppm) IDs, value-owned

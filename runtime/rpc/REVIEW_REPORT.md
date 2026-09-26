@@ -402,6 +402,18 @@ No findings.
 - [x] Assumptions: generated source-tree materialization and current source maps are the authority for VS Code navigation; standard VS Code reference results must return complete locations.
 - [x] Areas not inspected/executed: other operating systems and compiler toolchains were not executed; large production binaries were not performance-benchmarked.
 - [x] Validation status: full RPC CTest target passed before the final per-document streaming refactor; both affected navigation tests passed on the final code.
+## Review Addendum: Editable Inferred Prototypes (2026-09-26)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: review the uncommitted prototype recovery change in this worktree.
+- [x] Reviewed diff: changes against the current backend worktree base in backend_service.cppm, tests/backend_service_integration_tests.cppm, API.md, and README.md.
+- [x] Reviewer/date: Codex, 2026-09-26.
+- [x] Assumptions: native decompiler type spellings are stable; unknown types represent known storage width without known value signedness.
+- [x] Source inspection: primitive catalog migration, source-signature recovery, type-kind parsing, and editable metadata construction.
+- [x] Test inspection: the bounded real-fixture integration test for function/get.
+- [x] Validation status recorded below.
+- [x] Areas not inspected: live VS Code host behavior was not run; the frontend contract and component test were reviewed in the paired worktree.
 
 ### Findings by Severity
 
@@ -459,3 +471,37 @@ No findings.
 - [x] Medium/Low Follow-up: measure lookup latency on a large real project if users report slow high-fan-out reference searches.
 - [x] Validation Coverage: native build, full RPC suite, final focused regressions, format, diff check, and documented clang-tidy limitation.
 - [x] Reviewer Sign-off: no confirmed defects in this diff; no remediation IDs are pending.
+- [x] Existing projects receive only missing primitive descriptors and preserve existing type-file membership/order while appending the new width-specific unknown IDs.
+- [x] Recovery retains the native undefinedN spelling and storage width in stable project type IDs, allowing the current Prototype Editor flow to display and save those parameters.
+- [x] Fixture scanning is bounded to 48 unprototyped functions, regardless of displayed CFG block count, and the regression checks both the recovered prototype and its type detail contract for bare or suffixed undefined spellings.
+
+### Reviewed Areas With No Findings
+
+- [x] ensure_builtin_type_projection migration behavior for existing and newly created projects.
+- [x] function_signature_for_source type-name resolution for unknown-width parameters.
+- [x] Unknown kind request parsing and RPC API documentation.
+
+### Validation Results
+
+- [x] .\build.bat rpc --no-test: passed; compiled the RPC backend and decompiler service adapter.
+- [x] .\build\runtime\rpc\tests\recode_runtime_rpc_tests.exe --gtest_filter=BackendServiceIntegrationTest.FunctionGetRecoversUndefinedDecompilerParametersForEditing: passed 1/1; the test took 21.77 seconds and total process time was 25.19 seconds.
+- [x] .\tidy.bat rpc --check: exited successfully; processed 0 files and skipped 15 MSVC module consumers.
+- [x] git diff --check: passed.
+
+### Unresolved Questions
+
+- [x] None blocking the reviewed change.
+
+### Residual Risks
+
+- [x] The complete RPC CTest suite was attempted twice and stopped after about six and seven minutes without test output; the final focused real-fixture test passes. The task report records both interrupted runs.
+- [x] clang-tidy cannot parse the repository's MSVC module consumers, including the changed RPC source; MSVC compilation and the focused integration test are the available checks.
+- [x] This integration test verifies recovered metadata; it does not persist a recovered prototype during fixture testing because the shared fixture has no unset-prototype operation.
+
+### Remediation Tracking
+
+- [x] No findings require remediation.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

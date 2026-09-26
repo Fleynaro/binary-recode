@@ -164,3 +164,73 @@
 
 ## Final Follow-Up Decision
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
+
+
+## Review Addendum: Editable Inferred Prototypes (2026-09-26)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: review the type-kind path that preserves recovered unknown-width prototype types.
+- [x] Reviewed diff: uncommitted changes against the current backend worktree base in src/decompiler.cppm, src/decompiler_impl.cppm, decompiler_service.cppm, tests/metadata_provider_tests.cppm, README.md, and src/README.md.
+- [x] Reviewer/date: Codex, 2026-09-26.
+- [x] Assumptions: width-only types must retain TYPE_UNKNOWN through native materialization; their name and storage size remain available for display and user edits.
+- [x] Source inspection: provider enum, TypeFactory materialization, and canonical-to-provider type mapping.
+- [x] Test inspection: provider regression asserting emitted C retains undefined8 param_1 and bare undefined param_2.
+- [x] Validation status recorded below.
+- [x] Areas not inspected: a persisted unknown prototype was not round-tripped through a live project; service mapping compiles and direct provider behavior is tested.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] Canonical DataTypeKind::unknown maps to provider TypeKind::unknown, then to native TYPE_UNKNOWN, avoiding the previous signed-integer fallback.
+- [x] The regression exercises the real native type factory and printer, confirming both suffixed and bare unknown parameter names remain visible in generated C.
+- [x] Public and module-local documentation explain the width-only semantics and point to the regression.
+
+### Reviewed Areas With No Findings
+
+- [x] Provider API enum declaration in src/decompiler.cppm.
+- [x] Native type creation in src/decompiler_impl.cppm.
+- [x] Canonical kind mapping in decompiler_service.cppm.
+- [x] Test fixtures and assertions in tests/metadata_provider_tests.cppm.
+
+### Validation Results
+
+- [x] .\format.bat decompiler: passed; formatted the decompiler module.
+- [x] .\build.bat decompiler: passed all 7 registered decompiler targets; total CTest time 5.20 seconds.
+- [x] .\build.bat rpc --no-test: passed and compiled the changed decompiler service adapter.
+- [x] .\tidy.bat decompiler --check: exited successfully; processed 0 files and skipped 128 MSVC module consumers.
+- [x] git diff --check: passed.
+
+### Unresolved Questions
+
+- [x] None blocking the reviewed change.
+
+### Residual Risks
+
+- [x] The provider regression directly exercises native TYPE_UNKNOWN for bare and suffixed spellings; the backend integration separately exercises recovery. A single test does not persist the recovered signature and decompile that same fixture function again.
+- [x] clang-tidy cannot parse the changed MSVC module consumers; successful MSVC builds and focused tests provide the available verification.
+
+### Remediation Tracking
+
+- [x] No findings require remediation.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

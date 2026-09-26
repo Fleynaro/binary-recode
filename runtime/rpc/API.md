@@ -129,6 +129,11 @@ unchanged parameters; storage is not reused after calling-convention or type
 changes. The prototype is function state and does not create a visible
 function-signature datatype.
 
+When decompiler output contains width-only types such as `undefined`,
+`undefined1`, or `undefined8`, the backend exposes matching `unknown` type descriptors in the primitive catalog.
+Their stable IDs, display names, and storage widths are preserved in the
+editable prototype until the user assigns more specific types.
+
 `function/prototype/search` scans function names/IDs/entries and explicit
 function-signature type names/IDs/paths on the backend; the full catalogs are
 never sent to the selector. An empty query returns the first ranked page for

@@ -134,6 +134,26 @@ public:
     }
 };
 
+/// Supplies an unknown-width parameter to verify provider types keep unknown native semantics.
+class MetadataUnknownPrototypeProvider final : public PrototypeProvider {
+public:
+    /// Returns two parameters with known widths but unknown signedness.
+    [[nodiscard]] std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const override {
+        if (address != 0) {
+            return std::nullopt;
+        }
+        PrototypeDescription prototype;
+        prototype.calling_convention = "__cdecl";
+        prototype.return_type = "uint4";
+        prototype.return_storage = Storage{"register", 0, 4};
+        prototype.parameters = {
+            PrototypeParameterDescription{"param_1", "undefined8", Storage{"register", 8, 8}},
+            PrototypeParameterDescription{"param_2", "undefined", Storage{"register", 0x10, 1}},
+        };
+        return prototype;
+    }
+};
+
 /// Builds the x86-like architecture used by the provider frontend fixtures.
 static ArchitectureDescription metadata_architecture() {
     ArchitectureDescription architecture;
@@ -246,6 +266,28 @@ static ProviderContext recursive_metadata_context() {
     return context;
 }
 
+/// Creates provider metadata for checking editable undefined-width prototype types.
+static ProviderContext unknown_prototype_context() {
+    ProviderContext context;
+    context.pcode = std::make_shared<MetadataInstructionProvider>(false);
+    context.memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0});
+    context.symbols = std::make_shared<MetadataSymbolProvider>();
+    std::vector<TypeDescription> types = metadata_types();
+    TypeDescription undefined8;
+    undefined8.name = "undefined8";
+    undefined8.size = 8;
+    undefined8.kind = TypeKind::unknown;
+    TypeDescription undefined;
+    undefined.name = "undefined";
+    undefined.size = 1;
+    undefined.kind = TypeKind::unknown;
+    types.push_back(std::move(undefined8));
+    types.push_back(std::move(undefined));
+    context.types = std::make_shared<MetadataTypeProvider>(std::move(types));
+    context.prototypes = std::make_shared<MetadataUnknownPrototypeProvider>();
+    return context;
+}
+
 /// Verifies that enum values, bitfields, typedefs, arrays, structures, and
 /// unions all survive recursive provider resolution and source emission.
 TEST(MetadataProvider, MaterializesRecursiveHighValueTypes) {
@@ -259,6 +301,16 @@ TEST(MetadataProvider, MaterializesRecursiveHighValueTypes) {
     EXPECT_NE(result.c_source.find("union Payload"), std::string::npos);
     EXPECT_NE(result.c_source.find("bytes"), std::string::npos) << result.c_source;
     EXPECT_NE(result.c_source.find("FlagsAlias"), std::string::npos);
+}
+
+/// Verifies an editable undefined-width parameter remains an unknown native type in emitted C.
+TEST(MetadataProvider, PreservesUnknownPrototypeParameterTypes) {
+    Decompiler decompiler(metadata_architecture(), unknown_prototype_context());
+    const DecompilationResult result = decompiler.decompile(FunctionDescription{"editable_unknown", 0, 1});
+
+    ASSERT_FALSE(result.c_source.empty());
+    EXPECT_NE(result.c_source.find("undefined8 param_1"), std::string::npos) << result.c_source;
+    EXPECT_NE(result.c_source.find("undefined param_2"), std::string::npos) << result.c_source;
 }
 
 /// Verifies that a namespaced data symbol is mapped at its address before
