@@ -50,6 +50,13 @@ public:
         }
     }
 
+    /// Resolves an exact processor storage range to its Sleigh register symbol.
+    [[nodiscard]] std::string register_name(std::string_view space_name, std::uint64_t offset,
+                                            std::uint32_t size) const {
+        std::scoped_lock lock(mutex_);
+        return decoder_->register_name(space_name, offset, size);
+    }
+
     /// Queues deterministic address-ordered decoding through the shared worker pool.
     [[nodiscard]] core::contracts::Task<core::Result<core::contracts::DecodeBatchResult>>
     decode_batch(const core::contracts::DecodeBatchRequest& request,

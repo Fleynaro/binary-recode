@@ -8,6 +8,7 @@ import recode.runtime.rpc.backend_service;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
+import recode.core.pcode_opcode;
 import std;
 
 namespace recode::runtime::rpc::tests {
@@ -611,6 +612,58 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         -32602, "does not identify");
     expect_rpc_error([&] { return service().handle("listing/edges", object({{"imageId", image}})); }, -32602,
                      "require");
+}
+
+/// Verifies that the real listing projects stored instruction p-code into readable, hoverable operands.
+TEST_F(BackendServiceIntegrationTest, ListingRangeFormatsStoredPcodeWithInteractiveStorageMetadata) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140001150");
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    const auto position = service().handle(
+        "listing/resolvePosition", object({{"imageId", image_id()}, {"address", function.at("entry").string()}}));
+    const auto listing = service().handle("listing/range", object({{"imageId", image_id()},
+                                                                   {"startPosition", position.at("position").integer()},
+                                                                   {"count", std::int64_t{1}}}));
+
+    ASSERT_EQ(listing.at("entries").array().size(), 1U);
+    const auto& entry = listing.at("entries").array().front();
+    ASSERT_EQ(entry.at("kind").string(), "instruction");
+    const auto& operations = entry.at("pcode").array();
+    ASSERT_FALSE(operations.empty());
+    bool found_named_register = false;
+    for (const auto& operation : operations) {
+        const auto& text = operation.at("text").string();
+        EXPECT_EQ(text.find("UNKNOWN"), std::string::npos);
+        ASSERT_TRUE(operation.at("varnodes").is_array());
+        for (const auto& varnode : operation.at("varnodes").array()) {
+            const auto& token = varnode.at("token").string();
+            const auto& kind = varnode.at("kind").string();
+            EXPECT_FALSE(token.empty());
+            EXPECT_FALSE(kind.empty());
+            EXPECT_FALSE(varnode.at("space").string().empty());
+            EXPECT_FALSE(varnode.at("offset").string().empty());
+            EXPECT_GT(varnode.at("size").integer(), 0);
+            EXPECT_NE(text.find(token), std::string::npos);
+            if (kind == "register") {
+                EXPECT_FALSE(token.starts_with("register["));
+                found_named_register = true;
+            } else if (kind == "unique") {
+                EXPECT_TRUE(token.starts_with("$U"));
+            } else if (kind == "constant") {
+                EXPECT_TRUE(token.starts_with("0x") || std::isdigit(static_cast<unsigned char>(token.front())));
+            } else if (kind == "memory") {
+                EXPECT_TRUE(token.starts_with("ram["));
+            }
+        }
+    }
+    EXPECT_TRUE(found_named_register);
+}
+
+/// Verifies that the canonical opcode formatter covers integer and floating-point operators beyond basic control flow.
+TEST(PcodeOpcodeNameTest, FormatsArithmeticAndFloatingPointOpcodes) {
+    EXPECT_EQ(core::pcode_opcode_name(core::PcodeOpcode::int_sub), "INT_SUB");
+    EXPECT_EQ(core::pcode_opcode_name(core::PcodeOpcode::float_nan), "FLOAT_NAN");
+    EXPECT_EQ(core::pcode_opcode_name(static_cast<core::PcodeOpcode>(0xFFFF)), "UNKNOWN");
 }
 
 /// Verifies bookmark and breakpoint identity, updates, removal, validation, and listing settings round trips.

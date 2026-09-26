@@ -84,26 +84,83 @@ enum class PcodeOpcode : std::uint16_t {
 
 /// Returns the stable textual spelling of an opcode.
 [[nodiscard]] inline std::string_view pcode_opcode_name(PcodeOpcode opcode) noexcept {
-    switch (opcode) {
-        case PcodeOpcode::copy:
-            return "COPY";
-        case PcodeOpcode::load:
-            return "LOAD";
-        case PcodeOpcode::store:
-            return "STORE";
-        case PcodeOpcode::branch:
-            return "BRANCH";
-        case PcodeOpcode::cbranch:
-            return "CBRANCH";
-        case PcodeOpcode::call:
-            return "CALL";
-        case PcodeOpcode::call_ind:
-            return "CALLIND";
-        case PcodeOpcode::return_op:
-            return "RETURN";
-        default:
-            return "UNKNOWN";
-    }
+    static constexpr std::array<std::string_view, 75> names{"UNKNOWN",
+                                                            "COPY",
+                                                            "LOAD",
+                                                            "STORE",
+                                                            "BRANCH",
+                                                            "CBRANCH",
+                                                            "BRANCHIND",
+                                                            "CALL",
+                                                            "CALLIND",
+                                                            "CALLOTHER",
+                                                            "RETURN",
+                                                            "INT_EQUAL",
+                                                            "INT_NOTEQUAL",
+                                                            "INT_SLESS",
+                                                            "INT_SLESSEQUAL",
+                                                            "INT_LESS",
+                                                            "INT_LESSEQUAL",
+                                                            "INT_ZEXT",
+                                                            "INT_SEXT",
+                                                            "INT_ADD",
+                                                            "INT_SUB",
+                                                            "INT_CARRY",
+                                                            "INT_SCARRY",
+                                                            "INT_SBORROW",
+                                                            "INT_2COMP",
+                                                            "INT_NEGATE",
+                                                            "INT_XOR",
+                                                            "INT_AND",
+                                                            "INT_OR",
+                                                            "INT_LEFT",
+                                                            "INT_RIGHT",
+                                                            "INT_SRIGHT",
+                                                            "INT_MULT",
+                                                            "INT_DIV",
+                                                            "INT_SDIV",
+                                                            "INT_REM",
+                                                            "INT_SREM",
+                                                            "BOOL_NEGATE",
+                                                            "BOOL_XOR",
+                                                            "BOOL_AND",
+                                                            "BOOL_OR",
+                                                            "FLOAT_EQUAL",
+                                                            "FLOAT_NOTEQUAL",
+                                                            "FLOAT_LESS",
+                                                            "FLOAT_LESSEQUAL",
+                                                            "",
+                                                            "FLOAT_NAN",
+                                                            "FLOAT_ADD",
+                                                            "FLOAT_DIV",
+                                                            "FLOAT_MULT",
+                                                            "FLOAT_SUB",
+                                                            "FLOAT_NEG",
+                                                            "FLOAT_ABS",
+                                                            "FLOAT_SQRT",
+                                                            "INT2FLOAT",
+                                                            "FLOAT2FLOAT",
+                                                            "FLOAT_TRUNC",
+                                                            "FLOAT_CEIL",
+                                                            "FLOAT_FLOOR",
+                                                            "FLOAT_ROUND",
+                                                            "MULTIEQUAL",
+                                                            "INDIRECT",
+                                                            "PIECE",
+                                                            "SUBPIECE",
+                                                            "CAST",
+                                                            "PTRADD",
+                                                            "PTRSUB",
+                                                            "SEGMENTOP",
+                                                            "CPOOLREF",
+                                                            "NEW",
+                                                            "INSERT",
+                                                            "EXTRACT",
+                                                            "POPCOUNT",
+                                                            "LZCOUNT",
+                                                            "SPULL"};
+    const auto index = std::to_underlying(opcode);
+    return index < names.size() && !names[index].empty() ? names[index] : "UNKNOWN";
 }
 
 } // namespace recode::core
