@@ -71,6 +71,7 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
         std::string_view{"listing/settings/set"},
         std::string_view{"source/renameSymbol"},
         std::string_view{"source/setSymbolType"},
+        std::string_view{"function/prototype/set"},
         std::string_view{"source/setEnumValue"},
         std::string_view{"source/setComment"},
         std::string_view{"source/refreshEntity"},
@@ -94,6 +95,7 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
 TEST(RuntimeRpcServer, ClassifiesAllSourceChangeMethods) {
     constexpr std::array source_changes{
         std::string_view{"source/renameSymbol"},  std::string_view{"source/setSymbolType"},
+        std::string_view{"function/prototype/set"},
         std::string_view{"source/setEnumValue"},  std::string_view{"source/setComment"},
         std::string_view{"source/refreshEntity"}, std::string_view{"type/create"},
         std::string_view{"type/update"},          std::string_view{"type/delete"},

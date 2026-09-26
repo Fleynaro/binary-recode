@@ -49,31 +49,34 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - Successful write requests publish `rpc/writeCompleted` to the frontend stdio
   connection regardless of whether stdio or HTTP initiated the write. The
   extension uses this event to refresh visible UI state and show the same native
-  VS Code completion toast; generated source/type mutations additionally retain
-  the detailed `source/changed` invalidation event.
+  VS Code completion toast; generated source/type and function-prototype
+  mutations additionally retain the detailed `source/changed` invalidation event.
 - [`backend_service.cppm`](backend_service.cppm) materializes readonly function
-   sources under `recode/functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` and the matching
-   `.h`, where `<ENTRY>` is the uppercase hexadecimal entry offset without the
-   `0x` prefix. Generated-to-generated includes are rooted at `recode`, for
-   example `functions/FUN_<ENTRY>/FUN_<ENTRY>.h` and `types/primitives.h`, rather
-   than depending on the including file's directory. Each source includes its
-   own header first and then headers of directly called projected functions.
-   Address-backed global variables are emitted into
-   `globals/default.h`; generated function sources include that header only when
-   their decompiler markup references a RAM-backed global. Global declarations
-   import their canonical type-file headers when type metadata is available and
-   otherwise use a fixed-width integer type inferred from the referenced storage
-   size. Header source maps expose editable name and type tokens for F2 and
-   context-menu actions. Global type changes update the shared declaration and
-   are retained as backend-session overrides, like global rename overlays. The
-   extension's F12 provider resolves global uses to these declarations.
-   The function header includes the canonical signature and local-variable type
-   headers, plus `types/primitives.h` when the decompiled declaration uses
-   primitive aliases such as `int4`. The source inherits those dependencies
-   without duplicate direct type includes. Source-map matching uses
-   address-derived paths rather than mutable entity IDs, and call-site entries
-   retain the callee entity for F12 navigation.
- - Project and binary paths are normalized to absolute generic paths at the RPC
+  sources under `recode/functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` and the matching
+  `.h`, where `<ENTRY>` is the uppercase hexadecimal entry offset without the
+  `0x` prefix. Generated-to-generated includes are rooted at `recode`, for
+  example `functions/FUN_<ENTRY>/FUN_<ENTRY>.h` and `types/primitives.h`, rather
+  than depending on the including file's directory. Each source includes its
+  own header first and then headers of directly called projected functions.
+  Address-backed global variables are emitted into `globals/default.h`;
+  generated function sources include that header only when their decompiler
+  markup references a RAM-backed global. Global declarations import their
+  canonical type-file headers when type metadata is available and otherwise use
+  a fixed-width integer type inferred from the referenced storage size. Header
+  source maps expose editable name and type tokens for F2 and context-menu
+  actions. Global type changes update the shared declaration and are retained as
+  backend-session overrides, like global rename overlays. The extension's F12
+  provider resolves global uses to these declarations. The function header
+  includes the canonical signature and local-variable type headers, plus
+  `types/primitives.h` when the decompiled declaration uses primitive aliases
+  such as `int4`. The source inherits those dependencies without duplicate
+  direct type includes. Source-map matching uses address-derived paths rather
+  than mutable entity IDs, and call-site entries retain the callee entity for
+  F12 navigation.
+- [`API.md`](API.md) documents all runtime methods and the ordinary-function
+  prototype get/set/search contract. Prototype template search is bounded and
+  performed server-side; shared DTOs are defined in frontend contracts.
+- Project and binary paths are normalized to absolute generic paths at the RPC
   boundary. Closing a project removes backend-owned generated sources and clears
   markers, source artifacts, rename overlays, and listing indexes while retaining
   extension-owned persisted settings.
@@ -86,14 +89,20 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   creates one temporary project and loads the real PE once, then covers lifecycle,
   analysis, listing, CFG/decompiler queries, source maps, markers, settings,
   search, framed transport, and data-type editor mutations. Type-file ownership
-   and generated source locations are checked as integration invariants.
+  and generated source locations are checked as integration invariants.
 - `type/update` accepts `relativePath` without `fileId` to reuse a matching
   generated header or create a custom one. Rebinding preserves type ownership and
   removes the prior header when the moved type was its last member.
-- The `recode-backend` executable starts both transports: stdin/stdout remains
-  the extension's framed RPC channel, and HTTP remains available to local agents
-  for the process lifetime. On orderly process shutdown the listener removes
-  its own discovery record before telemetry exporters shut down.
+- `function/get` exposes the recovered canonical prototype when available, and
+  `function/prototype/set` replaces an ordinary function's `FunctionSignature`
+  through `AssignFunctionSignature`. The prototype remains function state rather
+  than creating a visible datatype; its generated declaration/header are
+  regenerated and reported as changed files.
+- The `recode-backend` target is composed by the parent runtime CMake file and
+  starts both transports: stdin/stdout remains the extension's framed RPC
+  channel, and HTTP remains available to local agents for the process lifetime.
+  On orderly process shutdown the listener removes its own discovery record
+  before telemetry exporters shut down.
 
 ## Validation
 

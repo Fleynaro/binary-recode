@@ -108,6 +108,8 @@ Every method below is a JSON-RPC method name (not a REST route). Empty parameter
 | `analysis/catalog` | `{}` | `AnalyzerDefinition[]`, including settings/defaults exposed by each analyzer. |
 | `analysis/start` | `AnalysisStartRequest`: `analyzerIds: string[]`, `settings: Record<string, Record<string, boolean \| number \| string>>`. | `AnalysisResult`: analysis ID, completed status, ordered analyzer lifecycle/progress events. |
 | `function/get` | `{ functionId }` | `FunctionMetadata`: summary plus signature, namespace, parameter, and local metadata. |
+| `function/prototype/set` | `SetFunctionPrototypeRequest`: `functionId`, complete `prototype`. | `MutationResponse`; assigns the ordinary function's canonical core signature and reports regenerated source files. |
+| `function/prototype/search` | `PrototypeSearchRequest`: `query`, optional `limit`. | `PrototypeSearchResponse`: ranked existing function/signature-type matches, maximum 50, and `hasMore`. |
 | `function/resolveAddress` | `{ imageId, address }` | `FunctionSummary` or `null` when no function owns the address. Address strings accept the contract's canonical address form. |
 | `function/dependencies` | `{ functionId }` | `FunctionId[]` for direct function dependencies. |
 | `cfg/get` | `{ functionId }` | `ControlFlowGraph`: entry block, basic blocks, typed edges, and version. |
@@ -115,6 +117,28 @@ Every method below is a JSON-RPC method name (not a REST route). Empty parameter
 | `instructions/get` | `InstructionRangeRequest`: `imageId`, `startAddress`, `endAddress`, optional `maxInstructions`. | `InstructionRangeResponse`: instructions, range boundary flags, and version. |
 | `decompiler/get` | `{ functionId }` | `DecompilerDocument`: C source text and source version. |
 | `instruction/delete` | `DeleteInstructionRequest`: `imageId`, `functionId`, `address`. | `DeleteInstructionResponse`: deleted address, updated function metadata, instruction version, and CFG. |
+
+`FunctionMetadata.prototype` is present when the native or decompiled declaration
+can be recovered. The prototype shape contains `returnTypeId`, `returnTypeName`,
+ordered `parameters` (`id`, `name`, `typeId`, `displayType`, `ordinal`, and
+optional `comment`), `callingConvention`, optional `compilerSpecId`, and the
+`varargs`, `noReturn`, `inline`, and `thisCall` flags. `function/prototype/set`
+validates referenced type IDs and C++ parameter identifiers, then executes
+`AssignFunctionSignature`. Compatible existing ABI storage is retained for
+unchanged parameters; storage is not reused after calling-convention or type
+changes. The prototype is function state and does not create a visible
+function-signature datatype.
+
+`function/prototype/search` scans function names/IDs/entries and explicit
+function-signature type names/IDs/paths on the backend; the full catalogs are
+never sent to the selector. An empty query returns the first ranked page for
+the closed selector. Non-empty queries shorter than two characters return no
+matches. The default result limit is 25 and the backend caps it at 50. Ranking
+is exact name, name prefix, name substring, then other matched fields. Each
+result contains `kind`, `id`, and `name`, plus optional `path` for types or
+`entry` for functions. `hasMore` indicates that the user can refine the query.
+Missing/non-string queries or non-positive limits return `-32602`; a missing
+project returns `-32001`.
 
 ### Listing, Bookmarks, and Settings
 
@@ -173,9 +197,9 @@ Every method below is a JSON-RPC method name (not a REST route). Empty parameter
 
 ## Notifications
 
-The backend publishes `rpc/writeCompleted` on stdio after every successful write method: `workspace/initialize`, `project/create`, `project/close`, `analysis/start`, `instruction/delete`, listing bookmark create/update/delete, `listing/breakpoint/set`, `listing/settings/set`, all `source/*` mutation methods, type and type-file create/update/delete, and `search/delete`. Its `RpcWriteCompleted` payload contains `method`, `operationId`, and `traceId`. The event is delivered over the existing frontend stdio connection even when an authenticated HTTP client initiated the write; HTTP itself remains request/response only.
+The backend publishes `rpc/writeCompleted` on stdio after every successful write method: `workspace/initialize`, `project/create`, `project/close`, `analysis/start`, `instruction/delete`, listing bookmark create/update/delete, `listing/breakpoint/set`, `listing/settings/set`, `function/prototype/set`, all `source/*` mutation methods, type and type-file create/update/delete, and `search/delete`. Its `RpcWriteCompleted` payload contains `method`, `operationId`, and `traceId`. The event is delivered over the existing frontend stdio connection even when an authenticated HTTP client initiated the write; HTTP itself remains request/response only.
 
-Successful source and data-type mutations additionally publish `source/changed` with `SourceChange`: `changedFiles`, `removedFiles`, `invalidatedFiles`, and `sourceVersion`. This includes enum-value and symbol-comment edits. HTTP callers receive the same source metadata in the mutation result.
+Successful source, function-prototype, and data-type mutations additionally publish `source/changed` with `SourceChange`: `changedFiles`, `removedFiles`, `invalidatedFiles`, and `sourceVersion`. This includes enum-value and symbol-comment edits. HTTP callers receive the same source metadata in the mutation result.
 
 ## Contract Source and Changes
 

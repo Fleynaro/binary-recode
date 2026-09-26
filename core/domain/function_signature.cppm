@@ -13,6 +13,7 @@ struct FunctionParameter {
     std::vector<StorageLocation> storage;
     std::uint32_t ordinal{};
     bool indirect{};
+    std::string comment;
 };
 
 /// Names an ABI calling convention and its stable resource identity.
@@ -29,6 +30,8 @@ struct FunctionSignature {
     CallingConvention calling_convention;
     bool variadic{};
     bool no_return{};
+    bool inline_hint{};
+    bool this_call{};
     std::string source;
 };
 

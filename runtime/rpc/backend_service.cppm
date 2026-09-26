@@ -48,6 +48,10 @@ public:
             return analysis_start(params);
         if (method == "function/get")
             return function_get(params);
+        if (method == "function/prototype/search")
+            return function_prototype_search(params);
+        if (method == "function/prototype/set")
+            return function_prototype_set(params);
         if (method == "function/resolveAddress")
             return function_resolve_address(params);
         if (method == "cfg/get")
@@ -348,8 +352,9 @@ private:
             {"entry", address_string(function.key.entry)},
             {"end", address_string(function_end(function))},
             {"imageId", image_id_},
-            {"callingConvention", "unknown"},
-            {"parameterCount", std::int64_t{0}},
+            {"callingConvention", function.signature ? function.signature->calling_convention.name : "unknown"},
+            {"parameterCount",
+             static_cast<std::int64_t>(function.signature ? function.signature->parameters.size() : 0U)},
             {"blockCount", static_cast<std::int64_t>(function.blocks.size())},
         });
     }
@@ -357,12 +362,82 @@ private:
     /// Converts one native function to metadata used by source/listing views.
     [[nodiscard]] JsonValue function_metadata(const core::FunctionSnapshot& function) const {
         auto result = function_summary(function).object();
-        result.emplace("signature", function.signature ? function.signature->source : function.name);
-        result.emplace("returnType", "unknown");
+        auto signature = function.signature;
+        if (!signature && facade_) {
+            const auto decompiled = facade_->decompile(function.key).get();
+            if (decompiled && !decompiled->c_source.empty())
+                signature = function_signature_for_source(function, decompiled->c_source);
+        }
+        result.emplace("signature", signature ? function_signature_text(function.name, *signature) : function.name);
+        result.emplace("returnType", signature ? type_name_for_id(signature->return_type.value()) : "unknown");
         result.emplace("namespace", function.namespace_name);
-        result.emplace("parameters", JsonValue::Array{});
-        result.emplace("locals", JsonValue::Array{});
+        JsonValue::Array parameters;
+        if (signature) {
+            result["callingConvention"] = signature->calling_convention.name;
+            result["parameterCount"] = static_cast<std::int64_t>(signature->parameters.size());
+            for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
+                const auto& parameter = signature->parameters[index];
+                parameters.push_back(
+                    object({{"id", function.key.entity.value() + ".parameter." + std::to_string(index)},
+                            {"name", parameter.name},
+                            {"typeId", parameter.type.value()},
+                            {"displayType", type_name_for_id(parameter.type.value())}}));
+            }
+            result.emplace("prototype", function_prototype_value(*signature));
+        }
+        result.emplace("parameters", std::move(parameters));
+        JsonValue::Array locals;
+        for (const auto& variable : function.variables)
+            locals.push_back(object({{"id", variable.id.value()},
+                                     {"name", variable.name},
+                                     {"typeId", variable.type.value()},
+                                     {"displayType", type_name_for_id(variable.type.value())}}));
+        result.emplace("locals", std::move(locals));
         return JsonValue{std::move(result)};
+    }
+
+    /// Converts the canonical core signature into the shared type/function editor payload.
+    [[nodiscard]] JsonValue function_prototype_value(const core::FunctionSignature& signature) const {
+        JsonValue::Array parameters;
+        for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
+            const auto& parameter = signature.parameters[index];
+            parameters.push_back(object({{"id", "parameter." + std::to_string(index)},
+                                         {"name", parameter.name},
+                                         {"typeId", parameter.type.value()},
+                                         {"displayType", type_name_for_id(parameter.type.value())},
+                                         {"ordinal", static_cast<std::int64_t>(parameter.ordinal)},
+                                         {"comment", parameter.comment}}));
+        }
+        return object({{"returnTypeId", signature.return_type.value()},
+                       {"returnTypeName", type_name_for_id(signature.return_type.value())},
+                       {"parameters", std::move(parameters)},
+                       {"callingConvention", signature.calling_convention.name},
+                       {"compilerSpecId", signature.calling_convention.compiler_spec_id},
+                       {"varargs", signature.variadic},
+                       {"noReturn", signature.no_return},
+                       {"inline", signature.inline_hint},
+                       {"thisCall", signature.this_call}});
+    }
+
+    /// Produces a stable declaration string for listing metadata from the canonical signature.
+    [[nodiscard]] std::string function_signature_text(std::string_view name,
+                                                      const core::FunctionSignature& signature) const {
+        std::string text = source_type_spelling_for_id(signature.return_type.value()) + " " + std::string{name} + "(";
+        for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
+            if (index != 0)
+                text += ", ";
+            const auto& parameter = signature.parameters[index];
+            text += source_type_spelling_for_id(parameter.type.value()) + " " + parameter.name;
+        }
+        if (signature.variadic) {
+            if (!signature.parameters.empty())
+                text += ", ";
+            text += "...";
+        }
+        if (signature.parameters.empty() && !signature.variadic)
+            text += "void";
+        text += ")";
+        return text;
     }
 
     /// Converts one native PCode operation into the shared display DTO.
@@ -492,9 +567,10 @@ private:
         return object({
             {"functionId", function.key.entity.value()},
             {"name", function.name},
-            {"signature", function.signature ? function.signature->source : function.name},
-            {"callingConvention", "unknown"},
-            {"returnType", "unknown"},
+            {"signature",
+             function.signature ? function_signature_text(function.name, *function.signature) : function.name},
+            {"callingConvention", function.signature ? function.signature->calling_convention.name : "unknown"},
+            {"returnType", function.signature ? type_name_for_id(function.signature->return_type.value()) : "unknown"},
             {"xrefs", JsonValue::Array{}},
             {"parameters", JsonValue::Array{}},
             {"locals", JsonValue::Array{}},
@@ -1406,6 +1482,194 @@ private:
         return function_metadata(find_function(required_string(params, "functionId")));
     }
 
+    /// Searches function prototypes and signature types on the backend, returning only a bounded ranked page.
+    [[nodiscard]] JsonValue function_prototype_search(const JsonValue& params) const {
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        const auto* query_value = params.find("query");
+        if (query_value == nullptr || !query_value->is_string())
+            throw RpcError{-32602, "Prototype search query must be a string"};
+        auto query = query_value->string();
+        const auto first = query.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) {
+            query.clear();
+        } else {
+            query.erase(0, first);
+            const auto last = query.find_last_not_of(" \t\r\n");
+            query.resize(last + 1U);
+        }
+        if (!query.empty() && query.size() < 2U)
+            return object({{"results", JsonValue::Array{}}, {"hasMore", false}});
+
+        std::size_t limit = 25U;
+        if (const auto* requested_limit = params.find("limit"); requested_limit != nullptr) {
+            if (!requested_limit->is_number() || requested_limit->integer() <= 0)
+                throw RpcError{-32602, "Prototype search limit must be a positive integer"};
+            limit = std::min<std::size_t>(static_cast<std::size_t>(requested_limit->integer()), 50U);
+        }
+        const auto lowercase = [](std::string_view text) {
+            std::string value{text};
+            std::ranges::transform(value, value.begin(),
+                                   [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+            return value;
+        };
+        const auto folded_query = lowercase(query);
+        using SearchKey = std::tuple<int, std::string, std::string>;
+        using SearchHit = std::pair<SearchKey, JsonValue>;
+        std::vector<SearchHit> hits;
+        hits.reserve(limit);
+        std::size_t match_count = 0U;
+        const auto add_match = [&](std::string_view kind, const std::string& id, const std::string& name,
+                                   const std::string& path, const std::string& entry) {
+            const auto folded_name = lowercase(name);
+            const auto folded_path = lowercase(path);
+            const auto folded_id = lowercase(id);
+            const auto folded_entry = lowercase(entry);
+            if (!folded_query.empty() && folded_name.find(folded_query) == std::string::npos &&
+                folded_path.find(folded_query) == std::string::npos &&
+                folded_id.find(folded_query) == std::string::npos &&
+                folded_entry.find(folded_query) == std::string::npos)
+                return;
+            const auto rank = folded_query.empty()                                  ? 4
+                              : folded_name == folded_query                         ? 0
+                              : folded_name.starts_with(folded_query)               ? 1
+                              : folded_name.find(folded_query) != std::string::npos ? 2
+                                                                                    : 3;
+            ++match_count;
+            JsonValue::Object item{{"kind", std::string{kind}}, {"id", id}, {"name", name}};
+            if (!path.empty())
+                item.emplace("path", path);
+            if (!entry.empty())
+                item.emplace("entry", entry);
+            SearchHit candidate{{rank, folded_name, id}, JsonValue{std::move(item)}};
+            if (hits.size() < limit) {
+                hits.push_back(std::move(candidate));
+                return;
+            }
+            const auto worst = std::ranges::max_element(hits, {}, &SearchHit::first);
+            if (candidate.first < worst->first)
+                *worst = std::move(candidate);
+        };
+
+        for (const auto& function : functions_)
+            add_match("function", function.key.entity.value(), function.name, {}, address_string(function.key.entry));
+        std::map<std::string, std::string> type_paths;
+        for (const auto& file : facade_->query()->data_type_files())
+            for (const auto& type_id : file.type_ids)
+                type_paths.insert_or_assign(type_id, file.relative_path);
+        for (const auto& type : facade_->query()->data_types()) {
+            if (!type.function_signature)
+                continue;
+            const auto path = type_paths.contains(type.id) ? type_paths.at(type.id) : type.path;
+            add_match("type", type.id, type.name, path, {});
+        }
+        std::ranges::sort(hits, {}, &SearchHit::first);
+        JsonValue::Array results;
+        for (auto& hit : hits)
+            results.push_back(std::move(hit.second));
+        return object({{"results", std::move(results)}, {"hasMore", match_count > limit}});
+    }
+
+    /// Validates and durably replaces an ordinary function prototype through the shared core command.
+    [[nodiscard]] JsonValue function_prototype_set(const JsonValue& params) {
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        const auto function_id = required_string(params, "functionId");
+        const auto& function = find_function(function_id);
+        const auto* prototype = params.find("prototype");
+        if (prototype == nullptr || !prototype->is_object())
+            throw RpcError{-32602, "prototype must be an object"};
+
+        core::FunctionSignature signature;
+        const auto return_type = required_string(*prototype, "returnTypeId");
+        if (!facade_->query()->data_type(return_type))
+            throw RpcError{-32602, "Function prototype references an unknown return type: " + return_type};
+        signature.return_type = core::DataTypeId{return_type};
+        signature.calling_convention.name = descriptor_string(*prototype, "callingConvention", "unknown");
+        signature.calling_convention.compiler_spec_id = descriptor_string(*prototype, "compilerSpecId");
+        const auto flag = [prototype](std::string_view key) {
+            const auto* value = prototype->find(key);
+            if (value == nullptr)
+                return false;
+            if (!value->is_boolean())
+                throw RpcError{-32602, "Function prototype flag must be boolean: " + std::string(key)};
+            return value->boolean();
+        };
+        signature.variadic = flag("varargs");
+        signature.no_return = flag("noReturn");
+        signature.inline_hint = flag("inline");
+        signature.this_call = flag("thisCall");
+        const auto* parameters = prototype->find("parameters");
+        if (parameters == nullptr || !parameters->is_array())
+            throw RpcError{-32602, "Function prototype parameters must be an array"};
+        for (std::size_t index = 0; index < parameters->array().size(); ++index) {
+            const auto& value = parameters->array()[index];
+            if (!value.is_object())
+                throw RpcError{-32602, "Function prototype parameters must be objects"};
+            const auto name = required_string(value, "name");
+            if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
+                throw RpcError{-32602, "Function prototype parameter name must be a valid C++ identifier"};
+            const auto type_id = required_string(value, "typeId");
+            if (!facade_->query()->data_type(type_id))
+                throw RpcError{-32602, "Function prototype references an unknown parameter type: " + type_id};
+            signature.parameters.push_back(core::FunctionParameter{name,
+                                                                   core::DataTypeId{type_id},
+                                                                   {},
+                                                                   static_cast<std::uint32_t>(index),
+                                                                   false,
+                                                                   descriptor_string(value, "comment")});
+        }
+        auto previous_signature = function.signature;
+        if (!previous_signature && facade_) {
+            const auto decompiled = facade_->decompile(function.key).get();
+            if (decompiled && !decompiled->c_source.empty())
+                previous_signature = function_signature_for_source(function, decompiled->c_source);
+        }
+        if (previous_signature && previous_signature->calling_convention.name == signature.calling_convention.name &&
+            previous_signature->calling_convention.compiler_spec_id == signature.calling_convention.compiler_spec_id) {
+            if (previous_signature->return_type == signature.return_type)
+                signature.return_storage = previous_signature->return_storage;
+            // Keep ABI assignments for unchanged parameters without carrying stale locations across ABI changes.
+            for (auto& parameter : signature.parameters) {
+                const auto same_parameter =
+                    std::ranges::find_if(previous_signature->parameters, [&](const auto& previous) {
+                        return previous.name == parameter.name && previous.type == parameter.type;
+                    });
+                if (same_parameter != previous_signature->parameters.end()) {
+                    parameter.storage = same_parameter->storage;
+                    parameter.indirect = same_parameter->indirect;
+                    continue;
+                }
+                const auto same_ordinal =
+                    std::ranges::find_if(previous_signature->parameters, [&](const auto& previous) {
+                        return previous.ordinal == parameter.ordinal && previous.type == parameter.type;
+                    });
+                if (same_ordinal != previous_signature->parameters.end()) {
+                    parameter.storage = same_ordinal->storage;
+                    parameter.indirect = same_ordinal->indirect;
+                }
+            }
+        }
+        const core::contracts::CommandRequest request{
+            core::CommandId{"rpc-set-function-prototype-" + function_id + "-" + std::to_string(source_version())},
+            core::ProjectId{descriptor_.id},
+            core::CorrelationId{"rpc-set-function-prototype-correlation-" + function_id},
+            std::nullopt,
+            facade_->query()->current_revision(),
+            core::contracts::ExecutionMode::inline_mode,
+            core::contracts::WorkPriority::interactive,
+            core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
+        const auto committed = facade_->execute(request);
+        if (!committed)
+            throw RpcError{-32602, committed.error().message};
+        if (committed->status != core::contracts::CommandStatus::completed)
+            throw RpcError{-32001, "Function prototype assignment did not complete"};
+        refresh_model();
+        ++source_revision_;
+        const auto revision = committed->committed_revision.value_or(core::Revision{source_version()});
+        return type_mutation_result(function_id, revision.value);
+    }
+
     /// Resolves an address to a containing native function or JSON null.
     [[nodiscard]] JsonValue function_resolve_address(const JsonValue& params) const {
         if (required_string(params, "imageId") != image_id_)
@@ -2258,22 +2522,17 @@ private:
             throw RpcError{-32001, "Unable to set generated source readonly: " + path.string()};
     }
 
-    /// Removes the owner write permission before replacing a generated file.
+    /// Adds the owner write permission before replacing a generated file.
     static void make_generated_writable(const std::filesystem::path& path, std::error_code& error) {
-        auto status = std::filesystem::status(path, error);
-        if (error)
-            return;
-        std::filesystem::permissions(path, status.permissions() | std::filesystem::perms::owner_write, error);
+        std::filesystem::permissions(path, std::filesystem::perms::owner_write, std::filesystem::perm_options::add,
+                                     error);
     }
 
     /// Restores readonly permissions after publishing a generated file.
     static void make_generated_readonly(const std::filesystem::path& path, std::error_code& error) {
-        auto status = std::filesystem::status(path, error);
-        if (error)
-            return;
         const auto writable = std::filesystem::perms::owner_write | std::filesystem::perms::group_write |
                               std::filesystem::perms::others_write;
-        std::filesystem::permissions(path, status.permissions() & ~writable, error);
+        std::filesystem::permissions(path, writable, std::filesystem::perm_options::remove, error);
     }
 
     /// Holds a source-tree snapshot of one global identity, its selected name, type, address, and storage size.
@@ -2802,17 +3061,11 @@ private:
             }));
         }
         const auto function_name_offset = artifact.source.find(function.name, includes.size());
-        if (function_name_offset != std::string::npos) {
-            const auto [start_line, start_character] = position(function_name_offset);
-            const auto [end_line, end_character] = position(function_name_offset + function.name.size());
-            artifact.entries.push_back(
-                object({{"range", source_range(start_line, start_character, end_line, end_character)},
-                        {"entityType", "function"},
-                        {"entityId", function.key.entity.value()},
-                        {"name", function.name}}));
-        }
+        append_function_prototype_name_entry(artifact.entries, function, artifact.source, includes.size());
         append_function_signature_type_entries(artifact.entries, function, artifact.source, artifact.signature,
-                                               includes.size());
+                                               includes.size(), true);
+        // Keep precise parameter/type mappings first; the function declaration is the fallback edit target.
+        append_function_prototype_range_entry(artifact.entries, function, artifact.source, includes.size());
         // Preserve call-site identity in the same source-map entries used by
         // the mock backend.  The decompiler's `funcname` nodes carry the
         // rendered token and the originating call address, while the projected
@@ -3245,22 +3498,9 @@ private:
             const auto& artifact = generated_function_artifact(function);
             if (std::filesystem::path(path).extension() == ".h") {
                 const auto header = generated_function_header(function, artifact.source);
-                const auto name_offset = header.find(function.name);
-                if (name_offset != std::string::npos) {
-                    const auto line =
-                        static_cast<std::uint32_t>(std::count(header.begin(), header.begin() + name_offset, '\n'));
-                    const auto line_start = header.rfind('\n', name_offset);
-                    const auto character = static_cast<std::uint32_t>(
-                        name_offset - (line_start == std::string::npos ? 0 : line_start + 1));
-                    entries.push_back(object({
-                        {"range", source_range(line, character, line,
-                                               character + static_cast<std::uint32_t>(function.name.size()))},
-                        {"entityType", "function"},
-                        {"entityId", function.key.entity.value()},
-                        {"name", function.name},
-                    }));
-                }
+                append_function_prototype_name_entry(entries, function, header);
                 append_function_signature_type_entries(entries, function, header, artifact.signature, 0U, true);
+                append_function_prototype_range_entry(entries, function, header);
             } else {
                 entries = artifact.entries;
                 mappings = artifact.instruction_mappings;
@@ -3641,9 +3881,57 @@ private:
         return signature;
     }
 
+    /// Adds the exact function-name token as a prototype-edit target without claiming adjacent tokens.
+    void append_function_prototype_name_entry(JsonValue::Array& entries, const core::FunctionSnapshot& function,
+                                              std::string_view source, std::size_t search_start = 0U) const {
+        const auto name_offset = source.find(function.name, search_start);
+        if (name_offset == std::string_view::npos)
+            return;
+        const auto [start_line, start_character] = source_position(source, name_offset);
+        const auto [end_line, end_character] = source_position(source, name_offset + function.name.size());
+        entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
+                                  {"entityType", "function"},
+                                  {"entityId", function.key.entity.value()},
+                                  {"name", function.name},
+                                  {"editTarget", "prototype"}}));
+    }
+
+    /// Adds a fallback prototype target over the declaration after exact parameter/type ranges are recorded.
+    void append_function_prototype_range_entry(JsonValue::Array& entries, const core::FunctionSnapshot& function,
+                                               std::string_view source, std::size_t search_start = 0U) const {
+        const auto name_offset = source.find(function.name, search_start);
+        if (name_offset == std::string_view::npos)
+            return;
+        const auto line_start = source.rfind('\n', name_offset);
+        const auto declaration_start = line_start == std::string_view::npos ? 0U : line_start + 1U;
+        const auto open = source.find('(', name_offset + function.name.size());
+        const auto close = open == std::string_view::npos ? std::string_view::npos : source.find(')', open + 1U);
+        const auto declaration_end =
+            close == std::string_view::npos ? std::string_view::npos : source.find_first_of(";{", close + 1U);
+        if (declaration_end == std::string_view::npos || declaration_start >= declaration_end)
+            return;
+        const auto [start_line, start_character] = source_position(source, declaration_start);
+        const auto [end_line, end_character] = source_position(source, declaration_end);
+        entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
+                                  {"entityType", "function"},
+                                  {"entityId", function.key.entity.value()},
+                                  {"name", function.name},
+                                  {"editTarget", "prototype"}}));
+    }
+
+    /// Converts a byte offset in generated ASCII source to a zero-based line/character pair.
+    [[nodiscard]] static std::pair<std::uint32_t, std::uint32_t> source_position(std::string_view source,
+                                                                                 std::size_t offset) {
+        const auto bounded_offset = std::min(offset, source.size());
+        const auto line_start = source.rfind('\n', bounded_offset);
+        const auto line = static_cast<std::uint32_t>(std::count(source.begin(), source.begin() + bounded_offset, '\n'));
+        const auto character = bounded_offset - (line_start == std::string_view::npos ? 0U : line_start + 1U);
+        return {line, static_cast<std::uint32_t>(character)};
+    }
+
     /// Maps generated function return and parameter types, optionally including declaration parameter names.
     /// search_start skips leading implementation includes, while include_parameter_names is used for standalone
-    /// headers.
+    /// headers and function implementations.
     void append_function_signature_type_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
                                                 std::string_view source,
                                                 const std::optional<core::FunctionSignature>& signature,
@@ -4736,10 +5024,13 @@ private:
             }
         }
         for (const auto& file : tree.at("files").array()) {
-            if (file.at("kind").string() == "type-header" &&
-                affected_paths.contains(file.at("relativePath").string())) {
-                changed.emplace_back(file.at("relativePath"));
-                invalidated.emplace_back(file.at("relativePath"));
+            const auto kind = file.at("kind").string();
+            const auto relative_path = file.at("relativePath").string();
+            const bool affected_function =
+                file.at("entityId").string() == entity_id && (kind == "function-source" || kind == "function-header");
+            if ((kind == "type-header" && affected_paths.contains(relative_path)) || affected_function) {
+                changed.emplace_back(relative_path);
+                invalidated.emplace_back(relative_path);
             }
         }
         auto result = object({{"entityId", entity_id},

@@ -56,6 +56,7 @@ public:
             std::string_view{"listing/settings/set"},
             std::string_view{"source/renameSymbol"},
             std::string_view{"source/setSymbolType"},
+            std::string_view{"function/prototype/set"},
             std::string_view{"source/setEnumValue"},
             std::string_view{"source/setComment"},
             std::string_view{"source/refreshEntity"},
@@ -74,6 +75,7 @@ public:
     [[nodiscard]] static bool is_source_change_method(std::string_view method) {
         static constexpr std::array source_change_methods{
             std::string_view{"source/renameSymbol"},  std::string_view{"source/setSymbolType"},
+            std::string_view{"function/prototype/set"},
             std::string_view{"source/setEnumValue"},  std::string_view{"source/setComment"},
             std::string_view{"source/refreshEntity"}, std::string_view{"type/create"},
             std::string_view{"type/update"},          std::string_view{"type/delete"},
