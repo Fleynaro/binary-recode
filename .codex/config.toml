@@ -1,0 +1,27 @@
+﻿# Codex workspace configuration for the ReCode backend repository.
+
+[mcp_servers.ghidra]
+command = "bridge-mcp-ghidra"
+enabled = false
+
+[mcp_servers.vscode]
+url = "http://localhost:3000/mcp"
+enabled = false
+
+[mcp_servers.wdio]
+command = "node"
+args = ["scripts/vscode_automation_mcp.mjs", "wdio"]
+enabled = false
+startup_timeout_sec = 30
+
+[mcp_servers.vscode_workbench]
+command = "node"
+args = ["scripts/vscode_automation_mcp.mjs", "workbench"]
+enabled = false
+startup_timeout_sec = 30
+
+[mcp_servers.grafana]
+command = "node"
+args = ["observability/grafana_mcp.mjs"]
+enabled = true
+startup_timeout_sec = 60
