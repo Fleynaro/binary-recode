@@ -14,6 +14,10 @@ This directory contains immutable, serializable vocabulary shared by the C++23 s
   function-signature parameters, and generated-file bindings. Complete event
   encoding is implemented by [`../events/type_events.cppm`](../events/type_events.cppm)
   and verified by [`../tests/data_type_tests.cppm`](../tests/data_type_tests.cppm).
+- [`function_signature.cppm`](function_signature.cppm) is the canonical return,
+  ordered-parameter, calling-convention, and ABI-storage model shared by analyzed
+  functions and signature type application. Function prototypes remain attached
+  to their function unless an explicit signature data type is created.
 - Debugger snapshots and transient stop/event values are represented by [`debugger.cppm`](debugger.cppm). They describe target semantics only and contain no DbgEng, Windows, GDB, LLDB, or remote-protocol types.
 - Replay timeline values are represented by [`replay.cppm`](replay.cppm); positions are opaque sequence/step pairs because recorded timelines may contain gaps.
 - Recorder requests/results are represented by [`trace_recording.cppm`](trace_recording.cppm); these values intentionally contain no TTD command-line or operating-system concepts.

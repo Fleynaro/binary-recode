@@ -803,6 +803,7 @@ private:
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument, "Cannot update an unknown function"));
         current->signature = command.signature;
+        current->no_return = command.signature.no_return;
         const auto draft =
             core::events::function_state_changed(config_.id, *current, request.correlation, "user", request.id.value());
         const auto committed = commit(std::span{&draft, 1}, request.expected_revision);

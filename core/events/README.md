@@ -4,7 +4,10 @@ The event modules define persistent state-change payload construction and the ap
 
 - [`event.cppm`](event.cppm) owns drafts, committed envelopes, batches, deterministic fields, and checksums.
 - [`project_events.cppm`](project_events.cppm), [`memory_events.cppm`](memory_events.cppm), [`code_events.cppm`](code_events.cppm), [`function_events.cppm`](function_events.cppm), [`symbol_events.cppm`](symbol_events.cppm), [`type_events.cppm`](type_events.cppm), and [`analysis_events.cppm`](analysis_events.cppm) create typed state-event drafts.
-- Function events encode `no_return` independently of a complete signature so caller decompilation can preserve termination flow.
+- Function events encode `no_return` independently of a complete signature and
+  preserve the complete editable `FunctionSignature` (calling convention,
+  compiler-spec identity, parameters, flags, comments, and split storage pieces)
+  so persisted prototypes replay without service-side reconstruction.
 - [`events.cppm`](events.cppm) is the aggregate import used by runtime persistence and projection code.
 
 Events contain enough value data to rebuild projections without invoking services. The binary physical framing is implemented in [`../../runtime/event_store`](../../runtime/event_store).

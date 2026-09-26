@@ -35,7 +35,10 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
    primitive aliases such as `int4`. The source inherits those dependencies
    without duplicate direct type includes. Source-map matching uses
    address-derived paths rather than mutable entity IDs, and call-site entries
-   retain the callee entity for F12 navigation.
+    retain the callee entity for F12 navigation.
+ - [`API.md`](API.md) documents ordinary-function prototype requests; shared
+   method and DTO types are declared in the frontend contracts package. Prototype
+   template search is bounded and performed server-side.
  - Project and binary paths are normalized to absolute generic paths at the RPC
   boundary. Closing a project removes backend-owned generated sources and clears
   markers, source artifacts, rename overlays, and listing indexes while retaining
@@ -53,6 +56,11 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - `type/update` accepts `relativePath` without `fileId` to reuse a matching
   generated header or create a custom one. Rebinding preserves type ownership and
   removes the prior header when the moved type was its last member.
+- `function/get` exposes the recovered canonical prototype when available, and
+  `function/prototype/set` replaces an ordinary function's `FunctionSignature`
+  through `AssignFunctionSignature`. The prototype remains function state rather
+  than creating a visible datatype; its generated declaration/header are
+  regenerated and reported as changed files.
 - The `recode_backend` executable is composed in the parent runtime CMake file.
 
 ## Validation

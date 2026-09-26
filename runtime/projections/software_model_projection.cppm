@@ -598,19 +598,62 @@ private:
                 core::FunctionSignature signature;
                 signature.return_type = core::DataTypeId{fields.at("signature.return_type")};
                 signature.calling_convention.name = fields.at("signature.calling_convention");
+                if (fields.contains("signature.compiler_spec_id"))
+                    signature.calling_convention.compiler_spec_id = fields.at("signature.compiler_spec_id");
                 signature.variadic = fields.at("signature.variadic") == "1";
                 signature.no_return = fields.at("signature.no_return") == "1";
+                signature.inline_hint = fields.contains("signature.inline") && fields.at("signature.inline") == "1";
+                signature.this_call = fields.contains("signature.this_call") && fields.at("signature.this_call") == "1";
                 signature.source = fields.at("signature.source");
+                const auto parse_storage = [&](const std::string& prefix) -> std::optional<core::StorageLocation> {
+                    const auto space = fields.find(prefix + "space");
+                    const auto offset = fields.find(prefix + "offset");
+                    const auto size = fields.find(prefix + "size");
+                    if (space == fields.end() || offset == fields.end() || size == fields.end())
+                        return std::nullopt;
+                    try {
+                        const auto parsed_offset = std::stoull(offset->second);
+                        const auto parsed_size = std::stoul(size->second);
+                        if (parsed_size > std::numeric_limits<std::uint32_t>::max())
+                            return std::nullopt;
+                        return core::StorageLocation{space->second, parsed_offset,
+                                                     static_cast<std::uint32_t>(parsed_size)};
+                    } catch (const std::exception&) {
+                        return std::nullopt;
+                    }
+                };
+                if (fields.contains("signature.return_storage_count")) {
+                    const auto count = std::stoull(fields.at("signature.return_storage_count"));
+                    for (std::uint64_t index = 0; index < count; ++index) {
+                        const auto storage = parse_storage("signature.return_storage." + std::to_string(index) + ".");
+                        if (!storage)
+                            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                     "Function return storage is invalid"));
+                        signature.return_storage.push_back(*storage);
+                    }
+                }
                 const auto parameter_count =
                     static_cast<std::size_t>(std::stoull(fields.at("signature.parameter_count")));
                 for (std::size_t index = 0; index < parameter_count; ++index) {
                     const auto prefix = "signature.parameter." + std::to_string(index) + ".";
-                    signature.parameters.push_back(
-                        core::FunctionParameter{fields.at(prefix + "name"),
-                                                core::DataTypeId{fields.at(prefix + "type")},
-                                                {},
-                                                static_cast<std::uint32_t>(std::stoul(fields.at(prefix + "ordinal"))),
-                                                false});
+                    core::FunctionParameter parameter{
+                        fields.at(prefix + "name"),
+                        core::DataTypeId{fields.at(prefix + "type")},
+                        {},
+                        static_cast<std::uint32_t>(std::stoul(fields.at(prefix + "ordinal"))),
+                        fields.contains(prefix + "indirect") && fields.at(prefix + "indirect") == "1",
+                        fields.contains(prefix + "comment") ? fields.at(prefix + "comment") : std::string{}};
+                    if (fields.contains(prefix + "storage_count")) {
+                        const auto count = std::stoull(fields.at(prefix + "storage_count"));
+                        for (std::uint64_t piece = 0; piece < count; ++piece) {
+                            const auto storage = parse_storage(prefix + "storage." + std::to_string(piece) + ".");
+                            if (!storage)
+                                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                         "Function parameter storage is invalid"));
+                            parameter.storage.push_back(*storage);
+                        }
+                    }
+                    signature.parameters.push_back(std::move(parameter));
                 }
                 function.signature = std::move(signature);
             }

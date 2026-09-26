@@ -690,8 +690,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     }
     EXPECT_TRUE(resolved_type_symbol);
 
-    const auto function_file =
-        std::ranges::find_if(files, [](const auto& file) { return file.at("kind").string() == "function-source"; });
+    const auto function_id = function_id_at_entry("0x140001A00");
+    const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
+        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+    });
     ASSERT_NE(function_file, files.end());
     const auto function_map =
         service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
@@ -704,6 +706,52 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
                                         {"character", function_entry.at("range").at("startCharacter")}}));
     ASSERT_FALSE(resolved_function.is_null());
     EXPECT_EQ(resolved_function.at("entityType").string(), "function");
+    EXPECT_EQ(resolved_function.at("editTarget").string(), "prototype");
+
+    const auto function_header = std::ranges::find_if(files, [&](const auto& file) {
+        return file.at("kind").string() == "function-header" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_header, files.end());
+    for (const auto* document : {&*function_file, &*function_header}) {
+        const auto source_map =
+            service().handle("source/map", object({{"documentPath", document->at("absolutePath")}}));
+        const auto parameter = std::ranges::find_if(source_map.at("entries").array(), [](const auto& entry) {
+            return entry.at("entityType").string() == "parameter";
+        });
+        ASSERT_NE(parameter, source_map.at("entries").array().end()) << document->at("relativePath").string();
+        const auto parameter_name = service().handle(
+            "source/resolveSymbol", object({{"documentPath", document->at("absolutePath")},
+                                            {"line", parameter->at("range").at("startLine")},
+                                            {"character", parameter->at("range").at("startCharacter")}}));
+        ASSERT_FALSE(parameter_name.is_null()) << document->at("relativePath").string();
+        EXPECT_EQ(parameter_name.at("entityType").string(), "parameter");
+
+        const auto parameter_type = std::ranges::find_if(source_map.at("entries").array(), [&](const auto& entry) {
+            return entry.at("entityType").string() == "type" && entry.find("fieldId") != nullptr &&
+                   entry.at("ownerTypeId").string() == function_id;
+        });
+        ASSERT_NE(parameter_type, source_map.at("entries").array().end()) << document->at("relativePath").string();
+        const auto resolved_parameter_type = service().handle(
+            "source/resolveSymbol", object({{"documentPath", document->at("absolutePath")},
+                                            {"line", parameter_type->at("range").at("startLine")},
+                                            {"character", parameter_type->at("range").at("startCharacter")}}));
+        ASSERT_FALSE(resolved_parameter_type.is_null()) << document->at("relativePath").string();
+        EXPECT_EQ(resolved_parameter_type.at("entityType").string(), "type");
+        EXPECT_EQ(resolved_parameter_type.at("editTarget").string(), "type");
+
+        const auto return_type = std::ranges::find_if(source_map.at("entries").array(), [&](const auto& entry) {
+            return entry.at("entityType").string() == "type" && entry.find("fieldId") == nullptr &&
+                   entry.at("ownerTypeId").string() == function_id;
+        });
+        ASSERT_NE(return_type, source_map.at("entries").array().end()) << document->at("relativePath").string();
+        const auto resolved_return_type = service().handle(
+            "source/resolveSymbol", object({{"documentPath", document->at("absolutePath")},
+                                            {"line", return_type->at("range").at("startLine")},
+                                            {"character", return_type->at("range").at("startCharacter")}}));
+        ASSERT_FALSE(resolved_return_type.is_null()) << document->at("relativePath").string();
+        EXPECT_EQ(resolved_return_type.at("entityType").string(), "type");
+        EXPECT_EQ(resolved_return_type.at("editTarget").string(), "type");
+    }
     expect_rpc_error(
         [&] {
             return service().handle(
@@ -718,6 +766,43 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
                                                                     {"character", std::int64_t{0}}}));
         },
         -32602, "non-negative");
+}
+
+/// Verifies prototype search finds signature types and functions while bounding the returned page.
+TEST_F(BackendServiceIntegrationTest, FunctionPrototypeSearchIsBackendFilteredAndBounded) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto created = service().handle(
+        "type/create",
+        object({{"type", signature_descriptor("type.rpc.search", "RpcSearchCallback", "type-file.rpc.search")},
+                {"relativePath", "types/rpc-search.h"}}));
+    ASSERT_EQ(created.at("entityId").string(), "type.rpc.search");
+
+    const auto initial_options =
+        service().handle("function/prototype/search", object({{"query", ""}, {"limit", std::int64_t{2}}}));
+    ASSERT_EQ(initial_options.at("results").array().size(), 2U);
+    EXPECT_TRUE(initial_options.at("hasMore").boolean());
+
+    const auto type_matches =
+        service().handle("function/prototype/search", object({{"query", "rpcsearch"}, {"limit", std::int64_t{25}}}));
+    ASSERT_EQ(type_matches.at("results").array().size(), 1U);
+    EXPECT_EQ(type_matches.at("results").array().front().at("kind").string(), "type");
+    EXPECT_EQ(type_matches.at("results").array().front().at("id").string(), "type.rpc.search");
+
+    const auto function_matches =
+        service().handle("function/prototype/search", object({{"query", "fun_"}, {"limit", std::int64_t{1}}}));
+    ASSERT_EQ(function_matches.at("results").array().size(), 1U);
+    EXPECT_EQ(function_matches.at("results").array().front().at("kind").string(), "function");
+    EXPECT_TRUE(function_matches.at("hasMore").boolean());
+
+    const auto short_query = service().handle("function/prototype/search", object({{"query", "r"}}));
+    EXPECT_TRUE(short_query.at("results").array().empty());
+    EXPECT_FALSE(short_query.at("hasMore").boolean());
+    expect_rpc_error(
+        [&] {
+            return service().handle("function/prototype/search",
+                                    object({{"query", "function"}, {"limit", std::int64_t{0}}}));
+        },
+        -32602, "positive integer");
 }
 
 /// Verifies that a direct CALL instruction maps to its rendered call expression, not the caller declaration.
@@ -1389,6 +1474,64 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
                                                                        {"newTypeId", "type.int4"}})));
     static_cast<void>(service().handle("source/renameSymbol",
                                        object({{"symbolId", function_id + ".parameter.0"}, {"newName", "param_1"}})));
+}
+
+/// Verifies a complete edited prototype regenerates the function header and restores shared fixture state.
+TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndRestored) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto snapshot = service().handle("workspace/load", object({}));
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
+        return candidate.at("entry").string() == "0x140001A00";
+    });
+    ASSERT_NE(function, snapshot.at("functions").array().end());
+    const auto function_id = function->at("id").string();
+    const auto original = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_NE(original.find("prototype"), nullptr);
+
+    const JsonValue::Array parameters{
+        object({{"id", "first"}, {"name", "input"}, {"typeId", "type.uint32"}, {"ordinal", std::int64_t{0}}}),
+        object({{"id", "second"}, {"name", "context"}, {"typeId", "type.uint32"}, {"ordinal", std::int64_t{1}}}),
+        object({{"id", "third"}, {"name", "param_3"}, {"typeId", "type.uint32"}, {"ordinal", std::int64_t{2}}}),
+    };
+    const auto prototype = object({
+        {"returnTypeId", "type.uint32"},
+        {"returnTypeName", "uint32_t"},
+        {"callingConvention", "cdecl"},
+        {"compilerSpecId", "windows"},
+        {"varargs", false},
+        {"noReturn", false},
+        {"inline", true},
+        {"thisCall", false},
+        {"parameters", JsonValue{parameters}},
+    });
+    const auto updated =
+        service().handle("function/prototype/set", object({{"functionId", function_id}, {"prototype", prototype}}));
+    EXPECT_EQ(updated.at("entityId").string(), function_id);
+    EXPECT_TRUE(std::ranges::any_of(updated.at("changedFiles").array(),
+                                    [](const auto& path) { return path.string().ends_with(".h"); }));
+
+    const auto current = service().handle("function/get", object({{"functionId", function_id}}));
+    EXPECT_EQ(current.at("callingConvention").string(), "cdecl");
+    EXPECT_EQ(current.at("parameterCount").integer(), 3);
+    EXPECT_EQ(current.at("prototype").at("compilerSpecId").string(), "windows");
+    EXPECT_TRUE(current.at("prototype").at("inline").boolean());
+    ASSERT_EQ(current.at("prototype").at("parameters").array().size(), 3U);
+    EXPECT_EQ(current.at("prototype").at("parameters").array()[2].at("name").string(), "param_3");
+
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-header" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(header, source_tree.at("files").array().end());
+    std::ifstream generated_header(header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(generated_header);
+    const std::string generated((std::istreambuf_iterator<char>(generated_header)), std::istreambuf_iterator<char>());
+    generated_header.close();
+    EXPECT_NE(generated.find("uint32_t param_3"), std::string::npos) << generated;
+
+    const auto restored = service().handle(
+        "function/prototype/set", object({{"functionId", function_id}, {"prototype", original.at("prototype")}}));
+    EXPECT_EQ(restored.at("entityId").string(), function_id);
 }
 
 /// Verifies custom structure-pointer headers are imported by the function header, not duplicated in its source.
