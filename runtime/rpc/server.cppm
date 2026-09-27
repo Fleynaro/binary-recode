@@ -155,9 +155,101 @@ public:
         try {
             const auto result = handler_(method->string(), actual_params);
             span.result("ok");
-            telemetry::log(telemetry::Severity::debug, "rpc", "JSON-RPC request completed",
-                           std::array{telemetry::Field{"rpc.method", method_name},
-                                      telemetry::Field{"recode.result", std::string{"ok"}}});
+            std::vector<telemetry::Field> completion_fields{
+                telemetry::Field{"rpc.method", method_name},
+                telemetry::Field{"recode.result", std::string{"ok"}},
+            };
+            const bool write_method = is_write_method(method_name);
+            if (write_method) {
+                // Promote only writes to INFO and keep their outcome fields bounded and payload-free.
+                span.attribute("recode.operation.kind", "write");
+                const auto add_string_summary = [&](std::string_view json_key, std::string_view span_key,
+                                                    std::string_view log_key) {
+                    if (const auto* value = result.find(json_key); value != nullptr && value->is_string()) {
+                        span.attribute(span_key, std::string_view{value->string()});
+                        completion_fields.emplace_back(telemetry::Field{std::string{log_key}, value->string()});
+                    }
+                };
+                add_string_summary("entityId", "recode.mutation.entity_id", "recode.mutation.entity_id");
+
+                if (method_name == "source/renameSymbol") {
+                    if (const auto* symbol = actual_params.find("symbolId"); symbol != nullptr && symbol->is_string()) {
+                        span.attribute("recode.symbol.id", std::string_view{symbol->string()});
+                        completion_fields.emplace_back(telemetry::Field{"recode.symbol.id", symbol->string()});
+                    }
+                    if (const auto* new_name = actual_params.find("newName");
+                        new_name != nullptr && new_name->is_string()) {
+                        span.attribute("recode.symbol.new_name", std::string_view{new_name->string()});
+                        completion_fields.emplace_back(telemetry::Field{"recode.symbol.new_name", new_name->string()});
+                    }
+                }
+
+                if (method_name == "type/create" || method_name == "type/update") {
+                    const auto* type = actual_params.find("type");
+                    if (type == nullptr)
+                        type = &actual_params;
+                    if (type->is_object()) {
+                        if (const auto* name = type->find("name"); name != nullptr && name->is_string()) {
+                            span.attribute("recode.type.name", std::string_view{name->string()});
+                            completion_fields.emplace_back(telemetry::Field{"recode.type.name", name->string()});
+                        }
+                        if (const auto* kind = type->find("kind"); kind != nullptr && kind->is_string()) {
+                            span.attribute("recode.type.kind", std::string_view{kind->string()});
+                            completion_fields.emplace_back(telemetry::Field{"recode.type.kind", kind->string()});
+                        }
+                    }
+                }
+
+                for (const auto& [json_key, span_key, log_key] : std::array<std::array<std::string_view, 3>, 3>{{
+                         {"changedFiles", "recode.mutation.changed_file_count", "recode.mutation.changed_file_count"},
+                         {"invalidatedFiles", "recode.mutation.invalidated_file_count",
+                          "recode.mutation.invalidated_file_count"},
+                         {"removedFiles", "recode.mutation.removed_file_count", "recode.mutation.removed_file_count"},
+                     }}) {
+                    if (const auto* paths = result.find(json_key); paths != nullptr && paths->is_array()) {
+                        const auto count = static_cast<std::int64_t>(paths->array().size());
+                        span.attribute(span_key, count);
+                        completion_fields.emplace_back(telemetry::Field{std::string{log_key}, count});
+                    }
+                }
+
+                if (const auto* changed_paths = result.find("changedFiles");
+                    changed_paths != nullptr && changed_paths->is_array()) {
+                    constexpr std::size_t path_summary_limit = 4096U;
+                    std::string path_summary;
+                    bool path_summary_truncated = false;
+                    for (const auto& path : changed_paths->array()) {
+                        if (!path.is_string())
+                            continue;
+                        const auto separator_size = path_summary.empty() ? 0U : 1U;
+                        if (path_summary.size() + separator_size + path.string().size() > path_summary_limit) {
+                            path_summary_truncated = true;
+                            break;
+                        }
+                        if (separator_size != 0U)
+                            path_summary.push_back(',');
+                        path_summary.append(path.string());
+                    }
+                    if (!path_summary.empty()) {
+                        span.attribute("recode.mutation.changed_paths", std::string_view{path_summary});
+                        completion_fields.emplace_back(telemetry::Field{"recode.mutation.changed_paths", path_summary});
+                    }
+                    span.attribute("recode.mutation.changed_paths_truncated", path_summary_truncated);
+                    completion_fields.emplace_back(
+                        telemetry::Field{"recode.mutation.changed_paths_truncated", path_summary_truncated});
+                }
+
+                for (const auto key : {std::string_view{"sourceVersion"}, std::string_view{"revision"}}) {
+                    if (const auto* revision = result.find(key); revision != nullptr && revision->is_number()) {
+                        span.attribute("recode.mutation.revision", revision->integer());
+                        completion_fields.emplace_back(
+                            telemetry::Field{"recode.mutation.revision", revision->integer()});
+                        break;
+                    }
+                }
+            }
+            telemetry::log(write_method ? telemetry::Severity::info : telemetry::Severity::debug, "rpc",
+                           write_method ? "JSON-RPC write completed" : "JSON-RPC request completed", completion_fields);
             const auto metadata = response_metadata();
             publish_write_completed(method->string(), result, metadata);
             if (id == nullptr)

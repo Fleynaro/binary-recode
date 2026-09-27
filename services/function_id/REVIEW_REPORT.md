@@ -133,3 +133,67 @@ No findings.
 - [x] Performance fixes were applied and validated; semantic compatibility findings FID-HIGH-001 and FID-HIGH-002 remain separate follow-up work.
 - [x] The authorized integration follow-up now uses `IFunctionIdDatabase::query`, guards malformed hash input, and aliases `fid::OperandObject` to `core::OperandObject`.
 - [ ] Highest-priority remaining semantic Function ID findings are FID-HIGH-001 and FID-HIGH-002; performance follow-up remains if the 5-10 second target becomes mandatory on this Debug toolchain.
+
+## Review Addendum: OTel and Logging Transparency (2026-09-27)
+
+### Function Identification Telemetry Change Self-Review
+
+Date: 2026-09-27
+Reviewer: Codex (self-review)
+Reviewed diff: task worktree changes against the current base revision
+
+#### Scope and assumptions
+
+- [x] Scope confirmed: inspect the two function-address attribute changes in the scheduling and worker spans.
+- Reviewed [function_id_service.cppm](function_id_service.cppm).
+- Assumption: the change standardizes function entry address attributes for telemetry only; identification input and output are untouched.
+- Not inspected: unrelated function identification algorithms or persistence code.
+
+#### Source and test inspection
+
+- [x] Source diff inspected.
+- [x] Focused feature build/test and final complete test suite inspected.
+- [x] Validation status recorded below.
+
+#### Findings
+
+##### Critical
+
+- [x] No findings.
+
+##### High
+
+- [x] No findings.
+
+##### Medium
+
+- [x] No findings.
+
+##### Low
+
+- [x] No confirmed findings.
+
+#### Verified strengths
+
+- Scheduling and worker spans now use the same numeric address attribute convention as decompiler spans.
+- No function-identification behavior or data flow changed.
+- [x] Reviewed area and validated behavior with no findings.
+
+#### Validation
+
+- [x] `build.bat function_id`: passed 1/1 test in 16.26 seconds.
+- [x] `build.bat all`: final complete run passed all 56/56 tests; CTest total 273.95 seconds.
+- [x] `format.bat function_id`: passed for 23 files.
+- [x] `tidy.bat function_id --check`: exited 0 but skipped all 23 MSVC module consumers; no static-analysis coverage was obtained.
+
+#### Unverified risks and limitations
+
+- [ ] Function entry offsets are converted to signed `int64_t` in [function_id_service.cppm](function_id_service.cppm). Values above `INT64_MAX` were not exercised and may appear negative. This is an unverified telemetry representation edge case; tested fixtures use low addresses.
+
+#### Unresolved questions
+
+- None for tested fixtures.
+
+#### Residual risks and follow-up decision
+
+- [x] Final follow-up decision: no critical, high, or medium remediation is required by this review. If high-bit addresses need first-class querying, use canonical hexadecimal string attributes consistently across function telemetry.

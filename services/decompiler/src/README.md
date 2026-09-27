@@ -31,6 +31,13 @@ The x86 long-double and forced integer-format coverage is implemented in
 
 Provider `TypeKind::unknown` descriptions materialize as native `TYPE_UNKNOWN` base types, preserving width-only names such as `undefined8` instead of treating them as signed integers. The editable-prototype regression is in [`../tests/metadata_provider_tests.cppm`](../tests/metadata_provider_tests.cppm).
 
+When `decompiler=TRACE` is enabled, successful p-code rule rewrites are stored as
+ordered JSONL events in bounded per-ActionPool log bundles instead of one log
+record per rewrite. Each event preserves the action/rule names, before/after
+opcode, p-code address, change count, and apply count; partial bundles identify
+their sequence and whether the pass stopped early. The ordinary INFO default
+does not emit these rule details.
+
 Set `FunctionDescription::capture_provenance` to request the additional
 viewer-oriented artifacts. `DecompilationResult` then exposes the native Clang XML markup, stable
 [`ClangMarkupNodeProvenance`](decompiler.cppm) IDs, value-owned

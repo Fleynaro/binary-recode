@@ -46,6 +46,11 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   it never adds this metadata to persisted project events. Every response
   includes a `recode` extension with `trace_id` and `operation_id`, including
   JSON-RPC failures, without wrapping the typed method result.
+- The direct `rpc-agent.bat` caller sends an operation ID but no synthetic
+  `traceparent`, because it does not export a corresponding client span. The
+  real backend therefore creates a visible root `rpc.server` span. Instrumented
+  callers, including the real VS Code extension host, pass their actual W3C
+  parent context for cross-service trace continuity.
 - Successful write requests publish `rpc/writeCompleted` to the frontend stdio
   connection regardless of whether stdio or HTTP initiated the write. The
   extension uses this event to refresh visible UI state and show the same native
@@ -108,6 +113,11 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   channel, and HTTP remains available to local agents for the process lifetime.
   On orderly process shutdown the listener removes its own discovery record
   before telemetry exporters shut down.
+- Serialized real-backend dispatch emits a short `rpc.backend.lock_wait` span with the RPC method and mutex wait duration, so time spent waiting for another operation is distinct from handler work.
+- Successful real-backend writes emit one INFO completion summary with bounded
+  mutation identifiers, changed/invalidated/removed file counts, revision, and
+  returned changed paths up to 4 KiB. Read completion summaries remain DEBUG;
+  request and response payloads are not logged.
 
 ## Validation
 

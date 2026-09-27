@@ -366,7 +366,7 @@ public:
     decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context,
               core::contracts::WorkPriority priority, bool wait_for_capacity) {
         const auto function_id = request.function.key.entity.value();
-        const auto function_address = std::to_string(request.function.key.entry.offset);
+        const auto function_address = static_cast<std::int64_t>(request.function.key.entry.offset);
         telemetry::Span span{"decompiler.queue", context.operation_id, telemetry::SpanKind::internal, "decompiler"};
         span.attribute("recode.function.id", function_id);
         span.attribute("recode.function.address", function_address);
@@ -392,9 +392,6 @@ public:
             throw std::runtime_error(submitted.error().message);
         }
         span.result("queued");
-        telemetry::log(telemetry::Severity::debug, "decompiler", "Decompilation queued",
-                       std::array{telemetry::Field{"recode.function.id", function_id},
-                                  telemetry::Field{"recode.function.address", function_address}});
         return std::move(*submitted);
     }
 
@@ -402,7 +399,7 @@ public:
     [[nodiscard]] core::Result<core::Decompilation>
     decompile_now(const core::contracts::DecompileRequest& request) override {
         const auto function_id = request.function.key.entity.value();
-        const auto function_address = std::to_string(request.function.key.entry.offset);
+        const auto function_address = static_cast<std::int64_t>(request.function.key.entry.offset);
         telemetry::Span span{"decompiler.request", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "decompiler"};
         span.attribute("recode.function.id", function_id);
@@ -414,6 +411,42 @@ public:
                                       telemetry::Field{"recode.function.address", function_address},
                                       telemetry::Field{"recode.error.code", std::string{error_code}}});
         };
+        // A returned listing fallback is a degraded domain result, distinct from a failed RPC request.
+        const auto fallback_after_native_failure = [&](std::string diagnostic, std::string_view failure_stage) {
+            auto result = fallback(request, std::move(diagnostic));
+            const bool fallback_returned = static_cast<bool>(result);
+            span.event("native_decompiler_failed");
+            span.attribute("recode.decompiler.failure_stage", failure_stage);
+            span.attribute("recode.decompiler.fallback", fallback_returned);
+            if (fallback_returned) {
+                span.attribute("recode.decompiler.output_status", "failed");
+                span.result("fallback");
+            } else {
+                span.fail("Native decompilation and listing fallback both failed");
+            }
+            const bool unexpected_native_failure = failure_stage == "exception" || failure_stage == "unknown";
+            const auto severity = fallback_returned && !unexpected_native_failure ? telemetry::Severity::warning
+                                                                                  : telemetry::Severity::error;
+            const std::string_view message =
+                fallback_returned ? (unexpected_native_failure
+                                         ? "Unexpected native failure; listing fallback returned with failed status"
+                                         : "Native decompilation failed; listing fallback returned with failed status")
+                                  : "Native decompilation and listing fallback both failed";
+            telemetry::log(
+                severity, "decompiler", message,
+                std::array{telemetry::Field{"recode.function.id", function_id},
+                           telemetry::Field{"recode.function.address", function_address},
+                           telemetry::Field{"recode.decompiler.failure_stage", std::string{failure_stage}},
+                           telemetry::Field{"recode.decompiler.output_status",
+                                            fallback_returned ? std::string{"failed"} : std::string{"unavailable"}},
+                           telemetry::Field{"recode.result",
+                                            fallback_returned ? std::string{"fallback"} : std::string{"error"}},
+                           telemetry::Field{"recode.error.code",
+                                            fallback_returned ? std::string{"native_decompilation_failed_with_fallback"}
+                                                              : std::string{"native_and_listing_fallback_failed"}}});
+            return result;
+        };
+
         try {
             const auto provider_memory = request.providers.memory ? request.providers.memory : memory_;
             if (!provider_memory) {
@@ -552,36 +585,17 @@ public:
                                             static_cast<std::int64_t>(decompilation.c_source.size())}});
             return decompilation;
         } catch (const ghidra::DecoderError& error) {
-            span.fail("Native decompiler decoder failed; bounded fallback was used");
-            telemetry::log(telemetry::Severity::warning, "decompiler",
-                           "Native decode failed; listing fallback was used",
-                           std::array{telemetry::Field{"recode.function.id", function_id},
-                                      telemetry::Field{"recode.function.address", function_address},
-                                      telemetry::Field{"recode.decompiler.failure_stage", std::string{"decoder"}}});
-            return fallback(request, std::string("Native decompiler decoder failure: ") + error.explain);
+            return fallback_after_native_failure(std::string("Native decompiler decoder failure: ") + error.explain,
+                                                 "decoder");
         } catch (const ghidra::LowlevelError& error) {
-            span.fail("Native decompiler failed; bounded fallback was used");
-            telemetry::log(
-                telemetry::Severity::warning, "decompiler", "Native analysis failed; listing fallback was used",
-                std::array{telemetry::Field{"recode.function.id", function_id},
-                           telemetry::Field{"recode.function.address", function_address},
-                           telemetry::Field{"recode.decompiler.failure_stage", std::string{"native_analysis"}}});
-            return fallback(request, std::string("Native decompiler failure: ") + error.explain);
+            return fallback_after_native_failure(std::string("Native decompiler failure: ") + error.explain,
+                                                 "native_analysis");
         } catch (const std::exception& error) {
-            span.fail("Native decompiler range recovery was used");
-            telemetry::log(telemetry::Severity::warning, "decompiler",
-                           "Native pipeline failed; listing fallback was used",
-                           std::array{telemetry::Field{"recode.function.id", function_id},
-                                      telemetry::Field{"recode.function.address", function_address},
-                                      telemetry::Field{"recode.decompiler.failure_stage", std::string{"exception"}}});
-            return fallback(request, std::string("Native decompiler range recovery used: ") + error.what());
+            return fallback_after_native_failure(std::string("Native decompiler range recovery used: ") + error.what(),
+                                                 "exception");
         } catch (...) {
-            span.fail("Native decompiler range recovery was used after an unknown failure");
-            telemetry::log(telemetry::Severity::error, "decompiler", "Native pipeline raised an unknown exception",
-                           std::array{telemetry::Field{"recode.function.id", function_id},
-                                      telemetry::Field{"recode.function.address", function_address},
-                                      telemetry::Field{"recode.decompiler.failure_stage", std::string{"unknown"}}});
-            return fallback(request, "Native decompiler range recovery used after an unknown native exception");
+            return fallback_after_native_failure(
+                "Native decompiler range recovery used after an unknown native exception", "unknown");
         }
     }
 

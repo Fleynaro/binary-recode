@@ -487,3 +487,75 @@
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
+
+## Review Addendum: OTel and Logging Transparency (2026-09-27)
+
+### Decompiler Telemetry Change Self-Review
+
+Date: 2026-09-27
+Reviewer: Codex (self-review)
+Reviewed diff: task worktree changes against the current base revision
+
+#### Scope and assumptions
+
+- [x] Scope confirmed: inspect decompiler outcome/fallback reporting, function identity attributes, internal TRACE snapshots, and rewrite-event batching.
+- Reviewed [decompiler_service.cppm](decompiler_service.cppm), [decompiler_impl.cppm](src/decompiler_impl.cppm), [interface_runtime.cppm](src/interface_runtime.cppm), and [README.md](src/README.md).
+- The extended diagnostic contract was checked against [decompiler-trace-internals.md](../../tasks/2026-09-24_16-27-00_decompiler-trace-internals.md).
+- Assumption: verbose IR/source snapshots are intentionally enabled only by explicit `decompiler=TRACE`; ordinary INFO volume must stay bounded.
+
+#### Source and test inspection
+
+- [x] Source diff inspected for all scoped decompiler files.
+- [x] Existing decompiler suite inspected through its focused build and the final complete test run; no test sources changed in this module.
+- [x] Rewrite bundles checked for ordered per-event fields, size bounds, sequence indices, and partial-pass markers.
+- [x] Validation status recorded below.
+
+#### Findings
+
+##### Critical
+
+- [x] No findings.
+
+##### High
+
+- [x] No findings.
+
+##### Medium
+
+- [x] No findings.
+
+##### Low
+
+- [x] No confirmed findings.
+
+#### Verified strengths
+
+- Fallback spans and logs distinguish decoder, native-analysis, exception, and unknown failure stages; a returned listing fallback is marked as degraded rather than native success.
+- Redundant per-function “Decompilation queued” DEBUG records were removed while queue span identity and result remain.
+- `decompiler/get` now emits a child span and bounded DEBUG log for cache hit versus source generation, without copying the returned source.
+- Successful p-code rewrite records retain action/rule, before/after opcode, address, change count, and apply count as ordered JSONL entries in bounded bundles.
+- Partial rule passes are marked and flushed; optional telemetry capture failures do not abort native IR processing.
+- Stage snapshots remain opt-in, capped, and tagged with byte count/truncation metadata.
+- [x] Reviewed areas and validated behavior with no findings.
+
+#### Validation
+
+- [x] `build.bat decompiler`: passed 7/7 tests in 32.60 seconds.
+- [x] `build.bat all`: final complete run passed all 56/56 tests; CTest total 273.95 seconds.
+- [x] `format.bat decompiler`: passed for 128 files in 14.29 seconds.
+- [x] `tidy.bat decompiler --check`: exited 0 but skipped all 128 MSVC module consumers; no static-analysis coverage was obtained.
+- [x] Live real-ready cache-hit check: operation `op_22d86beb55bc429bb4e88e156a54bcbc`, trace `6569455e5c987676bac6a8586019afee`, showed `cache_hit=true` on `decompiler.artifact.get`; Loki later returned one correlated DEBUG summary with the same operation and trace IDs.
+- [x] Live real-ready operations used `RECODE_LOG_LEVELS=decompiler=TRACE`. A post-fix type-create operation `op_78106fdd48af4eb48ea1725b090ed767` produced trace `4ae89a31463ca33cfe35d80a6be2dc13`: 721 spans, 56 distinct functions, one root `rpc.server`, no missing operation IDs, and no unresolved parents. Loki returned 1,506 records for the operation, with zero redundant queue records and two correlated native-analysis fallback warnings.
+
+#### Unverified risks and limitations
+
+- [ ] Function address attributes convert unsigned 64-bit offsets to signed `int64_t` in [decompiler_impl.cppm](src/decompiler_impl.cppm), [interface_runtime.cppm](src/interface_runtime.cppm), and [decompiler_service.cppm](decompiler_service.cppm). High-bit offsets were not present in the real-ready fixture and may be displayed as negative. This remains an unverified edge case.
+- Explicit TRACE mode is intentionally verbose. The representative 56-function run still produced 1,506 records; the reduction removes redundant records and bundles rule details without lowering their content.
+
+#### Unresolved questions
+
+- None for the tested Windows user-space fixture.
+
+#### Residual risks and follow-up decision
+
+- [x] Final follow-up decision: no critical, high, or medium remediation is required by this review. If high-bit address offsets need first-class querying, preserve them as canonical hexadecimal strings or define a typed unsigned-address export contract.

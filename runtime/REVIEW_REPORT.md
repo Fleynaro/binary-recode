@@ -275,3 +275,76 @@
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
+
+## Review Addendum: OTel and Logging Transparency (2026-09-27)
+
+### Runtime Telemetry Change Self-Review
+
+Date: 2026-09-27
+Reviewer: Codex (self-review)
+Reviewed diff: task worktree changes against the current base revision
+
+#### Scope and assumptions
+
+- [x] Scope confirmed: inspect telemetry context ownership, RPC summaries, batch outcomes, and the nested-context regression test.
+- Reviewed [telemetry.cppm](telemetry.cppm), [project_session.cppm](project/project_session.cppm), [server.cppm](rpc/server.cppm), [backend_service.cppm](rpc/backend_service.cppm), [rpc-agent.ps1](rpc/rpc-agent.ps1), and [runtime_tests.cppm](tests/runtime_tests.cppm).
+- Assumption: this change is limited to telemetry transport, structured logs, and diagnostic reporting; domain RPC results remain unchanged.
+- Not inspected: unrelated runtime source and frontend implementation.
+
+#### Source and test inspection
+
+- [x] Source diff inspected for the scoped files.
+- [x] Regression test inspected: [runtime_tests.cppm](tests/runtime_tests.cppm), `NestedSpanAndContextScopesRestoreTheirParentContext`.
+- [x] Mutation summaries checked for bounded fields and absence of request/response bodies.
+- [x] Validation status recorded below.
+
+#### Findings
+
+##### Critical
+
+- [x] No findings.
+
+##### High
+
+- [x] No findings.
+
+##### Medium
+
+- [x] No findings.
+
+##### Low
+
+- [x] No confirmed findings.
+
+#### Verified strengths
+
+- The telemetry state is installed before default span attributes are applied, so operation and component attributes are retained.
+- String literals remain string attributes and failure results are explicitly typed.
+- Captured context tokens are detached once by their owning SDK token, preventing nested teardown from removing an equal parent frame.
+- Successful write RPCs receive one bounded INFO summary; read summaries remain DEBUG.
+- `rpc.backend.lock_wait` records mutex contention before serialized handler work, with method and wait duration.
+- Cache-only decompiler/get requests have an explicit cache outcome span and one focused DEBUG log.
+- Rename TRACE output captures the final generated function source only when decompiler TRACE is enabled and caps it at 64 KiB.
+- A regression test exercises nested child, captured-context, and sibling trace IDs.
+- [x] Reviewed areas and validated behavior with no findings.
+
+#### Validation
+
+- [x] `build.bat runtime`: passed; final focused run 1/1 CTest target, 10.69 seconds.
+- [x] `build.bat rpc`: passed on retry; RPC CTest passed, total command 284.09 seconds.
+- [x] `build.bat all`: final complete run passed all 56/56 tests; CTest total 273.95 seconds.
+- [x] `git diff --check`: passed; Git emitted only expected LF-to-CRLF working-copy notices for Markdown/PowerShell files.
+- [x] Live JSON-RPC check: `decompiler/get` operation `op_9c1c54072732415b9fd4b7c9df308680`, trace `0b9ecb4c5ab9e124a5fb49f1fd05059d`, showed a 7,702 ms `rpc.backend.lock_wait`, a 0.233 ms artifact lookup, and a correlated DEBUG cache-hit log.
+
+#### Unverified risks and limitations
+
+- [ ] The numeric address attributes cast 64-bit offsets to signed `int64_t` in [backend_service.cppm](rpc/backend_service.cppm), [project_session.cppm](project/project_session.cppm), and decompiler callers. Fixtures use ordinary low user-space addresses; offsets above `INT64_MAX` were not exercised and may appear negative in telemetry. This is an unverified representational edge case, not a confirmed defect in the tested workloads.
+- Read completion logs remain DEBUG by design; an INFO-only Loki query for a read may therefore return no matching log even though its trace exists.
+
+#### Unresolved questions
+
+- None for the scoped runtime changes.
+
+#### Residual risks and follow-up decision
+
+- [x] Final follow-up decision: no critical, high, or medium remediation is required by this review. If high-bit address offsets need first-class querying, preserve them as canonical hexadecimal strings or introduce an explicit unsigned-address serialization contract.

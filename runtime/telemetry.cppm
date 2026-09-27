@@ -123,6 +123,9 @@ public:
     /// Sets a string span attribute.
     void attribute(std::string_view key, std::string_view value) noexcept;
 
+    /// Keeps string literals on the string overload and maps null pointers to empty strings.
+    void attribute(std::string_view key, const char* value) noexcept;
+
     /// Sets a boolean span attribute.
     void attribute(std::string_view key, bool value) noexcept;
 
@@ -282,8 +285,8 @@ struct SpanState {
         scope.reset();
         if (span)
             span->End();
-        if (parent_token)
-            static_cast<void>(otel::context::RuntimeContext::Detach(*parent_token));
+        // OpenTelemetry Token detaches itself on destruction; an explicit Detach here can pop an equal parent frame.
+        parent_token.reset();
         if (operation_id_changed)
             active_operation_id() = std::move(previous_operation_id);
     }
@@ -296,8 +299,8 @@ struct ContextState {
 
     /// Restores the prior operation identity after the OTel context token is detached.
     ~ContextState() {
-        if (token)
-            static_cast<void>(otel::context::RuntimeContext::Detach(*token));
+        // OpenTelemetry Token detaches itself on destruction; do not detach the same stack frame twice.
+        token.reset();
         active_operation_id() = std::move(previous_operation_id);
     }
 };
@@ -467,11 +470,11 @@ Span::Span(std::string name, core::OperationId operation_id, SpanKind kind, std:
     if (!span_state->span)
         return;
     span_state->scope = std::make_unique<otel::trace::Scope>(span_state->span);
+    state_ = std::move(span_state);
     if (!effective_id.empty())
         attribute("recode.operation_id", effective_id.value());
     if (!component.empty())
         attribute("recode.component", component);
-    state_ = std::move(span_state);
 }
 
 Span::~Span() {
@@ -489,6 +492,10 @@ void Span::attribute(std::string_view key, std::string_view value) noexcept {
         return;
     auto& span = *static_cast<SpanState*>(state_.get())->span;
     span.SetAttribute(otel_view(key), otel::common::AttributeValue{otel_view(value)});
+}
+
+void Span::attribute(std::string_view key, const char* value) noexcept {
+    attribute(key, std::string_view{value == nullptr ? "" : value});
 }
 
 void Span::attribute(std::string_view key, bool value) noexcept {
@@ -522,7 +529,7 @@ void Span::fail(std::string_view message) noexcept {
     if (!state_)
         return;
     auto& span = *static_cast<SpanState*>(state_.get())->span;
-    attribute("recode.result", "error");
+    attribute("recode.result", std::string_view{"error"});
     span.SetStatus(otel::trace::StatusCode::kError, otel_view(message));
     span.AddEvent("exception", {{"exception.message", otel::common::AttributeValue{otel_view(message)}}});
 }

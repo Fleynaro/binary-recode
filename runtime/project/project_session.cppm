@@ -702,6 +702,7 @@ public:
         }
         const auto wave_size = std::max<std::size_t>(1, std::min(workers_->worker_count(), workers_->queue_capacity()));
         span.attribute("recode.decompiler.batch_wave_size", static_cast<std::int64_t>(wave_size));
+        std::size_t non_complete_count{};
         for (std::size_t offset = 0; offset < functions.size(); offset += wave_size) {
             const auto count = std::min(wave_size, functions.size() - offset);
             std::vector<core::contracts::Task<core::Result<core::Decompilation>>> tasks;
@@ -747,8 +748,11 @@ public:
             }
             std::vector<core::Decompilation> completed_wave;
             completed_wave.reserve(wave_results.size());
-            for (auto& result : wave_results)
+            for (auto& result : wave_results) {
                 completed_wave.push_back(std::move(*result));
+                if (completed_wave.back().status != core::DecompilationStatus::complete)
+                    ++non_complete_count;
+            }
             auto consumed = consume_wave(offset, completed_wave);
             if (!consumed) {
                 span.fail("Batch result consumer rejected a completed wave");
@@ -756,12 +760,15 @@ public:
             }
         }
         span.attribute("recode.decompiler.batch_completed_count", static_cast<std::int64_t>(functions.size()));
-        span.result("completed");
+        span.attribute("recode.decompiler.batch_non_complete_count", static_cast<std::int64_t>(non_complete_count));
+        span.result(non_complete_count == 0 ? "completed" : "completed_with_non_complete_results");
         telemetry::log(
-            telemetry::Severity::info, "decompiler", "Function decompilation batch completed",
+            telemetry::Severity::info, "decompiler", "Function decompilation batch returned all function results",
             std::array{
                 telemetry::Field{"recode.decompiler.batch_function_count", static_cast<std::int64_t>(functions.size())},
-                telemetry::Field{"recode.decompiler.batch_wave_size", static_cast<std::int64_t>(wave_size)}});
+                telemetry::Field{"recode.decompiler.batch_wave_size", static_cast<std::int64_t>(wave_size)},
+                telemetry::Field{"recode.decompiler.batch_non_complete_count",
+                                 static_cast<std::int64_t>(non_complete_count)}});
         return {};
     }
 

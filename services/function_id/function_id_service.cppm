@@ -73,7 +73,7 @@ public:
         telemetry::Span span{"function_id.identify.schedule", context.operation_id, telemetry::SpanKind::internal,
                              "function_id"};
         span.attribute("recode.function.id", function.key.entity.value());
-        span.attribute("recode.function.address", std::to_string(function.key.entry.offset));
+        span.attribute("recode.function.address", static_cast<std::int64_t>(function.key.entry.offset));
         const auto captured_context = telemetry::capture_context(context.operation_id);
         auto submitted = pool_->submit(
             context.project, core::contracts::WorkPriority::analysis,
@@ -100,7 +100,7 @@ private:
         const auto operation_id = telemetry::current_operation_id();
         telemetry::Span span{"function_id.identify", operation_id, telemetry::SpanKind::internal, "function_id"};
         span.attribute("recode.function.id", function.key.entity.value());
-        span.attribute("recode.function.address", std::to_string(function.key.entry.offset));
+        span.attribute("recode.function.address", static_cast<std::int64_t>(function.key.entry.offset));
         std::vector<fid::Instruction> instructions;
         for (const auto& instruction : query_->instructions()) {
             if (instruction.key.address.offset < function.key.entry.offset)

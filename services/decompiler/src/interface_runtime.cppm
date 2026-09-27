@@ -1563,10 +1563,18 @@ public:
 /// Usually rule_repeatapply is enabled for this action, which causes
 /// all Rules to apply repeatedly until no Rule can make an additional change.
 class ActionPool : public Action {
-    vector<Rule*> allrules;                      ///< The set of Rules in this ActionPool
-    vector<Rule*> perop[CPUI_MAX];               ///< Rules associated with each OpCode
-    PcodeOpTree::const_iterator op_state;        ///< Current PcodeOp up for rule application
-    int4 rule_index;                             ///< Iterator over Rules for one OpCode
+    vector<Rule*> allrules;               ///< The set of Rules in this ActionPool
+    vector<Rule*> perop[CPUI_MAX];        ///< Rules associated with each OpCode
+    PcodeOpTree::const_iterator op_state; ///< Current PcodeOp up for rule application
+    int4 rule_index;                      ///< Iterator over Rules for one OpCode
+    /// Retains successful rule details until a bounded per-pool log bundle is emitted.
+    std::vector<std::string> telemetry_rule_events;
+    /// Tracks serialized rule-event bytes so one bundle stays below the snapshot record limit.
+    std::size_t telemetry_rule_event_bytes{};
+    /// Numbers sequential bundles emitted by this ActionPool during one decompilation.
+    std::uint64_t telemetry_rule_batch_index{};
+    /// Emits and clears one ordered bundle of successful rule details.
+    void flushTelemetryRuleEvents(Funcdata& data, bool partial);
     int4 processOp(PcodeOp* op, Funcdata& data); ///< Apply the next possible Rule to a PcodeOp
 public:
     ActionPool(uint4 f, const string& nm) : Action(f, nm, "") {} ///< Construct providing properties and name
@@ -20934,7 +20942,8 @@ int4 ActionGroup::apply(Funcdata& data) {
                         telemetry::Severity::trace, "decompiler", "Native action changed the function IR",
                         std::array{
                             telemetry::Field{"recode.function.name", data.getDisplayName().substr(0, 256)},
-                            telemetry::Field{"recode.function.address", std::to_string(data.getAddress().getOffset())},
+                            telemetry::Field{"recode.function.address",
+                                             static_cast<std::int64_t>(data.getAddress().getOffset())},
                             telemetry::Field{"recode.decompiler.action.group", getName()},
                             telemetry::Field{"recode.decompiler.action.name", (*state)->getName()},
                             telemetry::Field{"recode.decompiler.action.change_count", static_cast<std::int64_t>(res)},
@@ -20954,13 +20963,13 @@ int4 ActionGroup::apply(Funcdata& data) {
                     telemetry::log(
                         telemetry::Severity::trace, "decompiler",
                         "Native action stopped at a partial-completion boundary",
-                        std::array{
-                            telemetry::Field{"recode.function.name", data.getDisplayName().substr(0, 256)},
-                            telemetry::Field{"recode.function.address", std::to_string(data.getAddress().getOffset())},
-                            telemetry::Field{"recode.decompiler.action.group", getName()},
-                            telemetry::Field{"recode.decompiler.action.name", (*state)->getName()},
-                            telemetry::Field{"recode.decompiler.action.status",
-                                             static_cast<std::int64_t>((*state)->getStatus())}});
+                        std::array{telemetry::Field{"recode.function.name", data.getDisplayName().substr(0, 256)},
+                                   telemetry::Field{"recode.function.address",
+                                                    static_cast<std::int64_t>(data.getAddress().getOffset())},
+                                   telemetry::Field{"recode.decompiler.action.group", getName()},
+                                   telemetry::Field{"recode.decompiler.action.name", (*state)->getName()},
+                                   telemetry::Field{"recode.decompiler.action.status",
+                                                    static_cast<std::int64_t>((*state)->getStatus())}});
                 } catch (...) {
                     // Optional trace allocation must not interrupt native IR processing.
                 }
@@ -21220,6 +21229,108 @@ Rule* ActionPool::getSubRule(const string& specify) {
     return lastrule;
 }
 
+/// Escapes one UTF-8 string as a JSON string for a lossless bundled rewrite record.
+static std::string quote_rule_trace_json(std::string_view value) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::string output;
+    output.reserve(value.size() + 2U);
+    output.push_back('"');
+    for (const char character : value) {
+        const auto byte = static_cast<unsigned char>(character);
+        switch (character) {
+            case '"':
+                output.append("\\\"");
+                break;
+            case '\\':
+                output.append("\\\\");
+                break;
+            case '\b':
+                output.append("\\b");
+                break;
+            case '\f':
+                output.append("\\f");
+                break;
+            case '\n':
+                output.append("\\n");
+                break;
+            case '\r':
+                output.append("\\r");
+                break;
+            case '\t':
+                output.append("\\t");
+                break;
+            default:
+                if (byte < 0x20U) {
+                    output.append("\\u00");
+                    output.push_back(hex[byte >> 4U]);
+                    output.push_back(hex[byte & 0x0fU]);
+                } else {
+                    output.push_back(character);
+                }
+                break;
+        }
+    }
+    output.push_back('"');
+    return output;
+}
+
+/// Serializes one successful native rule rewrite without dropping its action, rule, opcode, or address evidence.
+static std::string serialize_rule_trace_event(std::string_view action_name, std::string_view rule_name,
+                                              std::string_view opcode_before, std::string_view opcode_after,
+                                              std::uint64_t address, int4 change_count, uint4 apply_count) {
+    std::string event{"{\"action\":"};
+    event.append(quote_rule_trace_json(action_name));
+    event.append(",\"rule\":");
+    event.append(quote_rule_trace_json(rule_name));
+    event.append(",\"opcode_before\":");
+    event.append(quote_rule_trace_json(opcode_before));
+    event.append(",\"opcode_after\":");
+    event.append(quote_rule_trace_json(opcode_after));
+    event.append(",\"pcode_address\":");
+    event.append(std::to_string(address));
+    event.append(",\"change_count\":");
+    event.append(std::to_string(change_count));
+    event.append(",\"apply_count\":");
+    event.append(std::to_string(apply_count));
+    event.push_back('}');
+    return event;
+}
+
+/// Emits one bounded, ordered rule-event bundle and preserves details when a pass stops early.
+void ActionPool::flushTelemetryRuleEvents(Funcdata& data, bool partial) {
+    if (telemetry_rule_events.empty())
+        return;
+    const auto event_count = telemetry_rule_events.size();
+    const auto batch_index = telemetry_rule_batch_index++;
+    try {
+        std::string message{"Successful p-code rule rewrites (JSONL; one object per rewrite)\n"};
+        message.reserve(message.size() + telemetry_rule_event_bytes);
+        for (const auto& event : telemetry_rule_events) {
+            message.append(event);
+            message.push_back('\n');
+        }
+        telemetry::log(
+            telemetry::Severity::trace, "decompiler", message,
+            std::array{
+                telemetry::Field{"recode.function.name", data.getDisplayName().substr(0, 256)},
+                telemetry::Field{"recode.function.address", static_cast<std::int64_t>(data.getAddress().getOffset())},
+                telemetry::Field{"recode.decompiler.action_pool.name", getName()},
+                telemetry::Field{"recode.decompiler.rule_change_count", static_cast<std::int64_t>(event_count)},
+                telemetry::Field{"recode.decompiler.rule_change_batch_index", static_cast<std::int64_t>(batch_index)},
+                telemetry::Field{"recode.decompiler.rule_change_partial", partial}});
+    } catch (...) {
+        telemetry::log(
+            telemetry::Severity::warning, "decompiler", "Successful rule trace bundle could not be emitted",
+            std::array{
+                telemetry::Field{"recode.function.address", static_cast<std::int64_t>(data.getAddress().getOffset())},
+                telemetry::Field{"recode.decompiler.action_pool.name", getName()},
+                telemetry::Field{"recode.decompiler.rule_change_count", static_cast<std::int64_t>(event_count)},
+                telemetry::Field{"recode.error.code", std::string{"rule_trace_bundle_emit_failed"}}});
+    }
+    telemetry_rule_events.clear();
+    telemetry_rule_event_bytes = 0;
+}
+
 /// This method attempts each candidate Rule for one PcodeOp. TRACE logging records only successful rewrites.
 /// Action breakpoints are checked if the Rule successfully applies.
 /// 0 is returned for no breakpoint, -1 if a breakpoint occurs.
@@ -21257,23 +21368,22 @@ int4 ActionPool::processOp(PcodeOp* op, Funcdata& data) {
             count += res;
             if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
                 try {
-                    telemetry::log(
-                        telemetry::Severity::trace, "decompiler", "Decompiler rule transformed a p-code operation",
-                        std::array{
-                            telemetry::Field{"recode.function.name", data.getDisplayName().substr(0, 256)},
-                            telemetry::Field{"recode.function.address", std::to_string(data.getAddress().getOffset())},
-                            telemetry::Field{"recode.decompiler.action.name", getName()},
-                            telemetry::Field{"recode.decompiler.rule.name", rl->getName()},
-                            telemetry::Field{"recode.decompiler.rule.apply_count",
-                                             static_cast<std::int64_t>(rl->getNumApply())},
-                            telemetry::Field{"recode.decompiler.pcode.opcode_before",
-                                             std::string{get_opname(static_cast<OpCode>(opc))}},
-                            telemetry::Field{"recode.decompiler.pcode.opcode_after", op->getOpName()},
-                            telemetry::Field{"recode.decompiler.pcode.address",
-                                             std::to_string(op->getAddr().getOffset())},
-                            telemetry::Field{"recode.decompiler.pcode.change_count", static_cast<std::int64_t>(res)}});
+                    auto event =
+                        serialize_rule_trace_event(getName(), rl->getName(), get_opname(static_cast<OpCode>(opc)),
+                                                   op->getOpName(), op->getAddr().getOffset(), res, rl->getNumApply());
+                    const auto event_bytes = event.size() + 1U;
+                    telemetry_rule_events.push_back(std::move(event));
+                    telemetry_rule_event_bytes += event_bytes;
+                    if (telemetry_rule_event_bytes >= 48U * 1024U)
+                        flushTelemetryRuleEvents(data, false);
                 } catch (...) {
                     // Optional trace allocation must not interrupt native IR processing.
+                    telemetry::log(
+                        telemetry::Severity::warning, "decompiler", "A successful rule detail could not be captured",
+                        std::array{telemetry::Field{"recode.function.address",
+                                                    static_cast<std::int64_t>(data.getAddress().getOffset())},
+                                   telemetry::Field{"recode.decompiler.action_pool.name", getName()},
+                                   telemetry::Field{"recode.error.code", std::string{"rule_trace_capture_failed"}}});
                 }
             }
             rl->issueWarning(data.getArch()); // Check if we need to issue a warning
@@ -21304,32 +21414,40 @@ int4 ActionPool::processOp(PcodeOp* op, Funcdata& data) {
     return 0;
 }
 
-/// Applies rules across live operations and optionally snapshots changed low-level p-code at TRACE.
+/// Applies rules across live operations, bundles every successful rewrite in bounded TRACE JSONL records,
+/// and optionally snapshots changed low-level p-code after the pool pass.
 int4 ActionPool::apply(Funcdata& data) {
     const int4 changes_before = count;
     if (status != status_mid) {
         op_state = data.beginOpAll(); // Initialize the derived action
         rule_index = 0;
     }
-    for (; op_state != data.endOpAll();) {
-        if (0 != processOp((*op_state).second, data)) {
-            if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
-                try {
-                    telemetry::log(
-                        telemetry::Severity::trace, "decompiler", "Action pool stopped at a rule breakpoint",
-                        std::array{
-                            telemetry::Field{"recode.function.name", data.getDisplayName().substr(0, 256)},
-                            telemetry::Field{"recode.function.address", std::to_string(data.getAddress().getOffset())},
-                            telemetry::Field{"recode.decompiler.action_pool.name", name},
-                            telemetry::Field{"recode.decompiler.action_pool.change_count",
-                                             static_cast<std::int64_t>(count - changes_before)}});
-                } catch (...) {
-                    // Optional trace allocation must not interrupt native IR processing.
+    try {
+        for (; op_state != data.endOpAll();) {
+            if (0 != processOp((*op_state).second, data)) {
+                if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
+                    try {
+                        telemetry::log(
+                            telemetry::Severity::trace, "decompiler", "Action pool stopped at a rule breakpoint",
+                            std::array{telemetry::Field{"recode.function.name", data.getDisplayName().substr(0, 256)},
+                                       telemetry::Field{"recode.function.address",
+                                                        static_cast<std::int64_t>(data.getAddress().getOffset())},
+                                       telemetry::Field{"recode.decompiler.action_pool.name", name},
+                                       telemetry::Field{"recode.decompiler.action_pool.change_count",
+                                                        static_cast<std::int64_t>(count - changes_before)}});
+                    } catch (...) {
+                        // Optional trace allocation must not interrupt native IR processing.
+                    }
                 }
+                flushTelemetryRuleEvents(data, true);
+                return -1;
             }
-            return -1;
         }
+    } catch (...) {
+        flushTelemetryRuleEvents(data, true);
+        throw;
     }
+    flushTelemetryRuleEvents(data, false);
 
     if (count > changes_before && telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
         try {
@@ -21350,20 +21468,21 @@ int4 ActionPool::apply(Funcdata& data) {
                 message.append(std::to_string(snapshot.size() - captured_size));
                 message.append(" trailing bytes]");
             }
-            telemetry::log(
-                telemetry::Severity::trace, "decompiler", message,
-                std::array{
-                    telemetry::Field{"recode.function.name", data.getDisplayName().substr(0, 256)},
-                    telemetry::Field{"recode.function.address", std::to_string(data.getAddress().getOffset())},
-                    telemetry::Field{"recode.decompiler.action_pool.name", name},
-                    telemetry::Field{"recode.decompiler.action_pool.change_count",
-                                     static_cast<std::int64_t>(count - changes_before)},
-                    telemetry::Field{"recode.decompiler.snapshot_bytes", static_cast<std::int64_t>(snapshot.size())},
-                    telemetry::Field{"recode.decompiler.snapshot_truncated", truncated}});
+            telemetry::log(telemetry::Severity::trace, "decompiler", message,
+                           std::array{telemetry::Field{"recode.function.name", data.getDisplayName().substr(0, 256)},
+                                      telemetry::Field{"recode.function.address",
+                                                       static_cast<std::int64_t>(data.getAddress().getOffset())},
+                                      telemetry::Field{"recode.decompiler.action_pool.name", name},
+                                      telemetry::Field{"recode.decompiler.action_pool.change_count",
+                                                       static_cast<std::int64_t>(count - changes_before)},
+                                      telemetry::Field{"recode.decompiler.snapshot_bytes",
+                                                       static_cast<std::int64_t>(snapshot.size())},
+                                      telemetry::Field{"recode.decompiler.snapshot_truncated", truncated}});
         } catch (...) {
             telemetry::log(
                 telemetry::Severity::warning, "decompiler", "Action-pool p-code snapshot failed",
-                std::array{telemetry::Field{"recode.function.address", std::to_string(data.getAddress().getOffset())},
+                std::array{telemetry::Field{"recode.function.address",
+                                            static_cast<std::int64_t>(data.getAddress().getOffset())},
                            telemetry::Field{"recode.decompiler.action_pool.name", name},
                            telemetry::Field{"recode.error.code", std::string{"action_pool_snapshot_failed"}}});
         }
@@ -21397,6 +21516,9 @@ Action* ActionPool::clone(const ActionGroupList& grouplist) const {
 void ActionPool::reset(Funcdata& data) {
     vector<Rule*>::iterator iter;
 
+    telemetry_rule_events.clear();
+    telemetry_rule_event_bytes = 0;
+    telemetry_rule_batch_index = 0;
     Action::reset(data);
     for (iter = allrules.begin(); iter != allrules.end(); ++iter)
         (*iter)->reset(data);

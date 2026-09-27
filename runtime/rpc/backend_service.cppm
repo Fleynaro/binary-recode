@@ -33,7 +33,24 @@ public:
 
     /// Dispatches one validated method and returns its JSON result.
     [[nodiscard]] JsonValue handle(std::string_view method, const JsonValue& params) {
-        std::scoped_lock lock(mutex_);
+        std::unique_lock lock{mutex_, std::defer_lock};
+        {
+            telemetry::Span lock_wait_span{"rpc.backend.lock_wait", telemetry::current_operation_id(),
+                                           telemetry::SpanKind::internal, "rpc"};
+            lock_wait_span.attribute("rpc.method", method.substr(0, 128U));
+            const auto wait_started = std::chrono::steady_clock::now();
+            try {
+                lock.lock();
+            } catch (...) {
+                lock_wait_span.fail("Backend RPC dispatch lock could not be acquired");
+                throw;
+            }
+            const auto waited = std::chrono::steady_clock::now() - wait_started;
+            lock_wait_span.attribute(
+                "recode.backend.dispatch.lock_wait_ms",
+                static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(waited).count()));
+            lock_wait_span.result("acquired");
+        }
         if (method == "workspace/load")
             return workspace_load();
         if (method == "workspace/initialize")
@@ -1939,16 +1956,43 @@ private:
                        {"version", static_cast<std::int64_t>(listing_version_)}});
     }
 
-    /// Returns native decompiler text for a function.
+    /// Returns generated C for a function and records lookup duration, source revision, and cache outcome.
     [[nodiscard]] JsonValue decompiler_get(const JsonValue& params) const {
-        if (!facade_)
-            throw RpcError{-32001, "No project is open"};
-        const auto& function = find_function(required_string(params, "functionId"));
-        const auto& artifact = generated_function_artifact(function);
-        return object({{"functionId", function.key.entity.value()},
-                       {"language", "c"},
-                       {"source", artifact.source},
-                       {"version", static_cast<std::int64_t>(source_version())}});
+        telemetry::Span span{"decompiler.artifact.get", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompiler"};
+        bool cache_hit{};
+        try {
+            const auto function_id = required_string(params, "functionId");
+            span.attribute("recode.function.id", function_id);
+            if (!facade_)
+                throw RpcError{-32001, "No project is open"};
+            const auto& function = find_function(function_id);
+            span.attribute("recode.function.address", static_cast<std::int64_t>(function.key.entry.offset));
+
+            const auto& artifact = generated_function_artifact(function, nullptr, &cache_hit);
+            span.attribute("recode.decompiler.source_artifact.cache_hit", cache_hit);
+            span.attribute("recode.decompiler.source_artifact.cache_outcome", cache_hit ? "hit" : "generated");
+            span.attribute("recode.source.version", static_cast<std::int64_t>(source_version()));
+            const std::string_view cache_outcome = cache_hit ? "cache_hit" : "generated";
+            span.result(cache_outcome);
+            // One bounded DEBUG record makes cache-only reads visible in focused decompiler Loki queries.
+            telemetry::log(
+                telemetry::Severity::debug, "decompiler", "Generated function source artifact returned",
+                std::array{
+                    telemetry::Field{"recode.function.id", function.key.entity.value()},
+                    telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.key.entry.offset)},
+                    telemetry::Field{"recode.decompiler.source_artifact.cache_hit", cache_hit},
+                    telemetry::Field{"recode.decompiler.source_artifact.cache_outcome", std::string{cache_outcome}},
+                    telemetry::Field{"recode.source.version", static_cast<std::int64_t>(source_version())},
+                    telemetry::Field{"recode.result", std::string{cache_outcome}}});
+            return object({{"functionId", function.key.entity.value()},
+                           {"language", "c"},
+                           {"source", artifact.source},
+                           {"version", static_cast<std::int64_t>(source_version())}});
+        } catch (...) {
+            span.fail("Function source artifact retrieval failed");
+            throw;
+        }
     }
 
     /// Rejects unsupported destructive instruction mutation rather than lying
@@ -3086,12 +3130,19 @@ private:
     /// token relation follows Ghidra's `Ghidra/Features/Decompiler/src/decompile/cpp/prettyprint.cc`
     /// `EmitMarkup::tagOp` and `EmitMarkup::beginStatement` contract.
     /// Returns a cached artifact whose reference remains valid until the source cache is cleared.
+    /// @param cache_hit Optionally receives whether this lookup returned an existing artifact.
     [[nodiscard]] const GeneratedFunctionArtifact&
     generated_function_artifact(const core::FunctionSnapshot& function,
-                                const core::Decompilation* supplied_decompilation = nullptr) const {
+                                const core::Decompilation* supplied_decompilation = nullptr,
+                                bool* cache_hit = nullptr) const {
+        if (cache_hit != nullptr)
+            *cache_hit = false;
         const auto cache_key = source_artifact_cache_key(function);
-        if (const auto cached = source_artifacts_.find(cache_key); cached != source_artifacts_.end())
+        if (const auto cached = source_artifacts_.find(cache_key); cached != source_artifacts_.end()) {
+            if (cache_hit != nullptr)
+                *cache_hit = true;
             return cached->second;
+        }
         if (!facade_)
             throw RpcError{-32001, "No project is open"};
         const core::Decompilation* result = supplied_decompilation;
@@ -4994,6 +5045,63 @@ private:
                 (operation == "rename" && file.at("kind").string() == "global-header" &&
                  global_symbol_names_.contains(id)))
                 changed.emplace_back(file.at("relativePath"));
+
+        if (scoped_variable_rename && telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
+            const auto owner = std::ranges::find(functions_, owner_id,
+                                                 [](const auto& function) { return function.key.entity.value(); });
+            if (owner != functions_.end()) {
+                const auto artifact = source_artifacts_.find(source_artifact_cache_key(*owner));
+                if (artifact != source_artifacts_.end()) {
+                    // This opt-in snapshot captures the final artifact after process-local rename overlays.
+                    const auto& source = artifact->second.source;
+                    constexpr std::size_t snapshot_limit = 64U * 1024U;
+                    const auto captured_size = std::min(source.size(), snapshot_limit);
+                    std::string message{"Generated C source after symbol mutation\n"};
+                    message.append(source.substr(0, captured_size));
+                    const bool truncated = captured_size != source.size();
+                    if (truncated) {
+                        message.append("\n...[truncated ");
+                        message.append(std::to_string(source.size() - captured_size));
+                        message.append(" trailing bytes]");
+                    }
+                    const auto rename = variable_renames_.find(id);
+                    const auto old_name = rename == variable_renames_.end() ? std::string{} : rename->second.first;
+                    const auto new_name = rename == variable_renames_.end() ? std::string{} : rename->second.second;
+                    if (rename == variable_renames_.end()) {
+                        telemetry::log(telemetry::Severity::warning, "decompiler",
+                                       "Final generated source has no matching rename overlay",
+                                       std::array{telemetry::Field{"recode.function.id", owner->key.entity.value()},
+                                                  telemetry::Field{"recode.symbol.id", id},
+                                                  telemetry::Field{"recode.error.code",
+                                                                   std::string{"rename_overlay_unavailable"}}});
+                    }
+                    telemetry::log(
+                        telemetry::Severity::trace, "decompiler", message,
+                        std::array{
+                            telemetry::Field{"recode.function.id", owner->key.entity.value()},
+                            telemetry::Field{"recode.function.name", owner->name},
+                            telemetry::Field{"recode.function.address",
+                                             static_cast<std::int64_t>(owner->key.entry.offset)},
+                            telemetry::Field{"recode.source.path",
+                                             function_source_relative_path(*owner, ".cpp").generic_string()},
+                            telemetry::Field{"recode.symbol.id", id},
+                            telemetry::Field{"recode.symbol.old_name", old_name},
+                            telemetry::Field{"recode.symbol.new_name", new_name},
+                            telemetry::Field{"recode.source.version", tree.at("sourceVersion").integer()},
+                            telemetry::Field{"recode.source.snapshot_bytes", static_cast<std::int64_t>(source.size())},
+                            telemetry::Field{"recode.source.snapshot_truncated", truncated},
+                            telemetry::Field{"recode.source.new_name_present",
+                                             find_identifier(source, new_name).has_value()}});
+                } else {
+                    telemetry::log(telemetry::Severity::warning, "decompiler",
+                                   "Final generated source artifact was unavailable after symbol mutation",
+                                   std::array{telemetry::Field{"recode.function.id", owner->key.entity.value()},
+                                              telemetry::Field{"recode.symbol.id", id},
+                                              telemetry::Field{"recode.error.code",
+                                                               std::string{"final_source_artifact_unavailable"}}});
+                }
+            }
+        }
         return object({{"entityId", id},
                        {"changedFiles", std::move(changed)},
                        {"removedFiles", tree.at("removedFiles")},

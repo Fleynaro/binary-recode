@@ -138,12 +138,9 @@ function Send-RpcRequest {
         throw 'RPC params must be a JSON object. Use {} when a method has no parameters.'
     }
     $operationId = 'op_' + [guid]::NewGuid().ToString('N')
-    $traceId = [guid]::NewGuid().ToString('N')
-    $spanId = [guid]::NewGuid().ToString('N').Substring(0, 16)
-    $traceparent = "00-$traceId-$spanId-01"
+    # This direct client does not export a client span, so let the backend create a visible root span.
     $metadata = [pscustomobject]@{
         operation_id = $operationId
-        traceparent = $traceparent
     }
     $params | Add-Member -NotePropertyName __recode -NotePropertyValue $metadata -Force
     $request = [pscustomobject]@{

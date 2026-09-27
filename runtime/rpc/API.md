@@ -53,6 +53,8 @@ Calls use the runtime API directly, including mutations, so select the intended 
 
 For a mock backend, the adapter runs in the VS Code Extension Host and forwards every method through the existing stdio `MessageConnection`; it does not add mock-only RPC methods. The adapter instruments each forwarded call through extension telemetry and returns the span's actual `trace_id` with the caller's `operation_id`. The standalone mock executable does not run the native C++ telemetry provider, so mock calls are traceable through extension-host spans. The real C++ listener returns the native server span ID.
 
+The real backend logs successful write calls once at INFO with the method, operation ID, bounded relevant entity/type/symbol identifiers, result counts, revision, and up to 4 KiB of returned changed paths. Read completions stay at DEBUG. Full request and response payloads are not logged. The RPC span carries the same write summary attributes so a mutation can be understood in Tempo without opening its response body. A `decompiler/get` call also emits a `decompiler.artifact.get` child span covering function-ID validation/lookup and artifact retrieval, plus one bounded DEBUG summary with its cache hit or generation outcome, function identity, and source revision; neither copies the returned source into telemetry.
+
 ## Request and Response Shape
 
 Request parameters use the same DTOs as the VS Code JSON-RPC stream. The reserved object `params.__recode` carries tracing metadata and is ignored by method-specific service logic:
@@ -72,7 +74,7 @@ Request parameters use the same DTOs as the VS Code JSON-RPC stream. The reserve
 }
 ```
 
-The optional `tracestate` is omitted when empty. The agent client generates an operation ID and W3C trace context on every call. The response keeps the typed method payload in `result` and adds a bounded `recode` envelope extension:
+The optional `tracestate` is omitted when empty. The local `rpc-agent.bat` client sends an operation ID without inventing a `traceparent`, so the real backend emits a visible root `rpc.server` span. Instrumented callers should pass their actual W3C `traceparent`/`tracestate`; backend spans then remain children of the caller's exported trace. The response keeps the typed method payload in `result` and adds a bounded `recode` envelope extension:
 
 ```json
 {

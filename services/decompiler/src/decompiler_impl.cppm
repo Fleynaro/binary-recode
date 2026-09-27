@@ -48,7 +48,7 @@ static void trace_stage_snapshot(std::string_view stage, std::string_view snapsh
             telemetry::Severity::trace, "decompiler", message,
             std::array{telemetry::Field{"recode.decompiler.stage", std::string{stage}},
                        telemetry::Field{"recode.function.name", function.name.substr(0, 256)},
-                       telemetry::Field{"recode.function.address", std::to_string(function.entry)},
+                       telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
                        telemetry::Field{"recode.decompiler.snapshot_bytes", static_cast<std::int64_t>(snapshot.size())},
                        telemetry::Field{"recode.decompiler.snapshot_truncated", truncated}});
     } catch (...) {
@@ -2261,7 +2261,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     ghidra::TokenSplit::resetCountBase();
     telemetry::Span decompile_span{"decompiler.native", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "decompiler"};
-    decompile_span.attribute("recode.function.address", std::to_string(function.entry));
+    decompile_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
     decompile_span.attribute("recode.function.name", function.name.substr(0, 256));
     decompile_span.attribute("recode.function.end", std::to_string(function.end));
     decompile_span.attribute("recode.decompiler.capture_provenance", function.capture_provenance);
@@ -2274,7 +2274,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
         telemetry::log(
             telemetry::Severity::trace, "decompiler", "Native decompilation started",
-            std::array{telemetry::Field{"recode.function.address", std::to_string(function.entry)},
+            std::array{telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
                        telemetry::Field{"recode.function.name", function.name.substr(0, 256)},
                        telemetry::Field{"recode.decompiler.body_bytes",
                                         static_cast<std::int64_t>(function.end - function.entry)},
@@ -2287,7 +2287,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         if (body.end <= body.entry) {
             telemetry::log(
                 telemetry::Severity::error, "decompiler", "Function provider returned an invalid body range",
-                std::array{telemetry::Field{"recode.function.address", std::to_string(function.entry)},
+                std::array{telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
                            telemetry::Field{"recode.decompiler.body.address", std::to_string(body.entry)},
                            telemetry::Field{"recode.error.code", std::string{"invalid_provider_body_range"}}});
             throw std::invalid_argument("FunctionProvider returned an invalid function range");
@@ -2298,7 +2298,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             if (!decoded) {
                 telemetry::log(
                     telemetry::Severity::error, "decompiler", "Instruction provider rejected an address",
-                    std::array{telemetry::Field{"recode.function.address", std::to_string(function.entry)},
+                    std::array{telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
                                telemetry::Field{"recode.decompiler.instruction.address", std::to_string(address)},
                                telemetry::Field{"recode.error.code", std::string{"provider_decode_failed"}}});
                 throw std::runtime_error(decoded.error().message);
@@ -2308,7 +2308,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             } catch (const ghidra::LowlevelError& error) {
                 telemetry::log(
                     telemetry::Severity::error, "decompiler", "Instruction provider returned invalid p-code",
-                    std::array{telemetry::Field{"recode.function.address", std::to_string(function.entry)},
+                    std::array{telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
                                telemetry::Field{"recode.decompiler.instruction.address", std::to_string(address)},
                                telemetry::Field{"recode.error.code", std::string{"provider_instruction_invalid"}}});
                 throw std::runtime_error(error.explain);
@@ -2317,7 +2317,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 telemetry::log(
                     telemetry::Severity::error, "decompiler", "Decoded instruction exceeds its body range",
                     std::array{
-                        telemetry::Field{"recode.function.address", std::to_string(function.entry)},
+                        telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
                         telemetry::Field{"recode.decompiler.instruction.address", std::to_string(address)},
                         telemetry::Field{"recode.error.code", std::string{"provider_instruction_out_of_range"}}});
                 throw std::runtime_error("Provider returned an instruction outside the function range");
@@ -2335,9 +2335,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 if (supplied.end != function.end) {
                     telemetry::log(
                         telemetry::Severity::error, "decompiler", "Function provider conflicts with the root body",
-                        std::array{telemetry::Field{"recode.function.address", std::to_string(function.entry)},
-                                   telemetry::Field{"recode.decompiler.body.end", std::to_string(supplied.end)},
-                                   telemetry::Field{"recode.error.code", std::string{"provider_root_range_conflict"}}});
+                        std::array{
+                            telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
+                            telemetry::Field{"recode.decompiler.body.end", std::to_string(supplied.end)},
+                            telemetry::Field{"recode.error.code", std::string{"provider_root_range_conflict"}}});
                     throw std::invalid_argument("FunctionProvider conflicts with the requested root body");
                 }
                 continue;
@@ -2349,15 +2350,16 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     {
         telemetry::Span decode_span{"decompiler.decode_bodies", telemetry::current_operation_id(),
                                     telemetry::SpanKind::internal, "decompiler"};
-        decode_span.attribute("recode.function.address", std::to_string(function.entry));
+        decode_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
         try {
             for (const FunctionDescription& body : bodies) {
                 if (!decoded_bodies.emplace(body.entry, decode_body(body)).second) {
                     telemetry::log(
                         telemetry::Severity::error, "decompiler", "Function provider returned duplicate body entries",
-                        std::array{telemetry::Field{"recode.function.address", std::to_string(function.entry)},
-                                   telemetry::Field{"recode.decompiler.body.address", std::to_string(body.entry)},
-                                   telemetry::Field{"recode.error.code", std::string{"duplicate_provider_body"}}});
+                        std::array{
+                            telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
+                            telemetry::Field{"recode.decompiler.body.address", std::to_string(body.entry)},
+                            telemetry::Field{"recode.error.code", std::string{"duplicate_provider_body"}}});
                     throw std::invalid_argument("FunctionProvider returned duplicate function entries");
                 }
             }
@@ -2380,7 +2382,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
                 telemetry::log(
                     telemetry::Severity::trace, "decompiler", "Provider instruction decoding completed",
-                    std::array{telemetry::Field{"recode.function.address", std::to_string(function.entry)},
+                    std::array{telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
                                telemetry::Field{"recode.decompiler.body_count",
                                                 static_cast<std::int64_t>(decoded_bodies.size())},
                                telemetry::Field{"recode.decompiler.instruction_count",
@@ -2416,14 +2418,15 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         }
     }
     if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
-        telemetry::log(telemetry::Severity::trace, "decompiler", "Provider symbol inventory captured",
-                       std::array{telemetry::Field{"recode.function.address", std::to_string(function.entry)},
-                                  telemetry::Field{"recode.decompiler.symbol_count",
-                                                   static_cast<std::int64_t>(enumerated_symbols.size())},
-                                  telemetry::Field{"recode.decompiler.data_symbol_count",
-                                                   static_cast<std::int64_t>(provider_data_symbol_count)},
-                                  telemetry::Field{"recode.decompiler.function_symbol_count",
-                                                   static_cast<std::int64_t>(provider_function_symbol_count)}});
+        telemetry::log(
+            telemetry::Severity::trace, "decompiler", "Provider symbol inventory captured",
+            std::array{telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
+                       telemetry::Field{"recode.decompiler.symbol_count",
+                                        static_cast<std::int64_t>(enumerated_symbols.size())},
+                       telemetry::Field{"recode.decompiler.data_symbol_count",
+                                        static_cast<std::int64_t>(provider_data_symbol_count)},
+                       telemetry::Field{"recode.decompiler.function_symbol_count",
+                                        static_cast<std::int64_t>(provider_function_symbol_count)}});
     }
     const auto find_enumerated_symbol = [&](std::uint64_t address, SymbolKind kind) -> const SymbolDescription* {
         const auto found =
@@ -2652,17 +2655,17 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         }
     }
     if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
-        telemetry::log(telemetry::Severity::trace, "decompiler",
-                       "Provider symbols, prototypes, and flow metadata installed",
-                       std::array{telemetry::Field{"recode.function.address", std::to_string(function.entry)},
-                                  telemetry::Field{"recode.decompiler.native_function_count",
-                                                   static_cast<std::int64_t>(native_functions.size())},
-                                  telemetry::Field{"recode.decompiler.native_data_symbol_count",
-                                                   static_cast<std::int64_t>(provider_data_symbols.size())},
-                                  telemetry::Field{"recode.decompiler.prototype_count",
-                                                   static_cast<std::int64_t>(applied_prototype_count)},
-                                  telemetry::Field{"recode.decompiler.flow_metadata_count",
-                                                   static_cast<std::int64_t>(applied_flow_count)}});
+        telemetry::log(
+            telemetry::Severity::trace, "decompiler", "Provider symbols, prototypes, and flow metadata installed",
+            std::array{telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
+                       telemetry::Field{"recode.decompiler.native_function_count",
+                                        static_cast<std::int64_t>(native_functions.size())},
+                       telemetry::Field{"recode.decompiler.native_data_symbol_count",
+                                        static_cast<std::int64_t>(provider_data_symbols.size())},
+                       telemetry::Field{"recode.decompiler.prototype_count",
+                                        static_cast<std::int64_t>(applied_prototype_count)},
+                       telemetry::Field{"recode.decompiler.flow_metadata_count",
+                                        static_cast<std::int64_t>(applied_flow_count)}});
     }
     ghidra::FunctionSymbol* symbol = native_functions.at(function.entry);
     ghidra::Funcdata* data = symbol->getFunction();
@@ -2672,7 +2675,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         telemetry::Span flow_span{"decompiler.flow_recovery", telemetry::current_operation_id(),
                                   telemetry::SpanKind::internal, "decompiler"};
         flow_span.attribute("recode.function.name", function_name.substr(0, 256));
-        flow_span.attribute("recode.function.address", std::to_string(function.entry));
+        flow_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
         try {
             if (state_->context.comments) {
                 for (const Instruction& instruction : result.raw_instructions) {
@@ -2726,7 +2729,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         telemetry::Span raw_pcode_span{"decompiler.raw_pcode.capture", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "decompiler"};
         raw_pcode_span.attribute("recode.function.name", function_name.substr(0, 256));
-        raw_pcode_span.attribute("recode.function.address", std::to_string(function.entry));
+        raw_pcode_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
         try {
             data->printRaw(raw);
             result.raw_pcode = raw.str();
@@ -2750,7 +2753,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         // BSim result at that boundary, then restore the caller's action and
         // finish the ordinary decompiler pipeline for the other artifacts.
         signature_span.attribute("recode.function.name", function_name.substr(0, 256));
-        signature_span.attribute("recode.function.address", std::to_string(function.entry));
+        signature_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
         previous_action = state_->architecture->allacts.getCurrentName();
         ghidra::Action* normalize = state_->architecture->allacts.setCurrent("normalize");
         if (normalize == nullptr) {
@@ -2800,7 +2803,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 telemetry::log(
                     telemetry::Severity::trace, "decompiler", "Signature features generated",
                     std::array{
-                        telemetry::Field{"recode.function.address", std::to_string(function.entry)},
+                        telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
                         telemetry::Field{"recode.decompiler.signature.feature_count",
                                          static_cast<std::int64_t>(result.signature_features.size())},
                         telemetry::Field{"recode.decompiler.signature.overall_hash",
@@ -2828,7 +2831,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         telemetry::Span action_span{"decompiler.native_action_pipeline", telemetry::current_operation_id(),
                                     telemetry::SpanKind::internal, "decompiler"};
         action_span.attribute("recode.function.name", function_name.substr(0, 256));
-        action_span.attribute("recode.function.address", std::to_string(function.entry));
+        action_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
         action_span.attribute("recode.decompiler.action.name", action->getName());
         try {
             action->reset(*data);
@@ -2842,17 +2845,17 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 action_span.fail("Native action pipeline stopped before completion");
             } else {
                 if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
-                    telemetry::log(
-                        telemetry::Severity::trace, "decompiler", "Native action pipeline completed",
-                        std::array{telemetry::Field{"recode.function.name", function_name.substr(0, 256)},
-                                   telemetry::Field{"recode.function.address", std::to_string(function.entry)},
-                                   telemetry::Field{"recode.decompiler.action.name", action->getName()},
-                                   telemetry::Field{"recode.decompiler.action.change_count",
-                                                    static_cast<std::int64_t>(action_changes)},
-                                   telemetry::Field{"recode.decompiler.action.apply_count",
-                                                    static_cast<std::int64_t>(action->getNumApply())},
-                                   telemetry::Field{"recode.decompiler.action.test_count",
-                                                    static_cast<std::int64_t>(action->getNumTests())}});
+                    telemetry::log(telemetry::Severity::trace, "decompiler", "Native action pipeline completed",
+                                   std::array{telemetry::Field{"recode.function.name", function_name.substr(0, 256)},
+                                              telemetry::Field{"recode.function.address",
+                                                               static_cast<std::int64_t>(function.entry)},
+                                              telemetry::Field{"recode.decompiler.action.name", action->getName()},
+                                              telemetry::Field{"recode.decompiler.action.change_count",
+                                                               static_cast<std::int64_t>(action_changes)},
+                                              telemetry::Field{"recode.decompiler.action.apply_count",
+                                                               static_cast<std::int64_t>(action->getNumApply())},
+                                              telemetry::Field{"recode.decompiler.action.test_count",
+                                                               static_cast<std::int64_t>(action->getNumTests())}});
                 }
                 action_span.result("ok");
             }
@@ -2944,7 +2947,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         telemetry::Span artifact_span{"decompiler.graph_ast_provenance", telemetry::current_operation_id(),
                                       telemetry::SpanKind::internal, "decompiler"};
         artifact_span.attribute("recode.function.name", function_name.substr(0, 256));
-        artifact_span.attribute("recode.function.address", std::to_string(function.entry));
+        artifact_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
         try {
             std::ostringstream high;
             data->printVarnodeTree(high);
@@ -2977,7 +2980,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         telemetry::Span rendering_span{"decompiler.c_render", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "decompiler"};
         rendering_span.attribute("recode.function.name", function_name.substr(0, 256));
-        rendering_span.attribute("recode.function.address", std::to_string(function.entry));
+        rendering_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
         try {
             std::ostringstream c_output;
             // Provider declarations are source-level metadata rather than native
@@ -3019,7 +3022,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     telemetry::Span markup_span{"decompiler.markup_render", telemetry::current_operation_id(),
                                 telemetry::SpanKind::internal, "decompiler"};
     markup_span.attribute("recode.function.name", function_name.substr(0, 256));
-    markup_span.attribute("recode.function.address", std::to_string(function.entry));
+    markup_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
     try {
         std::ostringstream markup_output;
         std::unique_ptr<ghidra::PrintLanguage> markup_print(

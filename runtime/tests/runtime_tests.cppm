@@ -153,6 +153,37 @@ TEST(RuntimeTelemetryTest, WorkerPoolRestoresCapturedTraceAndOperationContext) {
     EXPECT_EQ(worker_trace_id, parent_trace_id);
 }
 
+/// Verifies nested span and captured-context teardown restores the active parent before later sibling spans start.
+TEST(RuntimeTelemetryTest, NestedSpanAndContextScopesRestoreTheirParentContext) {
+    telemetry::initialize("runtime-test");
+    const core::OperationId operation_id{"op_nested_scope_restoration"};
+    telemetry::Span parent{"test.nested_scope.parent", operation_id, telemetry::SpanKind::internal, "test"};
+    ASSERT_TRUE(parent.valid());
+    const auto parent_trace_id = parent.trace_id();
+
+    {
+        telemetry::Span child{"test.nested_scope.child"};
+        ASSERT_TRUE(child.valid());
+        EXPECT_EQ(child.trace_id(), parent_trace_id);
+        EXPECT_EQ(telemetry::current_operation_id(), operation_id);
+    }
+
+    {
+        const auto captured_context = telemetry::capture_context(operation_id);
+        ASSERT_TRUE(captured_context.valid());
+        telemetry::ContextScope restored_context{captured_context};
+        telemetry::Span child{"test.nested_scope.restored_child"};
+        ASSERT_TRUE(child.valid());
+        EXPECT_EQ(child.trace_id(), parent_trace_id);
+        EXPECT_EQ(telemetry::current_operation_id(), operation_id);
+    }
+
+    telemetry::Span sibling{"test.nested_scope.sibling"};
+    ASSERT_TRUE(sibling.valid());
+    EXPECT_EQ(sibling.trace_id(), parent_trace_id);
+    EXPECT_EQ(telemetry::current_operation_id(), operation_id);
+}
+
 /// Verifies framed event append, projection application, and idempotent replay state.
 TEST(RuntimeInfrastructureTest, EventCommitAndReplayReconstructCurrentModel) {
     const auto directory = temporary_project_path("replay");
