@@ -25780,18 +25780,19 @@ BitFieldPullTransform::PullRecord::PullRecord(PcodeOp* op) {
     mask = 0;
 }
 
-/// Sort based on the PcodeOp whose input is being pulled
+/// Orders pulls by their PcodeOp and puts operationless redefinitions first.
+/// Equal records, including two operationless records, compare equivalent so
+/// `std::list::sort` receives the strict weak ordering its contract requires.
 /// \param op2 is the record to compare with \b this
 /// \return \b true if \b this comes before \b op2
 bool BitFieldPullTransform::PullRecord::operator<(const PullRecord& op2) const {
-    if (readOp != (PcodeOp*)0 && op2.readOp != (PcodeOp*)0) {
-        if (readOp != op2.readOp)
-            return (readOp->getSeqNum() < op2.readOp->getSeqNum());
-    } else if (readOp == (PcodeOp*)0)
-        return true;
-    else if (op2.readOp == (PcodeOp*)0)
+    if (readOp == op2.readOp)
         return false;
-    return false;
+    if (readOp == (PcodeOp*)0)
+        return true;
+    if (op2.readOp == (PcodeOp*)0)
+        return false;
+    return readOp->getSeqNum() < op2.readOp->getSeqNum();
 }
 
 /// \param vn is the Varnode being read

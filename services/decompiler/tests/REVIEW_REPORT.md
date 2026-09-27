@@ -1,4 +1,4 @@
-# Test Coverage Review: services/decompiler/tests
+﻿# Test Coverage Review: services/decompiler/tests
 
 ## Review Metadata
 
@@ -26,7 +26,7 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 
 ### TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001: Important contract coverage is missing
 
-- [ ] **Remediation status:** Open.
+- [x] **Status:** Superseded by the evidence-based reassessment dated 2026-09-27 below. This broad item is no longer tracked separately; its generic cancellation/persistence/replay recommendations were not tied to contracts owned by `Decompiler`, and the concrete gaps are recorded under stable findings below.
 - **Affected component:** services/decompiler/tests.
 - **Source references:** decompiler_architecture_tests.cppm, decompiler_datatests.cppm, decompiler_tests.cppm, metadata_provider_tests.cppm, native_circlerange_tests.cppm, native_funcproto_tests.cppm, native_marshal_tests.cppm, native_paramstore_tests.cppm, native_scalar_tests.cppm, native_type_tests.cppm, provider_contract_tests.cppm. CMake registration is in `../CMakeLists.txt` where present.
 - **Technical evidence:** Current tests primarily cover successful fixture behavior or narrow synthetic cases, without proving the component contract through invalid input, failure, cancellation, persistence, replay, or alternate resources.
@@ -39,11 +39,11 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 - **Regression risks:** New fixtures and fault injection must remain deterministic and CI-safe.
 - **Relevant validation:** Full CTest currently passes 49/49, but does not exercise this gap.
 
-#### Required tests
+#### Historical recommendations, reassessed
 
-- [ ] Negative input and error mapping tests.
-- [ ] Cancellation/lifetime and idempotent re-run tests.
-- [ ] Contract integration assertions for durable output and replay.
+- [x] Generic invalid-input/error coverage was narrowed to the provider-validation finding below, which identifies the untested validation classes.
+- [x] Cancellation is not exposed by the `Decompiler` API, so no cancellation test is proposed for this component.
+- [x] Persistence and durable replay are not owned by this decompiler module; test those contracts at their owning service or storage boundary if they are introduced.
 
 ## Findings: Low
 
@@ -73,10 +73,10 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 - [ ] Required tests above must be assigned to deterministic CTest targets and fixture owners.
 - [ ] Cross-directory integration gaps may require shared fake services and fault-injection helpers.
 
-## Follow-Up Decision
+## Follow-Up Decision (Reassessed 2026-09-27)
 
-- [ ] Implement the listed missing tests before treating this directory coverage as complete.
-- [ ] No source or test implementation changes were authorized.
+- [x] The generic recommendations above were replaced with the scoped findings in the reassessment below.
+- [x] This report requests prioritization only; no test implementation was performed as part of the review.
 
 ## Test Review Addendum: x86-64 Fastcall Regression Coverage (2026-09-26)
 
@@ -268,3 +268,344 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs from this focused test diff are proposed for remediation.
+
+## Test Review Addendum: Upstream XML Case Coverage Audit (2026-09-26)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: compare the new original-byte regressions and the current XML manifest/map in [`decompiler_datatests.cppm`](decompiler_datatests.cppm#L649) against high-count original XML fixtures.
+- [x] Reviewed diff: working-tree changes against base commit `fe951c10f27d4fb427f60f74fda3cea3d31c6734`; no commit was created.
+- [x] Date/reviewer: 2026-09-26, Codex, implementation self-review.
+- [x] Assumptions: every XML `<stringmatch>` is an individual expected outcome; a semantic test may cover a subset, but the file-level manifest must not imply that one small case covers the rest of a fixture without saying so.
+- [x] Source inspection: the new `bitfields.xml`, `divopt.xml`, and `modulo.xml` byte fixtures, assertions, manifest entries, and executable mappings were inspected.
+- [x] Test inspection: the existing union and switch tests were compared with their original XML assertion and symbol counts.
+- [x] Validation status recorded below.
+- [x] Areas not inspected assertion-by-assertion: the remaining XML files outside the high-yield cases listed here; their file names and manifest statuses were inventoried.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+### DATATEST-MEDIUM-001: High-count union and switch XML fixtures were represented by narrow synthetic tests
+
+- [x] **Remediation status:** Resolved on 2026-09-26 by adding original-byte tests for both fixture families; see the exact fixture coverage addendum below.
+- **Affected component:** `services/decompiler/tests` XML datatest coverage manifest and executable test map.
+- **Source references:** [`OriginalUnionDatatypeFunctionsCoverXmlCases`](decompiler_datatests.cppm#L2088), [`OriginalSwitchMaskFunctionsMatchXml`](decompiler_datatests.cppm#L3479), the separate synthetic [`ProviderUnionFieldSelection`](decompiler_datatests.cppm#L1756), and the original XML sources `Ghidra/Features/Decompiler/src/decompile/datatests/union_datatype.xml` and `Ghidra/Features/Decompiler/src/decompile/datatests/switchmask.xml` under `GHIDRA_SOURCE_DIR`.
+- **Technical evidence:** At the prior review, `union_datatype.xml`'s 33 `<stringmatch>` checks across 13 functions had only a two-byte synthetic union-field test, and `switchmask.xml`'s 30 checks across two functions had only separate synthetic four-case and seven-case switches. The follow-up embeds both union chunks and all three switch chunks, restores provider types, symbols and flow metadata, and asserts counterparts for all 33 union matches and all 30 switch matches.
+- **Expected behavior:** Manifest coverage should distinguish a partial semantic example from complete coverage of an XML fixture, and important original outcomes should have executable assertions against representative original bytes.
+- **Actual behavior:** The new tests decompile the embedded upstream byte ranges in memory and exercise all 13 union functions, both switch functions, all 26 switch cases, and the no-default behavior. The initial `process` case #27 mismatch was traced to extra return-storage metadata in the test fixture and is resolved under `DATATEST-MEDIUM-002` below.
+- **Impact:** The specific original-image union and switch gaps identified by this finding are covered by executable assertions now.
+- **Reproduction or failure scenario:** Changes to the original function behavior, case tables, branch results, or union expressions can be caught by the new original-image tests.
+- **Root cause:** `DatatestManifestEntry::ported` is file-level and `portable_datatest_coverage` records test names but not the XML functions or `<stringmatch>` cases those tests cover.
+- **Recommended fix:** Completed: embedded original byte ranges and assertions, and updated the manifest to map each XML file to the original-image test.
+- **Regression risks:** Provider type layout and switch-table target addresses must remain aligned with the source XML; an exact-byte comparison verified the current fixture ranges.
+- **Relevant tests or validation:** `OriginalUnionDatatypeFunctionsCoverXmlCases`, `OriginalSwitchMaskFunctionsMatchXml`, the manifest mapping, exact-byte comparison, and final `build.bat decompiler` CTest run (7/7 targets passed).
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] `DATATEST-MEDIUM-001` is resolved by the original-image fixtures; `DATATEST-MEDIUM-002` was resolved by making the `process` provider metadata match the XML ABI declaration.
+- [x] No critical or high findings require remediation.
+
+### Verified Strengths
+
+- [x] The new `OriginalBitfieldsCoverAllXmlFunctions` test runs all eight original bitfield functions and preserves the prior synthetic provider-boundary test separately.
+- [x] Four exact `divopt.xml` functions now assert all 68 original division/modulo cases.
+- [x] The exact `modulo.xml` function now asserts all 40 signed/unsigned constant-modulo and mask cases.
+- [x] The executable map now supports several test names for one multi-function XML file and rejects duplicate `(file, test)` pairs.
+- [x] Byte-range comparisons against the upstream XML passed for every newly embedded fixture.
+- [x] `union_datatype.xml` now exercises all 13 original functions and has counterpart assertions for all 33 source checks.
+- [x] `switchmask.xml` now exercises both original functions and all 26 case bodies, with a total case count and no-default assertion.
+
+### Reviewed Areas With No Findings
+
+- [x] New test comments describe original-byte provenance and expected behavior.
+- [x] The focused CTest target remains registered through the existing `decompiler_tests` target; no CMake changes were needed.
+- [x] Test setup uses provider metadata and embedded memory rather than loading external project databases at runtime.
+
+### Validation Results
+
+- [x] `build.bat decompiler`: final run passed 7/7 registered targets; the `decompiler_tests` executable passed all 170 cases.
+- [x] Selected new XML regressions: 6/6 passed in 6.786 seconds of GoogleTest time.
+- [x] `format.bat decompiler`: passed.
+- [x] `git diff --check`: passed.
+- [x] `tidy.bat decompiler --check`: exited successfully but processed 0 files and skipped 128 MSVC module consumers.
+
+### Unresolved Questions
+
+- [x] No implementation question blocks the tests added in this change.
+- [ ] The exact function-by-function coverage status for the rest of the 89-file XML corpus remains to be established.
+
+### Residual Risks
+
+- [x] Other XML files with multiple functions or many `<stringmatch>` assertions may still have partial mappings; the 89-file upstream corpus is not claimed as exhaustive.
+- [x] The earlier union active-member mismatch in `process` case #27 was resolved under `DATATEST-MEDIUM-002`; other XML files may still have partial mappings.
+- [x] A full-project `NEW\build.bat all` run was not performed; the focused decompiler build and tests passed.
+- [x] clang-tidy could not analyze MSVC module consumers with `.ifc` files.
+
+### Final Follow-Up Decision
+
+- [x] Close `DATATEST-MEDIUM-001` for these two fixture files while leaving the remainder of the XML corpus explicitly partial.
+- [x] No critical, high, or medium findings remain open in this addendum; no further remediation offer is pending.
+
+## Test Review Addendum: Corrected union process fixture metadata (2026-09-27)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: the original union_datatype.xml process case #27 regression, its embedded bytes, provider prototype metadata, and the OriginalUnionDatatypeFunctionsCoverXmlCases assertions.
+- [x] Reviewed diff: working-tree changes on branch re/worker-1 against the prior fixture-only state; no commit was created.
+- [x] Date/reviewer: 2026-09-27 UTC, Codex, implementation self-review.
+- [x] Assumptions: XML is a development-time source. The test embeds machine bytes and models the XML parse line extern declaration without reading the XML at runtime.
+- [x] Source inspection: decompiler_datatests.cppm provider metadata and process assertions were compared with union_datatype.xml; FuncProto::updateOutputTypes in ../../src/fspec.cppm was inspected to understand why output typing affected union scoring.
+- [x] Test inspection: all 33 union outcomes remain covered; case #27 now requires ptr->b->bIntField, and the default longField branch requires the XML int4 interpretation.
+- [x] Validation status recorded below.
+- [x] Areas not inspected: the remaining high-count and multi-function XML files outside the already reviewed union, switch, bitfield, divopt, and modulo fixtures.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+### DATATEST-MEDIUM-001: High-count union and switch XML fixtures were represented by narrow synthetic tests
+
+- [x] Remediation status: Resolved. Exact source-byte tests replay all 13 union functions and both switch functions; assertions cover all 33 union outcomes and all 30 switch outcomes.
+- Severity: medium.
+- Affected component: Decompiler XML datatest coverage manifest and executable test map.
+- Source references: OriginalUnionDatatypeFunctionsCoverXmlCases in decompiler_datatests.cppm, OriginalSwitchMaskFunctionsMatchXml in decompiler_datatests.cppm, and the upstream union_datatype.xml and switchmask.xml sources under GHIDRA_SOURCE_DIR.
+- Technical evidence: Before the original-image tests, the 33 union checks across 13 functions and 30 switch checks across two functions were represented only by narrow synthetic examples. The tests now embed the source byte ranges and provider metadata and check the original outcomes.
+- Expected behavior: Important original cases should have executable regression assertions against the original bytes, with manifest coverage reflecting what the tests exercise.
+- Actual behavior: The embedded original images are decompiled in memory and the expected function and case behavior is asserted; no runtime XML dependency was added.
+- Impact: Changes to these original union and switch paths can now fail the owning decompiler test target.
+- Reproduction or failure scenario: Run build.bat decompiler; the owning decompiler_tests target executes both original-image cases and the manifest check.
+- Root cause: The previous file-level coverage mapping treated small synthetic examples as sufficient for large upstream fixtures.
+- Recommended fix: Resolved by adding exact-byte images, source-derived provider metadata, per-case assertions, and manifest mappings.
+- Regression risks: Provider layouts and switch-table targets must remain aligned with the XML; the embedded byte ranges were compared with the source fixture.
+- Relevant tests or validation: OriginalUnionDatatypeFunctionsCoverXmlCases, OriginalSwitchMaskFunctionsMatchXml, manifest coverage checks, exact-byte comparison, and the final focused decompiler build.
+
+### DATATEST-MEDIUM-002: Original process case #27 selected an overlapping union member
+
+- [x] Remediation status: Resolved. The provider metadata now follows the XML prototype declaration, and the regression assertion requires the expected member.
+- Severity: medium.
+- Affected component: Test fixture metadata for union member selection in process; no decompiler runtime source was changed.
+- Source references: original_union_metadata in decompiler_datatests.cppm, the process prototype entry at decompiler_datatests.cppm:2015, exact assertions at decompiler_datatests.cppm:2212-2213, upstream union_datatype.xml parse line extern int4 process(optionunion *ptr,int4 type);, and FuncProto::updateOutputTypes in ../../src/fspec.cppm.
+- Technical evidence: The XML declares process with parse line extern and does not map an explicit return register. The test had used the shared integer_return helper, adding explicit register:0/4 return storage. That size-locked output could be replaced by inferred xunknown4 during native output-type recovery; the resolver then scored the overlapping structa pointer and structb pointer candidates equally for the branch. Leaving return storage unset lets the ABI model supply it, matching the XML setup and preserving the integer evidence used for member selection.
+- Expected behavior: For selector value 3, generated C should read ptr->b->bIntField; the default branch should interpret longField as int4.
+- Actual behavior: With the corrected XML-equivalent prototype metadata, both expressions are asserted exactly and the original union test passes.
+- Impact: The earlier discrepancy was caused by the test's extra ABI metadata, which made it an inaccurate replay of the source XML; it did not demonstrate a confirmed defect in ScoreUnionFields.
+- Reproduction or failure scenario: Before correction, run OriginalUnionDatatypeFunctionsCoverXmlCases with explicit return-storage mapping: the type == 3 branch emitted aFloatField. With the XML-equivalent metadata, the exact bIntField assertion passes.
+- Root cause: The test fixture added custom return storage that the XML does not specify. The resulting size-lock behavior changed the type evidence available during union scoring.
+- Recommended fix: Resolved by constructing the process prototype with return type int4, no explicit return storage, and the source ABI model; the test now rejects the previous fallback.
+- Regression risks: If the architecture's default return convention changes, this test may expose that ABI mismatch. The exact process assertion and the other 32 union outcomes guard the fixture behavior.
+- Relevant tests or validation: OriginalUnionDatatypeFunctionsCoverXmlCases passed within the final build.bat decompiler run: 7/7 CTest targets and 170/170 GoogleTests in decompiler_tests.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] DATATEST-MEDIUM-001 resolved by exact original union and switch fixture tests.
+- [x] DATATEST-MEDIUM-002 resolved by correcting the process return-storage metadata and requiring the XML-expected member.
+- [x] No critical or high findings require remediation.
+
+### Verified Strengths
+
+- [x] Original machine bytes remain embedded in C++ raw strings; tests do not read XML files at runtime.
+- [x] The process prototype now mirrors the source declaration's default ABI return location.
+- [x] Case #27 and the default longField branch have exact semantic assertions.
+- [x] Existing synthetic ProviderUnionFieldSelection remains a separate provider-boundary test.
+
+### Reviewed Areas With No Findings
+
+- [x] ScoreUnionFields scoring source was unchanged; the mismatch came from test metadata that differed from the XML.
+- [x] Original byte chunks, function addresses, and manifest mappings remain unchanged.
+- [x] No CMake target or external runtime data dependency was added.
+
+### Validation Results
+
+- [x] Final build.bat decompiler: passed all 7 registered CTest targets; the decompiler_tests executable passed all 170 cases.
+- [x] format.bat decompiler: passed after the final test edit.
+- [x] tidy.bat decompiler --check: exit 0; clang-tidy processed 0 files and skipped 128 MSVC module consumers because their .ifc files cannot be parsed.
+- [x] git diff --check: passed.
+- [x] No full-project build.bat all run was performed; the edits are confined to the decompiler test fixture, so the focused module workflow was used.
+
+### Unresolved Questions
+
+- [x] No unresolved question remains for DATATEST-MEDIUM-002.
+- [ ] The exact function-by-function coverage status for the remaining upstream XML corpus remains to be established.
+
+### Residual Risks
+
+- [x] Other XML files may still have partial mappings; this task does not claim exhaustive coverage of the 89-file corpus.
+- [x] Static analysis could not inspect MSVC module consumers because their .ifc files are unsupported by the configured clang-tidy workflow.
+
+### Final Follow-Up Decision
+
+- [x] Close DATATEST-MEDIUM-001 and DATATEST-MEDIUM-002 as resolved.
+- [x] No critical or high findings, and no open DATATEST medium findings remain within this XML-review scope. The earlier generic suite-contract finding is superseded by the evidence-backed reassessment below.
+
+## Decompiler Test Coverage Reassessment (2026-09-27)
+
+### Review Metadata and Scope
+
+- [x] **Scope confirmed:** Reassess `services/decompiler/tests`, its CTest registrations, the provider validation boundary, the optional signature-generation path, architecture smoke coverage, and the XML datatest manifest. The goal is to identify important missing regression tests, not to require mechanical one-to-one cloning of every Ghidra test.
+- [x] **Prioritized report:** The concise test recommendations are in [`TEST_COVERAGE_REASSESSMENT.md`](TEST_COVERAGE_REASSESSMENT.md).
+- [x] **Reviewed commit/diff:** Commit `a2738b5a7146eecf0b286888008834d75c32e60c`; the working tree contained no source changes when this reassessment began.
+- [x] **Date/reviewer:** 2026-09-27, Codex.
+- [x] **Assumptions:** Provider contracts and architecture families exposed by the public decompiler API are intended behavior. XML-only commands and database setup are not automatically considered required until equivalent behavior is supported by the provider boundary.
+- [x] **Test inspection:** Inventoried the registered targets and GoogleTest cases in the test modules; inspected the provider contract, architecture smoke, signature references, and datatest manifest cases cited below.
+- [x] **Source inspection:** Inspected provider validation in [`decompiler_impl.cppm`](../src/decompiler_impl.cppm#L63), the public signature fields in [`decompiler.cppm`](../src/decompiler.cppm#L527), signature execution in [`decompiler_impl.cppm`](../src/decompiler_impl.cppm#L2743), and the native [`signature.cppm`](../src/signature.cppm#L228).
+- [x] **Validation status:** Read-only source/test inventory and `git diff --check` after report edits. No build or tests were run because this task changes only review documentation and requests a coverage assessment.
+- [x] **Areas not inspected:** The full implementation of every native decompiler algorithm was not line-reviewed; the 89 XML files were counted and their manifest statuses inspected, but their individual commands and every `<stringmatch>` were not all re-audited assertion by assertion. No compiler coverage instrumentation was run.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+### DECOMPILER-TEST-MEDIUM-001: Provider validation has only one malformed-arity regression case
+
+- [ ] **Remediation status:** Open; add focused provider-boundary tests before substantially extending opcode or storage conversion rules.
+- **Severity:** medium.
+- **Affected component:** `Decompiler` provider input validation before native p-code emission.
+- **Source references:** [`validate_storage` and `validate_instruction`](../src/decompiler_impl.cppm#L63), [`validate_provider_pcode_arity`](../src/decompiler_impl.cppm#L164), the single malformed-arity test in [`provider_contract_tests.cppm`](provider_contract_tests.cppm#L98), and existing frontend error tests in [`decompiler_tests.cppm`](decompiler_tests.cppm#L46), [`decompiler_tests.cppm`](decompiler_tests.cppm#L148), and [`decompiler_tests.cppm`](decompiler_tests.cppm#L160).
+- **Technical evidence:** The frontend validates empty/zero-sized and overflowing storage, address-space bounds, instruction ranges, invalid opcodes, and exact/minimum input counts for many p-code opcode families. Current negative tests cover invalid function range, instruction address overflow, an invalid opcode, and one `BRANCH` with zero inputs. They do not pin the other arity classes or malformed storage cases; the `LOAD`/`STORE` compatibility forms also have no malformed-input assertion.
+- **Expected behavior:** Malformed provider records from each distinct validation class are rejected before native emission with a stable, useful diagnostic; valid canonical and legacy memory operands remain accepted.
+- **Actual behavior:** The implementation contains the guards, but the regression suite directly exercises only the empty-input `BRANCH` arity guard among those p-code arity checks.
+- **Impact:** A regression in an untested guard could pass the suite and expose the native emitter to undersized operands, invalid storage, or wrapped address ranges. No current runtime defect was confirmed.
+- **Reproduction or failure scenario:** Change or remove one `validate_provider_pcode_arity` case—for example a binary operation, variable-tail operation, or `LOAD`/`STORE` selector form—while leaving the `BRANCH` case intact; the present negative tests have no assertion for that class.
+- **Root cause:** The initial regression test protects the particular out-of-bounds `BRANCH` failure that motivated the boundary check, but the test set did not grow with the validator's wider rules.
+- **Recommended fix:** Add table-driven boundary tests for representative exact, minimum/variable-tail, and memory-selector arity rules, plus zero-size, unknown-space, and address-range overflow storage. Assert the provider-facing error and that malformed input never reaches native analysis. Keep expected arities tied to the public p-code contract rather than deriving expected values from the implementation under test.
+- **Regression risks:** A test table that duplicates the validator's switch verbatim can mirror the same mistake; use explicit contract cases and include accepted neighboring inputs to avoid over-restricting valid providers.
+- **Relevant tests or validation:** Existing `ProviderContract.RejectsMalformedPcodeArityBeforeNativeEmission`; no tests were executed in this review.
+
+### DECOMPILER-TEST-MEDIUM-002: Real non-x86 instruction bytes do not run through native decompilation
+
+- [ ] **Remediation status:** Open; add at least one complete real-instruction end-to-end case for a supported non-x86 target.
+- **Severity:** medium.
+- **Affected component:** Architecture-specific provider integration with native flow, SSA, and C output.
+- **Source references:** [`architecture_cases`](decompiler_architecture_tests.cppm#L201), [`ArchitectureProviders.DecodesLocalSlas`](decompiler_architecture_tests.cppm#L294), all end-to-end example construction in [`decompiler_tests.cppm`](decompiler_tests.cppm#L170), and the processor ABI cases in [`native_paramstore_tests.cppm`](native_paramstore_tests.cppm#L855).
+- **Technical evidence:** The local architecture test decodes actual ARM32 and x86-32 instructions, then checks that a `Decompiler` can be constructed; it does not call `decompile`. The multi-step example fixtures use `x86-64.sla`. MIPS, PPC, and AArch64 have useful native parameter-storage tests, but those tests do not run a real instruction through the complete native analysis pipeline.
+- **Expected behavior:** At least one real non-x86 function body should pass from the project-owned SLA through provider p-code materialization, native control-flow/SSA analysis, and rendered output, with architecture-relevant register, return, and memory behavior asserted.
+- **Actual behavior:** Non-x86 decoding is a smoke check and multi-architecture ABI coverage stops at parameter storage; the full function-level path is only exercised with x86-64 fixtures.
+- **Impact:** A change to architecture register mapping, instruction flow, endian handling, or return-value recovery could leave the decoder smoke and isolated ABI tests green while breaking actual lifting on that target.
+- **Reproduction or failure scenario:** Introduce a mismatch in the ARM register or return mapping that still decodes the current `mov` and permits `Decompiler` construction; `ArchitectureProviders.DecodesLocalSlas` does not perform analysis or assert generated semantics.
+- **Root cause:** The architecture test was designed as a provider construction/decode inventory, while full semantic examples were authored around one x86-64 SLA fixture.
+- **Recommended fix:** Extend the ARM32 local-SLA fixture with a bounded function that returns a known constant and assert its p-code plus native result. Add AArch64 end-to-end coverage when a project-owned compiled AArch64 SLA fixture is available; keep the existing MIPS/PPC ABI tests as separate lower-level coverage.
+- **Regression risks:** Exact output can vary with calling-convention metadata; assert the return/register semantics and meaningful C result rather than unrelated formatting.
+- **Relevant tests or validation:** `ArchitectureProviders.DecodesLocalSlas`, `DecompilerExamples.*`, and `NativeParamStore.{Ppc64BigEndian,Mips32BigEndian,Aarch64Cdecl}`; no tests were executed in this review.
+
+### DECOMPILER-TEST-MEDIUM-003: Signature generation is an untested public analysis branch
+
+- [ ] **Remediation status:** Open; add a reference-backed signature test if signature output remains a supported result contract.
+- **Severity:** medium.
+- **Affected component:** Native `GraphSigManager` execution and `DecompilationResult` signature artifacts.
+- **Source references:** [`FunctionDescription.generate_signature` and signature settings](../src/decompiler.cppm#L527), [`GraphSigManager`](../src/signature.cppm#L228), [`GraphSigManager::generate`](../src/signature.cppm#L1211), and the optional normalize/signature/rebuild branch in [`decompiler_impl.cppm`](../src/decompiler_impl.cppm#L2743). No decompiler test references `generate_signature` or `GraphSigManager`.
+- **Technical evidence:** The API exposes signature feature hashes, an overall hash, direct call addresses, and status flags. `generate_signature` defaults to false, and the implementation has a separate path that selects `normalize`, runs signature generation, restores the action, and rebuilds analysis for normal C output. The existing tests do not set the flag or assert any signature result.
+- **Expected behavior:** A small deterministic function produces the expected feature sequence/hash and call list when requested, while normal C output remains valid; requesting no signature leaves the signature artifacts empty/default.
+- **Actual behavior:** Every test uses the default-disabled path, so both signature extraction and the recovery of ordinary decompilation after signature normalization are untested.
+- **Impact:** Signature matching can return empty or incorrect data, or its specialized action transition can disturb normal output, without failing current tests. This affects the optional signature feature rather than default decompilation.
+- **Reproduction or failure scenario:** A change to signature settings, iteration limits, feature ordering, or action restoration can break a caller that sets `generate_signature=true`; the current suite never takes that branch.
+- **Root cause:** Signature generation is an opt-in addition to the public result and has no owning test case/module.
+- **Recommended fix:** Add one small end-to-end fixture whose feature vector and overall hash are pinned against an independent result from the original/native reference; assert call-address collection, default-disabled behavior, and equality of ordinary C output with signature generation enabled and disabled.
+- **Regression risks:** Golden feature hashes are intentionally sensitive to algorithm changes; record their reference provenance and avoid comparing incidental C formatting beyond the signature-path preservation contract.
+- **Relevant tests or validation:** `FunctionDescription`, `DecompilationResult`, and the signature branch cited above; no signature test currently exists and no tests were executed in this review.
+
+#### low
+
+### DECOMPILER-TEST-LOW-001: CLI tests cover help but not direct-mode parsing or execution
+
+- [ ] **Remediation status:** Open; useful after the core provider and architecture cases above.
+- **Severity:** low.
+- **Affected component:** Developer-facing standalone decompiler CLI.
+- **Source references:** [`parse_options`](../cli/decompiler_cli.cppm#L277), [`run_direct`](../cli/decompiler_cli.cppm#L859), and the sole CLI CTest registration [`decompiler_cli_help`](../CMakeLists.txt#L86).
+- **Technical evidence:** CMake registers only `decompiler_cli --help`. The CLI parser handles SLA and hex inputs, ranges, architecture metadata, symbols, types, prototypes, variables, child functions, jump tables, and output selection; there is no test for a valid direct decompilation or a representative parse failure.
+- **Expected behavior:** A documented minimal direct command should run and emit the requested artifact, while malformed hex, missing required options, and invalid ranges should return a clear diagnostic and nonzero exit status.
+- **Actual behavior:** The help command's exit status is the only CLI behavior registered with CTest.
+- **Impact:** CLI regressions can break reproducible manual decompilation and diagnostic workflows while all native library tests pass.
+- **Reproduction or failure scenario:** Break `--hex` parsing or `--sla`/`--hex` required-option validation; `decompiler_cli_help` remains green.
+- **Root cause:** CLI behavior is implemented in the executable module but its test registration currently exercises only help dispatch.
+- **Recommended fix:** Add a small CLI integration test for one known byte fixture and table-driven invalid-input cases; keep it separate from native algorithm tests.
+- **Regression risks:** CLI tests should use repository-owned SLA fixtures and deterministic output sections, not depend on machine-specific paths or compare the entire verbose output unnecessarily.
+- **Relevant tests or validation:** `decompiler_cli_help`; no tests were executed in this review.
+
+### Finding Remediation Status
+
+- [ ] `DECOMPILER-TEST-MEDIUM-001` — provider validation family coverage remains open.
+- [ ] `DECOMPILER-TEST-MEDIUM-002` — full non-x86 instruction-to-C coverage remains open.
+- [ ] `DECOMPILER-TEST-MEDIUM-003` — signature-generation path coverage remains open.
+- [ ] `DECOMPILER-TEST-LOW-001` — direct CLI behavior coverage remains open.
+- [x] No critical- or high-severity test gap was established in this reassessment.
+- [x] The historic generic `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` was superseded by the evidence-backed items above; cancellation/persistence/replay are not separately proposed for the decompiler module.
+
+### Verified Strengths
+
+- [x] `native_scalar_tests.cppm` covers multi-precision integer and floating formats/operations, including NaNs, subnormals, infinities, precision, and rounding cases.
+- [x] `native_circlerange_tests.cppm` exercises range operations and includes an element-enumeration oracle.
+- [x] `native_marshal_tests.cppm`, `native_type_tests.cppm`, `native_funcproto_tests.cppm`, and `native_paramstore_tests.cppm` have substantive direct algorithm tests, including packed/XML errors and multiple endian/ABI models.
+- [x] `metadata_provider_tests.cppm`, `provider_contract_tests.cppm`, and `provenance_mapping_tests.cppm` exercise provider metadata, memory-space forwarding, malformed p-code, and bidirectional provenance.
+- [x] The x86-64 end-to-end examples and the original union, bitfield, divopt, modulo, and switchmask fixtures use embedded bytes; tests do not read XML fixtures at runtime.
+- [x] The recent `DATATEST-MEDIUM-001/002` union/switch work is now source-byte-backed and requires the expected union member instead of accepting the old fallback.
+
+### Reviewed Areas With No Findings
+
+- [x] The direct native test modules inspected through their registered names and README mapping provide meaningful focused coverage; no specific new gaps were established for their listed scalar, marshal, type, circle-range, function-prototype, or parameter-storage contracts in this scope.
+- [x] CTest ownership is explicit for the decompiler engine, provider frontend, architecture, parameter storage, function prototypes, circle ranges, metadata, and CLI-help targets.
+- [x] Test setup uses provider-owned metadata and embedded bytes rather than requiring the XML harness at runtime.
+
+### XML Corpus Coverage Status
+
+- [x] The upstream corpus currently contains 89 XML files and 733 `<stringmatch>` elements. The manifest marks 52 files as having semantic test mappings and 37 as not portable; the latter account for 188 source matches.
+- [x] These figures are inventory counts, not a claim that 545 individual matches are asserted: the manifest maps files to tests, not XML match IDs to assertions. `longdouble.xml` is explicitly marked semantic/ported while its reason and README say all 15 source matches remain unresolved.
+- [x] This is a known completeness limit, but it does not justify mechanically porting all remaining files. Several require XML-only commands, unavailable processor SLAs, or database/global setup. Prioritize cases when their semantics are supported and relevant to a target architecture.
+
+### Validation Results
+
+- [x] Inspected CMake test registration, test inventory, relevant test implementations, API contracts, and cited source lines.
+- [x] Counted original XML files and `<stringmatch>` elements through `GHIDRA_SOURCE_DIR`; no XML file is opened by runtime tests.
+- [x] `git diff --check` passed after the report edit.
+- [x] No build, test, formatter, or static-analysis command was run: this was a read-only coverage review with documentation output only.
+- [x] No coverage instrumentation or per-XML assertion matching script is available in this review; individual XML commands and match statements were not compared exhaustively.
+
+### Unresolved Questions
+
+- [ ] Which non-x86 architecture is the first required full-lifting target: ARM32, AArch64, MIPS, PPC, or another processor?
+- [ ] Is signature feature generation a stable supported contract that requires a golden reference test now, or is it still experimental?
+- [ ] Is exhaustive per-`<stringmatch>` XML parity a project acceptance goal, or should the manifest continue to track semantic coverage by supported provider capability?
+
+### Residual Risks
+
+- [x] No source-line or runtime-code coverage metric was generated; this review identifies specific contract gaps but cannot certify every branch in the large native engine.
+- [x] The current XML manifest can identify unmapped files but cannot calculate exact assertion coverage per source match.
+- [x] The report does not treat unsupported legacy XML setup as a confirmed decompiler defect or as an immediate obligation to create synthetic equivalents.
+
+### Final Follow-Up Decision
+
+- [x] No critical or high findings are proposed.
+- [ ] The highest-priority open findings are `DECOMPILER-TEST-MEDIUM-001`, `DECOMPILER-TEST-MEDIUM-002`, and `DECOMPILER-TEST-MEDIUM-003`, in that order; no implementation began as part of this review.
+- [ ] `DECOMPILER-TEST-LOW-001` can follow if CLI regression coverage is desired.
