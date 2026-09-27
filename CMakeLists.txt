@@ -10,6 +10,52 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(CTest)
 
+option(RECODE_ENABLE_VTUNE_PROFILING
+    "Enable Intel VTune Profiler support for the selected CTest suite"
+    OFF
+)
+set(RECODE_VTUNE_PROFILE_MODE "all" CACHE STRING
+    "Build mode label used to name Intel VTune result files"
+)
+set(RECODE_VTUNE_TEST_FILTER "" CACHE STRING
+    "Optional CTest regular expression used by Intel VTune profiling"
+)
+set(RECODE_VTUNE_GTEST_FILTER "" CACHE STRING
+    "Optional GoogleTest case filter used by Intel VTune profiling"
+)
+set(RECODE_VTUNE_TEST_ENV "" CACHE STRING
+    "Optional environment assignment passed to the profiled CTest run"
+)
+mark_as_advanced(RECODE_VTUNE_PROFILE_MODE RECODE_VTUNE_TEST_FILTER RECODE_VTUNE_GTEST_FILTER RECODE_VTUNE_TEST_ENV)
+
+if(RECODE_ENABLE_VTUNE_PROFILING)
+    find_program(RECODE_VTUNE_EXECUTABLE
+        NAMES vtune.exe vtune
+        HINTS ENV PATH
+        NO_DEFAULT_PATH
+        DOC "Path to the Intel VTune Profiler command-line executable"
+    )
+
+    if(NOT RECODE_VTUNE_EXECUTABLE)
+        find_program(RECODE_VTUNE_EXECUTABLE
+            NAMES vtune.exe vtune
+            HINTS "C:/Program Files (x86)/Intel/oneAPI/vtune/latest/bin64"
+            NO_DEFAULT_PATH
+            DOC "Path to the Intel VTune Profiler command-line executable"
+        )
+    endif()
+
+    if(NOT RECODE_VTUNE_EXECUTABLE OR NOT EXISTS "${RECODE_VTUNE_EXECUTABLE}")
+        message(FATAL_ERROR
+            "Intel VTune Profiler was requested but vtune.exe was not found. "
+            "Add its bin64 directory to PATH or install it under "
+            "C:/Program Files (x86)/Intel/oneAPI/vtune/latest/bin64."
+        )
+    endif()
+
+    message(STATUS "Intel VTune Profiler: ${RECODE_VTUNE_EXECUTABLE}")
+endif()
+
 add_subdirectory(core)
 add_subdirectory(runtime)
 add_subdirectory(services)
@@ -59,4 +105,21 @@ if(BUILD_TESTING)
     list(APPEND RECODE_TEST_EXECUTABLES decompiler_cli)
     list(REMOVE_DUPLICATES RECODE_TEST_EXECUTABLES)
     add_custom_target(recode_all_test_executables DEPENDS ${RECODE_TEST_EXECUTABLES})
+
+    if(RECODE_ENABLE_VTUNE_PROFILING)
+        add_custom_target(recode_profile_tests
+            COMMAND "${CMAKE_COMMAND}"
+                "-DRECODE_VTUNE_EXECUTABLE=${RECODE_VTUNE_EXECUTABLE}"
+                "-DRECODE_CTEST_COMMAND=${CMAKE_CTEST_COMMAND}"
+                "-DRECODE_VTUNE_BUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DRECODE_VTUNE_PROFILE_MODE=${RECODE_VTUNE_PROFILE_MODE}"
+                "-DRECODE_VTUNE_TEST_FILTER=${RECODE_VTUNE_TEST_FILTER}"
+                "-DRECODE_VTUNE_GTEST_FILTER=${RECODE_VTUNE_GTEST_FILTER}"
+                "-DRECODE_VTUNE_TEST_ENV=${RECODE_VTUNE_TEST_ENV}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_vtune_tests.cmake"
+            USES_TERMINAL
+            COMMENT "Running the selected CTest suite under Intel VTune Profiler"
+            VERBATIM
+        )
+    endif()
 endif()

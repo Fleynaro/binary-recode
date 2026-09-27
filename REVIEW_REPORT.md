@@ -1,4 +1,4 @@
-# Independent Two-Commit Code Review
+﻿# Independent Two-Commit Code Review
 
 ## Review Metadata
 
@@ -389,3 +389,143 @@
 ### Follow-Up Decision
 
 - [x] No critical, high, or medium findings require remediation; no follow-up fix IDs are outstanding.
+
+## Review Addendum: VTune GTest Profiling Integration
+
+### Review Metadata
+
+- [x] **Date:** 2026-09-27.
+- [x] **Reviewer:** Codex, primary agent.
+- [x] **Scope:** Uncommitted task diff versus the current worktree `HEAD`, covering [CMakeLists.txt](CMakeLists.txt#L13), [build.bat](build.bat#L310), [scripts/run_vtune_tests.cmake](scripts/run_vtune_tests.cmake#L1), [AGENTS.md](AGENTS.md#L109), and [README.md](README.md#L45).
+- [x] **Assumptions:** Windows/MSVC, CMake/CTest, and an installed Intel VTune CLI are the intended runtime. Profiling must remain opt-in, should preserve the existing test-mode filter, and should return failure when either collection or the selected tests fail.
+- [x] **Areas not inspected:** The CMake PATH-discovery branch was source-inspected but not executed with VTune on PATH because the current session found VTune only in the configured fallback installation directory. Other supported VTune versions and non-Windows hosts were not exercised.
+
+### Review Status
+
+- [x] Scope confirmation: all five task-changed files and the helper script were inspected against the working diff.
+- [x] Source inspection: option defaults, executable discovery, batch argument handling, target invocation, test filtering, CSV generation, failure propagation, and DbgEng child-process handling were inspected.
+- [x] Test inspection: focused and full CTest registrations/results were inspected; no new C++ test fixture or test source was introduced.
+- [x] Validation status: full profiled test suite passed 56/56, with focused profiled and unprofiled modes also passing; exact results are recorded below.
+
+### Findings: critical
+
+- [x] No findings.
+
+### Findings: high
+
+- [x] No findings.
+
+### Findings: medium
+
+- [x] No findings.
+
+### Findings: low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] [CMakeLists.txt](CMakeLists.txt#L13) defaults profiling to off, searches PATH before the specified oneAPI location, and reports a direct remediation message when VTune cannot be found.
+- [x] [build.bat](build.bat#L310) accepts the profile switch in any position with existing switches, validates unsupported combinations before clean-build deletion, forwards the selected test filter, and invokes the dedicated profile target only when requested.
+- [x] [scripts/run_vtune_tests.cmake](scripts/run_vtune_tests.cmake#L13) creates unique timestamped output paths, profiles CTest child processes, writes the function-grouped CSV beside retained raw data, attempts report export after a test/collection failure, and preserves a non-zero final result.
+- [x] The DbgEng-specific strategy was validated: VTune samples `win_dbg_eng_tests.exe` while the debuggee remains under DbgEng control; both the focused debugger run and final full suite passed.
+- [x] Agent and project documentation explain installation, PATH/fallback lookup, opt-in usage, output location, short-run sampling limits, and unsupported modes.
+
+### Reviewed Areas With No Findings
+
+- [x] Default-off behavior and CMake's PATH-then-fallback executable lookup.
+- [x] `build.bat` option parsing, mode filter forwarding, unsupported argument combinations, and profile-target gating.
+- [x] Native Windows path handling for VTune's result/report arguments.
+- [x] Selected CTest execution, child process capture, raw-result retention, CSV export, and error propagation.
+- [x] DbgEng test compatibility and corresponding user/agent documentation.
+
+### Validation Results
+
+- [x] `cmd /c build.bat hello` passed without profiling; the final run completed in about 6.7 seconds.
+- [x] `cmd /c build.bat hello --profile` passed and exported `build/vtune/hello-20260927-130108-5d61c5-hotspots.csv`.
+- [x] `cmd /c build.bat debugger --profile` passed 1/1 after the DbgEng process strategy was added.
+- [x] `cmd /c build.bat bsim --profile` passed and exercised multi-test filter forwarding.
+- [x] `cmd /c build.bat all --profile` passed 56/56 tests; CTest reported 320.96 seconds and VTune wrote `build/vtune/all-20260927-124940-225c02-hotspots.csv` (3,526,195 bytes).
+- [x] A direct VTune Hotspots smoke launched by executable name from a temporary PATH addition passed in 5.6 seconds.
+- [x] A later PATH-prepended `hello --profile` wrapper run passed CTest and exported a 971-byte CSV, but VTune returned `Access violation`; the helper surfaced exit code 1. The configured build cache already held the fallback executable path, so that run did not exercise fresh CMake PATH discovery.
+- [x] Unsupported profile combinations returned exit code 2; `ctest --test-dir build -N` confirmed 56 registered tests; `git diff --check` passed.
+- [x] The first full profiled run failed 55/56 because VTune followed the DbgEng debuggee and that test timed out; after correcting the strategy, the focused debugger and full-suite validations passed. This exploratory failure and resolution are documented in the task execution report.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No unresolved questions block the delivered behavior.
+- [x] The fallback discovery path was exercised successfully. A direct CLI smoke from PATH passed, but fresh CMake PATH-first discovery was not runtime-tested because the existing build cache retained the fallback executable path.
+- [x] One focused VTune wrapper invocation returned `Access violation` after its test passed and CSV export completed; the separate direct PATH CLI smoke passed, and the final full profile run passed. The isolated abnormal exit's cause remains uncertain; the helper intentionally treats any non-zero VTune result as failure.
+- [x] Very short suites can yield few samples, and raw VTune result directories can be large; these expected constraints are described in [AGENTS.md](AGENTS.md#L109) and [README.md](README.md#L45).
+- [x] No source or test areas outside the stated five-file integration scope were changed.
+
+### Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs require remediation; no follow-up fix IDs are outstanding.
+
+## Review Addendum: GoogleTest Case Filter Follow-Up
+
+### Review Metadata
+
+- [x] **Date:** 2026-09-27.
+- [x] **Reviewer:** Codex, primary agent.
+- [x] **Scope:** Follow-up uncommitted diff versus `HEAD`, covering [build.bat](build.bat#L300), [CMakeLists.txt](CMakeLists.txt#L13), [scripts/run_vtune_tests.cmake](scripts/run_vtune_tests.cmake#L1), [AGENTS.md](AGENTS.md#L109), and [README.md](README.md#L45).
+- [x] **Assumptions:** GoogleTest's documented `GTEST_FILTER` environment setting has the same syntax and matching behavior as `--gtest_filter`. CTest selection should include only GoogleTest executables when this option is used.
+- [x] **Areas not inspected:** Every supported build mode was source-inspected, but runtime validation focused on the decompiler mode and the earlier all-mode VTune profile. The full build filter regex was not executed as a complete full-suite run.
+
+### Review Status
+
+- [x] Scope confirmation: the follow-up changes to batch parsing, filter forwarding, CMake cache propagation, helper environment setup, and user/agent documentation were inspected.
+- [x] Source inspection: validated supported modes, missing/duplicate filter diagnostics, filtered CTest selection, normal/profile forwarding, and CSV output path.
+- [x] Test inspection: direct executable exact/wildcard behavior and filtered CTest runs were inspected; no C++ test source changed.
+- [x] Validation status: final ordinary and profiled filtered decompiler workflows passed; final CSV was present and non-empty.
+
+### Findings: critical
+
+- [x] No findings.
+
+### Findings: high
+
+- [x] No findings.
+
+### Findings: medium
+
+- [x] No findings.
+
+### Findings: low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] [build.bat](build.bat#L300) recognizes the equals-form requested by the user and the separated-value form, rejects empty and repeated options, and rejects modes with no GoogleTest executables.
+- [x] [build.bat](build.bat#L330) narrows the decompiler mode to six GoogleTest CTest registrations when a case filter is present, excluding the standalone CLI help check.
+- [x] [scripts/run_vtune_tests.cmake](scripts/run_vtune_tests.cmake#L1) applies the same filter variable in VTune's CTest process, so the profiled path observes the selected GTest cases.
+- [x] The profiled command line recorded `GTEST_FILTER=NativeType.CastBasic`, and the run produced a non-empty function-level CSV.
+
+### Reviewed Areas With No Findings
+
+- [x] Batch argument parsing with the filter before or after `--profile`, including quoted PowerShell syntax.
+- [x] Filter semantics for exact and wildcard test selectors.
+- [x] Filter selection of GTest CTest entries and exclusion of non-GTest decompiler help.
+- [x] CMake cache and VTune helper propagation of the selected pattern.
+- [x] Documentation clarity about mode selection, filter behavior, and short-run sampling limits.
+
+### Validation Results
+
+- [x] Direct `GTEST_FILTER=NativeType.CastBasic` execution ran exactly 1 case; wildcard `NativeType.Cast*` ran 5 cases.
+- [x] PowerShell `build.bat decompiler --gtest_filter='NativeType.CastBasic'` passed 6/6 selected GTest CTest entries.
+- [x] PowerShell `build.bat decompiler --gtest_filter='NativeType.CastBasic' --profile` passed 6/6 entries and exported `build/vtune/decompiler-20260927-134635-8f6f74-hotspots.csv`.
+- [x] Duplicate and missing filter values were rejected before configuration/build.
+- [x] The original integration validation passed `build.bat all --profile`, 56/56 tests; details and its exploratory failures are recorded in the task report.
+- [x] `git diff --check` passed after final code and report updates.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No unresolved question blocks the filtered decompiler workflow.
+- [x] A filtered mode launches each GTest executable registered for that mode; executables without matching cases run zero tests and contribute process startup overhead to very short profiles.
+- [x] Short profiles may have sparse VTune samples, so function rankings become more reliable with longer-running test selections.
+
+### Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs require remediation; no follow-up fix IDs are outstanding.
