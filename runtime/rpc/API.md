@@ -158,7 +158,7 @@ The backend adds `image.preferredImageBase` to `workspace/load`; the existing `i
 | `function/resolveAddress` | `{ imageId, address }` | `FunctionSummary` or `null` when no function owns the address. Address strings accept the contract's canonical address form. |
 | `function/dependencies` | `{ functionId }` | `FunctionId[]` for direct function dependencies. |
 | `cfg/get` | `{ functionId }` | `ControlFlowGraph`: entry block, basic blocks, typed edges, and version. |
-| `highPcode/get` | `{ functionId }` | `HighPcodeGraph`: operations, SSA values/uses, instruction mapping, rendered text, and version. |
+| `highPcode/get` | `{ functionId }` | `HighPcodeGraph`: operations, SSA values/uses, instruction mapping, rendered text, and version. Addressable source variables also carry optional `symbolId`, current `symbolName`, and `displayType`; each value's `space`, `offset`, and `size` describe its RAM, register, or stack storage for debugger inspection. RAM offsets are preferred-image addresses and must be mapped through the exact loaded image before a process-memory read. |
 | `instructions/get` | `InstructionRangeRequest`: `imageId`, `startAddress`, `endAddress`, optional `maxInstructions`. | `InstructionRangeResponse`: instructions, range boundary flags, and version. |
 | `decompiler/get` | `{ functionId }` | `DecompilerDocument`: C source text and source version. |
 | `instruction/delete` | `DeleteInstructionRequest`: `imageId`, `functionId`, `address`. | `DeleteInstructionResponse`: deleted address, updated function metadata, instruction version, and CFG. |

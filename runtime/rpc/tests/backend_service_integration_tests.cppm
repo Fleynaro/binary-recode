@@ -799,6 +799,24 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
                      "Unknown function");
 }
 
+/// Verifies that decompiler symbols retain their storage address and current source name for debugger evaluation.
+TEST_F(BackendServiceIntegrationTest, HighPcodeValuesExposeDebuggerSymbolStorage) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140001000");
+    const auto response = service().handle("highPcode/get", object({{"functionId", function_id}}));
+    const auto& values = response.at("values").array();
+    const auto global = std::ranges::find_if(values, [](const auto& value) {
+        return value.find("symbolId") != nullptr && value.at("space").string() == "ram" &&
+               value.at("offset").string() == "0x14000302C";
+    });
+
+    ASSERT_NE(global, values.end()) << "the decompiler did not retain the referenced global's RAM storage";
+    EXPECT_EQ(global->at("symbolId").string(), "global.ram.0x14000302C");
+    EXPECT_EQ(global->at("size").integer(), 4);
+    EXPECT_FALSE(global->at("symbolName").string().empty());
+    EXPECT_FALSE(global->at("displayType").string().empty());
+}
+
 /// Verifies bounded listing pages, random address resolution, control-flow edges, and malformed ranges.
 TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

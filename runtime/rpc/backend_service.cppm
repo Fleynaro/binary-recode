@@ -3227,6 +3227,7 @@ private:
         artifact.source = result->c_source;
         artifact.signature = function_signature_for_source(function, result->c_source);
         artifact.high_pcode = result->high_pcode;
+        const auto data_objects = facade_->query()->data_objects();
         std::map<std::uint32_t, std::string> value_labels;
         std::map<std::uint32_t, std::vector<std::string>> value_uses;
         for (const auto& varnode : result->varnode_provenance)
@@ -3238,6 +3239,59 @@ private:
             JsonValue::Array uses;
             for (const auto& use : value_uses[varnode.create_index])
                 uses.emplace_back(use);
+            std::optional<std::string> symbol_id;
+            std::string symbol_name = varnode.high_variable_name;
+            std::optional<std::string> display_type;
+            if (!varnode.high_variable_name.empty() && (varnode.space == "ram" || varnode.space == "register" ||
+                                                        varnode.space == "stack" || varnode.space == "unique")) {
+                const bool global = varnode.space == "ram";
+                symbol_id =
+                    global ? global_symbol_id(varnode.space, varnode.offset)
+                           : function.key.entity.value() +
+                                 (varnode.space == "stack" || varnode.space == "unique" ? ".local." : ".parameter.") +
+                                 std::to_string(varnode.create_index);
+                if (global) {
+                    if (const auto rename = global_renames_.find(*symbol_id); rename != global_renames_.end())
+                        symbol_name = rename->second.second;
+                } else {
+                    // One source rename applies to every SSA varnode sharing the HighVariable's old identifier.
+                    for (const auto& [renamed_id, rename] : variable_renames_)
+                        if (renamed_id.starts_with(function.key.entity.value() + ".") &&
+                            rename.first == varnode.high_variable_name) {
+                            symbol_name = rename.second;
+                            break;
+                        }
+                }
+
+                std::string type_id;
+                if (global) {
+                    const core::Address address{core::AddressSpaceId{varnode.space}, varnode.offset};
+                    const auto data_object = std::ranges::find_if(
+                        data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
+                    if (data_object != data_objects.end())
+                        type_id = data_object->type.value();
+                    if (const auto type = global_type_overrides_.find(*symbol_id); type != global_type_overrides_.end())
+                        type_id = type->second;
+                    if (type_id.empty())
+                        type_id = primitive_global_type_id(varnode.size);
+                } else {
+                    const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                        return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
+                    });
+                    if (variable != function.variables.end()) {
+                        type_id = variable->type.value();
+                    } else if (function.signature) {
+                        const auto parameter =
+                            std::ranges::find_if(function.signature->parameters, [&](const auto& candidate) {
+                                return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
+                            });
+                        if (parameter != function.signature->parameters.end())
+                            type_id = parameter->type.value();
+                    }
+                }
+                if (!type_id.empty())
+                    display_type = type_name_for_id(type_id);
+            }
             auto value = object({
                                     {"id", high_pcode_value_id(varnode.create_index)},
                                     {"label", value_labels.at(varnode.create_index)},
@@ -3250,6 +3304,14 @@ private:
                              .object();
             if (!varnode.high_variable_name.empty())
                 value.emplace("highVariable", varnode.high_variable_name);
+            if (symbol_id) {
+                // Keep the native storage provenance tied to the exact source symbol token so DAP can
+                // map image RAM, register, and stack locations without treating C names as registers.
+                value.emplace("symbolId", *symbol_id);
+                value.emplace("symbolName", symbol_name);
+                if (display_type)
+                    value.emplace("displayType", *display_type);
+            }
             if (varnode.defining_op)
                 value.emplace("definingOperationId", high_pcode_operation_id(*varnode.defining_op));
             artifact.high_pcode_values.emplace_back(JsonValue{std::move(value)});
@@ -3313,7 +3375,6 @@ private:
                 replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
 
         std::map<std::string, GeneratedGlobalSymbol> globals;
-        const auto data_objects = facade_->query()->data_objects();
         for (const auto& node : result->markup_nodes) {
             if (!node.varnode_ref)
                 continue;

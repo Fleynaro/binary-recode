@@ -1,5 +1,64 @@
 # Runtime RPC Change Review
 
+## Self-Review Addendum: Decompiled Debugger Variable Storage (2026-09-27 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: the new `HighPcodeValue` source identity/name/type fields, their backend projection, and the `highPcode/get` API contract.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: current uncommitted changes in [backend_service.cppm](backend_service.cppm) and [API.md](API.md), relative to the task worktree's `HEAD`.
+- [x] Assumptions: generated High P-Code provenance is the authority for value storage; global runtime reads remain guarded by the frontend's exact analyzed-image/module mapping.
+- [x] Source inspection: symbol identity and rename/type projection, existing global-ID generation, response JSON serialization, and API documentation inspected.
+- [x] Test inspection: [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm) checks RAM address, global ID, size, name, and source type.
+- [x] Validation status: final RPC library/backend build and full RPC integration suite passed after the last C++ correction.
+- [x] Areas not inspected/executed: live DAP-to-native-memory integration was not executed because no live RPC instance was available; non-Windows debugger behavior is outside this Windows DbgEng path.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] Each projected addressable High-Pcode value carries its native space, offset, size, source name, and generated identity together; this avoids inferring data symbols from register-name syntax.
+- [x] RAM variable names respect the current global rename overlay and the response exposes the best available source type.
+- [x] The API reference explicitly requires exact image validation before a preferred-image RAM address is used for runtime process memory.
+
+### Reviewed Areas with No Findings
+
+- [x] Global identity uses the existing `global_symbol_id` format.
+- [x] The extra `data_objects` query is reused by the existing generated-global projection rather than duplicated.
+- [x] The change adds optional response fields and preserves existing High-Pcode fields and request shape.
+
+### Validation Results
+
+- [x] `build.bat rpc --no-test`: final post-format build passed in 21.64 seconds.
+- [x] `build.bat rpc`: final full integration run passed in 263.38 seconds; an earlier full run passed in 264.41 seconds.
+- [x] `format.bat rpc`: passed twice during implementation.
+- [x] `tidy.bat rpc --check`: passed; the wrapper processed one file and skipped 20 module consumers that clang-tidy cannot parse with MSVC IFC modules.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No confirmed defect or blocking question remains in the reviewed RPC diff.
+- [x] Value locations are limited to storage emitted by the current decompiler provenance; complex variable location lists and arbitrary C expression evaluation remain outside this RPC contract.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.
+
 ## Review Metadata and Scope
 
 - [x] Review date: 2026-09-25.

@@ -1,5 +1,63 @@
 # Review Report: Parallel Source-Tree Integration Tests
 
+## Self-Review Addendum: Debugger Symbol Storage Coverage (2026-09-27 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: the new `HighPcodeValuesExposeDebuggerSymbolStorage` integration test in [backend_service_integration_tests.cppm](backend_service_integration_tests.cppm).
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: current uncommitted test change relative to the task worktree's `HEAD`.
+- [x] Assumptions: the checked-in PE fixture contains a function at preferred image address `0x140001000` whose High P-Code references global `0x14000302C`.
+- [x] Test/source inspection: analysis setup, graph query, RAM-space/address selection, and expected identity/name/type assertions inspected.
+- [x] Validation status: the RPC test executable was rebuilt with this test, and the final full-suite run passed after the final C++ correction.
+- [x] Areas not covered: this test validates backend storage metadata, not DAP value reading or Windows process-memory correctness.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] The test requires the global to be represented in RAM space at the exact preferred-image address.
+- [x] It verifies the existing global identity format, nonempty generated source name/type, and the expected four-byte size.
+- [x] The test has an English comment explaining its setup and behavioral contract.
+
+### Reviewed Areas with No Findings
+
+- [x] `ensure_analyzed()` failure is reported through the fixture diagnostic.
+- [x] The test selects by both source identity and storage address rather than relying on response ordering.
+- [x] Existing High-Pcode assertions remain unchanged.
+
+### Validation Results
+
+- [x] The updated integration test compiled into `recode_runtime_rpc_tests.exe`.
+- [x] Earlier full RPC CTest run passed in 264.41 seconds.
+- [x] Final full RPC CTest rerun after the final C++ correction passed in 263.38 seconds.
+- [x] Final post-format RPC target build passed with `build.bat rpc --no-test`.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No confirmed test defect remains.
+- [x] Runtime module relocation and DbgEng memory-read behavior are covered by separate frontend mapping logic and are not exercised by this backend fixture test.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.
+
 ## Review Metadata
 
 - [x] Scope confirmed: generated function source-tree assertions in [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm).
