@@ -79,6 +79,26 @@ inline constexpr std::uint32_t execution_step_over = 0;
     return native_error(operation, text.str());
 }
 
+/// Converts validated UTF-8 launch arguments to UTF-16 for DbgEng's wide process-creation API.
+[[nodiscard]] inline core::Result<std::wstring> utf8_to_wide(std::string_view value, std::string_view field) {
+    if (value.find('\0') != std::string_view::npos)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Debugger launch " + std::string{field} + " contains a null byte"));
+    if (value.empty())
+        return std::wstring{};
+    const int required =
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
+    if (required <= 0)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Debugger launch " + std::string{field} + " is not valid UTF-8"));
+    std::wstring result(static_cast<std::size_t>(required), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), result.data(),
+                            required) != required)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Debugger launch " + std::string{field} + " could not be converted"));
+    return result;
+}
+
 /// Owns one COM-like DbgEng interface and releases it exactly once.
 template <class Interface> class NativePtr final {
 public:
@@ -874,19 +894,41 @@ private:
         if (request.program.empty())
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument, "Debugger launch requires a program path"));
-        if (!request.working_directory.empty() || !request.environment.empty() || !request.inherit_environment)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::unsupported,
-                "WinDbgEng CreateProcess does not expose portable working-directory or environment requests",
-                "Launch with inherited environment/default working directory or use a backend that supports those "
-                "controls."));
         state_.store(model::SessionState::launching, std::memory_order_release);
-        std::string command_line = quote_command_line(request.program.string());
-        for (const auto& argument : request.arguments)
-            command_line += " " + quote_command_line(argument);
-        std::vector<char> mutable_command(command_line.begin(), command_line.end());
-        mutable_command.push_back('\0');
-        const HRESULT result = client_.get()->CreateProcess(0, mutable_command.data(), DEBUG_PROCESS);
+        detail::NativePtr<IDebugClient5> wide_client;
+        const HRESULT query_result =
+            client_.get()->QueryInterface(__uuidof(IDebugClient5), reinterpret_cast<void**>(wide_client.put()));
+        if (FAILED(query_result)) {
+            state_.store(model::SessionState::failed, std::memory_order_release);
+            return std::unexpected(detail::hresult_error("IDebugClient5::QueryInterface", query_result));
+        }
+        std::wstring command_line = quote_command_line(request.program.native());
+        for (const auto& argument : request.arguments) {
+            auto wide_argument = detail::utf8_to_wide(argument, "argument");
+            if (!wide_argument) {
+                state_.store(model::SessionState::failed, std::memory_order_release);
+                return std::unexpected(wide_argument.error());
+            }
+            command_line.push_back(L' ');
+            command_line += quote_command_line(*wide_argument);
+        }
+        std::optional<std::wstring> environment;
+        if (!request.inherit_environment || !request.environment.empty()) {
+            auto block = make_environment_block(request);
+            if (!block) {
+                state_.store(model::SessionState::failed, std::memory_order_release);
+                return std::unexpected(block.error());
+            }
+            environment = std::move(*block);
+        }
+        DEBUG_CREATE_PROCESS_OPTIONS create_options{};
+        create_options.CreateFlags = DEBUG_PROCESS;
+        const auto working_directory =
+            request.working_directory.empty() ? std::wstring{} : request.working_directory.native();
+        const HRESULT result =
+            wide_client.get()->CreateProcess2Wide(0, command_line.data(), &create_options, sizeof(create_options),
+                                                  working_directory.empty() ? nullptr : working_directory.c_str(),
+                                                  environment ? environment->c_str() : nullptr);
         if (FAILED(result)) {
             state_.store(model::SessionState::failed, std::memory_order_release);
             return std::unexpected(detail::hresult_error("IDebugClient::CreateProcess", result));
@@ -1377,18 +1419,83 @@ private:
                               }});
     }
 
-    /// Quotes one command-line token using the Windows process creation grammar.
-    [[nodiscard]] static std::string quote_command_line(const std::string& value) {
-        if (value.find_first_of(" \t\"") == std::string::npos)
-            return value;
-        std::string result{"\""};
-        for (const char character : value) {
-            if (character == '"')
-                result += '\\';
-            result += character;
+    /// Quotes one UTF-16 command-line token using the Windows backslash-and-quote parsing rules.
+    [[nodiscard]] static std::wstring quote_command_line(std::wstring_view value) {
+        std::wstring result{L"\""};
+        std::size_t backslashes{};
+        for (const wchar_t character : value) {
+            if (character == L'\\') {
+                ++backslashes;
+                continue;
+            }
+            if (character == L'\"')
+                result.append(backslashes * 2U + 1U, L'\\');
+            else
+                result.append(backslashes, L'\\');
+            backslashes = 0U;
+            result.push_back(character);
         }
-        result += '"';
+        result.append(backslashes * 2U, L'\\');
+        result.push_back(L'\"');
         return result;
+    }
+
+    /// Builds a sorted UTF-16 environment block while applying validated per-launch overrides.
+    [[nodiscard]] static core::Result<std::wstring> make_environment_block(const model::LaunchRequest& request) {
+        using EnvironmentEntry = std::pair<std::wstring, std::wstring>;
+        std::map<std::wstring, EnvironmentEntry, std::less<>> entries;
+        const auto normalized_name = [](std::wstring_view name) {
+            std::wstring normalized{name};
+            std::ranges::transform(normalized, normalized.begin(),
+                                   [](wchar_t character) { return static_cast<wchar_t>(std::towupper(character)); });
+            return normalized;
+        };
+
+        if (request.inherit_environment) {
+            LPWCH inherited = GetEnvironmentStringsW();
+            if (inherited == nullptr)
+                return std::unexpected(
+                    detail::hresult_error("GetEnvironmentStringsW", HRESULT_FROM_WIN32(GetLastError())));
+            std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> environment_owner{inherited,
+                                                                                           &FreeEnvironmentStringsW};
+            for (const wchar_t* entry = inherited; *entry != L'\0'; entry += std::wcslen(entry) + 1U) {
+                const std::wstring_view text{entry};
+                const auto separator = text.find(L'=', text.front() == L'=' ? 1U : 0U);
+                if (separator == std::wstring_view::npos)
+                    continue;
+                std::wstring name{text.substr(0, separator)};
+                std::wstring value{text.substr(separator + 1U)};
+                entries.insert_or_assign(normalized_name(name), EnvironmentEntry{std::move(name), std::move(value)});
+            }
+        }
+
+        for (const auto& [name, value] : request.environment) {
+            if (name.empty() || name.find('=') != std::string::npos)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Debugger launch environment names must be non-empty and "
+                                                         "cannot contain '='"));
+            auto wide_name = detail::utf8_to_wide(name, "environment name");
+            auto wide_value = detail::utf8_to_wide(value, "environment value");
+            if (!wide_name)
+                return std::unexpected(wide_name.error());
+            if (!wide_value)
+                return std::unexpected(wide_value.error());
+            entries.insert_or_assign(normalized_name(*wide_name),
+                                     EnvironmentEntry{std::move(*wide_name), std::move(*wide_value)});
+        }
+
+        std::wstring block;
+        for (const auto& [key, entry] : entries) {
+            static_cast<void>(key);
+            block += entry.first;
+            block.push_back(L'=');
+            block += entry.second;
+            block.push_back(L'\0');
+        }
+        block.push_back(L'\0');
+        if (entries.empty())
+            block.push_back(L'\0');
+        return block;
     }
 
 #endif

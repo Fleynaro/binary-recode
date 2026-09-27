@@ -30,6 +30,8 @@ struct ProjectState {
 struct LoadSummary {
     core::Revision revision;
     std::size_t memory_regions{};
+    /// Preferred PE image base used to translate ASLR-loaded runtime addresses to static image VAs.
+    std::uint64_t preferred_image_base{};
     std::size_t decoded_instructions{};
     std::optional<core::FunctionKey> entry_function;
     std::vector<core::Diagnostic> diagnostics;

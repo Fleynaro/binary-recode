@@ -3,8 +3,8 @@
 Project runtime composes core contracts, services, event history, projections, and workers into one real lifecycle.
 
 - [`project_config.cppm`](project_config.cppm) defines project paths, artifacts, resources, and load options.
-- [`project_state.cppm`](project_state.cppm) defines lifecycle/result values.
-- [`project_session.cppm`](project_session.cppm) opens/replays `events.log`, loads PE regions/imports/exports, emits memory/symbol/listing/function events for decoded entry/export seeds, and queues decompilation.
+- [`project_state.cppm`](project_state.cppm) defines lifecycle/result values, including the preferred PE image base retained for runtime-to-image debugger address mapping.
+- [`project_session.cppm`](project_session.cppm) opens/replays `events.log`, loads PE regions/imports/exports, emits memory/symbol/listing/function events for decoded entry/export seeds, records PE preferred-image metadata in [`LoadSummary`](project_state.cppm), and queues decompilation.
 - `AssignFunctionSignature` applies an ordinary function's editable prototype to
   the canonical function snapshot and synchronizes its no-return fact for replay
   and subsequent decompilation.

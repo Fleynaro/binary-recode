@@ -352,6 +352,35 @@ TEST_F(DebuggerFixture, DetachTransitionsSession) {
     ASSERT_TRUE(wait_for_detached_debuggee(process_.id));
 }
 
+/// Verifies the wide DbgEng launch path accepts UTF-8 arguments, an explicit working directory, and environment
+/// overrides.
+TEST(DebuggerLaunchOptionsContractTests, LaunchSupportsWorkingDirectoryArgumentsAndEnvironmentOverrides) {
+#if !defined(_WIN32)
+    GTEST_SKIP() << "The wide DbgEng launch contract requires Windows";
+#else
+    auto backend = recode::services::debugger::win_dbg_eng::create_win_dbg_eng();
+    ASSERT_TRUE(backend) << backend.error().message;
+    auto created = (*backend)->create_session(
+        model::SessionOptions{"launch-options-contract-test", false, true, false, std::chrono::seconds{5}});
+    ASSERT_TRUE(created) << created.error().message;
+    auto session = std::move(*created);
+
+    model::LaunchRequest request;
+    request.program = std::filesystem::path(DEBUGGER_FIXTURE_DIR) / "debugger_debuggee.exe";
+    request.working_directory = std::filesystem::temp_directory_path();
+    request.arguments = {"argument with spaces", "unicode-\xE2\x9C\x93"};
+    request.environment.emplace("RECODE_DEBUGGER_CONTRACT", "environment-override");
+    auto launched = session->launch(std::move(request), api::OperationContext{}).get();
+    ASSERT_TRUE(launched) << launched.error().message;
+    EXPECT_EQ(session->state(), model::SessionState::stopped);
+    EXPECT_EQ(launched->state, model::ProcessState::stopped);
+
+    const auto terminated = session->terminate();
+    ASSERT_TRUE(terminated) << terminated.error().message;
+    EXPECT_EQ(session->state(), model::SessionState::exited);
+#endif
+}
+
 #undef DEBUGGER_SETUP_ERROR
 
 } // namespace

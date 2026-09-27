@@ -264,3 +264,68 @@
 
 ## Final Follow-Up Decision
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
+
+## Debugger PE Image Base Self-Review (2026-09-27 UTC)
+
+### Review Record
+
+- [x] Scope confirmed: reviewed the PE preferred image base projection added to project state and the workspace/load snapshot, plus its documentation and RPC consumers.
+- [x] Reviewer: Codex implementation self-review.
+- [x] Reviewed diff: debugger integration changes in the isolated backend worktree against 61644c9de16af3743d573ccdb99a71ec36659225.
+- [x] Assumptions: the preferred image base comes from the parsed PE image metadata; the legacy imageBase field remains the first listing-row address for compatibility.
+- [x] Source inspection: image loading, ProjectSession snapshot construction, state storage, and BackendService serialization were inspected.
+- [x] Test inspection: RPC source-address and loaded-module mapping tests were inspected with the backend integration test.
+- [x] Validation status: the RPC target and relevant mapping tests passed; build.bat all passed 56/56 CTest targets in 268.25 seconds.
+- [x] Areas not inspected: non-PE file formats and frontend real E2E.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] Preferred image base is stored as a separate 64-bit value in [project_state.cppm:34](project_state.cppm#L34).
+- [x] Workspace serialization adds preferredImageBase without changing the established imageBase meaning.
+- [x] Address conversion callers validate loaded-module identity and containment before mapping.
+
+### Reviewed Areas With No Findings
+
+- [x] Parsed PE metadata transfer into ProjectState.
+- [x] ProjectSession snapshot and project-close reset behavior.
+- [x] Workspace load DTO compatibility and relative module documentation.
+
+### Validation Results
+
+- [x] RPC compilation and focused address mapping integration coverage passed.
+- [x] Final all-target backend build/test passed 56/56 CTest targets in 268.25 seconds.
+- [x] Diff review found no accidental changes in unrelated project lifecycle behavior.
+
+### Unresolved Questions
+
+- [x] No project-state contract decision remains open.
+
+### Residual Risks
+
+- [x] Non-PE executable mapping remains unsupported by this preferred-base contract and is reported as unmapped.
+
+- [x] No project-state contract decision remains open.
+- [x] Non-PE executable mapping remains unsupported by this preferred-base contract and is reported as unmapped.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs require remediation.
+- [x] Complete the final backend build/test before closing the task.

@@ -101,6 +101,51 @@ Every method below is a JSON-RPC method name (not a REST route). Empty parameter
 | `project/create` | `{ project: ProjectDescriptor }`; descriptor fields: `id`, `name`, `rootPath`, `binaryPath`, `architecture`, `compiler`, optional `analysisComplete`. | `ProjectStatus`. Opens/loads the described binary project. |
 | `project/close` | `{}` | `ProjectStatus`. Closes the active project and clears its process-local generated-source and listing state. |
 
+### Debugging
+
+Each live launch/attach and trace open owns a separate opaque `sessionId`, so multiple sessions for the same executable can be controlled concurrently. The backend remains the single RPC/HTTP owner and runs each live DbgEng session in a private sibling worker process; this isolates continue/step/pause across sessions. Worker requests and asynchronous events are forwarded through the existing framed stdio channel, with no worker HTTP listener or discovery entry. Session DTOs identify live versus trace sessions and stable states. The supported native implementations are reported by `debug/capabilities`; unavailable platform services return a diagnostic rather than a mock capability.
+
+| Method | Parameters | Result and behavior |
+|---|---|---|
+| `debug/capabilities` | `{}` | `DebugCapabilities`: live/trace availability and diagnostics, registry limit, and maximum memory-read size. |
+| `debug/processes` | `{}` | `DebugProcess[]`: visible local process ID and image path for native attach pickers. Command line is empty when the platform cannot provide it; the process state is `unknown` until a debugger session observes it. |
+| `debug/sessions` | `{}` | `DebugSession[]`: all backend-owned live and trace sessions. |
+| `debug/launch` | `DebugLaunchRequest`: `program`; optional `workingDirectory`, `arguments`, `environment`, `inheritEnvironment`, target description, first-chance exception policy, and operation timeout. | `DebugSessionCreated`: new isolated session plus process identity. The call returns after the engine reaches its initial state. |
+| `debug/attach` | `DebugAttachRequest`: decimal-string `processId`; optional target description, first-chance exception policy, and operation timeout. | `DebugSessionCreated`: new isolated session plus attached process identity. |
+| `debug/trace/open` | `{ tracePath }` | `{ session, trace }`: creates a read-only replay session and returns trace bounds, process metadata, and thread/module/exception counts. |
+| `debug/session/close` | `{ sessionId, action? }`; live actions are `detach` or `terminate`; trace action is `close`. | `DebugOperationResult`. Closes only the named session. Without `action`, an attached target is detached and a launched target is terminated; trace sessions are closed. |
+| `debug/session/state` | `{ sessionId }` | Session state, continuation flag, process metadata, current thread, current instruction pointer, and optional full-width trace position. |
+| `debug/session/threads` | `{ sessionId }` | `DebugThread[]`: per-thread state and current instruction pointer. |
+| `debug/session/thread/select` | `{ sessionId, threadId }` | `{ threadId, selected }`; changes the thread used by register, stack, and step operations. |
+| `debug/session/registers` | `{ sessionId, threadId? }` | `DebugRegister[]`: architecture metadata, raw `hexBytes`, and explicit byte order for sampled values. |
+| `debug/session/stackTrace` | `{ sessionId, threadId?, maximumFrames? }` | `DebugStackFrame[]`: runtime instruction, stack/frame pointers, function, module, and source text when available. |
+| `debug/session/memory/regions` | `{ sessionId }` | `DebugMemoryRegion[]`: readable/writable/executable target ranges. |
+| `debug/session/memory/read` | `{ sessionId, address, size }` | `DebugMemoryRead`: requested/transferred lengths, completion flag, and raw hexadecimal bytes. Reads are bounded by `maximumMemoryRead`. |
+| `debug/session/memory/write` | `{ sessionId, address, hexBytes }` | `DebugOperationResult` with `writtenSize`. |
+| `debug/session/modules` | `{ sessionId }` | `DebugModule[]`: full path, runtime base, size, and symbol-load state. |
+| `debug/session/symbol/resolve` | `{ sessionId, name }` | `{ name, address }` for a name resolved in that session's process. |
+| `debug/session/events` | `{ sessionId, maximumEvents? }` | Ordered `DebugSessionEvent[]`; HTTP clients poll this queue because HTTP is request/response only. |
+| `debug/session/continue` | `{ sessionId }` | `DebugOperationResult` immediately acknowledges the nonblocking continuation. Completion arrives later through `debug/event` on stdio or as an `operationCompleted` entry from `debug/session/events`. |
+| `debug/session/pause` | `{ sessionId }` | `DebugStopReason` after the target has stopped. |
+| `debug/session/step` | `{ sessionId, action?, count? }`; action is `into`, `over`, `out`, `forward`, or `back`. | Live sessions return `DebugStopReason`; replay sessions may return `DebugTraceStepResult`. |
+| `debug/session/breakpoints` | `{ sessionId }` | `DebugBreakpoint[]`, including enabled state, hit count, and all owner groups. |
+| `debug/session/breakpoints/set` | `DebugBreakpointGroupRequest`: `sessionId`, `groupId`, full replacement `addresses`. | `DebugBreakpointLocation[]`; repeated addresses from different groups share the native breakpoint until the last owner removes it. |
+| `debug/session/breakpoint/enable` | `{ sessionId, breakpointId, enabled }` | Updated breakpoint ID and enabled state. |
+| `debug/session/breakpoint/remove` | `{ sessionId, breakpointId }` | Breakpoint ID and whether it was removed. |
+| `debug/session/watchpoints` | `{ sessionId }` | `DebugWatchpoint[]`, including access mode and hit count. |
+| `debug/session/watchpoint/add` | `{ sessionId, address, size?, access? }` | `DebugWatchpoint` created by the live engine. |
+| `debug/session/watchpoint/enable` | `{ sessionId, watchpointId, enabled }` | Updated watchpoint ID and enabled state. |
+| `debug/session/watchpoint/remove` | `{ sessionId, watchpointId }` | Watchpoint ID and whether it was removed. |
+| `debug/session/trace/info` | `{ sessionId }` | `DebugTraceInfo`; trace positions are decimal strings to preserve unsigned 64-bit values. |
+| `debug/session/trace/position` | `{ sessionId }` | Current `DebugTracePosition` using exact decimal strings. |
+| `debug/session/trace/seek` | `{ sessionId, sequence, steps }`; `sequence` and `steps` are decimal strings. | New `DebugTracePosition`. |
+| `debug/session/trace/step` | `{ sessionId, direction?, count? }`; direction is `forward` or `backward`. | `DebugTraceStepResult` with the new cursor and stop category. |
+| `debug/session/trace/watchpoint` | `{ sessionId, address, size?, access? }` | `DebugTraceStepResult` after replaying to the matching access or trace boundary. |
+
+The backend adds `image.preferredImageBase` to `workspace/load`; the existing `imageBase` continues to mean the first listing row. Runtime/image conversion is valid only for a loaded module whose normalized path matches the analyzed project binary and whose RVA lies inside its module size. `source/resolveAddress` then resolves an exact preferred-image instruction VA through the bidirectional generated instruction/source map to `documentPath`, `functionId`, and a zero-based C++ source line/range. Unknown or mismatched modules remain unmapped instead of guessing from a process-wide offset.
+
+`debug/event` is a stdio notification carrying either a core session event or asynchronous `continue` completion. Notifications include the owning `sessionId`; clients must ignore events for other sessions. HTTP agents use `debug/session/events` to collect those events without adding a second server-push transport.
+
 ### Analysis and Functions
 
 | Method | Parameters | Result and behavior |
@@ -170,6 +215,7 @@ project returns `-32001`.
 |---|---|---|
 | `source/tree` | `{}` | `GeneratedSourceTree`: generated files and current source version. |
 | `source/map` | `SourceMapRequest`: `documentPath`. | `SourceMapDocument`: source entity ranges and instruction mappings for that generated document. Function and parameter comment lines use `editTarget: comment` and carry the current comment value. `globals/default.h` maps both the global name (`editTarget: name`) and declared type (`editTarget: type`) to the stable global ID. |
+| `source/resolveAddress` | `{ address }`: preferred-image instruction VA. | `SourceAddressResolution` or `null`: exact generated document path, function ID, address, and zero-based C++ source range/line. |
 | `source/resolveSymbol` | `ResolveSymbolRequest`: `documentPath`, zero-based `line`, zero-based `character`. | `ResolveSymbolResponse` or `null`; includes entity identity, range, edit target, owner/type metadata where available. Comment targets include the current comment value. Global declaration names and types resolve as `entityType: global`; use this to resolve a symbol before editing it. |
 | `source/renameSymbol` | `RenameSymbolRequest`: `symbolId`, `newName`. | `MutationResponse`: entity ID, changed/removed/invalidated files, new source version. |
 | `source/setSymbolType` | `SetSymbolTypeRequest`: `symbolId`, `typeId`; optional `ownerTypeId`, `targetKind` (`field`, `parameter`, `return-type`, `typedef`, `global`). | `MutationResponse`. For `targetKind: global`, `symbolId` is the stable global ID; the selected type is applied to its declaration in `globals/default.h` and the header is invalidated. Global type overrides are process-local, matching global rename overlays. Use `source/resolveSymbol` or source-map data to get the exact editable entity ID. |

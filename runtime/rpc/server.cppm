@@ -90,9 +90,9 @@ public:
         return std::ranges::find(source_change_methods, method) != source_change_methods.end();
     }
 
-    /// Reads and dispatches until clean input EOF, returning a process status.
-    [[nodiscard]] int run() {
-        telemetry::initialize("recode-backend");
+    /// Reads and dispatches until clean input EOF under the provided service identity.
+    [[nodiscard]] int run(std::string_view service_name = "recode-backend") {
+        telemetry::initialize(service_name);
         while (true) {
             const auto body = transport_.read_body();
             if (!body)

@@ -7,6 +7,7 @@ import recode.runtime.project.runtime_core;
 import recode.runtime.telemetry;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
+import recode.runtime.rpc.debugger_sessions;
 import analyzer;
 import std;
 
@@ -23,16 +24,37 @@ namespace telemetry = recode::runtime::telemetry;
 /// analytical rows always originate from the native query view.
 class BackendService final {
 public:
-    /// Starts one process-wide runtime core with no active project.
-    BackendService() : runtime_(std::make_shared<project::RuntimeCore>()) {}
+    /// Starts one process-wide runtime core and selects parent-managed or private-worker debugger ownership.
+    explicit BackendService(DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers)
+        : runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting) {}
 
     /// Closes the active project before the runtime worker pool is destroyed.
     ~BackendService() {
+        debug_sessions_.shutdown();
         close_project();
+    }
+
+    /// Routes asynchronous core debug events to the shared stdio notification transport.
+    void set_debug_event_publisher(DebugSessionRegistry::EventPublisher publisher) {
+        debug_sessions_.set_event_publisher(std::move(publisher));
+    }
+
+    /// Stops all core debugger threads while the RPC notification transport is still alive.
+    void shutdown_debugger() noexcept {
+        debug_sessions_.shutdown();
     }
 
     /// Dispatches one validated method and returns its JSON result.
     [[nodiscard]] JsonValue handle(std::string_view method, const JsonValue& params) {
+        if (method.starts_with("debug/")) {
+            auto result = debug_sessions_.handle(method, params);
+            if (method == "debug/launch" || method == "debug/attach") {
+                const auto session_id = result.at("session").at("sessionId").string();
+                const std::scoped_lock project_lock(mutex_);
+                sync_listing_breakpoints_for_session(session_id);
+            }
+            return result;
+        }
         std::scoped_lock lock(mutex_);
         if (method == "workspace/load")
             return workspace_load();
@@ -94,6 +116,8 @@ public:
             return source_tree();
         if (method == "source/map")
             return source_map(params);
+        if (method == "source/resolveAddress")
+            return source_resolve_address(params);
         if (method == "source/resolveSymbol")
             return source_resolve_symbol(params);
         if (method == "source/renameSymbol")
@@ -857,6 +881,7 @@ private:
     /// Closes the active facade and clears every project-scoped process-local value.
     void close_project() noexcept {
         const auto previous_root = descriptor_.rootPath;
+        clear_listing_breakpoints_from_debug_sessions();
         if (facade_)
             facade_->close();
         remove_generated_root(previous_root);
@@ -885,6 +910,7 @@ private:
         source_revision_ = 0;
         listing_version_ = 0;
         descriptor_ = {};
+        preferred_image_base_ = 0;
         image_id_ = "no-image";
         analyzed_ = false;
     }
@@ -936,6 +962,7 @@ private:
             facade_.reset();
             throw RpcError{-32001, "Unable to load PE image: " + loaded.error().message};
         }
+        preferred_image_base_ = loaded->preferred_image_base;
         analyzed_ = false;
         ensure_builtin_type_projection();
         refresh_model();
@@ -1093,6 +1120,7 @@ private:
                           {"name", descriptor_.name.empty() ? "workspace" : descriptor_.name},
                           {"architecture", descriptor_.architecture.empty() ? "unknown" : descriptor_.architecture},
                           {"imageBase", first_address()},
+                          {"preferredImageBase", address_string(preferred_image_base_)},
                           {"imageEnd", last_address()},
                       })},
             {"functions", std::move(functions)},
@@ -2251,11 +2279,13 @@ private:
         if (!enabled->boolean()) {
             if (iterator != breakpoints_.end())
                 breakpoints_.erase(iterator);
+            synchronize_listing_address(address, false);
             return JsonValue{};
         }
         if (iterator != breakpoints_.end()) {
             iterator->object()["address"] = address;
             iterator->object()["lastModified"] = static_cast<std::int64_t>(current_time_millis());
+            synchronize_listing_address(address, true);
             return *iterator;
         }
         auto breakpoint = object({{"id", "breakpoint." + std::to_string(++marker_sequence_)},
@@ -2264,7 +2294,81 @@ private:
                                   {"enabled", true},
                                   {"lastModified", static_cast<std::int64_t>(current_time_millis())}});
         breakpoints_.push_back(breakpoint);
+        synchronize_listing_address(address, true);
         return breakpoint;
+    }
+
+    /// Installs or removes one persisted static listing breakpoint in every matching live process session.
+    void synchronize_listing_address(std::string_view static_address, bool enabled,
+                                     std::optional<std::string_view> only_session = std::nullopt) noexcept {
+        if (preferred_image_base_ == 0U || descriptor_.binaryPath.empty())
+            return;
+        JsonValue sessions;
+        try {
+            sessions = debug_sessions_.handle("debug/sessions", object({}));
+        } catch (...) {
+            return;
+        }
+        const auto normalized_project =
+            lower(std::filesystem::path(descriptor_.binaryPath).lexically_normal().generic_string());
+        core::Address static_target;
+        try {
+            static_target = parse_address(static_address);
+        } catch (...) {
+            return;
+        }
+        for (const auto& session : sessions.array()) {
+            const auto session_id = session.at("sessionId").string();
+            if (only_session && session_id != *only_session)
+                continue;
+            if (session.at("kind").string() != "live")
+                continue;
+            JsonValue::Array runtime_addresses;
+            try {
+                const auto modules =
+                    debug_sessions_.handle("debug/session/modules", object({{"sessionId", session_id}}));
+                if (enabled) {
+                    for (const auto& module : modules.array()) {
+                        const auto normalized_module = lower(
+                            std::filesystem::path(module.at("path").string()).lexically_normal().generic_string());
+                        if (normalized_module != normalized_project)
+                            continue;
+                        const auto module_base = parse_address(module.at("base").string());
+                        const auto module_size = static_cast<std::uint64_t>(module.at("size").integer());
+                        if (static_target.offset < preferred_image_base_)
+                            break;
+                        const auto rva = static_target.offset - preferred_image_base_;
+                        if (rva >= module_size || rva > std::numeric_limits<std::uint64_t>::max() - module_base.offset)
+                            break;
+                        runtime_addresses.emplace_back(address_string(module_base.offset + rva));
+                        break;
+                    }
+                }
+                static_cast<void>(debug_sessions_.handle("debug/session/breakpoints/set",
+                                                         object({{"sessionId", session_id},
+                                                                 {"groupId", "listing:" + std::string{static_address}},
+                                                                 {"addresses", std::move(runtime_addresses)}})));
+            } catch (const std::exception& error) {
+                telemetry::log(telemetry::Severity::warning, "debugger", "Listing breakpoint synchronization failed",
+                               std::array{telemetry::Field{"recode.debugger.session", session_id},
+                                          telemetry::Field{"recode.error.type", std::string{error.what()}}});
+            } catch (...) {
+                telemetry::log(telemetry::Severity::warning, "debugger", "Listing breakpoint synchronization failed",
+                               std::array{telemetry::Field{"recode.debugger.session", session_id}});
+            }
+        }
+    }
+
+    /// Replays all persisted listing breakpoints after a matching live session starts.
+    void sync_listing_breakpoints_for_session(std::string_view session_id) noexcept {
+        for (const auto& breakpoint : breakpoints_)
+            synchronize_listing_address(breakpoint.at("address").string(), true, session_id);
+    }
+
+    /// Removes persisted listing-owned engine breakpoints before the analyzed project mapping is cleared.
+    void clear_listing_breakpoints_from_debug_sessions() noexcept {
+        for (const auto& breakpoint : breakpoints_)
+            synchronize_listing_address(breakpoint.at("address").string(), false);
     }
 
     /// Returns current normalized listing settings.
@@ -3879,6 +3983,52 @@ private:
                        {"sourceVersion", static_cast<std::int64_t>(source_version())},
                        {"entries", std::move(entries)},
                        {"instructionMappings", std::move(mappings)}});
+    }
+
+    /// Resolves one static instruction address through the existing instruction-to-C++ range mappings.
+    [[nodiscard]] JsonValue source_resolve_address(const JsonValue& params) const {
+        if (!facade_)
+            throw RpcError{-32001, "Open the matching ReCode project before resolving an instruction to source"};
+        const auto address = parse_address(required_string(params, "address"));
+        const auto instruction = instruction_index_by_address_.find(address);
+        if (instruction == instruction_index_by_address_.end())
+            return JsonValue{};
+        const auto serialized_address = address_string(address);
+        for (std::size_t function_index = 0; function_index < function_instruction_indices_.size(); ++function_index) {
+            const auto& instruction_indices = function_instruction_indices_[function_index];
+            if (std::ranges::find(instruction_indices, instruction->second) == instruction_indices.end())
+                continue;
+            const auto& function = functions_[function_index];
+            const auto& artifact = generated_function_artifact(function);
+            const JsonValue* best_mapping = nullptr;
+            std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
+            for (const auto& mapping : artifact.instruction_mappings) {
+                const auto& addresses = mapping.at("addresses").array();
+                if (!std::ranges::any_of(addresses, [&](const auto& candidate) {
+                        return candidate.is_string() && candidate.string() == serialized_address;
+                    }))
+                    continue;
+                const auto& range = mapping.at("range");
+                const auto line_span = range.at("endLine").integer() - range.at("startLine").integer();
+                if (best_mapping == nullptr || line_span < best_line_span) {
+                    best_mapping = &mapping;
+                    best_line_span = line_span;
+                }
+            }
+            if (best_mapping == nullptr)
+                return JsonValue{};
+            const auto path = (std::filesystem::path(descriptor_.rootPath) / "recode" /
+                               function_source_relative_path(function, ".cpp"))
+                                  .lexically_normal()
+                                  .generic_string();
+            const auto& range = best_mapping->at("range");
+            return object({{"documentPath", path},
+                           {"functionId", function.key.entity.value()},
+                           {"address", serialized_address},
+                           {"range", range},
+                           {"line", range.at("startLine")}});
+        }
+        return JsonValue{};
     }
 
     /// Resolves a cursor to a generated function symbol when possible.
@@ -6441,6 +6591,7 @@ private:
     };
 
     std::shared_ptr<project::RuntimeCore> runtime_;
+    DebugSessionRegistry debug_sessions_;
     std::shared_ptr<api::ProjectFacade> facade_;
     Descriptor descriptor_;
     std::vector<core::FunctionSnapshot> functions_;
@@ -6457,6 +6608,7 @@ private:
     JsonValue::Array breakpoints_;
     JsonValue settings_{default_settings()};
     std::string image_id_{"no-image"};
+    std::uint64_t preferred_image_base_{};
     std::uint64_t listing_version_{};
     std::uint64_t marker_sequence_{};
     std::uint64_t service_timestamp_{};
