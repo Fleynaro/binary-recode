@@ -1,4 +1,4 @@
-# Independent Two-Commit Code Review
+﻿# Independent Two-Commit Code Review
 
 ## Review Metadata
 
@@ -458,6 +458,73 @@
 - [x] One focused VTune wrapper invocation returned `Access violation` after its test passed and CSV export completed; the separate direct PATH CLI smoke passed, and the final full profile run passed. The isolated abnormal exit's cause remains uncertain; the helper intentionally treats any non-zero VTune result as failure.
 - [x] Very short suites can yield few samples, and raw VTune result directories can be large; these expected constraints are described in [AGENTS.md](AGENTS.md#L109) and [README.md](README.md#L45).
 - [x] No source or test areas outside the stated five-file integration scope were changed.
+
+### Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs require remediation; no follow-up fix IDs are outstanding.
+
+## Review Addendum: GoogleTest Case Filter Follow-Up
+
+### Review Metadata
+
+- [x] **Date:** 2026-09-27.
+- [x] **Reviewer:** Codex, primary agent.
+- [x] **Scope:** Follow-up uncommitted diff versus `HEAD`, covering [build.bat](build.bat#L300), [CMakeLists.txt](CMakeLists.txt#L13), [scripts/run_vtune_tests.cmake](scripts/run_vtune_tests.cmake#L1), [AGENTS.md](AGENTS.md#L109), and [README.md](README.md#L45).
+- [x] **Assumptions:** GoogleTest's documented `GTEST_FILTER` environment setting has the same syntax and matching behavior as `--gtest_filter`. CTest selection should include only GoogleTest executables when this option is used.
+- [x] **Areas not inspected:** Every supported build mode was source-inspected, but runtime validation focused on the decompiler mode and the earlier all-mode VTune profile. The full build filter regex was not executed as a complete full-suite run.
+
+### Review Status
+
+- [x] Scope confirmation: the follow-up changes to batch parsing, filter forwarding, CMake cache propagation, helper environment setup, and user/agent documentation were inspected.
+- [x] Source inspection: validated supported modes, missing/duplicate filter diagnostics, filtered CTest selection, normal/profile forwarding, and CSV output path.
+- [x] Test inspection: direct executable exact/wildcard behavior and filtered CTest runs were inspected; no C++ test source changed.
+- [x] Validation status: final ordinary and profiled filtered decompiler workflows passed; final CSV was present and non-empty.
+
+### Findings: critical
+
+- [x] No findings.
+
+### Findings: high
+
+- [x] No findings.
+
+### Findings: medium
+
+- [x] No findings.
+
+### Findings: low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] [build.bat](build.bat#L300) recognizes the equals-form requested by the user and the separated-value form, rejects empty and repeated options, and rejects modes with no GoogleTest executables.
+- [x] [build.bat](build.bat#L330) narrows the decompiler mode to six GoogleTest CTest registrations when a case filter is present, excluding the standalone CLI help check.
+- [x] [scripts/run_vtune_tests.cmake](scripts/run_vtune_tests.cmake#L1) applies the same filter variable in VTune's CTest process, so the profiled path observes the selected GTest cases.
+- [x] The profiled command line recorded `GTEST_FILTER=NativeType.CastBasic`, and the run produced a non-empty function-level CSV.
+
+### Reviewed Areas With No Findings
+
+- [x] Batch argument parsing with the filter before or after `--profile`, including quoted PowerShell syntax.
+- [x] Filter semantics for exact and wildcard test selectors.
+- [x] Filter selection of GTest CTest entries and exclusion of non-GTest decompiler help.
+- [x] CMake cache and VTune helper propagation of the selected pattern.
+- [x] Documentation clarity about mode selection, filter behavior, and short-run sampling limits.
+
+### Validation Results
+
+- [x] Direct `GTEST_FILTER=NativeType.CastBasic` execution ran exactly 1 case; wildcard `NativeType.Cast*` ran 5 cases.
+- [x] PowerShell `build.bat decompiler --gtest_filter='NativeType.CastBasic'` passed 6/6 selected GTest CTest entries.
+- [x] PowerShell `build.bat decompiler --gtest_filter='NativeType.CastBasic' --profile` passed 6/6 entries and exported `build/vtune/decompiler-20260927-134635-8f6f74-hotspots.csv`.
+- [x] Duplicate and missing filter values were rejected before configuration/build.
+- [x] The original integration validation passed `build.bat all --profile`, 56/56 tests; details and its exploratory failures are recorded in the task report.
+- [x] `git diff --check` passed after final code and report updates.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No unresolved question blocks the filtered decompiler workflow.
+- [x] A filtered mode launches each GTest executable registered for that mode; executables without matching cases run zero tests and contribute process startup overhead to very short profiles.
+- [x] Short profiles may have sparse VTune samples, so function rankings become more reliable with longer-running test selections.
 
 ### Follow-Up Decision
 

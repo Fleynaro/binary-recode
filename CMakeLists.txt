@@ -20,10 +20,13 @@ set(RECODE_VTUNE_PROFILE_MODE "all" CACHE STRING
 set(RECODE_VTUNE_TEST_FILTER "" CACHE STRING
     "Optional CTest regular expression used by Intel VTune profiling"
 )
+set(RECODE_VTUNE_GTEST_FILTER "" CACHE STRING
+    "Optional GoogleTest case filter used by Intel VTune profiling"
+)
 set(RECODE_VTUNE_TEST_ENV "" CACHE STRING
     "Optional environment assignment passed to the profiled CTest run"
 )
-mark_as_advanced(RECODE_VTUNE_PROFILE_MODE RECODE_VTUNE_TEST_FILTER RECODE_VTUNE_TEST_ENV)
+mark_as_advanced(RECODE_VTUNE_PROFILE_MODE RECODE_VTUNE_TEST_FILTER RECODE_VTUNE_GTEST_FILTER RECODE_VTUNE_TEST_ENV)
 
 if(RECODE_ENABLE_VTUNE_PROFILING)
     find_program(RECODE_VTUNE_EXECUTABLE
@@ -111,6 +114,7 @@ if(BUILD_TESTING)
                 "-DRECODE_VTUNE_BUILD_DIR=${CMAKE_BINARY_DIR}"
                 "-DRECODE_VTUNE_PROFILE_MODE=${RECODE_VTUNE_PROFILE_MODE}"
                 "-DRECODE_VTUNE_TEST_FILTER=${RECODE_VTUNE_TEST_FILTER}"
+                "-DRECODE_VTUNE_GTEST_FILTER=${RECODE_VTUNE_GTEST_FILTER}"
                 "-DRECODE_VTUNE_TEST_ENV=${RECODE_VTUNE_TEST_ENV}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_vtune_tests.cmake"
             USES_TERMINAL

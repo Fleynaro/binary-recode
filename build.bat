@@ -34,6 +34,11 @@ set "AUTO_TTD_TRACE=0"
 set "PROFILE_TESTS=0"
 set "PROFILE_HAS_TESTS=1"
 set "CLEAN_BUILD=0"
+set "GTEST_FILTER_SUPPORTED=1"
+set "GTEST_FILTER="
+set "GTEST_FILTER_SPECIFIED="
+set "GTEST_FILTER_PARSE_ERROR="
+set "GTEST_FILTER_SKIP_NEXT="
 
 if /I "%MODE%"=="all" (
     set "FULL_BUILD=1"
@@ -41,7 +46,10 @@ if /I "%MODE%"=="all" (
     set "TEST_FILTER="
     goto mode_selected
 )
-if /I "%MODE%"=="app" goto mode_selected
+if /I "%MODE%"=="app" (
+    set "GTEST_FILTER_SUPPORTED=0"
+    goto mode_selected
+)
 if /I "%MODE%"=="hello" (
     set "BUILD_TARGET=hello_service_tests"
     set "TEST_FILTER=^hello_service_tests$"
@@ -86,6 +94,7 @@ if /I "%MODE%"=="bindings" (
     set "BUILD_TARGET=recode_cpp_bindings"
     set "TEST_FILTER=^$"
     set "PROFILE_HAS_TESTS=0"
+    set "GTEST_FILTER_SUPPORTED=0"
     goto mode_selected
 )
 if /I "%MODE%"=="sleigh" (
@@ -142,6 +151,7 @@ if /I "%MODE%"=="ttd_all" (
 if /I "%MODE%"=="ttd_setup" (
     set "BUILD_TARGET=recode_win_ttd_setup"
     set "RUN_TESTS=0"
+    set "GTEST_FILTER_SUPPORTED=0"
     goto mode_selected
 )
 if /I "%MODE%"=="constant_propagation" (
@@ -307,10 +317,27 @@ if /I "%MODE%"=="analyzer_global_integration" (
 goto usage
 
 :mode_selected
-for %%A in (%*) do (
-    if /I "%%~A"=="--no-test" set "RUN_TESTS=0"
-    if /I "%%~A"=="--profile" set "PROFILE_TESTS=1"
-    if /I "%%~A"=="--clean" set "CLEAN_BUILD=1"
+if not "%~2"=="" call :parse_build_argument "%~2" "%~3"
+if not "%~3"=="" call :parse_build_argument "%~3" "%~4"
+if not "%~4"=="" call :parse_build_argument "%~4" "%~5"
+if not "%~5"=="" call :parse_build_argument "%~5" "%~6"
+if not "%~6"=="" call :parse_build_argument "%~6" "%~7"
+
+if defined GTEST_FILTER_PARSE_ERROR (
+    echo ERROR: %GTEST_FILTER_PARSE_ERROR%
+    exit /b 2
+)
+if defined GTEST_FILTER_SPECIFIED if "%RUN_TESTS%"=="0" (
+    echo ERROR: --gtest_filter requires tests to be enabled.
+    exit /b 2
+)
+if defined GTEST_FILTER_SPECIFIED if "%GTEST_FILTER_SUPPORTED%"=="0" (
+    echo ERROR: The selected mode does not run GoogleTest executables.
+    exit /b 2
+)
+if defined GTEST_FILTER_SPECIFIED (
+    if "%FULL_BUILD%"=="1" set "TEST_FILTER=^.*_tests$"
+    if /I "%MODE%"=="decompiler" set "TEST_FILTER=^(decompiler_tests|native_paramstore_tests|native_circlerange_tests|native_funcproto_tests|decompiler_architecture_tests|metadata_provider_tests)$"
 )
 
 if "%PROFILE_TESTS%"=="1" if "%RUN_TESTS%"=="0" (
@@ -327,6 +354,11 @@ if "%CLEAN_BUILD%"=="1" if exist "%BUILD_DIR%" rmdir /s /q "%BUILD_DIR%"
 
 set "PROFILE_CMAKE_OPTION=OFF"
 if "%PROFILE_TESTS%"=="1" set "PROFILE_CMAKE_OPTION=ON"
+set "GTEST_FILTER_ENV="
+if defined GTEST_FILTER_SPECIFIED (
+    set "GTEST_FILTER_ENV=GTEST_FILTER=%GTEST_FILTER%"
+    echo GoogleTest case filter: %GTEST_FILTER%
+)
 
 if /I "%MODE%"=="rpc" call :clear_published_backend
 if /I "%MODE%"=="all" call :clear_published_backend
@@ -423,6 +455,7 @@ if errorlevel 1 exit /b 1
     -DRECODE_ENABLE_VTUNE_PROFILING=%PROFILE_CMAKE_OPTION% ^
     "-DRECODE_VTUNE_PROFILE_MODE=%MODE%" ^
     "-DRECODE_VTUNE_TEST_FILTER=%TEST_FILTER%" ^
+    "-DRECODE_VTUNE_GTEST_FILTER=%GTEST_FILTER%" ^
     "-DRECODE_VTUNE_TEST_ENV=%TTD_TEST_ENV%"
 if errorlevel 1 exit /b 1
 
@@ -447,9 +480,9 @@ if "%RUN_TESTS%"=="1" (
         "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_profile_tests
     ) else (
         if "%FULL_BUILD%"=="1" (
-            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %TTD_TEST_ENV% ctest --test-dir "%BUILD_DIR%" --parallel
+            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %TTD_TEST_ENV% %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" --parallel
         ) else (
-            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %TTD_TEST_ENV% ctest --test-dir "%BUILD_DIR%" -R "%TEST_FILTER%" --parallel
+            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %TTD_TEST_ENV% %GTEST_FILTER_ENV% ctest --test-dir "%BUILD_DIR%" -R "%TEST_FILTER%" --parallel
         )
     )
     if errorlevel 1 exit /b 1
@@ -571,13 +604,52 @@ set "TTD_TEST_TRACE=%TTD_AUTO_TRACE_PATH%"
 set "TTD_ANALYSIS_PROGRAM=%TTD_DEBUGGEE%"
 exit /b 0
 
+:parse_gtest_filter_option
+rem Parse an inline filter token or its following value. cmd.exe can split an unquoted NAME=VALUE option at the equals sign in batch positional parameters.
+if defined GTEST_FILTER_SKIP_NEXT (
+    set "GTEST_FILTER_SKIP_NEXT="
+    exit /b 0
+)
+set "GTEST_FILTER_ARGUMENT=%~1"
+set "GTEST_FILTER_VALUE="
+if /I "%GTEST_FILTER_ARGUMENT:~0,15%"=="--gtest_filter=" set "GTEST_FILTER_VALUE=%GTEST_FILTER_ARGUMENT:~15%"
+if /I "%GTEST_FILTER_ARGUMENT%"=="--gtest_filter" (
+    if /I "%~2"=="--profile" set "GTEST_FILTER_PARSE_ERROR=--gtest_filter requires a pattern before --profile."
+    if /I "%~2"=="--clean" set "GTEST_FILTER_PARSE_ERROR=--gtest_filter requires a pattern before --clean."
+    if /I "%~2"=="--no-test" set "GTEST_FILTER_PARSE_ERROR=--gtest_filter requires a pattern before --no-test."
+    set "GTEST_FILTER_VALUE=%~2"
+    set "GTEST_FILTER_SKIP_NEXT=1"
+)
+if not defined GTEST_FILTER_VALUE (
+    if /I "%GTEST_FILTER_ARGUMENT:~0,14%"=="--gtest_filter" (
+        set "GTEST_FILTER_PARSE_ERROR=--gtest_filter requires a non-empty pattern, for example --gtest_filter=Suite.Test."
+    )
+    exit /b 0
+)
+if defined GTEST_FILTER_SPECIFIED (
+    set "GTEST_FILTER_PARSE_ERROR=The --gtest_filter option may only be specified once."
+    exit /b 0
+)
+set "GTEST_FILTER=%GTEST_FILTER_VALUE%"
+set "GTEST_FILTER_SPECIFIED=1"
+exit /b 0
+
+rem Apply one test/build switch and forward the adjacent token to the GoogleTest filter parser.
+:parse_build_argument
+if /I "%~1"=="--no-test" set "RUN_TESTS=0"
+if /I "%~1"=="--profile" set "PROFILE_TESTS=1"
+if /I "%~1"=="--clean" set "CLEAN_BUILD=1"
+call :parse_gtest_filter_option "%~1" "%~2"
+exit /b 0
+
 :usage
-echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--no-test] [--clean] [--profile]
+echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--no-test] [--clean] [--profile] [--gtest_filter=PATTERN]
 echo.
 echo Default mode: all. The build directory is preserved for fast incremental builds.
 echo Use a module mode to build and test only that module.
 echo Use all to build every target and run every registered test.
 echo Use --clean only when a clean rebuild is required.
 echo Add --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.
+echo Add --gtest_filter=PATTERN to restrict GoogleTest cases; it also applies during profiled runs.
 endlocal
 exit /b 0
