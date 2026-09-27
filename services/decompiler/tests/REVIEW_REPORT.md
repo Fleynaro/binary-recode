@@ -26,7 +26,7 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 
 ### TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001: Important contract coverage is missing
 
-- [ ] **Remediation status:** Open.
+- [x] **Status:** Superseded by the evidence-based reassessment dated 2026-09-27 below. This broad item is no longer tracked separately; its generic cancellation/persistence/replay recommendations were not tied to contracts owned by `Decompiler`, and the concrete gaps are recorded under stable findings below.
 - **Affected component:** services/decompiler/tests.
 - **Source references:** decompiler_architecture_tests.cppm, decompiler_datatests.cppm, decompiler_tests.cppm, metadata_provider_tests.cppm, native_circlerange_tests.cppm, native_funcproto_tests.cppm, native_marshal_tests.cppm, native_paramstore_tests.cppm, native_scalar_tests.cppm, native_type_tests.cppm, provider_contract_tests.cppm. CMake registration is in `../CMakeLists.txt` where present.
 - **Technical evidence:** Current tests primarily cover successful fixture behavior or narrow synthetic cases, without proving the component contract through invalid input, failure, cancellation, persistence, replay, or alternate resources.
@@ -39,11 +39,11 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 - **Regression risks:** New fixtures and fault injection must remain deterministic and CI-safe.
 - **Relevant validation:** Full CTest currently passes 49/49, but does not exercise this gap.
 
-#### Required tests
+#### Historical recommendations, reassessed
 
-- [ ] Negative input and error mapping tests.
-- [ ] Cancellation/lifetime and idempotent re-run tests.
-- [ ] Contract integration assertions for durable output and replay.
+- [x] Generic invalid-input/error coverage was narrowed to the provider-validation finding below, which identifies the untested validation classes.
+- [x] Cancellation is not exposed by the `Decompiler` API, so no cancellation test is proposed for this component.
+- [x] Persistence and durable replay are not owned by this decompiler module; test those contracts at their owning service or storage boundary if they are introduced.
 
 ## Findings: Low
 
@@ -73,10 +73,10 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 - [ ] Required tests above must be assigned to deterministic CTest targets and fixture owners.
 - [ ] Cross-directory integration gaps may require shared fake services and fault-injection helpers.
 
-## Follow-Up Decision
+## Follow-Up Decision (Reassessed 2026-09-27)
 
-- [ ] Implement the listed missing tests before treating this directory coverage as complete.
-- [ ] No source or test implementation changes were authorized.
+- [x] The generic recommendations above were replaced with the scoped findings in the reassessment below.
+- [x] This report requests prioritization only; no test implementation was performed as part of the review.
 
 ## Test Review Addendum: x86-64 Fastcall Regression Coverage (2026-09-26)
 
@@ -460,4 +460,152 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 ### Final Follow-Up Decision
 
 - [x] Close DATATEST-MEDIUM-001 and DATATEST-MEDIUM-002 as resolved.
-- [x] No critical or high findings, and no open DATATEST medium findings remain within this XML-review scope. The unrelated broad suite-contract finding `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` remains separately open.
+- [x] No critical or high findings, and no open DATATEST medium findings remain within this XML-review scope. The earlier generic suite-contract finding is superseded by the evidence-backed reassessment below.
+
+## Decompiler Test Coverage Reassessment (2026-09-27)
+
+### Review Metadata and Scope
+
+- [x] **Scope confirmed:** Reassess `services/decompiler/tests`, its CTest registrations, the provider validation boundary, the optional signature-generation path, architecture smoke coverage, and the XML datatest manifest. The goal is to identify important missing regression tests, not to require mechanical one-to-one cloning of every Ghidra test.
+- [x] **Prioritized report:** The concise test recommendations are in [`TEST_COVERAGE_REASSESSMENT.md`](TEST_COVERAGE_REASSESSMENT.md).
+- [x] **Reviewed commit/diff:** Commit `a2738b5a7146eecf0b286888008834d75c32e60c`; the working tree contained no source changes when this reassessment began.
+- [x] **Date/reviewer:** 2026-09-27, Codex.
+- [x] **Assumptions:** Provider contracts and architecture families exposed by the public decompiler API are intended behavior. XML-only commands and database setup are not automatically considered required until equivalent behavior is supported by the provider boundary.
+- [x] **Test inspection:** Inventoried the registered targets and GoogleTest cases in the test modules; inspected the provider contract, architecture smoke, signature references, and datatest manifest cases cited below.
+- [x] **Source inspection:** Inspected provider validation in [`decompiler_impl.cppm`](../src/decompiler_impl.cppm#L63), the public signature fields in [`decompiler.cppm`](../src/decompiler.cppm#L527), signature execution in [`decompiler_impl.cppm`](../src/decompiler_impl.cppm#L2743), and the native [`signature.cppm`](../src/signature.cppm#L228).
+- [x] **Validation status:** Read-only source/test inventory and `git diff --check` after report edits. No build or tests were run because this task changes only review documentation and requests a coverage assessment.
+- [x] **Areas not inspected:** The full implementation of every native decompiler algorithm was not line-reviewed; the 89 XML files were counted and their manifest statuses inspected, but their individual commands and every `<stringmatch>` were not all re-audited assertion by assertion. No compiler coverage instrumentation was run.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+### DECOMPILER-TEST-MEDIUM-001: Provider validation has only one malformed-arity regression case
+
+- [ ] **Remediation status:** Open; add focused provider-boundary tests before substantially extending opcode or storage conversion rules.
+- **Severity:** medium.
+- **Affected component:** `Decompiler` provider input validation before native p-code emission.
+- **Source references:** [`validate_storage` and `validate_instruction`](../src/decompiler_impl.cppm#L63), [`validate_provider_pcode_arity`](../src/decompiler_impl.cppm#L164), the single malformed-arity test in [`provider_contract_tests.cppm`](provider_contract_tests.cppm#L98), and existing frontend error tests in [`decompiler_tests.cppm`](decompiler_tests.cppm#L46), [`decompiler_tests.cppm`](decompiler_tests.cppm#L148), and [`decompiler_tests.cppm`](decompiler_tests.cppm#L160).
+- **Technical evidence:** The frontend validates empty/zero-sized and overflowing storage, address-space bounds, instruction ranges, invalid opcodes, and exact/minimum input counts for many p-code opcode families. Current negative tests cover invalid function range, instruction address overflow, an invalid opcode, and one `BRANCH` with zero inputs. They do not pin the other arity classes or malformed storage cases; the `LOAD`/`STORE` compatibility forms also have no malformed-input assertion.
+- **Expected behavior:** Malformed provider records from each distinct validation class are rejected before native emission with a stable, useful diagnostic; valid canonical and legacy memory operands remain accepted.
+- **Actual behavior:** The implementation contains the guards, but the regression suite directly exercises only the empty-input `BRANCH` arity guard among those p-code arity checks.
+- **Impact:** A regression in an untested guard could pass the suite and expose the native emitter to undersized operands, invalid storage, or wrapped address ranges. No current runtime defect was confirmed.
+- **Reproduction or failure scenario:** Change or remove one `validate_provider_pcode_arity` case—for example a binary operation, variable-tail operation, or `LOAD`/`STORE` selector form—while leaving the `BRANCH` case intact; the present negative tests have no assertion for that class.
+- **Root cause:** The initial regression test protects the particular out-of-bounds `BRANCH` failure that motivated the boundary check, but the test set did not grow with the validator's wider rules.
+- **Recommended fix:** Add table-driven boundary tests for representative exact, minimum/variable-tail, and memory-selector arity rules, plus zero-size, unknown-space, and address-range overflow storage. Assert the provider-facing error and that malformed input never reaches native analysis. Keep expected arities tied to the public p-code contract rather than deriving expected values from the implementation under test.
+- **Regression risks:** A test table that duplicates the validator's switch verbatim can mirror the same mistake; use explicit contract cases and include accepted neighboring inputs to avoid over-restricting valid providers.
+- **Relevant tests or validation:** Existing `ProviderContract.RejectsMalformedPcodeArityBeforeNativeEmission`; no tests were executed in this review.
+
+### DECOMPILER-TEST-MEDIUM-002: Real non-x86 instruction bytes do not run through native decompilation
+
+- [ ] **Remediation status:** Open; add at least one complete real-instruction end-to-end case for a supported non-x86 target.
+- **Severity:** medium.
+- **Affected component:** Architecture-specific provider integration with native flow, SSA, and C output.
+- **Source references:** [`architecture_cases`](decompiler_architecture_tests.cppm#L201), [`ArchitectureProviders.DecodesLocalSlas`](decompiler_architecture_tests.cppm#L294), all end-to-end example construction in [`decompiler_tests.cppm`](decompiler_tests.cppm#L170), and the processor ABI cases in [`native_paramstore_tests.cppm`](native_paramstore_tests.cppm#L855).
+- **Technical evidence:** The local architecture test decodes actual ARM32 and x86-32 instructions, then checks that a `Decompiler` can be constructed; it does not call `decompile`. The multi-step example fixtures use `x86-64.sla`. MIPS, PPC, and AArch64 have useful native parameter-storage tests, but those tests do not run a real instruction through the complete native analysis pipeline.
+- **Expected behavior:** At least one real non-x86 function body should pass from the project-owned SLA through provider p-code materialization, native control-flow/SSA analysis, and rendered output, with architecture-relevant register, return, and memory behavior asserted.
+- **Actual behavior:** Non-x86 decoding is a smoke check and multi-architecture ABI coverage stops at parameter storage; the full function-level path is only exercised with x86-64 fixtures.
+- **Impact:** A change to architecture register mapping, instruction flow, endian handling, or return-value recovery could leave the decoder smoke and isolated ABI tests green while breaking actual lifting on that target.
+- **Reproduction or failure scenario:** Introduce a mismatch in the ARM register or return mapping that still decodes the current `mov` and permits `Decompiler` construction; `ArchitectureProviders.DecodesLocalSlas` does not perform analysis or assert generated semantics.
+- **Root cause:** The architecture test was designed as a provider construction/decode inventory, while full semantic examples were authored around one x86-64 SLA fixture.
+- **Recommended fix:** Extend the ARM32 local-SLA fixture with a bounded function that returns a known constant and assert its p-code plus native result. Add AArch64 end-to-end coverage when a project-owned compiled AArch64 SLA fixture is available; keep the existing MIPS/PPC ABI tests as separate lower-level coverage.
+- **Regression risks:** Exact output can vary with calling-convention metadata; assert the return/register semantics and meaningful C result rather than unrelated formatting.
+- **Relevant tests or validation:** `ArchitectureProviders.DecodesLocalSlas`, `DecompilerExamples.*`, and `NativeParamStore.{Ppc64BigEndian,Mips32BigEndian,Aarch64Cdecl}`; no tests were executed in this review.
+
+### DECOMPILER-TEST-MEDIUM-003: Signature generation is an untested public analysis branch
+
+- [ ] **Remediation status:** Open; add a reference-backed signature test if signature output remains a supported result contract.
+- **Severity:** medium.
+- **Affected component:** Native `GraphSigManager` execution and `DecompilationResult` signature artifacts.
+- **Source references:** [`FunctionDescription.generate_signature` and signature settings](../src/decompiler.cppm#L527), [`GraphSigManager`](../src/signature.cppm#L228), [`GraphSigManager::generate`](../src/signature.cppm#L1211), and the optional normalize/signature/rebuild branch in [`decompiler_impl.cppm`](../src/decompiler_impl.cppm#L2743). No decompiler test references `generate_signature` or `GraphSigManager`.
+- **Technical evidence:** The API exposes signature feature hashes, an overall hash, direct call addresses, and status flags. `generate_signature` defaults to false, and the implementation has a separate path that selects `normalize`, runs signature generation, restores the action, and rebuilds analysis for normal C output. The existing tests do not set the flag or assert any signature result.
+- **Expected behavior:** A small deterministic function produces the expected feature sequence/hash and call list when requested, while normal C output remains valid; requesting no signature leaves the signature artifacts empty/default.
+- **Actual behavior:** Every test uses the default-disabled path, so both signature extraction and the recovery of ordinary decompilation after signature normalization are untested.
+- **Impact:** Signature matching can return empty or incorrect data, or its specialized action transition can disturb normal output, without failing current tests. This affects the optional signature feature rather than default decompilation.
+- **Reproduction or failure scenario:** A change to signature settings, iteration limits, feature ordering, or action restoration can break a caller that sets `generate_signature=true`; the current suite never takes that branch.
+- **Root cause:** Signature generation is an opt-in addition to the public result and has no owning test case/module.
+- **Recommended fix:** Add one small end-to-end fixture whose feature vector and overall hash are pinned against an independent result from the original/native reference; assert call-address collection, default-disabled behavior, and equality of ordinary C output with signature generation enabled and disabled.
+- **Regression risks:** Golden feature hashes are intentionally sensitive to algorithm changes; record their reference provenance and avoid comparing incidental C formatting beyond the signature-path preservation contract.
+- **Relevant tests or validation:** `FunctionDescription`, `DecompilationResult`, and the signature branch cited above; no signature test currently exists and no tests were executed in this review.
+
+#### low
+
+### DECOMPILER-TEST-LOW-001: CLI tests cover help but not direct-mode parsing or execution
+
+- [ ] **Remediation status:** Open; useful after the core provider and architecture cases above.
+- **Severity:** low.
+- **Affected component:** Developer-facing standalone decompiler CLI.
+- **Source references:** [`parse_options`](../cli/decompiler_cli.cppm#L277), [`run_direct`](../cli/decompiler_cli.cppm#L859), and the sole CLI CTest registration [`decompiler_cli_help`](../CMakeLists.txt#L86).
+- **Technical evidence:** CMake registers only `decompiler_cli --help`. The CLI parser handles SLA and hex inputs, ranges, architecture metadata, symbols, types, prototypes, variables, child functions, jump tables, and output selection; there is no test for a valid direct decompilation or a representative parse failure.
+- **Expected behavior:** A documented minimal direct command should run and emit the requested artifact, while malformed hex, missing required options, and invalid ranges should return a clear diagnostic and nonzero exit status.
+- **Actual behavior:** The help command's exit status is the only CLI behavior registered with CTest.
+- **Impact:** CLI regressions can break reproducible manual decompilation and diagnostic workflows while all native library tests pass.
+- **Reproduction or failure scenario:** Break `--hex` parsing or `--sla`/`--hex` required-option validation; `decompiler_cli_help` remains green.
+- **Root cause:** CLI behavior is implemented in the executable module but its test registration currently exercises only help dispatch.
+- **Recommended fix:** Add a small CLI integration test for one known byte fixture and table-driven invalid-input cases; keep it separate from native algorithm tests.
+- **Regression risks:** CLI tests should use repository-owned SLA fixtures and deterministic output sections, not depend on machine-specific paths or compare the entire verbose output unnecessarily.
+- **Relevant tests or validation:** `decompiler_cli_help`; no tests were executed in this review.
+
+### Finding Remediation Status
+
+- [ ] `DECOMPILER-TEST-MEDIUM-001` — provider validation family coverage remains open.
+- [ ] `DECOMPILER-TEST-MEDIUM-002` — full non-x86 instruction-to-C coverage remains open.
+- [ ] `DECOMPILER-TEST-MEDIUM-003` — signature-generation path coverage remains open.
+- [ ] `DECOMPILER-TEST-LOW-001` — direct CLI behavior coverage remains open.
+- [x] No critical- or high-severity test gap was established in this reassessment.
+- [x] The historic generic `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` was superseded by the evidence-backed items above; cancellation/persistence/replay are not separately proposed for the decompiler module.
+
+### Verified Strengths
+
+- [x] `native_scalar_tests.cppm` covers multi-precision integer and floating formats/operations, including NaNs, subnormals, infinities, precision, and rounding cases.
+- [x] `native_circlerange_tests.cppm` exercises range operations and includes an element-enumeration oracle.
+- [x] `native_marshal_tests.cppm`, `native_type_tests.cppm`, `native_funcproto_tests.cppm`, and `native_paramstore_tests.cppm` have substantive direct algorithm tests, including packed/XML errors and multiple endian/ABI models.
+- [x] `metadata_provider_tests.cppm`, `provider_contract_tests.cppm`, and `provenance_mapping_tests.cppm` exercise provider metadata, memory-space forwarding, malformed p-code, and bidirectional provenance.
+- [x] The x86-64 end-to-end examples and the original union, bitfield, divopt, modulo, and switchmask fixtures use embedded bytes; tests do not read XML fixtures at runtime.
+- [x] The recent `DATATEST-MEDIUM-001/002` union/switch work is now source-byte-backed and requires the expected union member instead of accepting the old fallback.
+
+### Reviewed Areas With No Findings
+
+- [x] The direct native test modules inspected through their registered names and README mapping provide meaningful focused coverage; no specific new gaps were established for their listed scalar, marshal, type, circle-range, function-prototype, or parameter-storage contracts in this scope.
+- [x] CTest ownership is explicit for the decompiler engine, provider frontend, architecture, parameter storage, function prototypes, circle ranges, metadata, and CLI-help targets.
+- [x] Test setup uses provider-owned metadata and embedded bytes rather than requiring the XML harness at runtime.
+
+### XML Corpus Coverage Status
+
+- [x] The upstream corpus currently contains 89 XML files and 733 `<stringmatch>` elements. The manifest marks 52 files as having semantic test mappings and 37 as not portable; the latter account for 188 source matches.
+- [x] These figures are inventory counts, not a claim that 545 individual matches are asserted: the manifest maps files to tests, not XML match IDs to assertions. `longdouble.xml` is explicitly marked semantic/ported while its reason and README say all 15 source matches remain unresolved.
+- [x] This is a known completeness limit, but it does not justify mechanically porting all remaining files. Several require XML-only commands, unavailable processor SLAs, or database/global setup. Prioritize cases when their semantics are supported and relevant to a target architecture.
+
+### Validation Results
+
+- [x] Inspected CMake test registration, test inventory, relevant test implementations, API contracts, and cited source lines.
+- [x] Counted original XML files and `<stringmatch>` elements through `GHIDRA_SOURCE_DIR`; no XML file is opened by runtime tests.
+- [x] `git diff --check` passed after the report edit.
+- [x] No build, test, formatter, or static-analysis command was run: this was a read-only coverage review with documentation output only.
+- [x] No coverage instrumentation or per-XML assertion matching script is available in this review; individual XML commands and match statements were not compared exhaustively.
+
+### Unresolved Questions
+
+- [ ] Which non-x86 architecture is the first required full-lifting target: ARM32, AArch64, MIPS, PPC, or another processor?
+- [ ] Is signature feature generation a stable supported contract that requires a golden reference test now, or is it still experimental?
+- [ ] Is exhaustive per-`<stringmatch>` XML parity a project acceptance goal, or should the manifest continue to track semantic coverage by supported provider capability?
+
+### Residual Risks
+
+- [x] No source-line or runtime-code coverage metric was generated; this review identifies specific contract gaps but cannot certify every branch in the large native engine.
+- [x] The current XML manifest can identify unmapped files but cannot calculate exact assertion coverage per source match.
+- [x] The report does not treat unsupported legacy XML setup as a confirmed decompiler defect or as an immediate obligation to create synthetic equivalents.
+
+### Final Follow-Up Decision
+
+- [x] No critical or high findings are proposed.
+- [ ] The highest-priority open findings are `DECOMPILER-TEST-MEDIUM-001`, `DECOMPILER-TEST-MEDIUM-002`, and `DECOMPILER-TEST-MEDIUM-003`, in that order; no implementation began as part of this review.
+- [ ] `DECOMPILER-TEST-LOW-001` can follow if CLI regression coverage is desired.
