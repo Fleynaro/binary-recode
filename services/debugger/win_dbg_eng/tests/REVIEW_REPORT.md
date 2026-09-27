@@ -182,3 +182,63 @@ No findings.
 ## Final Follow-up Decision
 
 - [ ] Fix `HIGH-TEST-001`, `HIGH-TEST-002`, `HIGH-TEST-003`, and `HIGH-TEST-004` before using the suite as acceptance evidence for a production debugger.
+
+## Review Addendum: Main-Module Identity Contract (2026-09-27 UTC)
+
+### Review Metadata And Scope
+
+- [x] Scope confirmed: the changed `EnumeratesModulesAndStackFrames` assertion in [`debugger_contract_tests.cppm`](debugger_contract_tests.cppm).
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: current uncommitted WinDbgEng contract-test change in the isolated backend worktree.
+- [x] Assumptions: the fixture is built at [`data/debugger_debuggee.exe`](data/debugger_debuggee.cpp) from [`data/build.bat`](data/build.bat), and its main module should resolve to that same executable.
+- [x] Source inspection: fixture setup, module enumeration, absolute-path assertion, and filesystem-equivalence error handling were inspected.
+- [x] Test inspection: the assertion distinguishes a missing module from a path mismatch and includes the module path in failures.
+- [x] Validation status: focused debugger build/test passed; the focused RPC integration separately passed the runtime listing breakpoint hit and step-over check.
+- [x] Areas not inspected: previously recorded broad native debugger coverage gaps outside this module identity assertion.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No new findings in this diff. `HIGH-TEST-003` and `HIGH-TEST-004` remain partially open for other execution semantics and contract areas.
+
+#### medium
+
+- [x] No new findings in this diff. `MEDIUM-TEST-001` through `MEDIUM-TEST-004` remain as previously recorded.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] The test no longer accepts any path containing the fixture name as sufficient identity.
+- [x] It requires an absolute path and checks filesystem equivalence against the fixture executable.
+- [x] The broader RPC integration now verifies a persisted listing breakpoint hits at the runtime address and step-over advances the IP.
+
+### Reviewed Areas With No Findings
+
+- [x] Module discovery assertion in [`debugger_contract_tests.cppm`](debugger_contract_tests.cppm#L168).
+- [x] Fixture path/build setup in [`CMakeLists.txt`](CMakeLists.txt) and [`data/build.bat`](data/build.bat).
+- [x] Runtime mapping regression in [`backend_service_integration_tests.cppm`](../../../../runtime/rpc/tests/backend_service_integration_tests.cppm#L2730).
+
+### Validation Results
+
+- [x] `build.bat debugger`: passed, including the module full-path contract.
+- [x] `build.bat rpc_debugger`: passed, including the native listing breakpoint hit and step-over scenario.
+- [x] `git diff --check`: passed.
+- [x] No real frontend E2E tests were run.
+
+### Unresolved Questions And Residual Risks
+
+- [x] The full-path contract is validated for the checked-in ASCII-named Windows fixture.
+- [x] Previously recorded broad DbgEng test gaps remain; this adds image identity coverage but does not replace the other pending scenarios.
+
+### Remediation Tracking And Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs require remediation in this assertion.
+- [ ] Existing `HIGH-TEST-003`, `HIGH-TEST-004`, and `MEDIUM-TEST-001` through `MEDIUM-TEST-004` remain follow-up items; the earlier `HIGH-TEST-001`/`002` statuses are preserved above.

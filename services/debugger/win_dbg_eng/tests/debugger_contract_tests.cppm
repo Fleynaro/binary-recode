@@ -168,14 +168,21 @@ TEST_F(DebuggerFixture, ReadsInstructionPointerAndGeneralRegisters) {
     }
 }
 
-/// Verifies module and stack snapshots expose meaningful target addresses.
+/// Verifies module and stack snapshots expose meaningful target addresses and the full main-image path.
 TEST_F(DebuggerFixture, EnumeratesModulesAndStackFrames) {
     const auto modules = session_->modules();
     ASSERT_TRUE(modules) << modules.error().message;
     ASSERT_FALSE(modules->empty());
-    EXPECT_TRUE(std::ranges::any_of(*modules, [](const model::Module& module) {
+    const auto main_module = std::ranges::find_if(*modules, [](const model::Module& module) {
         return module.path.find("debugger_debuggee") != std::string::npos;
-    }));
+    });
+    ASSERT_NE(main_module, modules->end());
+    EXPECT_TRUE(std::filesystem::path{main_module->path}.is_absolute()) << main_module->path;
+    std::error_code path_error;
+    EXPECT_TRUE(std::filesystem::equivalent(std::filesystem::path{main_module->path},
+                                            std::filesystem::path{DEBUGGER_FIXTURE_DIR} / "debugger_debuggee.exe",
+                                            path_error))
+        << main_module->path << ": " << path_error.message();
     const auto frames = session_->stack_trace(std::nullopt, 32);
     ASSERT_TRUE(frames) << frames.error().message;
     ASSERT_GE(frames->size(), 2U);

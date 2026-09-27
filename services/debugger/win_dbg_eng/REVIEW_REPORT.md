@@ -320,3 +320,67 @@ No findings.
 
 - [x] No critical, high, or medium finding IDs require remediation.
 - [x] The final backend integration build/test passed 56/56 CTest targets; no code fix remains open.
+
+## Review Addendum: Full Main-Image Path For Runtime Mapping (2026-09-27 UTC)
+
+### Review Metadata And Scope
+
+- [x] Scope confirmed: selected-process image-path acquisition, UTF-8 conversion, basename-only DbgEng main-module enrichment, module identity preservation, and its contract assertion.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: current uncommitted WinDbgEng service and contract-test changes in the isolated backend worktree.
+- [x] Assumptions: `GetCurrentProcessSystemId` identifies the target; Windows permits `PROCESS_QUERY_LIMITED_INFORMATION` when returning its full image path; module name and executable stem identify the main image.
+- [x] Source inspection: process-handle lifetime, bounded `QueryFullProcessImageNameW`, strict UTF-8 conversion, DbgEng module-name comparison, and fallback behavior were inspected.
+- [x] Test inspection: module enumeration requires an absolute path equivalent to the symbolized debugger fixture.
+- [x] Validation status: focused debugger and RPC builds/tests passed; formatting passed; clang-tidy skipped MSVC module consumers.
+- [x] Areas not inspected: every Windows locale/code-page combination, remote process servers, and unrelated previously documented debugger service findings.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No new findings in this diff. Previously recorded `HIGH-WDBG-005` remains partially open for complete target process/thread snapshot semantics.
+
+#### medium
+
+- [x] No new findings in this diff. Previously listed DbgEng callback, register, symbol, cleanup, and diagnostic findings remain as recorded above.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] The path query is scoped to DbgEng's selected target PID, not the backend process PID.
+- [x] Native handles are closed after both successful and failed path queries.
+- [x] Main-image enrichment requires filename and module-stem matches; unrelated basename-only modules retain their original identities.
+- [x] Failed path conversion leaves the module identity intact and lets RPC apply its separately verified PID fallback.
+
+### Reviewed Areas With No Findings
+
+- [x] Windows path query and module enrichment in [`win_dbg_eng.cppm`](win_dbg_eng.cppm#L1920).
+- [x] Module snapshot contract assertion in [`tests/debugger_contract_tests.cppm`](tests/debugger_contract_tests.cppm#L168).
+- [x] WinDbgEng module behavior documentation in [`README.md`](README.md).
+
+### Validation Results
+
+- [x] `format.bat debugger` and `format.bat rpc`: passed.
+- [x] `build.bat debugger`: passed; WinDbgEng contract tests passed.
+- [x] `build.bat rpc_debugger`: passed after rebuilding the edited RPC integration regression.
+- [x] `tidy.bat debugger --check` and `tidy.bat rpc --check` exited successfully but could not inspect module consumers under the MSVC `.ifc` limitation.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No main-image path decision blocks the ASCII-path Windows fixture.
+- [x] If Windows denies the query, a basename-only module stays unqualified unless RPC's PID/path verification succeeds.
+- [x] Non-ASCII DbgEng module-name encodings may prevent basename enrichment; the safe behavior is to leave the image unmapped rather than guess.
+- [x] Earlier `HIGH-WDBG-005` and `MEDIUM-WDBG-*` follow-ups remain open as documented in the original review sections.
+
+### Remediation Tracking And Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs require remediation in this path.
+- [ ] Existing high and medium service findings remain separate follow-up items.

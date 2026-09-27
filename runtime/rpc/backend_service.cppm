@@ -2311,12 +2311,16 @@ private:
         }
         const auto normalized_project =
             lower(std::filesystem::path(descriptor_.binaryPath).lexically_normal().generic_string());
+        const std::filesystem::path project_path{descriptor_.binaryPath};
+        const auto project_filename = lower(project_path.filename().generic_string());
+        const auto project_module_name = lower(project_path.stem().generic_string());
         core::Address static_target;
         try {
             static_target = parse_address(static_address);
         } catch (...) {
             return;
         }
+        std::optional<JsonValue> host_processes;
         for (const auto& session : sessions.array()) {
             const auto session_id = session.at("sessionId").string();
             if (only_session && session_id != *only_session)
@@ -2328,20 +2332,52 @@ private:
                 const auto modules =
                     debug_sessions_.handle("debug/session/modules", object({{"sessionId", session_id}}));
                 if (enabled) {
+                    const JsonValue* matching_module = nullptr;
                     for (const auto& module : modules.array()) {
-                        const auto normalized_module = lower(
-                            std::filesystem::path(module.at("path").string()).lexically_normal().generic_string());
-                        if (normalized_module != normalized_project)
-                            continue;
-                        const auto module_base = parse_address(module.at("base").string());
-                        const auto module_size = static_cast<std::uint64_t>(module.at("size").integer());
-                        if (static_target.offset < preferred_image_base_)
+                        const auto module_path =
+                            std::filesystem::path(module.at("path").string()).lexically_normal().generic_string();
+                        if (lower(module_path) == normalized_project) {
+                            matching_module = &module;
                             break;
+                        }
+                    }
+                    if (matching_module == nullptr) {
+                        if (!host_processes)
+                            host_processes = debug_sessions_.handle("debug/processes", object({}));
+                        const auto state =
+                            debug_sessions_.handle("debug/session/state", object({{"sessionId", session_id}}));
+                        const auto* process_state = state.find("process");
+                        const auto* process_id = process_state == nullptr ? nullptr : process_state->find("id");
+                        const auto process = process_id == nullptr || !process_id->is_string()
+                                                 ? host_processes->array().end()
+                                                 : std::ranges::find_if(host_processes->array(), [&](const auto& item) {
+                                                       return item.at("id").string() == process_id->string();
+                                                   });
+                        if (process != host_processes->array().end()) {
+                            const auto normalized_process = lower(std::filesystem::path(process->at("image").string())
+                                                                      .lexically_normal()
+                                                                      .generic_string());
+                            if (normalized_process == normalized_project) {
+                                /// A basename-only DbgEng module is trusted only after the session PID resolves to the
+                                /// exact analyzed executable path; this avoids cross-mapping another same-named image.
+                                for (const auto& module : modules.array()) {
+                                    const std::filesystem::path module_path{module.at("path").string()};
+                                    if (module_path.has_parent_path() ||
+                                        lower(module_path.filename().generic_string()) != project_filename ||
+                                        lower(module.at("name").string()) != project_module_name)
+                                        continue;
+                                    matching_module = &module;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (matching_module != nullptr && static_target.offset >= preferred_image_base_) {
+                        const auto module_base = parse_address(matching_module->at("base").string());
+                        const auto module_size = static_cast<std::uint64_t>(matching_module->at("size").integer());
                         const auto rva = static_target.offset - preferred_image_base_;
-                        if (rva >= module_size || rva > std::numeric_limits<std::uint64_t>::max() - module_base.offset)
-                            break;
-                        runtime_addresses.emplace_back(address_string(module_base.offset + rva));
-                        break;
+                        if (rva < module_size && rva <= std::numeric_limits<std::uint64_t>::max() - module_base.offset)
+                            runtime_addresses.emplace_back(address_string(module_base.offset + rva));
                     }
                 }
                 static_cast<void>(debug_sessions_.handle("debug/session/breakpoints/set",

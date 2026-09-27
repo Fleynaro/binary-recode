@@ -51,3 +51,66 @@
 ## Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
+
+## Review Addendum: Runtime Listing Breakpoint End-To-End Regression (2026-09-27 UTC)
+
+### Review Metadata And Scope
+
+- [x] Scope confirmed: the changed live RPC integration test and its bounded event-polling helper in [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm).
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: current uncommitted test changes in the isolated backend worktree.
+- [x] Assumptions: the checked-in analyzed PE fixture has a stable first instruction; live Windows DbgEng is available; native event addresses are process virtual addresses.
+- [x] Source inspection: cleanup lifetime, marker setup, module identity assertion, address calculation, continuation completion queue, exact hit address, and post-step IP checks were inspected.
+- [x] Test inspection: the helper waits for the matching `breakpointHit` and successful `operationCompleted` event; it fails on continuation errors or timeout.
+- [x] Validation status: final focused integration build and test passed.
+- [x] Areas not inspected: unrelated contract-level test gaps already listed in this report and non-Windows behavior of the DbgEng-only test.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No new findings in this diff. Earlier `HIGH-TEST-003` and `HIGH-TEST-004` remain partially open for broader step-into/step-out and debugger-contract coverage.
+
+#### medium
+
+- [x] No new findings in this diff. Previously listed fixture, thread-context, memory/stack, and module-assertion gaps remain unchanged.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] The test distinguishes persisted-marker creation from successful native installation and a real breakpoint stop.
+- [x] It drains queued asynchronous events and requires the exact runtime address before asserting step behavior.
+- [x] A listing-marker cleanup guard removes the persisted marker when a later assertion exits early.
+- [x] The 15-second wait is bounded and fails with a focused diagnostic instead of hanging the suite.
+
+### Reviewed Areas With No Findings
+
+- [x] Address mapping and exact process/module association assertions in [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm#L2730).
+- [x] Event polling helper and cleanup guard in [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm#L180).
+- [x] The test documentation comment describes setup and the runtime-address/step outcome.
+
+### Validation Results
+
+- [x] `format.bat rpc`: passed.
+- [x] `build.bat rpc_debugger`: passed; focused live integration passed 1/1 in 18.639 seconds.
+- [x] Initial build while the ready-mode backend held `recode-backend.exe` failed with `LNK1168`; after stopping the isolated backend, a test compile error in the address formatter argument was fixed and the rerun passed.
+- [x] `git diff --check`: passed.
+- [x] No real frontend E2E tests were run.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No question blocks the focused breakpoint regression.
+- [x] Existing high and medium findings remain broader follow-ups; this test covers the persisted listing breakpoint hit and one step-over path.
+- [x] The test assumes the deterministic fixture's first instruction remains executable and stable.
+
+### Remediation Tracking And Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs were introduced by this test diff.
+- [ ] Existing partial high findings `HIGH-TEST-003` and `HIGH-TEST-004`, and the listed medium test findings, are not fully resolved by this scenario.

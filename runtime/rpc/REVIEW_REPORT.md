@@ -777,3 +777,68 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding from this live RPC smoke requires remediation.
+
+## Review Addendum: PE Image Mapping And Listing Breakpoints (2026-09-27 UTC)
+
+### Review Metadata And Scope
+
+- [x] Scope confirmed: exact analyzed-image identification, preferred-image-VA to runtime-VA conversion, persisted listing breakpoint synchronization, runtime-module range checks, and matching live RPC behavior.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: current uncommitted backend worktree changes in `backend_service.cppm`, `API.md`, and the related RPC integration test.
+- [x] Assumptions: the workspace binary path and preferred image base identify the PE shown by the listing; the selected session PID identifies the target process; module size bounds valid RVAs.
+- [x] Source inspection: exact path matching, PID-verified basename fallback, module base/size arithmetic, asynchronous continuation events, and event serialization were inspected.
+- [x] Test inspection: the focused integration asserts that a persisted listing breakpoint is installed at its mapped runtime VA, hits there, and step-over advances the instruction pointer.
+- [x] Validation status: focused native RPC integration, live `rpc-agent.bat` HTTP calls, and backend formatting passed; clang-tidy module coverage remains limited by the MSVC `.ifc` consumer limitation recorded in the task report.
+- [x] Areas not inspected: remote DbgEng targets, every Windows process-access policy, and headed VS Code visual behavior.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] Listing addresses map as `runtimeBase + (preferredImageVA - preferredImageBase)` only after executable identity and module-range checks.
+- [x] A basename-only module is accepted only when the session PID resolves to the exact analyzed process image and the module basename/name match.
+- [x] Mapping failure leaves the address unmapped instead of installing a guessed breakpoint in a same-named executable.
+- [x] The live HTTP smoke observed `0x140001000` installed and hit at `0x7ff761331000`; the stopped IP matched, and step-over advanced to `0x7ff761331006`.
+
+### Reviewed Areas With No Findings
+
+- [x] Runtime mapping and listing marker synchronization in [`backend_service.cppm`](backend_service.cppm#L2311).
+- [x] Address conversion and module identity contract in [`API.md`](API.md#L145).
+- [x] RPC continuation and breakpoint event queue contract in [`debugger_sessions.cppm`](debugger_sessions.cppm#L1250).
+- [x] Focused regression in [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm#L2540).
+
+### Validation Results
+
+- [x] `build.bat rpc_debugger`: passed after correcting the test's address-space construction; the focused live test passed 1/1 (18.639 seconds in the test body).
+- [x] `rpc-agent.bat` against the explicitly selected worktree instance: live launch, module query, native breakpoint query, continue/event polling, step-over, close, and marker cleanup all passed.
+- [x] Final worktree RPC state: project ready, no live sessions, and no persisted listing markers.
+- [x] `format.bat rpc` and `git diff --check`: passed.
+- [x] No frontend real E2E test was run.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No address-mapping decision blocks this change.
+- [x] If Windows denies full process-image queries and DbgEng supplies only an unqualified basename, the backend intentionally retains the listing marker without installing a native breakpoint.
+- [x] Native GUI visual behavior was not observed because no native app surface was exposed; DAP stop-event state synchronization has focused extension tests.
+- [x] Previously recorded review items outside this mapping diff retain their statuses in the earlier sections above.
+
+### Remediation Tracking And Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs require remediation.
+- [x] Previously recorded process-discovery and RPC lifecycle findings remain as documented; this addendum does not reclassify them.

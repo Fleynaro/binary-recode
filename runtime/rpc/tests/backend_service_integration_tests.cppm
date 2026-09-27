@@ -188,6 +188,28 @@ private:
     std::vector<std::string> session_ids_;
 };
 
+/// Removes one persisted listing marker when a live mapping integration test exits early.
+class ListingBreakpointCleanup final {
+public:
+    /// Retains the service and static breakpoint identity that must be disabled during cleanup.
+    ListingBreakpointCleanup(BackendService& service, std::string entry_id, std::string address)
+        : service_{service}, entry_id_{std::move(entry_id)}, address_{std::move(address)} {}
+
+    /// Disables the retained listing marker without masking the test's original failure.
+    ~ListingBreakpointCleanup() {
+        try {
+            static_cast<void>(service_.handle(
+                "listing/breakpoint/set", object({{"entryId", entry_id_}, {"address", address_}, {"enabled", false}})));
+        } catch (...) {
+        }
+    }
+
+private:
+    BackendService& service_;
+    std::string entry_id_;
+    std::string address_;
+};
+
 #ifdef _WIN32
 /// Starts and owns an independent long-running process so the RPC attach path can be tested safely.
 class AttachTarget final {
@@ -281,6 +303,51 @@ private:
     /// Gives concurrent test requests unique JSON-RPC IDs without coupling their dispatch order.
     std::atomic_uint64_t request_id_{};
 };
+
+/// Continues one session until the requested native breakpoint fires and its asynchronous operation completes.
+/// The backend uses HTTP-mode RPC dispatch and consumes queued events rather than reading DbgEng state directly.
+/// @param backend HTTP-style test client bound to the production RPC dispatcher.
+/// @param session_id Owning debug session whose continuation and events are observed.
+/// @param runtime_address Exact absolute address expected in the native breakpoint-hit event.
+/// @param timeout Maximum total duration for all loader stops and continuation events.
+/// @return True when the requested breakpoint hit is observed before the timeout; false otherwise.
+/// @throws std::runtime_error If continuation fails or does not enter the running state.
+[[nodiscard]] bool continue_until_breakpoint_hit(HttpRpcTestClient& backend, std::string_view session_id,
+                                                 std::string_view runtime_address, std::chrono::seconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto continued =
+            backend.handle("debug/session/continue", object({{"sessionId", std::string{session_id}}}));
+        if (!continued.at("running").boolean())
+            throw std::runtime_error("debug/session/continue did not start the selected session");
+
+        bool continuation_completed = false;
+        bool requested_breakpoint_hit = false;
+        while (!continuation_completed && std::chrono::steady_clock::now() < deadline) {
+            const auto events =
+                backend.handle("debug/session/events", object({{"sessionId", std::string{session_id}}}));
+            for (const auto& event : events.array()) {
+                if (event.at("kind").string() == "breakpointHit" && event.at("address").string() == runtime_address)
+                    requested_breakpoint_hit = true;
+                if (event.at("kind").string() != "operationCompleted")
+                    continue;
+                const auto& result = event.at("result");
+                if (result.at("operation").string() != "continue")
+                    continue;
+                if (!result.at("success").boolean())
+                    throw std::runtime_error("debug/session/continue failed before the listing breakpoint hit");
+                continuation_completed = true;
+            }
+            if (!continuation_completed)
+                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        if (requested_breakpoint_hit && continuation_completed)
+            return true;
+        if (!continuation_completed)
+            return false;
+    }
+    return false;
+}
 
 /// Provides one real PE-backed BackendService to every RPC integration test.
 class BackendServiceIntegrationTest : public ::testing::Test {
@@ -2487,13 +2554,15 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
     ASSERT_FALSE(error) << "Unable to clean production process fixture: " << error.message();
 }
 
-/// Verifies local process discovery, three isolated live sessions, typed inspection, async notifications, attach, and
-/// shared breakpoint ownership through the HTTP-mode JSON-RPC dispatcher.
+/// Verifies process discovery, isolated launch/attach sessions, typed inspection, and asynchronous notifications.
+/// It also proves a persisted PE listing breakpoint hits at its mapped runtime VA and that step-over advances the IP.
+/// The HTTP-mode JSON-RPC dispatcher is used throughout so address routing and execution are exercised together.
 TEST_F(BackendServiceIntegrationTest, DebuggerSupportsConcurrentLaunchAttachAndBreakpoints) {
 #ifndef _WIN32
     GTEST_SKIP() << "The live debugger RPC integration uses the Windows DbgEng adapter";
 #else
     auto& backend_service = service();
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto capabilities = backend_service.handle("debug/capabilities", object({}));
     if (!capabilities.at("liveAvailable").boolean())
         GTEST_SKIP() << capabilities.at("liveDiagnostic").string();
@@ -2506,6 +2575,21 @@ TEST_F(BackendServiceIntegrationTest, DebuggerSupportsConcurrentLaunchAttachAndB
                            return backend_service.handle(method, params);
                        }};
     HttpRpcTestClient backend{http_server};
+    const auto workspace = backend.handle("workspace/load", object({}));
+    const auto listing_page = backend.handle("listing/range", object({{"imageId", workspace.at("image").at("imageId")},
+                                                                      {"startPosition", std::int64_t{0}},
+                                                                      {"count", std::int64_t{8}}}));
+    const auto& listing_instruction = first_instruction(listing_page);
+    const auto listing_entry_id = listing_instruction.at("id").string();
+    const auto listing_address = listing_instruction.at("address").string();
+    for (const auto& existing : backend.handle("listing/breakpoints", object({})).array())
+        static_cast<void>(backend.handle(
+            "listing/breakpoint/set",
+            object({{"entryId", existing.at("entryId")}, {"address", existing.at("address")}, {"enabled", false}})));
+    static_cast<void>(
+        backend.handle("listing/breakpoint/set",
+                       object({{"entryId", listing_entry_id}, {"address", listing_address}, {"enabled", true}})));
+    ListingBreakpointCleanup listing_cleanup{backend_service, listing_entry_id, listing_address};
     const auto local_processes = backend.handle("debug/processes", object({}));
     const auto own_process_id = std::to_string(GetCurrentProcessId());
     const auto own_process = std::ranges::find_if(
@@ -2671,6 +2755,63 @@ TEST_F(BackendServiceIntegrationTest, DebuggerSupportsConcurrentLaunchAttachAndB
         const auto closed_first = backend.handle("debug/session/close", object({{"sessionId", first_id}}));
         EXPECT_EQ(closed_first.at("action").string(), "terminate");
         EXPECT_TRUE(backend.handle("debug/sessions", object({})).array().empty());
+
+        mark_stage("launching the analyzed executable with a persisted listing breakpoint");
+        const auto analyzed_launch =
+            backend.handle("debug/launch",
+                           object({{"program", fixture_path_.string()}, {"operationTimeoutMs", std::int64_t{10'000}}}));
+        const auto analyzed_session_id = analyzed_launch.at("session").at("sessionId").string();
+        cleanup.track(analyzed_session_id);
+        const auto analyzed_modules =
+            backend.handle("debug/session/modules", object({{"sessionId", analyzed_session_id}}));
+        const auto expected_binary = std::filesystem::weakly_canonical(fixture_path_);
+        const auto analyzed_module = std::ranges::find_if(analyzed_modules.array(), [&](const auto& module) {
+            std::error_code path_error;
+            return std::filesystem::equivalent(std::filesystem::path{module.at("path").string()}, expected_binary,
+                                               path_error) &&
+                   !path_error;
+        });
+        ASSERT_NE(analyzed_module, analyzed_modules.array().end());
+        const auto static_address = debugger_detail::parse_address(listing_address);
+        const auto preferred_base =
+            debugger_detail::parse_address(workspace.at("image").at("preferredImageBase").string());
+        ASSERT_GE(static_address.offset, preferred_base.offset);
+        const auto runtime_module_base = debugger_detail::parse_address(analyzed_module->at("base").string());
+        const auto expected_runtime_address =
+            runtime_module_base.offset + static_address.offset - preferred_base.offset;
+        const auto active_breakpoints =
+            backend.handle("debug/session/breakpoints", object({{"sessionId", analyzed_session_id}}));
+        const auto listing_owner = "listing:" + listing_address;
+        const auto active_breakpoint = std::ranges::find_if(active_breakpoints.array(), [&](const auto& breakpoint) {
+            return std::ranges::any_of(breakpoint.at("owners").array(),
+                                       [&](const auto& owner) { return owner.string() == listing_owner; });
+        });
+        ASSERT_NE(active_breakpoint, active_breakpoints.array().end())
+            << "The persisted PE address was not installed in the matching runtime module";
+        EXPECT_EQ(debugger_detail::parse_address(active_breakpoint->at("address").string()).offset,
+                  expected_runtime_address);
+        mark_stage(
+            "continuing the analyzed executable to its persisted listing breakpoint through HTTP-style JSON-RPC");
+        const auto expected_runtime_address_text =
+            debugger_detail::address_string(core::Address{runtime_module_base.space, expected_runtime_address});
+        ASSERT_TRUE(continue_until_breakpoint_hit(backend, analyzed_session_id, expected_runtime_address_text,
+                                                  std::chrono::seconds{15}))
+            << "The mapped listing breakpoint did not produce a native breakpoint-hit event";
+        const auto stopped_at_listing_breakpoint =
+            backend.handle("debug/session/state", object({{"sessionId", analyzed_session_id}}));
+        ASSERT_NE(stopped_at_listing_breakpoint.find("instructionPointer"), nullptr);
+        EXPECT_EQ(
+            debugger_detail::parse_address(stopped_at_listing_breakpoint.at("instructionPointer").string()).offset,
+            expected_runtime_address);
+        mark_stage("stepping over the verified listing breakpoint through HTTP-style JSON-RPC");
+        const auto analyzed_step =
+            backend.handle("debug/session/step", object({{"sessionId", analyzed_session_id}, {"action", "over"}}));
+        EXPECT_EQ(analyzed_step.at("kind").string(), "stepComplete");
+        const auto stepped_state = backend.handle("debug/session/state", object({{"sessionId", analyzed_session_id}}));
+        EXPECT_EQ(stepped_state.at("session").at("state").string(), "stopped");
+        ASSERT_NE(stepped_state.find("instructionPointer"), nullptr);
+        EXPECT_NE(debugger_detail::parse_address(stepped_state.at("instructionPointer").string()).offset,
+                  expected_runtime_address);
     } catch (const std::exception& error) {
         ADD_FAILURE() << "Debug RPC integration failed while " << stage << ": " << error.what();
     } catch (...) {

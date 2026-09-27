@@ -99,6 +99,22 @@ inline constexpr std::uint32_t execution_step_over = 0;
     return result;
 }
 
+/// Converts a Windows executable path to UTF-8 for the portable debugger contract.
+[[nodiscard]] inline std::optional<std::string> wide_to_utf8(std::wstring_view value) {
+    if (value.empty() || value.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)()))
+        return std::nullopt;
+    const auto length = static_cast<int>(value.size());
+    const int required =
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), length, nullptr, 0, nullptr, nullptr);
+    if (required <= 0)
+        return std::nullopt;
+    std::string result(static_cast<std::size_t>(required), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), length, result.data(), required, nullptr,
+                            nullptr) != required)
+        return std::nullopt;
+    return result;
+}
+
 /// Owns one COM-like DbgEng interface and releases it exactly once.
 template <class Interface> class NativePtr final {
 public:
@@ -1910,6 +1926,21 @@ private:
             return std::unexpected(detail::hresult_error("IDebugSymbols::GetNumberModules", status));
         std::vector<model::Module> result;
         result.reserve(loaded);
+        const auto executable_path = current_process_image_path_native();
+        const auto executable_path_utf8 = executable_path ? detail::wide_to_utf8(*executable_path) : std::nullopt;
+        const auto executable_filename_utf8 =
+            executable_path ? detail::wide_to_utf8(std::filesystem::path{*executable_path}.filename().wstring())
+                            : std::nullopt;
+        const auto executable_stem_utf8 =
+            executable_path ? detail::wide_to_utf8(std::filesystem::path{*executable_path}.stem().wstring())
+                            : std::nullopt;
+        /// Compares DbgEng's ASCII module identifiers without changing non-ASCII path bytes.
+        const auto equal_ignoring_ascii_case = [](std::string_view left, std::string_view right) {
+            return left.size() == right.size() &&
+                   std::ranges::equal(left, right, [](unsigned char left_character, unsigned char right_character) {
+                       return std::tolower(left_character) == std::tolower(right_character);
+                   });
+        };
         for (ULONG index = 0; index < loaded; ++index) {
             ULONG64 base{};
             if (const HRESULT status = symbols_.get()->GetModuleByIndex(index, &base); FAILED(status))
@@ -1928,11 +1959,35 @@ private:
             static_cast<void>(symbols_.get()->GetModuleNames(index, base, image, sizeof(image), &image_size,
                                                              module_name, sizeof(module_name), &module_size,
                                                              loaded_image, sizeof(loaded_image), &loaded_size));
-            result.push_back(model::Module{
-                module_name[0] != '\0' ? module_name : image, loaded_image[0] != '\0' ? loaded_image : image,
-                core::Address{process_space_, base}, parameters.Size, parameters.Flags != 0});
+            std::string module_path = loaded_image[0] != '\0' ? loaded_image : image;
+            if (executable_path_utf8 && executable_filename_utf8 && executable_stem_utf8 &&
+                module_path.find_first_of("/\\") == std::string::npos &&
+                equal_ignoring_ascii_case(module_path, *executable_filename_utf8) &&
+                equal_ignoring_ascii_case(module_name, *executable_stem_utf8))
+                module_path = *executable_path_utf8;
+            result.push_back(model::Module{module_name[0] != '\0' ? module_name : image, std::move(module_path),
+                                           core::Address{process_space_, base}, parameters.Size,
+                                           parameters.Flags != 0});
         }
         return result;
+    }
+
+    /// Gets the selected local target's absolute executable path when Windows permits process queries.
+    [[nodiscard]] std::optional<std::wstring> current_process_image_path_native() {
+        ULONG process_id{};
+        if (!system_objects_ || FAILED(system_objects_.get()->GetCurrentProcessSystemId(&process_id)))
+            return std::nullopt;
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id);
+        if (process == nullptr)
+            return std::nullopt;
+        std::wstring image_path(32'768U, L'\0');
+        DWORD path_length = static_cast<DWORD>(image_path.size());
+        const BOOL queried = QueryFullProcessImageNameW(process, 0, image_path.data(), &path_length);
+        CloseHandle(process);
+        if (!queried || path_length == 0U)
+            return std::nullopt;
+        image_path.resize(path_length);
+        return image_path;
     }
 
     /// Resolves one symbol through IDebugSymbols::GetOffsetByName.
