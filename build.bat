@@ -31,6 +31,9 @@ set "FULL_BUILD=0"
 set "TTD_CMAKE_OPTION="
 set "TTD_TEST_ENV="
 set "AUTO_TTD_TRACE=0"
+set "PROFILE_TESTS=0"
+set "PROFILE_HAS_TESTS=1"
+set "CLEAN_BUILD=0"
 
 if /I "%MODE%"=="all" (
     set "FULL_BUILD=1"
@@ -82,6 +85,7 @@ if /I "%MODE%"=="replay" (
 if /I "%MODE%"=="bindings" (
     set "BUILD_TARGET=recode_cpp_bindings"
     set "TEST_FILTER=^$"
+    set "PROFILE_HAS_TESTS=0"
     goto mode_selected
 )
 if /I "%MODE%"=="sleigh" (
@@ -303,13 +307,26 @@ if /I "%MODE%"=="analyzer_global_integration" (
 goto usage
 
 :mode_selected
-if /I "%~2"=="--no-test" set "RUN_TESTS=0"
-if /I "%~2"=="--clean" (
-    if exist "%BUILD_DIR%" rmdir /s /q "%BUILD_DIR%"
+for %%A in (%*) do (
+    if /I "%%~A"=="--no-test" set "RUN_TESTS=0"
+    if /I "%%~A"=="--profile" set "PROFILE_TESTS=1"
+    if /I "%%~A"=="--clean" set "CLEAN_BUILD=1"
 )
-if /I "%~3"=="--clean" (
-    if exist "%BUILD_DIR%" rmdir /s /q "%BUILD_DIR%"
+
+if "%PROFILE_TESTS%"=="1" if "%RUN_TESTS%"=="0" (
+    echo ERROR: --profile requires a test-enabled build mode.
+    echo Remove --no-test and choose a mode that runs tests.
+    exit /b 2
 )
+if "%PROFILE_TESTS%"=="1" if "%PROFILE_HAS_TESTS%"=="0" (
+    echo ERROR: The bindings mode has no registered CTest suite to profile.
+    echo Choose a test mode such as hello, core, decompiler, or all.
+    exit /b 2
+)
+if "%CLEAN_BUILD%"=="1" if exist "%BUILD_DIR%" rmdir /s /q "%BUILD_DIR%"
+
+set "PROFILE_CMAKE_OPTION=OFF"
+if "%PROFILE_TESTS%"=="1" set "PROFILE_CMAKE_OPTION=ON"
 
 if /I "%MODE%"=="rpc" call :clear_published_backend
 if /I "%MODE%"=="all" call :clear_published_backend
@@ -402,7 +419,11 @@ if errorlevel 1 exit /b 1
     -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
     -DVCPKG_TARGET_TRIPLET=x64-windows ^
     -DCMAKE_BUILD_TYPE=Debug ^
-    -DBUILD_TESTING=%RUN_TESTS% %TTD_CMAKE_OPTION%
+    -DBUILD_TESTING=%RUN_TESTS% %TTD_CMAKE_OPTION% ^
+    -DRECODE_ENABLE_VTUNE_PROFILING=%PROFILE_CMAKE_OPTION% ^
+    "-DRECODE_VTUNE_PROFILE_MODE=%MODE%" ^
+    "-DRECODE_VTUNE_TEST_FILTER=%TEST_FILTER%" ^
+    "-DRECODE_VTUNE_TEST_ENV=%TTD_TEST_ENV%"
 if errorlevel 1 exit /b 1
 
 if "%FULL_BUILD%"=="1" (
@@ -422,10 +443,14 @@ if "%RUN_TESTS%"=="1" if "%AUTO_TTD_TRACE%"=="1" call :prepare_ttd_trace
 if errorlevel 1 exit /b 1
 
 if "%RUN_TESTS%"=="1" (
-    if "%FULL_BUILD%"=="1" (
-        "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %TTD_TEST_ENV% ctest --test-dir "%BUILD_DIR%" --parallel
+    if "%PROFILE_TESTS%"=="1" (
+        "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_profile_tests
     ) else (
-        "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %TTD_TEST_ENV% ctest --test-dir "%BUILD_DIR%" -R "%TEST_FILTER%" --parallel
+        if "%FULL_BUILD%"=="1" (
+            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %TTD_TEST_ENV% ctest --test-dir "%BUILD_DIR%" --parallel
+        ) else (
+            "%CMAKE_EXE%" -E env CTEST_OUTPUT_ON_FAILURE=1 %TTD_TEST_ENV% ctest --test-dir "%BUILD_DIR%" -R "%TEST_FILTER%" --parallel
+        )
     )
     if errorlevel 1 exit /b 1
 )
@@ -547,11 +572,12 @@ set "TTD_ANALYSIS_PROGRAM=%TTD_DEBUGGEE%"
 exit /b 0
 
 :usage
-echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--no-test] [--clean]
+echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--no-test] [--clean] [--profile]
 echo.
 echo Default mode: all. The build directory is preserved for fast incremental builds.
 echo Use a module mode to build and test only that module.
 echo Use all to build every target and run every registered test.
 echo Use --clean only when a clean rebuild is required.
+echo Add --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.
 endlocal
 exit /b 0

@@ -31,6 +31,8 @@ environment automatically.
 .\build.bat integration
 .\build.bat replay
 .\build.bat decompiler --no-test
+.\build.bat hello --profile
+.\build.bat all --profile
 .\build.bat trace_recorder
 .\build.bat ttd_replay
 .\build.bat ttd_all
@@ -39,6 +41,8 @@ environment automatically.
 The focused service modes preserve the existing names (`sleigh`, `pe`, `function_id`, `decompiler`, `bsim`, `hello`, and `analyzer`). Use `--no-test` only for compile-only checks and `--clean` only when the build graph changes. Inspect registered tests with `ctest --test-dir build -N`.
 
 `ttd_all` is the explicit end-to-end Windows TTD workflow: it provisions local dependencies when needed, records a temporary multi-thread `.run`, and runs the full test suite through the recorder and Replay API. Plain `all` does not launch `ttd.exe` or record a process.
+
+Intel VTune profiling is optional and disabled by default. Install Intel VTune Profiler and add the directory containing `vtune.exe` to `PATH`, or use the default oneAPI installation location checked by CMake. Add `--profile` to a test mode to run its selected CTest suite under Hotspots and save a function-level CSV plus the raw VTune result under `build/vtune/`. The DbgEng test executable is profiled, while VTune leaves the debuggee it launches under DbgEng's control. Focused suites run quickly but may produce few sampling points; use `all --profile` for a broader profile. The CMake option is `RECODE_ENABLE_VTUNE_PROFILING` and exposes the `recode_profile_tests` target.
 
 The executable pipeline loads a PE through [`services/pe_loader`](services/pe_loader/README.md), decodes it through [`services/sleigh`](services/sleigh/README.md), schedules analyzer services through [`runtime/analysis`](runtime/analysis/README.md), and exposes decompilation through the native facade.
 
