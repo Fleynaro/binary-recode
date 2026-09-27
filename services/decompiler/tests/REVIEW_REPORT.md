@@ -1,4 +1,4 @@
-# Test Coverage Review: services/decompiler/tests
+﻿# Test Coverage Review: services/decompiler/tests
 
 ## Review Metadata
 
@@ -301,7 +301,7 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 - **Source references:** [`OriginalUnionDatatypeFunctionsCoverXmlCases`](decompiler_datatests.cppm#L2088), [`OriginalSwitchMaskFunctionsMatchXml`](decompiler_datatests.cppm#L3479), the separate synthetic [`ProviderUnionFieldSelection`](decompiler_datatests.cppm#L1756), and the original XML sources `Ghidra/Features/Decompiler/src/decompile/datatests/union_datatype.xml` and `Ghidra/Features/Decompiler/src/decompile/datatests/switchmask.xml` under `GHIDRA_SOURCE_DIR`.
 - **Technical evidence:** At the prior review, `union_datatype.xml`'s 33 `<stringmatch>` checks across 13 functions had only a two-byte synthetic union-field test, and `switchmask.xml`'s 30 checks across two functions had only separate synthetic four-case and seven-case switches. The follow-up embeds both union chunks and all three switch chunks, restores provider types, symbols and flow metadata, and asserts counterparts for all 33 union matches and all 30 switch matches.
 - **Expected behavior:** Manifest coverage should distinguish a partial semantic example from complete coverage of an XML fixture, and important original outcomes should have executable assertions against representative original bytes.
-- **Actual behavior:** The new tests decompile the embedded upstream byte ranges in memory and exercise all 13 union functions, both switch functions, all 26 switch cases, and the no-default behavior. Some generated text is port-specific, and the known `process` case #27 union-member difference is separately documented in `DATATEST-MEDIUM-002` below.
+- **Actual behavior:** The new tests decompile the embedded upstream byte ranges in memory and exercise all 13 union functions, both switch functions, all 26 switch cases, and the no-default behavior. The initial `process` case #27 mismatch was traced to extra return-storage metadata in the test fixture and is resolved under `DATATEST-MEDIUM-002` below.
 - **Impact:** The specific original-image union and switch gaps identified by this finding are covered by executable assertions now.
 - **Reproduction or failure scenario:** Changes to the original function behavior, case tables, branch results, or union expressions can be caught by the new original-image tests.
 - **Root cause:** `DatatestManifestEntry::ported` is file-level and `portable_datatest_coverage` records test names but not the XML functions or `<stringmatch>` cases those tests cover.
@@ -315,7 +315,7 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 
 ### Finding Remediation Status
 
-- [x] `DATATEST-MEDIUM-001` is resolved by the original-image fixtures; the known union output discrepancy is tracked separately as `DATATEST-MEDIUM-002`.
+- [x] `DATATEST-MEDIUM-001` is resolved by the original-image fixtures; `DATATEST-MEDIUM-002` was resolved by making the `process` provider metadata match the XML ABI declaration.
 - [x] No critical or high findings require remediation.
 
 ### Verified Strengths
@@ -350,27 +350,27 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 ### Residual Risks
 
 - [x] Other XML files with multiple functions or many `<stringmatch>` assertions may still have partial mappings; the 89-file upstream corpus is not claimed as exhaustive.
-- [x] One observed union active-member output difference in `process` case #27 remains open under `DATATEST-MEDIUM-002`.
+- [x] The earlier union active-member mismatch in `process` case #27 was resolved under `DATATEST-MEDIUM-002`; other XML files may still have partial mappings.
 - [x] A full-project `NEW\build.bat all` run was not performed; the focused decompiler build and tests passed.
 - [x] clang-tidy could not analyze MSVC module consumers with `.ifc` files.
 
 ### Final Follow-Up Decision
 
 - [x] Close `DATATEST-MEDIUM-001` for these two fixture files while leaving the remainder of the XML corpus explicitly partial.
-- [ ] No critical or high findings are proposed. Offer the user follow-up remediation for `DATATEST-MEDIUM-002`.
+- [x] No critical, high, or medium findings remain open in this addendum; no further remediation offer is pending.
 
-## Test Review Addendum: Exact Original XML Fixture Tests (2026-09-26)
+## Test Review Addendum: Corrected union process fixture metadata (2026-09-27)
 
 ### Review Metadata and Scope
 
-- [x] Scope confirmed: exact original-byte coverage for `union_datatype.xml` and `switchmask.xml`, their provider metadata, executable manifest mapping, and the observed output difference in `process` case #27.
-- [x] Reviewed diff: working-tree changes against base commit `3b2d4125f6fd8e1e73c281fa2ada2e4d1cd3a19c` on branch `re/worker-1`; no commit was created.
-- [x] Date/reviewer: 2026-09-26 UTC, Codex, implementation self-review.
-- [x] Assumptions: XML is a development-time source only; the tests must use embedded machine bytes and provider descriptions at runtime. Port-specific output is asserted as such rather than described as identical Ghidra output.
-- [x] Source inspection: [`decompiler_datatests.cppm`](decompiler_datatests.cppm#L1786), including both chunk builders, metadata helpers, the two original-image tests, and manifest mappings, was inspected against the original XML files.
-- [x] Test inspection: all 33 union string matches and all 30 switch string matches were mapped to function/case assertions. The three switch-table chunks and two union chunks were compared against upstream byte ranges.
+- [x] Scope confirmed: the original union_datatype.xml process case #27 regression, its embedded bytes, provider prototype metadata, and the OriginalUnionDatatypeFunctionsCoverXmlCases assertions.
+- [x] Reviewed diff: working-tree changes on branch re/worker-1 against the prior fixture-only state; no commit was created.
+- [x] Date/reviewer: 2026-09-27 UTC, Codex, implementation self-review.
+- [x] Assumptions: XML is a development-time source. The test embeds machine bytes and models the XML parse line extern declaration without reading the XML at runtime.
+- [x] Source inspection: decompiler_datatests.cppm provider metadata and process assertions were compared with union_datatype.xml; FuncProto::updateOutputTypes in ../../src/fspec.cppm was inspected to understand why output typing affected union scoring.
+- [x] Test inspection: all 33 union outcomes remain covered; case #27 now requires ptr->b->bIntField, and the default longField branch requires the XML int4 interpretation.
 - [x] Validation status recorded below.
-- [x] Areas not inspected: the rest of the 89-file XML corpus was not audited in this follow-up. The union scoring implementation was inspected only at the winner-selection routine; detailed per-trial score tracing for case #27 was not performed.
+- [x] Areas not inspected: the remaining high-count and multi-function XML files outside the already reviewed union, switch, bitfield, divopt, and modulo fixtures.
 
 ### Findings by Severity
 
@@ -384,25 +384,37 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 
 #### medium
 
-### DATATEST-MEDIUM-001: Exact union and switch XML fixture coverage was missing
+### DATATEST-MEDIUM-001: High-count union and switch XML fixtures were represented by narrow synthetic tests
 
-- [x] **Remediation status:** Resolved. [`OriginalUnionDatatypeFunctionsCoverXmlCases`](decompiler_datatests.cppm#L2088) replays 13 source functions and checks counterparts for all 33 XML matches. [`OriginalSwitchMaskFunctionsMatchXml`](decompiler_datatests.cppm#L3479) replays both source functions and checks the modulo dispatch, all 26 case bodies, the total case count, and the lack of a default. The manifest maps both files to the new tests.
-- **Validation evidence:** Two union chunks (1109 and 48 bytes) and three switch chunks (128, 220, and 128 bytes) matched the upstream XML byte-for-byte. `build.bat decompiler` passed all 7 registered CTest targets.
+- [x] Remediation status: Resolved. Exact source-byte tests replay all 13 union functions and both switch functions; assertions cover all 33 union outcomes and all 30 switch outcomes.
+- Severity: medium.
+- Affected component: Decompiler XML datatest coverage manifest and executable test map.
+- Source references: OriginalUnionDatatypeFunctionsCoverXmlCases in decompiler_datatests.cppm, OriginalSwitchMaskFunctionsMatchXml in decompiler_datatests.cppm, and the upstream union_datatype.xml and switchmask.xml sources under GHIDRA_SOURCE_DIR.
+- Technical evidence: Before the original-image tests, the 33 union checks across 13 functions and 30 switch checks across two functions were represented only by narrow synthetic examples. The tests now embed the source byte ranges and provider metadata and check the original outcomes.
+- Expected behavior: Important original cases should have executable regression assertions against the original bytes, with manifest coverage reflecting what the tests exercise.
+- Actual behavior: The embedded original images are decompiled in memory and the expected function and case behavior is asserted; no runtime XML dependency was added.
+- Impact: Changes to these original union and switch paths can now fail the owning decompiler test target.
+- Reproduction or failure scenario: Run build.bat decompiler; the owning decompiler_tests target executes both original-image cases and the manifest check.
+- Root cause: The previous file-level coverage mapping treated small synthetic examples as sufficient for large upstream fixtures.
+- Recommended fix: Resolved by adding exact-byte images, source-derived provider metadata, per-case assertions, and manifest mappings.
+- Regression risks: Provider layouts and switch-table targets must remain aligned with the XML; the embedded byte ranges were compared with the source fixture.
+- Relevant tests or validation: OriginalUnionDatatypeFunctionsCoverXmlCases, OriginalSwitchMaskFunctionsMatchXml, manifest coverage checks, exact-byte comparison, and the final focused decompiler build.
 
-### DATATEST-MEDIUM-002: Original process case #27 resolves to a different overlapping union member
+### DATATEST-MEDIUM-002: Original process case #27 selected an overlapping union member
 
-- [ ] **Remediation status:** Open; the test records this observed port difference and allows either the XML-expected member or the current fallback so the focused suite stays green. Core behavior was outside the authorized test-only change.
-- **Affected component:** Decompiler union-field selection and C output for nested pointer members.
-- **Source references:** [`OriginalUnionDatatypeFunctionsCoverXmlCases`](decompiler_datatests.cppm#L2196), especially the alternative-member assertion at `decompiler_datatests.cppm#L2212`; [`ScoreUnionFields::computeBestIndex`](../src/unionresolve.cppm#L1008); original `union_datatype.xml` match `Union #27` at the `process` function.
-- **Technical evidence:** Replaying the exact `process` bytes at `0x100a3f` with the XML type and prototype metadata emits `res = ptr->a->aFloatField` for the `type == 3` branch. The XML expects `res = ptr->b->bIntField`. Both fields overlap the same byte range, but the emitted member types differ. `computeBestIndex` replaces a candidate only when its score is strictly greater, so equal-scoring candidates retain the earlier field; the actual scores for this branch were not instrumented, so this is a plausible contributing mechanism, not a proven root cause.
-- **Expected behavior:** The branch should retain the source-expected `bIntField` interpretation so the generated result stays integer-typed.
-- **Actual behavior:** The current generated body selects `aFloatField` for that branch; assigning it to an integer result can add a float-to-integer conversion that is not present in the source machine operation.
-- **Impact:** This is a type and potentially semantic difference in one original union case. Other source cases and the complete focused test suite pass.
-- **Reproduction or failure scenario:** Run `OriginalUnionDatatypeFunctionsCoverXmlCases` with its embedded image and provider metadata, then inspect the `process` body for the `type == 3` branch.
-- **Root cause:** Not confirmed. The first-maximum tie handling in `ScoreUnionFields::computeBestIndex` is a candidate; per-trial scores and control-flow evidence for this branch have not been traced.
-- **Recommended fix:** Trace union-field scores and branch evidence for `process` case #27, correct active-member resolution if supported by the model, and then make the regression assertion require `ptr->b->bIntField` alone.
-- **Regression risks:** Changing member scoring can alter other overlapping unions and pointer chains; retain the other 32 union cases and the synthetic `ProviderUnionFieldSelection` test as regression checks.
-- **Relevant tests or validation:** The new exact-image test reproduces the mismatch and currently accepts both the XML-expected result and the observed fallback. Final `build.bat decompiler` passed 7/7 targets; this pass does not establish that case #27 is semantically resolved.
+- [x] Remediation status: Resolved. The provider metadata now follows the XML prototype declaration, and the regression assertion requires the expected member.
+- Severity: medium.
+- Affected component: Test fixture metadata for union member selection in process; no decompiler runtime source was changed.
+- Source references: original_union_metadata in decompiler_datatests.cppm, the process prototype entry at decompiler_datatests.cppm:2015, exact assertions at decompiler_datatests.cppm:2212-2213, upstream union_datatype.xml parse line extern int4 process(optionunion *ptr,int4 type);, and FuncProto::updateOutputTypes in ../../src/fspec.cppm.
+- Technical evidence: The XML declares process with parse line extern and does not map an explicit return register. The test had used the shared integer_return helper, adding explicit register:0/4 return storage. That size-locked output could be replaced by inferred xunknown4 during native output-type recovery; the resolver then scored the overlapping structa pointer and structb pointer candidates equally for the branch. Leaving return storage unset lets the ABI model supply it, matching the XML setup and preserving the integer evidence used for member selection.
+- Expected behavior: For selector value 3, generated C should read ptr->b->bIntField; the default branch should interpret longField as int4.
+- Actual behavior: With the corrected XML-equivalent prototype metadata, both expressions are asserted exactly and the original union test passes.
+- Impact: The earlier discrepancy was caused by the test's extra ABI metadata, which made it an inaccurate replay of the source XML; it did not demonstrate a confirmed defect in ScoreUnionFields.
+- Reproduction or failure scenario: Before correction, run OriginalUnionDatatypeFunctionsCoverXmlCases with explicit return-storage mapping: the type == 3 branch emitted aFloatField. With the XML-equivalent metadata, the exact bIntField assertion passes.
+- Root cause: The test fixture added custom return storage that the XML does not specify. The resulting size-lock behavior changed the type evidence available during union scoring.
+- Recommended fix: Resolved by constructing the process prototype with return type int4, no explicit return storage, and the source ABI model; the test now rejects the previous fallback.
+- Regression risks: If the architecture's default return convention changes, this test may expose that ABI mismatch. The exact process assertion and the other 32 union outcomes guard the fixture behavior.
+- Relevant tests or validation: OriginalUnionDatatypeFunctionsCoverXmlCases passed within the final build.bat decompiler run: 7/7 CTest targets and 170/170 GoogleTests in decompiler_tests.
 
 #### low
 
@@ -410,45 +422,42 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 
 ### Finding Remediation Status
 
-- [x] `DATATEST-MEDIUM-001` resolved by the original-image union and switch tests.
-- [ ] `DATATEST-MEDIUM-002` remains open for a separate union-resolution behavior change.
+- [x] DATATEST-MEDIUM-001 resolved by exact original union and switch fixture tests.
+- [x] DATATEST-MEDIUM-002 resolved by correcting the process return-storage metadata and requiring the XML-expected member.
 - [x] No critical or high findings require remediation.
 
 ### Verified Strengths
 
-- [x] Fixture bytes are embedded in C++ raw string literals; no test reads either XML file at runtime. `SCOPED_TRACE` labels only identify the upstream case names.
-- [x] All five embedded byte ranges match the XML exactly at their original addresses.
-- [x] The union test supplies original composites, globals, symbols, prototypes, stack locals, and readonly constant-data metadata for 13 functions.
-- [x] The switch test supplies both original functions and their jump-table target metadata, then checks every case body and absence of a default.
-- [x] Existing synthetic provider-boundary tests remain separately mapped in the manifest.
+- [x] Original machine bytes remain embedded in C++ raw strings; tests do not read XML files at runtime.
+- [x] The process prototype now mirrors the source declaration's default ABI return location.
+- [x] Case #27 and the default longField branch have exact semantic assertions.
+- [x] Existing synthetic ProviderUnionFieldSelection remains a separate provider-boundary test.
 
 ### Reviewed Areas With No Findings
 
-- [x] Runtime fixture ownership, original addresses, and manifest-to-test mappings.
-- [x] Fixture comments explain provenance and port-specific output differences.
-- [x] No CMake target or external data-file dependency was added.
+- [x] ScoreUnionFields scoring source was unchanged; the mismatch came from test metadata that differed from the XML.
+- [x] Original byte chunks, function addresses, and manifest mappings remain unchanged.
+- [x] No CMake target or external runtime data dependency was added.
 
 ### Validation Results
 
-- [x] Final `build.bat decompiler`: 20.7 seconds; 7/7 CTest targets passed, including the 170-case `decompiler_tests` executable.
-- [x] Exact byte comparison script: passed for all five chunks (1109, 48, 128, 220, and 128 bytes).
-- [x] `format.bat decompiler`: passed after the final test edit (13.6 seconds).
-- [x] `tidy.bat decompiler --check`: exit 0; clang-tidy processed 0 files and skipped 128 MSVC module consumers because their `.ifc` files cannot be parsed (4.4 seconds).
-- [x] `git diff --check`: passed.
-- [x] No full-project `build.bat all` was run; this change is confined to the decompiler test target, so the focused module workflow was used.
+- [x] Final build.bat decompiler: passed all 7 registered CTest targets; the decompiler_tests executable passed all 170 cases.
+- [x] format.bat decompiler: passed after the final test edit.
+- [x] tidy.bat decompiler --check: exit 0; clang-tidy processed 0 files and skipped 128 MSVC module consumers because their .ifc files cannot be parsed.
+- [x] git diff --check: passed.
+- [x] No full-project build.bat all run was performed; the edits are confined to the decompiler test fixture, so the focused module workflow was used.
 
 ### Unresolved Questions
 
-- [ ] Why does union scoring select `aFloatField` rather than `bIntField` for `process` case #27? The per-trial scores and branch-specific type propagation need investigation.
-- [ ] Which remaining high-count or multi-function XML fixtures need the same original-byte treatment?
+- [x] No unresolved question remains for DATATEST-MEDIUM-002.
+- [ ] The exact function-by-function coverage status for the remaining upstream XML corpus remains to be established.
 
 ### Residual Risks
 
-- [x] `DATATEST-MEDIUM-002` remains a known behavior difference; the test currently allows its observed fallback.
-- [x] Other XML fixture mappings may be partial; this change does not claim full coverage of the upstream corpus.
-- [x] Static analysis could not inspect C++ module consumers under the current MSVC `.ifc` setup.
+- [x] Other XML files may still have partial mappings; this task does not claim exhaustive coverage of the 89-file corpus.
+- [x] Static analysis could not inspect MSVC module consumers because their .ifc files are unsupported by the configured clang-tidy workflow.
 
 ### Final Follow-Up Decision
 
-- [x] Close `DATATEST-MEDIUM-001` for `union_datatype.xml` and `switchmask.xml`.
-- [ ] No critical or high findings are proposed. Offer the user a separate fix for medium finding `DATATEST-MEDIUM-002`.
+- [x] Close DATATEST-MEDIUM-001 and DATATEST-MEDIUM-002 as resolved.
+- [x] No critical or high findings, and no open DATATEST medium findings remain within this XML-review scope. The unrelated broad suite-contract finding `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` remains separately open.

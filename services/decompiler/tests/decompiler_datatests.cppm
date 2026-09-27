@@ -2012,7 +2012,10 @@ static ProviderContext original_union_metadata() {
                                 PrototypeParameterDescription{"ival", "int4", Storage{"register", 0x30, 4}},
                                 PrototypeParameterDescription{"fval", "float4", Storage{"register", 0x1200, 4}}})},
         {0x1009f9, integer_return({PrototypeParameterDescription{"ptr", "mystruct *", Storage{"register", 0x38, 8}}})},
-        {0x100a3f, integer_return({PrototypeParameterDescription{"ptr", "optionunion *", Storage{"register", 0x38, 8}},
+        // union_datatype.xml declares process with `parse line extern` and no
+        // explicit return storage, so preserve the ABI model's return location.
+        {0x100a3f, make_prototype("__cdecl", "int4", std::nullopt,
+                                  {PrototypeParameterDescription{"ptr", "optionunion *", Storage{"register", 0x38, 8}},
                                    PrototypeParameterDescription{"type", "int4", Storage{"register", 0x30, 4}}})},
         {0x100ac8, void_return({PrototypeParameterDescription{"s", "structuneven *", Storage{"register", 0x38, 8}}})},
         {0x100b24, void_return({PrototypeParameterDescription{"ptr", "myalt *", Storage{"register", 0x38, 8}},
@@ -2083,8 +2086,8 @@ decompile_original_union_function(std::uint64_t entry, std::size_t function_size
 /// Replays the 13 functions from union_datatype.xml with the original machine
 /// bytes and provider descriptions, asserting counterparts for all 33 source
 /// matches. Native constant propagation and some union-member names differ from
-/// Ghidra's text; process case #27 also records the current overlapping-member
-/// fallback while allowing the XML-expected member after that gap is fixed.
+/// Ghidra's text; process case #27 specifically preserves the XML-expected
+/// integer member among overlapping pointer members.
 TEST(DecompilerDatatests, OriginalUnionDatatypeFunctionsCoverXmlCases) {
     const auto chunks = original_union_chunks();
     const ProviderContext metadata = original_union_metadata();
@@ -2203,14 +2206,11 @@ TEST(DecompilerDatatests, OriginalUnionDatatypeFunctionsCoverXmlCases) {
         expect_function_body_contains(result, "process", "ptr->a->aIntField + 10");
         expect_function_body_contains(result, "process", "aFloatField + 5.0");
         expect_function_body_contains(result, "process", "ptr->b->bCharField");
-        const std::string_view process_body = generated_function_body(result.c_source, "process");
-        const bool expected_union_member = process_body.find("res = ptr->b->bIntField") != std::string_view::npos;
-        const bool current_union_fallback = process_body.find("res = ptr->a->aFloatField") != std::string_view::npos;
-        // The XML expects bIntField; the current union resolver can choose the
-        // overlapping aFloatField member. Keep the original case explicit and
-        // allow either representation until that member-selection gap is fixed.
-        EXPECT_TRUE(expected_union_member || current_union_fallback) << result.c_source;
-        expect_function_body_contains(result, "process", "res = (float4)ptr->longField");
+        // The fourth selector branch reads offset four as an integer from
+        // structb; accepting the overlapping float member would hide a type
+        // resolution regression and may introduce a spurious conversion.
+        expect_function_body_contains(result, "process", "res = ptr->b->bIntField");
+        expect_function_body_contains(result, "process", "res = (int4)ptr->longField");
     }
     {
         SCOPED_TRACE("union_datatype.xml: getvalue4");
