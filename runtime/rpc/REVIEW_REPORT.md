@@ -901,3 +901,61 @@ No findings.
 
 - [x] No new critical, high, or medium finding IDs require remediation.
 - [x] Previously recorded process-discovery and RPC lifecycle findings remain as documented; this addendum does not reclassify them.
+
+## Self-Review Addendum: Debug Source Map Projection (2026-09-27 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed current uncommitted changes in [`backend_service.cppm`](backend_service.cppm), [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm), and [`API.md`](API.md).
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC; diff against current `HEAD` on `re/debugger`.
+- [x] Source inspection: checked source-anchor range construction, semantic and coverage map separation, and `source/resolveAddress` fallback order.
+- [x] Test inspection: checked generated source map assertions and coverage-address resolution behavior.
+- [x] Assumption: debugger-only coverage is not a source-breakpoint candidate; semantic/data-flow mappings retain their existing API role.
+- [x] Areas not inspected: unrelated RPC endpoints and prior debugger lifecycle findings documented above.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No new findings in this task diff.
+
+#### high
+
+- [x] No new findings in this task diff.
+
+#### medium
+
+- [x] No new findings in this task diff.
+
+#### low
+
+- [x] No new findings in this task diff.
+
+### Finding Remediation Status
+
+- [x] No new findings require remediation; historical RPC findings retain their existing status.
+
+### Verified Strengths
+
+- [x] Coverage-only addresses are exposed in `instructionCoverageMappings`, separate from source-breakpoint mappings.
+- [x] The resolver prefers semantic mappings and falls back to debugger coverage for addresses without a semantic mapping.
+- [x] If markup has no statement node, the function declaration range is registered for the function-node source anchor.
+
+### Reviewed Areas With No Findings
+
+- [x] Source-range assembly, coverage serialization, address resolution, API text, and integration assertions.
+
+### Validation
+
+- [x] Final `build.bat rpc`: backend compiled and the RPC CTest target passed 1/1 in 263.56 seconds.
+- [x] `build.bat decompiler`: all seven registered CTest targets passed.
+- [x] `tidy.bat rpc --check` exited 0; one file was processed and 20 MSVC `.ifc` module consumers were skipped.
+- [x] `git diff --check` passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No new source-map question remains. Previously recorded process-discovery and RPC lifecycle risks remain unchanged and outside this mapping task.
+
+### Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs are proposed for remediation.

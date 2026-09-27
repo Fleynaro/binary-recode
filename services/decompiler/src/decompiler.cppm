@@ -634,6 +634,9 @@ struct DecompilationResult {
     std::vector<VarnodeProvenance> varnode_provenance;
     /// Direct reverse index from originating ASM addresses to PcodeOps and nodes.
     std::vector<InstructionProvenance> instruction_provenance;
+    /// One debugger source-statement association per decoded instruction; unlike
+    /// `instruction_provenance`, this may use data flow or nearest-statement coverage.
+    std::vector<recode::core::DecompilationDebugInstructionMapping> debug_instruction_mappings;
     /// Sorted duplicate-preserving native Ghidra feature hashes when requested.
     std::vector<std::uint32_t> signature_features;
     /// Overall 64-bit hash over the sorted native feature sequence.

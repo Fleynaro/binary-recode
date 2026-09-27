@@ -166,6 +166,17 @@ static const InstructionProvenance* find_instruction(const DecompilationResult& 
     return nullptr;
 }
 
+/// Finds the debugger-only source-statement association for one machine instruction.
+static const recode::core::DecompilationDebugInstructionMapping* find_debug_mapping(const DecompilationResult& result,
+                                                                                    std::uint64_t address) {
+    for (const auto& mapping : result.debug_instruction_mappings) {
+        if (mapping.address == address) {
+            return &mapping;
+        }
+    }
+    return nullptr;
+}
+
 /// Verifies one structured markup node's complete Clang-to-Pcode-to-ASM path.
 static void expect_node_chain(const DecompilationResult& result, const ClangMarkupNodeProvenance& node) {
     ASSERT_TRUE(node.selectable) << "node is not selectable: " << node.element;
@@ -289,6 +300,29 @@ static void expect_provenance_integrity(const DecompilationResult& result) {
     }
 }
 
+/// Verifies that debugger line coverage names every decoded instruction exactly once and points to a native statement.
+static void expect_debug_mapping_integrity(const DecompilationResult& result) {
+    ASSERT_EQ(result.debug_instruction_mappings.size(), result.raw_instructions.size());
+    std::unordered_set<std::uint64_t> mapped_addresses;
+    for (const auto& mapping : result.debug_instruction_mappings) {
+        EXPECT_TRUE(mapped_addresses.insert(mapping.address).second)
+            << "duplicate debugger mapping at " << std::hex << mapping.address;
+        const auto instruction =
+            std::ranges::find_if(result.raw_instructions, [&mapping](const Instruction& candidate) {
+                return candidate.address == mapping.address;
+            });
+        ASSERT_NE(instruction, result.raw_instructions.end()) << "mapping has no decoded instruction";
+        EXPECT_EQ(mapping.length, instruction->length);
+        const auto source_anchor = std::ranges::find_if(result.clang_nodes, [&mapping](const auto& candidate) {
+            return candidate.id == mapping.source_anchor_id &&
+                   (candidate.element == "statement" ||
+                    (mapping.kind == recode::core::DecompilationDebugMappingKind::coverage &&
+                     candidate.element == "function"));
+        });
+        ASSERT_NE(source_anchor, result.clang_nodes.end()) << "mapping has no Clang source anchor";
+    }
+}
+
 /// Creates the nested aggregate load/store fixture adapted from the existing
 /// `ProviderAggregateFieldsAndArrayElement` real x86 test.
 static DecompilationResult nested_member_result(bool capture_provenance = true) {
@@ -308,6 +342,27 @@ static DecompilationResult nested_member_result(bool capture_provenance = true) 
         std::make_shared<Metadata>(std::vector<SymbolDescription>{{entry, "nested_member", ""}}, nested_types(),
                                    std::vector<std::pair<std::uint64_t, PrototypeDescription>>{{entry, prototype}});
     return decompile_sleigh(entry, bytes, bytes.size(), "nested_member", std::move(metadata), capture_provenance);
+}
+
+/// Creates a global read-modify-write surrounded by register-save bookkeeping on real x86-64 instructions.
+static DecompilationResult global_increment_with_saved_register_result() {
+    constexpr std::uint64_t entry = 0x580000;
+    const std::vector<std::uint8_t> bytes{
+        0x53,                         // push rbx: preserve a nonvolatile register
+        0x8b, 0x05, 0xf9, 0x0f, 0, 0, // mov eax, [rip+0xff9]: load DAT_581000
+        0x83, 0xc0, 0x11,             // add eax, 0x11
+        0x89, 0x05, 0xf0, 0x0f, 0, 0, // mov [rip+0xff0], eax: store DAT_581000
+        0x5b,                         // pop rbx: restore the nonvolatile register
+        0xc3,                         // ret
+    };
+    PrototypeDescription prototype;
+    prototype.calling_convention = "__cdecl";
+    prototype.return_type = "void";
+    auto metadata =
+        std::make_shared<Metadata>(std::vector<SymbolDescription>{{entry, "global_increment_with_saved_register", ""}},
+                                   std::vector<TypeDescription>{},
+                                   std::vector<std::pair<std::uint64_t, PrototypeDescription>>{{entry, prototype}});
+    return decompile_sleigh(entry, bytes, bytes.size(), "global_increment_with_saved_register", std::move(metadata));
 }
 
 /// Creates a counted loop with a real stack local and a register parameter.
@@ -515,6 +570,7 @@ TEST(DecompilerProvenance, BidirectionalSleighMarkupAndNativeGraph) {
         ASSERT_FALSE(result->varnode_provenance.empty());
         ASSERT_FALSE(result->instruction_provenance.empty());
         expect_provenance_integrity(*result);
+        expect_debug_mapping_integrity(*result);
         for (const ClangMarkupNodeProvenance& node : result->clang_nodes) {
             if (node.selectable && !node.operation_refs.empty()) {
                 expect_node_chain(*result, node);
@@ -618,6 +674,67 @@ TEST(DecompilerProvenance, BidirectionalSleighMarkupAndNativeGraph) {
     expect_asm_to_nodes(called, std::array<std::uint64_t, 1>{0x540000}, "callee");
 }
 
+/// Verifies SSA def-use mapping for a global load and separate nearest-statement coverage for register saves.
+TEST(DecompilerProvenance, DebugInstructionMappingsCoverGlobalDataFlowAndFrameBookkeeping) {
+    const DecompilationResult result = global_increment_with_saved_register_result();
+    ASSERT_FALSE(result.c_source.empty());
+    expect_provenance_integrity(result);
+    expect_debug_mapping_integrity(result);
+
+    constexpr std::uint64_t entry = 0x580000;
+    const auto* push = find_debug_mapping(result, entry);
+    const auto* load = find_debug_mapping(result, entry + 1);
+    const auto* add = find_debug_mapping(result, entry + 7);
+    const auto* store = find_debug_mapping(result, entry + 0x0a);
+    const auto* pop = find_debug_mapping(result, entry + 0x10);
+    ASSERT_NE(push, nullptr);
+    ASSERT_NE(load, nullptr);
+    ASSERT_NE(add, nullptr);
+    ASSERT_NE(store, nullptr);
+    ASSERT_NE(pop, nullptr);
+
+    EXPECT_EQ(find_instruction(result, entry + 1), nullptr)
+        << "the optimized-away load must stay absent from exact native operation provenance";
+    EXPECT_EQ(load->kind, recode::core::DecompilationDebugMappingKind::data_flow);
+    EXPECT_EQ(add->kind, recode::core::DecompilationDebugMappingKind::semantic);
+    EXPECT_EQ(store->kind, recode::core::DecompilationDebugMappingKind::semantic);
+    EXPECT_EQ(push->kind, recode::core::DecompilationDebugMappingKind::coverage);
+    EXPECT_EQ(pop->kind, recode::core::DecompilationDebugMappingKind::coverage);
+    EXPECT_EQ(load->source_anchor_id, add->source_anchor_id);
+    EXPECT_EQ(load->source_anchor_id, store->source_anchor_id);
+
+    const auto source_token = std::ranges::find_if(result.clang_nodes, [load](const auto& node) {
+        return node.statement_id == load->source_anchor_id && node.content.find("DAT_581000") != std::string::npos;
+    });
+    ASSERT_NE(source_token, result.clang_nodes.end());
+}
+
+/// Ensures even a one-instruction void function receives a debugger source anchor when its C body is minimal.
+TEST(DecompilerProvenance, MinimalVoidFunctionHasDebugInstructionSourceAnchor) {
+    constexpr std::uint64_t entry = 0x590000;
+    const std::vector<std::uint8_t> bytes{0xc3};
+    PrototypeDescription prototype;
+    prototype.calling_convention = "__cdecl";
+    prototype.return_type = "void";
+    auto metadata = std::make_shared<Metadata>(
+        std::vector<SymbolDescription>{{entry, "minimal_void_function", ""}}, std::vector<TypeDescription>{},
+        std::vector<std::pair<std::uint64_t, PrototypeDescription>>{{entry, prototype}});
+
+    const DecompilationResult result = decompile_sleigh(entry, bytes, bytes.size(), "minimal_void_function", metadata);
+
+    ASSERT_FALSE(result.raw_instructions.empty());
+    ASSERT_EQ(result.debug_instruction_mappings.size(), result.raw_instructions.size());
+    const auto& mapping = result.debug_instruction_mappings.front();
+    EXPECT_EQ(mapping.address, entry);
+    const auto source_anchor = std::ranges::find_if(result.clang_nodes, [&mapping](const auto& candidate) {
+        return candidate.id == mapping.source_anchor_id &&
+               (candidate.element == "statement" ||
+                (mapping.kind == recode::core::DecompilationDebugMappingKind::coverage &&
+                 candidate.element == "function"));
+    });
+    EXPECT_NE(source_anchor, result.clang_nodes.end());
+}
+
 /// Verifies all requested source constructs coexist in one real recovered
 /// function instead of only passing in isolated feature fixtures.
 TEST(DecompilerProvenance, IntegratedControlFlowFixture) {
@@ -625,6 +742,7 @@ TEST(DecompilerProvenance, IntegratedControlFlowFixture) {
     const DecompilationResult result = integrated_result();
     ASSERT_FALSE(result.clang_nodes.empty());
     expect_provenance_integrity(result);
+    expect_debug_mapping_integrity(result);
 
     const std::vector<const ClangMarkupNodeProvenance*> if_nodes = nodes_with_element(result, "if", "op");
     std::vector<const ClangMarkupNodeProvenance*> loop_nodes = nodes_with_element(result, "for", "op");

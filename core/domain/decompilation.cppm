@@ -54,6 +54,22 @@ struct DecompilationInstructionProvenance {
     std::vector<std::uint64_t> clang_node_ids;
 };
 
+/// Classifies how a machine instruction acquired its one debugger source statement.
+/// Semantic mappings come from native Clang operation references, data-flow mappings follow SSA definitions and uses,
+/// and coverage mappings associate otherwise-unmapped instructions with the nearest source statement for stepping.
+enum class DecompilationDebugMappingKind : std::uint8_t { semantic, data_flow, coverage };
+
+/// Associates one decoded instruction with exactly one generated C source anchor for debugger line highlighting.
+/// This debugger-only projection is separate from `DecompilationInstructionProvenance`, which retains the exact native
+/// Clang-to-p-code provenance without synthetic or nearest-address associations. The anchor is normally a statement;
+/// an empty function can use its function declaration as a source-line anchor.
+struct DecompilationDebugInstructionMapping {
+    std::uint64_t address{};
+    std::uint32_t length{};
+    std::uint64_t source_anchor_id{};
+    DecompilationDebugMappingKind kind{DecompilationDebugMappingKind::semantic};
+};
+
 /// Preserves one analyzed SSA P-code operation and its explicit Varnode edges.
 /// The sequence value is stable for the lifetime of one decompilation result
 /// and is the bridge used by the High P-Code RPC projection.
@@ -81,6 +97,8 @@ struct Decompilation {
     std::vector<DecompilationVarnodeProvenance> varnode_provenance;
     std::vector<DecompilationPcodeOperationProvenance> pcode_provenance;
     std::vector<DecompilationInstructionProvenance> instruction_provenance;
+    /// Debugger-only line coverage kept apart from exact semantic provenance.
+    std::vector<DecompilationDebugInstructionMapping> debug_instruction_mappings;
     std::optional<FunctionSignature> recovered_signature;
     std::vector<VariableDescription> recovered_variables;
     std::vector<SwitchFact> switches;

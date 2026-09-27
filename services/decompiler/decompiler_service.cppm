@@ -530,6 +530,7 @@ public:
                     instruction.clang_node_ids,
                 });
             }
+            decompilation.debug_instruction_mappings = result.debug_instruction_mappings;
             span.attribute("recode.decompiler.raw_instruction_count",
                            static_cast<std::int64_t>(decompilation.raw_instructions.size()));
             span.attribute("recode.decompiler.high_pcode_bytes",

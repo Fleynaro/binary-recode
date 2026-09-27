@@ -268,3 +268,63 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs from this focused test diff are proposed for remediation.
+
+## Self-Review Addendum: Complete Debug Instruction Mapping Regression (2026-09-27 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed the current task diff in [`provenance_mapping_tests.cppm`](provenance_mapping_tests.cppm), including the x86-64 global read-modify-write fixture, instruction coverage helper, and the optimized-away load assertion.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: the current uncommitted task diff relative to `HEAD` in the isolated `re/debugger` worktree.
+- [x] Source inspection: checked the raw instruction bytes, entry-relative offsets, mapping kinds, source statement identity, and unchanged exact provenance assertion.
+- [x] Test inspection: verified the helper asserts unique mapping per decoded instruction, instruction length, and valid source-statement anchor.
+- [x] Validation status: final `build.bat decompiler` passed all seven registered CTest targets.
+- [x] Areas not inspected: all previously listed broad component-contract test gaps remain outside this focused regression.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this task diff.
+
+#### high
+
+- [x] No new findings in this task diff. Historical `HIGH-TEST-003` and `HIGH-TEST-004` in the RPC test review remain outside this module and this task.
+
+#### medium
+
+- [x] No new findings in this task diff. Historical `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` remains open for broader invalid-input, cancellation, durability, and replay coverage.
+
+#### low
+
+- [x] No findings in this task diff.
+
+### Verified Strengths
+
+- [x] The fixture has an initial `MOV` from the global, an `ADD`, a global store, and `PUSH`/`POP` register-save bookkeeping.
+- [x] Assertions distinguish inferred `data_flow`, direct `semantic`, and debugger-only `coverage` relations.
+- [x] The optimized-away load is asserted absent from exact native operation provenance while still sharing the generated global-update statement.
+- [x] A minimal one-instruction void function verifies every raw instruction still gets a valid source anchor, including the function-declaration fallback when markup has no statement node.
+- [x] The test and helper comments describe their setup and contract.
+
+### Reviewed Areas With No Findings
+
+- [x] Setup and encoding of the real x86-64 instruction fixture.
+- [x] Mapping uniqueness, length, statement-anchor, kind, and global-token assertions.
+- [x] CTest target remains the existing decompiler test executable; no new fixture files or environment-specific paths were added.
+
+### Validation Results
+
+- [x] Final `build.bat decompiler`: all seven registered CTest targets passed.
+- [x] `format.bat decompiler`: passed after the final algorithm adjustment.
+- [x] `tidy.bat decompiler --check`: exited successfully but skipped 128 module consumers because clang-tidy cannot parse MSVC `.ifc` modules.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No new question blocks the regression test.
+- [x] Historical `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` remains open and is not addressed by this focused case.
+
+### Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs from this task diff are proposed for remediation; historical broad-coverage items remain separate follow-ups.

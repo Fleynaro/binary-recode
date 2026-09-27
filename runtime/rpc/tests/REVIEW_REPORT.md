@@ -172,3 +172,62 @@
 
 - [x] No new critical, high, or medium finding IDs were introduced by this test diff.
 - [ ] Existing partial high findings `HIGH-TEST-003` and `HIGH-TEST-004`, and the listed medium test findings, are not fully resolved by this scenario.
+
+## Self-Review Addendum: Debug Coverage Source Resolution (2026-09-27 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed the current task diff in [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm), specifically the source-map coverage contract and the `source/resolveAddress` fallback assertion.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: the current uncommitted task diff relative to `HEAD` in the isolated `re/debugger` worktree.
+- [x] Source inspection: checked coverage record serialization, generated document path, resolved zero-based line, and separation from semantic address mappings.
+- [x] Test inspection: read the full updated integration case and the test executable's final result.
+- [x] Validation status: full RPC integration tests passed; the final backend was recompiled after the last decompiler change.
+- [x] Areas not inspected: the pre-existing broad debugger contract gaps listed below remain outside the current source-mapping test.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this task diff.
+
+#### high
+
+- [x] No new findings in this task diff. Historical `HIGH-TEST-003` and `HIGH-TEST-004` remain partially open for broader step-into/step-out and debugger-contract coverage.
+
+#### medium
+
+- [x] No new findings in this task diff. Previously documented fixture, thread-context, memory/stack, and module-assertion gaps are unchanged.
+
+#### low
+
+- [x] No findings in this task diff.
+
+### Verified Strengths
+
+- [x] The test requires the coverage property to exist and be an array.
+- [x] If a coverage entry is present, the test resolves its address and checks the generated source path and source line.
+- [x] The test uses the same RPC methods consumed by the extension rather than a test-only serialization shortcut.
+
+### Reviewed Areas With No Findings
+
+- [x] Coverage array contract and resolver fallback assertion.
+- [x] Existing semantic source-map assertions in the same integration case.
+- [x] No frontend real E2E test is added or run by this backend test.
+
+### Validation Results
+
+- [x] `build.bat rpc`: all 40 GTest cases passed; CTest completed in 290.49 seconds.
+- [x] Final `build.bat rpc` after the function-declaration fallback compiled the updated resolver and passed 1/1 CTest target in 263.56 seconds.
+- [x] Final `build.bat rpc --no-test`: backend compiled and linked successfully after the optimized decompiler lookup was added.
+- [x] `tidy.bat rpc --check`: exited successfully; one file was processed and 20 module consumers were skipped.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No new question blocks source-map coverage resolution.
+- [x] Historical high and medium debugger-test follow-ups remain separate; this source mapping test does not cover step-into/step-out or broader thread-context behavior.
+
+### Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs from this task diff are proposed for remediation; historical debugger coverage findings remain separate follow-ups.

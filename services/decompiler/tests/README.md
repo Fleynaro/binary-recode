@@ -84,6 +84,12 @@ an offcut load through that mapped data object.
 fixed p-code arity is rejected before native operand indexing, and a non-default address space survives
 the backward-compatible `MemoryProvider` API and `ProviderLoadImage` path.
 
+[`provenance_mapping_tests.cppm`](provenance_mapping_tests.cppm) checks the exact bidirectional Clang/p-code/ASM
+provenance and the separate debugger line-coverage map. The global read-modify-write fixture confirms that an
+optimized-away `MOV` is recovered through its raw global storage operand, while `PUSH`/`POP` remain coverage-only
+associations and do not mutate exact native operation provenance. A one-instruction void-function case also checks that a
+minimal function still receives a source anchor when statement markup is absent.
+
 `decompiler_datatests.cppm` contains the executable category ports and a manifest of all 89 original
 XML datatests. The manifest records the remaining cases that require legacy XML commands, non-x86
 processor contexts, injection/override commands, or database-backed global mappings; aggregate fields,

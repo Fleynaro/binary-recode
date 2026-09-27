@@ -11,7 +11,7 @@ The decompiler service uses its native frontend in [`src/decompiler.cppm`](src/d
 - `IMemoryProvider::volatile_ranges()` is forwarded by [`decompiler_service.cppm`](decompiler_service.cppm), so native LoadImage does not silently lose side-effect-sensitive memory metadata.
 - Canonical `unknown` types retain `TYPE_UNKNOWN` metatype in the native type factory. This preserves width-only recovered types such as `undefined8` when an edited prototype is decompiled again, without implying signedness.
 - Native state is created per task, so concurrent requests do not share mutable `Architecture`/`Funcdata` state. The native call is guarded by a process-wide mutex because the migrated engine still initializes process-global XML/attribute tables; tasks remain asynchronous and are serialized only at that unsafe native boundary.
-- Queued tasks retain the explicit runtime operation/trace context. Spans cover provider setup, body decode, native flow/raw-p-code, signature normalization, action pipeline, graph/AST/provenance, C rendering, and optional markup without emitting spans per instruction or varnode.
+- Queued tasks retain the explicit runtime operation/trace context. Spans cover provider setup, body decode, native flow/raw-p-code, signature normalization, action pipeline, graph/AST/provenance, C rendering, and optional markup without emitting spans per instruction or varnode. The markup span records debugger source-coverage counts; exact Clang provenance remains separate from SSA/storage-derived instruction mappings and nearest-statement coverage.
 - The service is scheduled by [`../../runtime/workers`](../../runtime/workers/README.md); no direct `std::async` is introduced.
 
 ## Native Engine Modules

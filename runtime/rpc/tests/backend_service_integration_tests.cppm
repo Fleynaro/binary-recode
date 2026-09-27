@@ -1034,6 +1034,16 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
     EXPECT_FALSE(function_map.at("instructionMappings").array().empty());
     EXPECT_FALSE(function_map.at("entries").array().empty());
+    ASSERT_NE(function_map.find("instructionCoverageMappings"), nullptr);
+    ASSERT_TRUE(function_map.at("instructionCoverageMappings").is_array());
+    if (!function_map.at("instructionCoverageMappings").array().empty()) {
+        const auto& coverage_mapping = function_map.at("instructionCoverageMappings").array().front();
+        const auto resolved_coverage =
+            service().handle("source/resolveAddress", object({{"address", coverage_mapping.at("address")}}));
+        ASSERT_FALSE(resolved_coverage.is_null());
+        EXPECT_EQ(resolved_coverage.at("documentPath").string(), function_file->at("absolutePath").string());
+        EXPECT_EQ(resolved_coverage.at("line").integer(), coverage_mapping.at("range").at("startLine").integer());
+    }
     const auto workspace = service().handle("workspace/load", object({}));
     EXPECT_FALSE(workspace.at("image").at("preferredImageBase").string().empty());
     const auto& first_instruction_mapping = function_map.at("instructionMappings").array().front();

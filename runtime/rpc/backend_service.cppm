@@ -3077,6 +3077,7 @@ private:
         std::vector<GeneratedGlobalSymbol> globals;
         JsonValue::Array entries;
         JsonValue::Array instruction_mappings;
+        JsonValue::Array instruction_coverage_mappings;
     };
 
     /// Collects stable global declarations and applies process-local type overlays and width defaults.
@@ -3450,9 +3451,11 @@ private:
         };
         std::map<std::string, std::pair<std::size_t, std::size_t>> token_ranges;
         std::map<std::uint64_t, std::pair<std::size_t, std::size_t>> node_ranges;
+        std::map<std::uint64_t, std::pair<std::size_t, std::size_t>> source_anchor_ranges;
         std::size_t search_cursor = function_declaration_search_start;
+        std::size_t statement_search_cursor = function_declaration_search_start;
         for (const auto& node : result->markup_nodes) {
-            if (node.content.empty() || node.originating_addresses.empty())
+            if (node.content.empty())
                 continue;
             auto effective_content = node.content;
             for (const auto& [variable_id, rename] : variable_renames_)
@@ -3466,6 +3469,26 @@ private:
                 rename != function_renames_.end())
                 effective_content =
                     replace_identifier(std::move(effective_content), rename->second.first, rename->second.second);
+
+            // Keep a separate source range for each native Clang statement. Debug-only instruction coverage uses
+            // this range, while semantic instruction mappings below continue to use their original token origins.
+            if (node.statement_id) {
+                auto statement_start = artifact.source.find(effective_content, statement_search_cursor);
+                if (statement_start == std::string::npos)
+                    statement_start = artifact.source.find(effective_content, function_declaration_search_start);
+                if (statement_start != std::string::npos) {
+                    const auto statement_end = statement_start + effective_content.size();
+                    statement_search_cursor = statement_end;
+                    auto [range, inserted] =
+                        source_anchor_ranges.try_emplace(*node.statement_id, std::pair{statement_start, statement_end});
+                    if (!inserted) {
+                        range->second.first = std::min(range->second.first, statement_start);
+                        range->second.second = std::max(range->second.second, statement_end);
+                    }
+                }
+            }
+            if (node.originating_addresses.empty())
+                continue;
             auto start = artifact.source.find(effective_content, search_cursor);
             if (start == std::string::npos)
                 start = artifact.source.find(effective_content, function_declaration_search_start);
@@ -3481,7 +3504,18 @@ private:
                 range.second = std::max(range.second, end);
             }
         }
+        const auto function_markup =
+            std::ranges::find_if(result->markup_nodes, [](const auto& node) { return node.element == "function"; });
+        if (function_markup != result->markup_nodes.end()) {
+            auto declaration_end = artifact.source.find('\n', function_declaration_search_start);
+            if (declaration_end == std::string::npos)
+                declaration_end = artifact.source.size();
+            if (declaration_end > function_declaration_search_start)
+                source_anchor_ranges.try_emplace(function_markup->id,
+                                                 std::pair{function_declaration_search_start, declaration_end});
+        }
         std::set<std::string> mapped_addresses;
+        std::set<std::string> mapped_source_addresses;
         for (const auto& provenance : result->instruction_provenance) {
             const auto address = address_string(provenance.address);
             mapped_addresses.insert(address);
@@ -3489,6 +3523,7 @@ private:
             if (token == token_ranges.end())
                 continue;
             JsonValue::Array addresses{JsonValue{address}};
+            mapped_source_addresses.insert(address);
             // ReCode's Clang branch token is attached to the conditional jump,
             // while x86 emits the comparison immediately before it. Carry that
             // neighboring CMP/TEST address into the same source range so a C
@@ -3515,6 +3550,7 @@ private:
                     if (!std::ranges::any_of(addresses,
                                              [&](const auto& value) { return value.string() == previous_address; }))
                         addresses.emplace_back(previous_address);
+                    mapped_source_addresses.insert(previous_address);
                 }
             }
             artifact.instruction_mappings.push_back(object({
@@ -3523,7 +3559,26 @@ private:
                 {"addresses", std::move(addresses)},
             }));
         }
-        if (artifact.instruction_mappings.empty() && !mapped_addresses.empty()) {
+        for (const auto& mapping : result->debug_instruction_mappings) {
+            const auto source_anchor = source_anchor_ranges.find(mapping.source_anchor_id);
+            if (source_anchor == source_anchor_ranges.end())
+                continue;
+            const auto address = address_string(mapping.address);
+            const auto range = range_for(source_anchor->second.first, source_anchor->second.second);
+            if (mapping.kind == core::DecompilationDebugMappingKind::coverage) {
+                if (!mapped_source_addresses.contains(address))
+                    artifact.instruction_coverage_mappings.push_back(
+                        object({{"range", range}, {"functionId", function.key.entity.value()}, {"address", address}}));
+                continue;
+            }
+            if (mapped_source_addresses.insert(address).second) {
+                artifact.instruction_mappings.push_back(object({{"range", range},
+                                                                {"functionId", function.key.entity.value()},
+                                                                {"addresses", JsonValue::Array{address}}}));
+            }
+        }
+        if (artifact.instruction_mappings.empty() && !mapped_addresses.empty() &&
+            result->debug_instruction_mappings.empty()) {
             const auto last_line = static_cast<std::uint32_t>(line_starts.size() - 1);
             artifact.instruction_mappings.push_back(object({
                 {"range", source_range(0, 0, last_line + 1, 0)},
@@ -3877,6 +3932,7 @@ private:
                                                           std::string_view path) const {
         JsonValue::Array entries;
         JsonValue::Array mappings;
+        JsonValue::Array coverage_mappings;
         const auto& artifact = generated_function_artifact(function);
         if (std::filesystem::path(path).extension() == ".h") {
             const auto header = generated_function_header(function, artifact.source, artifact.signature);
@@ -3894,11 +3950,13 @@ private:
         } else {
             entries = artifact.entries;
             mappings = artifact.instruction_mappings;
+            coverage_mappings = artifact.instruction_coverage_mappings;
         }
         return object({{"documentPath", std::string{path}},
                        {"sourceVersion", static_cast<std::int64_t>(source_version())},
                        {"entries", std::move(entries)},
-                       {"instructionMappings", std::move(mappings)}});
+                       {"instructionMappings", std::move(mappings)},
+                       {"instructionCoverageMappings", std::move(coverage_mappings)}});
     }
 
     /// Returns a source map for one generated source, using the direct function map for known function paths.
@@ -4082,7 +4140,7 @@ private:
                        {"instructionMappings", std::move(mappings)}});
     }
 
-    /// Resolves one static instruction address through the existing instruction-to-C++ range mappings.
+    /// Resolves one static instruction address through semantic mappings, then debugger-only coverage as a fallback.
     [[nodiscard]] JsonValue source_resolve_address(const JsonValue& params) const {
         if (!facade_)
             throw RpcError{-32001, "Open the matching ReCode project before resolving an instruction to source"};
@@ -4097,7 +4155,7 @@ private:
                 continue;
             const auto& function = functions_[function_index];
             const auto& artifact = generated_function_artifact(function);
-            const JsonValue* best_mapping = nullptr;
+            const JsonValue* best_range = nullptr;
             std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
             for (const auto& mapping : artifact.instruction_mappings) {
                 const auto& addresses = mapping.at("addresses").array();
@@ -4107,18 +4165,26 @@ private:
                     continue;
                 const auto& range = mapping.at("range");
                 const auto line_span = range.at("endLine").integer() - range.at("startLine").integer();
-                if (best_mapping == nullptr || line_span < best_line_span) {
-                    best_mapping = &mapping;
+                if (best_range == nullptr || line_span < best_line_span) {
+                    best_range = &range;
                     best_line_span = line_span;
                 }
             }
-            if (best_mapping == nullptr)
+            if (best_range == nullptr) {
+                for (const auto& mapping : artifact.instruction_coverage_mappings) {
+                    if (mapping.at("address").string() == serialized_address) {
+                        best_range = &mapping.at("range");
+                        break;
+                    }
+                }
+            }
+            if (best_range == nullptr)
                 return JsonValue{};
             const auto path = (std::filesystem::path(descriptor_.rootPath) / "recode" /
                                function_source_relative_path(function, ".cpp"))
                                   .lexically_normal()
                                   .generic_string();
-            const auto& range = best_mapping->at("range");
+            const auto& range = *best_range;
             return object({{"documentPath", path},
                            {"functionId", function.key.entity.value()},
                            {"address", serialized_address},
