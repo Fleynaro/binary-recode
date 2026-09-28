@@ -959,3 +959,77 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No new critical, high, or medium finding IDs are proposed for remediation.
+
+## Self-Review Addendum: Live Debugger Step Granularity (2026-09-28 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: task diff for debugger-session RPC, worker context propagation, step-event filtering, API reference, and module README.
+- [x] Reviewed diff: uncommitted changes on re/debugger-line-stepping based on a45de7c.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-28 UTC.
+- [x] Assumptions: frontend sends RAM runtime VAs mapped to the active function and zero-based C line; DAP Step Over begins with a stopped live session.
+- [x] Source inspection: method dispatch, bounds validation, active-step guard, actual-IP checks, operation propagation, failure span, and event filtering inspected.
+- [x] Test inspection: live RPC integration and shared line-step result contract inspected.
+- [x] Validation status: final focused debugger build passed after the last backend change; full RPC and all-target suites passed before that telemetry-only adjustment.
+- [x] Excluded areas: native VS Code menu behavior is reviewed in the frontend report; trace line stepping is intentionally outside the live-only contract.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this task diff.
+
+#### high
+
+- [x] No findings in this task diff.
+
+#### medium
+
+- [x] No findings in this task diff.
+
+#### low
+
+- [x] No findings in this task diff.
+
+### Verified Strengths
+
+- [x] [debugger_sessions.cppm](debugger_sessions.cppm#L1352) checks the real next instruction pointer after each Step Over; it does not assume the next source row follows the current row or install temporary breakpoints.
+- [x] The RPC bounds address arrays to 65,536 and each batch to 1-256 operations. The result reports whether execution left the set.
+- [x] Worker routing captures the operation context. The backend emits an aggregate span and marks concurrency/backend failures without logging request contents.
+- [x] Intermediate stepComplete events are suppressed during a line batch; its result is authoritative.
+
+### Reviewed Areas With No Findings
+
+- [x] [API.md](API.md#L133), [debugger_sessions.cppm](debugger_sessions.cppm#L718), and [contracts/src/index.ts](../../../re-vscode/contracts/src/index.ts#L1704) agree on method and result fields.
+- [x] Managed worker dispatch includes stepLine and preserves the operation context.
+- [x] [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm#L3053) checks bound rejection and actual instruction-address departure.
+
+### Validation Results
+
+- [x] cmd /c build.bat rpc_debugger: focused live debugger test passed in 23.80 seconds after the final backend change.
+- [x] cmd /c build.bat rpc: RPC CTest target passed 1/1 in 282.19 seconds before the final telemetry-only change.
+- [x] cmd /c build.bat all: 56/56 tests passed in 297.96 seconds before the final telemetry-only change.
+- [x] cmd /c tidy.bat rpc --check: passed; processed one file and skipped 20 MSVC .ifc module consumers.
+- [x] cmd /c format.bat rpc and git diff --check: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No confirmed backend defect remains.
+- [x] Native workbench E2E was not run; live RPC was tested with a one-address set, while frontend tests cover address selection and batching.
+- [x] A same-line loop is bounded by the frontend 16,384-operation/30-second cap; users can issue Step Over again to continue.
+
+### Critical/High/Medium Fix Plan
+
+- [x] No critical, high, or medium finding IDs were recorded; no remediation IDs are proposed.
+
+### Medium/Low Follow-up
+
+- [x] No low finding was recorded. A native toolbar smoke is optional follow-up validation.
+
+### Validation Coverage
+
+- [x] Live RPC bounds/transition, worker routing, backend builds, tests, format, tidy, and whitespace checks are covered above.
+
+### Reviewer Sign-off
+
+- [x] Reviewed the task diff and found no actionable defect.

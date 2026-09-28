@@ -231,3 +231,73 @@
 ### Final Follow-Up Decision
 
 - [x] No new critical, high, or medium finding IDs from this task diff are proposed for remediation; historical debugger coverage findings remain separate follow-ups.
+
+## Self-Review Addendum: Live Line-Step RPC Regression (2026-09-28 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: line-step assertions in [backend_service_integration_tests.cppm](backend_service_integration_tests.cppm#L3053).
+- [x] Reviewed diff: uncommitted task test change on re/debugger-line-stepping based on a45de7c.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-28 UTC.
+- [x] Assumptions: the Windows DbgEng fixture and analyzed PE are available; this extends its existing live-only integration test.
+- [x] Test/source inspection: the test reuses the live session, runtime breakpoint address, RPC dispatcher, and cleanup.
+- [x] Validation status: focused debugger RPC passed after the final backend change; full RPC/all-target suites passed before that telemetry-only adjustment.
+- [x] Excluded areas: the live assertion uses one current address, not a branch-heavy full generated line mapping; frontend tests cover line mapping and multi-batch routing.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this task diff.
+
+#### high
+
+- [x] No findings in this task diff.
+
+#### medium
+
+- [x] No findings in this task diff.
+
+#### low
+
+- [x] No findings in this task diff.
+
+### Verified Strengths
+
+- [x] The live test's line set contains the current runtime address; lineChanged therefore depends on the observed post-step IP.
+- [x] It rejects maximumInstructions=257, then checks stepComplete, positive progress, and a true lineChanged result.
+- [x] Existing session and breakpoint cleanup is reused.
+
+### Reviewed Areas With No Findings
+
+- [x] The test checks invalid-parameter behavior and a clear maximumInstructions diagnostic.
+- [x] Assertions inspect the result DTO fields rather than incidental event counts.
+- [x] The test has an English comment describing its behavior.
+
+### Validation Results
+
+- [x] cmd /c build.bat rpc_debugger: focused test passed after the last backend change.
+- [x] cmd /c build.bat rpc: full RPC target passed before the last telemetry-only change.
+- [x] cmd /c build.bat all: 56/56 tests passed before the last telemetry-only change.
+- [x] git diff --check: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No confirmed test defect remains.
+- [x] The test validates actual IP departure, not a guessed next row; branch-heavy runtime cases remain outside this single-address fixture assertion.
+
+### Critical/High/Medium Fix Plan
+
+- [x] No critical, high, or medium finding IDs were recorded; no remediation IDs are proposed.
+
+### Medium/Low Follow-up
+
+- [x] No low finding was recorded. A branch-heavy live fixture could extend coverage later.
+
+### Validation Coverage
+
+- [x] Bound validation, live RPC transition, full RPC suite, all-target suite, and diff whitespace are covered above.
+
+### Reviewer Sign-off
+
+- [x] Reviewed the test diff and found no actionable defect.

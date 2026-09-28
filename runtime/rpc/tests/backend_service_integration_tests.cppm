@@ -2734,7 +2734,8 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
 }
 
 /// Verifies process discovery, isolated launch/attach sessions, typed inspection, and asynchronous notifications.
-/// It also proves a persisted PE listing breakpoint hits at its mapped runtime VA and that step-over advances the IP.
+/// It also proves a persisted PE listing breakpoint hits at its mapped runtime VA and line stepping advances beyond
+/// the current instruction address, reporting the actual line transition.
 /// Listing-owned one-shot changes remain authoritative when the same native breakpoint has DAP owners.
 /// The HTTP-mode JSON-RPC dispatcher is used throughout so address routing and execution are exercised together.
 TEST_F(BackendServiceIntegrationTest, DebuggerSupportsConcurrentLaunchAttachAndBreakpoints) {
@@ -3046,10 +3047,22 @@ TEST_F(BackendServiceIntegrationTest, DebuggerSupportsConcurrentLaunchAttachAndB
         EXPECT_EQ(
             debugger_detail::parse_address(stopped_at_listing_breakpoint.at("instructionPointer").string()).offset,
             expected_runtime_address);
-        mark_stage("stepping over the verified listing breakpoint through HTTP-style JSON-RPC");
-        const auto analyzed_step =
-            backend.handle("debug/session/step", object({{"sessionId", analyzed_session_id}, {"action", "over"}}));
-        EXPECT_EQ(analyzed_step.at("kind").string(), "stepComplete");
+        mark_stage("stepping past the current line address through HTTP-style JSON-RPC");
+        expect_rpc_error(
+            [&] {
+                return backend.handle("debug/session/stepLine",
+                                      object({{"sessionId", analyzed_session_id},
+                                              {"addresses", JsonValue::Array{expected_runtime_address_text}},
+                                              {"maximumInstructions", std::int64_t{257}}}));
+            },
+            -32602, "maximumInstructions");
+        const auto analyzed_step = backend.handle(
+            "debug/session/stepLine", object({{"sessionId", analyzed_session_id},
+                                              {"addresses", JsonValue::Array{expected_runtime_address_text}},
+                                              {"maximumInstructions", std::int64_t{8}}}));
+        EXPECT_EQ(analyzed_step.at("reason").at("kind").string(), "stepComplete");
+        EXPECT_GT(analyzed_step.at("instructionsExecuted").integer(), 0);
+        EXPECT_TRUE(analyzed_step.at("lineChanged").boolean());
         const auto stepped_state = backend.handle("debug/session/state", object({{"sessionId", analyzed_session_id}}));
         EXPECT_EQ(stepped_state.at("session").at("state").string(), "stopped");
         ASSERT_NE(stepped_state.find("instructionPointer"), nullptr);

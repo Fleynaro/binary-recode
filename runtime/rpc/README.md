@@ -35,16 +35,20 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   trace session records, routes managed live sessions to isolated workers, and
   routes process, thread, register, stack, memory,
   module, event, stepping, breakpoint, watchpoint, and replay operations to the
-  Windows debugger services. Continuation runs asynchronously so another RPC
-  request can pause or inspect a session while the target executes. Its event
-  queues back HTTP polling through `debug/session/events`; the stdio publisher
-  sends `debug/event` notifications.
+  Windows debugger services. Live line stepping accepts the mapped runtime
+  instruction addresses for the current generated C line and performs bounded
+  Step Over batches until the actual instruction pointer leaves that set, so
+  control flow does not depend on the next displayed source row. Continuation
+  runs asynchronously so another RPC request can pause or inspect a session
+  while the target executes. Its event queues back HTTP polling through
+  `debug/session/events`; the stdio publisher sends `debug/event` notifications.
 - [`backend_service.cppm`](backend_service.cppm) registers the debugger API,
   shuts down sessions before service teardown, and maps listing breakpoints
   between the analyzed PE image and matching loaded runtime module.
 - [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm)
   covers source-address mapping and concurrent live launch/attach/breakpoint
-  behavior using the checked-in debugger fixture and an attach target.
+  behavior using the checked-in debugger fixture and an attach target, including
+  the bounded line-step RPC against a live session.
 - [`http_server.cppm`](http_server.cppm) serves authenticated `POST /rpc` and
   `GET /health`, chooses an ephemeral port by default, and atomically publishes
   and removes one per-instance discovery record. The listener binds to

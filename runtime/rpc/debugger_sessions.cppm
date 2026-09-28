@@ -715,6 +715,8 @@ public:
             return pause(params);
         if (method == "debug/session/step")
             return step(params);
+        if (method == "debug/session/stepLine")
+            return step_line(params);
         if (method == "debug/session/breakpoints")
             return session_breakpoints(params);
         if (method == "debug/session/breakpoints/set")
@@ -821,6 +823,7 @@ private:
         std::map<std::uint64_t, std::string> watchpoint_names;
         std::optional<model::StopReason> last_stop;
         std::atomic_bool continuation_active{};
+        std::atomic_bool line_step_active{};
         std::jthread continuation;
     };
 
@@ -1345,6 +1348,90 @@ private:
         return serialize_step_result(moved);
     }
 
+    /// Steps over a bounded group of instructions while their runtime VAs remain mapped to one C source line.
+    [[nodiscard]] JsonValue step_line(const JsonValue& params) {
+        const auto record = find_session_from(params);
+        if (!record->live)
+            throw RpcError{-32002, "Line-level stepping is available only for a live debugger session"};
+        const auto* requested_addresses = params.find("addresses");
+        if (requested_addresses == nullptr || !requested_addresses->is_array() ||
+            requested_addresses->array().empty() || requested_addresses->array().size() > 65'536U)
+            throw RpcError{-32602, "Line-step addresses must be a non-empty array with at most 65,536 entries"};
+        const auto maximum_instructions =
+            debugger_detail::optional_bounded_integer(params, "maximumInstructions", 32U, 256U);
+        if (maximum_instructions == 0U)
+            throw RpcError{-32602, "maximumInstructions must be greater than zero"};
+
+        std::unordered_set<std::uint64_t> line_addresses;
+        line_addresses.reserve(requested_addresses->array().size());
+        for (const auto& value : requested_addresses->array()) {
+            if (!value.is_string())
+                throw RpcError{-32602, "Every line-step address must be a string"};
+            line_addresses.insert(debugger_detail::parse_address(value.string()).offset);
+        }
+
+        telemetry::Span span{"debugger.step_line", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "debugger"};
+        span.attribute("recode.debugger.step.batch_limit", static_cast<std::int64_t>(maximum_instructions));
+        span.attribute("recode.debugger.step.line_address_count", static_cast<std::int64_t>(line_addresses.size()));
+        bool expected = false;
+        if (!record->line_step_active.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            span.fail("Another line-level step is already active");
+            throw RpcError{-32009, "A line-level step is already active for this session"};
+        }
+
+        JsonValue result;
+        try {
+            result = [&]() -> JsonValue {
+                const auto current = debugger_detail::require_result(record->live->instruction_pointer());
+                if (!line_addresses.contains(current.offset)) {
+                    model::StopReason stale_mapping;
+                    stale_mapping.kind = model::StopReasonKind::step_complete;
+                    stale_mapping.description = "The current instruction no longer belongs to the selected source line";
+                    span.attribute("recode.debugger.step.instructions_executed", std::int64_t{0});
+                    span.result("stale_mapping");
+                    return object({{"reason", debugger_detail::serialize_stop_reason(stale_mapping)},
+                                   {"instructionsExecuted", std::int64_t{0}},
+                                   {"lineChanged", true}});
+                }
+
+                model::StopReason stopped;
+                std::uint64_t instructions_executed{};
+                bool line_changed = false;
+                while (instructions_executed < maximum_instructions) {
+                    auto task = record->live->step_over(debugger_detail::current_operation_context());
+                    if (!task.valid())
+                        throw RpcError{-32001, "The debugger could not queue a line-step instruction"};
+                    stopped = debugger_detail::require_result(task.get());
+                    ++instructions_executed;
+                    if (stopped.kind != model::StopReasonKind::step_complete)
+                        break;
+
+                    const auto next = debugger_detail::require_result(record->live->instruction_pointer());
+                    if (!line_addresses.contains(next.offset)) {
+                        line_changed = true;
+                        break;
+                    }
+                }
+
+                span.attribute("recode.debugger.step.instructions_executed",
+                               static_cast<std::int64_t>(instructions_executed));
+                span.result(stopped.kind != model::StopReasonKind::step_complete ? "interrupted"
+                            : line_changed                                       ? "line_changed"
+                                                                                 : "batch_complete");
+                return object({{"reason", debugger_detail::serialize_stop_reason(stopped)},
+                               {"instructionsExecuted", static_cast<std::int64_t>(instructions_executed)},
+                               {"lineChanged", line_changed}});
+            }();
+        } catch (...) {
+            span.fail("Line-level stepping failed");
+            record->line_step_active.store(false, std::memory_order_release);
+            throw;
+        }
+        record->line_step_active.store(false, std::memory_order_release);
+        return result;
+    }
+
     /// Lists session-local engine breakpoints together with their independent logical owners.
     [[nodiscard]] JsonValue session_breakpoints(const JsonValue& params) {
         const auto record = find_session_from(params);
@@ -1797,7 +1884,8 @@ private:
                                                    const std::shared_ptr<DebuggerWorker>& worker) {
         if (!worker || record->worker_session_id.empty())
             throw RpcError{-32001, "Debugger session worker is not ready"};
-        if (method == "debug/session/continue" || method == "debug/session/pause" || method == "debug/session/step") {
+        if (method == "debug/session/continue" || method == "debug/session/pause" || method == "debug/session/step" ||
+            method == "debug/session/stepLine") {
             const auto context = telemetry::capture_context();
             const std::scoped_lock lock(record->mutex);
             record->operation_context = context;
@@ -1875,6 +1963,14 @@ private:
         const auto session_id = record->id;
         auto sink_result =
             record->live->set_event_sink([weak_record, publisher, session_id](const model::DebugEvent& event) {
+                const auto active_record = weak_record.lock();
+                if (!active_record)
+                    return;
+                const auto* stopped = std::get_if<model::ExecutionStoppedEvent>(&event.payload);
+                if (active_record->line_step_active.load(std::memory_order_acquire) &&
+                    event.kind == model::EventKind::execution_stopped && stopped != nullptr &&
+                    stopped->reason.kind == model::StopReasonKind::step_complete)
+                    return;
                 telemetry::ContextScope context{telemetry::capture_context()};
                 telemetry::Span span{"debugger.event", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                      "debugger"};
