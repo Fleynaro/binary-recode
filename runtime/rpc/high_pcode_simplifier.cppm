@@ -53,7 +53,7 @@ struct AliasIdentity final {
     return false;
 }
 
-/// Rejects consumers whose memory, control, call, merge, or type boundary must remain visible.
+/// Rejects operations whose memory, control, call, merge, or type semantics must remain visible.
 [[nodiscard]] bool is_semantic_boundary(const JsonValue& operation) {
     const auto& category = string_member(operation, "category");
     if (category == "memory" || category == "call" || category == "branch" || category == "merge" || category == "cast")
@@ -63,6 +63,11 @@ struct AliasIdentity final {
     return opcode == "LOAD" || opcode == "STORE" || opcode == "RETURN" || opcode == "BRANCH" || opcode == "CBRANCH" ||
            opcode == "BRANCHIND" || opcode == "CALL" || opcode == "CALLIND" || opcode == "CALLOTHER" ||
            opcode == "MULTIEQUAL";
+}
+
+/// Allows transparent copies to feed a return directly while retaining other semantic boundaries.
+[[nodiscard]] bool allows_copy_contraction_at_consumer(const JsonValue& consumer) {
+    return !is_semantic_boundary(consumer) || string_member(consumer, "opcode") == "RETURN";
 }
 
 /// Resolves one already-vetted alias path iteratively to avoid recursion and repeated graph-wide analysis.
@@ -143,19 +148,15 @@ void attach_node_provenance(JsonValue& node, std::vector<std::string> operation_
                    {"bypassedOperationAddresses", string_array(alias.bypassed_operation_addresses)}});
 }
 
-/// Selects unnamed unique SSA temporaries that can be drawn as direct, labeled operation edges.
+/// Selects unnamed unique temporaries and register outputs that can be drawn as labeled operation edges.
 /// @param values The simplified value records after COPY contraction and use rewriting.
 /// @param operations The surviving operations whose input and output identities define graph flow.
 /// @return Value IDs with one valid producer, at least one consumer, and consistent def-use metadata.
 [[nodiscard]] JsonValue edge_only_values(const JsonValue::Array& values, const JsonValue::Array& operations) {
-    std::unordered_map<std::string, const JsonValue*> values_by_id;
     std::unordered_map<std::string, const JsonValue*> operations_by_id;
     std::unordered_map<std::string, std::unordered_set<std::string>> consumers_by_value;
-    values_by_id.reserve(values.size());
     operations_by_id.reserve(operations.size());
     consumers_by_value.reserve(values.size());
-    for (const auto& value : values)
-        values_by_id.emplace(string_member(value, "id"), &value);
     for (const auto& operation : operations) {
         const auto& operation_id = string_member(operation, "id");
         operations_by_id.emplace(operation_id, &operation);
@@ -165,8 +166,11 @@ void attach_node_provenance(JsonValue& node, std::vector<std::string> operation_
 
     JsonValue::Array result;
     for (const auto& value : values) {
-        if (string_member(value, "kind") != "temporary" || string_member(value, "space") != "unique" ||
-            has_semantic_identity(value))
+        const auto& kind = string_member(value, "kind");
+        const auto& space = string_member(value, "space");
+        const bool is_unique_temporary = kind == "temporary" && space == "unique";
+        const bool is_register_value = kind == "register" && space == "register";
+        if ((!is_unique_temporary && !is_register_value) || has_semantic_identity(value))
             continue;
 
         const auto value_id = string_member(value, "id");
@@ -252,7 +256,8 @@ JsonValue simplify_high_pcode_graph(const JsonValue& full_graph) {
             continue;
 
         const auto consumer_index = operation_indices.find(consumer_iterator->second.front());
-        if (consumer_index == operation_indices.end() || is_semantic_boundary(operations[consumer_index->second]))
+        if (consumer_index == operation_indices.end() ||
+            !allows_copy_contraction_at_consumer(operations[consumer_index->second]))
             continue;
 
         const auto& operation_id = string_member(operation, "id");

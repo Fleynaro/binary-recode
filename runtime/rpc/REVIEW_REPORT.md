@@ -1095,3 +1095,68 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs remain open; no remediation IDs are proposed.
+
+
+---
+
+## Self-Review Addendum: Register COPY Contraction and Infix Labels (2026-09-28 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed safe register-value edge eligibility, transparent COPY contraction immediately before RETURN, provenance rewriting, API documentation, and backend tests.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-28 UTC.
+- [x] Reviewed diff: current uncommitted RPC changes against this worktree's HEAD.
+- [x] Source inspection: [high_pcode_simplifier.cppm](high_pcode_simplifier.cppm), [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm), and [API.md](API.md).
+- [x] Test inspection: synthetic register/COPY/RETURN case, boundary matrix, existing loop/fan-out safety cases, and the real HighPcodeQueryExposesStructuredSsaForKnownFunction fixture.
+- [x] Assumptions: COPY is a transparent same-width transport operation; RETURN remains a visible semantic node; all bypassed IDs and addresses remain on rewritten input provenance.
+- [x] Validation status: focused RPC build and filtered CTest passed, RPC formatting passed, and the read-only tidy wrapper exited successfully.
+- [x] Areas not inspected/executed: no full native-project suite or live viewer session was run.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No findings require remediation; no finding IDs are open.
+
+### Verified Strengths
+
+- [x] Unnamed register results are marked edge-only only when storage kind/space agree, the producer exactly outputs the value, uses are nonempty and consistent, and no source identity is attached.
+- [x] Single-use COPY may bypass directly into RETURN, while PHI, casts, load/store, calls, and branch boundaries keep adjacent copies.
+- [x] The focused synthetic case verifies the RAX label path and the bypassed COPY ID/address; the real graph integration case accepts both valid edge-only storage classes.
+
+### Reviewed Areas With No Findings
+
+- [x] Fan-out and shared copies remain explicit; the existing multi-consumer and loop-carried tests still pass.
+- [x] Semantic operations stay in the simplified operation list; only the transparent COPY and its alias output are removed.
+- [x] RPC docs distinguish edge-only unique temporaries and register-backed values and describe the RETURN exception.
+
+### Validation Results
+
+- [x] The filtered rpc build completed and its CTest target passed the 8 HighPcodeSimplifierTest cases plus HighPcodeQueryExposesStructuredSsaForKnownFunction in 24.28 seconds.
+- [x] .\format.bat rpc passed for 23 files.
+- [x] .\tidy.bat rpc --check passed; clang-tidy processed one file and skipped 22 MSVC module consumers, including the modified C++ module/test units.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved simplification decision remains.
+- [x] Other control, call, merge, cast, and memory boundary copies intentionally remain visible; widening contraction past those boundaries would need separate semantic evidence and tests.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs remain open; no remediation IDs are proposed.

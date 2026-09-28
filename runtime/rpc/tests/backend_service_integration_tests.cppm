@@ -930,8 +930,9 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
         edge_label_operations.emplace(operation.at("id").string(), &operation);
     for (const auto& edge_value_id : edge_label_graph.at("edgeOnlyValueIds").array()) {
         const auto& edge_value = *edge_label_values.at(edge_value_id.string());
-        EXPECT_EQ(edge_value.at("kind").string(), "temporary");
-        EXPECT_EQ(edge_value.at("space").string(), "unique");
+        const auto& kind = edge_value.at("kind").string();
+        const auto& space = edge_value.at("space").string();
+        EXPECT_TRUE((kind == "temporary" && space == "unique") || (kind == "register" && space == "register"));
         EXPECT_FALSE(edge_value.at("uses").array().empty());
         const auto& definition = *edge_label_operations.at(edge_value.at("definingOperationId").string());
         EXPECT_EQ(definition.at("output").string(), edge_value_id.string());
@@ -3285,12 +3286,18 @@ TEST(HighPcodeSimplifierTest, PreservesCopyValuesWithMultipleConsumers) {
     EXPECT_EQ(synthetic_operation_by_id(simplified, "op.sub").at("inputs").array().front().string(), "vn.shared");
 }
 
-/// Verifies that PHI, casts, memory operations, calls, returns, and branches retain their adjacent copy boundaries.
-TEST(HighPcodeSimplifierTest, PreservesCopiesAtSemanticBoundaries) {
-    const std::array boundaries{std::pair{"MULTIEQUAL", "merge"}, std::pair{"INT_ZEXT", "cast"},
-                                std::pair{"LOAD", "memory"},      std::pair{"STORE", "memory"},
-                                std::pair{"CALL", "call"},        std::pair{"CALLIND", "call"},
-                                std::pair{"CBRANCH", "branch"},   std::pair{"RETURN", "branch"}};
+/// Verifies that semantic operations remain while only a transparent copy directly before RETURN is contracted.
+TEST(HighPcodeSimplifierTest, KeepsSemanticBoundariesAndContractsCopyBeforeReturn) {
+    const std::array<std::pair<std::string_view, std::string_view>, 8> boundaries{{
+        {"MULTIEQUAL", "merge"},
+        {"INT_ZEXT", "cast"},
+        {"LOAD", "memory"},
+        {"STORE", "memory"},
+        {"CALL", "call"},
+        {"CALLIND", "call"},
+        {"CBRANCH", "branch"},
+        {"RETURN", "branch"},
+    }};
     for (const auto& [opcode, category] : boundaries) {
         JsonValue::Array values{synthetic_high_pcode_value("vn.source", "register", "register"),
                                 synthetic_high_pcode_value("vn.copy", "temporary", "unique", 4, "op.copy"),
@@ -3301,13 +3308,67 @@ TEST(HighPcodeSimplifierTest, PreservesCopiesAtSemanticBoundaries) {
                 : std::optional<std::string>{"vn.result"};
         JsonValue::Array operations{
             synthetic_high_pcode_operation("op.copy", "COPY", "other", {"vn.source"}, "vn.copy"),
-            synthetic_high_pcode_operation("op.boundary", opcode, category, {"vn.copy"}, output)};
+            synthetic_high_pcode_operation("op.boundary", std::string{opcode}, std::string{category}, {"vn.copy"},
+                                           output)};
         const auto simplified =
             simplify_high_pcode_graph(synthetic_high_pcode_graph(std::move(values), std::move(operations)));
-        EXPECT_TRUE(synthetic_has_operation(simplified, "op.copy")) << opcode;
-        EXPECT_EQ(synthetic_operation_by_id(simplified, "op.boundary").at("inputs").array().front().string(), "vn.copy")
-            << opcode;
+        EXPECT_TRUE(synthetic_has_operation(simplified, "op.boundary")) << opcode;
+        if (opcode == "RETURN") {
+            EXPECT_FALSE(synthetic_has_operation(simplified, "op.copy"));
+            EXPECT_FALSE(synthetic_has_value(simplified, "vn.copy"));
+            EXPECT_EQ(synthetic_operation_by_id(simplified, "op.boundary").at("inputs").array().front().string(),
+                      "vn.source");
+            const auto& provenance =
+                synthetic_operation_by_id(simplified, "op.boundary").at("inputProvenance").array().front();
+            ASSERT_EQ(provenance.at("bypassedOperationIds").array().size(), 1U);
+            EXPECT_EQ(provenance.at("bypassedOperationIds").array().front().string(), "op.copy");
+            ASSERT_EQ(provenance.at("bypassedOperationAddresses").array().size(), 1U);
+            EXPECT_EQ(provenance.at("bypassedOperationAddresses").array().front().string(), "0x1000");
+        } else {
+            EXPECT_TRUE(synthetic_has_operation(simplified, "op.copy")) << opcode;
+            EXPECT_EQ(synthetic_operation_by_id(simplified, "op.boundary").at("inputs").array().front().string(),
+                      "vn.copy")
+                << opcode;
+        }
     }
+}
+
+/// Verifies an unnamed register result and its single-use COPY collapse into a labeled edge to RETURN.
+TEST(HighPcodeSimplifierTest, ContractsRegisterCopyChainIntoReturnEdge) {
+    auto register_before_copy =
+        synthetic_high_pcode_value("vn.rax.before", "register", "register", 8, "op.add", false, {"op.copy"});
+    register_before_copy.object().insert_or_assign("label", "RAX");
+    auto register_after_copy =
+        synthetic_high_pcode_value("vn.rax.after", "register", "register", 8, "op.copy", false, {"op.return"});
+    register_after_copy.object().insert_or_assign("label", "RAX");
+    const auto graph = synthetic_high_pcode_graph(
+        {synthetic_high_pcode_value("vn.left", "register", "register", 8, {}, false, {"op.add"}),
+         synthetic_high_pcode_value("vn.right", "constant", "const", 8, {}, false, {"op.add"}),
+         std::move(register_before_copy), std::move(register_after_copy)},
+        {synthetic_high_pcode_operation("op.add", "INT_ADD", "arithmetic", {"vn.left", "vn.right"}, "vn.rax.before"),
+         synthetic_high_pcode_operation("op.copy", "COPY", "other", {"vn.rax.before"}, "vn.rax.after", "0x1002"),
+         synthetic_high_pcode_operation("op.return", "RETURN", "branch", {"vn.rax.after"}, std::nullopt, "0x1003")});
+
+    const auto simplified = simplify_high_pcode_graph(graph);
+    const auto& returned_value = synthetic_operation_by_id(simplified, "op.return");
+    const auto& edge_only_ids = simplified.at("edgeOnlyValueIds").array();
+
+    EXPECT_TRUE(synthetic_has_operation(simplified, "op.add"));
+    EXPECT_TRUE(synthetic_has_operation(simplified, "op.return"));
+    EXPECT_FALSE(synthetic_has_operation(simplified, "op.copy"));
+    EXPECT_TRUE(synthetic_has_value(simplified, "vn.rax.before"));
+    EXPECT_FALSE(synthetic_has_value(simplified, "vn.rax.after"));
+    ASSERT_EQ(edge_only_ids.size(), 1U);
+    EXPECT_EQ(edge_only_ids.front().string(), "vn.rax.before");
+    ASSERT_EQ(returned_value.at("inputs").array().size(), 1U);
+    EXPECT_EQ(returned_value.at("inputs").array().front().string(), "vn.rax.before");
+
+    const auto& provenance = returned_value.at("inputProvenance").array().front();
+    EXPECT_EQ(provenance.at("sourceValueId").string(), "vn.rax.before");
+    ASSERT_EQ(provenance.at("originalValueIds").array().size(), 2U);
+    EXPECT_EQ(provenance.at("originalValueIds").array().back().string(), "vn.rax.after");
+    EXPECT_EQ(provenance.at("bypassedOperationIds").array().front().string(), "op.copy");
+    EXPECT_EQ(provenance.at("bypassedOperationAddresses").array().front().string(), "0x1002");
 }
 
 /// Verifies that a literal constant remains available after its single-use temporary copy is contracted.
@@ -3364,8 +3425,8 @@ TEST(HighPcodeSimplifierTest, PreservesLoopCarriedAndIndirectMemoryDependencies)
     EXPECT_EQ(simplified.at("operations").array().size(), graph.at("operations").array().size());
 }
 
-/// Verifies only well-formed, unnamed unique temporaries become edge labels while SSA records remain intact.
-TEST(HighPcodeSimplifierTest, MarksSafeTemporaryResultsForLabeledEdgesAndPreservesFanOut) {
+/// Verifies unnamed unique temporaries and register results become edge labels while SSA records remain intact.
+TEST(HighPcodeSimplifierTest, MarksSafeTemporaryAndRegisterResultsForLabeledEdges) {
     auto graph = synthetic_high_pcode_graph(
         {synthetic_high_pcode_value("vn.source", "register", "register"),
          synthetic_high_pcode_value("vn.temporary", "temporary", "unique", 4, "op.producer", false, {"op.consumer"}),
@@ -3373,24 +3434,30 @@ TEST(HighPcodeSimplifierTest, MarksSafeTemporaryResultsForLabeledEdgesAndPreserv
                                     {"op.consumer", "op.second_consumer"}),
          synthetic_high_pcode_value("vn.named", "temporary", "unique", 4, "op.named", true, {"op.consumer"}),
          synthetic_high_pcode_value("vn.register", "register", "register", 4, "op.register", false, {"op.consumer"}),
+         synthetic_high_pcode_value("vn.named_register", "register", "register", 4, "op.named_register", true,
+                                    {"op.consumer"}),
          synthetic_high_pcode_value("vn.dead", "temporary", "unique", 4, "op.dead")},
         {synthetic_high_pcode_operation("op.producer", "INT_ADD", "arithmetic", {"vn.source"}, "vn.temporary"),
          synthetic_high_pcode_operation("op.shared", "INT_SUB", "arithmetic", {"vn.source"}, "vn.shared"),
          synthetic_high_pcode_operation("op.named", "INT_ADD", "arithmetic", {"vn.source"}, "vn.named"),
          synthetic_high_pcode_operation("op.register", "INT_ADD", "arithmetic", {"vn.source"}, "vn.register"),
+         synthetic_high_pcode_operation("op.named_register", "INT_ADD", "arithmetic", {"vn.source"},
+                                        "vn.named_register"),
          synthetic_high_pcode_operation("op.dead", "INT_ADD", "arithmetic", {"vn.source"}, "vn.dead"),
          synthetic_high_pcode_operation("op.consumer", "INT_MULT", "arithmetic",
-                                        {"vn.temporary", "vn.shared", "vn.named", "vn.register"}, std::nullopt),
+                                        {"vn.temporary", "vn.shared", "vn.named", "vn.register", "vn.named_register"},
+                                        std::nullopt),
          synthetic_high_pcode_operation("op.second_consumer", "INT_EQUAL", "comparison", {"vn.shared"}, std::nullopt)});
 
     const auto simplified = simplify_high_pcode_graph(graph);
     const auto& edge_only_ids = simplified.at("edgeOnlyValueIds").array();
-    ASSERT_EQ(edge_only_ids.size(), 2U);
+    ASSERT_EQ(edge_only_ids.size(), 3U);
     EXPECT_EQ(edge_only_ids[0].string(), "vn.temporary");
     EXPECT_EQ(edge_only_ids[1].string(), "vn.shared");
-    for (const auto value_id : {"vn.temporary", "vn.shared", "vn.named", "vn.register", "vn.dead"})
+    EXPECT_EQ(edge_only_ids[2].string(), "vn.register");
+    for (const auto value_id : {"vn.temporary", "vn.shared", "vn.named", "vn.register", "vn.named_register", "vn.dead"})
         EXPECT_TRUE(synthetic_has_value(simplified, value_id)) << value_id;
-    EXPECT_EQ(synthetic_operation_by_id(simplified, "op.consumer").at("inputs").array().size(), 4U);
+    EXPECT_EQ(synthetic_operation_by_id(simplified, "op.consumer").at("inputs").array().size(), 5U);
     EXPECT_EQ(synthetic_operation_by_id(simplified, "op.second_consumer").at("inputs").array().front().string(),
               "vn.shared");
 }
