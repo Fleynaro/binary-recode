@@ -129,11 +129,11 @@ Each live launch/attach and trace open owns a separate opaque `sessionId`, so mu
 | `debug/session/pause` | `{ sessionId }` | `DebugStopReason` after the target has stopped. |
 | `debug/session/step` | `{ sessionId, action?, count? }`; action is `into`, `over`, `out`, `forward`, or `back`. | Live sessions return `DebugStopReason`; replay sessions may return `DebugTraceStepResult`. |
 | `debug/session/breakpoints` | `{ sessionId }` | `DebugBreakpoint[]`, including enabled state, hit count, and all owner groups. |
-| `debug/session/breakpoints/set` | `DebugBreakpointGroupRequest`: `sessionId`, `groupId`, full replacement `addresses`. | `DebugBreakpointLocation[]`; repeated addresses from different groups share the native breakpoint until the last owner removes it. |
+| `debug/session/breakpoints/set` | `DebugBreakpointGroupRequest`: `sessionId`, `groupId`, and exactly one full replacement list: legacy `addresses`, or `breakpoints` entries with `address` and optional `oneShot`. A persisted listing owner may update the one-shot setting of its shared native breakpoint, and that setting applies to every owner. | `DebugBreakpointLocation[]`; repeated addresses from different groups share the native breakpoint until the last owner removes it. One-shot entries are retired from all session groups when hit. |
 | `debug/session/breakpoint/enable` | `{ sessionId, breakpointId, enabled }` | Updated breakpoint ID and enabled state. |
 | `debug/session/breakpoint/remove` | `{ sessionId, breakpointId }` | Breakpoint ID and whether it was removed. |
-| `debug/session/watchpoints` | `{ sessionId }` | `DebugWatchpoint[]`, including access mode and hit count. |
-| `debug/session/watchpoint/add` | `{ sessionId, address, size?, access? }` | `DebugWatchpoint` created by the live engine. |
+| `debug/session/watchpoints` | `{ sessionId }` | `DebugWatchpoint[]`, including optional user name, access mode, and hit count. |
+| `debug/session/watchpoint/add` | `{ sessionId, address, size?, access?, name? }`; size is one through eight bytes; access is `read`, `write`, or `readWrite` for DbgEng memory breakpoints. | Named `DebugWatchpoint` created by the live engine. |
 | `debug/session/watchpoint/enable` | `{ sessionId, watchpointId, enabled }` | Updated watchpoint ID and enabled state. |
 | `debug/session/watchpoint/remove` | `{ sessionId, watchpointId }` | Watchpoint ID and whether it was removed. |
 | `debug/session/trace/info` | `{ sessionId }` | `DebugTraceInfo`; trace positions are decimal strings to preserve unsigned 64-bit values. |
@@ -205,7 +205,7 @@ project returns `-32001`.
 | `listing/bookmark/update` | `BookmarkUpdateRequest`: `bookmarkId`, `color`, `comment`. | The updated `Bookmark`. |
 | `listing/bookmark/delete` | `{ bookmarkId }` | `{ bookmarkId }` for the removed bookmark. |
 | `listing/breakpoints` | `{}` | `Breakpoint[]`. |
-| `listing/breakpoint/set` | `BreakpointRequest`: `entryId`, `address`, `enabled`. | `Breakpoint` or `null` when disabling/removing it. |
+| `listing/breakpoint/set` | `BreakpointRequest`: `entryId`, `address`, `enabled`, optional `name` (1–128 characters), and optional `oneShot`. | Named `Breakpoint` with its one-shot setting, or `null` when disabling/removing it. The name is indexed by Global Search. |
 | `listing/settings/get` | `{}` | `ListingSettings`: visibility flags, `maxPCodeLines`, and address/bytes/code column widths. |
 | `listing/settings/set` | Full `ListingSettings` object. | The accepted `ListingSettings`. |
 

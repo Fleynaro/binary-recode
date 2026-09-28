@@ -950,13 +950,19 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
                      -32602, "Unknown bookmark");
 
     EXPECT_TRUE(service().handle("listing/breakpoints", object({})).array().empty());
-    const auto breakpoint = service().handle("listing/breakpoint/set",
-                                             object({{"entryId", entry_id}, {"address", address}, {"enabled", true}}));
+    const auto breakpoint = service().handle("listing/breakpoint/set", object({{"entryId", entry_id},
+                                                                               {"address", address},
+                                                                               {"enabled", true},
+                                                                               {"name", "Global counter update"},
+                                                                               {"oneShot", true}}));
     ASSERT_FALSE(breakpoint.at("id").string().empty());
+    EXPECT_EQ(breakpoint.at("name").string(), "Global counter update");
+    EXPECT_TRUE(breakpoint.at("oneShot").boolean());
     EXPECT_EQ(service().handle("listing/breakpoints", object({})).array().size(), 1U);
     const auto breakpoint_search = service().handle(
-        "search/global", object({{"query", breakpoint.at("id")}, {"filter", "breakpoints"}, {"requestId", "marker"}}));
+        "search/global", object({{"query", "Global counter"}, {"filter", "breakpoints"}, {"requestId", "marker"}}));
     ASSERT_EQ(breakpoint_search.at("results").array().size(), 1U);
+    EXPECT_EQ(breakpoint_search.at("results").array().front().at("name").string(), "Global counter update");
     EXPECT_GT(breakpoint_search.at("results").array().front().at("lastModified").integer(), 0);
     EXPECT_EQ(service()
                   .handle("search/delete", object({{"id", breakpoint.at("id")}, {"kind", "breakpoints"}}))
@@ -2584,6 +2590,7 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
 
 /// Verifies process discovery, isolated launch/attach sessions, typed inspection, and asynchronous notifications.
 /// It also proves a persisted PE listing breakpoint hits at its mapped runtime VA and that step-over advances the IP.
+/// Listing-owned one-shot changes remain authoritative when the same native breakpoint has DAP owners.
 /// The HTTP-mode JSON-RPC dispatcher is used throughout so address routing and execution are exercised together.
 TEST_F(BackendServiceIntegrationTest, DebuggerSupportsConcurrentLaunchAttachAndBreakpoints) {
 #ifndef _WIN32
@@ -2723,23 +2730,86 @@ TEST_F(BackendServiceIntegrationTest, DebuggerSupportsConcurrentLaunchAttachAndB
         const auto state = backend.handle("debug/session/state", object({{"sessionId", first_id}}));
         ASSERT_NE(state.find("instructionPointer"), nullptr);
         const auto instruction = state.at("instructionPointer").string();
+        mark_stage("installing a named read watchpoint");
+        const auto watchpoint =
+            backend.handle("debug/session/watchpoint/add", object({{"sessionId", first_id},
+                                                                   {"address", instruction},
+                                                                   {"size", std::int64_t{1}},
+                                                                   {"access", "read"},
+                                                                   {"name", "Read instruction memory"}}));
+        EXPECT_EQ(watchpoint.at("name").string(), "Read instruction memory");
+        EXPECT_EQ(watchpoint.at("size").integer(), 1);
+        EXPECT_EQ(watchpoint.at("access").string(), "read");
+        const auto listed_watchpoints = backend.handle("debug/session/watchpoints", object({{"sessionId", first_id}}));
+        ASSERT_EQ(listed_watchpoints.array().size(), 1U);
+        EXPECT_EQ(listed_watchpoints.array().front().at("name").string(), "Read instruction memory");
+        const auto watchpoint_search = backend.handle(
+            "search/global",
+            object({{"query", "Read instruction memory"}, {"filter", "breakpoints"}, {"requestId", "watchpoint"}}));
+        ASSERT_EQ(watchpoint_search.at("results").array().size(), 1U);
+        EXPECT_EQ(watchpoint_search.at("results").array().front().at("name").string(), "Read instruction memory");
+        static_cast<void>(backend.handle(
+            "search/delete",
+            object({{"id", watchpoint_search.at("results").array().front().at("id")}, {"kind", "breakpoints"}})));
+        EXPECT_TRUE(backend.handle("debug/session/watchpoints", object({{"sessionId", first_id}})).array().empty());
 
         mark_stage("installing source-owned breakpoint");
-        const auto first_owner = backend.handle("debug/session/breakpoints/set",
-                                                object({{"sessionId", first_id},
-                                                        {"groupId", "dap:generated-source"},
-                                                        {"addresses", JsonValue::Array{JsonValue{instruction}}}}));
+        auto first_owner = backend.handle(
+            "debug/session/breakpoints/set",
+            object({{"sessionId", first_id},
+                    {"groupId", "dap:generated-source"},
+                    {"breakpoints", JsonValue::Array{object({{"address", instruction}, {"oneShot", true}})}}}));
         ASSERT_EQ(first_owner.array().size(), 1U);
+        EXPECT_TRUE(first_owner.array().front().at("oneShot").boolean());
+        mark_stage("reconfiguring a sole owner's one-shot setting");
+        first_owner = backend.handle(
+            "debug/session/breakpoints/set",
+            object({{"sessionId", first_id},
+                    {"groupId", "dap:generated-source"},
+                    {"breakpoints", JsonValue::Array{object({{"address", instruction}, {"oneShot", false}})}}}));
+        ASSERT_EQ(first_owner.array().size(), 1U);
+        EXPECT_FALSE(first_owner.array().front().at("oneShot").boolean());
         mark_stage("deduplicating listing-owned breakpoint");
-        const auto second_owner = backend.handle("debug/session/breakpoints/set",
-                                                 object({{"sessionId", first_id},
-                                                         {"groupId", "listing:instruction"},
-                                                         {"addresses", JsonValue::Array{JsonValue{instruction}}}}));
+        const auto second_owner = backend.handle(
+            "debug/session/breakpoints/set",
+            object({{"sessionId", first_id},
+                    {"groupId", "listing:instruction"},
+                    {"breakpoints", JsonValue::Array{object({{"address", instruction}, {"oneShot", false}})}}}));
         ASSERT_EQ(second_owner.array().size(), 1U);
         EXPECT_EQ(first_owner.array().front().at("id").integer(), second_owner.array().front().at("id").integer());
         auto breakpoints = backend.handle("debug/session/breakpoints", object({{"sessionId", first_id}}));
         ASSERT_EQ(breakpoints.array().size(), 1U);
         EXPECT_EQ(breakpoints.array().front().at("owners").array().size(), 2U);
+        EXPECT_FALSE(breakpoints.array().front().at("oneShot").boolean());
+        expect_rpc_error(
+            [&] {
+                return backend.handle(
+                    "debug/session/breakpoints/set",
+                    object({{"sessionId", first_id},
+                            {"groupId", "dap:incompatible-owner"},
+                            {"breakpoints", JsonValue::Array{object({{"address", instruction}, {"oneShot", true}})}}}));
+            },
+            -32602, "A breakpoint at this address is already owned with a different one-shot setting");
+
+        mark_stage("updating the one-shot option on a shared listing-owned breakpoint");
+        const auto shared_reconfigured = backend.handle(
+            "debug/session/breakpoints/set",
+            object({{"sessionId", first_id},
+                    {"groupId", "listing:instruction"},
+                    {"breakpoints", JsonValue::Array{object({{"address", instruction}, {"oneShot", true}})}}}));
+        ASSERT_EQ(shared_reconfigured.array().size(), 1U);
+        EXPECT_TRUE(shared_reconfigured.array().front().at("oneShot").boolean());
+        breakpoints = backend.handle("debug/session/breakpoints", object({{"sessionId", first_id}}));
+        ASSERT_EQ(breakpoints.array().size(), 1U);
+        EXPECT_TRUE(breakpoints.array().front().at("oneShot").boolean());
+        EXPECT_EQ(breakpoints.array().front().at("owners").array().size(), 2U);
+        first_owner = backend.handle(
+            "debug/session/breakpoints/set",
+            object({{"sessionId", first_id},
+                    {"groupId", "dap:generated-source"},
+                    {"breakpoints", JsonValue::Array{object({{"address", instruction}, {"oneShot", true}})}}}));
+        ASSERT_EQ(first_owner.array().size(), 1U);
+        EXPECT_TRUE(first_owner.array().front().at("oneShot").boolean());
 
         static_cast<void>(backend.handle(
             "debug/session/breakpoints/set",

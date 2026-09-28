@@ -818,6 +818,7 @@ private:
         std::map<std::string, std::set<core::Address>> breakpoint_groups;
         std::map<core::Address, std::set<std::string>> breakpoint_owners;
         std::map<std::uint64_t, model::Watchpoint> watchpoints;
+        std::map<std::uint64_t, std::string> watchpoint_names;
         std::optional<model::StopReason> last_stop;
         std::atomic_bool continuation_active{};
         std::jthread continuation;
@@ -1373,21 +1374,101 @@ private:
             throw RpcError{-32002, "Recorded trace sessions do not support live code breakpoints"};
         const auto group = debugger_detail::required_string(params, "groupId", 4'096U);
         const auto* addresses = params.find("addresses");
-        if (addresses == nullptr || !addresses->is_array() || addresses->array().size() > 4'096U)
-            throw RpcError{-32602, "addresses must be an array with at most 4,096 entries"};
+        const auto* breakpoint_options = params.find("breakpoints");
+        if ((addresses == nullptr) == (breakpoint_options == nullptr))
+            throw RpcError{-32602, "provide exactly one of addresses or breakpoints"};
+        const auto* requested = addresses != nullptr ? addresses : breakpoint_options;
+        if (!requested->is_array() || requested->array().size() > 4'096U)
+            throw RpcError{-32602, "breakpoint list must be an array with at most 4,096 entries"};
+        std::map<core::Address, bool> desired_options;
+        for (const auto& value : requested->array()) {
+            if (addresses != nullptr) {
+                if (!value.is_string())
+                    throw RpcError{-32602, "every breakpoint address must be a string"};
+                const auto address = debugger_detail::parse_address(value.string());
+                const auto [position, inserted] = desired_options.emplace(address, false);
+                if (!inserted && position->second)
+                    throw RpcError{-32602,
+                                   "Duplicate breakpoint addresses cannot request conflicting one-shot settings"};
+                continue;
+            }
+            if (!value.is_object())
+                throw RpcError{-32602, "every breakpoint option must be an object"};
+            const auto address =
+                debugger_detail::parse_address(debugger_detail::required_string(value, "address", 32U));
+            const auto one_shot = debugger_detail::optional_boolean(value, "oneShot", false);
+            const auto [position, inserted] = desired_options.emplace(address, one_shot);
+            if (!inserted && position->second != one_shot)
+                throw RpcError{-32602, "Duplicate breakpoint addresses cannot request conflicting one-shot settings"};
+        }
         std::set<core::Address> desired;
-        for (const auto& value : addresses->array()) {
-            if (!value.is_string())
-                throw RpcError{-32602, "every breakpoint address must be a string"};
-            desired.insert(debugger_detail::parse_address(value.string()));
+        for (const auto& [address, one_shot] : desired_options) {
+            static_cast<void>(one_shot);
+            desired.insert(address);
         }
         const std::scoped_lock lock(record->mutex);
         const auto previous = record->breakpoint_groups[group];
+        /// Retains the removed engine record so failed reconfiguration can restore its previous behavior.
+        struct ReplacedBreakpoint {
+            core::Address address;
+            model::Breakpoint previous;
+            std::set<std::string> owners;
+        };
+        std::vector<ReplacedBreakpoint> replaced;
+        // Restores replaced entries if a later operation cannot preserve this owner's group.
+        const auto restore_replaced = [&] {
+            for (const auto& item : replaced) {
+                auto restored = record->live->add_breakpoint(item.address, item.previous.kind, item.previous.one_shot);
+                if (restored) {
+                    const auto id = restored->id.value;
+                    record->breakpoints.emplace(id, *restored);
+                    record->breakpoint_owners[item.address] = item.owners;
+                    continue;
+                }
+                const auto owner_group = record->breakpoint_groups.find(group);
+                if (owner_group != record->breakpoint_groups.end()) {
+                    owner_group->second.erase(item.address);
+                    if (owner_group->second.empty())
+                        record->breakpoint_groups.erase(owner_group);
+                }
+            }
+        };
+        // All shared owners use one engine breakpoint; a sole owner may replace its one-shot setting.
+        for (const auto& [address, one_shot] : desired_options) {
+            if (!record->breakpoint_owners.contains(address))
+                continue;
+            const auto installed = std::ranges::find_if(
+                record->breakpoints, [&](const auto& item) { return item.second.location == address; });
+            if (installed == record->breakpoints.end()) {
+                restore_replaced();
+                throw RpcError{-32603, "Owned breakpoint is missing from the native session registry"};
+            }
+            if (installed->second.one_shot == one_shot)
+                continue;
+            const auto owners = record->breakpoint_owners.find(address);
+            // A persisted listing option is authoritative when DAP and listing groups share one engine breakpoint.
+            const bool listing_owner = group.starts_with("listing:");
+            if (owners == record->breakpoint_owners.end() || !owners->second.contains(group) ||
+                (owners->second.size() != 1U && !listing_owner)) {
+                restore_replaced();
+                throw RpcError{-32602,
+                               "A breakpoint at this address is already owned with a different one-shot setting"};
+            }
+            const auto previous_owners = owners->second;
+            const auto removed = record->live->remove_breakpoint(installed->second.id);
+            if (!removed) {
+                restore_replaced();
+                debugger_detail::throw_error(removed.error());
+            }
+            replaced.push_back(ReplacedBreakpoint{address, installed->second, previous_owners});
+            record->breakpoints.erase(installed);
+            record->breakpoint_owners.erase(owners);
+        }
         std::vector<std::pair<core::Address, std::uint64_t>> added;
-        for (const auto address : desired) {
+        for (const auto& [address, one_shot] : desired_options) {
             if (record->breakpoint_owners.contains(address))
                 continue;
-            auto breakpoint = record->live->add_breakpoint(address);
+            auto breakpoint = record->live->add_breakpoint(address, model::BreakpointKind::software, one_shot);
             if (!breakpoint) {
                 for (const auto& [rollback_address, rollback_id] : added) {
                     const auto found = record->breakpoints.find(rollback_id);
@@ -1397,11 +1478,17 @@ private:
                     }
                     record->breakpoint_owners.erase(rollback_address);
                 }
+                restore_replaced();
                 debugger_detail::throw_error(breakpoint.error());
             }
             const auto id = breakpoint->id.value;
             record->breakpoints.emplace(id, *breakpoint);
-            record->breakpoint_owners[address];
+            const auto replaced_breakpoint =
+                std::ranges::find_if(replaced, [&](const auto& item) { return item.address == address; });
+            if (replaced_breakpoint == replaced.end())
+                record->breakpoint_owners[address];
+            else
+                record->breakpoint_owners[address] = replaced_breakpoint->owners;
             added.emplace_back(address, id);
         }
         for (const auto address : desired)
@@ -1447,6 +1534,7 @@ private:
                 result.push_back(object({{"id", static_cast<std::int64_t>(breakpoint->first)},
                                          {"address", debugger_detail::address_string(address)},
                                          {"verified", true},
+                                         {"oneShot", breakpoint->second.one_shot},
                                          {"groupId", group}}));
         }
         return JsonValue{std::move(result)};
@@ -1508,6 +1596,8 @@ private:
                         {"address", debugger_detail::address_string(watchpoint.location)},
                         {"size", static_cast<std::int64_t>(watchpoint.size)},
                         {"access", std::string{debugger_detail::watchpoint_access_name(watchpoint.access)}},
+                        {"name",
+                         record->watchpoint_names.contains(id) ? record->watchpoint_names.at(id) : "Memory watchpoint"},
                         {"enabled", watchpoint.enabled},
                         {"hitCount", static_cast<std::int64_t>(watchpoint.hit_count)}}));
         return JsonValue{std::move(result)};
@@ -1519,6 +1609,9 @@ private:
         if (!record->live)
             throw RpcError{-32002, "Recorded trace watchpoints use debug/session/trace/watchpoint"};
         const auto address = debugger_detail::parse_address(debugger_detail::required_string(params, "address", 32U));
+        auto name = debugger_detail::optional_string(params, "name", "", 128U);
+        if (name.empty())
+            name = "Memory watchpoint at " + debugger_detail::address_string(address);
         const auto size = debugger_detail::optional_bounded_integer(params, "size", 1U, 8U);
         if (size == 0U)
             throw RpcError{-32602, "watchpoint size must be between one and eight bytes"};
@@ -1539,11 +1632,13 @@ private:
         {
             const std::scoped_lock lock(record->mutex);
             record->watchpoints.emplace(watchpoint.id.value, watchpoint);
+            record->watchpoint_names.emplace(watchpoint.id.value, name);
         }
         return object({{"id", static_cast<std::int64_t>(watchpoint.id.value)},
                        {"address", debugger_detail::address_string(watchpoint.location)},
                        {"size", static_cast<std::int64_t>(watchpoint.size)},
                        {"access", std::string{debugger_detail::watchpoint_access_name(watchpoint.access)}},
+                       {"name", name},
                        {"enabled", watchpoint.enabled}});
     }
 
@@ -1577,6 +1672,7 @@ private:
             throw RpcError{-32602, "Unknown watchpoint ID for this session"};
         debugger_detail::require_result(record->live->remove_watchpoint(found->second.id));
         record->watchpoints.erase(found);
+        record->watchpoint_names.erase(id);
         return object({{"watchpointId", static_cast<std::int64_t>(id)}, {"removed", true}});
     }
 
@@ -1788,6 +1884,25 @@ private:
                 const auto record = weak_record.lock();
                 if (record) {
                     std::scoped_lock lock(record->mutex);
+                    // DbgEng removes one-shot breakpoints immediately after the callback returns; retire their RPC
+                    // owners now.
+                    const auto* hit = std::get_if<model::BreakpointHitEvent>(&event.payload);
+                    if (hit != nullptr && hit->breakpoint.one_shot) {
+                        const auto address = hit->breakpoint.location;
+                        const auto owners = record->breakpoint_owners.find(address);
+                        if (owners != record->breakpoint_owners.end()) {
+                            for (const auto& owner : owners->second) {
+                                const auto group = record->breakpoint_groups.find(owner);
+                                if (group == record->breakpoint_groups.end())
+                                    continue;
+                                group->second.erase(address);
+                                if (group->second.empty())
+                                    record->breakpoint_groups.erase(group);
+                            }
+                            record->breakpoint_owners.erase(owners);
+                        }
+                        record->breakpoints.erase(hit->breakpoint.id.value);
+                    }
                     if (record->events.size() == 1'024U)
                         record->events.pop_front();
                     record->events.push_back(payload);

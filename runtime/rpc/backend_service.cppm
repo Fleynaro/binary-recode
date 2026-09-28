@@ -2274,33 +2274,57 @@ private:
         const auto enabled = params.find("enabled");
         if (enabled == nullptr || !enabled->is_boolean())
             throw RpcError{-32602, "enabled must be boolean"};
+        const auto* requested_name = params.find("name");
+        if (requested_name != nullptr && (!requested_name->is_string() || requested_name->string().empty() ||
+                                          requested_name->string().size() > 128U))
+            throw RpcError{-32602, "name must contain between one and 128 characters"};
+        const auto* requested_one_shot = params.find("oneShot");
+        if (requested_one_shot != nullptr && !requested_one_shot->is_boolean())
+            throw RpcError{-32602, "oneShot must be boolean"};
         const auto iterator = std::ranges::find_if(
             breakpoints_, [&](const auto& breakpoint) { return breakpoint.at("entryId").string() == entry; });
         if (!enabled->boolean()) {
+            const auto removed_address = iterator == breakpoints_.end() ? address : iterator->at("address").string();
             if (iterator != breakpoints_.end())
                 breakpoints_.erase(iterator);
-            synchronize_listing_address(address, false);
+            synchronize_listing_address(removed_address, false);
             return JsonValue{};
         }
+        const auto one_shot = requested_one_shot != nullptr ? requested_one_shot->boolean()
+                              : iterator != breakpoints_.end() && iterator->find("oneShot") != nullptr
+                                  ? iterator->at("oneShot").boolean()
+                                  : false;
         if (iterator != breakpoints_.end()) {
+            const auto old_address = iterator->at("address").string();
             iterator->object()["address"] = address;
+            if (requested_name != nullptr)
+                iterator->object()["name"] = requested_name->string();
+            if (iterator->find("name") == nullptr)
+                iterator->object()["name"] = "Breakpoint at " + address;
+            iterator->object()["oneShot"] = one_shot;
             iterator->object()["lastModified"] = static_cast<std::int64_t>(current_time_millis());
-            synchronize_listing_address(address, true);
+            if (old_address != address)
+                synchronize_listing_address(old_address, false);
+            synchronize_listing_address(address, true, std::nullopt, one_shot);
             return *iterator;
         }
+        const auto name = requested_name == nullptr ? "Breakpoint at " + address : requested_name->string();
         auto breakpoint = object({{"id", "breakpoint." + std::to_string(++marker_sequence_)},
                                   {"entryId", entry},
                                   {"address", address},
+                                  {"name", name},
+                                  {"oneShot", one_shot},
                                   {"enabled", true},
                                   {"lastModified", static_cast<std::int64_t>(current_time_millis())}});
         breakpoints_.push_back(breakpoint);
-        synchronize_listing_address(address, true);
+        synchronize_listing_address(address, true, std::nullopt, one_shot);
         return breakpoint;
     }
 
     /// Installs or removes one persisted static listing breakpoint in every matching live process session.
     void synchronize_listing_address(std::string_view static_address, bool enabled,
-                                     std::optional<std::string_view> only_session = std::nullopt) noexcept {
+                                     std::optional<std::string_view> only_session = std::nullopt,
+                                     bool one_shot = false) noexcept {
         if (preferred_image_base_ == 0U || descriptor_.binaryPath.empty())
             return;
         JsonValue sessions;
@@ -2380,10 +2404,16 @@ private:
                             runtime_addresses.emplace_back(address_string(module_base.offset + rva));
                     }
                 }
-                static_cast<void>(debug_sessions_.handle("debug/session/breakpoints/set",
-                                                         object({{"sessionId", session_id},
-                                                                 {"groupId", "listing:" + std::string{static_address}},
-                                                                 {"addresses", std::move(runtime_addresses)}})));
+                static_cast<void>(debug_sessions_.handle(
+                    "debug/session/breakpoints/set",
+                    object({{"sessionId", session_id},
+                            {"groupId", "listing:" + std::string{static_address}},
+                            {"breakpoints", [&] {
+                                 JsonValue::Array desired;
+                                 for (const auto& runtime_address : runtime_addresses)
+                                     desired.push_back(object({{"address", runtime_address}, {"oneShot", one_shot}}));
+                                 return desired;
+                             }()}})));
             } catch (const std::exception& error) {
                 telemetry::log(telemetry::Severity::warning, "debugger", "Listing breakpoint synchronization failed",
                                std::array{telemetry::Field{"recode.debugger.session", session_id},
@@ -2398,7 +2428,8 @@ private:
     /// Replays all persisted listing breakpoints after a matching live session starts.
     void sync_listing_breakpoints_for_session(std::string_view session_id) noexcept {
         for (const auto& breakpoint : breakpoints_)
-            synchronize_listing_address(breakpoint.at("address").string(), true, session_id);
+            synchronize_listing_address(breakpoint.at("address").string(), true, session_id,
+                                        breakpoint.find("oneShot") != nullptr && breakpoint.at("oneShot").boolean());
     }
 
     /// Removes persisted listing-owned engine breakpoints before the analyzed project mapping is cleared.
@@ -6164,7 +6195,7 @@ private:
     }
 
     /// Returns recent-first entity matches, including category defaults for an empty query.
-    [[nodiscard]] JsonValue search_global(const JsonValue& params) const {
+    [[nodiscard]] JsonValue search_global(const JsonValue& params) {
         const auto* query_value = params.find("query");
         if (query_value == nullptr || !query_value->is_string())
             throw RpcError{-32602, "Missing or invalid parameter: query"};
@@ -6383,18 +6414,54 @@ private:
             if (filter == "all" || filter == "breakpoints") {
                 for (const auto& breakpoint : breakpoints_) {
                     if (!lowered_query.empty() &&
-                        !query_matches(breakpoint.at("id").string() + " " + breakpoint.at("entryId").string() + " " +
-                                       breakpoint.at("address").string()))
+                        !query_matches(breakpoint.at("name").string() + " " + breakpoint.at("id").string() + " " +
+                                       breakpoint.at("entryId").string() + " " + breakpoint.at("address").string()))
                         continue;
                     add_result(object({{"id", breakpoint.at("id")},
                                        {"kind", "breakpoints"},
                                        {"entityKind", "breakpoints"},
-                                       {"name", breakpoint.at("id")},
+                                       {"name", breakpoint.at("name")},
                                        {"detail", breakpoint.at("address")},
                                        {"lastModified", breakpoint.at("lastModified")},
                                        {"navigation", object({{"kind", "listing"},
                                                               {"imageId", image_id_},
                                                               {"address", breakpoint.at("address")}})}}));
+                }
+                // Live memory watchpoints are session-owned rather than PE-owned, so enumerate them on demand.
+                try {
+                    const auto sessions = debug_sessions_.handle("debug/sessions", object({}));
+                    for (const auto& session : sessions.array()) {
+                        if (session.at("kind").string() != "live")
+                            continue;
+                        const auto session_id = session.at("sessionId").string();
+                        const auto watchpoints =
+                            debug_sessions_.handle("debug/session/watchpoints", object({{"sessionId", session_id}}));
+                        for (const auto& watchpoint : watchpoints.array()) {
+                            const auto id =
+                                "watchpoint." + session_id + "." + std::to_string(watchpoint.at("id").integer());
+                            const auto name = watchpoint.at("name").string();
+                            const auto address = watchpoint.at("address").string();
+                            const auto detail = watchpoint.at("access").string() + " " +
+                                                std::to_string(watchpoint.at("size").integer()) + " byte(s) at " +
+                                                address;
+                            if (!lowered_query.empty() &&
+                                !query_matches(name + " " + id + " " + address + " " + detail))
+                                continue;
+                            add_result(object(
+                                {{"id", id},
+                                 {"kind", "breakpoints"},
+                                 {"entityKind", "breakpoints"},
+                                 {"name", name},
+                                 {"detail", detail},
+                                 {"lastModified", std::int64_t{0}},
+                                 {"navigation",
+                                  object({{"kind", "listing"}, {"imageId", image_id_}, {"address", address}})}}));
+                        }
+                    }
+                } catch (const std::exception& error) {
+                    telemetry::log(telemetry::Severity::warning, "search",
+                                   "Live watchpoints could not be included in global search",
+                                   std::array{telemetry::Field{"recode.error.type", std::string{error.what()}}});
                 }
             }
         }
@@ -6521,9 +6588,26 @@ private:
         if (kind == "breakpoints") {
             const auto iterator = std::ranges::find(
                 breakpoints_, id, [](const auto& breakpoint) { return breakpoint.at("id").string(); });
-            if (iterator == breakpoints_.end())
-                throw RpcError{-32602, "Unknown breakpoint"};
+            if (iterator == breakpoints_.end()) {
+                constexpr std::string_view prefix{"watchpoint."};
+                const auto separator = id.rfind('.');
+                if (!id.starts_with(prefix) || separator == std::string::npos || separator <= prefix.size())
+                    throw RpcError{-32602, "Unknown breakpoint"};
+                const auto session_id = id.substr(prefix.size(), separator - prefix.size());
+                std::uint64_t watchpoint_id{};
+                const auto id_text = std::string_view{id}.substr(separator + 1U);
+                const auto [end, error] =
+                    std::from_chars(id_text.data(), id_text.data() + id_text.size(), watchpoint_id);
+                if (error != std::errc{} || end != id_text.data() + id_text.size())
+                    throw RpcError{-32602, "Unknown breakpoint"};
+                static_cast<void>(debug_sessions_.handle(
+                    "debug/session/watchpoint/remove",
+                    object({{"sessionId", session_id}, {"watchpointId", static_cast<std::int64_t>(watchpoint_id)}})));
+                return object({{"deletedId", id}});
+            }
+            const auto address = iterator->at("address").string();
             breakpoints_.erase(iterator);
+            synchronize_listing_address(address, false);
             return object({{"deletedId", id}});
         }
         throw RpcError{-32001, "Native analysis entities cannot be deleted through this runtime"};
