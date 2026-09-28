@@ -125,3 +125,59 @@ No findings.
 ## Final Follow-up Decision
 
 - [ ] Domain changes should be authorized before claiming full cross-platform register/memory compatibility.
+
+## Self-Review Addendum: Debug Source Anchor Domain Record (2026-09-27 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed the current uncommitted task diff in [`decompilation.cppm`](decompilation.cppm) and [`README.md`](README.md) on `re/debugger`.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Source and test inspection: checked the separate semantic/data-flow/coverage enum, address/length/source-anchor fields, and their use by decompiler tests.
+- [x] Assumption: debugger coverage remains distinct from exact Clang provenance; statement-free functions may use their function node as a source anchor.
+- [x] Areas not inspected: unrelated domain types and architecture-specific debugger capabilities.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No new findings in this task diff.
+
+#### high
+
+- [x] No new findings in this task diff.
+
+#### medium
+
+- [x] No new findings in this task diff.
+
+#### low
+
+- [x] No new findings in this task diff.
+
+### Finding Remediation Status
+
+- [x] No new findings require remediation; historical domain findings above retain their prior status.
+
+### Verified Strengths
+
+- [x] The new record keeps exact instruction provenance separate from inferred and coverage mappings.
+- [x] The source anchor can identify a statement or, for statement-free output, a function declaration.
+
+### Reviewed Areas With No Findings
+
+- [x] Domain record names, fields, comments, and README description.
+
+### Validation
+
+- [x] `build.bat decompiler`: all seven CTest targets passed.
+- [x] `build.bat rpc`: final run passed 1/1 CTest target in 263.56 seconds.
+- [x] `tidy.bat core --check` exited 0 but processed no source files; MSVC `.ifc` module consumers were skipped.
+- [x] `git diff --check` passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No new domain-level question blocks this task. Existing cross-platform architecture questions in the historical report remain unchanged.
+
+### Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs are proposed for remediation.

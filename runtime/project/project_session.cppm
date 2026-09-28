@@ -411,7 +411,8 @@ public:
                     telemetry::Field{"recode.sleigh.instruction_count",
                                      static_cast<std::int64_t>(decoded_instructions)}});
             return LoadSummary{
-                state_.revision, image_->regions().size(), decoded_instructions, seeds.front().function.key, {}};
+                state_.revision, image_->regions().size(), image_->parsed_image().optional_header().image_base,
+                decoded_instructions, seeds.front().function.key, {}};
         }
         state_.status = ProjectStatus::ready;
         span.attribute("recode.pe.region_count", static_cast<std::int64_t>(image_->regions().size()));
@@ -421,7 +422,8 @@ public:
             std::array{telemetry::Field{"recode.program.id", config_.id.value()},
                        telemetry::Field{"recode.pe.region_count", static_cast<std::int64_t>(image_->regions().size())},
                        telemetry::Field{"recode.function.seed_count", std::int64_t{0}}});
-        return LoadSummary{state_.revision, image_->regions().size(), 0, std::nullopt, {}};
+        return LoadSummary{state_.revision, image_->regions().size(), image_->parsed_image().optional_header().image_base,
+                           0, std::nullopt, {}};
     }
 
     /// Starts analysis with the established complete native profile.

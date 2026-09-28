@@ -22,6 +22,29 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   one shared processor for stdio and HTTP, publishes completion events for all
   successful writes (including JSON-RPC notifications without IDs), and writes
   stdio frames without interleaving.
+- [`debugger_worker.cppm`](debugger_worker.cppm) starts and supervises one
+  private stdio-only worker process for each live DbgEng session. The parent
+  correlates framed JSON-RPC responses while forwarding asynchronous stop
+  notifications and remapping worker-local session IDs; workers add no HTTP
+  listener or runtime discovery record.
+- [`debugger_worker_main.cpp`](debugger_worker_main.cpp) runs the private
+  worker-side JSON-RPC service. It uses the same debugger API and event framing
+  as the main backend but creates its live session in-process, keeping DbgEng's
+  process-global execution context isolated from sibling workers.
+- [`debugger_sessions.cppm`](debugger_sessions.cppm) owns independent live and
+  trace session records, routes managed live sessions to isolated workers, and
+  routes process, thread, register, stack, memory,
+  module, event, stepping, breakpoint, watchpoint, and replay operations to the
+  Windows debugger services. Continuation runs asynchronously so another RPC
+  request can pause or inspect a session while the target executes. Its event
+  queues back HTTP polling through `debug/session/events`; the stdio publisher
+  sends `debug/event` notifications.
+- [`backend_service.cppm`](backend_service.cppm) registers the debugger API,
+  shuts down sessions before service teardown, and maps listing breakpoints
+  between the analyzed PE image and matching loaded runtime module.
+- [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm)
+  covers source-address mapping and concurrent live launch/attach/breakpoint
+  behavior using the checked-in debugger fixture and an attach target.
 - [`http_server.cppm`](http_server.cppm) serves authenticated `POST /rpc` and
   `GET /health`, chooses an ephemeral port by default, and atomically publishes
   and removes one per-instance discovery record. The listener binds to
@@ -132,7 +155,11 @@ to stderr. The real-backend suite requires the checked-in PE fixture and writes
 the fixture to a stable build-local `runtime/rpc/tests/fixtures/` path during
 post-build setup, then writes only to temporary project directories.
 
-Use `build.bat rpc` for the focused RPC tests. For manual agent access, run
+Use `build.bat rpc` for the full RPC integration group and `build.bat rpc_debugger`
+to build the worker and run only the concurrent launch/attach debugger
+integration case during focused iteration. The helper is published beside
+`recode-backend.exe`; both executables are needed for live debugging. For manual
+agent access, run
 `runtime\rpc\rpc-agent.bat discover`, choose a live instance by worktree, then
 run `runtime\rpc\rpc-agent.bat call <instanceId> <method> [params-json]`.
 Run `runtime\rpc\rpc-agent.bat api` to print [`API.md`](API.md). The extension

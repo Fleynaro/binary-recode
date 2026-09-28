@@ -17,6 +17,7 @@ int main() {
     Server server{transport,
                   [&](std::string_view method, const JsonValue& params) { return service.handle(method, params); }};
     active_server = &server;
+    service.set_debug_event_publisher([&server](JsonValue params) { server.notify("debug/event", std::move(params)); });
     // Adds precise generated-file invalidation alongside the server's universal write event.
     server.set_write_completed_hook([&](std::string_view method, const JsonValue& result) {
         if (active_server == nullptr)
@@ -38,6 +39,7 @@ int main() {
         transport.log(error.what());
     }
     http_server.stop();
+    service.shutdown_debugger();
     shutdown();
     return exit_code;
 }

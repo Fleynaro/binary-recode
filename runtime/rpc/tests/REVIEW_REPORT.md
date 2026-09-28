@@ -1,5 +1,63 @@
 # Review Report: Parallel Source-Tree Integration Tests
 
+## Self-Review Addendum: Debugger Symbol Storage Coverage (2026-09-27 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: the new `HighPcodeValuesExposeDebuggerSymbolStorage` integration test in [backend_service_integration_tests.cppm](backend_service_integration_tests.cppm).
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: current uncommitted test change relative to the task worktree's `HEAD`.
+- [x] Assumptions: the checked-in PE fixture contains a function at preferred image address `0x140001000` whose High P-Code references global `0x14000302C`.
+- [x] Test/source inspection: analysis setup, graph query, RAM-space/address selection, and expected identity/name/type assertions inspected.
+- [x] Validation status: the RPC test executable was rebuilt with this test, and the final full-suite run passed after the final C++ correction.
+- [x] Areas not covered: this test validates backend storage metadata, not DAP value reading or Windows process-memory correctness.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] The test requires the global to be represented in RAM space at the exact preferred-image address.
+- [x] It verifies the existing global identity format, nonempty generated source name/type, and the expected four-byte size.
+- [x] The test has an English comment explaining its setup and behavioral contract.
+
+### Reviewed Areas with No Findings
+
+- [x] `ensure_analyzed()` failure is reported through the fixture diagnostic.
+- [x] The test selects by both source identity and storage address rather than relying on response ordering.
+- [x] Existing High-Pcode assertions remain unchanged.
+
+### Validation Results
+
+- [x] The updated integration test compiled into `recode_runtime_rpc_tests.exe`.
+- [x] Earlier full RPC CTest run passed in 264.41 seconds.
+- [x] Final full RPC CTest rerun after the final C++ correction passed in 263.38 seconds.
+- [x] Final post-format RPC target build passed with `build.bat rpc --no-test`.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No confirmed test defect remains.
+- [x] Runtime module relocation and DbgEng memory-read behavior are covered by separate frontend mapping logic and are not exercised by this backend fixture test.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.
+
 ## Review Metadata
 
 - [x] Scope confirmed: generated function source-tree assertions in [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm).
@@ -51,3 +109,125 @@
 ## Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
+
+## Review Addendum: Runtime Listing Breakpoint End-To-End Regression (2026-09-27 UTC)
+
+### Review Metadata And Scope
+
+- [x] Scope confirmed: the changed live RPC integration test and its bounded event-polling helper in [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm).
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: current uncommitted test changes in the isolated backend worktree.
+- [x] Assumptions: the checked-in analyzed PE fixture has a stable first instruction; live Windows DbgEng is available; native event addresses are process virtual addresses.
+- [x] Source inspection: cleanup lifetime, marker setup, module identity assertion, address calculation, continuation completion queue, exact hit address, and post-step IP checks were inspected.
+- [x] Test inspection: the helper waits for the matching `breakpointHit` and successful `operationCompleted` event; it fails on continuation errors or timeout.
+- [x] Validation status: final focused integration build and test passed.
+- [x] Areas not inspected: unrelated contract-level test gaps already listed in this report and non-Windows behavior of the DbgEng-only test.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No new findings in this diff. Earlier `HIGH-TEST-003` and `HIGH-TEST-004` remain partially open for broader step-into/step-out and debugger-contract coverage.
+
+#### medium
+
+- [x] No new findings in this diff. Previously listed fixture, thread-context, memory/stack, and module-assertion gaps remain unchanged.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] The test distinguishes persisted-marker creation from successful native installation and a real breakpoint stop.
+- [x] It drains queued asynchronous events and requires the exact runtime address before asserting step behavior.
+- [x] A listing-marker cleanup guard removes the persisted marker when a later assertion exits early.
+- [x] The 15-second wait is bounded and fails with a focused diagnostic instead of hanging the suite.
+
+### Reviewed Areas With No Findings
+
+- [x] Address mapping and exact process/module association assertions in [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm#L2730).
+- [x] Event polling helper and cleanup guard in [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm#L180).
+- [x] The test documentation comment describes setup and the runtime-address/step outcome.
+
+### Validation Results
+
+- [x] `format.bat rpc`: passed.
+- [x] `build.bat rpc_debugger`: passed; focused live integration passed 1/1 in 18.639 seconds.
+- [x] Initial build while the ready-mode backend held `recode-backend.exe` failed with `LNK1168`; after stopping the isolated backend, a test compile error in the address formatter argument was fixed and the rerun passed.
+- [x] `git diff --check`: passed.
+- [x] No real frontend E2E tests were run.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No question blocks the focused breakpoint regression.
+- [x] Existing high and medium findings remain broader follow-ups; this test covers the persisted listing breakpoint hit and one step-over path.
+- [x] The test assumes the deterministic fixture's first instruction remains executable and stable.
+
+### Remediation Tracking And Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs were introduced by this test diff.
+- [ ] Existing partial high findings `HIGH-TEST-003` and `HIGH-TEST-004`, and the listed medium test findings, are not fully resolved by this scenario.
+
+## Self-Review Addendum: Debug Coverage Source Resolution (2026-09-27 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed the current task diff in [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm), specifically the source-map coverage contract and the `source/resolveAddress` fallback assertion.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: the current uncommitted task diff relative to `HEAD` in the isolated `re/debugger` worktree.
+- [x] Source inspection: checked coverage record serialization, generated document path, resolved zero-based line, and separation from semantic address mappings.
+- [x] Test inspection: read the full updated integration case and the test executable's final result.
+- [x] Validation status: full RPC integration tests passed; the final backend was recompiled after the last decompiler change.
+- [x] Areas not inspected: the pre-existing broad debugger contract gaps listed below remain outside the current source-mapping test.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this task diff.
+
+#### high
+
+- [x] No new findings in this task diff. Historical `HIGH-TEST-003` and `HIGH-TEST-004` remain partially open for broader step-into/step-out and debugger-contract coverage.
+
+#### medium
+
+- [x] No new findings in this task diff. Previously documented fixture, thread-context, memory/stack, and module-assertion gaps are unchanged.
+
+#### low
+
+- [x] No findings in this task diff.
+
+### Verified Strengths
+
+- [x] The test requires the coverage property to exist and be an array.
+- [x] If a coverage entry is present, the test resolves its address and checks the generated source path and source line.
+- [x] The test uses the same RPC methods consumed by the extension rather than a test-only serialization shortcut.
+
+### Reviewed Areas With No Findings
+
+- [x] Coverage array contract and resolver fallback assertion.
+- [x] Existing semantic source-map assertions in the same integration case.
+- [x] No frontend real E2E test is added or run by this backend test.
+
+### Validation Results
+
+- [x] `build.bat rpc`: all 40 GTest cases passed; CTest completed in 290.49 seconds.
+- [x] Final `build.bat rpc` after the function-declaration fallback compiled the updated resolver and passed 1/1 CTest target in 263.56 seconds.
+- [x] Final `build.bat rpc --no-test`: backend compiled and linked successfully after the optimized decompiler lookup was added.
+- [x] `tidy.bat rpc --check`: exited successfully; one file was processed and 20 module consumers were skipped.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No new question blocks source-map coverage resolution.
+- [x] Historical high and medium debugger-test follow-ups remain separate; this source mapping test does not cover step-into/step-out or broader thread-context behavior.
+
+### Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs from this task diff are proposed for remediation; historical debugger coverage findings remain separate follow-ups.

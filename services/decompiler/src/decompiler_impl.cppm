@@ -566,6 +566,277 @@ static void capture_structured_clang_provenance(DecompilationResult& result) {
     }
 }
 
+/// Builds a debugger-only, one-statement-per-instruction map without changing exact Clang provenance.
+/// Direct Clang operation references seed a reverse SSA def-use search; decoded storage operands recover references
+/// optimized out of the native graph; any remaining instruction receives the nearest statement for debug coverage.
+static void capture_debug_instruction_mappings(DecompilationResult& result) {
+    using Mapping = recode::core::DecompilationDebugInstructionMapping;
+    using MappingKind = recode::core::DecompilationDebugMappingKind;
+
+    result.debug_instruction_mappings.clear();
+    if (result.raw_instructions.empty()) {
+        return;
+    }
+
+    std::unordered_map<std::uint64_t, const PcodeOpProvenance*> operations_by_sequence;
+    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> operations_by_address;
+    for (const PcodeOpProvenance& operation : result.pcode_provenance) {
+        operations_by_sequence.emplace(operation.sequence, &operation);
+        append_unique(operations_by_address[operation.address], operation.sequence);
+    }
+
+    std::unordered_map<std::uint64_t, std::uint64_t> direct_statement_by_operation;
+    std::vector<std::uint64_t> statement_ids;
+    std::optional<std::uint64_t> function_source_anchor_id;
+    for (const ClangMarkupNodeProvenance& node : result.clang_nodes) {
+        if (node.element == "function") {
+            function_source_anchor_id = node.id;
+        }
+        if (node.element != "statement" || !node.statement_id.has_value()) {
+            continue;
+        }
+        statement_ids.push_back(*node.statement_id);
+        for (const std::uint64_t sequence : node.operation_refs) {
+            if (!operations_by_sequence.contains(sequence)) {
+                continue;
+            }
+            const auto [statement, inserted] = direct_statement_by_operation.emplace(sequence, *node.statement_id);
+            if (!inserted && *node.statement_id < statement->second) {
+                statement->second = *node.statement_id;
+            }
+        }
+    }
+    if (statement_ids.empty()) {
+        if (!function_source_anchor_id.has_value()) {
+            return;
+        }
+        statement_ids.push_back(*function_source_anchor_id);
+    }
+
+    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> operation_addresses_by_statement;
+    std::unordered_set<std::uint64_t> directly_mapped_statements;
+    for (const auto& [sequence, statement_id] : direct_statement_by_operation) {
+        const auto operation = operations_by_sequence.find(sequence);
+        if (operation == operations_by_sequence.end()) {
+            continue;
+        }
+        directly_mapped_statements.insert(statement_id);
+        append_unique(operation_addresses_by_statement[statement_id], operation->second->address);
+    }
+
+    std::unordered_map<std::uint32_t, const VarnodeProvenance*> varnodes_by_id;
+    for (const VarnodeProvenance& varnode : result.varnode_provenance) {
+        varnodes_by_id.emplace(varnode.create_index, &varnode);
+    }
+    std::map<std::pair<std::string, std::uint64_t>, std::vector<std::uint64_t>> statements_by_storage;
+    for (const ClangMarkupNodeProvenance& node : result.clang_nodes) {
+        if (!node.statement_id.has_value() || !directly_mapped_statements.contains(*node.statement_id) ||
+            !node.varnode_ref.has_value()) {
+            continue;
+        }
+        const auto varnode = varnodes_by_id.find(*node.varnode_ref);
+        if (varnode == varnodes_by_id.end() || varnode->second->high_variable_name.empty()) {
+            continue;
+        }
+        append_unique(statements_by_storage[{varnode->second->space, varnode->second->offset}], *node.statement_id);
+    }
+
+    const auto statement_for_storage =
+        [&statements_by_storage, &operation_addresses_by_statement](
+            const Storage& storage,
+            std::uint64_t instruction_address) -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
+        const auto statements = statements_by_storage.find({storage.space.name(), storage.offset});
+        if (statements == statements_by_storage.end()) {
+            return std::nullopt;
+        }
+        std::optional<std::pair<std::uint64_t, std::uint64_t>> best;
+        for (const std::uint64_t statement_id : statements->second) {
+            const auto addresses = operation_addresses_by_statement.find(statement_id);
+            if (addresses == operation_addresses_by_statement.end()) {
+                continue;
+            }
+            for (const std::uint64_t address : addresses->second) {
+                const std::uint64_t distance =
+                    address < instruction_address ? instruction_address - address : address - instruction_address;
+                const std::pair candidate{distance, statement_id};
+                if (!best.has_value() || candidate < *best) {
+                    best = candidate;
+                }
+            }
+        }
+        return best;
+    };
+
+    std::unordered_map<std::uint32_t, std::uint64_t> definition_by_varnode;
+    for (const VarnodeProvenance& varnode : result.varnode_provenance) {
+        if (varnode.defining_op.has_value() && operations_by_sequence.contains(*varnode.defining_op)) {
+            definition_by_varnode.emplace(varnode.create_index, *varnode.defining_op);
+        }
+    }
+
+    // Edges are intentionally built from SSA definitions and uses only. They support debug line selection without
+    // adding inferred nodes or addresses to the original, exact Clang markup provenance graph.
+    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> operation_neighbors;
+    const auto connect_operations = [&operation_neighbors](std::uint64_t definition, std::uint64_t use) {
+        if (definition == use) {
+            return;
+        }
+        append_unique(operation_neighbors[definition], use);
+        append_unique(operation_neighbors[use], definition);
+    };
+    for (const PcodeOpProvenance& operation : result.pcode_provenance) {
+        for (const std::uint32_t input : operation.input_varnodes) {
+            const auto definition = definition_by_varnode.find(input);
+            if (definition != definition_by_varnode.end()) {
+                connect_operations(definition->second, operation.sequence);
+            }
+        }
+    }
+
+    // A multi-source breadth-first search propagates the closest source statement over the SSA graph in linear time.
+    using SearchItem = std::tuple<std::size_t, std::uint64_t, std::uint64_t>;
+    std::priority_queue<SearchItem, std::vector<SearchItem>, std::greater<>> pending;
+    std::unordered_map<std::uint64_t, std::pair<std::size_t, std::uint64_t>> closest_statement_by_operation;
+    for (const auto& [sequence, statement_id] : direct_statement_by_operation) {
+        const auto candidate = std::pair<std::size_t, std::uint64_t>{0, statement_id};
+        const auto [found, inserted] = closest_statement_by_operation.emplace(sequence, candidate);
+        if (inserted || candidate < found->second) {
+            found->second = candidate;
+            pending.emplace(candidate.first, candidate.second, sequence);
+        }
+    }
+    while (!pending.empty()) {
+        const auto [distance, statement_id, sequence] = pending.top();
+        pending.pop();
+        const auto current = closest_statement_by_operation.find(sequence);
+        if (current == closest_statement_by_operation.end() || current->second != std::pair{distance, statement_id}) {
+            continue;
+        }
+        const auto neighbors = operation_neighbors.find(sequence);
+        if (neighbors == operation_neighbors.end()) {
+            continue;
+        }
+        for (const std::uint64_t neighbor : neighbors->second) {
+            const std::pair<std::size_t, std::uint64_t> candidate{distance + 1, statement_id};
+            const auto [found, inserted] = closest_statement_by_operation.emplace(neighbor, candidate);
+            if (!inserted && !(candidate < found->second)) {
+                continue;
+            }
+            found->second = candidate;
+            pending.emplace(candidate.first, candidate.second, neighbor);
+        }
+    }
+
+    std::vector<std::optional<std::pair<std::uint64_t, MappingKind>>> assignments(result.raw_instructions.size());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> semantic_anchors;
+    for (std::size_t index = 0; index < result.raw_instructions.size(); ++index) {
+        const Instruction& instruction = result.raw_instructions[index];
+        const auto operations = operations_by_address.find(instruction.address);
+        std::optional<std::pair<std::size_t, std::uint64_t>> best;
+        if (operations != operations_by_address.end()) {
+            for (const std::uint64_t sequence : operations->second) {
+                const auto candidate = closest_statement_by_operation.find(sequence);
+                if (candidate != closest_statement_by_operation.end() &&
+                    (!best.has_value() || candidate->second < *best)) {
+                    best = candidate->second;
+                }
+            }
+        }
+        if (best.has_value() && best->first == 0) {
+            assignments[index] = std::pair{best->second, MappingKind::semantic};
+            semantic_anchors.emplace_back(instruction.address, best->second);
+            continue;
+        }
+
+        std::optional<std::pair<std::uint64_t, std::uint64_t>> storage_match;
+        for (const PcodeOperation& operation : instruction.pcode) {
+            const auto consider_storage = [&](const Storage& storage) {
+                const auto candidate = statement_for_storage(storage, instruction.address);
+                if (!candidate.has_value()) {
+                    return;
+                }
+                if (!storage_match.has_value() || *candidate < *storage_match) {
+                    storage_match = *candidate;
+                }
+            };
+            if (operation.output.has_value()) {
+                consider_storage(*operation.output);
+            }
+            for (const Storage& input : operation.inputs) {
+                consider_storage(input);
+            }
+        }
+        if (storage_match.has_value()) {
+            assignments[index] = std::pair{storage_match->second, MappingKind::data_flow};
+            semantic_anchors.emplace_back(instruction.address, storage_match->second);
+        } else if (best.has_value()) {
+            assignments[index] = std::pair{best->second, MappingKind::data_flow};
+            semantic_anchors.emplace_back(instruction.address, best->second);
+        }
+    }
+
+    // Sort and collapse instruction anchors once so large functions do not require scanning every semantic
+    // instruction for each uncovered bookkeeping instruction.
+    std::ranges::sort(semantic_anchors);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unique_semantic_anchors;
+    for (const auto& anchor : semantic_anchors) {
+        if (unique_semantic_anchors.empty() || unique_semantic_anchors.back().first != anchor.first) {
+            unique_semantic_anchors.push_back(anchor);
+        } else {
+            unique_semantic_anchors.back().second = std::min(unique_semantic_anchors.back().second, anchor.second);
+        }
+    }
+    semantic_anchors = std::move(unique_semantic_anchors);
+
+    // Any instruction left outside the semantic/SSA graph uses a stable nearest source anchor. Binary search keeps
+    // lookup logarithmic, and ties select the preceding instruction so trailing cleanup belongs to its last source
+    // statement.
+    for (std::size_t index = 0; index < result.raw_instructions.size(); ++index) {
+        if (assignments[index].has_value()) {
+            continue;
+        }
+        const Instruction& instruction = result.raw_instructions[index];
+        std::uint64_t statement_id = statement_ids.front();
+        if (!semantic_anchors.empty()) {
+            const auto after = std::ranges::lower_bound(semantic_anchors, instruction.address, std::ranges::less{},
+                                                        [](const auto& anchor) { return anchor.first; });
+            std::optional<std::pair<std::uint64_t, std::uint64_t>> nearest;
+            const auto consider_anchor = [&instruction, &nearest](const auto& candidate) {
+                const std::uint64_t distance = candidate.first < instruction.address
+                                                   ? instruction.address - candidate.first
+                                                   : candidate.first - instruction.address;
+                if (!nearest.has_value()) {
+                    nearest = candidate;
+                    return;
+                }
+                const std::uint64_t nearest_distance = nearest->first < instruction.address
+                                                           ? instruction.address - nearest->first
+                                                           : nearest->first - instruction.address;
+                if (std::tuple{distance, candidate.first > instruction.address, candidate.first, candidate.second} <
+                    std::tuple{nearest_distance, nearest->first > instruction.address, nearest->first,
+                               nearest->second}) {
+                    nearest = candidate;
+                }
+            };
+            if (after != semantic_anchors.end()) {
+                consider_anchor(*after);
+            }
+            if (after != semantic_anchors.begin()) {
+                consider_anchor(*std::prev(after));
+            }
+            statement_id = nearest->second;
+        }
+        assignments[index] = std::pair{statement_id, MappingKind::coverage};
+    }
+
+    for (std::size_t index = 0; index < result.raw_instructions.size(); ++index) {
+        const Instruction& instruction = result.raw_instructions[index];
+        const auto& assignment = *assignments[index];
+        result.debug_instruction_mappings.push_back(Mapping{
+            instruction.address, static_cast<std::uint32_t>(instruction.length), assignment.first, assignment.second});
+    }
+}
+
 /// Normalizes native Sleigh LOAD/STORE selector operands into the shared provider contract.
 ///
 /// The runtime retains the native constant-space selector as provenance. The
@@ -3036,9 +3307,12 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         markup_print->docFunction(data);
         result.clang_markup = markup_output.str();
         detail::capture_structured_clang_provenance(result);
+        detail::capture_debug_instruction_mappings(result);
         markup_span.attribute("recode.decompiler.markup_bytes", static_cast<std::int64_t>(result.clang_markup.size()));
         markup_span.attribute("recode.decompiler.markup_node_count",
                               static_cast<std::int64_t>(result.clang_nodes.size()));
+        markup_span.attribute("recode.decompiler.debug_instruction_mapping_count",
+                              static_cast<std::int64_t>(result.debug_instruction_mappings.size()));
         detail::trace_stage_snapshot("clang_markup", result.clang_markup, function);
         markup_span.result("ok");
     } catch (...) {

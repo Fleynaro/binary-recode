@@ -1,5 +1,64 @@
 ﻿# Runtime RPC Change Review
 
+## Self-Review Addendum: Decompiled Debugger Variable Storage (2026-09-27 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: the new `HighPcodeValue` source identity/name/type fields, their backend projection, and the `highPcode/get` API contract.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: current uncommitted changes in [backend_service.cppm](backend_service.cppm) and [API.md](API.md), relative to the task worktree's `HEAD`.
+- [x] Assumptions: generated High P-Code provenance is the authority for value storage; global runtime reads remain guarded by the frontend's exact analyzed-image/module mapping.
+- [x] Source inspection: symbol identity and rename/type projection, existing global-ID generation, response JSON serialization, and API documentation inspected.
+- [x] Test inspection: [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm) checks RAM address, global ID, size, name, and source type.
+- [x] Validation status: final RPC library/backend build and full RPC integration suite passed after the last C++ correction.
+- [x] Areas not inspected/executed: live DAP-to-native-memory integration was not executed because no live RPC instance was available; non-Windows debugger behavior is outside this Windows DbgEng path.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] Each projected addressable High-Pcode value carries its native space, offset, size, source name, and generated identity together; this avoids inferring data symbols from register-name syntax.
+- [x] RAM variable names respect the current global rename overlay and the response exposes the best available source type.
+- [x] The API reference explicitly requires exact image validation before a preferred-image RAM address is used for runtime process memory.
+
+### Reviewed Areas with No Findings
+
+- [x] Global identity uses the existing `global_symbol_id` format.
+- [x] The extra `data_objects` query is reused by the existing generated-global projection rather than duplicated.
+- [x] The change adds optional response fields and preserves existing High-Pcode fields and request shape.
+
+### Validation Results
+
+- [x] `build.bat rpc --no-test`: final post-format build passed in 21.64 seconds.
+- [x] `build.bat rpc`: final full integration run passed in 263.38 seconds; an earlier full run passed in 264.41 seconds.
+- [x] `format.bat rpc`: passed twice during implementation.
+- [x] `tidy.bat rpc --check`: passed; the wrapper processed one file and skipped 20 module consumers that clang-tidy cannot parse with MSVC IFC modules.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No confirmed defect or blocking question remains in the reviewed RPC diff.
+- [x] Value locations are limited to storage emitted by the current decompiler provenance; complex variable location lists and arbitrary C expression evaluation remain outside this RPC contract.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.
+
 ## Review Metadata and Scope
 
 - [x] Review date: 2026-09-25.
@@ -551,19 +610,182 @@ No findings.
 
 - [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
 
+## Debugger RPC Integration Self-Review (2026-09-27 UTC)
 
-## Function Parameter Rename and Cache Invalidation Self-Review (2026-09-26)
+### Review Record
 
-### Review Metadata and Scope
+- [x] Scope confirmed: reviewed the debugger session registry, private live worker transport, worker entry point, backend RPC routing, RPC server event transport, build and helper publication, API/reference documentation, and the live launch/attach integration test.
+- [x] Reviewer: Codex implementation self-review.
+- [x] Reviewed diff: uncommitted debugger integration changes in the isolated backend worktree against 61644c9de16af3743d573ccdb99a71ec36659225.
+- [x] Assumptions: each live DbgEng context remains process-isolated; the helper is installed beside the backend executable; the parent backend owns HTTP and public RPC discovery; session IDs are opaque and independent.
+- [x] Source inspection: worker framing, correlation, event forwarding, registry initialization, concurrent session lookup/close, asynchronous continue completion, and project-close cleanup were inspected.
+- [x] Test inspection: the concurrent launch/attach test uses the shared HTTP JSON-RPC dispatcher and covers failed launch cleanup, concurrent launch visibility, two launches of one executable, attach, notifications, step/register inspection, breakpoint owner deduplication, session isolation, detach, and termination.
+- [x] Validation status: focused RPC/debugger integration passed after the final worker lifetime fix; build.bat all passed 56/56 CTest targets in 268.25 seconds.
+- [x] Areas not inspected: an actual TCP socket client invoking rpc-agent.bat; frontend real E2E or a headed VS Code GUI session.
 
-- [x] Scope confirmed: reviewed the current uncommitted parameter rename, generated source-map, scoped cache invalidation, and function metadata changes in [backend_service.cppm](backend_service.cppm), plus their RPC integration coverage in [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm).
-- [x] Reviewed diff: current staged and unstaged worktree diff relative to HEAD, scoped to the two files listed above.
-- [x] Reviewer/date: Codex, 2026-09-26 UTC.
-- [x] Assumptions: parameter ordinal in the generated function signature is the stable identity shared by its declaration and decompiler references; process-local rename overlays are authoritative until a full prototype replacement or project reset.
-- [x] Source inspection: function_metadata, refresh_model, invalidate_function_source_artifacts, generated_function_artifact, append_function_parameter_name_entries, source resolution specificity, prototype replacement, and renameSymbol mutation paths in [backend_service.cppm](backend_service.cppm).
-- [x] Test inspection: GeneratedFunctionParameterRenameUsesStableSourceMapIdentity, RepeatedImplicitParameterRenamePreservesCanonicalName, and FunctionGetRecoversUndefinedDecompilerParametersForEditing in [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm).
-- [x] Validation status: final focused RPC selection passed 6/6; live RPC and Grafana checks passed; format passed; tidy skipped the unsupported module consumers as described below.
-- [x] Files/areas not inspected: the full frontend checkout and unrelated RPC handlers were outside this diff review. The complete 38-test RPC suite was not rerun after fixture cleanup.
+### Findings By Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] **HIGH-001: Worker could be released from its own notification reader thread. Remediated.**
+- [x] Source: [debugger_sessions.cppm:891](debugger_sessions.cppm#L891), [debugger_sessions.cppm:901](debugger_sessions.cppm#L901), and [debugger_sessions.cppm:1704](debugger_sessions.cppm#L1704). Affected component: live worker shutdown and concurrent RPC/event lifetime.
+- [x] Technical evidence: before remediation, a notification callback could retain the last SessionRecord reference while close removed the registry record and cleared its worker. Destroying the worker on its reader thread could attempt to join that same thread.
+- [x] Expected behavior: close must safely detach or terminate the target and join the worker reader from the RPC caller thread, while in-flight requests retain a valid worker reference.
+- [x] Actual behavior before remediation: concurrent close and notification delivery could make worker destruction depend on the reader callback's last shared reference.
+- [x] Impact: a timing-dependent self-join/termination failure during close.
+- [x] Reproduction scenario: deliver a worker event while another RPC closes that session, with the callback holding the final SessionRecord reference.
+- [x] Root cause: worker ownership was read and reset without copying the shared worker handle across the close boundary.
+- [x] Recommended fix and status: copy the worker handle under the record mutex, erase the registry entry, clear the record field, and explicitly shut down/join using the close caller's local worker reference. Implemented at [debugger_sessions.cppm:893](debugger_sessions.cppm#L893) through [debugger_sessions.cppm:905](debugger_sessions.cppm#L905).
+- [x] Regression risks: concurrent operations can still be in flight while close begins; they retain a handle and fail or complete through the worker's normal shutdown path.
+- [x] Relevant validation: focused BackendServiceIntegrationTest.DebuggerSupportsConcurrentLaunchAttachAndBreakpoints passed after the lifecycle change. It verifies per-session close isolation; it does not deterministically force every reader/close interleaving.
+
+#### medium
+
+- [x] **MEDIUM-001: Session enumeration could observe a partially initialized worker record. Remediated.**
+- [x] Source: [debugger_sessions.cppm:681](debugger_sessions.cppm#L681), [debugger_sessions.cppm:684](debugger_sessions.cppm#L684), [debugger_sessions.cppm:745](debugger_sessions.cppm#L745), and [backend_service_integration_tests.cppm:2552](tests/backend_service_integration_tests.cppm#L2552). Affected component: registry session publication.
+- [x] Technical evidence: launch inserts a record before the child worker has completed launch and been assigned its worker-local session ID. Enumeration previously could inspect an empty live/trace record during that interval.
+- [x] Expected behavior: callers see a session only after its operation has initialized the fields required by the session kind.
+- [x] Actual behavior before remediation: concurrent debug/sessions could read a record while launch was still preparing it.
+- [x] Impact: transient invalid state or null-handle access under concurrent launch and enumeration.
+- [x] Reproduction scenario: launch in one RPC task while repeatedly listing sessions from another.
+- [x] Root cause: registry ownership became visible before session initialization completed.
+- [x] Recommended fix and status: publish readiness with a release store only after launch/attach/trace setup succeeds; enumeration uses an acquire load and skips unready records. Implemented in [debugger_sessions.cppm:684](debugger_sessions.cppm#L684) and [debugger_sessions.cppm:758](debugger_sessions.cppm#L758).
+- [x] Regression risks: an initializing session is briefly omitted from enumeration, which is preferable to exposing incomplete state.
+- [x] Relevant validation: the integration test launches asynchronously and repeatedly enumerates during initialization at [backend_service_integration_tests.cppm:2552](tests/backend_service_integration_tests.cppm#L2552).
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] Live sessions use one private worker per process, so a continuation or step in one DbgEng context cannot control another target.
+- [x] Workers expose no HTTP listener or discovery record; the parent backend remains the single RPC owner.
+- [x] Continue is nonblocking in the request dispatcher, while completion and core events are correlated to the owning session.
+- [x] Breakpoint owners remain separate while duplicate runtime addresses share one engine breakpoint.
+- [x] Failed launch cleanup, detach-by-default for attached targets, and terminate-by-default for launched targets are covered.
+
+### Reviewed Areas With No Findings
+
+- [x] JSON-RPC argument validation and bounded memory/event operations in debugger_sessions.cppm.
+- [x] Worker frame parsing, response correlation, and process shutdown in debugger_worker.cppm.
+- [x] HTTP and stdio server notification framing in server.cppm.
+- [x] Helper target construction and publication in CMakeLists.txt and build.bat.
+
+### Validation Results
+
+- [x] Focused debugger RPC integration passed after the final session-readiness and worker-close fixes.
+- [x] RPC formatter and clang-tidy wrapper checks passed; clang-tidy skipped MSVC module consumers because the installed compiler module files are unsupported.
+- [x] Final build.bat all passed 56/56 CTest targets; CTest time was 268.25 seconds and the measured wrapper span was 4 minutes 59.45 seconds.
+- [x] HTTP test coverage reaches the shared Server JSON-RPC HTTP dispatcher, not a live TCP listener.
+
+### Unresolved Questions
+
+- [x] No blocking RPC contract question remains.
+
+### Residual Risks
+
+- [x] A deterministic stress test forcing notification-reader destruction and close at the same instant would strengthen HIGH-001 coverage.
+- [x] Actual socket-level HTTP/rpc-agent transport and frontend real E2E were intentionally not run.
+
+- [x] No blocking RPC contract question remains.
+- [x] A deterministic stress test forcing notification-reader destruction and close at the same instant would strengthen HIGH-001 coverage.
+- [x] Actual socket-level HTTP/rpc-agent transport and frontend real E2E were intentionally not run.
+
+### Final Follow-Up Decision
+
+- [x] HIGH-001 and MEDIUM-001 are fixed; no critical, high, or medium code fix remains open.
+- [x] Final build.bat all passed 56/56 CTest targets; no critical, high, or medium remediation remains open.
+
+## Supplemental Review: Native Process Discovery for Attach (2026-09-27 UTC)
+
+### Review Record
+
+- [x] Scope confirmed: the host-process enumeration added to the debugger RPC registry, its use by the native attach picker, and the HTTP-mode integration assertion.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: process-discovery additions in the current uncommitted debugger integration against `61644c9de16af3743d573ccdb99a71ec36659225`.
+- [x] Assumptions: the attach picker lists processes on the local Windows host; a process can exit or deny image-path access between discovery and attach; `unknown` means the registry has not sampled a debug state for that process.
+- [x] Source inspection: [`debugger_sessions.cppm`](debugger_sessions.cppm#L88), [`debugConfiguration.ts`](../../../re-vscode/extension/src/debugConfiguration.ts#L48), and the process-list contract in [`API.md`](API.md).
+- [x] Test inspection: [`backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm#L2509) verifies the HTTP-mode dispatcher returns the current backend PID with a non-empty image and honest `unknown` state.
+- [x] Validation status: focused RPC debugger integration passed 1/1 and the final full `build.bat all` passed 56/56 CTest targets in 274.56 seconds.
+- [x] Areas not inspected: a headed VS Code picker interaction, OS process visibility under restricted accounts, and non-Windows process discovery execution.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] **HIGH-002: Native attach picker could not enumerate local processes. Remediated.**
+- [x] Source: [`debugger_sessions.cppm`](debugger_sessions.cppm#L88), [`debugger_sessions.cppm`](debugger_sessions.cppm#L850), [`debugConfiguration.ts`](../../../re-vscode/extension/src/debugConfiguration.ts#L48), and [`backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm#L2509). Affected component: `debug/processes` and native DAP attach selection.
+- [x] Technical evidence: before remediation, the registry delegated process discovery to a fresh DbgEng session. That API enumerates processes represented by the connected debugging engine; the session had no target, so the RPC picker received an empty list.
+- [x] Expected behavior: an attach request without a PID presents visible host processes with stable PIDs and useful executable identity, then reports unknown state until a session observes the target.
+- [x] Actual behavior before remediation: `debug/processes` returned no local targets while the backend was unattached, and `pickProcess` ended the native attach flow without allowing a selection.
+- [x] Impact: users could not use the standard native VS Code attach picker, despite attach-by-PID being supported by the RPC engine.
+- [x] Reproduction scenario: start the backend with no live debug session, invoke `debug/processes` or choose Attach without `processId`, and observe an empty picker.
+- [x] Root cause: target enumeration within a debugger engine was used as operating-system process discovery.
+- [x] Recommended fix and status: use a Toolhelp process snapshot, optionally query each executable image path with limited rights, convert paths to UTF-8, bound and sort the result, and show unknown state honestly. Implemented in [`debugger_sessions.cppm`](debugger_sessions.cppm#L88); the picker and API docs now describe image paths and unknown state.
+- [x] Regression risks: process exit between list and attach remains a normal attach error; access-denied image queries fall back to the executable name; command lines are not queried.
+- [x] Relevant validation: the focused `BackendServiceIntegrationTest.DebuggerSupportsConcurrentLaunchAttachAndBreakpoints` passed and asserts that the self PID is present; the final full suite passed 56/56 tests.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] Process snapshot handles use scoped ownership and are closed on success and error paths.
+- [x] Image-path conversion validates UTF-16 and emits UTF-8 for the JSON API.
+- [x] Process discovery does not claim a running/stopped state before DbgEng has observed a target.
+
+### Reviewed Areas With No Findings
+
+- [x] Windows snapshot enumeration, response bounds, deterministic ordering, and image-path fallback.
+- [x] Native Quick Pick displays image path, PID, and availability while filtering by process name or PID.
+- [x] HTTP-mode RPC integration checks local process discovery through the shared dispatcher.
+
+### Validation Results
+
+- [x] `cmd /c build.bat rpc_debugger`: passed; the focused live launch/attach integration test passed 1/1 (3.569 seconds test process total).
+- [x] `cmd /c tidy.bat rpc --check`: passed; one file processed and 20 MSVC module consumers skipped.
+- [x] `cmd /c build.bat all`: passed 56/56; CTest reported 274.56 seconds, with an approximately five-minute wrapper span. The captured log is [`build_all_final.log`](../../build-debugger/Testing/Temporary/build_all_final.log).
+- [x] Frontend extension typecheck, build, 20 unit tests, ESLint, and targeted Prettier check passed after the process-picker adjustment.
+
+### Unresolved Questions
+
+- [x] No API or UI choice blocks local Windows attach selection.
+
+### Residual Risks
+
+- [x] This integration checks RPC dispatch and process discovery but does not drive the VS Code Quick Pick in a headed GUI.
+- [x] OS process visibility and full executable path depend on Windows account permissions; failed image queries fall back to the enumerated executable name.
+
+### Final Follow-Up Decision
+
+- [x] HIGH-002 is remediated and validated by the focused discovery assertion and final 56/56 CTest pass; no critical, high, or medium finding remains open in this review scope.
+
+## Supplemental Review: Live HTTP and rpc-agent Debugger Smoke (2026-09-27 UTC)
+
+### Review Record
+
+- [x] Scope confirmed: started the built native backend as a separate process and exercised the authenticated loopback HTTP listener through the supported `rpc-agent.bat` client.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: the current debugger RPC worktree changes, including local process discovery, isolated worker launch/attach, session close, and transport shutdown.
+- [x] Assumptions: the smoke owns an isolated discovery directory and uses local fixture processes; it is a backend/agent smoke, not a VS Code Extension Host or frontend E2E test.
+- [x] Source inspection: [`http_server.cppm`](http_server.cppm), [`debugger_sessions.cppm`](debugger_sessions.cppm), [`debugger_worker.cppm`](debugger_worker.cppm), [`rpc-agent.ps1`](rpc-agent.ps1), and [`API.md`](API.md).
+- [x] Test inspection: [`debugger_http_agent_smoke.ps1`](../../build-debugger/Testing/Temporary/debugger_http_agent_smoke.ps1) invokes process discovery, launch/close, attach/detach, session enumeration, and server shutdown against a separate backend process.
+- [x] Validation status: the live smoke passed in 4.43 seconds; the backend exited with code zero and emitted no stderr diagnostics.
+- [x] Areas not inspected: the headed VS Code Debug view and Quick Pick, real frontend E2E (excluded by user instruction), and remote/non-Windows HTTP hosting.
 
 ### Findings By Severity
 
@@ -585,41 +807,155 @@ No findings.
 
 ### Verified Strengths
 
-- [x] Parameter declaration tokens and body references use the same function.parameter.ordinal identity, and source resolution prefers the narrowest matching range.
-- [x] Repeated rename overlays retain the original generated parameter spelling while exposing the latest effective name.
-- [x] Parameter and local overlay mutations evict only the owning function's generated source artifact and preserve unrelated artifacts.
-- [x] function/get, decompiler/get, source/map, and source/resolveSymbol now expose the same active parameter name.
-- [x] Full prototype replacement clears stale parameter overlays; mutation tests restore the shared fixture state.
+- [x] `rpc-agent.bat discover` selected the live backend by its isolated worktree instance ID without exposing its bearer credential.
+- [x] Process discovery returned the backend PID and image path with `unknown` state before a debugger observed it.
+- [x] Live launch and attach both created independent RPC sessions; launch close terminated its target, while attach detach left the attached target running.
+- [x] The final `debug/sessions` query returned no remaining session, and closing backend stdin with a BOM-free empty stream produced exit code zero.
 
 ### Reviewed Areas With No Findings
 
-- [x] Stable parameter ID construction and exact declaration-token ranges in backend_service.cppm.
-- [x] Scoped artifact invalidation, cache key, and changedFiles calculation for parameter/local renames.
-- [x] Metadata overlay application and complete prototype replacement cleanup.
-- [x] Regression assertions for param_1 -> lol -> obj, source-map identity, metadata consistency, and fixture restoration.
+- [x] Authenticated loopback TCP discovery and `rpc-agent.bat` request routing.
+- [x] Process list, live launch, attach, default launch termination, explicit attach detach, and session cleanup.
+- [x] Backend shutdown and discovery-manifest cleanup.
 
 ### Validation Results
 
-- [x] Final filtered .\build.bat rpc selection: 6/6 tests passed in 85.96 seconds.
-- [x] Live ready frontend RPC sequence: the same parameter ended at obj in decompiler, metadata, prototype, and source-map results.
-- [x] Grafana Tempo/Loki: pre-fix rename traces processed 56 functions; the two final traces processed only function-5368715776 and the correlated Loki completion records had matching operation IDs.
-- [x] .\format.bat rpc: passed and formatted 15 files.
-- [x] .\tidy.bat rpc --check: exited 0, but processed 0 files and skipped 15 MSVC .ifc module consumers.
-- [x] git diff HEAD --check: passed.
+- [x] `powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File build-debugger\Testing\Temporary\debugger_http_agent_smoke.ps1`: passed in 4.43 seconds.
+- [x] The retained console output is in [`debugger_http_agent_smoke.log`](../../build-debugger/Testing/Temporary/debugger_http_agent_smoke.log); backend stdout and stderr are retained beside it.
+- [x] The final `build.bat all` run passed 56/56 CTest targets, including the HTTP-mode dispatcher integration coverage.
 
 ### Unresolved Questions
 
-- [x] No implementation decision blocks the fix. The full 38-test suite remains unrerun after fixture cleanup.
+- [x] No runtime RPC method or lifecycle question remains for the exercised local backend path.
 
 ### Residual Risks
 
-- [x] The complete RPC suite was not rerun after the shared fixture restoration change; focused coverage includes all six affected tests and the final live path.
-- [x] clang-tidy cannot analyze the MSVC C++ module consumers in this environment.
-
-### Remediation Tracking
-
-- [x] No findings require remediation.
+- [x] A native VS Code GUI launch/attach interaction was not manually driven; the VS Code adapter is covered by headless tests and API/type checks.
+- [x] The smoke uses the checked-in Windows fixture and does not verify every process permission or executable-path fallback scenario.
 
 ### Final Follow-Up Decision
 
-- [x] No critical, high, or medium findings were identified. No finding IDs are proposed for remediation.
+- [x] No critical, high, or medium finding from this live RPC smoke requires remediation.
+
+## Review Addendum: PE Image Mapping And Listing Breakpoints (2026-09-27 UTC)
+
+### Review Metadata And Scope
+
+- [x] Scope confirmed: exact analyzed-image identification, preferred-image-VA to runtime-VA conversion, persisted listing breakpoint synchronization, runtime-module range checks, and matching live RPC behavior.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC.
+- [x] Reviewed diff: current uncommitted backend worktree changes in `backend_service.cppm`, `API.md`, and the related RPC integration test.
+- [x] Assumptions: the workspace binary path and preferred image base identify the PE shown by the listing; the selected session PID identifies the target process; module size bounds valid RVAs.
+- [x] Source inspection: exact path matching, PID-verified basename fallback, module base/size arithmetic, asynchronous continuation events, and event serialization were inspected.
+- [x] Test inspection: the focused integration asserts that a persisted listing breakpoint is installed at its mapped runtime VA, hits there, and step-over advances the instruction pointer.
+- [x] Validation status: focused native RPC integration, live `rpc-agent.bat` HTTP calls, and backend formatting passed; clang-tidy module coverage remains limited by the MSVC `.ifc` consumer limitation recorded in the task report.
+- [x] Areas not inspected: remote DbgEng targets, every Windows process-access policy, and headed VS Code visual behavior.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] Listing addresses map as `runtimeBase + (preferredImageVA - preferredImageBase)` only after executable identity and module-range checks.
+- [x] A basename-only module is accepted only when the session PID resolves to the exact analyzed process image and the module basename/name match.
+- [x] Mapping failure leaves the address unmapped instead of installing a guessed breakpoint in a same-named executable.
+- [x] The live HTTP smoke observed `0x140001000` installed and hit at `0x7ff761331000`; the stopped IP matched, and step-over advanced to `0x7ff761331006`.
+
+### Reviewed Areas With No Findings
+
+- [x] Runtime mapping and listing marker synchronization in [`backend_service.cppm`](backend_service.cppm#L2311).
+- [x] Address conversion and module identity contract in [`API.md`](API.md#L145).
+- [x] RPC continuation and breakpoint event queue contract in [`debugger_sessions.cppm`](debugger_sessions.cppm#L1250).
+- [x] Focused regression in [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm#L2540).
+
+### Validation Results
+
+- [x] `build.bat rpc_debugger`: passed after correcting the test's address-space construction; the focused live test passed 1/1 (18.639 seconds in the test body).
+- [x] `rpc-agent.bat` against the explicitly selected worktree instance: live launch, module query, native breakpoint query, continue/event polling, step-over, close, and marker cleanup all passed.
+- [x] Final worktree RPC state: project ready, no live sessions, and no persisted listing markers.
+- [x] `format.bat rpc` and `git diff --check`: passed.
+- [x] No frontend real E2E test was run.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No address-mapping decision blocks this change.
+- [x] If Windows denies full process-image queries and DbgEng supplies only an unqualified basename, the backend intentionally retains the listing marker without installing a native breakpoint.
+- [x] Native GUI visual behavior was not observed because no native app surface was exposed; DAP stop-event state synchronization has focused extension tests.
+- [x] Previously recorded review items outside this mapping diff retain their statuses in the earlier sections above.
+
+### Remediation Tracking And Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs require remediation.
+- [x] Previously recorded process-discovery and RPC lifecycle findings remain as documented; this addendum does not reclassify them.
+
+## Self-Review Addendum: Debug Source Map Projection (2026-09-27 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed current uncommitted changes in [`backend_service.cppm`](backend_service.cppm), [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm), and [`API.md`](API.md).
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC; diff against current `HEAD` on `re/debugger`.
+- [x] Source inspection: checked source-anchor range construction, semantic and coverage map separation, and `source/resolveAddress` fallback order.
+- [x] Test inspection: checked generated source map assertions and coverage-address resolution behavior.
+- [x] Assumption: debugger-only coverage is not a source-breakpoint candidate; semantic/data-flow mappings retain their existing API role.
+- [x] Areas not inspected: unrelated RPC endpoints and prior debugger lifecycle findings documented above.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No new findings in this task diff.
+
+#### high
+
+- [x] No new findings in this task diff.
+
+#### medium
+
+- [x] No new findings in this task diff.
+
+#### low
+
+- [x] No new findings in this task diff.
+
+### Finding Remediation Status
+
+- [x] No new findings require remediation; historical RPC findings retain their existing status.
+
+### Verified Strengths
+
+- [x] Coverage-only addresses are exposed in `instructionCoverageMappings`, separate from source-breakpoint mappings.
+- [x] The resolver prefers semantic mappings and falls back to debugger coverage for addresses without a semantic mapping.
+- [x] If markup has no statement node, the function declaration range is registered for the function-node source anchor.
+
+### Reviewed Areas With No Findings
+
+- [x] Source-range assembly, coverage serialization, address resolution, API text, and integration assertions.
+
+### Validation
+
+- [x] Final `build.bat rpc`: backend compiled and the RPC CTest target passed 1/1 in 263.56 seconds.
+- [x] `build.bat decompiler`: all seven registered CTest targets passed.
+- [x] `tidy.bat rpc --check` exited 0; one file was processed and 20 MSVC `.ifc` module consumers were skipped.
+- [x] `git diff --check` passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No new source-map question remains. Previously recorded process-discovery and RPC lifecycle risks remain unchanged and outside this mapping task.
+
+### Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs are proposed for remediation.

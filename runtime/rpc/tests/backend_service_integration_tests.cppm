@@ -1,18 +1,25 @@
 module;
 
 #include <gtest/gtest.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 export module recode.runtime.rpc.backend_service.integration_tests;
 
 import recode.runtime.rpc.backend_service;
+import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
+import recode.core.debugger;
 import recode.core.pcode_opcode;
 import std;
 
 namespace recode::runtime::rpc::tests {
 namespace {
+
+namespace debugger_model = recode::core::debugger;
 
 /// Builds a JSON array containing owned strings for RPC request parameters.
 [[nodiscard]] JsonValue::Array strings(std::initializer_list<std::string_view> values) {
@@ -118,6 +125,228 @@ void make_tree_writable(const std::filesystem::path& root) {
 /// Quotes a filesystem path for the Windows command interpreter used by the process test.
 [[nodiscard]] std::string shell_path(const std::filesystem::path& path) {
     return "\"" + path.string() + "\"";
+}
+
+/// Verifies stable debugger enum names and lossless uint64 replay cursor serialization inputs.
+TEST(DebuggerRpcWireContractTests, UsesStableNamesAndFullWidthTimelinePositions) {
+    EXPECT_EQ(debugger_detail::session_state_name(debugger_model::SessionState::stopped), "stopped");
+    EXPECT_EQ(debugger_detail::process_state_name(debugger_model::ProcessState::detached), "detached");
+    EXPECT_EQ(debugger_detail::thread_state_name(debugger_model::ThreadState::blocked), "blocked");
+    EXPECT_EQ(debugger_detail::stop_reason_name(debugger_model::StopReasonKind::step_complete), "stepComplete");
+    EXPECT_EQ(debugger_detail::event_kind_name(debugger_model::EventKind::module_loaded), "moduleLoaded");
+    EXPECT_EQ(debugger_detail::byte_order_name(debugger_model::ByteOrder::little), "little");
+    EXPECT_EQ(debugger_detail::watchpoint_access_name(debugger_model::WatchpointAccess::read_write), "readWrite");
+
+    const auto params = object({{"sequence", "18446744073709551615"}, {"steps", "9007199254740993"}});
+    EXPECT_EQ(debugger_detail::optional_unsigned_decimal(params, "sequence", 0U),
+              (std::numeric_limits<std::uint64_t>::max)());
+    EXPECT_EQ(debugger_detail::optional_unsigned_decimal(params, "steps", 0U), 9'007'199'254'740'993ULL);
+    expect_rpc_error(
+        [&] {
+            return debugger_detail::optional_unsigned_decimal(object({{"sequence", "18446744073709551616"}}),
+                                                              "sequence", 0U);
+        },
+        -32602, "decimal uint64");
+}
+
+/// Verifies address and byte conversions preserve exact hexadecimal content and reject malformed buffers.
+TEST(DebuggerRpcWireContractTests, PreservesAddressesAndRegisterBytes) {
+    const auto address = debugger_detail::parse_address("ram:0x140001234");
+    EXPECT_EQ(address.space.name(), "ram");
+    EXPECT_EQ(address.offset, 0x140001234ULL);
+    const auto bytes = debugger_detail::parse_bytes("0x00fF7a");
+    EXPECT_EQ(debugger_detail::bytes_hex(std::span<const recode::core::Byte>{bytes}), "0x00ff7a");
+    expect_rpc_error([&] { return debugger_detail::parse_address("0xnot-an-address"); }, -32602, "hexadecimal");
+    expect_rpc_error([&] { return debugger_detail::parse_bytes("0xabc"); }, -32602, "even number");
+}
+
+/// Owns live sessions created by an integration test and terminates any session left open on early exit.
+class DebugSessionCleanup final {
+public:
+    /// Retains the shared backend service until the tracked sessions have been closed.
+    explicit DebugSessionCleanup(BackendService& service) : service_{service} {}
+
+    /// Clears the event publisher and terminates each tracked live process during test cleanup.
+    ~DebugSessionCleanup() {
+        service_.set_debug_event_publisher({});
+        for (const auto& session_id : session_ids_) {
+            try {
+                static_cast<void>(service_.handle("debug/session/close",
+                                                  object({{"sessionId", session_id}, {"action", "terminate"}})));
+            } catch (...) {
+            }
+        }
+    }
+
+    /// Adds one session ID to the cleanup list after a successful launch or attach response.
+    void track(std::string session_id) {
+        session_ids_.push_back(std::move(session_id));
+    }
+
+private:
+    BackendService& service_;
+    std::vector<std::string> session_ids_;
+};
+
+/// Removes one persisted listing marker when a live mapping integration test exits early.
+class ListingBreakpointCleanup final {
+public:
+    /// Retains the service and static breakpoint identity that must be disabled during cleanup.
+    ListingBreakpointCleanup(BackendService& service, std::string entry_id, std::string address)
+        : service_{service}, entry_id_{std::move(entry_id)}, address_{std::move(address)} {}
+
+    /// Disables the retained listing marker without masking the test's original failure.
+    ~ListingBreakpointCleanup() {
+        try {
+            static_cast<void>(service_.handle(
+                "listing/breakpoint/set", object({{"entryId", entry_id_}, {"address", address_}, {"enabled", false}})));
+        } catch (...) {
+        }
+    }
+
+private:
+    BackendService& service_;
+    std::string entry_id_;
+    std::string address_;
+};
+
+#ifdef _WIN32
+/// Starts and owns an independent long-running process so the RPC attach path can be tested safely.
+class AttachTarget final {
+public:
+    /// Creates the requested target without inheriting handles from the test runner.
+    explicit AttachTarget(const std::filesystem::path& executable) {
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        const auto executable_text = executable.wstring();
+        std::wstring command_line{L"\""};
+        command_line.append(executable_text);
+        command_line.push_back(L'\"');
+        std::vector<wchar_t> mutable_command{command_line.begin(), command_line.end()};
+        mutable_command.push_back(L'\0');
+        if (!CreateProcessW(executable.c_str(), mutable_command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                            nullptr, executable.parent_path().c_str(), &startup, &process_))
+            throw std::runtime_error("Unable to start attach fixture; Win32 error " + std::to_string(GetLastError()));
+    }
+
+    /// Terminates the fixture if needed and closes the process/thread handles.
+    ~AttachTarget() {
+        if (process_.hProcess != nullptr) {
+            if (WaitForSingleObject(process_.hProcess, 0U) == WAIT_TIMEOUT) {
+                static_cast<void>(TerminateProcess(process_.hProcess, 0U));
+                static_cast<void>(WaitForSingleObject(process_.hProcess, 5'000U));
+            }
+            CloseHandle(process_.hProcess);
+        }
+        if (process_.hThread != nullptr)
+            CloseHandle(process_.hThread);
+    }
+
+    /// Returns the process ID in the opaque decimal representation accepted by the debugger RPC API.
+    [[nodiscard]] std::string process_id() const {
+        return std::to_string(process_.dwProcessId);
+    }
+
+    /// Reports whether the independent attach fixture remains alive after a debugger detach.
+    [[nodiscard]] bool is_running() const noexcept {
+        return process_.hProcess != nullptr && WaitForSingleObject(process_.hProcess, 0U) == WAIT_TIMEOUT;
+    }
+
+private:
+    PROCESS_INFORMATION process_{};
+};
+
+/// Waits briefly for at least the requested number of asynchronous debugger events.
+[[nodiscard]] bool wait_for_debug_notifications(const std::atomic_size_t& count, std::size_t expected,
+                                                std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (count.load(std::memory_order_acquire) < expected && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    return count.load(std::memory_order_acquire) >= expected;
+}
+#endif
+
+/// Sends debugger integration calls through the JSON-RPC processor using its HTTP transport path.
+class HttpRpcTestClient final {
+public:
+    /// Binds one test client to the shared stdio/HTTP request dispatcher.
+    explicit HttpRpcTestClient(Server& server) : server_{server} {}
+
+    /// Dispatches one metadata-bearing JSON-RPC request with the production HTTP transport label.
+    [[nodiscard]] JsonValue handle(std::string_view method, const JsonValue& params) {
+        auto request_params = params;
+        const auto current_id = request_id_.fetch_add(1U, std::memory_order_relaxed) + 1U;
+        request_params.object().insert_or_assign(
+            "__recode", object({{"operation_id", "op_debugger_http_" + std::to_string(current_id)},
+                                {"traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}}));
+        const auto response = server_.process(object({{"jsonrpc", "2.0"},
+                                                      {"id", static_cast<std::int64_t>(current_id)},
+                                                      {"method", std::string{method}},
+                                                      {"params", std::move(request_params)}}),
+                                              "http");
+        if (!response)
+            throw RpcError{-32001, "HTTP-style debugger request returned no response"};
+        if (const auto* error = response->find("error")) {
+            const auto* code = error->find("code");
+            const auto* message = error->find("message");
+            const auto* data = error->find("data");
+            if (code == nullptr || message == nullptr)
+                throw RpcError{-32001, "HTTP-style debugger request returned a malformed JSON-RPC error"};
+            throw RpcError{code->integer(), message->string(),
+                           data == nullptr ? std::nullopt : std::optional<JsonValue>{*data}};
+        }
+        return response->at("result");
+    }
+
+private:
+    Server& server_;
+    /// Gives concurrent test requests unique JSON-RPC IDs without coupling their dispatch order.
+    std::atomic_uint64_t request_id_{};
+};
+
+/// Continues one session until the requested native breakpoint fires and its asynchronous operation completes.
+/// The backend uses HTTP-mode RPC dispatch and consumes queued events rather than reading DbgEng state directly.
+/// @param backend HTTP-style test client bound to the production RPC dispatcher.
+/// @param session_id Owning debug session whose continuation and events are observed.
+/// @param runtime_address Exact absolute address expected in the native breakpoint-hit event.
+/// @param timeout Maximum total duration for all loader stops and continuation events.
+/// @return True when the requested breakpoint hit is observed before the timeout; false otherwise.
+/// @throws std::runtime_error If continuation fails or does not enter the running state.
+[[nodiscard]] bool continue_until_breakpoint_hit(HttpRpcTestClient& backend, std::string_view session_id,
+                                                 std::string_view runtime_address, std::chrono::seconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto continued =
+            backend.handle("debug/session/continue", object({{"sessionId", std::string{session_id}}}));
+        if (!continued.at("running").boolean())
+            throw std::runtime_error("debug/session/continue did not start the selected session");
+
+        bool continuation_completed = false;
+        bool requested_breakpoint_hit = false;
+        while (!continuation_completed && std::chrono::steady_clock::now() < deadline) {
+            const auto events =
+                backend.handle("debug/session/events", object({{"sessionId", std::string{session_id}}}));
+            for (const auto& event : events.array()) {
+                if (event.at("kind").string() == "breakpointHit" && event.at("address").string() == runtime_address)
+                    requested_breakpoint_hit = true;
+                if (event.at("kind").string() != "operationCompleted")
+                    continue;
+                const auto& result = event.at("result");
+                if (result.at("operation").string() != "continue")
+                    continue;
+                if (!result.at("success").boolean())
+                    throw std::runtime_error("debug/session/continue failed before the listing breakpoint hit");
+                continuation_completed = true;
+            }
+            if (!continuation_completed)
+                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        if (requested_breakpoint_hit && continuation_completed)
+            return true;
+        if (!continuation_completed)
+            return false;
+    }
+    return false;
 }
 
 /// Provides one real PE-backed BackendService to every RPC integration test.
@@ -570,6 +799,24 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
                      "Unknown function");
 }
 
+/// Verifies that decompiler symbols retain their storage address and current source name for debugger evaluation.
+TEST_F(BackendServiceIntegrationTest, HighPcodeValuesExposeDebuggerSymbolStorage) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140001000");
+    const auto response = service().handle("highPcode/get", object({{"functionId", function_id}}));
+    const auto& values = response.at("values").array();
+    const auto global = std::ranges::find_if(values, [](const auto& value) {
+        return value.find("symbolId") != nullptr && value.at("space").string() == "ram" &&
+               value.at("offset").string() == "0x14000302C";
+    });
+
+    ASSERT_NE(global, values.end()) << "the decompiler did not retain the referenced global's RAM storage";
+    EXPECT_EQ(global->at("symbolId").string(), "global.ram.0x14000302C");
+    EXPECT_EQ(global->at("size").integer(), 4);
+    EXPECT_FALSE(global->at("symbolName").string().empty());
+    EXPECT_FALSE(global->at("displayType").string().empty());
+}
+
 /// Verifies bounded listing pages, random address resolution, control-flow edges, and malformed ranges.
 TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
@@ -703,13 +950,19 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
                      -32602, "Unknown bookmark");
 
     EXPECT_TRUE(service().handle("listing/breakpoints", object({})).array().empty());
-    const auto breakpoint = service().handle("listing/breakpoint/set",
-                                             object({{"entryId", entry_id}, {"address", address}, {"enabled", true}}));
+    const auto breakpoint = service().handle("listing/breakpoint/set", object({{"entryId", entry_id},
+                                                                               {"address", address},
+                                                                               {"enabled", true},
+                                                                               {"name", "Global counter update"},
+                                                                               {"oneShot", true}}));
     ASSERT_FALSE(breakpoint.at("id").string().empty());
+    EXPECT_EQ(breakpoint.at("name").string(), "Global counter update");
+    EXPECT_TRUE(breakpoint.at("oneShot").boolean());
     EXPECT_EQ(service().handle("listing/breakpoints", object({})).array().size(), 1U);
     const auto breakpoint_search = service().handle(
-        "search/global", object({{"query", breakpoint.at("id")}, {"filter", "breakpoints"}, {"requestId", "marker"}}));
+        "search/global", object({{"query", "Global counter"}, {"filter", "breakpoints"}, {"requestId", "marker"}}));
     ASSERT_EQ(breakpoint_search.at("results").array().size(), 1U);
+    EXPECT_EQ(breakpoint_search.at("results").array().front().at("name").string(), "Global counter update");
     EXPECT_GT(breakpoint_search.at("results").array().front().at("lastModified").integer(), 0);
     EXPECT_EQ(service()
                   .handle("search/delete", object({{"id", breakpoint.at("id")}, {"kind", "breakpoints"}}))
@@ -787,6 +1040,27 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
     EXPECT_FALSE(function_map.at("instructionMappings").array().empty());
     EXPECT_FALSE(function_map.at("entries").array().empty());
+    ASSERT_NE(function_map.find("instructionCoverageMappings"), nullptr);
+    ASSERT_TRUE(function_map.at("instructionCoverageMappings").is_array());
+    if (!function_map.at("instructionCoverageMappings").array().empty()) {
+        const auto& coverage_mapping = function_map.at("instructionCoverageMappings").array().front();
+        const auto resolved_coverage =
+            service().handle("source/resolveAddress", object({{"address", coverage_mapping.at("address")}}));
+        ASSERT_FALSE(resolved_coverage.is_null());
+        EXPECT_EQ(resolved_coverage.at("documentPath").string(), function_file->at("absolutePath").string());
+        EXPECT_EQ(resolved_coverage.at("line").integer(), coverage_mapping.at("range").at("startLine").integer());
+    }
+    const auto workspace = service().handle("workspace/load", object({}));
+    EXPECT_FALSE(workspace.at("image").at("preferredImageBase").string().empty());
+    const auto& first_instruction_mapping = function_map.at("instructionMappings").array().front();
+    ASSERT_FALSE(first_instruction_mapping.at("addresses").array().empty());
+    const auto resolved_instruction = service().handle(
+        "source/resolveAddress", object({{"address", first_instruction_mapping.at("addresses").array().front()}}));
+    ASSERT_FALSE(resolved_instruction.is_null());
+    EXPECT_EQ(resolved_instruction.at("documentPath").string(), function_file->at("absolutePath").string());
+    EXPECT_EQ(resolved_instruction.at("line").integer(),
+              first_instruction_mapping.at("range").at("startLine").integer());
+    EXPECT_EQ(resolved_instruction.at("range").stringify(), first_instruction_mapping.at("range").stringify());
     const auto& function_entry = function_map.at("entries").array().front();
     const auto resolved_function = service().handle(
         "source/resolveSymbol", object({{"documentPath", function_file->at("absolutePath")},
@@ -2457,6 +2731,336 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
     std::filesystem::remove(diagnostics_path, error);
     std::filesystem::remove_all(process_root, error);
     ASSERT_FALSE(error) << "Unable to clean production process fixture: " << error.message();
+}
+
+/// Verifies process discovery, isolated launch/attach sessions, typed inspection, and asynchronous notifications.
+/// It also proves a persisted PE listing breakpoint hits at its mapped runtime VA and that step-over advances the IP.
+/// Listing-owned one-shot changes remain authoritative when the same native breakpoint has DAP owners.
+/// The HTTP-mode JSON-RPC dispatcher is used throughout so address routing and execution are exercised together.
+TEST_F(BackendServiceIntegrationTest, DebuggerSupportsConcurrentLaunchAttachAndBreakpoints) {
+#ifndef _WIN32
+    GTEST_SKIP() << "The live debugger RPC integration uses the Windows DbgEng adapter";
+#else
+    auto& backend_service = service();
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto capabilities = backend_service.handle("debug/capabilities", object({}));
+    if (!capabilities.at("liveAvailable").boolean())
+        GTEST_SKIP() << capabilities.at("liveDiagnostic").string();
+
+    std::istringstream http_input;
+    std::ostringstream http_output;
+    std::ostringstream http_diagnostics;
+    Transport http_transport{http_input, http_output, http_diagnostics};
+    Server http_server{http_transport, [&](std::string_view method, const JsonValue& params) {
+                           return backend_service.handle(method, params);
+                       }};
+    HttpRpcTestClient backend{http_server};
+    const auto workspace = backend.handle("workspace/load", object({}));
+    const auto listing_page = backend.handle("listing/range", object({{"imageId", workspace.at("image").at("imageId")},
+                                                                      {"startPosition", std::int64_t{0}},
+                                                                      {"count", std::int64_t{8}}}));
+    const auto& listing_instruction = first_instruction(listing_page);
+    const auto listing_entry_id = listing_instruction.at("id").string();
+    const auto listing_address = listing_instruction.at("address").string();
+    for (const auto& existing : backend.handle("listing/breakpoints", object({})).array())
+        static_cast<void>(backend.handle(
+            "listing/breakpoint/set",
+            object({{"entryId", existing.at("entryId")}, {"address", existing.at("address")}, {"enabled", false}})));
+    static_cast<void>(
+        backend.handle("listing/breakpoint/set",
+                       object({{"entryId", listing_entry_id}, {"address", listing_address}, {"enabled", true}})));
+    ListingBreakpointCleanup listing_cleanup{backend_service, listing_entry_id, listing_address};
+    const auto local_processes = backend.handle("debug/processes", object({}));
+    const auto own_process_id = std::to_string(GetCurrentProcessId());
+    const auto own_process = std::ranges::find_if(
+        local_processes.array(), [&](const JsonValue& process) { return process.at("id").string() == own_process_id; });
+    ASSERT_NE(own_process, local_processes.array().end()) << "The native attach picker omitted its own process";
+    EXPECT_FALSE(own_process->at("image").string().empty());
+    EXPECT_EQ(own_process->at("state").string(), "unknown");
+
+    const auto fixture = std::filesystem::path(RECODE_RUNTIME_RPC_DEBUGGER_FIXTURE_PATH);
+    ASSERT_TRUE(std::filesystem::is_regular_file(fixture)) << fixture;
+    AttachTarget attach_target{std::filesystem::path(RECODE_RUNTIME_RPC_ATTACH_FIXTURE_PATH)};
+    std::atomic_size_t notifications{};
+    std::mutex notification_mutex;
+    std::set<std::string> notification_session_ids;
+    DebugSessionCleanup cleanup{backend_service};
+    backend_service.set_debug_event_publisher([&](JsonValue notification) {
+        notifications.fetch_add(1U, std::memory_order_release);
+        if (const auto* session_id = notification.find("sessionId"); session_id != nullptr && session_id->is_string()) {
+            const std::scoped_lock lock(notification_mutex);
+            notification_session_ids.insert(session_id->string());
+        }
+    });
+    std::string stage{"checking empty debugger registry"};
+    /// Emits the latest integration phase immediately so a native engine stall can be localized.
+    const auto mark_stage = [&stage](std::string_view next) {
+        stage = next;
+        std::cerr << "[debug-rpc] " << stage << std::endl;
+    };
+
+    try {
+        mark_stage("checking empty debugger registry");
+        EXPECT_TRUE(backend.handle("debug/sessions", object({})).array().empty());
+        mark_stage("validating launch arguments");
+        expect_rpc_error([&] { return backend.handle("debug/launch", object({})); }, -32602, "program");
+        EXPECT_TRUE(backend.handle("debug/sessions", object({})).array().empty());
+        mark_stage("cleaning up a rejected worker launch");
+        const auto missing_fixture = fixture.parent_path() / "missing-debugger-fixture.exe";
+        expect_rpc_error(
+            [&] {
+                return backend.handle("debug/launch", object({{"program", missing_fixture.string()},
+                                                              {"operationTimeoutMs", std::int64_t{10'000}}}));
+            },
+            -32001, "CreateProcess");
+        EXPECT_TRUE(backend.handle("debug/sessions", object({})).array().empty());
+
+        /// Launches the same stable debuggee executable as an independent backend session.
+        const auto launch_target = [&] {
+            return backend.handle(
+                "debug/launch", object({{"program", fixture.string()}, {"operationTimeoutMs", std::int64_t{10'000}}}));
+        };
+        mark_stage("launching first debuggee");
+        auto first_launch = std::async(std::launch::async, launch_target);
+        std::size_t session_snapshots{};
+        do {
+            const auto sessions = backend.handle("debug/sessions", object({}));
+            EXPECT_LE(sessions.array().size(), 1U);
+            ++session_snapshots;
+        } while (first_launch.wait_for(std::chrono::milliseconds::zero()) != std::future_status::ready);
+        EXPECT_GE(session_snapshots, 1U);
+        const auto first = first_launch.get();
+        const auto first_id = first.at("session").at("sessionId").string();
+        cleanup.track(first_id);
+        mark_stage("launching second debuggee");
+        const auto second = launch_target();
+        const auto second_id = second.at("session").at("sessionId").string();
+        cleanup.track(second_id);
+        mark_stage("attaching to independent debuggee");
+        const auto attached = backend.handle("debug/attach", object({{"processId", attach_target.process_id()},
+                                                                     {"operationTimeoutMs", std::int64_t{10'000}}}));
+        const auto attached_id = attached.at("session").at("sessionId").string();
+        cleanup.track(attached_id);
+
+        EXPECT_NE(first_id, second_id);
+        EXPECT_NE(first.at("process").at("id").string(), second.at("process").at("id").string());
+        EXPECT_EQ(attached.at("process").at("id").string(), attach_target.process_id());
+        mark_stage("enumerating all live sessions");
+        EXPECT_EQ(backend.handle("debug/sessions", object({})).array().size(), 3U);
+        mark_stage("receiving initial debugger events");
+        EXPECT_TRUE(wait_for_debug_notifications(notifications, 3U, std::chrono::seconds{5}));
+        {
+            const std::scoped_lock lock(notification_mutex);
+            EXPECT_TRUE(notification_session_ids.contains(first_id));
+            EXPECT_TRUE(notification_session_ids.contains(second_id));
+            EXPECT_TRUE(notification_session_ids.contains(attached_id));
+        }
+        EXPECT_FALSE(backend.handle("debug/session/events", object({{"sessionId", first_id}})).array().empty());
+
+        mark_stage("enumerating selected-session threads");
+        const auto threads = backend.handle("debug/session/threads", object({{"sessionId", first_id}}));
+        ASSERT_FALSE(threads.array().empty());
+        mark_stage("stepping the first session");
+        const auto stepped =
+            backend.handle("debug/session/step", object({{"sessionId", first_id}, {"action", "into"}}));
+        EXPECT_EQ(stepped.at("kind").string(), "stepComplete");
+        mark_stage("reading the first session's registers");
+        const auto registers = backend.handle("debug/session/registers", object({{"sessionId", first_id}}));
+        const auto instruction_pointer_register = std::ranges::find_if(
+            registers.array(), [](const JsonValue& value) { return value.at("instructionPointer").boolean(); });
+        ASSERT_NE(instruction_pointer_register, registers.array().end());
+        EXPECT_TRUE(instruction_pointer_register->at("hexBytes").is_string());
+        EXPECT_EQ(instruction_pointer_register->at("byteOrder").string(), "little");
+        mark_stage("reading the first session's instruction pointer");
+        const auto state = backend.handle("debug/session/state", object({{"sessionId", first_id}}));
+        ASSERT_NE(state.find("instructionPointer"), nullptr);
+        const auto instruction = state.at("instructionPointer").string();
+        mark_stage("installing a named read watchpoint");
+        const auto watchpoint =
+            backend.handle("debug/session/watchpoint/add", object({{"sessionId", first_id},
+                                                                   {"address", instruction},
+                                                                   {"size", std::int64_t{1}},
+                                                                   {"access", "read"},
+                                                                   {"name", "Read instruction memory"}}));
+        EXPECT_EQ(watchpoint.at("name").string(), "Read instruction memory");
+        EXPECT_EQ(watchpoint.at("size").integer(), 1);
+        EXPECT_EQ(watchpoint.at("access").string(), "read");
+        const auto listed_watchpoints = backend.handle("debug/session/watchpoints", object({{"sessionId", first_id}}));
+        ASSERT_EQ(listed_watchpoints.array().size(), 1U);
+        EXPECT_EQ(listed_watchpoints.array().front().at("name").string(), "Read instruction memory");
+        const auto watchpoint_search = backend.handle(
+            "search/global",
+            object({{"query", "Read instruction memory"}, {"filter", "breakpoints"}, {"requestId", "watchpoint"}}));
+        ASSERT_EQ(watchpoint_search.at("results").array().size(), 1U);
+        EXPECT_EQ(watchpoint_search.at("results").array().front().at("name").string(), "Read instruction memory");
+        static_cast<void>(backend.handle(
+            "search/delete",
+            object({{"id", watchpoint_search.at("results").array().front().at("id")}, {"kind", "breakpoints"}})));
+        EXPECT_TRUE(backend.handle("debug/session/watchpoints", object({{"sessionId", first_id}})).array().empty());
+
+        mark_stage("installing source-owned breakpoint");
+        auto first_owner = backend.handle(
+            "debug/session/breakpoints/set",
+            object({{"sessionId", first_id},
+                    {"groupId", "dap:generated-source"},
+                    {"breakpoints", JsonValue::Array{object({{"address", instruction}, {"oneShot", true}})}}}));
+        ASSERT_EQ(first_owner.array().size(), 1U);
+        EXPECT_TRUE(first_owner.array().front().at("oneShot").boolean());
+        mark_stage("reconfiguring a sole owner's one-shot setting");
+        first_owner = backend.handle(
+            "debug/session/breakpoints/set",
+            object({{"sessionId", first_id},
+                    {"groupId", "dap:generated-source"},
+                    {"breakpoints", JsonValue::Array{object({{"address", instruction}, {"oneShot", false}})}}}));
+        ASSERT_EQ(first_owner.array().size(), 1U);
+        EXPECT_FALSE(first_owner.array().front().at("oneShot").boolean());
+        mark_stage("deduplicating listing-owned breakpoint");
+        const auto second_owner = backend.handle(
+            "debug/session/breakpoints/set",
+            object({{"sessionId", first_id},
+                    {"groupId", "listing:instruction"},
+                    {"breakpoints", JsonValue::Array{object({{"address", instruction}, {"oneShot", false}})}}}));
+        ASSERT_EQ(second_owner.array().size(), 1U);
+        EXPECT_EQ(first_owner.array().front().at("id").integer(), second_owner.array().front().at("id").integer());
+        auto breakpoints = backend.handle("debug/session/breakpoints", object({{"sessionId", first_id}}));
+        ASSERT_EQ(breakpoints.array().size(), 1U);
+        EXPECT_EQ(breakpoints.array().front().at("owners").array().size(), 2U);
+        EXPECT_FALSE(breakpoints.array().front().at("oneShot").boolean());
+        expect_rpc_error(
+            [&] {
+                return backend.handle(
+                    "debug/session/breakpoints/set",
+                    object({{"sessionId", first_id},
+                            {"groupId", "dap:incompatible-owner"},
+                            {"breakpoints", JsonValue::Array{object({{"address", instruction}, {"oneShot", true}})}}}));
+            },
+            -32602, "A breakpoint at this address is already owned with a different one-shot setting");
+
+        mark_stage("updating the one-shot option on a shared listing-owned breakpoint");
+        const auto shared_reconfigured = backend.handle(
+            "debug/session/breakpoints/set",
+            object({{"sessionId", first_id},
+                    {"groupId", "listing:instruction"},
+                    {"breakpoints", JsonValue::Array{object({{"address", instruction}, {"oneShot", true}})}}}));
+        ASSERT_EQ(shared_reconfigured.array().size(), 1U);
+        EXPECT_TRUE(shared_reconfigured.array().front().at("oneShot").boolean());
+        breakpoints = backend.handle("debug/session/breakpoints", object({{"sessionId", first_id}}));
+        ASSERT_EQ(breakpoints.array().size(), 1U);
+        EXPECT_TRUE(breakpoints.array().front().at("oneShot").boolean());
+        EXPECT_EQ(breakpoints.array().front().at("owners").array().size(), 2U);
+        first_owner = backend.handle(
+            "debug/session/breakpoints/set",
+            object({{"sessionId", first_id},
+                    {"groupId", "dap:generated-source"},
+                    {"breakpoints", JsonValue::Array{object({{"address", instruction}, {"oneShot", true}})}}}));
+        ASSERT_EQ(first_owner.array().size(), 1U);
+        EXPECT_TRUE(first_owner.array().front().at("oneShot").boolean());
+
+        static_cast<void>(backend.handle(
+            "debug/session/breakpoints/set",
+            object({{"sessionId", first_id}, {"groupId", "dap:generated-source"}, {"addresses", JsonValue::Array{}}})));
+        breakpoints = backend.handle("debug/session/breakpoints", object({{"sessionId", first_id}}));
+        ASSERT_EQ(breakpoints.array().size(), 1U);
+        EXPECT_EQ(breakpoints.array().front().at("owners").array().size(), 1U);
+        static_cast<void>(backend.handle(
+            "debug/session/breakpoints/set",
+            object({{"sessionId", first_id}, {"groupId", "listing:instruction"}, {"addresses", JsonValue::Array{}}})));
+        EXPECT_TRUE(backend.handle("debug/session/breakpoints", object({{"sessionId", first_id}})).array().empty());
+        EXPECT_EQ(backend.handle("debug/session/state", object({{"sessionId", second_id}}))
+                      .at("session")
+                      .at("state")
+                      .string(),
+                  "stopped");
+        EXPECT_EQ(backend.handle("debug/session/state", object({{"sessionId", attached_id}}))
+                      .at("session")
+                      .at("state")
+                      .string(),
+                  "stopped");
+
+        mark_stage("closing only the second worker session");
+        const auto closed_second =
+            backend.handle("debug/session/close", object({{"sessionId", second_id}, {"action", "terminate"}}));
+        EXPECT_EQ(closed_second.at("sessionId").string(), second_id);
+        EXPECT_EQ(backend.handle("debug/sessions", object({})).array().size(), 2U);
+        EXPECT_EQ(backend.handle("debug/session/state", object({{"sessionId", attached_id}}))
+                      .at("session")
+                      .at("state")
+                      .string(),
+                  "stopped");
+
+        mark_stage("detaching from the attach target by default");
+        const auto closed_attach = backend.handle("debug/session/close", object({{"sessionId", attached_id}}));
+        EXPECT_EQ(closed_attach.at("action").string(), "detach");
+        EXPECT_TRUE(attach_target.is_running());
+        EXPECT_EQ(backend.handle("debug/sessions", object({})).array().size(), 1U);
+
+        mark_stage("terminating the launched target by default");
+        const auto closed_first = backend.handle("debug/session/close", object({{"sessionId", first_id}}));
+        EXPECT_EQ(closed_first.at("action").string(), "terminate");
+        EXPECT_TRUE(backend.handle("debug/sessions", object({})).array().empty());
+
+        mark_stage("launching the analyzed executable with a persisted listing breakpoint");
+        const auto analyzed_launch =
+            backend.handle("debug/launch",
+                           object({{"program", fixture_path_.string()}, {"operationTimeoutMs", std::int64_t{10'000}}}));
+        const auto analyzed_session_id = analyzed_launch.at("session").at("sessionId").string();
+        cleanup.track(analyzed_session_id);
+        const auto analyzed_modules =
+            backend.handle("debug/session/modules", object({{"sessionId", analyzed_session_id}}));
+        const auto expected_binary = std::filesystem::weakly_canonical(fixture_path_);
+        const auto analyzed_module = std::ranges::find_if(analyzed_modules.array(), [&](const auto& module) {
+            std::error_code path_error;
+            return std::filesystem::equivalent(std::filesystem::path{module.at("path").string()}, expected_binary,
+                                               path_error) &&
+                   !path_error;
+        });
+        ASSERT_NE(analyzed_module, analyzed_modules.array().end());
+        const auto static_address = debugger_detail::parse_address(listing_address);
+        const auto preferred_base =
+            debugger_detail::parse_address(workspace.at("image").at("preferredImageBase").string());
+        ASSERT_GE(static_address.offset, preferred_base.offset);
+        const auto runtime_module_base = debugger_detail::parse_address(analyzed_module->at("base").string());
+        const auto expected_runtime_address =
+            runtime_module_base.offset + static_address.offset - preferred_base.offset;
+        const auto active_breakpoints =
+            backend.handle("debug/session/breakpoints", object({{"sessionId", analyzed_session_id}}));
+        const auto listing_owner = "listing:" + listing_address;
+        const auto active_breakpoint = std::ranges::find_if(active_breakpoints.array(), [&](const auto& breakpoint) {
+            return std::ranges::any_of(breakpoint.at("owners").array(),
+                                       [&](const auto& owner) { return owner.string() == listing_owner; });
+        });
+        ASSERT_NE(active_breakpoint, active_breakpoints.array().end())
+            << "The persisted PE address was not installed in the matching runtime module";
+        EXPECT_EQ(debugger_detail::parse_address(active_breakpoint->at("address").string()).offset,
+                  expected_runtime_address);
+        mark_stage(
+            "continuing the analyzed executable to its persisted listing breakpoint through HTTP-style JSON-RPC");
+        const auto expected_runtime_address_text =
+            debugger_detail::address_string(core::Address{runtime_module_base.space, expected_runtime_address});
+        ASSERT_TRUE(continue_until_breakpoint_hit(backend, analyzed_session_id, expected_runtime_address_text,
+                                                  std::chrono::seconds{15}))
+            << "The mapped listing breakpoint did not produce a native breakpoint-hit event";
+        const auto stopped_at_listing_breakpoint =
+            backend.handle("debug/session/state", object({{"sessionId", analyzed_session_id}}));
+        ASSERT_NE(stopped_at_listing_breakpoint.find("instructionPointer"), nullptr);
+        EXPECT_EQ(
+            debugger_detail::parse_address(stopped_at_listing_breakpoint.at("instructionPointer").string()).offset,
+            expected_runtime_address);
+        mark_stage("stepping over the verified listing breakpoint through HTTP-style JSON-RPC");
+        const auto analyzed_step =
+            backend.handle("debug/session/step", object({{"sessionId", analyzed_session_id}, {"action", "over"}}));
+        EXPECT_EQ(analyzed_step.at("kind").string(), "stepComplete");
+        const auto stepped_state = backend.handle("debug/session/state", object({{"sessionId", analyzed_session_id}}));
+        EXPECT_EQ(stepped_state.at("session").at("state").string(), "stopped");
+        ASSERT_NE(stepped_state.find("instructionPointer"), nullptr);
+        EXPECT_NE(debugger_detail::parse_address(stepped_state.at("instructionPointer").string()).offset,
+                  expected_runtime_address);
+    } catch (const std::exception& error) {
+        ADD_FAILURE() << "Debug RPC integration failed while " << stage << ": " << error.what();
+    } catch (...) {
+        ADD_FAILURE() << "Debug RPC integration failed while " << stage << " with an unknown exception";
+    }
+#endif
 }
 
 /// Verifies active-project close semantics and that the process-local snapshot returns to the closed state.

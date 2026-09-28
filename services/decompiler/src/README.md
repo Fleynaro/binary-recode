@@ -49,3 +49,12 @@ Pcode operation sets and originating instruction addresses. The bidirectional co
 [`../tests/provenance_mapping_tests.cppm`](../tests/provenance_mapping_tests.cppm),
 which uses real x86-64 Sleigh decoding and checks nested fields, loops,
 conditionals, switch cases, calls, locals, parameters, and arithmetic.
+
+The same capture pass also emits `DecompilationDebugInstructionMapping` records:
+one source-code anchor per decoded instruction. Native op references remain
+the exact semantic record; debugger mappings additionally recover optimized-away
+global accesses through raw storage operands and SSA identities, then use a
+separate nearest-source coverage relation for frame setup/teardown and other
+bookkeeping instructions. If a function has no statement markup, its function
+declaration becomes the source anchor. This coverage relation is not used as a C
+breakpoint candidate.

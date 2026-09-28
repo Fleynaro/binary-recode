@@ -26,6 +26,7 @@ if defined RECODE_BUILD_DIR (
 )
 set "BUILD_TARGET=recode_app"
 set "TEST_FILTER=^recode_app_smoke$"
+set "GTEST_FILTER="
 set "RUN_TESTS=1"
 set "FULL_BUILD=0"
 set "TTD_CMAKE_OPTION="
@@ -66,7 +67,13 @@ if /I "%MODE%"=="runtime" (
     goto mode_selected
 )
 if /I "%MODE%"=="rpc" (
-    set "BUILD_TARGET=recode-backend recode_runtime_rpc_tests"
+    set "BUILD_TARGET=recode-backend recode-debugger-worker recode_runtime_rpc_tests"
+    set "TEST_FILTER=^recode_runtime_rpc_tests$"
+    goto mode_selected
+)
+if /I "%MODE%"=="rpc_debugger" (
+    set "BUILD_TARGET=recode-backend recode-debugger-worker recode_runtime_rpc_tests"
+    set "GTEST_FILTER=BackendServiceIntegrationTest.DebuggerSupportsConcurrentLaunchAttachAndBreakpoints"
     set "TEST_FILTER=^recode_runtime_rpc_tests$"
     goto mode_selected
 )
@@ -355,7 +362,7 @@ if "%CLEAN_BUILD%"=="1" if exist "%BUILD_DIR%" rmdir /s /q "%BUILD_DIR%"
 set "PROFILE_CMAKE_OPTION=OFF"
 if "%PROFILE_TESTS%"=="1" set "PROFILE_CMAKE_OPTION=ON"
 set "GTEST_FILTER_ENV="
-if defined GTEST_FILTER_SPECIFIED (
+if defined GTEST_FILTER (
     set "GTEST_FILTER_ENV=GTEST_FILTER=%GTEST_FILTER%"
     echo GoogleTest case filter: %GTEST_FILTER%
 )
@@ -503,7 +510,7 @@ exit /b 0
 :clear_published_backend
 if not defined RECODE_SOURCE_ROOT exit /b 0
 if exist "%RECODE_SOURCE_ROOT%\build\recode-backend.exe" del /q /f "%RECODE_SOURCE_ROOT%\build\recode-backend.exe"
-for %%D in (sqlite3.dll pugixml.dll zd.dll) do if exist "%RECODE_SOURCE_ROOT%\build\%%D" del /q /f "%RECODE_SOURCE_ROOT%\build\%%D"
+for %%D in (sqlite3.dll pugixml.dll zd.dll TTDReplay.dll TTDReplayCPU.dll recode-debugger-worker.exe) do if exist "%RECODE_SOURCE_ROOT%\build\%%D" del /q /f "%RECODE_SOURCE_ROOT%\build\%%D"
 exit /b 0
 
 :publish_backend
@@ -515,6 +522,10 @@ if not exist "%BUILD_DIR%\recode-backend.exe" (
     echo ERROR: The RPC backend executable was not produced at "%BUILD_DIR%\recode-backend.exe".
     exit /b 1
 )
+if not exist "%BUILD_DIR%\recode-debugger-worker.exe" (
+    echo ERROR: The isolated debugger worker executable was not produced at "%BUILD_DIR%\recode-debugger-worker.exe".
+    exit /b 1
+)
 for %%I in ("%BUILD_DIR%") do set "BUILD_DIR_FULL=%%~fI"
 for %%I in ("%RECODE_SOURCE_ROOT%\build") do set "PUBLISH_DIR_FULL=%%~fI"
 if /I "%BUILD_DIR_FULL%"=="%PUBLISH_DIR_FULL%" (
@@ -524,7 +535,9 @@ if /I "%BUILD_DIR_FULL%"=="%PUBLISH_DIR_FULL%" (
 if not exist "%PUBLISH_DIR_FULL%" mkdir "%PUBLISH_DIR_FULL%"
 copy /y "%BUILD_DIR%\recode-backend.exe" "%PUBLISH_DIR_FULL%\recode-backend.exe" >nul
 if errorlevel 1 exit /b 1
-for %%D in (sqlite3.dll pugixml.dll zd.dll) do if exist "%BUILD_DIR%\%%D" copy /y "%BUILD_DIR%\%%D" "%PUBLISH_DIR_FULL%\%%D" >nul
+copy /y "%BUILD_DIR%\recode-debugger-worker.exe" "%PUBLISH_DIR_FULL%\recode-debugger-worker.exe" >nul
+if errorlevel 1 exit /b 1
+for %%D in (sqlite3.dll pugixml.dll zd.dll TTDReplay.dll TTDReplayCPU.dll) do if exist "%BUILD_DIR%\%%D" copy /y "%BUILD_DIR%\%%D" "%PUBLISH_DIR_FULL%\%%D" >nul
 echo Published RPC backend: "%PUBLISH_DIR_FULL%\recode-backend.exe"
 exit /b 0
 
@@ -643,7 +656,7 @@ call :parse_gtest_filter_option "%~1" "%~2"
 exit /b 0
 
 :usage
-echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--no-test] [--clean] [--profile] [--gtest_filter=PATTERN]
+echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|rpc^|rpc_debugger^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--no-test] [--clean] [--profile] [--gtest_filter=PATTERN]
 echo.
 echo Default mode: all. The build directory is preserved for fast incremental builds.
 echo Use a module mode to build and test only that module.

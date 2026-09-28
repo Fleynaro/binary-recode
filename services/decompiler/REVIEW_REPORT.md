@@ -64,6 +64,16 @@
 - [x] Test inspection: original `bitfields.xml` bytes, provider metadata, all eight function invocations, and the existing small provider-boundary test were inspected.
 - [x] Validation status recorded below.
 - [x] Areas not inspected: unrelated decompiler algorithms and the full project's `all` build; this addendum reviews only the source change and regressions in this task.
+## Self-Review Addendum: Debug Instruction Source Mapping (2026-09-27 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed current uncommitted changes in [`src/decompiler_impl.cppm`](src/decompiler_impl.cppm), [`src/decompiler.cppm`](src/decompiler.cppm), [`decompiler_service.cppm`](decompiler_service.cppm), and [`tests/provenance_mapping_tests.cppm`](tests/provenance_mapping_tests.cppm).
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-27 UTC; diff against current `HEAD` on `re/debugger`.
+- [x] Source inspection: examined direct Clang op references, SSA def-use propagation, raw decoded storage matching, deterministic nearest-anchor selection, and function-node fallback.
+- [x] Test inspection: checked global read-modify-write, `PUSH`/`POP`, minimal void function, one-entry-per-instruction, and unchanged exact provenance assertions.
+- [x] Assumptions: native Clang markup source anchors are used only for debugger mapping; exact provenance remains authoritative for semantic relationships.
+- [x] Areas not inspected: unrelated decompiler algorithms and non-x86 architectures.
 
 ### Findings by Severity
 
@@ -120,6 +130,50 @@
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs from this source diff are proposed for remediation.
+- [x] No new findings in this task diff.
+
+#### high
+
+- [x] No new findings in this task diff.
+
+#### medium
+
+- [x] No new findings in this task diff.
+
+#### low
+
+- [x] No new findings in this task diff.
+
+### Finding Remediation Status
+
+- [x] No new findings require remediation; historical provider-contract findings above retain their documented status.
+
+### Verified Strengths
+
+- [x] The optimized-away global load recovers the global update statement by raw decoded p-code storage identity.
+- [x] Register-save/restore instructions use the separate coverage relation, and statement-free functions can use their declaration line.
+- [x] Nearest-source coverage assignment uses sorted anchors and binary search.
+
+### Reviewed Areas With No Findings
+
+- [x] Mapping algorithm, decompilation/service projection, focused test setup, assertions, and English comments.
+- [x] Module README updates in `README.md`, `src/README.md`, and `tests/README.md`.
+
+### Validation
+
+- [x] Final `build.bat decompiler`: all seven registered CTest targets passed.
+- [x] Final `build.bat rpc`: backend and integration test executable rebuilt; RPC CTest passed 1/1 in 263.56 seconds.
+- [x] `format.bat decompiler` completed successfully.
+- [x] `tidy.bat decompiler --check` exited 0 but skipped 128 MSVC `.ifc` module consumers and processed no source files.
+- [x] `git diff --check` passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No new unresolved mapping issue. clang-tidy's module limitation is environmental; compiler and tests cover the changed module behavior.
+
+### Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs are proposed for remediation.
 
 ## Native Parallel Decompilation Self-Review (2026-09-26)
 

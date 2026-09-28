@@ -3,6 +3,8 @@ set(RECODE_RUNTIME_RPC_MODULES
     transport.cppm
     server.cppm
     http_server.cppm
+    debugger_worker.cppm
+    debugger_sessions.cppm
     backend_service.cppm
 )
 
@@ -17,7 +19,11 @@ target_sources(recode_runtime_rpc PUBLIC
     FILES ${RECODE_RUNTIME_RPC_MODULES}
 )
 add_library(ReCode::RuntimeRpc ALIAS recode_runtime_rpc)
-target_link_libraries(recode_runtime_rpc PUBLIC ReCode::RuntimeProject)
+target_link_libraries(recode_runtime_rpc PUBLIC
+    ReCode::RuntimeProject
+    ReCode::WinDbgEng
+    ReCode::WinTtdReplay
+)
 if(WIN32)
     target_link_libraries(recode_runtime_rpc PUBLIC ws2_32)
 endif()
@@ -30,6 +36,18 @@ add_executable(recode-backend main.cpp)
 target_link_libraries(recode-backend PRIVATE ReCode::RuntimeRpc)
 target_compile_features(recode-backend PRIVATE cxx_std_23)
 set_target_properties(recode-backend PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+add_executable(recode-debugger-worker debugger_worker_main.cpp)
+target_link_libraries(recode-debugger-worker PRIVATE ReCode::RuntimeRpc)
+target_compile_features(recode-debugger-worker PRIVATE cxx_std_23)
+set_target_properties(recode-debugger-worker PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+add_dependencies(recode-backend recode-debugger-worker)
+if(WIN32 AND TTD_RUNTIME_DIR AND EXISTS "${TTD_RUNTIME_DIR}/TTDReplay.dll" AND EXISTS "${TTD_RUNTIME_DIR}/TTDReplayCPU.dll")
+    add_custom_command(TARGET recode-backend POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TTD_RUNTIME_DIR}/TTDReplay.dll" "$<TARGET_FILE_DIR:recode-backend>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TTD_RUNTIME_DIR}/TTDReplayCPU.dll" "$<TARGET_FILE_DIR:recode-backend>"
+        COMMENT "Copying the optional TTD runtime beside recode-backend"
+    )
+endif()
 
 if(BUILD_TESTING)
     add_subdirectory(tests)

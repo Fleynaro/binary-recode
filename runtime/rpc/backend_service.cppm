@@ -7,6 +7,7 @@ import recode.runtime.project.runtime_core;
 import recode.runtime.telemetry;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
+import recode.runtime.rpc.debugger_sessions;
 import analyzer;
 import std;
 
@@ -23,12 +24,24 @@ namespace telemetry = recode::runtime::telemetry;
 /// analytical rows always originate from the native query view.
 class BackendService final {
 public:
-    /// Starts one process-wide runtime core with no active project.
-    BackendService() : runtime_(std::make_shared<project::RuntimeCore>()) {}
+    /// Starts one process-wide runtime core and selects parent-managed or private-worker debugger ownership.
+    explicit BackendService(DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers)
+        : runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting) {}
 
     /// Closes the active project before the runtime worker pool is destroyed.
     ~BackendService() {
+        debug_sessions_.shutdown();
         close_project();
+    }
+
+    /// Routes asynchronous core debug events to the shared stdio notification transport.
+    void set_debug_event_publisher(DebugSessionRegistry::EventPublisher publisher) {
+        debug_sessions_.set_event_publisher(std::move(publisher));
+    }
+
+    /// Stops all core debugger threads while the RPC notification transport is still alive.
+    void shutdown_debugger() noexcept {
+        debug_sessions_.shutdown();
     }
 
     /// Dispatches one validated method and returns its JSON result.
@@ -50,6 +63,14 @@ public:
                 "recode.backend.dispatch.lock_wait_ms",
                 static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(waited).count()));
             lock_wait_span.result("acquired");
+        }
+        if (method.starts_with("debug/")) {
+            auto result = debug_sessions_.handle(method, params);
+            if (method == "debug/launch" || method == "debug/attach") {
+                const auto session_id = result.at("session").at("sessionId").string();
+                sync_listing_breakpoints_for_session(session_id);
+            }
+            return result;
         }
         if (method == "workspace/load")
             return workspace_load();
@@ -111,6 +132,8 @@ public:
             return source_tree();
         if (method == "source/map")
             return source_map(params);
+        if (method == "source/resolveAddress")
+            return source_resolve_address(params);
         if (method == "source/resolveSymbol")
             return source_resolve_symbol(params);
         if (method == "source/renameSymbol")
@@ -892,6 +915,7 @@ private:
     /// Closes the active facade and clears every project-scoped process-local value.
     void close_project() noexcept {
         const auto previous_root = descriptor_.rootPath;
+        clear_listing_breakpoints_from_debug_sessions();
         if (facade_)
             facade_->close();
         remove_generated_root(previous_root);
@@ -920,6 +944,7 @@ private:
         source_revision_ = 0;
         listing_version_ = 0;
         descriptor_ = {};
+        preferred_image_base_ = 0;
         image_id_ = "no-image";
         analyzed_ = false;
     }
@@ -971,6 +996,7 @@ private:
             facade_.reset();
             throw RpcError{-32001, "Unable to load PE image: " + loaded.error().message};
         }
+        preferred_image_base_ = loaded->preferred_image_base;
         analyzed_ = false;
         ensure_builtin_type_projection();
         refresh_model();
@@ -1128,6 +1154,7 @@ private:
                           {"name", descriptor_.name.empty() ? "workspace" : descriptor_.name},
                           {"architecture", descriptor_.architecture.empty() ? "unknown" : descriptor_.architecture},
                           {"imageBase", first_address()},
+                          {"preferredImageBase", address_string(preferred_image_base_)},
                           {"imageEnd", last_address()},
                       })},
             {"functions", std::move(functions)},
@@ -2314,25 +2341,168 @@ private:
         const auto enabled = params.find("enabled");
         if (enabled == nullptr || !enabled->is_boolean())
             throw RpcError{-32602, "enabled must be boolean"};
+        const auto* requested_name = params.find("name");
+        if (requested_name != nullptr && (!requested_name->is_string() || requested_name->string().empty() ||
+                                          requested_name->string().size() > 128U))
+            throw RpcError{-32602, "name must contain between one and 128 characters"};
+        const auto* requested_one_shot = params.find("oneShot");
+        if (requested_one_shot != nullptr && !requested_one_shot->is_boolean())
+            throw RpcError{-32602, "oneShot must be boolean"};
         const auto iterator = std::ranges::find_if(
             breakpoints_, [&](const auto& breakpoint) { return breakpoint.at("entryId").string() == entry; });
         if (!enabled->boolean()) {
+            const auto removed_address = iterator == breakpoints_.end() ? address : iterator->at("address").string();
             if (iterator != breakpoints_.end())
                 breakpoints_.erase(iterator);
+            synchronize_listing_address(removed_address, false);
             return JsonValue{};
         }
+        const auto one_shot = requested_one_shot != nullptr ? requested_one_shot->boolean()
+                              : iterator != breakpoints_.end() && iterator->find("oneShot") != nullptr
+                                  ? iterator->at("oneShot").boolean()
+                                  : false;
         if (iterator != breakpoints_.end()) {
+            const auto old_address = iterator->at("address").string();
             iterator->object()["address"] = address;
+            if (requested_name != nullptr)
+                iterator->object()["name"] = requested_name->string();
+            if (iterator->find("name") == nullptr)
+                iterator->object()["name"] = "Breakpoint at " + address;
+            iterator->object()["oneShot"] = one_shot;
             iterator->object()["lastModified"] = static_cast<std::int64_t>(current_time_millis());
+            if (old_address != address)
+                synchronize_listing_address(old_address, false);
+            synchronize_listing_address(address, true, std::nullopt, one_shot);
             return *iterator;
         }
+        const auto name = requested_name == nullptr ? "Breakpoint at " + address : requested_name->string();
         auto breakpoint = object({{"id", "breakpoint." + std::to_string(++marker_sequence_)},
                                   {"entryId", entry},
                                   {"address", address},
+                                  {"name", name},
+                                  {"oneShot", one_shot},
                                   {"enabled", true},
                                   {"lastModified", static_cast<std::int64_t>(current_time_millis())}});
         breakpoints_.push_back(breakpoint);
+        synchronize_listing_address(address, true, std::nullopt, one_shot);
         return breakpoint;
+    }
+
+    /// Installs or removes one persisted static listing breakpoint in every matching live process session.
+    void synchronize_listing_address(std::string_view static_address, bool enabled,
+                                     std::optional<std::string_view> only_session = std::nullopt,
+                                     bool one_shot = false) noexcept {
+        if (preferred_image_base_ == 0U || descriptor_.binaryPath.empty())
+            return;
+        JsonValue sessions;
+        try {
+            sessions = debug_sessions_.handle("debug/sessions", object({}));
+        } catch (...) {
+            return;
+        }
+        const auto normalized_project =
+            lower(std::filesystem::path(descriptor_.binaryPath).lexically_normal().generic_string());
+        const std::filesystem::path project_path{descriptor_.binaryPath};
+        const auto project_filename = lower(project_path.filename().generic_string());
+        const auto project_module_name = lower(project_path.stem().generic_string());
+        core::Address static_target;
+        try {
+            static_target = parse_address(static_address);
+        } catch (...) {
+            return;
+        }
+        std::optional<JsonValue> host_processes;
+        for (const auto& session : sessions.array()) {
+            const auto session_id = session.at("sessionId").string();
+            if (only_session && session_id != *only_session)
+                continue;
+            if (session.at("kind").string() != "live")
+                continue;
+            JsonValue::Array runtime_addresses;
+            try {
+                const auto modules =
+                    debug_sessions_.handle("debug/session/modules", object({{"sessionId", session_id}}));
+                if (enabled) {
+                    const JsonValue* matching_module = nullptr;
+                    for (const auto& module : modules.array()) {
+                        const auto module_path =
+                            std::filesystem::path(module.at("path").string()).lexically_normal().generic_string();
+                        if (lower(module_path) == normalized_project) {
+                            matching_module = &module;
+                            break;
+                        }
+                    }
+                    if (matching_module == nullptr) {
+                        if (!host_processes)
+                            host_processes = debug_sessions_.handle("debug/processes", object({}));
+                        const auto state =
+                            debug_sessions_.handle("debug/session/state", object({{"sessionId", session_id}}));
+                        const auto* process_state = state.find("process");
+                        const auto* process_id = process_state == nullptr ? nullptr : process_state->find("id");
+                        const auto process = process_id == nullptr || !process_id->is_string()
+                                                 ? host_processes->array().end()
+                                                 : std::ranges::find_if(host_processes->array(), [&](const auto& item) {
+                                                       return item.at("id").string() == process_id->string();
+                                                   });
+                        if (process != host_processes->array().end()) {
+                            const auto normalized_process = lower(std::filesystem::path(process->at("image").string())
+                                                                      .lexically_normal()
+                                                                      .generic_string());
+                            if (normalized_process == normalized_project) {
+                                /// A basename-only DbgEng module is trusted only after the session PID resolves to the
+                                /// exact analyzed executable path; this avoids cross-mapping another same-named image.
+                                for (const auto& module : modules.array()) {
+                                    const std::filesystem::path module_path{module.at("path").string()};
+                                    if (module_path.has_parent_path() ||
+                                        lower(module_path.filename().generic_string()) != project_filename ||
+                                        lower(module.at("name").string()) != project_module_name)
+                                        continue;
+                                    matching_module = &module;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (matching_module != nullptr && static_target.offset >= preferred_image_base_) {
+                        const auto module_base = parse_address(matching_module->at("base").string());
+                        const auto module_size = static_cast<std::uint64_t>(matching_module->at("size").integer());
+                        const auto rva = static_target.offset - preferred_image_base_;
+                        if (rva < module_size && rva <= std::numeric_limits<std::uint64_t>::max() - module_base.offset)
+                            runtime_addresses.emplace_back(address_string(module_base.offset + rva));
+                    }
+                }
+                static_cast<void>(debug_sessions_.handle(
+                    "debug/session/breakpoints/set",
+                    object({{"sessionId", session_id},
+                            {"groupId", "listing:" + std::string{static_address}},
+                            {"breakpoints", [&] {
+                                 JsonValue::Array desired;
+                                 for (const auto& runtime_address : runtime_addresses)
+                                     desired.push_back(object({{"address", runtime_address}, {"oneShot", one_shot}}));
+                                 return desired;
+                             }()}})));
+            } catch (const std::exception& error) {
+                telemetry::log(telemetry::Severity::warning, "debugger", "Listing breakpoint synchronization failed",
+                               std::array{telemetry::Field{"recode.debugger.session", session_id},
+                                          telemetry::Field{"recode.error.type", std::string{error.what()}}});
+            } catch (...) {
+                telemetry::log(telemetry::Severity::warning, "debugger", "Listing breakpoint synchronization failed",
+                               std::array{telemetry::Field{"recode.debugger.session", session_id}});
+            }
+        }
+    }
+
+    /// Replays all persisted listing breakpoints after a matching live session starts.
+    void sync_listing_breakpoints_for_session(std::string_view session_id) noexcept {
+        for (const auto& breakpoint : breakpoints_)
+            synchronize_listing_address(breakpoint.at("address").string(), true, session_id,
+                                        breakpoint.find("oneShot") != nullptr && breakpoint.at("oneShot").boolean());
+    }
+
+    /// Removes persisted listing-owned engine breakpoints before the analyzed project mapping is cleared.
+    void clear_listing_breakpoints_from_debug_sessions() noexcept {
+        for (const auto& breakpoint : breakpoints_)
+            synchronize_listing_address(breakpoint.at("address").string(), false);
     }
 
     /// Returns current normalized listing settings.
@@ -3005,6 +3175,7 @@ private:
         std::vector<GeneratedGlobalSymbol> globals;
         JsonValue::Array entries;
         JsonValue::Array instruction_mappings;
+        JsonValue::Array instruction_coverage_mappings;
     };
 
     /// Collects stable global declarations and applies process-local type overlays and width defaults.
@@ -3162,6 +3333,7 @@ private:
         artifact.source = result->c_source;
         artifact.signature = function_signature_for_source(function, result->c_source);
         artifact.high_pcode = result->high_pcode;
+        const auto data_objects = facade_->query()->data_objects();
         std::map<std::uint32_t, std::string> value_labels;
         std::map<std::uint32_t, std::vector<std::string>> value_uses;
         for (const auto& varnode : result->varnode_provenance)
@@ -3173,6 +3345,59 @@ private:
             JsonValue::Array uses;
             for (const auto& use : value_uses[varnode.create_index])
                 uses.emplace_back(use);
+            std::optional<std::string> symbol_id;
+            std::string symbol_name = varnode.high_variable_name;
+            std::optional<std::string> display_type;
+            if (!varnode.high_variable_name.empty() && (varnode.space == "ram" || varnode.space == "register" ||
+                                                        varnode.space == "stack" || varnode.space == "unique")) {
+                const bool global = varnode.space == "ram";
+                symbol_id =
+                    global ? global_symbol_id(varnode.space, varnode.offset)
+                           : function.key.entity.value() +
+                                 (varnode.space == "stack" || varnode.space == "unique" ? ".local." : ".parameter.") +
+                                 std::to_string(varnode.create_index);
+                if (global) {
+                    if (const auto rename = global_renames_.find(*symbol_id); rename != global_renames_.end())
+                        symbol_name = rename->second.second;
+                } else {
+                    // One source rename applies to every SSA varnode sharing the HighVariable's old identifier.
+                    for (const auto& [renamed_id, rename] : variable_renames_)
+                        if (renamed_id.starts_with(function.key.entity.value() + ".") &&
+                            rename.first == varnode.high_variable_name) {
+                            symbol_name = rename.second;
+                            break;
+                        }
+                }
+
+                std::string type_id;
+                if (global) {
+                    const core::Address address{core::AddressSpaceId{varnode.space}, varnode.offset};
+                    const auto data_object = std::ranges::find_if(
+                        data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
+                    if (data_object != data_objects.end())
+                        type_id = data_object->type.value();
+                    if (const auto type = global_type_overrides_.find(*symbol_id); type != global_type_overrides_.end())
+                        type_id = type->second;
+                    if (type_id.empty())
+                        type_id = primitive_global_type_id(varnode.size);
+                } else {
+                    const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                        return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
+                    });
+                    if (variable != function.variables.end()) {
+                        type_id = variable->type.value();
+                    } else if (function.signature) {
+                        const auto parameter =
+                            std::ranges::find_if(function.signature->parameters, [&](const auto& candidate) {
+                                return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
+                            });
+                        if (parameter != function.signature->parameters.end())
+                            type_id = parameter->type.value();
+                    }
+                }
+                if (!type_id.empty())
+                    display_type = type_name_for_id(type_id);
+            }
             auto value = object({
                                     {"id", high_pcode_value_id(varnode.create_index)},
                                     {"label", value_labels.at(varnode.create_index)},
@@ -3185,6 +3410,14 @@ private:
                              .object();
             if (!varnode.high_variable_name.empty())
                 value.emplace("highVariable", varnode.high_variable_name);
+            if (symbol_id) {
+                // Keep the native storage provenance tied to the exact source symbol token so DAP can
+                // map image RAM, register, and stack locations without treating C names as registers.
+                value.emplace("symbolId", *symbol_id);
+                value.emplace("symbolName", symbol_name);
+                if (display_type)
+                    value.emplace("displayType", *display_type);
+            }
             if (varnode.defining_op)
                 value.emplace("definingOperationId", high_pcode_operation_id(*varnode.defining_op));
             artifact.high_pcode_values.emplace_back(JsonValue{std::move(value)});
@@ -3248,7 +3481,6 @@ private:
                 replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
 
         std::map<std::string, GeneratedGlobalSymbol> globals;
-        const auto data_objects = facade_->query()->data_objects();
         for (const auto& node : result->markup_nodes) {
             if (!node.varnode_ref)
                 continue;
@@ -3324,9 +3556,11 @@ private:
         };
         std::map<std::string, std::pair<std::size_t, std::size_t>> token_ranges;
         std::map<std::uint64_t, std::pair<std::size_t, std::size_t>> node_ranges;
+        std::map<std::uint64_t, std::pair<std::size_t, std::size_t>> source_anchor_ranges;
         std::size_t search_cursor = function_declaration_search_start;
+        std::size_t statement_search_cursor = function_declaration_search_start;
         for (const auto& node : result->markup_nodes) {
-            if (node.content.empty() || node.originating_addresses.empty())
+            if (node.content.empty())
                 continue;
             auto effective_content = node.content;
             for (const auto& [variable_id, rename] : variable_renames_)
@@ -3340,6 +3574,26 @@ private:
                 rename != function_renames_.end())
                 effective_content =
                     replace_identifier(std::move(effective_content), rename->second.first, rename->second.second);
+
+            // Keep a separate source range for each native Clang statement. Debug-only instruction coverage uses
+            // this range, while semantic instruction mappings below continue to use their original token origins.
+            if (node.statement_id) {
+                auto statement_start = artifact.source.find(effective_content, statement_search_cursor);
+                if (statement_start == std::string::npos)
+                    statement_start = artifact.source.find(effective_content, function_declaration_search_start);
+                if (statement_start != std::string::npos) {
+                    const auto statement_end = statement_start + effective_content.size();
+                    statement_search_cursor = statement_end;
+                    auto [range, inserted] =
+                        source_anchor_ranges.try_emplace(*node.statement_id, std::pair{statement_start, statement_end});
+                    if (!inserted) {
+                        range->second.first = std::min(range->second.first, statement_start);
+                        range->second.second = std::max(range->second.second, statement_end);
+                    }
+                }
+            }
+            if (node.originating_addresses.empty())
+                continue;
             auto start = artifact.source.find(effective_content, search_cursor);
             if (start == std::string::npos)
                 start = artifact.source.find(effective_content, function_declaration_search_start);
@@ -3355,7 +3609,18 @@ private:
                 range.second = std::max(range.second, end);
             }
         }
+        const auto function_markup =
+            std::ranges::find_if(result->markup_nodes, [](const auto& node) { return node.element == "function"; });
+        if (function_markup != result->markup_nodes.end()) {
+            auto declaration_end = artifact.source.find('\n', function_declaration_search_start);
+            if (declaration_end == std::string::npos)
+                declaration_end = artifact.source.size();
+            if (declaration_end > function_declaration_search_start)
+                source_anchor_ranges.try_emplace(function_markup->id,
+                                                 std::pair{function_declaration_search_start, declaration_end});
+        }
         std::set<std::string> mapped_addresses;
+        std::set<std::string> mapped_source_addresses;
         for (const auto& provenance : result->instruction_provenance) {
             const auto address = address_string(provenance.address);
             mapped_addresses.insert(address);
@@ -3363,6 +3628,7 @@ private:
             if (token == token_ranges.end())
                 continue;
             JsonValue::Array addresses{JsonValue{address}};
+            mapped_source_addresses.insert(address);
             // ReCode's Clang branch token is attached to the conditional jump,
             // while x86 emits the comparison immediately before it. Carry that
             // neighboring CMP/TEST address into the same source range so a C
@@ -3389,6 +3655,7 @@ private:
                     if (!std::ranges::any_of(addresses,
                                              [&](const auto& value) { return value.string() == previous_address; }))
                         addresses.emplace_back(previous_address);
+                    mapped_source_addresses.insert(previous_address);
                 }
             }
             artifact.instruction_mappings.push_back(object({
@@ -3397,7 +3664,26 @@ private:
                 {"addresses", std::move(addresses)},
             }));
         }
-        if (artifact.instruction_mappings.empty() && !mapped_addresses.empty()) {
+        for (const auto& mapping : result->debug_instruction_mappings) {
+            const auto source_anchor = source_anchor_ranges.find(mapping.source_anchor_id);
+            if (source_anchor == source_anchor_ranges.end())
+                continue;
+            const auto address = address_string(mapping.address);
+            const auto range = range_for(source_anchor->second.first, source_anchor->second.second);
+            if (mapping.kind == core::DecompilationDebugMappingKind::coverage) {
+                if (!mapped_source_addresses.contains(address))
+                    artifact.instruction_coverage_mappings.push_back(
+                        object({{"range", range}, {"functionId", function.key.entity.value()}, {"address", address}}));
+                continue;
+            }
+            if (mapped_source_addresses.insert(address).second) {
+                artifact.instruction_mappings.push_back(object({{"range", range},
+                                                                {"functionId", function.key.entity.value()},
+                                                                {"addresses", JsonValue::Array{address}}}));
+            }
+        }
+        if (artifact.instruction_mappings.empty() && !mapped_addresses.empty() &&
+            result->debug_instruction_mappings.empty()) {
             const auto last_line = static_cast<std::uint32_t>(line_starts.size() - 1);
             artifact.instruction_mappings.push_back(object({
                 {"range", source_range(0, 0, last_line + 1, 0)},
@@ -3808,6 +4094,7 @@ private:
                                                           std::string_view path) const {
         JsonValue::Array entries;
         JsonValue::Array mappings;
+        JsonValue::Array coverage_mappings;
         const auto& artifact = generated_function_artifact(function);
         if (std::filesystem::path(path).extension() == ".h") {
             const auto header = generated_function_header(function, artifact.source, artifact.signature);
@@ -3828,11 +4115,13 @@ private:
             append_function_parameter_name_entries(entries, function, artifact.source,
                                                    artifact.signature ? artifact.signature : function.signature);
             mappings = artifact.instruction_mappings;
+            coverage_mappings = artifact.instruction_coverage_mappings;
         }
         return object({{"documentPath", std::string{path}},
                        {"sourceVersion", static_cast<std::int64_t>(source_version())},
                        {"entries", std::move(entries)},
-                       {"instructionMappings", std::move(mappings)}});
+                       {"instructionMappings", std::move(mappings)},
+                       {"instructionCoverageMappings", std::move(coverage_mappings)}});
     }
 
     /// Returns a source map for one generated source, using the direct function map for known function paths.
@@ -4014,6 +4303,60 @@ private:
                        {"sourceVersion", static_cast<std::int64_t>(source_version())},
                        {"entries", std::move(entries)},
                        {"instructionMappings", std::move(mappings)}});
+    }
+
+    /// Resolves one static instruction address through semantic mappings, then debugger-only coverage as a fallback.
+    [[nodiscard]] JsonValue source_resolve_address(const JsonValue& params) const {
+        if (!facade_)
+            throw RpcError{-32001, "Open the matching ReCode project before resolving an instruction to source"};
+        const auto address = parse_address(required_string(params, "address"));
+        const auto instruction = instruction_index_by_address_.find(address);
+        if (instruction == instruction_index_by_address_.end())
+            return JsonValue{};
+        const auto serialized_address = address_string(address);
+        for (std::size_t function_index = 0; function_index < function_instruction_indices_.size(); ++function_index) {
+            const auto& instruction_indices = function_instruction_indices_[function_index];
+            if (std::ranges::find(instruction_indices, instruction->second) == instruction_indices.end())
+                continue;
+            const auto& function = functions_[function_index];
+            const auto& artifact = generated_function_artifact(function);
+            const JsonValue* best_range = nullptr;
+            std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
+            for (const auto& mapping : artifact.instruction_mappings) {
+                const auto& addresses = mapping.at("addresses").array();
+                if (!std::ranges::any_of(addresses, [&](const auto& candidate) {
+                        return candidate.is_string() && candidate.string() == serialized_address;
+                    }))
+                    continue;
+                const auto& range = mapping.at("range");
+                const auto line_span = range.at("endLine").integer() - range.at("startLine").integer();
+                if (best_range == nullptr || line_span < best_line_span) {
+                    best_range = &range;
+                    best_line_span = line_span;
+                }
+            }
+            if (best_range == nullptr) {
+                for (const auto& mapping : artifact.instruction_coverage_mappings) {
+                    if (mapping.at("address").string() == serialized_address) {
+                        best_range = &mapping.at("range");
+                        break;
+                    }
+                }
+            }
+            if (best_range == nullptr)
+                return JsonValue{};
+            const auto path = (std::filesystem::path(descriptor_.rootPath) / "recode" /
+                               function_source_relative_path(function, ".cpp"))
+                                  .lexically_normal()
+                                  .generic_string();
+            const auto& range = *best_range;
+            return object({{"documentPath", path},
+                           {"functionId", function.key.entity.value()},
+                           {"address", serialized_address},
+                           {"range", range},
+                           {"line", range.at("startLine")}});
+        }
+        return JsonValue{};
     }
 
     /// Resolves a cursor to a generated function symbol when possible.
@@ -6081,7 +6424,7 @@ private:
     }
 
     /// Returns recent-first entity matches, including category defaults for an empty query.
-    [[nodiscard]] JsonValue search_global(const JsonValue& params) const {
+    [[nodiscard]] JsonValue search_global(const JsonValue& params) {
         const auto* query_value = params.find("query");
         if (query_value == nullptr || !query_value->is_string())
             throw RpcError{-32602, "Missing or invalid parameter: query"};
@@ -6300,18 +6643,54 @@ private:
             if (filter == "all" || filter == "breakpoints") {
                 for (const auto& breakpoint : breakpoints_) {
                     if (!lowered_query.empty() &&
-                        !query_matches(breakpoint.at("id").string() + " " + breakpoint.at("entryId").string() + " " +
-                                       breakpoint.at("address").string()))
+                        !query_matches(breakpoint.at("name").string() + " " + breakpoint.at("id").string() + " " +
+                                       breakpoint.at("entryId").string() + " " + breakpoint.at("address").string()))
                         continue;
                     add_result(object({{"id", breakpoint.at("id")},
                                        {"kind", "breakpoints"},
                                        {"entityKind", "breakpoints"},
-                                       {"name", breakpoint.at("id")},
+                                       {"name", breakpoint.at("name")},
                                        {"detail", breakpoint.at("address")},
                                        {"lastModified", breakpoint.at("lastModified")},
                                        {"navigation", object({{"kind", "listing"},
                                                               {"imageId", image_id_},
                                                               {"address", breakpoint.at("address")}})}}));
+                }
+                // Live memory watchpoints are session-owned rather than PE-owned, so enumerate them on demand.
+                try {
+                    const auto sessions = debug_sessions_.handle("debug/sessions", object({}));
+                    for (const auto& session : sessions.array()) {
+                        if (session.at("kind").string() != "live")
+                            continue;
+                        const auto session_id = session.at("sessionId").string();
+                        const auto watchpoints =
+                            debug_sessions_.handle("debug/session/watchpoints", object({{"sessionId", session_id}}));
+                        for (const auto& watchpoint : watchpoints.array()) {
+                            const auto id =
+                                "watchpoint." + session_id + "." + std::to_string(watchpoint.at("id").integer());
+                            const auto name = watchpoint.at("name").string();
+                            const auto address = watchpoint.at("address").string();
+                            const auto detail = watchpoint.at("access").string() + " " +
+                                                std::to_string(watchpoint.at("size").integer()) + " byte(s) at " +
+                                                address;
+                            if (!lowered_query.empty() &&
+                                !query_matches(name + " " + id + " " + address + " " + detail))
+                                continue;
+                            add_result(object(
+                                {{"id", id},
+                                 {"kind", "breakpoints"},
+                                 {"entityKind", "breakpoints"},
+                                 {"name", name},
+                                 {"detail", detail},
+                                 {"lastModified", std::int64_t{0}},
+                                 {"navigation",
+                                  object({{"kind", "listing"}, {"imageId", image_id_}, {"address", address}})}}));
+                        }
+                    }
+                } catch (const std::exception& error) {
+                    telemetry::log(telemetry::Severity::warning, "search",
+                                   "Live watchpoints could not be included in global search",
+                                   std::array{telemetry::Field{"recode.error.type", std::string{error.what()}}});
                 }
             }
         }
@@ -6438,9 +6817,26 @@ private:
         if (kind == "breakpoints") {
             const auto iterator = std::ranges::find(
                 breakpoints_, id, [](const auto& breakpoint) { return breakpoint.at("id").string(); });
-            if (iterator == breakpoints_.end())
-                throw RpcError{-32602, "Unknown breakpoint"};
+            if (iterator == breakpoints_.end()) {
+                constexpr std::string_view prefix{"watchpoint."};
+                const auto separator = id.rfind('.');
+                if (!id.starts_with(prefix) || separator == std::string::npos || separator <= prefix.size())
+                    throw RpcError{-32602, "Unknown breakpoint"};
+                const auto session_id = id.substr(prefix.size(), separator - prefix.size());
+                std::uint64_t watchpoint_id{};
+                const auto id_text = std::string_view{id}.substr(separator + 1U);
+                const auto [end, error] =
+                    std::from_chars(id_text.data(), id_text.data() + id_text.size(), watchpoint_id);
+                if (error != std::errc{} || end != id_text.data() + id_text.size())
+                    throw RpcError{-32602, "Unknown breakpoint"};
+                static_cast<void>(debug_sessions_.handle(
+                    "debug/session/watchpoint/remove",
+                    object({{"sessionId", session_id}, {"watchpointId", static_cast<std::int64_t>(watchpoint_id)}})));
+                return object({{"deletedId", id}});
+            }
+            const auto address = iterator->at("address").string();
             breakpoints_.erase(iterator);
+            synchronize_listing_address(address, false);
             return object({{"deletedId", id}});
         }
         throw RpcError{-32001, "Native analysis entities cannot be deleted through this runtime"};
@@ -6671,6 +7067,7 @@ private:
     };
 
     std::shared_ptr<project::RuntimeCore> runtime_;
+    DebugSessionRegistry debug_sessions_;
     std::shared_ptr<api::ProjectFacade> facade_;
     Descriptor descriptor_;
     std::vector<core::FunctionSnapshot> functions_;
@@ -6687,6 +7084,7 @@ private:
     JsonValue::Array breakpoints_;
     JsonValue settings_{default_settings()};
     std::string image_id_{"no-image"};
+    std::uint64_t preferred_image_base_{};
     std::uint64_t listing_version_{};
     std::uint64_t marker_sequence_{};
     std::uint64_t service_timestamp_{};
