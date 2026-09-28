@@ -42,6 +42,11 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - [`backend_service.cppm`](backend_service.cppm) registers the debugger API,
   shuts down sessions before service teardown, and maps listing breakpoints
   between the analyzed PE image and matching loaded runtime module.
+- [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm) provides the
+  deterministic, conservative JSON-graph contraction pass for single-use
+  temporary/register COPY chains. It retains stable surviving IDs and attaches
+  original SSA node and bypassed-operation provenance; control, merge, call,
+  memory, cast, symbol-backed, multi-use, and cyclic boundaries remain visible.
 - [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm)
   covers source-address mapping and concurrent live launch/attach/breakpoint
   behavior using the checked-in debugger fixture and an attach target.

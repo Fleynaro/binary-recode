@@ -1,4 +1,4 @@
-﻿# Runtime RPC Change Review
+# Runtime RPC Change Review
 
 ## Self-Review Addendum: Decompiled Debugger Variable Storage (2026-09-27 UTC)
 
@@ -959,3 +959,74 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No new critical, high, or medium finding IDs are proposed for remediation.
+
+
+---
+
+## High P-Code Simplification Review (2026-09-28)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed the current uncommitted High P-Code graph simplification diff against this worktree's `HEAD`, limited to `runtime/rpc`.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-28.
+- [x] Assumptions: backend-produced graph node and operation IDs are unique; each candidate is a same-width, single-use register/temporary COPY with no source symbol identity.
+- [x] Source inspection: [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm), [`backend_service.cppm`](backend_service.cppm), [`CMakeLists.txt`](CMakeLists.txt), [`API.md`](API.md), and [`README.md`](README.md).
+- [x] Test inspection: synthetic simplifier tests and RPC integration coverage in [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm).
+- [x] Areas not inspected: no live Ghidra-driven workload or performance benchmark was run; the task explicitly excludes real-browser E2E and supplies synthetic graph coverage.
+- [x] Validation status: final full `cmd.exe /c build.bat all` after the instruction-target fix passed all 56/56 CTest entries (298.92 seconds).
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] Severity: medium. Finding ID and title: MEDIUM-001, simplified instructions could reference a removed intermediate COPY.
+- [x] Affected component: instruction-to-operation mapping in simplify_high_pcode_graph.
+- [x] Source reference: [high_pcode_simplifier.cppm](high_pcode_simplifier.cppm), the instruction_operation_targets resolution block; regression: [tests/backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm), ContractsCopyChainsAndRetainsStableNodeAndEdgeProvenance.
+- [x] Technical evidence and actual behavior before the fix: with copy1 -> copy2 -> add, the mapping stored copy1 -> copy2 and copy2 -> add, but instruction rewriting performed a single lookup. An instruction containing copy1 therefore retained copy2 even though that operation was removed.
+- [x] Expected behavior: every operation ID in a simplified instruction must resolve to an operation that survives in the simplified graph.
+- [x] Impact: consumers of the instruction map could not resolve the operation for source addresses corresponding to an earlier COPY in a contracted chain.
+- [x] Reproduction: create two consecutive removable COPY operations in separate source instructions, then a surviving arithmetic consumer, and simplify the graph.
+- [x] Root cause: remapping followed only the immediate consumer rather than the complete chain of removed operations.
+- [x] Recommended fix: resolve the mapping to the terminal surviving operation and path-compress every removed operation ID before rewriting instructions.
+- [x] Regression risk: an incorrect terminal target could associate a source instruction with a different surviving operation; the regression asserts all three instructions target the consumer and checks stable graph IDs/provenance.
+- [x] Relevant validation: the focused native filter passed all 7 selected GoogleTests; final build.bat all passed 56/56 CTest entries.
+- [x] Remediation status: fixed in this worktree by path-compressing instruction targets and adding the regression test.
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] Simplification retains stable IDs for surviving graph nodes and attaches original value/operation and bypassed operation/address provenance.
+- [x] Contraction is conservative around fan-out, named storage, memory/call/control/merge/cast boundaries, constants, and cyclic aliases.
+- [x] RPC mode validation and operation-count telemetry are explicit and bounded.
+
+### Reviewed Areas With No Findings
+
+- [x] Request default/invalid-mode behavior and Full/Simplified response metadata in [`backend_service.cppm`](backend_service.cppm).
+- [x] Candidate selection, cycle handling, edge rewriting, value uses, and operation provenance in [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm).
+- [x] API documentation and CMake integration in [`API.md`](API.md) and [`CMakeLists.txt`](CMakeLists.txt).
+
+### Validation Results
+
+- [x] Final `cmd.exe /c build.bat all` passed 56/56 CTest entries; the complete CTest suite took 298.92 seconds.
+- [x] The focused RPC build/filter after the instruction-remapping correction passed 7 selected GoogleTests.
+- [x] `cmd.exe /c format.bat rpc` passed after the correction.
+- [x] Earlier `cmd.exe /c tidy.bat rpc --check` passed, but clang-tidy parsed one translation unit and skipped 22 MSVC module consumers.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved implementation decision remains.
+- [x] Real-world High P-Code graphs and large-graph timing were not benchmarked; the contraction policy intentionally favors preserving ambiguous semantics.
+
+### Final Follow-Up Decision
+
+- [x] MEDIUM-001 was corrected and covered in this task; no critical, high, or medium finding IDs remain pending remediation.

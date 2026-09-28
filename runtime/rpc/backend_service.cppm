@@ -8,6 +8,7 @@ import recode.runtime.telemetry;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.debugger_sessions;
+import recode.runtime.rpc.high_pcode_simplifier;
 import analyzer;
 import std;
 
@@ -4000,18 +4001,74 @@ private:
         return source_artifacts_.at(cache_key);
     }
 
-    /// Returns the structured SSA graph and native text for one selected function.
+    /// Returns the requested Full SSA or backend-simplified graph with bounded mode and result telemetry.
     [[nodiscard]] JsonValue high_pcode_get(const JsonValue& params) const {
-        const auto& function = find_function(required_string(params, "functionId"));
-        const auto& artifact = generated_function_artifact(function);
-        return object({
-            {"functionId", function.key.entity.value()},
-            {"version", static_cast<std::int64_t>(source_version())},
-            {"text", artifact.high_pcode},
-            {"operations", artifact.high_pcode_operations},
-            {"values", artifact.high_pcode_values},
-            {"instructions", artifact.high_pcode_instructions},
-        });
+        telemetry::Span span{"high_pcode.graph.get", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "decompiler"};
+        try {
+            const auto function_id = required_string(params, "functionId");
+            const auto* requested_mode = params.find("mode");
+            const std::string mode = requested_mode == nullptr     ? "full"
+                                     : requested_mode->is_string() ? requested_mode->string()
+                                                                   : std::string{};
+            if (mode != "full" && mode != "simplified")
+                throw RpcError{-32602, "mode must be either full or simplified"};
+
+            const auto& function = find_function(function_id);
+            const auto& artifact = generated_function_artifact(function);
+            auto graph = object({
+                {"functionId", function.key.entity.value()},
+                {"version", static_cast<std::int64_t>(source_version())},
+                {"text", artifact.high_pcode},
+                {"operations", artifact.high_pcode_operations},
+                {"values", artifact.high_pcode_values},
+                {"instructions", artifact.high_pcode_instructions},
+                {"mode", "full"},
+            });
+            const auto original_operation_count = graph.at("operations").array().size();
+            span.attribute("recode.function.id", function_id);
+            span.attribute("recode.high_pcode.mode", mode);
+            span.attribute("recode.high_pcode.input_operation_count",
+                           static_cast<std::int64_t>(original_operation_count));
+
+            if (mode == "simplified") {
+                telemetry::Span simplification_span{"high_pcode.graph.simplify", telemetry::current_operation_id(),
+                                                    telemetry::SpanKind::internal, "decompiler"};
+                try {
+                    graph = simplify_high_pcode_graph(graph);
+                    const auto simplified_operation_count = graph.at("operations").array().size();
+                    simplification_span.attribute("recode.high_pcode.input_operation_count",
+                                                  static_cast<std::int64_t>(original_operation_count));
+                    simplification_span.attribute("recode.high_pcode.output_operation_count",
+                                                  static_cast<std::int64_t>(simplified_operation_count));
+                    simplification_span.attribute(
+                        "recode.high_pcode.contracted_operation_count",
+                        static_cast<std::int64_t>(original_operation_count - simplified_operation_count));
+                    simplification_span.result("completed");
+                    telemetry::log(telemetry::Severity::debug, "decompiler", "High P-Code graph simplified",
+                                   std::array{telemetry::Field{"recode.function.id", function_id},
+                                              telemetry::Field{"recode.high_pcode.input_operation_count",
+                                                               static_cast<std::int64_t>(original_operation_count)},
+                                              telemetry::Field{"recode.high_pcode.output_operation_count",
+                                                               static_cast<std::int64_t>(simplified_operation_count)},
+                                              telemetry::Field{"recode.high_pcode.contracted_operation_count",
+                                                               static_cast<std::int64_t>(original_operation_count -
+                                                                                         simplified_operation_count)},
+                                              telemetry::Field{"recode.result", std::string{"completed"}}});
+                } catch (...) {
+                    simplification_span.fail("High P-Code graph simplification failed");
+                    throw;
+                }
+            }
+
+            span.attribute("recode.high_pcode.output_operation_count",
+                           static_cast<std::int64_t>(graph.at("operations").array().size()));
+            span.result(mode);
+            return graph;
+        } catch (...) {
+            span.fail("High P-Code graph retrieval failed");
+            throw;
+        }
     }
 
     /// Adds exact declaration-token source-map entries so generated C++ parameter names resolve to stable IDs.

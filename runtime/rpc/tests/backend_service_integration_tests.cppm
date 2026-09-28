@@ -12,6 +12,7 @@ import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
+import recode.runtime.rpc.high_pcode_simplifier;
 import recode.core.debugger;
 import recode.core.pcode_opcode;
 import std;
@@ -60,6 +61,81 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
         if (entry.at("kind").string() == "instruction")
             return entry;
     throw std::runtime_error("listing page contains no instruction row");
+}
+
+/// Builds a compact value DTO with optional definition and source identity for simplifier fixtures.
+[[nodiscard]] JsonValue synthetic_high_pcode_value(std::string id, std::string kind, std::string space,
+                                                   std::int64_t size = 4, std::string defining = {},
+                                                   bool named = false) {
+    JsonValue::Object value{{"id", std::move(id)},       {"label", "value"}, {"kind", std::move(kind)},
+                            {"space", std::move(space)}, {"offset", "0x10"}, {"size", size},
+                            {"uses", JsonValue::Array{}}};
+    if (!defining.empty())
+        value.emplace("definingOperationId", std::move(defining));
+    if (named)
+        value.emplace("symbolName", "sourceVariable");
+    return JsonValue{std::move(value)};
+}
+
+/// Builds one operation DTO with the exact input/output shape consumed by the graph simplifier.
+/// @param address The operation address retained in bypassed-edge provenance.
+[[nodiscard]] JsonValue synthetic_high_pcode_operation(std::string id, std::string opcode, std::string category,
+                                                       std::vector<std::string> inputs,
+                                                       std::optional<std::string> output,
+                                                       std::string address = "0x1000") {
+    JsonValue::Array input_values;
+    input_values.reserve(inputs.size());
+    for (auto& input : inputs)
+        input_values.emplace_back(std::move(input));
+    return object({{"id", std::move(id)},
+                   {"opcode", std::move(opcode)},
+                   {"opcodeValue", std::int64_t{1}},
+                   {"address", std::move(address)},
+                   {"addressSpace", "ram"},
+                   {"category", std::move(category)},
+                   {"inputs", JsonValue{std::move(input_values)}},
+                   {"output", output ? JsonValue{std::move(*output)} : JsonValue{}},
+                   {"display", "synthetic operation"},
+                   {"clangNodeIds", JsonValue::Array{}}});
+}
+
+/// Builds a backend-shaped graph from synthetic values and operations without requiring Ghidra analysis.
+[[nodiscard]] JsonValue synthetic_high_pcode_graph(JsonValue::Array values, JsonValue::Array operations) {
+    return object({{"functionId", "fn.synthetic"},
+                   {"version", std::int64_t{1}},
+                   {"text", "synthetic high p-code"},
+                   {"operations", JsonValue{std::move(operations)}},
+                   {"values", JsonValue{std::move(values)}},
+                   {"instructions", JsonValue::Array{}},
+                   {"mode", "full"}});
+}
+
+/// Finds an operation by stable identity in a graph result and fails clearly when it is absent.
+[[nodiscard]] const JsonValue& synthetic_operation_by_id(const JsonValue& graph, std::string_view id) {
+    for (const auto& operation : graph.at("operations").array())
+        if (operation.at("id").string() == id)
+            return operation;
+    throw std::runtime_error("synthetic operation is missing: " + std::string(id));
+}
+
+/// Finds an SSA value by stable identity in a graph result and fails clearly when it is absent.
+[[nodiscard]] const JsonValue& synthetic_value_by_id(const JsonValue& graph, std::string_view id) {
+    for (const auto& value : graph.at("values").array())
+        if (value.at("id").string() == id)
+            return value;
+    throw std::runtime_error("synthetic value is missing: " + std::string(id));
+}
+
+/// Reports whether the simplifier result retains one operation identity without throwing on expected absence.
+[[nodiscard]] bool synthetic_has_operation(const JsonValue& graph, std::string_view id) {
+    return std::ranges::any_of(graph.at("operations").array(),
+                               [id](const auto& operation) { return operation.at("id").string() == id; });
+}
+
+/// Reports whether the simplifier result retains one SSA value identity without throwing on expected absence.
+[[nodiscard]] bool synthetic_has_value(const JsonValue& graph, std::string_view id) {
+    return std::ranges::any_of(graph.at("values").array(),
+                               [id](const auto& value) { return value.at("id").string() == id; });
 }
 
 /// Extracts one backend-provided half-open source range from generated text.
@@ -747,6 +823,7 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
     const auto response = service().handle("highPcode/get", object({{"functionId", function_id}}));
 
     ASSERT_EQ(response.at("functionId").string(), function_id);
+    EXPECT_EQ(response.at("mode").string(), "full");
     EXPECT_GE(response.at("version").integer(), 0);
     EXPECT_FALSE(response.at("text").string().empty());
     const auto& operations = response.at("operations").array();
@@ -794,9 +871,42 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
             EXPECT_TRUE(operation_ids.contains(operation.string()));
     }
 
+    const auto simplified =
+        service().handle("highPcode/get", object({{"functionId", function_id}, {"mode", "simplified"}}));
+    EXPECT_EQ(simplified.at("mode").string(), "simplified");
+    std::set<std::string> simplified_operation_ids;
+    std::set<std::string> simplified_value_ids;
+    for (const auto& value : simplified.at("values").array())
+        simplified_value_ids.insert(value.at("id").string());
+    for (const auto& operation : simplified.at("operations").array()) {
+        const auto& operation_id = operation.at("id").string();
+        ASSERT_TRUE(operation_ids.contains(operation_id));
+        simplified_operation_ids.insert(operation_id);
+        ASSERT_NE(operation.find("provenance"), nullptr);
+        ASSERT_NE(operation.find("inputProvenance"), nullptr);
+        EXPECT_EQ(operation.at("provenance").at("originalOperationIds").array().front().string(), operation_id);
+        EXPECT_EQ(operation.at("inputProvenance").array().size(), operation.at("inputs").array().size());
+        for (const auto& input : operation.at("inputs").array())
+            EXPECT_TRUE(simplified_value_ids.contains(input.string()));
+    }
+    for (const auto& value : simplified.at("values").array()) {
+        ASSERT_NE(value.find("provenance"), nullptr);
+        for (const auto& use : value.at("uses").array())
+            EXPECT_TRUE(simplified_operation_ids.contains(use.string()));
+    }
+    for (const auto& instruction : simplified.at("instructions").array())
+        for (const auto& operation : instruction.at("operations").array())
+            EXPECT_TRUE(simplified_operation_ids.contains(operation.string()));
+    for (const auto& operation : operations)
+        if (operation.at("category").string() == "merge")
+            EXPECT_TRUE(simplified_operation_ids.contains(operation.at("id").string()));
+
     expect_rpc_error([&] { return service().handle("highPcode/get", object({})); }, -32602, "functionId");
     expect_rpc_error([&] { return service().handle("highPcode/get", object({{"functionId", "missing"}})); }, -32602,
                      "Unknown function");
+    expect_rpc_error(
+        [&] { return service().handle("highPcode/get", object({{"functionId", function_id}, {"mode", "invalid"}})); },
+        -32602, "mode must be either full or simplified");
 }
 
 /// Verifies that decompiler symbols retain their storage address and current source name for debugger evaluation.
@@ -3074,6 +3184,148 @@ TEST_F(BackendServiceIntegrationTest, ProjectCloseReturnsClosedSnapshot) {
     EXPECT_TRUE(service().handle("listing/breakpoints", object({})).array().empty());
     EXPECT_TRUE(service().handle("source/tree", object({})).at("files").array().empty());
     EXPECT_FALSE(std::filesystem::exists(project_root_ / "recode"));
+}
+
+/// Verifies that consecutive single-use temporaries contract to one semantic dependency with complete provenance.
+TEST(HighPcodeSimplifierTest, ContractsCopyChainsAndRetainsStableNodeAndEdgeProvenance) {
+    auto graph = synthetic_high_pcode_graph(
+        {synthetic_high_pcode_value("vn.source", "register", "register"),
+         synthetic_high_pcode_value("vn.tmp1", "temporary", "unique", 4, "op.copy1"),
+         synthetic_high_pcode_value("vn.tmp2", "temporary", "unique", 4, "op.copy2"),
+         synthetic_high_pcode_value("vn.sum", "temporary", "unique", 4, "op.add")},
+        {synthetic_high_pcode_operation("op.copy1", "COPY", "other", {"vn.source"}, "vn.tmp1", "0x1001"),
+         synthetic_high_pcode_operation("op.copy2", "COPY", "other", {"vn.tmp1"}, "vn.tmp2", "0x1002"),
+         synthetic_high_pcode_operation("op.add", "INT_ADD", "arithmetic", {"vn.tmp2"}, "vn.sum"),
+         synthetic_high_pcode_operation("op.return", "RETURN", "branch", {"vn.sum"}, std::nullopt)});
+    graph.object().insert_or_assign(
+        "instructions",
+        JsonValue::Array{
+            object({{"address", "0x1001"}, {"length", std::int64_t{1}}, {"operations", JsonValue::Array{"op.copy1"}}}),
+            object({{"address", "0x1002"}, {"length", std::int64_t{1}}, {"operations", JsonValue::Array{"op.copy2"}}}),
+            object({{"address", "0x1003"}, {"length", std::int64_t{1}}, {"operations", JsonValue::Array{"op.add"}}})});
+
+    const auto simplified = simplify_high_pcode_graph(graph);
+    EXPECT_EQ(simplified.at("mode").string(), "simplified");
+    ASSERT_EQ(simplified.at("operations").array().size(), 2U);
+    EXPECT_EQ(synthetic_operation_by_id(simplified, "op.add").at("inputs").array().front().string(), "vn.source");
+    EXPECT_FALSE(synthetic_has_operation(simplified, "op.copy1"));
+    EXPECT_FALSE(synthetic_has_value(simplified, "vn.tmp2"));
+
+    const auto& edge_provenance = synthetic_operation_by_id(simplified, "op.add").at("inputProvenance").array().front();
+    EXPECT_EQ(edge_provenance.at("sourceValueId").string(), "vn.source");
+    ASSERT_EQ(edge_provenance.at("originalValueIds").array().size(), 3U);
+    EXPECT_EQ(edge_provenance.at("originalValueIds").array()[1].string(), "vn.tmp1");
+    EXPECT_EQ(edge_provenance.at("originalValueIds").array()[2].string(), "vn.tmp2");
+    ASSERT_EQ(edge_provenance.at("bypassedOperationIds").array().size(), 2U);
+    EXPECT_EQ(edge_provenance.at("bypassedOperationIds").array()[0].string(), "op.copy1");
+    EXPECT_EQ(edge_provenance.at("bypassedOperationIds").array()[1].string(), "op.copy2");
+    ASSERT_EQ(edge_provenance.at("bypassedOperationAddresses").array().size(), 2U);
+    EXPECT_EQ(edge_provenance.at("bypassedOperationAddresses").array()[0].string(), "0x1001");
+    EXPECT_EQ(edge_provenance.at("bypassedOperationAddresses").array()[1].string(), "0x1002");
+    EXPECT_EQ(synthetic_operation_by_id(simplified, "op.add").at("id").string(), "op.add");
+    ASSERT_EQ(simplified.at("instructions").array().size(), 3U);
+    for (const auto& instruction : simplified.at("instructions").array()) {
+        ASSERT_EQ(instruction.at("operations").array().size(), 1U);
+        EXPECT_EQ(instruction.at("operations").array().front().string(), "op.add");
+    }
+    EXPECT_EQ(simplified.stringify(), simplify_high_pcode_graph(graph).stringify());
+}
+
+/// Verifies that fan-out aliases remain explicit when contraction would hide their shared dependency meaning.
+TEST(HighPcodeSimplifierTest, PreservesCopyValuesWithMultipleConsumers) {
+    auto graph = synthetic_high_pcode_graph(
+        {synthetic_high_pcode_value("vn.source", "register", "register"),
+         synthetic_high_pcode_value("vn.shared", "temporary", "unique", 4, "op.copy"),
+         synthetic_high_pcode_value("vn.add-result", "temporary", "unique", 4, "op.add"),
+         synthetic_high_pcode_value("vn.sub-result", "temporary", "unique", 4, "op.sub")},
+        {synthetic_high_pcode_operation("op.copy", "COPY", "other", {"vn.source"}, "vn.shared"),
+         synthetic_high_pcode_operation("op.add", "INT_ADD", "arithmetic", {"vn.shared"}, "vn.add-result"),
+         synthetic_high_pcode_operation("op.sub", "INT_SUB", "arithmetic", {"vn.shared"}, "vn.sub-result")});
+
+    const auto simplified = simplify_high_pcode_graph(graph);
+    EXPECT_TRUE(synthetic_has_operation(simplified, "op.copy"));
+    EXPECT_TRUE(synthetic_has_value(simplified, "vn.shared"));
+    EXPECT_EQ(synthetic_operation_by_id(simplified, "op.add").at("inputs").array().front().string(), "vn.shared");
+    EXPECT_EQ(synthetic_operation_by_id(simplified, "op.sub").at("inputs").array().front().string(), "vn.shared");
+}
+
+/// Verifies that PHI, casts, memory operations, calls, returns, and branches retain their adjacent copy boundaries.
+TEST(HighPcodeSimplifierTest, PreservesCopiesAtSemanticBoundaries) {
+    const std::array boundaries{std::pair{"MULTIEQUAL", "merge"}, std::pair{"INT_ZEXT", "cast"},
+                                std::pair{"LOAD", "memory"},      std::pair{"STORE", "memory"},
+                                std::pair{"CALL", "call"},        std::pair{"CALLIND", "call"},
+                                std::pair{"CBRANCH", "branch"},   std::pair{"RETURN", "branch"}};
+    for (const auto& [opcode, category] : boundaries) {
+        JsonValue::Array values{synthetic_high_pcode_value("vn.source", "register", "register"),
+                                synthetic_high_pcode_value("vn.copy", "temporary", "unique", 4, "op.copy"),
+                                synthetic_high_pcode_value("vn.result", "temporary", "unique", 4, "op.boundary")};
+        const std::optional<std::string> output =
+            opcode == "STORE" || opcode == "CALL" || opcode == "CALLIND" || opcode == "CBRANCH" || opcode == "RETURN"
+                ? std::nullopt
+                : std::optional<std::string>{"vn.result"};
+        JsonValue::Array operations{
+            synthetic_high_pcode_operation("op.copy", "COPY", "other", {"vn.source"}, "vn.copy"),
+            synthetic_high_pcode_operation("op.boundary", opcode, category, {"vn.copy"}, output)};
+        const auto simplified =
+            simplify_high_pcode_graph(synthetic_high_pcode_graph(std::move(values), std::move(operations)));
+        EXPECT_TRUE(synthetic_has_operation(simplified, "op.copy")) << opcode;
+        EXPECT_EQ(synthetic_operation_by_id(simplified, "op.boundary").at("inputs").array().front().string(), "vn.copy")
+            << opcode;
+    }
+}
+
+/// Verifies that a literal constant remains available after its single-use temporary copy is contracted.
+TEST(HighPcodeSimplifierTest, PreservesConstantInputsDuringContraction) {
+    auto graph = synthetic_high_pcode_graph(
+        {synthetic_high_pcode_value("vn.constant", "constant", "const"),
+         synthetic_high_pcode_value("vn.temporary", "temporary", "unique", 4, "op.copy"),
+         synthetic_high_pcode_value("vn.result", "temporary", "unique", 4, "op.add")},
+        {synthetic_high_pcode_operation("op.copy", "COPY", "other", {"vn.constant"}, "vn.temporary"),
+         synthetic_high_pcode_operation("op.add", "INT_ADD", "arithmetic", {"vn.temporary"}, "vn.result")});
+
+    const auto simplified = simplify_high_pcode_graph(graph);
+    EXPECT_TRUE(synthetic_has_value(simplified, "vn.constant"));
+    EXPECT_FALSE(synthetic_has_value(simplified, "vn.temporary"));
+    EXPECT_FALSE(synthetic_has_operation(simplified, "op.copy"));
+    EXPECT_EQ(synthetic_operation_by_id(simplified, "op.add").at("inputs").array().front().string(), "vn.constant");
+}
+
+/// Verifies that source-symbol-backed outputs remain explicit rather than being mistaken for disposable temporaries.
+TEST(HighPcodeSimplifierTest, PreservesNamedStorageAliases) {
+    auto graph = synthetic_high_pcode_graph(
+        {synthetic_high_pcode_value("vn.constant", "constant", "const"),
+         synthetic_high_pcode_value("vn.named", "temporary", "unique", 4, "op.copy", true),
+         synthetic_high_pcode_value("vn.result", "temporary", "unique", 4, "op.add")},
+        {synthetic_high_pcode_operation("op.copy", "COPY", "other", {"vn.constant"}, "vn.named"),
+         synthetic_high_pcode_operation("op.add", "INT_ADD", "arithmetic", {"vn.named"}, "vn.result")});
+
+    const auto simplified = simplify_high_pcode_graph(graph);
+    EXPECT_TRUE(synthetic_has_value(simplified, "vn.constant"));
+    EXPECT_TRUE(synthetic_has_value(simplified, "vn.named"));
+    EXPECT_TRUE(synthetic_has_operation(simplified, "op.copy"));
+}
+
+/// Verifies that loop-carried PHI edges and indirect address computations are preserved without cycles or aliasing.
+TEST(HighPcodeSimplifierTest, PreservesLoopCarriedAndIndirectMemoryDependencies) {
+    auto graph = synthetic_high_pcode_graph(
+        {synthetic_high_pcode_value("vn.entry", "register", "register"),
+         synthetic_high_pcode_value("vn.loop", "temporary", "unique", 8, "op.phi"),
+         synthetic_high_pcode_value("vn.address", "temporary", "unique", 8, "op.pointer"),
+         synthetic_high_pcode_value("vn.carried", "temporary", "unique", 8, "op.copy"),
+         synthetic_high_pcode_value("vn.loaded", "memory", "ram", 4, "op.load")},
+        {synthetic_high_pcode_operation("op.copy", "COPY", "other", {"vn.loop"}, "vn.carried"),
+         synthetic_high_pcode_operation("op.phi", "MULTIEQUAL", "merge", {"vn.entry", "vn.carried"}, "vn.loop"),
+         synthetic_high_pcode_operation("op.pointer", "PTRADD", "arithmetic", {"vn.entry"}, "vn.address"),
+         synthetic_high_pcode_operation("op.load", "LOAD", "memory", {"vn.address"}, "vn.loaded"),
+         synthetic_high_pcode_operation("op.indirect_call", "CALLIND", "call", {"vn.loaded"}, std::nullopt)});
+
+    const auto simplified = simplify_high_pcode_graph(graph);
+    EXPECT_TRUE(synthetic_has_operation(simplified, "op.copy"));
+    EXPECT_TRUE(synthetic_has_operation(simplified, "op.phi"));
+    EXPECT_TRUE(synthetic_has_operation(simplified, "op.pointer"));
+    EXPECT_TRUE(synthetic_has_operation(simplified, "op.load"));
+    EXPECT_TRUE(synthetic_has_operation(simplified, "op.indirect_call"));
+    EXPECT_EQ(simplified.at("operations").array().size(), graph.at("operations").array().size());
 }
 
 } // namespace
