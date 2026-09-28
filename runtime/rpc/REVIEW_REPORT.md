@@ -1030,3 +1030,68 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] MEDIUM-001 was corrected and covered in this task; no critical, high, or medium finding IDs remain pending remediation.
+
+---
+
+## Self-Review Addendum: High P-Code Edge-Only Temporaries (2026-09-28 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed native simplified-value eligibility, response telemetry, RPC documentation, and their synthetic and fixture coverage.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-28 UTC.
+- [x] Reviewed diff: current uncommitted changes in `runtime/rpc` against this worktree's `HEAD`.
+- [x] Source inspection: [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm), [`backend_service.cppm`](backend_service.cppm), [`API.md`](API.md), and [`backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm).
+- [x] Test inspection: conservative COPY tests plus the new edge-only eligibility/fan-out case and `FUN_140001A00` integration assertions.
+- [x] Assumptions: semantic operations remain authoritative; `edgeOnlyValueIds` is presentation guidance and the full surviving SSA values/operation references remain in the response.
+- [x] Validation status: native RPC modules and test binary compiled; the focused CTest target passed from the isolated build directory; RPC formatting and the read-only tidy check passed.
+- [x] Areas not inspected/executed: no full-project CTest run or live UI/native-backend session was performed.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No findings require remediation; no finding IDs are open.
+
+### Verified Strengths
+
+- [x] Edge-only eligibility is limited to unnamed unique-space temporaries with an exact surviving producer and at least one consumer.
+- [x] `edgeOnlyValueIds` is computed after COPY contraction and value-use rewriting, so edge metadata matches the returned graph.
+- [x] Telemetry records the number of values rendered as edges without logging graph payloads.
+
+### Reviewed Areas With No Findings
+
+- [x] COPY-chain contraction and existing semantic boundary behavior remain unchanged.
+- [x] The edge-only selection leaves operation/value identities, operation inputs/outputs, and values in the backend response.
+- [x] The API entry distinguishes removed COPY operations from temporary values rendered as labeled edges.
+
+### Validation Results
+
+- [x] The isolated `build.bat rpc` build compiled and linked the backend and RPC test binary; its filtered CTest run passed. The wrapper's final publication step returned non-zero because the already-running process held the default publication executable open.
+- [x] `GTEST_FILTER='HighPcodeSimplifierTest.*:BackendServiceIntegrationTest.HighPcodeQueryExposesStructuredSsaForKnownFunction' ctest --test-dir build-edge-labels -R '^recode_runtime_rpc_tests$' --output-on-failure`: passed, 1/1 CTest target in 24.38 seconds.
+- [x] `format.bat rpc`: passed, 23 files checked/formatted; only the three intended C++ files are changed.
+- [x] `tidy.bat rpc --check`: passed; clang-tidy processed 1 file and skipped 22 MSVC module consumers.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved implementation decision remains.
+- [x] A backend executable built before this change will not emit `edgeOnlyValueIds`; the feature requires restarting with an updated native backend. The currently running backend prevented publishing to the default build directory.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs remain open; no remediation IDs are proposed.

@@ -4037,6 +4037,7 @@ private:
                 try {
                     graph = simplify_high_pcode_graph(graph);
                     const auto simplified_operation_count = graph.at("operations").array().size();
+                    const auto edge_only_value_count = graph.at("edgeOnlyValueIds").array().size();
                     simplification_span.attribute("recode.high_pcode.input_operation_count",
                                                   static_cast<std::int64_t>(original_operation_count));
                     simplification_span.attribute("recode.high_pcode.output_operation_count",
@@ -4044,6 +4045,8 @@ private:
                     simplification_span.attribute(
                         "recode.high_pcode.contracted_operation_count",
                         static_cast<std::int64_t>(original_operation_count - simplified_operation_count));
+                    simplification_span.attribute("recode.high_pcode.edge_only_value_count",
+                                                  static_cast<std::int64_t>(edge_only_value_count));
                     simplification_span.result("completed");
                     telemetry::log(telemetry::Severity::debug, "decompiler", "High P-Code graph simplified",
                                    std::array{telemetry::Field{"recode.function.id", function_id},
@@ -4054,6 +4057,8 @@ private:
                                               telemetry::Field{"recode.high_pcode.contracted_operation_count",
                                                                static_cast<std::int64_t>(original_operation_count -
                                                                                          simplified_operation_count)},
+                                              telemetry::Field{"recode.high_pcode.edge_only_value_count",
+                                                               static_cast<std::int64_t>(edge_only_value_count)},
                                               telemetry::Field{"recode.result", std::string{"completed"}}});
                 } catch (...) {
                     simplification_span.fail("High P-Code graph simplification failed");

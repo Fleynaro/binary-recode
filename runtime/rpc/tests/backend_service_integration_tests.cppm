@@ -63,13 +63,29 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
     throw std::runtime_error("listing page contains no instruction row");
 }
 
-/// Builds a compact value DTO with optional definition and source identity for simplifier fixtures.
+/// Builds a compact value DTO with optional definition, source identity, and declared consumer identities.
+/// @param id Stable SSA value ID used by the synthetic graph.
+/// @param kind Semantic value kind retained by the viewer.
+/// @param space Native storage space used to determine whether the value is a disposable unique temporary.
+/// @param size Storage width in bytes.
+/// @param defining Defining operation ID, or an empty string when the value has no definition.
+/// @param named Whether the fixture represents a source-named value that must remain explicit.
+/// @param uses Consumer operation IDs declared by the value record.
+/// @return A JSON object with the fields consumed by the graph simplifier.
 [[nodiscard]] JsonValue synthetic_high_pcode_value(std::string id, std::string kind, std::string space,
-                                                   std::int64_t size = 4, std::string defining = {},
-                                                   bool named = false) {
-    JsonValue::Object value{{"id", std::move(id)},       {"label", "value"}, {"kind", std::move(kind)},
-                            {"space", std::move(space)}, {"offset", "0x10"}, {"size", size},
-                            {"uses", JsonValue::Array{}}};
+                                                   std::int64_t size = 4, std::string defining = {}, bool named = false,
+                                                   std::vector<std::string> uses = {}) {
+    JsonValue::Array consumer_ids;
+    consumer_ids.reserve(uses.size());
+    for (auto& use : uses)
+        consumer_ids.emplace_back(std::move(use));
+    JsonValue::Object value{{"id", std::move(id)},
+                            {"label", "value"},
+                            {"kind", std::move(kind)},
+                            {"space", std::move(space)},
+                            {"offset", "0x10"},
+                            {"size", size},
+                            {"uses", JsonValue{std::move(consumer_ids)}}};
     if (!defining.empty())
         value.emplace("definingOperationId", std::move(defining));
     if (named)
@@ -900,6 +916,26 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
     for (const auto& operation : operations)
         if (operation.at("category").string() == "merge")
             EXPECT_TRUE(simplified_operation_ids.contains(operation.at("id").string()));
+
+    const auto edge_label_function_id = function_id_at_entry("0x140001A00");
+    const auto edge_label_graph =
+        service().handle("highPcode/get", object({{"functionId", edge_label_function_id}, {"mode", "simplified"}}));
+    ASSERT_NE(edge_label_graph.find("edgeOnlyValueIds"), nullptr);
+    ASSERT_FALSE(edge_label_graph.at("edgeOnlyValueIds").array().empty());
+    std::unordered_map<std::string, const JsonValue*> edge_label_values;
+    for (const auto& value : edge_label_graph.at("values").array())
+        edge_label_values.emplace(value.at("id").string(), &value);
+    std::unordered_map<std::string, const JsonValue*> edge_label_operations;
+    for (const auto& operation : edge_label_graph.at("operations").array())
+        edge_label_operations.emplace(operation.at("id").string(), &operation);
+    for (const auto& edge_value_id : edge_label_graph.at("edgeOnlyValueIds").array()) {
+        const auto& edge_value = *edge_label_values.at(edge_value_id.string());
+        EXPECT_EQ(edge_value.at("kind").string(), "temporary");
+        EXPECT_EQ(edge_value.at("space").string(), "unique");
+        EXPECT_FALSE(edge_value.at("uses").array().empty());
+        const auto& definition = *edge_label_operations.at(edge_value.at("definingOperationId").string());
+        EXPECT_EQ(definition.at("output").string(), edge_value_id.string());
+    }
 
     expect_rpc_error([&] { return service().handle("highPcode/get", object({})); }, -32602, "functionId");
     expect_rpc_error([&] { return service().handle("highPcode/get", object({{"functionId", "missing"}})); }, -32602,
@@ -3326,6 +3362,37 @@ TEST(HighPcodeSimplifierTest, PreservesLoopCarriedAndIndirectMemoryDependencies)
     EXPECT_TRUE(synthetic_has_operation(simplified, "op.load"));
     EXPECT_TRUE(synthetic_has_operation(simplified, "op.indirect_call"));
     EXPECT_EQ(simplified.at("operations").array().size(), graph.at("operations").array().size());
+}
+
+/// Verifies only well-formed, unnamed unique temporaries become edge labels while SSA records remain intact.
+TEST(HighPcodeSimplifierTest, MarksSafeTemporaryResultsForLabeledEdgesAndPreservesFanOut) {
+    auto graph = synthetic_high_pcode_graph(
+        {synthetic_high_pcode_value("vn.source", "register", "register"),
+         synthetic_high_pcode_value("vn.temporary", "temporary", "unique", 4, "op.producer", false, {"op.consumer"}),
+         synthetic_high_pcode_value("vn.shared", "temporary", "unique", 4, "op.shared", false,
+                                    {"op.consumer", "op.second_consumer"}),
+         synthetic_high_pcode_value("vn.named", "temporary", "unique", 4, "op.named", true, {"op.consumer"}),
+         synthetic_high_pcode_value("vn.register", "register", "register", 4, "op.register", false, {"op.consumer"}),
+         synthetic_high_pcode_value("vn.dead", "temporary", "unique", 4, "op.dead")},
+        {synthetic_high_pcode_operation("op.producer", "INT_ADD", "arithmetic", {"vn.source"}, "vn.temporary"),
+         synthetic_high_pcode_operation("op.shared", "INT_SUB", "arithmetic", {"vn.source"}, "vn.shared"),
+         synthetic_high_pcode_operation("op.named", "INT_ADD", "arithmetic", {"vn.source"}, "vn.named"),
+         synthetic_high_pcode_operation("op.register", "INT_ADD", "arithmetic", {"vn.source"}, "vn.register"),
+         synthetic_high_pcode_operation("op.dead", "INT_ADD", "arithmetic", {"vn.source"}, "vn.dead"),
+         synthetic_high_pcode_operation("op.consumer", "INT_MULT", "arithmetic",
+                                        {"vn.temporary", "vn.shared", "vn.named", "vn.register"}, std::nullopt),
+         synthetic_high_pcode_operation("op.second_consumer", "INT_EQUAL", "comparison", {"vn.shared"}, std::nullopt)});
+
+    const auto simplified = simplify_high_pcode_graph(graph);
+    const auto& edge_only_ids = simplified.at("edgeOnlyValueIds").array();
+    ASSERT_EQ(edge_only_ids.size(), 2U);
+    EXPECT_EQ(edge_only_ids[0].string(), "vn.temporary");
+    EXPECT_EQ(edge_only_ids[1].string(), "vn.shared");
+    for (const auto value_id : {"vn.temporary", "vn.shared", "vn.named", "vn.register", "vn.dead"})
+        EXPECT_TRUE(synthetic_has_value(simplified, value_id)) << value_id;
+    EXPECT_EQ(synthetic_operation_by_id(simplified, "op.consumer").at("inputs").array().size(), 4U);
+    EXPECT_EQ(synthetic_operation_by_id(simplified, "op.second_consumer").at("inputs").array().front().string(),
+              "vn.shared");
 }
 
 } // namespace

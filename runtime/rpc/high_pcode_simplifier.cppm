@@ -5,7 +5,7 @@ import std;
 
 export namespace recode::runtime::rpc {
 
-/// Contracts safe, single-use temporary COPY chains and records their original SSA provenance.
+/// Contracts safe COPY chains and identifies temporary SSA values the viewer may represent as labeled edges.
 /// @param full_graph A complete backend-owned High P-Code graph in the shared RPC JSON shape.
 /// @return A Simplified graph with stable surviving IDs, rewritten dependencies, and provenance.
 /// @throws std::exception when the input graph violates the required RPC JSON shape.
@@ -143,9 +143,58 @@ void attach_node_provenance(JsonValue& node, std::vector<std::string> operation_
                    {"bypassedOperationAddresses", string_array(alias.bypassed_operation_addresses)}});
 }
 
+/// Selects unnamed unique SSA temporaries that can be drawn as direct, labeled operation edges.
+/// @param values The simplified value records after COPY contraction and use rewriting.
+/// @param operations The surviving operations whose input and output identities define graph flow.
+/// @return Value IDs with one valid producer, at least one consumer, and consistent def-use metadata.
+[[nodiscard]] JsonValue edge_only_values(const JsonValue::Array& values, const JsonValue::Array& operations) {
+    std::unordered_map<std::string, const JsonValue*> values_by_id;
+    std::unordered_map<std::string, const JsonValue*> operations_by_id;
+    std::unordered_map<std::string, std::unordered_set<std::string>> consumers_by_value;
+    values_by_id.reserve(values.size());
+    operations_by_id.reserve(operations.size());
+    consumers_by_value.reserve(values.size());
+    for (const auto& value : values)
+        values_by_id.emplace(string_member(value, "id"), &value);
+    for (const auto& operation : operations) {
+        const auto& operation_id = string_member(operation, "id");
+        operations_by_id.emplace(operation_id, &operation);
+        for (const auto& input : operation.at("inputs").array())
+            consumers_by_value[input.string()].insert(operation_id);
+    }
+
+    JsonValue::Array result;
+    for (const auto& value : values) {
+        if (string_member(value, "kind") != "temporary" || string_member(value, "space") != "unique" ||
+            has_semantic_identity(value))
+            continue;
+
+        const auto value_id = string_member(value, "id");
+        const auto* definition = value.find("definingOperationId");
+        if (definition == nullptr || !definition->is_string())
+            continue;
+        const auto producer = operations_by_id.find(definition->string());
+        if (producer == operations_by_id.end() || producer->second->at("output").is_null() ||
+            producer->second->at("output").string() != value_id)
+            continue;
+
+        const auto consumers = consumers_by_value.find(value_id);
+        if (consumers == consumers_by_value.end() || consumers->second.empty())
+            continue;
+        std::unordered_set<std::string> declared_uses;
+        for (const auto& use : value.at("uses").array())
+            declared_uses.insert(use.string());
+        if (declared_uses != consumers->second)
+            continue;
+
+        result.emplace_back(value_id);
+    }
+    return JsonValue{std::move(result)};
+}
+
 } // namespace
 
-/// Contracts safe, single-use temporary COPY chains and records their original SSA provenance.
+/// Contracts safe COPY chains, records SSA provenance, and marks verified temporaries for labeled-edge rendering.
 JsonValue simplify_high_pcode_graph(const JsonValue& full_graph) {
     if (!full_graph.is_object() || !full_graph.at("operations").is_array() || !full_graph.at("values").is_array())
         throw std::invalid_argument("High P-Code graph must contain operation and value arrays");
@@ -345,9 +394,11 @@ JsonValue simplify_high_pcode_graph(const JsonValue& full_graph) {
                                                         JsonValue{std::move(rewritten_instruction_operations)});
         simplified_instructions.push_back(std::move(rewritten_instruction));
     }
+    const auto edge_only_value_ids = edge_only_values(simplified_values, simplified_operations);
     graph.insert_or_assign("mode", "simplified");
     graph.insert_or_assign("operations", JsonValue{std::move(simplified_operations)});
     graph.insert_or_assign("values", JsonValue{std::move(simplified_values)});
+    graph.insert_or_assign("edgeOnlyValueIds", edge_only_value_ids);
     graph.insert_or_assign("instructions", JsonValue{std::move(simplified_instructions)});
     return JsonValue{std::move(graph)};
 }
