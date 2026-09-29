@@ -24,7 +24,7 @@ TEST(ArchitectureIntegrationTest, FullPeRuntimePipelineProducesProjectionAndRepo
     ASSERT_TRUE(result) << (result ? "" : result.error());
 }
 
-/// Verifies three exact PE functions produce C through loading, analysis, and the real native decompiler.
+/// Verifies exact PE functions retain their persisted CFGs and produce C through the native decompiler.
 TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
     const auto root = std::filesystem::path(RECODE_INTEGRATION_ROOT);
     const auto fixture = root / "services" / "analyzers" / "tests" / "data" / "test_analyzers_integration.exe";
@@ -52,6 +52,16 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
 
     const auto loaded = facade->load();
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    const auto initially_loaded_functions = facade->query()->functions();
+    const auto initial_conditional_function = std::ranges::find_if(
+        initially_loaded_functions, [](const auto& function) { return function.key.entry.offset == 0x1400013A0; });
+    ASSERT_NE(initial_conditional_function, initially_loaded_functions.end());
+    // The PE seed must expose its branch graph before the optional legacy analysis pass runs.
+    ASSERT_EQ(initial_conditional_function->blocks.size(), 3U);
+    EXPECT_EQ(initial_conditional_function->blocks[0].instruction_starts.front(), 0x1400013A0U);
+    EXPECT_EQ(initial_conditional_function->blocks[1].instruction_starts.front(), 0x1400013AFU);
+    EXPECT_EQ(initial_conditional_function->blocks[2].instruction_starts.front(), 0x1400013C3U);
+    ASSERT_EQ(initial_conditional_function->blocks[0].successors.size(), 2U);
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
 
@@ -67,6 +77,21 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
         if (function == functions.end()) {
             ADD_FAILURE() << "The real PE projection is missing function 0x" << std::hex << entry;
             continue;
+        }
+
+        if (entry == 0x1400013A0) {
+            // This conditional-branch fixture must survive function-event serialization and projection replay as three
+            // blocks.
+            ASSERT_EQ(function->blocks.size(), 3U);
+            const auto block_start = [](const auto& block) { return block.ranges.ranges().front().start.offset; };
+            EXPECT_EQ(block_start(function->blocks[0]), 0x1400013A0U);
+            EXPECT_EQ(block_start(function->blocks[1]), 0x1400013AFU);
+            EXPECT_EQ(block_start(function->blocks[2]), 0x1400013C3U);
+            ASSERT_EQ(function->blocks[0].successors.size(), 2U);
+            EXPECT_NE(std::ranges::find(function->blocks[0].successors, function->blocks[1].id),
+                      function->blocks[0].successors.end());
+            EXPECT_NE(std::ranges::find(function->blocks[0].successors, function->blocks[2].id),
+                      function->blocks[0].successors.end());
         }
 
         std::string body_ranges;

@@ -301,3 +301,61 @@
 ### Reviewer Sign-off
 
 - [x] Reviewed the test diff and found no actionable defect.
+
+## Self-Review Addendum: Persisted CFG and Conditional Branches (2026-09-29 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: Reviewed [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm): the exact PE fixture CFG leaders, edge kinds, branch instruction ownership, and block-entry flags.
+- [x] Reviewed diff: working-tree changes against HEAD 4352aeb on branch main.
+- [x] Reviewer and date: Codex implementation self-review, 2026-09-29 UTC.
+- [x] Assumptions: direct decoded branch targets, valid fallthrough addresses, and persisted instruction facts define the CFG available to the viewer.
+- [x] Source and regression-test inspection completed for the scope stated above.
+- [x] Validation status recorded below.
+- [x] Not inspected: no live user runtime RPC instance was discoverable, so the active VS Code process could not be queried; the checked-in PE fixture exercises the same backend path.
+
+### Findings by Severity
+
+#### critical
+- [x] No findings in this task diff.
+
+#### high
+- [x] No findings in this task diff.
+
+#### medium
+- [x] No findings in this task diff.
+
+#### low
+- [x] No findings in this task diff.
+
+### Verified Strengths
+
+- [x] The fixture function at 0x1400013A0 is split at the conditional branch fallthrough 0x1400013AF and taken target 0x1400013C3.
+- [x] Function-state events retain block ownership and topology; projection replay and RPC return those facts.
+- [x] The RPC response distinguishes taken and fallthrough edges and reports each instruction's actual owning block.
+
+### Reviewed Areas With No Findings
+
+- [x] Compatibility with older blockless function events is covered by canonical-flow reconstruction.
+- [x] CFG facts are available before the optional legacy analysis pass and remain present after projection replay.
+- [x] The generated Markdown changes only reflect newly visible block counts and CFG event fields.
+
+### Validation Results
+
+- [x] `RECODE_BUILD_DIR=C:\RE\re\build-cfg-verification .\build.bat all`: full build completed and all 56/56 CTest suites passed (CTest elapsed 349.07 seconds).
+- [x] Focused core CFG/event tests passed 2/2; the RPC conditional-branch test passed 1/1; both focused integration scenarios passed 1/1 each.
+- [x] `format.bat core`, `format.bat runtime`, `format.bat tests` and read-only `tidy.bat core --check`, `tidy.bat runtime --check`, `tidy.bat tests --check` completed. Clang-tidy skipped MSVC module consumers because it cannot read their `.ifc` imports.
+- [x] `git diff --check` passed.
+
+### Unresolved Questions
+
+- [x] None blocking for the checked-in fixture and current event/runtime contracts.
+- [x] Live-instance behavior remains unverified because runtime RPC discovery returned no live process.
+
+### Residual Risks
+
+- [x] A legacy event can be reconstructed only when its canonical instruction-flow records remain available; absence of both block facts and instructions leaves no graph to infer.
+
+### Final Follow-up Decision
+
+- [x] No critical, high, or medium finding from this diff requires remediation; unrelated historical findings already recorded elsewhere in this report were not reassessed.

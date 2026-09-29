@@ -609,6 +609,94 @@ private:
             function.body.add(core::AddressRange{function.key.entry, core::Address{function.key.entry.space, *end}});
             function.analysis_status = fields.contains("status") ? fields.at("status") : "materialized";
             function.no_return = fields.contains("no_return") && fields.at("no_return") == "1";
+            // Old snapshots omit these optional fields; new ones replay the complete CFG instead of losing it.
+            const auto bounded_count = [&](std::string_view field) -> core::Result<std::uint64_t> {
+                if (!fields.contains(std::string{field}))
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Function state event is missing " + std::string{field}));
+                auto value = number(field);
+                if (!value || *value > fields.size())
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::event_corrupt,
+                                          "Function state event contains an invalid collection count"));
+                return *value;
+            };
+            if (fields.contains("instruction_start_count")) {
+                auto count = bounded_count("instruction_start_count");
+                if (!count)
+                    return std::unexpected(count.error());
+                function.instruction_starts.reserve(static_cast<std::size_t>(*count));
+                for (std::uint64_t index = 0; index < *count; ++index) {
+                    const auto field = "instruction_start." + std::to_string(index);
+                    auto start = number(field);
+                    if (!fields.contains(field) || !start)
+                        return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                 "Function instruction-start list is incomplete"));
+                    function.instruction_starts.push_back(*start);
+                }
+            }
+            if (fields.contains("block_count")) {
+                auto block_count = bounded_count("block_count");
+                if (!block_count)
+                    return std::unexpected(block_count.error());
+                function.blocks.reserve(static_cast<std::size_t>(*block_count));
+                for (std::uint64_t block_index = 0; block_index < *block_count; ++block_index) {
+                    const auto prefix = "block." + std::to_string(block_index) + ".";
+                    auto id = require(prefix + "id");
+                    auto kind = number(prefix + "kind");
+                    auto range_count = bounded_count(prefix + "range_count");
+                    auto instruction_count = bounded_count(prefix + "instruction_count");
+                    auto successor_count = bounded_count(prefix + "successor_count");
+                    auto predecessor_count = bounded_count(prefix + "predecessor_count");
+                    if (!id || !kind || !range_count || !instruction_count || !successor_count || !predecessor_count ||
+                        !fields.contains(prefix + "kind") || !fields.contains(prefix + "range_count") ||
+                        !fields.contains(prefix + "instruction_count") ||
+                        !fields.contains(prefix + "successor_count") ||
+                        !fields.contains(prefix + "predecessor_count") ||
+                        *kind > std::to_underlying(core::BasicBlockKind::unknown))
+                        return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                 "Function basic-block metadata is invalid"));
+                    core::BasicBlock block;
+                    block.id = core::EntityId{std::move(*id)};
+                    block.kind = static_cast<core::BasicBlockKind>(*kind);
+                    for (std::uint64_t range_index = 0; range_index < *range_count; ++range_index) {
+                        const auto range_prefix = prefix + "range." + std::to_string(range_index) + ".";
+                        auto start_space = require(range_prefix + "start_space");
+                        auto start = number(range_prefix + "start");
+                        auto end_space = require(range_prefix + "end_space");
+                        auto range_end = number(range_prefix + "end");
+                        if (!start_space || !start || !end_space || !range_end || *start > *range_end ||
+                            !fields.contains(range_prefix + "start") || !fields.contains(range_prefix + "end"))
+                            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                     "Function basic-block range is invalid"));
+                        block.ranges.add(
+                            core::AddressRange{core::Address{core::AddressSpaceId{std::move(*start_space)}, *start},
+                                               core::Address{core::AddressSpaceId{std::move(*end_space)}, *range_end}});
+                    }
+                    for (std::uint64_t index = 0; index < *instruction_count; ++index) {
+                        const auto field = prefix + "instruction." + std::to_string(index);
+                        auto address = number(field);
+                        if (!fields.contains(field) || !address)
+                            return std::unexpected(
+                                core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                  "Function basic-block instruction list is incomplete"));
+                        block.instruction_starts.push_back(*address);
+                    }
+                    for (std::uint64_t index = 0; index < *successor_count; ++index) {
+                        auto successor = require(prefix + "successor." + std::to_string(index));
+                        if (!successor)
+                            return std::unexpected(successor.error());
+                        block.successors.push_back(core::EntityId{std::move(*successor)});
+                    }
+                    for (std::uint64_t index = 0; index < *predecessor_count; ++index) {
+                        auto predecessor = require(prefix + "predecessor." + std::to_string(index));
+                        if (!predecessor)
+                            return std::unexpected(predecessor.error());
+                        block.predecessors.push_back(core::EntityId{std::move(*predecessor)});
+                    }
+                    function.blocks.push_back(std::move(block));
+                }
+            }
             if (fields.contains("has_signature") && fields.at("has_signature") == "1") {
                 core::FunctionSignature signature;
                 if (fields.contains("signature.comment"))

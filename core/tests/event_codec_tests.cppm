@@ -75,5 +75,52 @@ TEST(CoreEventTest, FunctionStateEventPreservesCompletePrototype) {
     EXPECT_EQ(fields.at("signature.parameter.0.storage.1.space"), "stack");
 }
 
+/// Verifies function events retain basic-block boundaries and edge ownership so CFGs survive projection replay.
+TEST(CoreEventTest, FunctionStateEventPreservesBasicBlockGraph) {
+    const AddressSpaceId ram{"ram"};
+    FunctionSnapshot function;
+    function.key = FunctionKey{EntityId{"function-cfg"}, Address{ram, 0x1400}};
+    function.name = "conditional_flow";
+    function.instruction_starts = {0x1400, 0x1402, 0x1404};
+
+    BasicBlock entry;
+    entry.id = EntityId{"function-cfg.block.0"};
+    entry.kind = BasicBlockKind::entry;
+    entry.ranges.add(AddressRange{Address{ram, 0x1400}, Address{ram, 0x1403}});
+    entry.instruction_starts = {0x1400, 0x1402};
+    entry.successors = {EntityId{"function-cfg.block.1"}};
+
+    BasicBlock exit;
+    exit.id = EntityId{"function-cfg.block.1"};
+    exit.kind = BasicBlockKind::exit;
+    exit.ranges.add(AddressRange{Address{ram, 0x1404}, Address{ram, 0x1404}});
+    exit.instruction_starts = {0x1404};
+    exit.predecessors = {EntityId{"function-cfg.block.0"}};
+    function.blocks = {entry, exit};
+
+    const auto event =
+        events::function_state_changed(ProjectId{"codec-project"}, function, CorrelationId{"codec-correlation"});
+    const auto fields = events::decode_fields(event.payload);
+    EXPECT_EQ(fields.at("instruction_start_count"), "3");
+    EXPECT_EQ(fields.at("instruction_start.2"), "5124");
+    EXPECT_EQ(fields.at("block_count"), "2");
+    EXPECT_EQ(fields.at("block.0.id"), "function-cfg.block.0");
+    EXPECT_EQ(fields.at("block.0.kind"), std::to_string(static_cast<unsigned>(BasicBlockKind::entry)));
+    EXPECT_EQ(fields.at("block.0.range_count"), "1");
+    EXPECT_EQ(fields.at("block.0.range.0.start"), "5120");
+    EXPECT_EQ(fields.at("block.0.range.0.end"), "5123");
+    EXPECT_EQ(fields.at("block.0.instruction_count"), "2");
+    EXPECT_EQ(fields.at("block.0.instruction.1"), "5122");
+    EXPECT_EQ(fields.at("block.0.successor_count"), "1");
+    EXPECT_EQ(fields.at("block.0.successor.0"), "function-cfg.block.1");
+    EXPECT_EQ(fields.at("block.1.predecessor.0"), "function-cfg.block.0");
+
+    auto changed = function;
+    changed.blocks[0].successors.clear();
+    const auto changed_event =
+        events::function_state_changed(ProjectId{"codec-project"}, changed, CorrelationId{"codec-correlation"});
+    EXPECT_NE(event.idempotency_key, changed_event.idempotency_key);
+}
+
 } // namespace
 } // namespace recode::core::tests

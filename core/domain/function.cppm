@@ -6,6 +6,7 @@ import recode.core.address_range;
 import recode.core.basic_block;
 import recode.core.function_signature;
 import recode.core.identifiers;
+import recode.core.instruction;
 import recode.core.variable;
 
 export namespace recode::core {
@@ -34,5 +35,134 @@ struct FunctionSnapshot {
     std::string source;
     std::string analysis_status;
 };
+
+/// Builds deterministic basic blocks and intra-function successors from decoded instruction flow.
+/// @param function Function identity and authoritative instruction starts or body ranges.
+/// @param instructions Decoded instructions to partition; unrelated addresses are ignored.
+/// @return Address-ordered blocks with branch targets, fallthrough edges, and predecessor IDs.
+[[nodiscard]] inline std::vector<BasicBlock> build_basic_blocks(const FunctionSnapshot& function,
+                                                                std::span<const Instruction> instructions) {
+    std::set<std::uint64_t> requested_starts(function.instruction_starts.begin(), function.instruction_starts.end());
+    std::vector<const Instruction*> owned;
+    owned.reserve(instructions.size());
+    for (const auto& instruction : instructions) {
+        if (instruction.key.address.space != function.key.entry.space)
+            continue;
+        const bool belongs = requested_starts.empty() ? function.body.contains(instruction.key.address)
+                                                      : requested_starts.contains(instruction.key.address.offset);
+        if (belongs)
+            owned.push_back(&instruction);
+    }
+    std::ranges::sort(owned, {}, [](const Instruction* instruction) { return instruction->key.address; });
+    owned.erase(
+        std::unique(owned.begin(), owned.end(),
+                    [](const auto* left, const auto* right) { return left->key.address == right->key.address; }),
+        owned.end());
+    if (owned.empty())
+        return {};
+
+    std::map<Address, std::size_t> instruction_indices;
+    for (std::size_t index = 0; index < owned.size(); ++index)
+        instruction_indices.emplace(owned[index]->key.address, index);
+
+    std::set<std::size_t> block_starts{0};
+    for (std::size_t index = 0; index < owned.size(); ++index) {
+        const auto& instruction = *owned[index];
+        const auto kind = instruction.flow.kind;
+        const bool control_transfer = kind == FlowKind::branch || kind == FlowKind::conditional_branch ||
+                                      kind == FlowKind::indirect_branch || kind == FlowKind::return_op ||
+                                      instruction.flow.terminal;
+        if (instruction.flow.target &&
+            (kind == FlowKind::branch || kind == FlowKind::conditional_branch || kind == FlowKind::indirect_branch)) {
+            if (const auto target = instruction_indices.find(*instruction.flow.target);
+                target != instruction_indices.end())
+                block_starts.insert(target->second);
+        }
+        if (index + 1U == owned.size())
+            continue;
+        const auto next_address =
+            instruction.key.address.add(std::max<std::uint64_t>(static_cast<std::uint64_t>(instruction.length), 1U));
+        if (control_transfer || !next_address || *next_address != owned[index + 1U]->key.address)
+            block_starts.insert(index + 1U);
+    }
+
+    std::vector<std::size_t> block_leaders(block_starts.begin(), block_starts.end());
+    std::vector<BasicBlock> blocks;
+    blocks.reserve(block_leaders.size());
+    std::vector<std::size_t> block_for_instruction(owned.size());
+    for (std::size_t block_index = 0; block_index < block_leaders.size(); ++block_index) {
+        const auto first = block_leaders[block_index];
+        const auto last = block_index + 1U < block_leaders.size() ? block_leaders[block_index + 1U] : owned.size();
+        BasicBlock block;
+        block.id = EntityId{function.key.entity.value() + ".block." + std::to_string(block_index)};
+        const auto& first_instruction = *owned[first];
+        const auto& last_instruction = *owned[last - 1U];
+        const auto last_length = std::max<std::uint64_t>(static_cast<std::uint64_t>(last_instruction.length), 1U);
+        const auto last_offset = last_instruction.key.address.offset;
+        const auto end_offset = last_length - 1U > std::numeric_limits<std::uint64_t>::max() - last_offset
+                                    ? std::numeric_limits<std::uint64_t>::max()
+                                    : last_offset + last_length - 1U;
+        block.ranges.add(
+            AddressRange{first_instruction.key.address, Address{last_instruction.key.address.space, end_offset}});
+        block.instruction_starts.reserve(last - first);
+        for (std::size_t instruction_index = first; instruction_index < last; ++instruction_index) {
+            block.instruction_starts.push_back(owned[instruction_index]->key.address.offset);
+            block_for_instruction[instruction_index] = block_index;
+        }
+        blocks.push_back(std::move(block));
+    }
+
+    // The final instruction determines direct branch edges; fallthrough only connects adjacent decoded rows.
+    for (std::size_t block_index = 0; block_index < block_leaders.size(); ++block_index) {
+        const auto last = block_index + 1U < block_leaders.size() ? block_leaders[block_index + 1U] : owned.size();
+        const auto last_instruction_index = last - 1U;
+        const auto& last_instruction = *owned[last_instruction_index];
+        auto& block = blocks[block_index];
+        const auto append_successor = [&](std::size_t instruction_index) {
+            const auto successor_block = block_for_instruction[instruction_index];
+            if (successor_block == block_index)
+                return;
+            const auto& successor_id = blocks[successor_block].id;
+            if (std::ranges::find(block.successors, successor_id) == block.successors.end())
+                block.successors.push_back(successor_id);
+        };
+        const auto kind = last_instruction.flow.kind;
+        if (last_instruction.flow.target &&
+            (kind == FlowKind::branch || kind == FlowKind::conditional_branch || kind == FlowKind::indirect_branch)) {
+            if (const auto target = instruction_indices.find(*last_instruction.flow.target);
+                target != instruction_indices.end())
+                append_successor(target->second);
+        }
+        if (last_instruction.flow.has_fallthrough && last_instruction.length > 0 &&
+            last_instruction.length <=
+                std::numeric_limits<std::uint64_t>::max() - last_instruction.key.address.offset &&
+            last_instruction_index + 1U < owned.size()) {
+            const Address expected_next{last_instruction.key.address.space,
+                                        last_instruction.key.address.offset + last_instruction.length};
+            if (owned[last_instruction_index + 1U]->key.address == expected_next)
+                append_successor(last_instruction_index + 1U);
+        }
+    }
+
+    for (const auto& block : blocks)
+        for (const auto& successor : block.successors) {
+            const auto target = std::ranges::find(blocks, successor, &BasicBlock::id);
+            if (target != blocks.end() &&
+                std::ranges::find(target->predecessors, block.id) == target->predecessors.end())
+                target->predecessors.push_back(block.id);
+        }
+    if (!blocks.empty()) {
+        const auto entry = std::ranges::find_if(blocks, [&](const BasicBlock& block) {
+            return std::ranges::find(block.instruction_starts, function.key.entry.offset) !=
+                       block.instruction_starts.end() ||
+                   block.ranges.contains(function.key.entry);
+        });
+        (entry == blocks.end() ? blocks.front() : *entry).kind = BasicBlockKind::entry;
+    }
+    for (auto& block : blocks)
+        if (block.successors.empty() && block.kind != BasicBlockKind::entry)
+            block.kind = BasicBlockKind::exit;
+    return blocks;
+}
 
 } // namespace recode::core

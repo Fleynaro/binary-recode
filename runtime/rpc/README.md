@@ -45,6 +45,10 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - [`backend_service.cppm`](backend_service.cppm) registers the debugger API,
   shuts down sessions before service teardown, and maps listing breakpoints
   between the analyzed PE image and matching loaded runtime module.
+- `cfg/get` serializes persisted block ranges and successor edges, recovering
+  leaders from canonical instruction flow for older snapshots without blocks.
+  `instructions/get` uses the same recovered or persisted blocks to report each
+  instruction's real `blockId` and `isBlockEntry` value.
 - [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm) provides the
   deterministic, conservative JSON-graph contraction pass for single-use
   temporary/register COPY chains. It retains stable surviving IDs and attaches

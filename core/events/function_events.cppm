@@ -7,6 +7,52 @@ import recode.core.identifiers;
 
 export namespace recode::core::events {
 
+/// Computes a process-stable fingerprint for the instruction ownership and topology of one function snapshot.
+/// @param function Function snapshot whose basic-block graph participates in event idempotency.
+/// @return Decimal FNV-1a fingerprint, stable across process launches and standard-library implementations.
+[[nodiscard]] inline std::string function_cfg_fingerprint(const FunctionSnapshot& function) {
+    std::uint64_t hash = 14695981039346656037ULL;
+    const auto mix_byte = [&hash](std::uint8_t byte) {
+        hash ^= byte;
+        hash *= 1099511628211ULL;
+    };
+    const auto mix_integer = [&mix_byte](std::uint64_t value) {
+        for (unsigned shift = 0; shift < 64U; shift += 8U)
+            mix_byte(static_cast<std::uint8_t>(value >> shift));
+    };
+    const auto mix_text = [&mix_byte, &mix_integer](std::string_view value) {
+        mix_integer(static_cast<std::uint64_t>(value.size()));
+        for (const unsigned char byte : value)
+            mix_byte(byte);
+    };
+
+    mix_integer(static_cast<std::uint64_t>(function.instruction_starts.size()));
+    for (const auto start : function.instruction_starts)
+        mix_integer(start);
+    mix_integer(static_cast<std::uint64_t>(function.blocks.size()));
+    for (const auto& block : function.blocks) {
+        mix_text(block.id.value());
+        mix_integer(static_cast<std::uint64_t>(std::to_underlying(block.kind)));
+        mix_integer(static_cast<std::uint64_t>(block.ranges.ranges().size()));
+        for (const auto& range : block.ranges.ranges()) {
+            mix_text(range.start.space.name());
+            mix_integer(range.start.offset);
+            mix_text(range.end.space.name());
+            mix_integer(range.end.offset);
+        }
+        mix_integer(static_cast<std::uint64_t>(block.instruction_starts.size()));
+        for (const auto start : block.instruction_starts)
+            mix_integer(start);
+        mix_integer(static_cast<std::uint64_t>(block.successors.size()));
+        for (const auto& successor : block.successors)
+            mix_text(successor.value());
+        mix_integer(static_cast<std::uint64_t>(block.predecessors.size()));
+        for (const auto& predecessor : block.predecessors)
+            mix_text(predecessor.value());
+    }
+    return std::to_string(hash);
+}
+
 /// Creates a function snapshot upsert event with either stable snapshot or command-scoped deduplication.
 /// @param project Project that owns the function snapshot.
 /// @param function Current function state serialized into the event payload.
@@ -28,14 +74,48 @@ export namespace recode::core::events {
         });
         end = std::to_string(maximum->end.offset);
     }
-    std::map<std::string, std::string> fields{{"id", function.key.entity.value()},
-                                              {"space", function.key.entry.space.name()},
-                                              {"entry", std::to_string(function.key.entry.offset)},
-                                              {"name", function.name},
-                                              {"end", end},
-                                              {"status", function.analysis_status},
-                                              {"no_return", function.no_return ? "1" : "0"},
-                                              {"has_signature", function.signature ? "1" : "0"}};
+    std::map<std::string, std::string> fields{
+        {"id", function.key.entity.value()},
+        {"space", function.key.entry.space.name()},
+        {"entry", std::to_string(function.key.entry.offset)},
+        {"name", function.name},
+        {"end", end},
+        {"status", function.analysis_status},
+        {"no_return", function.no_return ? "1" : "0"},
+        {"has_signature", function.signature ? "1" : "0"},
+        {"instruction_start_count", std::to_string(function.instruction_starts.size())},
+        {"block_count", std::to_string(function.blocks.size())}};
+    for (std::size_t index = 0; index < function.instruction_starts.size(); ++index)
+        fields.emplace("instruction_start." + std::to_string(index),
+                       std::to_string(function.instruction_starts[index]));
+    for (std::size_t index = 0; index < function.blocks.size(); ++index) {
+        const auto prefix = "block." + std::to_string(index) + ".";
+        const auto& block = function.blocks[index];
+        fields.emplace(prefix + "id", block.id.value());
+        fields.emplace(prefix + "kind", std::to_string(std::to_underlying(block.kind)));
+        fields.emplace(prefix + "range_count", std::to_string(block.ranges.ranges().size()));
+        for (std::size_t range_index = 0; range_index < block.ranges.ranges().size(); ++range_index) {
+            const auto range_prefix = prefix + "range." + std::to_string(range_index) + ".";
+            const auto& range = block.ranges.ranges()[range_index];
+            fields.emplace(range_prefix + "start_space", range.start.space.name());
+            fields.emplace(range_prefix + "start", std::to_string(range.start.offset));
+            fields.emplace(range_prefix + "end_space", range.end.space.name());
+            fields.emplace(range_prefix + "end", std::to_string(range.end.offset));
+        }
+        fields.emplace(prefix + "instruction_count", std::to_string(block.instruction_starts.size()));
+        for (std::size_t instruction_index = 0; instruction_index < block.instruction_starts.size();
+             ++instruction_index)
+            fields.emplace(prefix + "instruction." + std::to_string(instruction_index),
+                           std::to_string(block.instruction_starts[instruction_index]));
+        fields.emplace(prefix + "successor_count", std::to_string(block.successors.size()));
+        for (std::size_t successor_index = 0; successor_index < block.successors.size(); ++successor_index)
+            fields.emplace(prefix + "successor." + std::to_string(successor_index),
+                           block.successors[successor_index].value());
+        fields.emplace(prefix + "predecessor_count", std::to_string(block.predecessors.size()));
+        for (std::size_t predecessor_index = 0; predecessor_index < block.predecessors.size(); ++predecessor_index)
+            fields.emplace(prefix + "predecessor." + std::to_string(predecessor_index),
+                           block.predecessors[predecessor_index].value());
+    }
     if (function.signature) {
         fields.emplace("signature.comment", function.signature->comment);
         fields.emplace("signature.return_type", function.signature->return_type.value());
@@ -74,10 +154,10 @@ export namespace recode::core::events {
         }
     }
     if (idempotency_key.empty()) {
-        // A changed termination contract must not be deduplicated against an older function snapshot.
+        // Changed termination or CFG facts must not be deduplicated against an older function snapshot.
         const bool no_return = function.no_return || (function.signature && function.signature->no_return);
         idempotency_key = "function-" + function.key.entity.value() + "-" + function.name + "-" + source +
-                          "-noreturn-" + (no_return ? "1" : "0");
+                          "-noreturn-" + (no_return ? "1" : "0") + "-cfg-" + function_cfg_fingerprint(function);
     }
     return EventDraft{project,      "function", function.key.entity.value(), "FunctionStateChanged", 1, correlation,
                       std::nullopt, source,     std::move(idempotency_key),  encode_fields(fields)};

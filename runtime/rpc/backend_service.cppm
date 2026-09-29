@@ -721,14 +721,29 @@ private:
     [[nodiscard]] JsonValue instruction_value(const core::Instruction& instruction,
                                               const core::FunctionSnapshot* owner = nullptr) const {
         auto pcode = instruction_pcode(instruction);
+        const core::BasicBlock* owning_block = nullptr;
+        if (owner != nullptr)
+            for (const auto& block : owner->blocks) {
+                const bool lists_instruction =
+                    std::ranges::find(block.instruction_starts, instruction.key.address.offset) !=
+                    block.instruction_starts.end();
+                const bool covers_instruction = block.ranges.contains(instruction.key.address);
+                if (lists_instruction || covers_instruction) {
+                    owning_block = &block;
+                    break;
+                }
+            }
         return object({
             {"address", address_string(instruction.key.address)},
             {"bytes", bytes_string(instruction.bytes.view())},
             {"mnemonic", instruction.mnemonic},
             {"operands", instruction_operands(instruction)},
-            {"blockId", owner && !owner->blocks.empty() ? owner->blocks.front().id.value() : "block.unknown"},
-            {"isBlockEntry", owner && !owner->blocks.empty() && !owner->blocks.front().instruction_starts.empty() &&
-                                 owner->blocks.front().instruction_starts.front() == instruction.key.address.offset},
+            {"blockId", owning_block == nullptr ? "block.unknown" : owning_block->id.value()},
+            {"isBlockEntry", owning_block != nullptr &&
+                                 (!owning_block->instruction_starts.empty()
+                                      ? owning_block->instruction_starts.front() == instruction.key.address.offset
+                                      : !owning_block->ranges.empty() &&
+                                            owning_block->ranges.ranges().front().start == instruction.key.address)},
             {"isDeleted", false},
             {"pcode", std::move(pcode)},
         });
@@ -788,6 +803,10 @@ private:
                           [](const auto& left, const auto& right) { return left.key.entry < right.key.entry; });
         std::ranges::sort(instructions_,
                           [](const auto& left, const auto& right) { return left.key.address < right.key.address; });
+        // Older persisted function events did not contain CFG fields, so recover their views from canonical flow facts.
+        for (auto& function : functions_)
+            if (function.blocks.empty())
+                function.blocks = core::build_basic_blocks(function, instructions_);
         function_instruction_indices_.resize(functions_.size());
         for (std::size_t function_index = 0; function_index < functions_.size(); ++function_index) {
             const auto& function = functions_[function_index];
@@ -1918,7 +1937,11 @@ private:
         const auto& function = find_function(required_string(params, "functionId"));
         JsonValue::Array blocks;
         JsonValue::Array edges;
-        std::string entry_id = function.blocks.empty() ? "block.unknown" : function.blocks.front().id.value();
+        const auto entry_block =
+            std::ranges::find(function.blocks, core::BasicBlockKind::entry, &core::BasicBlock::kind);
+        std::string entry_id = entry_block != function.blocks.end() ? entry_block->id.value()
+                               : function.blocks.empty()            ? "block.unknown"
+                                                                    : function.blocks.front().id.value();
         for (const auto& block : function.blocks) {
             const auto start = block.ranges.ranges().empty() ? function.key.entry : block.ranges.ranges().front().start;
             const auto end = block.ranges.ranges().empty() ? start : block.ranges.ranges().back().end;
@@ -1928,11 +1951,43 @@ private:
                                      {"end", address_string(end)},
                                      {"instructionCount", static_cast<std::int64_t>(block.instruction_starts.size())},
                                      {"isEntry", block.id.value() == entry_id}}));
-            for (const auto& successor : block.successors)
-                edges.push_back(object({{"id", "edge." + block.id.value() + "." + successor.value()},
-                                        {"from", block.id.value()},
-                                        {"to", successor.value()},
-                                        {"kind", "unconditional"}}));
+            const core::Instruction* terminal_instruction = nullptr;
+            if (!block.instruction_starts.empty()) {
+                const auto address = core::Address{function.key.entry.space, block.instruction_starts.back()};
+                if (const auto found = instruction_index_by_address_.find(address);
+                    found != instruction_index_by_address_.end())
+                    terminal_instruction = &instructions_[found->second];
+            }
+            for (const auto& successor : block.successors) {
+                std::string kind = "unconditional";
+                std::string label;
+                const auto target_block = std::ranges::find(function.blocks, successor, &core::BasicBlock::id);
+                if (terminal_instruction != nullptr &&
+                    terminal_instruction->flow.kind == core::FlowKind::conditional_branch &&
+                    target_block != function.blocks.end() && !target_block->instruction_starts.empty()) {
+                    const auto target_start =
+                        core::Address{function.key.entry.space, target_block->instruction_starts.front()};
+                    if (terminal_instruction->flow.target == target_start) {
+                        kind = "conditional-true";
+                        label = "taken";
+                    } else if (terminal_instruction->flow.has_fallthrough && terminal_instruction->length > 0 &&
+                               terminal_instruction->length <= std::numeric_limits<std::uint64_t>::max() -
+                                                                   terminal_instruction->key.address.offset &&
+                               target_start.offset ==
+                                   terminal_instruction->key.address.offset + terminal_instruction->length) {
+                        kind = "conditional-false";
+                        label = "fallthrough";
+                    }
+                }
+                auto edge = object({{"id", "edge." + block.id.value() + "." + successor.value()},
+                                    {"from", block.id.value()},
+                                    {"to", successor.value()},
+                                    {"kind", std::move(kind)}})
+                                .object();
+                if (!label.empty())
+                    edge.emplace("label", std::move(label));
+                edges.emplace_back(std::move(edge));
+            }
         }
         return object({{"functionId", function.key.entity.value()},
                        {"entryBlockId", entry_id},

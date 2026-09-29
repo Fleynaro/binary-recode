@@ -341,6 +341,8 @@ public:
             function.name = std::move(name);
             function.analysis_status = "decoded";
             function.instruction_starts.reserve(body->instructions.size());
+            std::vector<core::Instruction> decoded_instructions;
+            decoded_instructions.reserve(body->instructions.size());
             for (const auto& decoded_instruction : body->instructions) {
                 const auto instruction = core::materialize_decoded_instruction(
                     decoded_instruction, core::Address{address.space, decoded_instruction.address});
@@ -351,9 +353,12 @@ public:
                 const auto end = instruction.key.address.offset + instruction.length - 1;
                 function.body.add(
                     core::AddressRange{instruction.key.address, core::Address{instruction.key.address.space, end}});
+                decoded_instructions.push_back(instruction);
             }
             if (function.body.empty())
                 return {};
+            // Entry/export decoding already knows branch targets, so persist its CFG before optional analyzers run.
+            function.blocks = core::build_basic_blocks(function, decoded_instructions);
             seeds.push_back(FunctionSeed{std::move(function), std::move(*body)});
             return {};
         };
@@ -411,7 +416,7 @@ public:
                     telemetry::Field{"recode.sleigh.instruction_count",
                                      static_cast<std::int64_t>(decoded_instructions)}});
             return LoadSummary{
-                state_.revision, image_->regions().size(), image_->parsed_image().optional_header().image_base,
+                state_.revision,      image_->regions().size(),   image_->parsed_image().optional_header().image_base,
                 decoded_instructions, seeds.front().function.key, {}};
         }
         state_.status = ProjectStatus::ready;
@@ -422,8 +427,12 @@ public:
             std::array{telemetry::Field{"recode.program.id", config_.id.value()},
                        telemetry::Field{"recode.pe.region_count", static_cast<std::int64_t>(image_->regions().size())},
                        telemetry::Field{"recode.function.seed_count", std::int64_t{0}}});
-        return LoadSummary{state_.revision, image_->regions().size(), image_->parsed_image().optional_header().image_base,
-                           0, std::nullopt, {}};
+        return LoadSummary{state_.revision,
+                           image_->regions().size(),
+                           image_->parsed_image().optional_header().image_base,
+                           0,
+                           std::nullopt,
+                           {}};
     }
 
     /// Starts analysis with the established complete native profile.
@@ -580,16 +589,38 @@ public:
                                            core::Address{core::AddressSpaceId{"ram"}, *legacy_function.body.rbegin()}});
                 for (const auto instruction_start : legacy_function.instruction_starts)
                     function.instruction_starts.push_back(instruction_start);
+                // Legacy successors are block-start addresses; convert both directions to the stable event IDs.
+                std::map<std::uint64_t, core::EntityId> block_ids_by_start;
+                for (std::size_t block_index = 0; block_index < legacy_function.blocks.size(); ++block_index) {
+                    const auto& legacy_block = legacy_function.blocks[block_index];
+                    const auto id =
+                        core::EntityId{function.key.entity.value() + ".block." + std::to_string(block_index)};
+                    block_ids_by_start.try_emplace(legacy_block.start, id);
+                }
                 for (std::size_t block_index = 0; block_index < legacy_function.blocks.size(); ++block_index) {
                     const auto& legacy_block = legacy_function.blocks[block_index];
                     core::BasicBlock block;
                     block.id = core::EntityId{function.key.entity.value() + ".block." + std::to_string(block_index)};
+                    block.kind =
+                        legacy_block.start == entry ? core::BasicBlockKind::entry : core::BasicBlockKind::normal;
                     block.ranges.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, legacy_block.start},
                                                         core::Address{core::AddressSpaceId{"ram"}, legacy_block.end}});
                     for (const auto address : legacy_block.instructions)
                         block.instruction_starts.push_back(address);
+                    for (const auto successor : legacy_block.successors)
+                        if (const auto found = block_ids_by_start.find(successor); found != block_ids_by_start.end())
+                            block.successors.push_back(found->second);
+                    for (const auto predecessor : legacy_block.predecessors)
+                        if (const auto found = block_ids_by_start.find(predecessor); found != block_ids_by_start.end())
+                            block.predecessors.push_back(found->second);
+                    if (block.successors.empty() && block.kind != core::BasicBlockKind::entry)
+                        block.kind = core::BasicBlockKind::exit;
                     function.blocks.push_back(std::move(block));
                 }
+                if (!function.blocks.empty() && std::ranges::none_of(function.blocks, [](const auto& block) {
+                        return block.kind == core::BasicBlockKind::entry;
+                    }))
+                    function.blocks.front().kind = core::BasicBlockKind::entry;
                 if (!function.body.empty())
                     promoted_mutations.push_back(
                         core::events::function_state_changed(config_.id, function, correlation, "legacy-analyzer"));

@@ -35,6 +35,54 @@ TEST(CoreDomainTest, AddressRangeSetNormalizesInclusiveRanges) {
     EXPECT_TRUE(ranges.contains(Address{AddressSpaceId{"register"}, 4}));
 }
 
+/// Verifies conditional leaders, target/fallthrough edges, and legacy body-range recovery without stored starts.
+TEST(CoreDomainTest, BasicBlockBuilderSplitsConditionalBranchAndPreservesReachability) {
+    const AddressSpaceId ram{"ram"};
+    FunctionSnapshot function;
+    function.key = FunctionKey{EntityId{"function-conditional"}, Address{ram, 0x1000}};
+    function.instruction_starts = {0x1000, 0x1002, 0x1004, 0x1006};
+    function.body.add(AddressRange{Address{ram, 0x1000}, Address{ram, 0x1006}});
+
+    // Creates compact deterministic decoded rows while keeping the conditional target explicit.
+    const auto make_instruction = [&](std::uint64_t address, FlowKind kind, std::optional<std::uint64_t> target,
+                                      std::size_t length) {
+        Instruction instruction;
+        instruction.key.address = Address{ram, address};
+        instruction.length = length;
+        instruction.flow.kind = kind;
+        instruction.flow.target = target ? std::optional<Address>{Address{ram, *target}} : std::nullopt;
+        instruction.flow.has_fallthrough = kind != FlowKind::return_op;
+        instruction.flow.terminal = kind == FlowKind::return_op;
+        return instruction;
+    };
+    const std::vector<Instruction> instructions{
+        make_instruction(0x1000, FlowKind::none, std::nullopt, 2),
+        make_instruction(0x1002, FlowKind::conditional_branch, 0x1006, 2),
+        make_instruction(0x1004, FlowKind::none, std::nullopt, 2),
+        make_instruction(0x1006, FlowKind::return_op, std::nullopt, 1),
+    };
+
+    const auto blocks = build_basic_blocks(function, instructions);
+    ASSERT_EQ(blocks.size(), 3U);
+    EXPECT_EQ(blocks[0].instruction_starts, (std::vector<std::uint64_t>{0x1000, 0x1002}));
+    EXPECT_EQ(blocks[1].instruction_starts, (std::vector<std::uint64_t>{0x1004}));
+    EXPECT_EQ(blocks[2].instruction_starts, (std::vector<std::uint64_t>{0x1006}));
+    EXPECT_EQ(blocks[0].successors, (std::vector<EntityId>{blocks[2].id, blocks[1].id}));
+    EXPECT_EQ(blocks[1].successors, (std::vector<EntityId>{blocks[2].id}));
+    EXPECT_EQ(blocks[2].predecessors, (std::vector<EntityId>{blocks[0].id, blocks[1].id}));
+
+    // Old function events have body ranges but no instruction-start list, so replay recovery must find the same
+    // leaders.
+    auto legacy_snapshot = function;
+    legacy_snapshot.instruction_starts.clear();
+    const auto recovered_blocks = build_basic_blocks(legacy_snapshot, instructions);
+    ASSERT_EQ(recovered_blocks.size(), 3U);
+    EXPECT_EQ(recovered_blocks[0].instruction_starts, blocks[0].instruction_starts);
+    EXPECT_EQ(recovered_blocks[1].instruction_starts, blocks[1].instruction_starts);
+    EXPECT_EQ(recovered_blocks[2].instruction_starts, blocks[2].instruction_starts);
+    EXPECT_EQ(recovered_blocks[0].successors, blocks[0].successors);
+}
+
 /// Verifies that formatted addresses accepted by diagnostics also parse back into the same domain value.
 TEST(CoreDomainTest, AddressFactoryParsesFormattedHexOffsets) {
     AddressFactory factory{

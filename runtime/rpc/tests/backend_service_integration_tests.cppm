@@ -831,6 +831,64 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     expect_rpc_error([&] { return service().handle("instruction/delete", object({})); }, -32001, "not yet supported");
 }
 
+/// Verifies a conditional branch produces distinct CFG blocks, edges, and instruction ownership over RPC.
+TEST_F(BackendServiceIntegrationTest, CfgQuerySplitsConditionalBranchAndMapsOwnedInstructions) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x1400013A0");
+    const auto cfg = service().handle("cfg/get", object({{"functionId", function_id}}));
+    const auto& blocks = cfg.at("blocks").array();
+    ASSERT_EQ(blocks.size(), 3U);
+
+    // Locate the three expected leaders from the fixture's JZ target and fallthrough.
+    const auto find_block = [&](std::string_view start) -> const JsonValue* {
+        for (const auto& block : blocks)
+            if (block.at("start").string() == start)
+                return &block;
+        return nullptr;
+    };
+    const auto* condition = find_block("0x1400013A0");
+    const auto* fallthrough = find_block("0x1400013AF");
+    const auto* taken = find_block("0x1400013C3");
+    ASSERT_NE(condition, nullptr);
+    ASSERT_NE(fallthrough, nullptr);
+    ASSERT_NE(taken, nullptr);
+
+    // Branch-taken and fallthrough edges must remain distinguishable for highlighting and analysis.
+    const auto has_edge = [&](std::string_view from, std::string_view to, std::string_view kind) {
+        for (const auto& edge : cfg.at("edges").array())
+            if (edge.at("from").string() == from && edge.at("to").string() == to && edge.at("kind").string() == kind)
+                return true;
+        return false;
+    };
+    const auto condition_id = condition->at("id").string();
+    const auto fallthrough_id = fallthrough->at("id").string();
+    const auto taken_id = taken->at("id").string();
+    EXPECT_TRUE(has_edge(condition_id, fallthrough_id, "conditional-false"));
+    EXPECT_TRUE(has_edge(condition_id, taken_id, "conditional-true"));
+
+    const auto instructions = service().handle(
+        "instructions/get",
+        object({{"imageId", image_id()}, {"startAddress", "0x1400013A0"}, {"endAddress", "0x1400013C7"}}));
+    const auto& rows = instructions.at("instructions").array();
+    const auto find_instruction = [&](std::string_view address) -> const JsonValue* {
+        for (const auto& instruction : rows)
+            if (instruction.at("address").string() == address)
+                return &instruction;
+        return nullptr;
+    };
+    const auto* branch = find_instruction("0x1400013AD");
+    const auto* fallthrough_instruction = find_instruction("0x1400013AF");
+    const auto* target_instruction = find_instruction("0x1400013C3");
+    ASSERT_NE(branch, nullptr);
+    ASSERT_NE(fallthrough_instruction, nullptr);
+    ASSERT_NE(target_instruction, nullptr);
+    EXPECT_EQ(branch->at("blockId").string(), condition_id);
+    EXPECT_EQ(fallthrough_instruction->at("blockId").string(), fallthrough_id);
+    EXPECT_EQ(target_instruction->at("blockId").string(), taken_id);
+    EXPECT_TRUE(fallthrough_instruction->at("isBlockEntry").boolean());
+    EXPECT_TRUE(target_instruction->at("isBlockEntry").boolean());
+}
+
 /// Verifies that the real decompiler exposes semantic SSA operations and values
 /// through highPcode/get for the recursive FUN_140001150 fixture function.
 TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnownFunction) {
