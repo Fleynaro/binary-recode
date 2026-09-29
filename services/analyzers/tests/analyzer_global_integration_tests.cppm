@@ -295,6 +295,13 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
     EXPECT_NE(function_at_export(context, "resource_lookup"), nullptr);
     EXPECT_EQ(function_named(context, "not_a_fixture_function"), nullptr);
 
+    // The compiled bitfield mutator must remain a complete function in the aggregate PE so runtime RPC can assign its
+    // parameter a user-created bitfield type and inspect the real field accesses.
+    const auto* bitfield_mutator = function_at_export(context, "update_packet_control_flags");
+    ASSERT_NE(bitfield_mutator, nullptr);
+    EXPECT_FALSE(bitfield_mutator->body.empty());
+    EXPECT_FALSE(bitfield_mutator->instruction_starts.empty());
+
     // The stack, parameter, calling-convention, and switch passes must leave
     // observable state on functions created by earlier flow analyzers.
     const auto* tick = function_at_export(context, "engine_tick");

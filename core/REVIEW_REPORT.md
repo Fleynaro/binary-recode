@@ -165,3 +165,75 @@ The PE/Sleigh field-loss finding is in the adapters, not in the core DTO declara
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
+## Self-Review Addendum: Bitfield Layout Contract (2026-09-29 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: the uncommitted bitfield diff in core, limited to the canonical field layout rules, event-preserved fields, and their tests.
+- [x] Reviewed diff: current paired-worktree changes against HEAD; no commit was created.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-29 UTC.
+- [x] Assumptions: bitOffset is least-significant-bit based within the field allocation length; type-category and integer-width checks belong to typed runtime/decompiler boundaries.
+- [x] Source inspection: [data_type.cppm](domain/data_type.cppm), [data_type_tests.cppm](tests/data_type_tests.cppm), and [type_events.cppm](events/type_events.cppm).
+- [x] Test inspection: stable event codec fields, disjoint shared storage, bit overlap, ordinary overlap, out-of-range storage, and union rejection.
+- [x] Validation status: final full C++ build/test passed 56/56 CTest suites.
+- [x] Areas not inspected: external consumers of DataTypeDescriptor outside this repository; no data-type API version migration was requested.
+
+### Findings by Severity
+
+#### critical
+- [x] No findings in this diff.
+
+#### high
+- [x] No findings in this diff.
+
+#### medium
+- [x] No findings in this diff.
+
+#### low
+- [x] No findings in this diff.
+
+### Finding Remediation Status
+
+- [x] No findings require remediation; no finding IDs are open.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] Disjoint bit ranges may share a storage span, while overlapping bit ranges and collisions with ordinary fields are rejected.
+- [x] Ordinary fields reject nonzero bit offsets; union bitfields are rejected consistently with the runtime editor and provider.
+- [x] Event codec tests assert bitOffset and bitSize survive serialization.
+- [x] Type referential validity and selected integer width remain at boundaries that can resolve referenced descriptors.
+
+### Validation Results
+
+- [x] Final .\build.bat all: 56/56 CTest suites passed; total CTest time 329.06 seconds.
+- [x] .\format.bat core: passed.
+- [x] .\tidy.bat core --check: exited successfully but processed 0/144 module consumers because clang-tidy cannot parse the MSVC .ifc inputs.
+- [x] git diff --check: passed; only line-ending normalization warnings were emitted.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No core layout question remains open. Union bitfields are intentionally unsupported by this feature; runtime RPC and UI enforce that invariant.
+- [x] Core validation cannot validate a field’s referenced integer type without a type catalog; runtime RPC and native materialization apply those checks.
+
+### Final Summary
+
+- [x] Critical findings: 0.
+- [x] High findings: 0.
+- [x] Medium findings: 0.
+- [x] Low findings: 0.
+
+#### Critical/High/Medium Fix Plan
+
+- [x] No critical, high, or medium findings remain; no remediation IDs are proposed.
+
+#### Medium/Low Follow-up
+
+- [x] No core-only follow-up is required.
+
+#### Validation Coverage
+
+- [x] Layout validation, event serialization, full C++ build, focused module formatting, and available read-only static analysis were reviewed.
+
+#### Reviewer Sign-off
+
+- [x] Review complete. No findings require another remediation pass.

@@ -257,13 +257,23 @@ private:
         std::set<std::string> active;
         result.name = source_name(source.id, active);
         result.size = source.size;
+        result.alignment = source.alignment;
         result.kind = type_kind(source.kind);
         result.signed_value = source.signed_value;
         result.element_type = source.element_type;
         result.element_count = source.element_count;
         result.declaration = source.declaration;
-        for (const auto& field : source.fields)
+        std::uint32_t ordinary_field_count = 0;
+        for (const auto& field : source.fields) {
+            if (field.bit_size != 0) {
+                result.explicit_bitfield_layout = true;
+                result.bitfields.push_back({field.name, field.type_id, field.bit_size, ordinary_field_count,
+                                            field.offset, field.bit_offset, field.length});
+                continue;
+            }
             result.fields.push_back({field.name, field.type_id, field.offset});
+            ++ordinary_field_count;
+        }
         for (const auto& value : source.enum_values)
             result.enum_values.push_back({value.name, value.value});
         return result;

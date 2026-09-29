@@ -11,7 +11,7 @@ This directory contains immutable, serializable vocabulary shared by the C++23 s
 - Project snapshots are represented by [`memory_region.cppm`](memory_region.cppm), [`function.cppm`](function.cppm), [`reference.cppm`](reference.cppm), [`symbol.cppm`](symbol.cppm), and the data-type modules.
 - Decompiler output and exact native provenance are represented by [`decompilation.cppm`](decompilation.cppm). Its debugger-only instruction map adds SSA/storage data-flow associations and a separate nearest-source coverage layer without changing the exact Clang operation index. Functions without statement markup use their function declaration as the debugger source anchor.
 - Strong identities, including [`OperationId`](identifiers.cppm), are defined in [`identifiers.cppm`](identifiers.cppm); operation identity is distinct from a trace ID, request ID, and project revision.
-- [`data_type.cppm`](data_type.cppm) contains stable-ID fields, enum members,
+- [`data_type.cppm`](data_type.cppm) contains stable-ID fields, structure bit-field storage and bit ranges, enum members,
   function-signature parameters, and generated-file bindings. Complete event
   encoding is implemented by [`../events/type_events.cppm`](../events/type_events.cppm)
   and verified by [`../tests/data_type_tests.cppm`](../tests/data_type_tests.cppm).

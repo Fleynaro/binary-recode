@@ -4409,6 +4409,16 @@ void TypeFactory::assignRawFields(TypeStruct* ct, vector<TypeField>& fd, vector<
     glb->types->setFields(fd, bit, ct, newSize, newAlign, flags);
 }
 
+/// Installs caller-validated provider fields while preserving their supplied byte and bit offsets.
+/// `fixedSize` and `fixedAlign` define the complete structure; `flags` carries nested native composite metadata.
+/// The caller must provide an incomplete structure and reject out-of-bounds or overlapping ranges first.
+void TypeFactory::assignExplicitFields(TypeStruct* ct, const vector<TypeField>& fd, const vector<TypeBitField>& bit,
+                                       int4 fixedSize, int4 fixedAlign, uint4 flags) {
+    if (fixedSize <= 0 || fixedAlign <= 0)
+        throw LowlevelError("Explicit provider structure requires a positive size and alignment");
+    setFields(fd, bit, ct, fixedSize, fixedAlign, flags);
+}
+
 /// \brief Assign fields to a union data-type, establishing the size and alignment
 ///
 /// Field offsets are assigned.  Size and alignment are calculated.

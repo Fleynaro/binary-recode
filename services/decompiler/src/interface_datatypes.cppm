@@ -1285,6 +1285,11 @@ public:
     Datatype* getExactPiece(Datatype* ct, int4 offset,
                             int4 size); ///< Get the data-type associated with piece of a structured data-type
     void assignRawFields(TypeStruct* ct, vector<TypeField>& fd, vector<TypeBitField>& bit);
+    /// Installs validated provider fields whose byte and bit offsets are already explicit.
+    /// `fixedSize` and `fixedAlign` are the final structure extent and alignment; `flags` carries native composite
+    /// flags.
+    void assignExplicitFields(TypeStruct* ct, const vector<TypeField>& fd, const vector<TypeBitField>& bit,
+                              int4 fixedSize, int4 fixedAlign, uint4 flags);
     void assignRawFields(TypeUnion* ct, vector<TypeField>& fd);
     void destroyType(Datatype* ct);                         ///< Remove a data-type from \b this
     Datatype* concretize(Datatype* ct);                     ///< Convert given data-type to concrete form

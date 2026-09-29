@@ -120,6 +120,11 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - Global search covers projected functions, data-string symbols, types, fields,
   bookmarks, and breakpoints. Type and field source navigation is resolved from
   the generated source map rather than fixed line offsets.
+- Structure field mutations preserve `bitOffset` and `bitSize`; generated type
+  headers emit C++ bit-field declarations, and the same ranges are supplied to
+  the native decompiler provider. The RPC integration suite creates a bitfield
+  type, assigns its pointer to the real fixture's packet-control mutator, and
+  verifies that its packed reads and writes appear in decompiled C++.
 - [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm)
   runs the complete adapter contract against
   `services/analyzers/tests/data/test_analyzers_integration.exe`. The suite

@@ -220,3 +220,66 @@
 
 ## Final Follow-Up Decision
 - [x] No critical, high, or medium finding IDs are proposed for remediation in this addendum.
+
+## Self-Review Addendum: Bitfield Fixture Native Decompilation (2026-09-29 UTC)
+
+### Review Metadata and Scope
+
+- [x] **Scope confirmed:** the new ProjectFacade decompilation assertion and the golden report update for the compiled bitfield fixture.
+- [x] **Reviewed diff:** current task changes relative to the worktree `HEAD`; no commit was created.
+- [x] **Date and reviewer:** 2026-09-29 UTC, Codex implementation self-review.
+- [x] **Assumptions:** this integration test verifies that the fixture mutator is discoverable and produces complete, nonempty native C with statements; the RPC test separately verifies named bitfield accesses when the user-defined type is applied.
+- [x] **Source inspection:** [`end_to_end_tests.cppm`](end_to_end_tests.cppm#L27), [`reports/FullPeRuntimePipelineProducesProjectionAndReport.md`](reports/FullPeRuntimePipelineProducesProjectionAndReport.md#L119), and [`report_generator.cppm`](report_generator.cppm) inspected.
+- [x] **Test inspection:** exact entry lookup, complete-status assertion, nonempty source, statement, raw-instruction, and mutator return assertions inspected. The generated-versus-fixed report diff was checked before updating the golden.
+- [x] **Validation status:** both focused integration tests and the final full CTest run passed; exact commands are in [`../../tasks/2026-09-29_20-45-57_bitfield-integration-fixture.md`](../../tasks/2026-09-29_20-45-57_bitfield-integration-fixture.md).
+- [x] **Areas not exercised:** the test does not claim execution-equivalence of generated C or a live extension-host E2E; it exercises the native backend facade on the real PE fixture.
+
+### Findings by Severity
+
+#### Critical
+
+- [x] No findings in this task diff.
+
+#### High
+
+- [x] No findings in this task diff.
+
+#### Medium
+
+- [x] No findings in this task diff.
+
+#### Low
+
+- [x] No findings in this task diff.
+
+### Finding Remediation Status
+
+- [x] No findings from this addendum require remediation.
+
+### Verified Strengths
+
+- [x] The bitfield mutator is decompiled from the real compiled PE at its PDB-confirmed entry.
+- [x] The assertion requires complete status and nonempty C with a statement and return, so a missing or failed function cannot silently pass.
+- [x] The golden report contains the new 49-instruction export and is compared deterministically by the existing pipeline test.
+
+### Reviewed Areas With No Findings
+
+- [x] Fixture path and stable function-entry lookup.
+- [x] Decompilation status and output assertions.
+- [x] Golden report changes after inspecting the generated diff.
+
+### Validation Results
+
+- [x] `build.bat integration --gtest_filter=ArchitectureIntegrationTest.DecompilesKnownFixtureFunctionsToC`: passed.
+- [x] `build.bat integration --gtest_filter=ArchitectureIntegrationTest.FullPeRuntimePipelineProducesProjectionAndReport`: passed after deliberate golden update.
+- [x] Final `build.bat all`: passed 56/56 CTest entries.
+- [x] `format.bat all`, `tidy.bat analyzer --check`, `tidy.bat rpc --check`, and `git diff --check`: completed successfully; tidy module-consumer skips are documented in the task report.
+
+### Unresolved Questions and Residual Risks
+
+- [x] Older unrelated facade/projection coverage findings remain tracked in this report's original review; this task does not claim to remediate those contracts.
+- [x] The generated-source assertions establish output shape, not full semantic equivalence to native execution.
+
+### Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs are proposed for remediation from this review addendum.

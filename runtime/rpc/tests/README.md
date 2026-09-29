@@ -9,3 +9,5 @@ input is redirected from a finite file so the server receives EOF and exits
 deterministically.
 
 The tests are built by the `rpc` mode of [`../../../build.bat`](../../../build.bat).
+The checked-in analyzer PE is a link dependency of the RPC test executable, so
+rebuilding the PE reruns the post-build copy and keeps the runtime fixture fresh.

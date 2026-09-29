@@ -2860,9 +2860,14 @@ private:
                         const auto referenced = facade_->query()->data_type(field.type_id);
                         const auto field_type =
                             referenced ? source_type_spelling_for_id(field.type_id) : std::string{"void"};
-                        result += "    " + field_type + " " + field.name + ";";
-                        result += " // offset " + std::to_string(field.offset) + " | " +
-                                  (field.comment.empty() ? "No comment" : comment(field.comment));
+                        result += "    " + field_type + " " + field.name;
+                        if (field.bit_size != 0)
+                            result += " : " + std::to_string(field.bit_size);
+                        result += ";";
+                        result +=
+                            " // offset " + std::to_string(field.offset) + " | " +
+                            (field.bit_size == 0 ? "" : "bit offset " + std::to_string(field.bit_offset) + " | ") +
+                            (field.comment.empty() ? "No comment" : comment(field.comment));
                         result += "\n";
                     }
                     result += "};\n";
@@ -5842,6 +5847,32 @@ private:
         return normalized;
     }
 
+    /// Returns the bit width of an integer-backed type, following typedef chains without looping on cycles.
+    [[nodiscard]] std::optional<std::uint64_t>
+    integer_bitfield_type_width(std::string_view type_id, std::set<std::string>& active_type_ids) const {
+        if (!facade_ || !active_type_ids.emplace(type_id).second)
+            return std::nullopt;
+        const auto type = facade_->query()->data_type(type_id);
+        if (!type) {
+            active_type_ids.erase(std::string{type_id});
+            return std::nullopt;
+        }
+        if (type->kind == core::DataTypeKind::typedef_type) {
+            const auto target_width = integer_bitfield_type_width(type->element_type, active_type_ids);
+            active_type_ids.erase(type->id);
+            if (!target_width || type->size == 0)
+                return std::nullopt;
+            return std::min(*target_width, static_cast<std::uint64_t>(type->size) * 8U);
+        }
+        const bool integer_type =
+            type->kind == core::DataTypeKind::boolean || type->kind == core::DataTypeKind::signed_integer ||
+            type->kind == core::DataTypeKind::unsigned_integer || type->kind == core::DataTypeKind::enumeration;
+        active_type_ids.erase(type->id);
+        if (!integer_type || type->size == 0)
+            return std::nullopt;
+        return static_cast<std::uint64_t>(type->size) * 8U;
+    }
+
     /// Parses a complete wire descriptor into the canonical immutable type value.
     [[nodiscard]] core::DataTypeDescriptor
     parse_type_descriptor(const JsonValue& params, std::optional<core::DataTypeDescriptor> base = std::nullopt) const {
@@ -5921,12 +5952,28 @@ private:
                         throw RpcError{-32602, "Field layout value must be numeric: " + std::string(key)};
                     return member->integer();
                 };
+                const auto bit_offset = number("bitOffset", 0);
+                const auto bit_size = number("bitSize", 0);
+                constexpr auto maximum_field_value = std::numeric_limits<std::uint32_t>::max();
+                if (bit_offset < 0 || bit_size < 0 || static_cast<std::uint64_t>(bit_offset) > maximum_field_value ||
+                    static_cast<std::uint64_t>(bit_size) > maximum_field_value)
+                    throw RpcError{-32602, "Bit-field offsets and sizes must be within the unsigned 32-bit range"};
+                if (bit_size != 0) {
+                    if (type.kind == core::DataTypeKind::union_type)
+                        throw RpcError{-32602, "Bit-fields are supported only in structures"};
+                    std::set<std::string> active_type_ids;
+                    const auto storage_bits = integer_bitfield_type_width(field_type, active_type_ids);
+                    if (!storage_bits)
+                        throw RpcError{-32602,
+                                       "Bit-field type must be an integer, boolean, enumeration, or integer typedef"};
+                    if (static_cast<std::uint64_t>(bit_size) > *storage_bits)
+                        throw RpcError{-32602, "Bit-field size exceeds the selected integer type"};
+                }
                 const auto field_id = descriptor_string(value, "id", type.id + ".field." + std::to_string(index));
                 type.fields.push_back(
                     core::DataTypeField{field_id, field_name, field_type, static_cast<std::uint32_t>(offset->integer()),
                                         static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("length", 0))),
-                                        static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("bitOffset", 0))),
-                                        static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("bitSize", 0))),
+                                        static_cast<std::uint32_t>(bit_offset), static_cast<std::uint32_t>(bit_size),
                                         static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("ordinal", index))),
                                         descriptor_string(value, "comment")});
             }
