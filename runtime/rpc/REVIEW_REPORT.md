@@ -1,4 +1,4 @@
-﻿# Runtime RPC Change Review
+# Runtime RPC Change Review
 
 ## Self-Review Addendum: Decompiled Debugger Variable Storage (2026-09-27 UTC)
 
@@ -973,6 +973,20 @@ No findings.
 - [x] Validation status: final focused debugger build passed after the last backend change; full RPC and all-target suites passed before that telemetry-only adjustment.
 - [x] Excluded areas: native VS Code menu behavior is reviewed in the frontend report; trace line stepping is intentionally outside the live-only contract.
 
+---
+
+## High P-Code Simplification Review (2026-09-28)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed the current uncommitted High P-Code graph simplification diff against this worktree's `HEAD`, limited to `runtime/rpc`.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-28.
+- [x] Assumptions: backend-produced graph node and operation IDs are unique; each candidate is a same-width, single-use register/temporary COPY with no source symbol identity.
+- [x] Source inspection: [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm), [`backend_service.cppm`](backend_service.cppm), [`CMakeLists.txt`](CMakeLists.txt), [`API.md`](API.md), and [`README.md`](README.md).
+- [x] Test inspection: synthetic simplifier tests and RPC integration coverage in [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm).
+- [x] Areas not inspected: no live Ghidra-driven workload or performance benchmark was run; the task explicitly excludes real-browser E2E and supplies synthetic graph coverage.
+- [x] Validation status: final full `cmd.exe /c build.bat all` after the instruction-target fix passed all 56/56 CTest entries (298.92 seconds).
+
 ### Findings by Severity
 
 #### critical
@@ -1033,3 +1047,184 @@ No findings.
 ### Reviewer Sign-off
 
 - [x] Reviewed the task diff and found no actionable defect.
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] Severity: medium. Finding ID and title: MEDIUM-001, simplified instructions could reference a removed intermediate COPY.
+- [x] Affected component: instruction-to-operation mapping in simplify_high_pcode_graph.
+- [x] Source reference: [high_pcode_simplifier.cppm](high_pcode_simplifier.cppm), the instruction_operation_targets resolution block; regression: [tests/backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm), ContractsCopyChainsAndRetainsStableNodeAndEdgeProvenance.
+- [x] Technical evidence and actual behavior before the fix: with copy1 -> copy2 -> add, the mapping stored copy1 -> copy2 and copy2 -> add, but instruction rewriting performed a single lookup. An instruction containing copy1 therefore retained copy2 even though that operation was removed.
+- [x] Expected behavior: every operation ID in a simplified instruction must resolve to an operation that survives in the simplified graph.
+- [x] Impact: consumers of the instruction map could not resolve the operation for source addresses corresponding to an earlier COPY in a contracted chain.
+- [x] Reproduction: create two consecutive removable COPY operations in separate source instructions, then a surviving arithmetic consumer, and simplify the graph.
+- [x] Root cause: remapping followed only the immediate consumer rather than the complete chain of removed operations.
+- [x] Recommended fix: resolve the mapping to the terminal surviving operation and path-compress every removed operation ID before rewriting instructions.
+- [x] Regression risk: an incorrect terminal target could associate a source instruction with a different surviving operation; the regression asserts all three instructions target the consumer and checks stable graph IDs/provenance.
+- [x] Relevant validation: the focused native filter passed all 7 selected GoogleTests; final build.bat all passed 56/56 CTest entries.
+- [x] Remediation status: fixed in this worktree by path-compressing instruction targets and adding the regression test.
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] Simplification retains stable IDs for surviving graph nodes and attaches original value/operation and bypassed operation/address provenance.
+- [x] Contraction is conservative around fan-out, named storage, memory/call/control/merge/cast boundaries, constants, and cyclic aliases.
+- [x] RPC mode validation and operation-count telemetry are explicit and bounded.
+
+### Reviewed Areas With No Findings
+
+- [x] Request default/invalid-mode behavior and Full/Simplified response metadata in [`backend_service.cppm`](backend_service.cppm).
+- [x] Candidate selection, cycle handling, edge rewriting, value uses, and operation provenance in [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm).
+- [x] API documentation and CMake integration in [`API.md`](API.md) and [`CMakeLists.txt`](CMakeLists.txt).
+
+### Validation Results
+
+- [x] Final `cmd.exe /c build.bat all` passed 56/56 CTest entries; the complete CTest suite took 298.92 seconds.
+- [x] The focused RPC build/filter after the instruction-remapping correction passed 7 selected GoogleTests.
+- [x] `cmd.exe /c format.bat rpc` passed after the correction.
+- [x] Earlier `cmd.exe /c tidy.bat rpc --check` passed, but clang-tidy parsed one translation unit and skipped 22 MSVC module consumers.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved implementation decision remains.
+- [x] Real-world High P-Code graphs and large-graph timing were not benchmarked; the contraction policy intentionally favors preserving ambiguous semantics.
+
+### Final Follow-Up Decision
+
+- [x] MEDIUM-001 was corrected and covered in this task; no critical, high, or medium finding IDs remain pending remediation.
+
+---
+
+## Self-Review Addendum: High P-Code Edge-Only Temporaries (2026-09-28 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed native simplified-value eligibility, response telemetry, RPC documentation, and their synthetic and fixture coverage.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-28 UTC.
+- [x] Reviewed diff: current uncommitted changes in `runtime/rpc` against this worktree's `HEAD`.
+- [x] Source inspection: [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm), [`backend_service.cppm`](backend_service.cppm), [`API.md`](API.md), and [`backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm).
+- [x] Test inspection: conservative COPY tests plus the new edge-only eligibility/fan-out case and `FUN_140001A00` integration assertions.
+- [x] Assumptions: semantic operations remain authoritative; `edgeOnlyValueIds` is presentation guidance and the full surviving SSA values/operation references remain in the response.
+- [x] Validation status: native RPC modules and test binary compiled; the focused CTest target passed from the isolated build directory; RPC formatting and the read-only tidy check passed.
+- [x] Areas not inspected/executed: no full-project CTest run or live UI/native-backend session was performed.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No findings require remediation; no finding IDs are open.
+
+### Verified Strengths
+
+- [x] Edge-only eligibility is limited to unnamed unique-space temporaries with an exact surviving producer and at least one consumer.
+- [x] `edgeOnlyValueIds` is computed after COPY contraction and value-use rewriting, so edge metadata matches the returned graph.
+- [x] Telemetry records the number of values rendered as edges without logging graph payloads.
+
+### Reviewed Areas With No Findings
+
+- [x] COPY-chain contraction and existing semantic boundary behavior remain unchanged.
+- [x] The edge-only selection leaves operation/value identities, operation inputs/outputs, and values in the backend response.
+- [x] The API entry distinguishes removed COPY operations from temporary values rendered as labeled edges.
+
+### Validation Results
+
+- [x] The isolated `build.bat rpc` build compiled and linked the backend and RPC test binary; its filtered CTest run passed. The wrapper's final publication step returned non-zero because the already-running process held the default publication executable open.
+- [x] `GTEST_FILTER='HighPcodeSimplifierTest.*:BackendServiceIntegrationTest.HighPcodeQueryExposesStructuredSsaForKnownFunction' ctest --test-dir build-edge-labels -R '^recode_runtime_rpc_tests$' --output-on-failure`: passed, 1/1 CTest target in 24.38 seconds.
+- [x] `format.bat rpc`: passed, 23 files checked/formatted; only the three intended C++ files are changed.
+- [x] `tidy.bat rpc --check`: passed; clang-tidy processed 1 file and skipped 22 MSVC module consumers.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved implementation decision remains.
+- [x] A backend executable built before this change will not emit `edgeOnlyValueIds`; the feature requires restarting with an updated native backend. The currently running backend prevented publishing to the default build directory.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs remain open; no remediation IDs are proposed.
+
+
+---
+
+## Self-Review Addendum: Register COPY Contraction and Infix Labels (2026-09-28 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: reviewed safe register-value edge eligibility, transparent COPY contraction immediately before RETURN, provenance rewriting, API documentation, and backend tests.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-28 UTC.
+- [x] Reviewed diff: current uncommitted RPC changes against this worktree's HEAD.
+- [x] Source inspection: [high_pcode_simplifier.cppm](high_pcode_simplifier.cppm), [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm), and [API.md](API.md).
+- [x] Test inspection: synthetic register/COPY/RETURN case, boundary matrix, existing loop/fan-out safety cases, and the real HighPcodeQueryExposesStructuredSsaForKnownFunction fixture.
+- [x] Assumptions: COPY is a transparent same-width transport operation; RETURN remains a visible semantic node; all bypassed IDs and addresses remain on rewritten input provenance.
+- [x] Validation status: focused RPC build and filtered CTest passed, RPC formatting passed, and the read-only tidy wrapper exited successfully.
+- [x] Areas not inspected/executed: no full native-project suite or live viewer session was run.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No findings require remediation; no finding IDs are open.
+
+### Verified Strengths
+
+- [x] Unnamed register results are marked edge-only only when storage kind/space agree, the producer exactly outputs the value, uses are nonempty and consistent, and no source identity is attached.
+- [x] Single-use COPY may bypass directly into RETURN, while PHI, casts, load/store, calls, and branch boundaries keep adjacent copies.
+- [x] The focused synthetic case verifies the RAX label path and the bypassed COPY ID/address; the real graph integration case accepts both valid edge-only storage classes.
+
+### Reviewed Areas With No Findings
+
+- [x] Fan-out and shared copies remain explicit; the existing multi-consumer and loop-carried tests still pass.
+- [x] Semantic operations stay in the simplified operation list; only the transparent COPY and its alias output are removed.
+- [x] RPC docs distinguish edge-only unique temporaries and register-backed values and describe the RETURN exception.
+
+### Validation Results
+
+- [x] The filtered rpc build completed and its CTest target passed the 8 HighPcodeSimplifierTest cases plus HighPcodeQueryExposesStructuredSsaForKnownFunction in 24.28 seconds.
+- [x] .\format.bat rpc passed for 23 files.
+- [x] .\tidy.bat rpc --check passed; clang-tidy processed one file and skipped 22 MSVC module consumers, including the modified C++ module/test units.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved simplification decision remains.
+- [x] Other control, call, merge, cast, and memory boundary copies intentionally remain visible; widening contraction past those boundaries would need separate semantic evidence and tests.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs remain open; no remediation IDs are proposed.

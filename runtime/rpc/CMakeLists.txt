@@ -5,6 +5,7 @@ set(RECODE_RUNTIME_RPC_MODULES
     http_server.cppm
     debugger_worker.cppm
     debugger_sessions.cppm
+    high_pcode_simplifier.cppm
     backend_service.cppm
 )
 
