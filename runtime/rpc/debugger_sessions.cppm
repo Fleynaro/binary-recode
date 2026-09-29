@@ -741,6 +741,8 @@ public:
             return trace_seek(params);
         if (method == "debug/session/trace/step")
             return trace_step(params);
+        if (method == "debug/session/trace/continue")
+            return trace_continue(params);
         if (method == "debug/session/trace/watchpoint")
             return trace_watchpoint(params);
         throw RpcError{-32601, "Unknown debugger method: " + std::string{method}};
@@ -817,6 +819,7 @@ private:
         std::mutex mutex;
         std::deque<JsonValue> events;
         std::map<std::uint64_t, model::Breakpoint> breakpoints;
+        std::uint64_t next_trace_breakpoint_id{1U};
         std::map<std::string, std::set<core::Address>> breakpoint_groups;
         std::map<core::Address, std::set<std::string>> breakpoint_owners;
         std::map<std::uint64_t, model::Watchpoint> watchpoints;
@@ -1070,6 +1073,12 @@ private:
             auto process = record->trace->process();
             if (process)
                 result.emplace("process", debugger_detail::serialize_process(*process));
+            auto thread = record->trace->current_thread();
+            if (thread)
+                result.emplace("currentThreadId", thread->value);
+            auto instruction = record->trace->instruction_pointer(thread ? std::optional{*thread} : std::nullopt);
+            if (instruction)
+                result.emplace("instructionPointer", debugger_detail::address_string(*instruction));
             const auto position = debugger_detail::require_result(record->trace->position());
             result.emplace("tracePosition", serialize_position(position));
         }
@@ -1135,24 +1144,34 @@ private:
                 ? std::nullopt
                 : std::optional{model::ThreadId{debugger_detail::required_string(params, "threadId", 256U)}};
         const auto maximum = debugger_detail::optional_bounded_integer(params, "maximumFrames", 64U, 1'024U);
-        const auto frames = debugger_detail::require_result(
-            record->live ? record->live->stack_trace(thread, static_cast<std::size_t>(maximum))
-                         : record->trace->stack_trace(thread, static_cast<std::size_t>(maximum)));
-        JsonValue::Array result;
-        result.reserve(frames.size());
-        for (const auto& frame : frames) {
-            JsonValue::Object item{{"level", static_cast<std::int64_t>(frame.level)},
-                                   {"instruction", debugger_detail::address_string(frame.instruction)},
-                                   {"function", frame.function},
-                                   {"module", frame.module},
-                                   {"source", frame.source}};
-            if (frame.stack_pointer)
-                item.emplace("stackPointer", debugger_detail::address_string(*frame.stack_pointer));
-            if (frame.frame_pointer)
-                item.emplace("framePointer", debugger_detail::address_string(*frame.frame_pointer));
-            result.emplace_back(std::move(item));
+        telemetry::Span span{"debugger.stack_trace", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "debugger"};
+        span.attribute("recode.debugger.maximum_frames", static_cast<std::int64_t>(maximum));
+        try {
+            const auto frames = debugger_detail::require_result(
+                record->live ? record->live->stack_trace(thread, static_cast<std::size_t>(maximum))
+                             : record->trace->stack_trace(thread, static_cast<std::size_t>(maximum)));
+            JsonValue::Array result;
+            result.reserve(frames.size());
+            for (const auto& frame : frames) {
+                JsonValue::Object item{{"level", static_cast<std::int64_t>(frame.level)},
+                                       {"instruction", debugger_detail::address_string(frame.instruction)},
+                                       {"function", frame.function},
+                                       {"module", frame.module},
+                                       {"source", frame.source}};
+                if (frame.stack_pointer)
+                    item.emplace("stackPointer", debugger_detail::address_string(*frame.stack_pointer));
+                if (frame.frame_pointer)
+                    item.emplace("framePointer", debugger_detail::address_string(*frame.frame_pointer));
+                result.emplace_back(std::move(item));
+            }
+            span.attribute("recode.debugger.frame_count", static_cast<std::int64_t>(result.size()));
+            span.result("ok");
+            return JsonValue{std::move(result)};
+        } catch (...) {
+            span.fail("Debugger stack snapshot failed");
+            throw;
         }
-        return JsonValue{std::move(result)};
     }
 
     /// Enumerates readable/writable/executable target memory regions.
@@ -1435,8 +1454,6 @@ private:
     /// Lists session-local engine breakpoints together with their independent logical owners.
     [[nodiscard]] JsonValue session_breakpoints(const JsonValue& params) {
         const auto record = find_session_from(params);
-        if (!record->live)
-            return JsonValue{JsonValue::Array{}};
         const std::scoped_lock lock(record->mutex);
         JsonValue::Array result;
         result.reserve(record->breakpoints.size());
@@ -1457,8 +1474,6 @@ private:
     /// Replaces one breakpoint owner group and retains failed removals for a safe retry.
     [[nodiscard]] JsonValue set_breakpoint_group(const JsonValue& params) {
         const auto record = find_session_from(params);
-        if (!record->live)
-            throw RpcError{-32002, "Recorded trace sessions do not support live code breakpoints"};
         const auto group = debugger_detail::required_string(params, "groupId", 4'096U);
         const auto* addresses = params.find("addresses");
         const auto* breakpoint_options = params.find("breakpoints");
@@ -1488,6 +1503,12 @@ private:
             if (!inserted && position->second != one_shot)
                 throw RpcError{-32602, "Duplicate breakpoint addresses cannot request conflicting one-shot settings"};
         }
+        if (!record->live)
+            for (const auto& [address, one_shot] : desired_options) {
+                static_cast<void>(one_shot);
+                if (address.space.name() != "ram" || address.offset == 0U)
+                    throw RpcError{-32602, "Trace execution breakpoints require non-zero ram addresses"};
+            }
         std::set<core::Address> desired;
         for (const auto& [address, one_shot] : desired_options) {
             static_cast<void>(one_shot);
@@ -1495,6 +1516,19 @@ private:
         }
         const std::scoped_lock lock(record->mutex);
         const auto previous = record->breakpoint_groups[group];
+        const auto add_engine_breakpoint = [&](core::Address address,
+                                               bool one_shot) -> core::Result<model::Breakpoint> {
+            if (record->live)
+                return record->live->add_breakpoint(address, model::BreakpointKind::software, one_shot);
+            const auto id = record->next_trace_breakpoint_id++;
+            return model::Breakpoint{
+                model::BreakpointId{id}, model::BreakpointKind::software, address, true, one_shot, 0U, {}};
+        };
+        const auto remove_engine_breakpoint = [&](const model::Breakpoint& breakpoint) -> core::Result<void> {
+            if (record->live)
+                return record->live->remove_breakpoint(breakpoint.id);
+            return {};
+        };
         /// Retains the removed engine record so failed reconfiguration can restore its previous behavior.
         struct ReplacedBreakpoint {
             core::Address address;
@@ -1505,7 +1539,7 @@ private:
         // Restores replaced entries if a later operation cannot preserve this owner's group.
         const auto restore_replaced = [&] {
             for (const auto& item : replaced) {
-                auto restored = record->live->add_breakpoint(item.address, item.previous.kind, item.previous.one_shot);
+                auto restored = add_engine_breakpoint(item.address, item.previous.one_shot);
                 if (restored) {
                     const auto id = restored->id.value;
                     record->breakpoints.emplace(id, *restored);
@@ -1542,7 +1576,7 @@ private:
                                "A breakpoint at this address is already owned with a different one-shot setting"};
             }
             const auto previous_owners = owners->second;
-            const auto removed = record->live->remove_breakpoint(installed->second.id);
+            const auto removed = remove_engine_breakpoint(installed->second);
             if (!removed) {
                 restore_replaced();
                 debugger_detail::throw_error(removed.error());
@@ -1555,12 +1589,12 @@ private:
         for (const auto& [address, one_shot] : desired_options) {
             if (record->breakpoint_owners.contains(address))
                 continue;
-            auto breakpoint = record->live->add_breakpoint(address, model::BreakpointKind::software, one_shot);
+            auto breakpoint = add_engine_breakpoint(address, one_shot);
             if (!breakpoint) {
                 for (const auto& [rollback_address, rollback_id] : added) {
                     const auto found = record->breakpoints.find(rollback_id);
                     if (found != record->breakpoints.end()) {
-                        static_cast<void>(record->live->remove_breakpoint(found->second.id));
+                        static_cast<void>(remove_engine_breakpoint(found->second));
                         record->breakpoints.erase(found);
                     }
                     record->breakpoint_owners.erase(rollback_address);
@@ -1595,7 +1629,7 @@ private:
             const auto breakpoint = std::ranges::find_if(
                 record->breakpoints, [&](const auto& value) { return value.second.location == address; });
             if (breakpoint != record->breakpoints.end()) {
-                auto removed = record->live->remove_breakpoint(breakpoint->second.id);
+                auto removed = remove_engine_breakpoint(breakpoint->second);
                 if (!removed) {
                     owners->second.insert(group);
                     retained.insert(address);
@@ -1630,8 +1664,6 @@ private:
     /// Enables or disables one active core code breakpoint by its session-local identity.
     [[nodiscard]] JsonValue enable_breakpoint(const JsonValue& params) {
         const auto record = find_session_from(params);
-        if (!record->live)
-            throw RpcError{-32002, "Recorded trace sessions do not support live code breakpoints"};
         const auto id = debugger_detail::optional_bounded_integer(params, "breakpointId", 0U,
                                                                   std::numeric_limits<std::int64_t>::max());
         const auto enabled = debugger_detail::optional_boolean(params, "enabled", true);
@@ -1639,7 +1671,8 @@ private:
         const auto found = record->breakpoints.find(id);
         if (found == record->breakpoints.end())
             throw RpcError{-32602, "Unknown breakpoint ID for this session"};
-        debugger_detail::require_result(record->live->enable_breakpoint(found->second.id, enabled));
+        if (record->live)
+            debugger_detail::require_result(record->live->enable_breakpoint(found->second.id, enabled));
         found->second.enabled = enabled;
         return object({{"breakpointId", static_cast<std::int64_t>(id)}, {"enabled", enabled}});
     }
@@ -1647,8 +1680,6 @@ private:
     /// Removes one engine breakpoint and clears only the logical owners that refer to that identity.
     [[nodiscard]] JsonValue remove_breakpoint(const JsonValue& params) {
         const auto record = find_session_from(params);
-        if (!record->live)
-            throw RpcError{-32002, "Recorded trace sessions do not support live code breakpoints"};
         const auto id = debugger_detail::optional_bounded_integer(params, "breakpointId", 0U,
                                                                   std::numeric_limits<std::int64_t>::max());
         const std::scoped_lock lock(record->mutex);
@@ -1656,7 +1687,8 @@ private:
         if (found == record->breakpoints.end())
             throw RpcError{-32602, "Unknown breakpoint ID for this session"};
         const auto address = found->second.location;
-        debugger_detail::require_result(record->live->remove_breakpoint(found->second.id));
+        if (record->live)
+            debugger_detail::require_result(record->live->remove_breakpoint(found->second.id));
         record->breakpoints.erase(found);
         record->breakpoint_owners.erase(address);
         for (auto group = record->breakpoint_groups.begin(); group != record->breakpoint_groups.end();) {
@@ -1796,6 +1828,8 @@ private:
         const auto record = find_session_from(params);
         if (!record->trace)
             throw RpcError{-32002, "Trace stepping is available only for recorded sessions"};
+        telemetry::Span span{"debugger.trace.step", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "debugger"};
         const auto direction = debugger_detail::optional_string(params, "direction", "forward", 16U);
         const auto count = debugger_detail::optional_bounded_integer(params, "count", 1U, 1'000'000U);
         if (count == 0U)
@@ -1805,6 +1839,65 @@ private:
         const auto result = direction == "forward"
                                 ? debugger_detail::require_result(record->trace->step_forward(count))
                                 : debugger_detail::require_result(record->trace->step_backward(count));
+        span.attribute("recode.debugger.trace.steps", static_cast<std::int64_t>(result.steps_executed));
+        span.result(std::string{debugger_detail::trace_stop_reason_name(result.reason)});
+        return serialize_step_result(result);
+    }
+
+    /// Replays forward or backward until an enabled session breakpoint, exception, or trace boundary.
+    [[nodiscard]] JsonValue trace_continue(const JsonValue& params) {
+        const auto record = find_session_from(params);
+        if (!record->trace)
+            throw RpcError{-32002, "Trace continuation is available only for recorded sessions"};
+        telemetry::Span span{"debugger.trace.continue", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "debugger"};
+        const auto direction = debugger_detail::optional_string(params, "direction", "forward", 16U);
+        if (direction != "forward" && direction != "backward")
+            throw RpcError{-32602, "direction must be 'forward' or 'backward'"};
+        std::vector<core::Address> addresses;
+        {
+            const std::scoped_lock lock(record->mutex);
+            addresses.reserve(record->breakpoints.size());
+            for (const auto& [id, breakpoint] : record->breakpoints) {
+                static_cast<void>(id);
+                if (breakpoint.enabled)
+                    addresses.push_back(breakpoint.location);
+            }
+        }
+        const auto result =
+            debugger_detail::require_result(record->trace->continue_to_breakpoint(addresses, direction == "forward"));
+        if (result.reason == replay::StopReason::watchpoint) {
+            const auto instruction = record->trace->instruction_pointer();
+            if (instruction) {
+                const std::scoped_lock lock(record->mutex);
+                const auto breakpoint = std::ranges::find_if(record->breakpoints, [&](const auto& item) {
+                    return item.second.location == *instruction && item.second.enabled;
+                });
+                if (breakpoint != record->breakpoints.end()) {
+                    const auto breakpoint_id = breakpoint->first;
+                    const auto one_shot = breakpoint->second.one_shot;
+                    ++breakpoint->second.hit_count;
+                    if (one_shot) {
+                        const auto owners = record->breakpoint_owners.find(*instruction);
+                        if (owners != record->breakpoint_owners.end()) {
+                            for (const auto& owner : owners->second) {
+                                const auto group = record->breakpoint_groups.find(owner);
+                                if (group == record->breakpoint_groups.end())
+                                    continue;
+                                group->second.erase(*instruction);
+                                if (group->second.empty())
+                                    record->breakpoint_groups.erase(group);
+                            }
+                            record->breakpoint_owners.erase(owners);
+                        }
+                        record->breakpoints.erase(breakpoint_id);
+                    }
+                }
+            }
+        }
+        span.attribute("recode.debugger.trace.breakpoint_count", static_cast<std::int64_t>(addresses.size()));
+        span.attribute("recode.debugger.trace.steps", static_cast<std::int64_t>(result.steps_executed));
+        span.result(std::string{debugger_detail::trace_stop_reason_name(result.reason)});
         return serialize_step_result(result);
     }
 

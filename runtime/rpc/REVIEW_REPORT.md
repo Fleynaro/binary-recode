@@ -69,6 +69,7 @@
 - [x] Test inspection: direct dispatch correlation test in [`tests/rpc_tests.cppm`](tests/rpc_tests.cppm) and the existing native backend integration suite.
 - [x] Validation status: focused RPC suite and post-change `--no-test` build passed; clang-tidy skipped the module consumers as documented below.
 - [x] Files/areas not inspected: non-Windows runtime behavior was not executed; it was source-inspected only. Full C++ validation was not repeated after comment-only formatting and the additive manifest process-name field.
+
 ## Findings
 
 ### Critical
@@ -448,7 +449,6 @@ No findings.
 
 - [x] No confirmed critical, high, or medium findings require fixes; no remediation IDs are pending.
 
-
 ## Full C++ Navigation Review (2026-09-26)
 
 ### Review Metadata and Scope
@@ -461,6 +461,7 @@ No findings.
 - [x] Assumptions: generated source-tree materialization and current source maps are the authority for VS Code navigation; standard VS Code reference results must return complete locations.
 - [x] Areas not inspected/executed: other operating systems and compiler toolchains were not executed; large production binaries were not performance-benchmarked.
 - [x] Validation status: full RPC CTest target passed before the final per-document streaming refactor; both affected navigation tests passed on the final code.
+
 ## Review Addendum: Editable Inferred Prototypes (2026-09-26)
 
 ### Review Metadata and Scope
@@ -577,15 +578,19 @@ No findings.
 ### Findings By Severity
 
 #### critical
+
 - [x] No findings in this diff.
 
 #### high
+
 - [x] No findings in this diff.
 
 #### medium
+
 - [x] No findings in this diff.
 
 #### low
+
 - [x] No findings in this diff.
 
 ### Verified Strengths And Reviewed Areas
@@ -609,6 +614,68 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
+
+## Self-Review Addendum — Offline TTD RPC (2026-09-29 UTC)
+
+### Review scope and method
+
+- [x] Scope confirmed: this task's changes in [debugger_sessions.cppm](debugger_sessions.cppm), [API.md](API.md), [README.md](README.md), and [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm), compared with task worktree HEAD.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-29 UTC.
+- [x] Assumptions: trace sessions are read-only snapshots; the replay service owns opaque timeline positions and session-local logical code-breakpoint groups.
+- [x] Source inspection: RPC dispatch, trace state/thread DTOs, breakpoint owner replacement/rollback, one-shot cleanup, continue telemetry, stack-trace telemetry, and API documentation were inspected.
+- [x] Test inspection: the opt-in real-trace RPC test covers open, threads, current thread, registers, stack, modules, memory read/write rejection, code breakpoint continue/reverse, hit count, and close.
+- [x] Validation status: focused build.bat rpc --gtest_filter=BackendServiceIntegrationTest.RecordedTraceRpcSupportsReplayInspectionAndContinue passed with a generated real trace; live rpc-agent calls also passed.
+- [x] Areas not inspected: no alternate external client implementation or out-of-repository session registry was evaluated.
+
+### Findings by severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified strengths
+
+- [x] Replay breakpoints share the live session owner-group contract while avoiding native-process mutation.
+- [x] Trace state reports the selected/current thread and cursor instruction pointer; the RPC integration test enforces exactly one current thread.
+- [x] Continue returns a concrete watchpoint, exception, or boundary result and keeps trace positions opaque.
+- [x] Stack snapshots are bounded and carry a telemetry span without logging register or trace payloads.
+- [x] [API.md](API.md) documents replay continue, read-only behavior, and trace breakpoint operations.
+
+### Reviewed areas with no findings
+
+- [x] [debugger_sessions.cppm](debugger_sessions.cppm): trace dispatch, code-breakpoint ownership, stop results, and cleanup.
+- [x] [tests/backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm): opt-in real trace coverage and close semantics.
+- [x] [API.md](API.md) and [README.md](README.md): public RPC contract and replay scope.
+- [x] Frontend RPC DTOs were cross-checked in [contracts/src/index.ts](../../../re-vscode/contracts/src/index.ts).
+
+### Validation results
+
+- [x] Focused RPC build/test passed with the generated TTD fixture; full build.bat all reached CTest but was interrupted at 50/56 completed tests to avoid remaining end-to-end cases.
+- [x] format.bat rpc completed. tidy.bat rpc --check processed one translation unit and skipped 22 MSVC module consumers.
+- [x] Live rpc-agent validation opened the ready trace, inspected threads/registers/stack/modules/memory, hit a code breakpoint at fixture_entry, reversed to the trace boundary, and closed the session.
+
+### Unresolved questions and residual risks
+
+- [x] No unresolved RPC contract question remains within this task.
+- [x] Persistent data breakpoints and memory writes remain unsupported for trace sessions; the frontend advertises that restriction and the API returns a read-only error.
+- [x] The full CTest suite remains incomplete because the user excluded e2e tests.
+
+### Remediation tracking and final follow-up
+
+- [x] No critical, high, medium, or low finding IDs are open from this diff.
+- [x] No source remediation is proposed for this review.
 
 ## Debugger RPC Integration Self-Review (2026-09-27 UTC)
 
@@ -1067,6 +1134,7 @@ No findings.
 - [x] Regression risk: an incorrect terminal target could associate a source instruction with a different surviving operation; the regression asserts all three instructions target the consumer and checks stable graph IDs/provenance.
 - [x] Relevant validation: the focused native filter passed all 7 selected GoogleTests; final build.bat all passed 56/56 CTest entries.
 - [x] Remediation status: fixed in this worktree by path-compressing instruction targets and adding the regression test.
+
 #### low
 
 - [x] No findings in this diff.
@@ -1164,7 +1232,6 @@ No findings.
 
 - [x] No critical, high, or medium finding IDs remain open; no remediation IDs are proposed.
 
-
 ---
 
 ## Self-Review Addendum: Register COPY Contraction and Infix Labels (2026-09-28 UTC)
@@ -1244,15 +1311,19 @@ No findings.
 ### Findings by Severity
 
 #### critical
+
 - [x] No findings in this task diff.
 
 #### high
+
 - [x] No findings in this task diff.
 
 #### medium
+
 - [x] No findings in this task diff.
 
 #### low
+
 - [x] No findings in this task diff.
 
 ### Verified Strengths

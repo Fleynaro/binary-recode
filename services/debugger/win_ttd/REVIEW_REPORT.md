@@ -364,3 +364,65 @@ No findings.
 - [x] HIGH-001 through HIGH-007 remediation is complete.
 - [x] MEDIUM-001 through MEDIUM-010 are addressed or explicitly documented as unsupported/residual environment-dependent cases.
 - [x] LOW-001 through LOW-003 remediation is complete.
+
+## Self-Review Addendum — Offline TTD Debugging (2026-09-29 UTC)
+
+### Review scope and method
+
+- [x] Scope confirmed: this task's changes in [win_ttd.cppm](win_ttd.cppm), [CMakeLists.txt](CMakeLists.txt), [replay_contract_tests.cppm](tests/replay_contract_tests.cppm), [README.md](README.md), and [GHIDRA_PORT.md](GHIDRA_PORT.md), against the task worktree HEAD.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-29 UTC.
+- [x] Assumptions: the pinned Windows TTD Replay API provides x64 trace cursors; DbgHelp unwind data and PDBs are optional and may not name every frame.
+- [x] Source inspection: cursor ownership, replay stop translation, breakpoint-resume handling, per-thread context selection, DbgHelp serialization, callback memory reads, symbol lookup, and unsupported operations were inspected.
+- [x] Test inspection: real-trace replay tests cover thread/current selection, x64 register reads, stack snapshots, forward/reverse execution breakpoints, trace boundaries, and lifecycle.
+- [x] Validation status: focused build.bat ttd_replay passed with the generated real trace; final full CTest was stopped to honor the user's no-e2e constraint after the broad target had already run one native test named architecture_end_to_end_tests.
+- [x] Areas not inspected: x86/ARM TTD traces and traces whose stack cannot be unwound without external PDB/unwind metadata are outside this x64 implementation.
+
+### Findings by severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified strengths
+
+- [x] Replay step-count completion remains distinct from trace-boundary stops.
+- [x] Continuing from a reported execute breakpoint advances once before searching again, avoiding a repeated stop at the same recorded instruction.
+- [x] The stack memory callback reads the already-locked TTD cursor directly, and process-global DbgHelp operations are serialized.
+- [x] The current thread defaults to the cursor's actual TTD thread; explicit selection marks exactly one thread current.
+- [x] The .run fixture test verifies a real Replay-loaded trace rather than a synthetic TTD substitute.
+
+### Reviewed areas with no findings
+
+- [x] [win_ttd.cppm](win_ttd.cppm): replay navigation, execute breakpoints, thread/context inspection, call-stack snapshots, symbols, and cleanup.
+- [x] [tests/replay_contract_tests.cppm](tests/replay_contract_tests.cppm): assertions and scenario comments for the newly changed replay behavior.
+- [x] [GHIDRA_PORT.md](GHIDRA_PORT.md): documented supported behavior and remaining TTD limitations.
+
+### Validation results
+
+- [x] build.bat ttd_replay with TTD_TEST_TRACE passed after the final thread-selection and include-order changes.
+- [x] format.bat debugger completed; tidy.bat debugger --check skipped MSVC module consumers as documented by the wrapper.
+- [x] Runtime RPC verification stopped at the fixture entrypoint, returned a fixture_entry frame, and reversed to the trace boundary.
+- [x] The broad build.bat all compilation reached CTest; the suite was interrupted at 50/56 completed tests to avoid running additional end-to-end cases.
+
+### Unresolved questions and residual risks
+
+- [x] No unresolved implementation question remains for the supported x64 replay surface.
+- [x] DAP data breakpoints, trace memory writes, x86/ARM replay, and asynchronous replay event queues remain explicitly unsupported; stack names depend on DbgHelp/unwind metadata and are documented as optional.
+- [x] The complete 56-test CTest suite was not allowed to finish because it contains end-to-end tests.
+
+### Remediation tracking and final follow-up
+
+- [x] No critical, high, medium, or low finding IDs are open from this diff.
+- [x] No source remediation is proposed for this review; residual platform and symbol limits are documented.

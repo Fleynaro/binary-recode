@@ -20,6 +20,9 @@ target_sources(recode_win_ttd_replay PUBLIC FILE_SET cxx_modules TYPE CXX_MODULE
 add_library(ReCode::WinTtdReplay ALIAS recode_win_ttd_replay)
 target_link_libraries(recode_win_ttd_replay PUBLIC ReCode::Core ReCode::Std)
 target_compile_features(recode_win_ttd_replay PUBLIC cxx_std_23)
+if(WIN32)
+    target_link_libraries(recode_win_ttd_replay PRIVATE dbghelp)
+endif()
 
 if(WIN32)
     if(DEFINED ENV{TTD_RUNTIME_DIR} AND NOT "$ENV{TTD_RUNTIME_DIR}" STREQUAL "")

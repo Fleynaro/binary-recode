@@ -1,5 +1,17 @@
 module;
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+// DbgHelp declarations consume the Windows SDK types declared by Windows.h.
+#include <DbgHelp.h>
+#endif
+
 #if defined(RECODE_HAS_TTD_REPLAY)
 #include <TTD/ErrorReporting.h>
 #include <TTD/IReplayEngineRegisters.h>
@@ -134,10 +146,14 @@ public:
                 core::Error::make(core::DiagnosticCode::invalid_argument, "TTD replay requires a .run trace file"));
         // The Microsoft engine is initialized once; destroy the previous
         // cursor before replacing its owning engine when reopening.
+#if defined(_WIN32)
+        cleanup_symbol_handler();
+#endif
         cursor_.reset();
         engine_.reset();
         selected_thread_.reset();
         selected_thread_native_.reset();
+        last_breakpoint_position_.reset();
         auto [engine, result] = TTD::Replay::MakeReplayEngine();
         if (result != 0 || engine == nullptr)
             return std::unexpected(detail::native_error("MakeReplayEngine", std::to_string(result)));
@@ -161,12 +177,16 @@ public:
     [[nodiscard]] core::Result<void> close_trace() override {
         std::scoped_lock lock(mutex_);
 #if defined(RECODE_HAS_TTD_REPLAY)
+#if defined(_WIN32)
+        cleanup_symbol_handler();
+#endif
         cursor_.reset();
         engine_.reset();
 #endif
         trace_.clear();
         state_ = model::SessionState::created;
         selected_thread_.reset();
+        last_breakpoint_position_.reset();
 #if defined(RECODE_HAS_TTD_REPLAY)
         selected_thread_native_.reset();
 #endif
@@ -225,6 +245,7 @@ public:
         if (cursor_->GetPosition().Sequence == TTD::SequenceId::Invalid)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "TTD rejected the requested timeline position"));
+        last_breakpoint_position_.reset();
         return {};
 #endif
     }
@@ -236,6 +257,91 @@ public:
     /// Replays backward and translates the native stop result.
     [[nodiscard]] core::Result<replay::StepResult> step_backward(std::uint64_t count) override {
         return step(count, false);
+    }
+
+    /// Replays to the nearest requested instruction address, recorded exception, or trace boundary.
+    [[nodiscard]] core::Result<replay::StepResult> continue_to_breakpoint(std::span<const core::Address> addresses,
+                                                                          bool forward) override {
+        std::scoped_lock lock(mutex_);
+#if !defined(RECODE_HAS_TTD_REPLAY)
+        static_cast<void>(addresses);
+        static_cast<void>(forward);
+        return std::unexpected(detail::unsupported());
+#else
+        if (!cursor_)
+            return std::unexpected(detail::not_open());
+        const auto starting_position = cursor_->GetPosition();
+        const std::string starting_thread =
+            selected_thread_.value_or(std::to_string(static_cast<std::uint64_t>(cursor_->GetThreadInfo().UniqueId)));
+        std::set<std::uint64_t> unique_addresses;
+        for (const auto& address : addresses) {
+            if (address.space.name() != "ram" || address.offset == 0)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "TTD execution breakpoints require non-zero ram addresses"));
+            unique_addresses.insert(address.offset);
+        }
+        auto query_cursor = TTD::Replay::UniqueCursor{cursor_->GetReplayEngine()->NewCursor()};
+        if (!query_cursor)
+            return std::unexpected(detail::native_error("NewCursor", "the continue cursor was null"));
+        query_cursor->SetPosition(starting_position);
+
+        replay::StepResult skipped{};
+        const auto current_instruction =
+            static_cast<std::uint64_t>(query_cursor->GetProgramCounter(resolve_thread_id(std::nullopt)));
+        const bool continuing_after_reported_breakpoint =
+            last_breakpoint_position_ && last_breakpoint_position_->first == detail::position(starting_position) &&
+            last_breakpoint_position_->second == starting_thread;
+        if (continuing_after_reported_breakpoint && unique_addresses.contains(current_instruction)) {
+            // Execution watchpoints trigger before their instruction; advance once so resume does not re-hit it.
+            query_cursor->SetEventMask(TTD::Replay::EventMask::None);
+            const auto native_skip = forward ? query_cursor->ReplayForward(TTD::Replay::StepCount{1})
+                                             : query_cursor->ReplayBackward(TTD::Replay::StepCount{1});
+            skipped = make_step_result(native_skip, *query_cursor);
+            const bool did_not_advance = query_cursor->GetPosition() == starting_position;
+            if (did_not_advance || skipped.reason == replay::StopReason::boundary ||
+                skipped.reason == replay::StopReason::error) {
+                cursor_->SetPosition(query_cursor->GetPosition());
+                skipped.previous_position = detail::position(starting_position);
+                last_breakpoint_position_.reset();
+                return skipped;
+            }
+        }
+        query_cursor->SetEventMask(TTD::Replay::EventMask::MemoryWatchpoint | TTD::Replay::EventMask::Exception);
+
+        std::vector<TTD::Replay::MemoryWatchpointData> installed;
+        installed.reserve(addresses.size());
+        for (const auto& address : addresses) {
+            if (!unique_addresses.erase(address.offset))
+                continue;
+            TTD::Replay::MemoryWatchpointData watch{static_cast<TTD::GuestAddress>(address.offset), 1,
+                                                    TTD::Replay::DataAccessMask::Execute};
+            if (!query_cursor->AddMemoryWatchpoint(watch)) {
+                for (const auto& previous : installed)
+                    query_cursor->RemoveMemoryWatchpoint(previous);
+                return std::unexpected(
+                    detail::native_error("AddMemoryWatchpoint", "an execution breakpoint was rejected"));
+            }
+            installed.push_back(watch);
+        }
+
+        const auto result = forward ? query_cursor->ReplayForward(TTD::Replay::Position::Max)
+                                    : query_cursor->ReplayBackward(TTD::Replay::Position::Min);
+        for (const auto& watch : installed)
+            query_cursor->RemoveMemoryWatchpoint(watch);
+        const auto position = query_cursor->GetPosition();
+        cursor_->SetPosition(position);
+        auto continued = make_step_result(result, *query_cursor);
+        if (skipped.steps_executed != 0U || skipped.instructions_executed != 0U) {
+            continued.previous_position = detail::position(starting_position);
+            continued.steps_executed += skipped.steps_executed;
+            continued.instructions_executed += skipped.instructions_executed;
+        }
+        if (continued.reason == replay::StopReason::watchpoint)
+            last_breakpoint_position_ = std::pair{continued.position, starting_thread};
+        else
+            last_breakpoint_position_.reset();
+        return continued;
+#endif
     }
 
     /// Replays to the next or previous matching memory access.
@@ -337,6 +443,8 @@ public:
         if (!cursor_)
             return std::unexpected(detail::not_open());
         std::vector<model::Thread> result;
+        const auto current_thread =
+            selected_thread_.value_or(std::to_string(static_cast<std::uint64_t>(cursor_->GetThreadInfo().UniqueId)));
         for (std::size_t index = 0; index < cursor_->GetThreadCount(); ++index) {
             const auto& active = cursor_->GetThreadList()[index];
             if (active.pThread == nullptr)
@@ -346,7 +454,7 @@ public:
                 model::ThreadId{id},
                 {},
                 model::ThreadState::stopped,
-                selected_thread_.value_or(id) == id,
+                current_thread == id,
                 core::Address{core::AddressSpaceId{"ram"},
                               static_cast<std::uint64_t>(cursor_->GetProgramCounter(active.pThread->Id))}});
         }
@@ -363,6 +471,7 @@ public:
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument, "Thread is not active at this TTD position"));
         selected_thread_ = thread.value;
+        last_breakpoint_position_.reset();
 #if defined(RECODE_HAS_TTD_REPLAY)
         selected_thread_native_.reset();
         for (std::size_t index = 0; index < cursor_->GetThreadCount(); ++index) {
@@ -392,7 +501,8 @@ public:
 
     /// Returns the x64 register descriptors exposed by the current API adapter.
     [[nodiscard]] core::Result<std::vector<model::Register>> registers(std::optional<model::ThreadId>) const override {
-        static constexpr std::array names{"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip", "rflags"};
+        static constexpr std::array names{"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip",
+                                          "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15", "rflags"};
         std::vector<model::Register> result;
         for (const auto name : names)
             result.push_back(model::Register{std::string{name}, name == "rflags" ? 32U : 64U, true, name == "rip",
@@ -492,11 +602,75 @@ public:
             result.push_back(model::MemoryRegion{module.base, module.size, true, false, true, module.name});
         return result;
     }
-    /// Stack unwinding is not provided by the standalone Replay API contract.
-    [[nodiscard]] core::Result<std::vector<model::StackFrame>> stack_trace(std::optional<model::ThreadId>,
-                                                                           std::size_t) const override {
-        return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                 "Standalone TTD Replay does not expose a symbolized stack walker"));
+    /// Walks the recorded thread using DbgHelp with memory reads served by the current TTD cursor.
+    [[nodiscard]] core::Result<std::vector<model::StackFrame>> stack_trace(std::optional<model::ThreadId> thread,
+                                                                           std::size_t maximum_frames) const override {
+        std::scoped_lock lock(mutex_);
+#if !defined(RECODE_HAS_TTD_REPLAY) || !defined(_WIN32)
+        static_cast<void>(thread);
+        static_cast<void>(maximum_frames);
+        return std::unexpected(detail::unsupported());
+#else
+        if (!cursor_)
+            return std::unexpected(detail::not_open());
+        std::vector<model::StackFrame> result;
+        if (maximum_frames == 0U)
+            return result;
+        const CROSS_PLATFORM_CONTEXT portable_context = cursor_->GetCrossPlatformContext(resolve_thread_id(thread));
+        const auto& context = portable_context.Amd64Context;
+        const auto loaded_modules = modules();
+        if (!loaded_modules)
+            return std::unexpected(loaded_modules.error());
+        const std::scoped_lock symbol_lock(symbol_api_mutex());
+        initialize_symbol_handler(*loaded_modules);
+        result.reserve(std::min<std::size_t>(maximum_frames, 64U));
+
+        const auto make_frame = [&](std::uint64_t instruction, std::uint64_t stack_pointer, std::uint64_t frame_pointer,
+                                    std::uint32_t level) {
+            std::string module_name;
+            for (const auto& module : *loaded_modules) {
+                if (instruction >= module.base.offset && instruction - module.base.offset < module.size) {
+                    module_name = module.name;
+                    break;
+                }
+            }
+            const auto function = symbol_name(instruction);
+            return model::StackFrame{
+                level,
+                core::Address{core::AddressSpaceId{"ram"}, instruction},
+                stack_pointer == 0U ? std::nullopt
+                                    : std::optional{core::Address{core::AddressSpaceId{"ram"}, stack_pointer}},
+                frame_pointer == 0U ? std::nullopt
+                                    : std::optional{core::Address{core::AddressSpaceId{"ram"}, frame_pointer}},
+                function.empty() ? module_name : function,
+                std::move(module_name),
+                {}};
+        };
+        if (context.Rip == 0U)
+            return result;
+        result.push_back(make_frame(context.Rip, context.Rsp, context.Rbp, 0U));
+
+        CONTEXT native_context{};
+        copy_context(context, native_context);
+        STACKFRAME64 frame{};
+        frame.AddrPC.Offset = context.Rip;
+        frame.AddrPC.Mode = AddrModeFlat;
+        frame.AddrStack.Offset = context.Rsp;
+        frame.AddrStack.Mode = AddrModeFlat;
+        frame.AddrFrame.Offset = context.Rbp;
+        frame.AddrFrame.Mode = AddrModeFlat;
+        for (std::size_t level = 1U; level < maximum_frames; ++level) {
+            const auto previous_instruction = frame.AddrPC.Offset;
+            if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, symbol_handle(), symbol_handle(), &frame, &native_context,
+                             read_ttd_memory, SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
+                break;
+            if (frame.AddrPC.Offset == 0U || frame.AddrPC.Offset == previous_instruction)
+                break;
+            result.push_back(make_frame(frame.AddrPC.Offset, frame.AddrStack.Offset, frame.AddrFrame.Offset,
+                                        static_cast<std::uint32_t>(level)));
+        }
+        return result;
+#endif
     }
     /// Enumerates module instances currently active at the cursor position.
     [[nodiscard]] core::Result<std::vector<model::Module>> modules() const override {
@@ -521,10 +695,30 @@ public:
         return result;
 #endif
     }
-    /// The standalone Replay API does not resolve symbols by name.
-    [[nodiscard]] core::Result<core::Address> resolve_symbol(std::string_view) const override {
-        return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                 "TTD Replay symbol resolution requires an external symbol provider"));
+    /// Resolves a symbol from the trace's module files and their configured PDB search path.
+    [[nodiscard]] core::Result<core::Address> resolve_symbol(std::string_view name) const override {
+        std::scoped_lock lock(mutex_);
+#if !defined(RECODE_HAS_TTD_REPLAY) || !defined(_WIN32)
+        static_cast<void>(name);
+        return std::unexpected(detail::unsupported());
+#else
+        if (!cursor_)
+            return std::unexpected(detail::not_open());
+        const auto loaded_modules = modules();
+        if (!loaded_modules)
+            return std::unexpected(loaded_modules.error());
+        const std::scoped_lock symbol_lock(symbol_api_mutex());
+        initialize_symbol_handler(*loaded_modules);
+        const std::wstring wide_name = std::filesystem::path{std::string{name}}.wstring();
+        alignas(SYMBOL_INFOW) std::array<std::byte, sizeof(SYMBOL_INFOW) + 512U * sizeof(wchar_t)> storage{};
+        auto* symbol = reinterpret_cast<PSYMBOL_INFOW>(storage.data());
+        symbol->SizeOfStruct = sizeof(SYMBOL_INFOW);
+        symbol->MaxNameLen = 511U;
+        if (!SymFromNameW(symbol_handle(), wide_name.c_str(), symbol))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "TTD symbol was not found: " + std::string{name}));
+        return core::Address{core::AddressSpaceId{"ram"}, static_cast<std::uint64_t>(symbol->Address)};
+#endif
     }
     /// Replay events are returned as step results; no asynchronous event queue exists.
     [[nodiscard]] core::Result<std::vector<model::DebugEvent>> poll_events() override {
@@ -551,6 +745,7 @@ private:
 #else
         if (!cursor_)
             return std::unexpected(detail::not_open());
+        last_breakpoint_position_.reset();
         if (count == 0 || count > static_cast<std::uint64_t>(TTD::Replay::StepCount::Max))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Replay step count must be non-zero and fit TTD StepCount"));
@@ -572,8 +767,9 @@ private:
             reason = replay::StopReason::exception;
         else if (result.StopReason == TTD::Replay::EventType::Thread)
             reason = replay::StopReason::thread_event;
-        else if (result.StopReason == TTD::Replay::EventType::StepCount ||
-                 result.StopReason == TTD::Replay::EventType::Position ||
+        else if (result.StopReason == TTD::Replay::EventType::StepCount)
+            reason = replay::StopReason::completed;
+        else if (result.StopReason == TTD::Replay::EventType::Position ||
                  result.StopReason == TTD::Replay::EventType::Process)
             reason = replay::StopReason::boundary;
         else if (result.StopReason == TTD::Replay::EventType::Interrupted)
@@ -584,6 +780,117 @@ private:
                 static_cast<std::uint64_t>(result.StepsExecuted),
                 static_cast<std::uint64_t>(result.InstructionsExecuted)};
     }
+
+#if defined(_WIN32)
+    /// Serializes DbgHelp process-global state across independent trace sessions.
+    [[nodiscard]] static std::mutex& symbol_api_mutex() noexcept {
+        static std::mutex value;
+        return value;
+    }
+
+    /// Uses this session as DbgHelp's isolated process key without exposing a Windows process handle.
+    [[nodiscard]] HANDLE symbol_handle() const noexcept {
+        return reinterpret_cast<HANDLE>(const_cast<WinTtdReplaySession*>(this));
+    }
+
+    /// Releases this session's DbgHelp module cache before its trace engine or cursor is replaced.
+    void cleanup_symbol_handler() noexcept {
+        if (!symbol_handler_initialized_)
+            return;
+        const std::scoped_lock symbol_lock(symbol_api_mutex());
+        static_cast<void>(SymCleanup(symbol_handle()));
+        symbol_handler_initialized_ = false;
+    }
+
+    /// Initializes DbgHelp once and registers trace modules for unwind metadata and optional PDB symbols.
+    void initialize_symbol_handler(const std::vector<model::Module>& loaded_modules) const {
+        if (!symbol_handler_initialized_) {
+            SymSetOptions(SymGetOptions() | SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME | SYMOPT_LOAD_LINES);
+            symbol_handler_initialized_ = SymInitializeW(symbol_handle(), nullptr, FALSE) != FALSE;
+        }
+        if (!symbol_handler_initialized_)
+            return;
+        for (const auto& module : loaded_modules) {
+            const std::wstring path = std::filesystem::path{module.path}.wstring();
+            const std::wstring name = std::filesystem::path{module.name}.wstring();
+            static_cast<void>(SymLoadModuleExW(
+                symbol_handle(), nullptr, path.c_str(), name.c_str(), static_cast<DWORD64>(module.base.offset),
+                static_cast<DWORD>(std::min<std::uint64_t>(module.size, MAXDWORD)), nullptr, 0U));
+        }
+    }
+
+    /// Returns a UTF-8 symbol name when DbgHelp can resolve the address, otherwise an empty string.
+    [[nodiscard]] std::string symbol_name(std::uint64_t address) const {
+        if (!symbol_handler_initialized_)
+            return {};
+        alignas(SYMBOL_INFOW) std::array<std::byte, sizeof(SYMBOL_INFOW) + 512U * sizeof(wchar_t)> storage{};
+        auto* symbol = reinterpret_cast<PSYMBOL_INFOW>(storage.data());
+        symbol->SizeOfStruct = sizeof(SYMBOL_INFOW);
+        symbol->MaxNameLen = 511U;
+        DWORD64 displacement{};
+        if (!SymFromAddrW(symbol_handle(), static_cast<DWORD64>(address), &displacement, symbol))
+            return {};
+        const auto name = std::wstring_view{symbol->Name, symbol->NameLen};
+        const int required = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(),
+                                                 static_cast<int>(name.size()), nullptr, 0, nullptr, nullptr);
+        if (required <= 0)
+            return {};
+        std::string result(static_cast<std::size_t>(required), '\0');
+        const int written =
+            WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()),
+                                result.data(), required, nullptr, nullptr);
+        return written == required ? result : std::string{};
+    }
+
+    /// Copies the recorded AMD64 register state into the native context layout expected by StackWalk64.
+    static void copy_context(const AMD64_CONTEXT& source, CONTEXT& destination) noexcept {
+        destination.ContextFlags = CONTEXT_FULL;
+        destination.Rax = source.Rax;
+        destination.Rbx = source.Rbx;
+        destination.Rcx = source.Rcx;
+        destination.Rdx = source.Rdx;
+        destination.Rsi = source.Rsi;
+        destination.Rdi = source.Rdi;
+        destination.Rbp = source.Rbp;
+        destination.Rsp = source.Rsp;
+        destination.R8 = source.R8;
+        destination.R9 = source.R9;
+        destination.R10 = source.R10;
+        destination.R11 = source.R11;
+        destination.R12 = source.R12;
+        destination.R13 = source.R13;
+        destination.R14 = source.R14;
+        destination.R15 = source.R15;
+        destination.Rip = source.Rip;
+        destination.EFlags = source.EFlags;
+        destination.SegCs = source.SegCs;
+        destination.SegSs = source.SegSs;
+    }
+
+    /// Supplies StackWalk64 with bounded cursor reads while the caller already owns the replay mutex.
+    /// @param session_handle Private session identity used by DbgHelp callbacks.
+    /// @param address Guest virtual address requested by StackWalk64.
+    /// @param buffer Destination buffer owned by DbgHelp.
+    /// @param size Maximum byte count requested by DbgHelp.
+    /// @param transferred Receives the number of recorded bytes copied.
+    /// @return TRUE only when the complete memory range was available at this replay cursor.
+    /// Direct cursor access avoids recursively acquiring the session mutex through read_memory.
+    static BOOL CALLBACK read_ttd_memory(HANDLE session_handle, DWORD64 address, PVOID buffer, DWORD size,
+                                         LPDWORD transferred) {
+        auto* session = reinterpret_cast<WinTtdReplaySession*>(session_handle);
+        if (session == nullptr || buffer == nullptr || transferred == nullptr || size == 0U)
+            return FALSE;
+        if (!session->cursor_) {
+            *transferred = 0U;
+            return FALSE;
+        }
+        const auto memory =
+            session->cursor_->QueryMemoryBuffer(static_cast<TTD::GuestAddress>(address), TTD::BufferView{buffer, size});
+        const auto count = std::min<std::size_t>(memory.Memory.Size, size);
+        *transferred = static_cast<DWORD>(count);
+        return count == size;
+    }
+#endif
 
     /// Resolves an optional portable unique-thread selection to a native thread id.
     [[nodiscard]] TTD::ThreadId resolve_thread_id(std::optional<model::ThreadId> requested) const noexcept {
@@ -614,6 +921,22 @@ private:
             return reinterpret_cast<const std::uint8_t*>(&context.Rsi);
         if (name == "rdi")
             return reinterpret_cast<const std::uint8_t*>(&context.Rdi);
+        if (name == "r8")
+            return reinterpret_cast<const std::uint8_t*>(&context.R8);
+        if (name == "r9")
+            return reinterpret_cast<const std::uint8_t*>(&context.R9);
+        if (name == "r10")
+            return reinterpret_cast<const std::uint8_t*>(&context.R10);
+        if (name == "r11")
+            return reinterpret_cast<const std::uint8_t*>(&context.R11);
+        if (name == "r12")
+            return reinterpret_cast<const std::uint8_t*>(&context.R12);
+        if (name == "r13")
+            return reinterpret_cast<const std::uint8_t*>(&context.R13);
+        if (name == "r14")
+            return reinterpret_cast<const std::uint8_t*>(&context.R14);
+        if (name == "r15")
+            return reinterpret_cast<const std::uint8_t*>(&context.R15);
         if (name == "rbp")
             return reinterpret_cast<const std::uint8_t*>(&context.Rbp);
         if (name == "rsp")
@@ -633,12 +956,16 @@ private:
     model::SessionState state_{model::SessionState::created};
     std::filesystem::path trace_;
     std::optional<std::string> selected_thread_;
+    std::optional<std::pair<replay::Position, std::string>> last_breakpoint_position_;
     mutable std::recursive_mutex mutex_;
 #if defined(RECODE_HAS_TTD_REPLAY)
     std::optional<TTD::ThreadId> selected_thread_native_;
     detail::ErrorReporting error_reporting_;
     TTD::Replay::UniqueReplayEngine engine_;
     TTD::Replay::UniqueCursor cursor_;
+#if defined(_WIN32)
+    mutable bool symbol_handler_initialized_{};
+#endif
 #endif
 };
 

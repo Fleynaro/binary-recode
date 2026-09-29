@@ -147,6 +147,9 @@ public:
     [[nodiscard]] virtual Result<replay::StepResult> step_forward(std::uint64_t count = 1) = 0;
     /// Replays backward by a bounded number of positions/instructions.
     [[nodiscard]] virtual Result<replay::StepResult> step_backward(std::uint64_t count = 1) = 0;
+    /// Continues in one direction until an enabled instruction address, exception, or trace boundary is reached.
+    [[nodiscard]] virtual Result<replay::StepResult>
+    continue_to_breakpoint(std::span<const recode::core::Address> addresses, bool forward) = 0;
     /// Finds the next or previous matching memory access without mutating the trace.
     [[nodiscard]] virtual Result<replay::StepResult>
     seek_watchpoint(Address address, std::size_t size, debugger::WatchpointAccess access, bool forward) = 0;
