@@ -381,7 +381,7 @@ The `WARNING: Switch is manually overridden` comment is expected: the command ex
 
 ### Executed `SleighProvider` Input
 
-`SleighProvider.DecodesX86BytesIntoProviderPcode` from `decompiler_tests.cppm` checks one instruction rather than a complete function. The CLI is a decompiler, so the command adds a `RET` after the tested `SUB RSP,0x40` instruction to form a bounded function. The first instruction remains exactly the test input:
+`SleighProvider.DecodesX86BytesIntoProviderPcode` from `decompiler_integration_tests.cppm` checks one instruction rather than a complete function. The CLI is a decompiler, so the command adds a `RET` after the tested `SUB RSP,0x40` instruction to form a bounded function. The first instruction remains exactly the test input:
 
 ```powershell
 & $cli --sla $sla --address 0x100 `

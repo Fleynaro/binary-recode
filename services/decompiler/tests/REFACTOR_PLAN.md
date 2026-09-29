@@ -9,7 +9,7 @@ scenario or semantic expectation will be removed or weakened.
 
 ## Current State
 
-- `decompiler_tests.cppm` contains frontend providers, architecture builders,
+- `decompiler_integration_tests.cppm` contains frontend providers, architecture builders,
   eleven large end-to-end examples, and XML helper tests in one module.
 - Several end-to-end examples repeat local implementations of
   `SymbolProvider`, `TypeProvider`, `PrototypeProvider`, and `VariableProvider`.
@@ -36,7 +36,7 @@ scenario or semantic expectation will be removed or weakened.
    module: embedded-byte/chunk decompilation, scripted p-code decompilation,
    hexadecimal fixture decoding, bounded fixture writes, jump-table fixture
    construction, aggregate type factories, and result-token assertions.
-4. Replace local provider classes in `decompiler_tests.cppm` with declarative
+4. Replace local provider classes in `decompiler_integration_tests.cppm` with declarative
    support-module records/factories. Preserve each address, symbol name,
    type shape, ABI storage, local variable, mutable child-discovery behavior,
    and expected output exactly.

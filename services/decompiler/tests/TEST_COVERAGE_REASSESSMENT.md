@@ -12,7 +12,7 @@ The frontend validates provider p-code arity and storage before native emission.
 
 Add table-driven cases for representative exact-arity operations, minimum/variable-tail operations, canonical and legacy `LOAD`/`STORE` operands, and invalid storage (zero size, unknown space, and address-range overflow). Assert clear provider errors and retain valid neighboring cases. This guards the boundary before malformed operands can reach native indexing.
 
-References: [`validate_storage` and `validate_instruction`](../src/decompiler_impl.cppm#L63), [`validate_provider_pcode_arity`](../src/decompiler_impl.cppm#L164), [`provider_contract_tests.cppm`](provider_contract_tests.cppm#L98), and existing frontend negatives in [`decompiler_tests.cppm`](decompiler_tests.cppm#L46).
+References: [`validate_storage` and `validate_instruction`](../src/decompiler_impl.cppm#L63), [`validate_provider_pcode_arity`](../src/decompiler_impl.cppm#L164), [`provider_contract_tests.cppm`](provider_contract_tests.cppm#L98), and existing frontend negatives in [`decompiler_integration_tests.cppm`](decompiler_integration_tests.cppm#L46).
 
 ### 2. Decompile a real non-x86 function end to end — Medium
 
@@ -20,7 +20,7 @@ The architecture smoke test decodes real ARM32 and x86-32 instructions, then con
 
 Use the repository's ARM32 SLA for a small bounded function that returns a known value. Assert its decoded p-code and the native return result. Add AArch64 when a project-owned compiled SLA fixture is available.
 
-References: [`architecture_cases`](decompiler_architecture_tests.cppm#L201), [`DecodesLocalSlas`](decompiler_architecture_tests.cppm#L294), and x86-64 end-to-end examples in [`decompiler_tests.cppm`](decompiler_tests.cppm#L170).
+References: [`architecture_cases`](decompiler_architecture_tests.cppm#L201), [`DecodesLocalSlas`](decompiler_architecture_tests.cppm#L294), and x86-64 end-to-end examples in [`decompiler_integration_tests.cppm`](decompiler_integration_tests.cppm#L170).
 
 ### 3. Exercise signature generation — Medium
 

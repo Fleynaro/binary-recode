@@ -5,7 +5,8 @@ target_sources(decompiler_tests
     PUBLIC
         FILE_SET cxx_modules TYPE CXX_MODULES FILES
             decompiler_test_support.cppm
-            decompiler_tests.cppm
+            decompiler_integration_tests.cppm
+            decompiler_report_generator.cppm
             decompiler_datatests.cppm
             native_marshal_tests.cppm
             native_scalar_tests.cppm
@@ -18,6 +19,10 @@ target_link_libraries(decompiler_tests PRIVATE
     GTest::gtest_main
 )
 target_compile_features(decompiler_tests PRIVATE cxx_std_23)
+target_compile_definitions(decompiler_tests PRIVATE
+    RECODE_DECOMPILER_REPORT_PATH="${CMAKE_BINARY_DIR}/test-reports/decompiler_examples"
+    RECODE_DECOMPILER_GOLDEN_REPORT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/reports/decompiler_examples"
+)
 
 add_test(NAME decompiler_tests COMMAND decompiler_tests)
 set_tests_properties(decompiler_tests PROPERTIES

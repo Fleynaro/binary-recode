@@ -1,24 +1,24 @@
 # Decompiler Tests
 
 This directory contains Google Test coverage for the standalone provider frontend and the
-ported native engine. [`decompiler_tests.cppm`](decompiler_tests.cppm) uses a deterministic
+ported native engine. [`decompiler_integration_tests.cppm`](decompiler_integration_tests.cppm) uses a deterministic
 provider to exercise raw p-code materialization. `Example1StringLengthWorkerWEndToEnd`,
 `Example2BsearchEndToEnd`, `Example3TypedChildCallEndToEnd`,
 `Example4VectorConstructorIteratorEndToEnd`, `Example5SlotAppendEndToEnd`, and
 `Example6MetricSpentOnBankInterestEndToEnd` through `Example11GlobalSlotRegistrationEndToEnd`
-use explicit machine-code bytes and expected C from their corresponding examples without
-reading Markdown at runtime. The tests feed those bytes through the compiled Sleigh fixture at
+use explicit machine-code bytes and run through the compiled Sleigh fixture at
 the module-level [`../../sleigh_runtime/specifications/x86-64.sla`](../../sleigh_runtime/specifications/x86-64.sla), then
 run the real native flow, SSA, actions, and C printer.
-The generated-global examples also verify Ghidra-style `DAT_<hex-address>` names for unnamed
-objects in the default data space while provider-supplied names remain intact.
+Each of the eleven real-function tests writes its own complete English Markdown report and compares the entire text with a matching golden. The reports preserve exact function bytes, decoded assembly, SLEIGH low P-Code, Mermaid CFG and SSA graphs, injected prototype/local/type metadata, high P-Code, C output, native data flow and signature facts, AST view, debugger instruction-to-C anchors, and complete cross-representation provenance. Generated reports are written as `build/test-reports/decompiler_examples/<test-name>.md`; checked-in baselines are kept individually under [`reports/decompiler_examples`](reports/decompiler_examples). A focused Google Test filter still compares every selected test's report independently.
+
+[`decompiler_report_generator.cppm`](decompiler_report_generator.cppm) owns the deterministic report renderer, provider-input projection, basic-block construction, P-Code graph, Markdown normalization, and per-test golden comparison.
 
 [`decompiler_test_support.cppm`](decompiler_test_support.cppm) contains the shared test-only
 infrastructure: table/callback metadata providers, deterministic p-code providers, architecture
 and Sleigh-context factories, compact metadata bricks (`MetadataBuilder`, storage/parameter/local
 builders, and type factories), embedded/scripted fixture runners, and semantic result assertions.
-Scenario modules keep fixture bytes, metadata records, expected output, and assertions next to
-the test that owns them. The requested refactoring scope and preservation rules are recorded in
+Non-report unit scenarios keep fixture-specific expected values and assertions next to their owning
+tests. The requested refactoring scope and preservation rules are recorded in
 [`REFACTOR_PLAN.md`](REFACTOR_PLAN.md).
 
 [`native_funcproto_tests.cppm`](native_funcproto_tests.cppm) independently initializes a Toy-like
@@ -45,7 +45,7 @@ fixtures stored in [`../../sleigh_runtime/specifications`](../../sleigh_runtime/
 The selected source mappings are recorded in
 [`../../sleigh_runtime/specifications/README.md`](../../sleigh_runtime/specifications/README.md).
 
-The x86-64 end-to-end regressions in [`decompiler_tests.cppm`](decompiler_tests.cppm) verify that a
+The x86-64 end-to-end regressions in [`decompiler_integration_tests.cppm`](decompiler_integration_tests.cppm) verify that a
 `__fastcall` third parameter is bound to the `R8` register at offset `0x80`, and that an unmatched
 register input at that location is rendered as `in_R8` rather than a raw `in_register_...` name.
 They also verify that all Windows x64 calling-convention choices exposed by the prototype editor

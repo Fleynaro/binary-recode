@@ -2,9 +2,10 @@ module;
 
 #include <gtest/gtest.h>
 
-export module decompiler_tests;
+export module decompiler_integration_tests;
 
 import decompiler;
+import decompiler.report.generator;
 import recode.decompiler;
 import sleigh_runtime;
 import std;
@@ -19,6 +20,7 @@ static_assert(std::is_same_v<recode::decompiler::PcodeOpcode, recode::core::Pcod
 namespace recode::decompiler::tests {
 
 using namespace recode::decompiler::test_support;
+namespace report = recode::decompiler::report;
 
 /// Verifies the entire provider contract and the native engine's raw-flow path.
 TEST(DecompilerFrontend, MaterializesProviderPcodeAndFlow) {
@@ -165,8 +167,7 @@ TEST(DecompilerFrontend, RejectsInvalidPcodeOpcode) {
     EXPECT_THROW(decompiler.decompile(FunctionDescription{"invalid_opcode", 0, 1}), std::runtime_error);
 }
 
-/// Runs Example 1 from machine bytes through Sleigh, native p-code flow, SSA,
-/// type recovery, control-flow actions, and the real C printer.
+/// Captures Example 1 from machine bytes through Sleigh, native analysis, and the C printer.
 TEST(DecompilerExamples, Example1StringLengthWorkerWEndToEnd) {
     // The bytes below are the complete contiguous function from Example 1.
     // Each group is one x86-64 instruction from the listing: the first three
@@ -215,38 +216,6 @@ TEST(DecompilerExamples, Example1StringLengthWorkerWEndToEnd) {
         0xc3,                                           // RET.
     };
 
-    // This is the current exact output of the real decompiler pipeline for
-    // the bytes above. It is intentionally kept as a complete source string
-    // so later decompiler improvements produce a deliberate test diff.
-    const std::string expected_c = R"(
-long __cdecl StringLengthWorkerW(wchar_t * param_1,__uint64 param_2,__uint64 * param_3)
-
-{
-  wchar_t * local_res8;
-  __uint64 local_res10;
-  int local_10;
-  
-  local_10 = 0;
-  local_res10 = param_2;
-  for (local_res8 = param_1; (local_res10 != 0 && (*local_res8 != L'\0'));
-      local_res8 = local_res8 + 1) {
-    local_res10 = local_res10 - 1;
-  }
-  if (local_res10 == 0) {
-    local_10 = -0x7ff8ffa9;
-  }
-  if (param_3 != (__uint64 *)0x0) {
-    if (local_10 < 0) {
-      *param_3 = 0;
-    }
-    else {
-      *param_3 = param_2 - local_res10;
-    }
-  }
-  return local_10;
-}
-)";
-
     // Sleigh reads a maximum 16-byte instruction window. Padding is mapped
     // after RET for that read-ahead, but is deliberately excluded from the
     // FunctionDescription range so it cannot become part of the function.
@@ -280,18 +249,11 @@ long __cdecl StringLengthWorkerW(wchar_t * param_1,__uint64 param_2,__uint64 * p
     install_metadata(providers, metadata);
     Decompiler decompiler(test_architecture(), std::move(providers));
     const DecompilationResult result =
-        decompiler.decompile(FunctionDescription{"StringLengthWorkerW", 0x1000, 0x1000 + function_bytes.size()});
+        decompiler.decompile(FunctionDescription{"StringLengthWorkerW", 0x1000, 0x1000 + function_bytes.size(), true});
 
-    ASSERT_FALSE(result.raw_instructions.empty());
-    EXPECT_EQ(result.raw_instructions.back().mnemonic, "RET");
-    ASSERT_FALSE(result.c_source.empty());
-    EXPECT_NE(result.c_source.find("long __cdecl StringLengthWorkerW"), std::string::npos);
-    EXPECT_NE(result.c_source.find("wchar_t * param_1"), std::string::npos);
-    EXPECT_NE(result.c_source.find("__uint64 param_2"), std::string::npos);
-    EXPECT_NE(result.c_source.find("__uint64 * param_3"), std::string::npos);
-    EXPECT_NE(result.c_source.find("int local_10"), std::string::npos);
-    EXPECT_EQ(result.c_source.find("in_register_"), std::string::npos);
-    EXPECT_EQ(result.c_source, expected_c);
+    report::verify_function_report(
+        "Example1StringLengthWorkerWEndToEnd", "Example 1: the complete StringLengthWorkerW machine-code function.",
+        "addrsize=2, opsize=1, rexprefix=0, longMode=1", 0x1000, function_bytes, metadata, result);
 }
 
 /// Verifies that an explicitly fastcall prototype binds its third argument to the x86-64 R8 input slot.
@@ -527,80 +489,11 @@ TEST(DecompilerExamples, Example2BsearchEndToEnd) {
     install_metadata(providers, metadata);
     Decompiler decompiler(std::move(architecture), std::move(providers));
     const DecompilationResult result =
-        decompiler.decompile(FunctionDescription{"bsearch", 0x14170ca74, 0x14170ca74 + function_bytes.size()});
+        decompiler.decompile(FunctionDescription{"bsearch", 0x14170ca74, 0x14170ca74 + function_bytes.size(), true});
 
-    ASSERT_FALSE(result.raw_instructions.empty());
-    ASSERT_FALSE(result.c_source.empty());
-    const std::string expected_c = R"(
-void * __cdecl
-bsearch(void * _Key,void * _Base,size_t _NumOfElements,size_t _SizeOfElements,
-       _PtFuncCompare * _PtFuncCompare)
-
-{
-  int4 iVar1;
-  ulong * puVar2;
-  BADSPACEBASE *in_RSP;
-  undefined1 *pxVar4;
-  undefined1 *pxVar3;
-  uint8 uVar5;
-  uint8 uVar6;
-  void * pvVar7;
-  void * pvVar8;
-  int8 in_stack_00000028;
-  undefined1 axStack_38 [56];
-  
-  pxVar4 = axStack_38;
-  pvVar7 = (void *)((_NumOfElements - 1) * _SizeOfElements + (int8)_Base);
-  if ((((_Base == (void *)0x0) && (_NumOfElements != 0)) || (_SizeOfElements == 0)) ||
-     (in_stack_00000028 == 0)) {
-    puVar2 = __doserrno();
-    *(undefined4 *)puVar2 = 0x16;
-    FUN_141715f74();
-  }
-  else if (_Base <= pvVar7) {
-    do {
-      uVar5 = _NumOfElements >> 1;
-      if (uVar5 == 0) {
-        pvVar7 = (void *)0x0;
-        if (_NumOfElements == 0) {
-          return 0;
-        }
-        iVar1 = (**(code **)(pxVar4 + 0x60))(_Key,_Base);
-        if (iVar1 != 0) {
-          _Base = pvVar7;
-        }
-        return _Base;
-      }
-      uVar6 = uVar5 - 1;
-      if ((_NumOfElements & 1) != 0) {
-        uVar6 = uVar5;
-      }
-      pvVar8 = (void *)(uVar6 * _SizeOfElements + (int8)_Base);
-      pxVar3 = pxVar4 + -8;
-      iVar1 = (**(code **)(pxVar4 + 0x60))(_Key,pvVar8);
-      pxVar4 = pxVar3 + 8;
-      if (iVar1 == 0) {
-        return pvVar8;
-      }
-      if (iVar1 < 0) {
-        pvVar7 = (void *)((int8)pvVar8 - _SizeOfElements);
-        uVar5 = uVar6;
-      }
-      else {
-        _Base = (void *)((int8)pvVar8 + _SizeOfElements);
-      }
-      _NumOfElements = uVar5;
-    } while (_Base <= pvVar7);
-  }
-  return 0;
-}
-)";
-    EXPECT_NE(result.c_source.find("bsearch"), std::string::npos);
-    EXPECT_NE(result.c_source.find("__doserrno"), std::string::npos);
-    EXPECT_NE(result.c_source.find("FUN_141715f74"), std::string::npos);
-    EXPECT_NE(result.c_source.find("_PtFuncCompare"), std::string::npos);
-    EXPECT_NE(result.c_source.find("while"), std::string::npos);
-    EXPECT_EQ(result.c_source, expected_c);
+    report::verify_function_report("Example2BsearchEndToEnd", "Example 2: the complete x64 bsearch implementation.",
+                                   "addrsize=2, opsize=1, rexprefix=0, longMode=1", 0x14170ca74, function_bytes,
+                                   metadata, result);
 }
 
 /// Runs Example 3 through the complete native pipeline, including typed child
@@ -686,34 +579,13 @@ TEST(DecompilerExamples, Example3TypedChildCallEndToEnd) {
             .build();
     install_metadata(providers, metadata);
     Decompiler decompiler(std::move(architecture), std::move(providers));
-    const DecompilationResult result =
-        decompiler.decompile(FunctionDescription{"FUN_140333210", 0x140333210, 0x140333210 + function_bytes.size()});
+    const DecompilationResult result = decompiler.decompile(
+        FunctionDescription{"FUN_140333210", 0x140333210, 0x140333210 + function_bytes.size(), true});
 
-    ASSERT_FALSE(result.raw_instructions.empty());
-    ASSERT_FALSE(result.c_source.empty());
-    const std::string expected_c = R"(
-int __fastcall FUN_140333210(undefined8 param_1,int param_2)
-
-{
-  uint4 uVar1;
-  
-  FUN_14032b6f4();
-  FUN_14032b5e0(param_1);
-  if (param_2 == 0) {
-    uVar1 = rand();
-  }
-  else {
-    uVar1 = param_2 & 0xff;
-  }
-  return uVar1;
-}
-)";
-    EXPECT_NE(result.c_source.find("FUN_14032b6f4"), std::string::npos);
-    EXPECT_NE(result.c_source.find("FUN_14032b5e0(param_1)"), std::string::npos);
-    EXPECT_NE(result.c_source.find("rand()"), std::string::npos);
-    EXPECT_NE(result.c_source.find("param_2 == 0"), std::string::npos);
-    EXPECT_NE(result.c_source.find("param_2 & 0xff"), std::string::npos);
-    EXPECT_EQ(result.c_source, expected_c);
+    report::verify_function_report(
+        "Example3TypedChildCallEndToEnd",
+        "Example 3: a typed caller with direct helpers, floating-point branches, and rand().",
+        "addrsize=2, opsize=1, rexprefix=0, longMode=1", 0x140333210, function_bytes, metadata, result);
 }
 
 /// Exercises the iterator loop and indirect callback call from Example 4.
@@ -774,28 +646,12 @@ TEST(DecompilerExamples, Example4VectorConstructorIteratorEndToEnd) {
     install_metadata(providers, metadata);
     Decompiler decompiler(std::move(architecture), std::move(providers));
     const DecompilationResult result = decompiler.decompile(
-        FunctionDescription{"vector_constructor_iterator", 0x140001500, 0x140001500 + function_bytes.size()});
-    ASSERT_FALSE(result.c_source.empty());
-    const std::string expected_c = R"(
-void __cdecl
-vector_constructor_iterator
-          (void * param_1,__uint64 param_2,int param_3,_func_void_ptr_void_ptr * param_4)
+        FunctionDescription{"vector_constructor_iterator", 0x140001500, 0x140001500 + function_bytes.size(), true});
 
-{
-  uint4 uVar1;
-  uint8 uVar2;
-  
-  uVar2 = (uint8)(uint4)param_3;
-  while (uVar1 = (int4)uVar2 - 1, uVar2 = (uint8)uVar1, -1 < (int4)uVar1) {
-    (*param_4)(param_1);
-    param_1 = (void *)((int8)param_1 + param_2);
-  }
-  return;
-}
-)";
-    EXPECT_NE(result.c_source.find("vector_constructor_iterator"), std::string::npos);
-    EXPECT_TRUE(result.c_source.find("while") != std::string::npos || result.c_source.find("for") != std::string::npos);
-    EXPECT_EQ(result.c_source, expected_c);
+    report::verify_function_report("Example4VectorConstructorIteratorEndToEnd",
+                                   "Example 4: a vector constructor iterator function with loop control flow.",
+                                   "addrsize=2, opsize=1, rexprefix=0, longMode=1", 0x140001500, function_bytes,
+                                   metadata, result);
 }
 
 /// Exercises the bounded slot append and typed allocation call from Example 5.
@@ -877,39 +733,15 @@ TEST(DecompilerExamples, Example5SlotAppendEndToEnd) {
             .build();
     install_metadata(providers, metadata);
     Decompiler decompiler(std::move(architecture), std::move(providers));
-    const DecompilationResult result =
-        decompiler.decompile(FunctionDescription{"FUN_141501684", 0x141501684, 0x141501684 + function_bytes.size()});
-    ASSERT_FALSE(result.c_source.empty());
-    const std::string expected_c = R"(
-void __cdecl FUN_141501684(longlong param_1,ulonglong param_2,undefined8 param_3)
+    const DecompilationResult result = decompiler.decompile(
+        FunctionDescription{"FUN_141501684", 0x141501684, 0x141501684 + function_bytes.size(), true});
 
-{
-  void * puVar1;
-  uint8 uVar2;
-  undefined8 uVar3;
-  
-  uVar2 = param_2 & 0xff;
-  puVar1 = *(void * *)(param_1 + uVar2 * 8);
-  if ((puVar1 == (void *)0x0) || ((int4)puVar1[8] == 7)) {
-    puVar1 = FUN_140001044();
-    uVar3 = *(undefined8 *)(param_1 + uVar2 * 8);
-    *(undefined4 *)(puVar1 + 8) = 0;
-    *puVar1 = uVar3;
-    *(void * *)(param_1 + uVar2 * 8) = puVar1;
-  }
-  puVar1[(uint8)(uint4)puVar1[8] + 9] = param_2;
-  puVar1[puVar1[8] + 1] = param_3;
-  *(int4 *)(puVar1 + 8) = (int4)puVar1[8] + 1;
-  return;
-}
-)";
-    EXPECT_NE(result.c_source.find("FUN_141501684"), std::string::npos);
-    EXPECT_NE(result.c_source.find("FUN_140001044"), std::string::npos);
-    EXPECT_EQ(result.c_source, expected_c);
+    report::verify_function_report("Example5SlotAppendEndToEnd", "Example 5: the complete slot-append helper function.",
+                                   "addrsize=2, opsize=1, rexprefix=0, longMode=1", 0x141501684, function_bytes,
+                                   metadata, result);
 }
 
-/// Runs the MetricSpentOnBankInterest constructor/destructor example through
-/// the complete native pipeline and locks the current native C-printer output.
+/// Captures the MetricSpentOnBankInterest constructor/destructor through the complete native pipeline.
 TEST(DecompilerExamples, Example6MetricSpentOnBankInterestEndToEnd) {
     // Shared metadata bricks keep this scenario's provider declaration beside its machine bytes and output contract.
 
@@ -1030,51 +862,15 @@ TEST(DecompilerExamples, Example6MetricSpentOnBankInterestEndToEnd) {
     try {
         Decompiler decompiler(std::move(architecture), std::move(providers));
         const DecompilationResult result = decompiler.decompile(FunctionDescription{
-            "MetricSpentOnBankInterest_Constructor_or_Destructor", entry, entry + function_bytes.size()});
+            "MetricSpentOnBankInterest_Constructor_or_Destructor", entry, entry + function_bytes.size(), true});
 
-        ASSERT_FALSE(result.raw_instructions.empty());
-        ASSERT_FALSE(result.c_source.empty());
-        // This is the current output of the native pipeline for the bytes and
-        // provider metadata above. It intentionally records the port's current
-        // stack-variable recovery, which is less typed than TEST/dec_code_examples/6.md.
-        const std::string expected_c = R"(
-void __fastcall
-MetricSpentOnBankInterest::MetricSpentOnBankInterest_Constructor_or_Destructor
-          (int param_1,undefined1 param_2,undefined1 param_3)
+        report::verify_function_report(
+            "Example6MetricSpentOnBankInterestEndToEnd",
+            "Example 6: the MetricSpentOnBankInterest constructor/destructor path. The report "
+            "also records the current stack-variable typing, which remains less complete than "
+            "the original TEST/dec_code_examples/6.md fixture.",
+            "addrsize=2, opsize=1, rexprefix=0, longMode=1", entry, function_bytes, metadata, result);
 
-{
-  int8 iVar1;
-  BADSPACEBASE *in_RSP;
-  undefined1 *pxVar2;
-  undefined1 local_e8;
-  undefined8 local_28;)"
-                                       "\n  \n"
-                                       R"(  if (-1 < param_1) {
-    iVar1 = (int8)param_1;
-    pxVar2 = &local_e8;
-    FUN_14132745c(&local_28);
-    FUN_14015dcec((undefined1 *)(pxVar2 + 0x80));
-    FUN_14015dd88((undefined1 *)(pxVar2 + 0xb8));
-    *(undefined4 *)(pxVar2 + 0x118) = 0;
-    pxVar2[0x58] = 0;
-    pxVar2[0x50] = 0;
-    *(undefined4 *)(pxVar2 + 0x48) = 0xffffffff;
-    *(undefined4 *)(pxVar2 + 0x40) = 0xbba125b;
-    *(undefined8 *)(pxVar2 + 0x68) = 0x1418f10b8;
-    *(undefined1 **)(pxVar2 + 0x38) = pxVar2 + 0x118;
-    *(undefined1 **)(pxVar2 + 0x30) = pxVar2 + 0x68;
-    *(int8 *)(pxVar2 + 0xe8) = iVar1;
-    pxVar2[0xf8] = param_2;
-    pxVar2[0x28] = 0;
-    rage::fwEvent::~fwEvent();
-    FUN_1413290b8((MetricSpentOnBankInterest_vftable *)(pxVar2 + 0x68));
-  }
-  return;
-}
-)";
-        EXPECT_NE(result.c_source.find("MetricSpentOnBankInterest"), std::string::npos);
-        EXPECT_NE(result.c_source.find("rage::fwEvent::~fwEvent"), std::string::npos);
-        EXPECT_EQ(result.c_source, expected_c);
     } catch (const ghidra::LowlevelError& error) {
         FAIL() << error.explain;
     } catch (const std::exception& error) {
@@ -1184,55 +980,14 @@ TEST(DecompilerExamples, Example7MallocEndToEnd) {
     try {
         Decompiler decompiler(std::move(architecture), std::move(providers));
         const DecompilationResult result =
-            decompiler.decompile(FunctionDescription{"malloc", entry, entry + function_bytes.size()});
-        ASSERT_FALSE(result.raw_instructions.empty());
-        ASSERT_FALSE(result.c_source.empty());
-        // The current port represents the indirect HeapAlloc import as a
-        // call-indirect expression and therefore returns its recovered int8
-        // result instead of the LPVOID shown in TEST/dec_code_examples/7.md.
-        const std::string expected_c = R"(
-void * __cdecl malloc(size_t _Size)
+            decompiler.decompile(FunctionDescription{"malloc", entry, entry + function_bytes.size(), true});
 
-{
-  int iVar1;
-  int8 iVar2;
-  ulong * puVar3;
-  size_t sVar4;
-
-  if (_Size < 0xffffffffffffffe1) {
-    sVar4 = 1;
-    if (_Size != 0) {
-      sVar4 = _Size;
-    }
-    do {
-      if (DAT_142ce8908 == 0) {
-        _FF_MSGBANNER();
-        FUN_141714a74(0x1e);
-        __crtExitProcess(0xff);
-      }
-      iVar2 = (*DAT_141786328)(DAT_142ce8908,0,sVar4);
-      if (iVar2 != 0) goto code_r0x00014170f58e;
-      if (DAT_142ce9440 == 0) {
-        puVar3 = __doserrno();
-        *(undefined4 *)puVar3 = 0xc;
-        break;
-      }
-      iVar1 = _callnewh(_Size);
-    } while (iVar1 != 0);
-    puVar3 = __doserrno();
-    *(undefined4 *)puVar3 = 0xc;
-  }
-  else {
-    _callnewh(_Size);
-    puVar3 = __doserrno();
-    *(undefined4 *)puVar3 = 0xc;
-    iVar2 = 0;
-  }
-code_r0x00014170f58e:
-  return iVar2;
-}
-)";
-        EXPECT_EQ(without_trailing_whitespace(result.c_source), expected_c);
+        report::verify_function_report(
+            "Example7MallocEndToEnd",
+            "Example 7: the complete Visual Studio malloc function. The current native model "
+            "represents HeapAlloc as an indirect call and recovers an int8 result rather than "
+            "the LPVOID shown in TEST/dec_code_examples/7.md.",
+            "addrsize=2, opsize=1, rexprefix=0, longMode=1", entry, function_bytes, metadata, result);
     } catch (const ghidra::LowlevelError& error) {
         FAIL() << error.explain;
     } catch (const std::exception& error) {
@@ -1284,34 +1039,14 @@ TEST(DecompilerExamples, Example8FloatingPointRoundEndToEnd) {
     try {
         Decompiler decompiler(std::move(architecture), std::move(providers));
         const DecompilationResult result = decompiler.decompile(
-            FunctionDescription{"UndefinedFunction_141500d88", entry, entry + function_bytes.size()});
-        ASSERT_FALSE(result.raw_instructions.empty());
-        ASSERT_FALSE(result.c_source.empty());
+            FunctionDescription{"UndefinedFunction_141500d88", entry, entry + function_bytes.size(), true});
+
+        report::verify_function_report("Example8FloatingPointRoundEndToEnd",
+                                       "Example 8: the floating-point rounding helper and global constant access.",
+                                       "addrsize=2, opsize=1, rexprefix=0, longMode=1", entry, function_bytes, metadata,
+                                       result);
         // MOVMSKPS is exposed by the minimal architecture as an unknown
         // user-op, so the safe fallback name userop_162 is retained here.
-        const std::string expected_c = R"(
-void __cdecl UndefinedFunction_141500d88(undefined8 *param_1)
-
-{
-  uint4 uVar1;
-  int4 iVar2;
-  undefined1 axVar3 [16];
-
-  axVar3._0_4_ = *(float4 *)param_1[2] + DAT_14183d5dc;
-  iVar2 = (int4)axVar3._0_4_;
-  if ((iVar2 != -0x80000000) && ((float4)iVar2 != axVar3._0_4_)) {
-    axVar3._4_4_ = axVar3._0_4_;
-    axVar3._8_8_ = 0;
-    uVar1 = userop_162((int4)(float4 *)param_1[2],axVar3);
-    axVar3._0_4_ = (float4)(int4)(iVar2 - (uVar1 & 1));
-  }
-  *(int4 *)*param_1 = (int4)axVar3._0_4_;
-  return;
-}
-)";
-        EXPECT_EQ(without_trailing_whitespace(result.c_source), expected_c);
-        EXPECT_NE(result.c_source.find("DAT_14183d5dc"), std::string::npos);
-        EXPECT_EQ(result.c_source.find("fRam000000014183d5dc"), std::string::npos);
     } catch (const ghidra::LowlevelError& error) {
         FAIL() << error.explain;
     } catch (const std::exception& error) {
@@ -1357,24 +1092,13 @@ TEST(DecompilerExamples, Example9TlsContextUpdateEndToEnd) {
     try {
         Decompiler decompiler(std::move(architecture), std::move(providers));
         const DecompilationResult result = decompiler.decompile(
-            FunctionDescription{"UndefinedFunction_141500e30", entry, entry + function_bytes.size()});
-        ASSERT_FALSE(result.raw_instructions.empty());
-        ASSERT_FALSE(result.c_source.empty());
+            FunctionDescription{"UndefinedFunction_141500e30", entry, entry + function_bytes.size(), true});
+
+        report::verify_function_report(
+            "Example9TlsContextUpdateEndToEnd", "Example 9: the complete TLS-backed event context update helper.",
+            "addrsize=2, opsize=1, rexprefix=0, longMode=1", entry, function_bytes, metadata, result);
         // Without GS/TLS or global-data metadata, memory references use generated
         // DAT_ labels rather than typed address-space fallback names.
-        const std::string expected_c = R"(
-void __cdecl UndefinedFunction_141500e30(longlong param_1)
-
-{
-  int8 in_register_00000118;
-
-  *(undefined4 *)
-   (*(int8 *)(*(int8 *)(*(int8 *)(in_register_00000118 + 0x58) + (uint8)DAT_142ce816c * 8) + 0x830)
-   + 0x68) = **(undefined4 **)(param_1 + 0x10);
-  return;
-}
-)";
-        EXPECT_EQ(without_trailing_whitespace(result.c_source), expected_c);
     } catch (const ghidra::LowlevelError& error) {
         FAIL() << error.explain;
     } catch (const std::exception& error) {
@@ -1461,50 +1185,14 @@ TEST(DecompilerExamples, Example10GlobalTableInitializationEndToEnd) {
     try {
         Decompiler decompiler(std::move(architecture), std::move(providers));
         const DecompilationResult result =
-            decompiler.decompile(FunctionDescription{"FUN_141500bb0", entry, entry + function_bytes.size()});
-        ASSERT_FALSE(result.raw_instructions.empty());
-        ASSERT_FALSE(result.c_source.empty());
+            decompiler.decompile(FunctionDescription{"FUN_141500bb0", entry, entry + function_bytes.size(), true});
+
+        report::verify_function_report("Example10GlobalTableInitializationEndToEnd",
+                                       "Example 10: the complete global table-entry initialization loop.",
+                                       "addrsize=2, opsize=1, rexprefix=0, longMode=1", entry, function_bytes, metadata,
+                                       result);
         // The native port preserves the loop and overflow calculation but
         // currently recovers narrower temporary integer types than 10.md.
-        const std::string expected_c = R"(
-void __cdecl FUN_141500bb0(int param_1,int param_2)
-
-{
-  undefined8 uVar1;
-  int8 iVar2;
-  uint8 uVar3;
-  int8 iVar4;
-  uint8 uVar5;
-  uint8 uVar6;
-  undefined8 xVar7;
-  undefined1 axVar8 [16];
-
-  if (param_1 != 0) {
-    uVar3 = (uint8)param_2;
-    xVar7 = 1;
-    uVar6 = uVar3;
-    do {
-      uVar5 = (uint8)DAT_142bec258;
-      iVar4 = uVar5 * 3;
-      DAT_142bec258 = DAT_142bec258 + (int2)xVar7;
-      *(undefined8 *)(DAT_142bec250 + uVar5 * 0x18) = 0;
-      *(int4 *)(DAT_142bec250 + 8 + uVar5 * 0x18) = (int4)uVar3;
-      axVar8._8_8_ = 0;
-      axVar8._0_8_ = uVar6;
-      uVar1 = SUB168(ZEXT816(8) * axVar8,0);
-      if (SUB168(ZEXT816(8) * axVar8,8) != 0) {
-        uVar1 = 0xffffffffffffffff;
-      }
-      iVar2 = DAT_142bec250;
-      uVar1 = FUN_140001044(uVar1);
-      *(undefined8 *)(iVar2 + 0x10 + iVar4 * 8) = uVar1;
-      param_1 = param_1 - (int4)xVar7;
-    } while (param_1 != 0);
-  }
-  return;
-}
-)";
-        EXPECT_EQ(without_trailing_whitespace(result.c_source), expected_c);
     } catch (const ghidra::LowlevelError& error) {
         FAIL() << error.explain;
     } catch (const std::exception& error) {
@@ -1576,42 +1264,13 @@ TEST(DecompilerExamples, Example11GlobalSlotRegistrationEndToEnd) {
     try {
         Decompiler decompiler(std::move(architecture), std::move(providers));
         const DecompilationResult result =
-            decompiler.decompile(FunctionDescription{"FUN_141500c44", entry, entry + function_bytes.size()});
-        ASSERT_FALSE(result.raw_instructions.empty());
-        ASSERT_FALSE(result.c_source.empty());
+            decompiler.decompile(FunctionDescription{"FUN_141500c44", entry, entry + function_bytes.size(), true});
+
+        report::verify_function_report(
+            "Example11GlobalSlotRegistrationEndToEnd", "Example 11: the global slot-search and registration helper.",
+            "addrsize=2, opsize=1, rexprefix=0, longMode=1", entry, function_bytes, metadata, result);
         // The slot-search control flow matches 11.md; DAT_ globals and narrowed
         // temporaries reflect the current port metadata.
-        const std::string expected_c = R"(
-ulonglong __cdecl FUN_141500c44(longlong param_1,int param_2)
-
-{
-  int8 *in_RAX;
-  int8 iVar1;
-  uint8 uVar2;
-
-  if (*(int4 *)(param_1 + 0x58) == 0) {
-    in_RAX = (int8 *)(uint8)DAT_142bec258;
-    uVar2 = 0;
-    iVar1 = 0;
-    if ((uint4)DAT_142bec258 != 0) {
-      in_RAX = DAT_142bec250;
-      do {
-        if ((*in_RAX == 0) && ((int4)in_RAX[1] == param_2)) {
-          *(int *)(param_1 + 0x58) = param_2;
-          *(int8 *)(param_1 + 0xb0) = DAT_142bec250[uVar2 * 3 + 2];
-          DAT_142bec250[uVar2 * 3] = param_1;
-          return CONCAT71((unkint7)((uint8)in_RAX >> 8),1);
-        }
-        iVar1 = iVar1 + 1;
-        uVar2 = (uint8)((int4)uVar2 + 1);
-        in_RAX = in_RAX + 3;
-      } while (iVar1 < (int8)(uint8)(uint4)DAT_142bec258);
-    }
-  }
-  return (uint8)in_RAX & 0xffffffffffffff00;
-}
-)";
-        EXPECT_EQ(without_trailing_whitespace(result.c_source), expected_c);
     } catch (const ghidra::LowlevelError& error) {
         FAIL() << error.explain;
     } catch (const std::exception& error) {

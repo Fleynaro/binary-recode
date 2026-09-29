@@ -1,4 +1,4 @@
-﻿# Test Coverage Review: services/decompiler/tests
+# Test Coverage Review: services/decompiler/tests
 
 ## Review Metadata
 
@@ -202,6 +202,82 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 ### Final Follow-Up Decision
 
 - [x] No test finding from this refactor requires remediation. Broader coverage work should be handled as a separate scoped change.
+
+## Test Review Addendum: Markdown Golden Function Report (2026-09-30)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: review the uncommitted changes in `services/decompiler/tests`, the decompiler test CMake registration and current test documentation, the renamed real-function fixture suite, the new report generator, and the generated golden report.
+- [x] Reviewed diff: working-tree changes against base commit `43f1e14` on branch `re/markdown-decompiler-reports`; no commit was created.
+- [x] Date/reviewer: 2026-09-30, Codex, implementation self-review.
+- [x] Assumptions: all eleven `ExampleN...EndToEnd` cases are complete bounded function-byte fixtures; the golden report is intended to compare the full emitted decompiler evidence.
+- [x] Scope confirmation, source inspection, test inspection, and validation status are recorded in this addendum.
+- [x] Areas not inspected: the original whole binaries from which the embedded machine-code fixtures were taken were not reopened. clang-tidy could not inspect C++ module consumers compiled with MSVC `.ifc` files.
+
+### Source and Test Inspection
+
+- [x] Inspected the renamed [`decompiler_integration_tests.cppm`](decompiler_integration_tests.cppm), [`decompiler_report_generator.cppm`](decompiler_report_generator.cppm), [`CMakeLists.txt`](CMakeLists.txt), [`README.md`](README.md), and [`reports/RealBinaryDecompilerExamples.md`](reports/RealBinaryDecompilerExamples.md).
+- [x] Confirmed that all eleven full-function examples submit bytes, provider metadata, and decompilation results to the collector; the unrelated frontend, ABI, Sleigh, and XML tests retain their focused assertions.
+- [x] Confirmed that the generator registers one complete-text `EXPECT_EQ` at global environment teardown and skips only when a filtered run omits one or more of the eleven report cases.
+- [x] Confirmed that process-owned address fields are normalized while the report retains the exact input byte stream and SLEIGH low-P-Code output.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings in this diff. The historical `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` coverage item elsewhere in this report is unchanged and outside this report-generator review.
+
+#### low
+
+- [x] No confirmed findings.
+
+### Finding Remediation Status
+
+- [x] No critical, high, medium, or low finding from this diff requires remediation.
+- [x] The historical `TEST-SERVICES_DECOMPILER_TESTS-MEDIUM-001` was not changed or reclassified.
+
+### Verified Strengths
+
+- [x] The generated report contains all eleven cases with input bytes, decoded instruction listing, low P-Code, CFG and SSA graphs, injected metadata, C output, data flow, signature facts, debugger anchors, AST, and markup provenance.
+- [x] Two consecutive 1,316,438-byte reports matched byte-for-byte before the final golden refresh; the final golden comparison passes in the focused run.
+- [x] Case ordering is numeric by example number, and operation/Varnode/provenance inventories have deterministic order.
+- [x] The final module change adds no dependencies, environment variables, or test target; the existing decompiler test target owns the report.
+
+### Reviewed Areas With No Findings
+
+- [x] CMake source registration and generated/golden path definitions.
+- [x] Full-function fixture capture and Google Test teardown comparison.
+- [x] Markdown table escaping, code fences, report normalization, and repeated-output stability.
+- [x] Provider-input projection, CFG edge/table output, structured operation/Varnode edges, and Clang/debug provenance fields.
+- [x] English comments on newly added functions and classes; formatter output; test documentation and renamed-source links.
+
+### Validation Results
+
+- [x] `build.bat decompiler --gtest_filter=DecompilerExamples.*EndToEnd`: 11 full-function cases passed and complete report matched the golden.
+- [x] `build.bat decompiler`: all 6 registered decompiler CTest targets passed.
+- [x] Final `build.bat all`: all 56/56 CTest tests passed in 363.40 seconds; `recode_runtime_rpc_tests` took 358.49 seconds.
+- [x] `format.bat decompiler`: passed after the final source edits.
+- [x] `tidy.bat decompiler --check`: exited 0; the wrapper skipped all 130 MSVC module consumers and processed no source files.
+- [x] `git diff --check`: passed after the final addendum and line-ending normalization.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved question blocks this report change.
+- [x] Residual risk: native `const` varnodes in a high process-address range are treated as process-owned object addresses by [`is_native_object_location`](decompiler_report_generator.cppm). The current fixtures confirm those values vary between processes, but a future fixture with a genuine large integer in that range could receive a `native_object_N` label in the High P-Code view; its exact input bytes and low P-Code remain intact.
+- [x] Residual risk: the complete golden is about 1.3 MB and its Mermaid graphs are large; consumers with restrictive Markdown/Mermaid renderers may need to inspect the source text or generated report outside the inline preview.
+- [x] clang-tidy source inspection is limited by the current MSVC IFC incompatibility noted above.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation. The historical medium-severity suite-coverage item remains separate and unchanged.
 
 ## Test Review Addendum: Windows x64 Convention Resolution (2026-09-26)
 
@@ -663,3 +739,60 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 ### Final Follow-Up Decision
 
 - [x] No new critical, high, or medium finding IDs from this task diff are proposed for remediation; historical broad-coverage items remain separate follow-ups.
+
+## Addendum: Per-Test Markdown Golden Split
+
+### Review Scope
+
+- [x] Reviewed the corrective diff that replaces one process-wide aggregate golden with one report per full-function test.
+- [x] Reviewed `decompiler_report_generator.cppm`, `decompiler_integration_tests.cppm`, `CMakeLists.txt`, `README.md`, and the per-test files under `reports/decompiler_examples/`.
+- [x] Assumption: each fixture's existing detailed content remains the golden contract; framing changes only to identify a single test.
+
+### Findings
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] Each of the eleven end-to-end fixtures calls `verify_function_report` in its own test body.
+- [x] The generator writes `<test-name>.md` under the build report directory and compares the complete text against the matching checked-in file.
+- [x] A focused test filter still compares each selected test immediately.
+- [x] The prior combined baseline is removed so the checked-in reports clearly map one-to-one to tests.
+
+### Reviewed Areas With No Findings
+
+- [x] Individual golden path construction and generated artifact persistence.
+- [x] Preservation of hex input, assembly, injected INPUT metadata, low P-Code, CFG, High P-Code, C, and additional analysis sections.
+- [x] CMake compile definitions and test documentation describe a per-test directory structure.
+
+### Validation Results
+
+- [x] `build.bat decompiler --no-test` compiled affected targets successfully.
+- [x] First `build.bat decompiler` run generated all eleven independent artifacts and failed only because their new checked-in goldens did not yet exist; those generated files were then installed as the intentional per-test baseline split.
+- [x] Second `build.bat decompiler` passed all seven registered CTest targets.
+- [x] `format.bat decompiler` passed.
+- [x] `tidy.bat decompiler --check` exited 0 but skipped all 130 module consumers because clang-tidy cannot parse MSVC `.ifc` module files.
+- [x] Final `build.bat all` passed all 56/56 CTest tests in 307.48 seconds; `git diff --check` passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved question blocks the change.
+- [x] Historical findings listed in earlier review sections are outside this corrective diff.
+
+### Final Follow-Up Decision
+
+- [x] No new critical, high, or medium findings are proposed for remediation.
