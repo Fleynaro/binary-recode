@@ -222,15 +222,19 @@ No findings.
 ### Findings By Severity
 
 #### critical
+
 - [x] No findings in this diff; remediation not applicable.
 
 #### high
+
 - [x] No findings in this diff; remediation not applicable.
 
 #### medium
+
 - [x] No findings in this diff; remediation not applicable.
 
 #### low
+
 - [x] No findings in this diff; remediation not applicable.
 
 ### Verified Strengths And Reviewed Areas
@@ -254,3 +258,121 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
+
+## Self-Review Addendum — Replay Contract Extension (2026-09-29 UTC)
+
+### Review scope and method
+
+- [x] Scope confirmed: the task's IReplayDebugSession::continue_to_breakpoint addition in [debugger.cppm](debugger.cppm), its sole in-repository implementation in [win_ttd.cppm](../../services/debugger/win_ttd/win_ttd.cppm), and RPC integration coverage.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-29 UTC; diff compared with task worktree HEAD.
+- [x] Assumptions: replay providers accept a bounded collection of absolute RAM addresses and return an opaque replay StepResult; this contract does not expose live-process breakpoint handles.
+- [x] Source inspection: class inheritance and all IReplayDebugSession implementations were searched; only the TTD provider implements the new pure virtual method.
+- [x] Test inspection: TTD replay contract tests and the runtime RPC trace integration test were inspected.
+- [x] Validation status: focused TTD and RPC CMake targets compiled and passed with a generated trace.
+- [x] Areas not inspected: external providers outside this repository cannot be enumerated.
+
+### Findings by severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified strengths
+
+- [x] Replay control stays on IReplayDebugSession; the live-only interface hierarchy remains unchanged.
+- [x] The new contract uses the common recode::core::Address type and replay::StepResult.
+- [x] The API client retains TTD position ownership behind the session interface.
+
+### Reviewed areas with no findings
+
+- [x] [debugger.cppm](debugger.cppm): replay method placement and shared type references.
+- [x] [win_ttd.cppm](../../services/debugger/win_ttd/win_ttd.cppm): implementation and stop-result mapping.
+- [x] [replay_contract_tests.cppm](../../services/debugger/win_ttd/tests/replay_contract_tests.cppm): real trace contract assertions.
+
+### Validation results
+
+- [x] build.bat ttd_replay passed after the final interface and provider changes.
+- [x] The focused runtime RPC trace test passed.
+- [x] The full CTest run was stopped before completion to honor the user's e2e limit.
+
+### Unresolved questions and residual risks
+
+- [x] No in-repository implementation is missing the new pure virtual method.
+- [x] External downstream replay providers must implement the new method when they update to this contract.
+
+### Remediation tracking and final follow-up
+
+- [x] No critical, high, medium, or low finding IDs are open from this diff.
+- [x] No source remediation is proposed for this review.
+
+## Self-Review Addendum: Call-Aware TTD Replay Contract (2026-09-30 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: the new replay-session `step_over()` and `step_out()` virtual methods in [debugger.cppm](debugger.cppm) and their contract documentation in [README.md](README.md).
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-30 UTC.
+- [x] Reviewed diff: current task worktree changes relative to `HEAD`.
+- [x] Assumption: replay sessions may implement call-aware stepping differently by provider; this interface defines the behavior without exposing TTD-specific callback details.
+- [x] Source inspection: checked method placement beside forward/backward replay and verified the TTD provider and RPC consumers implement/use the added methods.
+- [x] Test inspection: reviewed TTD replay-contract and RPC integration coverage for calls, return addresses, selected-thread stepping, and stop reasons.
+- [x] Validation status: full `build.bat ttd_all` passed (56/56 CTest targets); focused TTD/RPC tests passed; clang-tidy wrapper completed with the normal MSVC module-consumer skips.
+- [x] Areas not inspected: other debugger-provider implementations outside this task's TTD path were not changed or separately revalidated beyond compilation in the full build.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] The contract keeps call-aware operations distinct from raw counted forward/backward replay.
+- [x] Both methods return the existing `replay::StepResult`, preserving stop reason and executed-count reporting.
+
+### Reviewed Areas With No Findings
+
+- [x] [debugger.cppm](debugger.cppm): replay interface and adjacent method comments.
+- [x] [README.md](README.md): replay-session contract description.
+
+### Validation Results
+
+- [x] `cmd /c "build.bat ttd_all"`: passed; all 56/56 CTest targets completed successfully.
+- [x] `cmd /c "tidy.bat core --check"`: exit code 0; wrapper processed 0 files and skipped 144 MSVC module consumers.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions
+
+- [x] None for the generic replay contract introduced by this diff.
+
+### Residual Risks
+
+- [x] Provider implementations define call-return events in their native replay model; the shared contract intentionally does not prescribe their provider-specific mechanics.
+
+### Remediation Tracking and Final Follow-up Decision
+
+- [x] No critical, high, medium, or low finding IDs are open from this diff.
+- [x] No source remediation is proposed for this review.

@@ -3,7 +3,7 @@
 This directory groups debugger backends behind the reusable core debugger vocabulary.
 
 - [`win_dbg_eng`](win_dbg_eng/README.md) contains the Windows DbgEng implementation and its tests.
-- [`win_ttd`](win_ttd/README.md) contains the Windows TTD Replay implementation and its tests.
+- [`win_ttd`](win_ttd/README.md) contains offline trace replay, directional continue and code breakpoints, stack reconstruction, symbol lookup, and its tests.
 - [`CMakeLists.txt`](CMakeLists.txt) registers child debugger backends without changing the core contract layer; both backends use [`../../runtime/telemetry.cppm`](../../runtime/telemetry.cppm) for lifecycle and asynchronous context propagation.
 - [`../CMakeLists.txt`](../CMakeLists.txt) adds this group to the service build, while [`../../core/contracts/debugger.cppm`](../../core/contracts/debugger.cppm) defines the backend-independent interface.
 

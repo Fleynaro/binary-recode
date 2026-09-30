@@ -70,8 +70,25 @@ extern "C" __declspec(dllexport) __declspec(noinline) std::uint64_t compute_valu
     return g_debug_value;
 }
 
+// Records that the known step-over callee completed its body.
+extern "C" __declspec(dllexport) std::uint8_t g_debugger_step_over_callee_called{};
+
+// Marks a noinline callee so debugger integration tests can identify the exact call boundary.
+extern "C" __declspec(dllexport) __declspec(noinline) std::uint64_t debugger_step_over_callee() {
+    g_debugger_step_over_callee_called = 1U;
+    return 0x51A7U;
+}
+
+// Provides a deterministic caller whose first non-prologue operation is a noinline call.
+extern "C" __declspec(dllexport) __declspec(noinline) std::uint64_t debugger_step_over_caller() {
+    const auto value = debugger_step_over_callee();
+    g_debug_value += value;
+    return value;
+}
+
 // Contains deterministic heap, global, and loop data flow for breakpoint tests.
 extern "C" __declspec(dllexport) __declspec(noinline) void debugger_test_entry() {
+    static_cast<void>(debugger_step_over_caller());
     std::uint64_t local = 7U;
     for (unsigned index = 0; index != 4U; ++index)
         local += compute_value(index);

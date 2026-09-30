@@ -35,7 +35,9 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   trace session records, routes managed live sessions to isolated workers, and
   routes process, thread, register, stack, memory,
   module, event, stepping, breakpoint, watchpoint, and replay operations to the
-  Windows debugger services. Live line stepping accepts the mapped runtime
+  Windows debugger services. Replay sessions provide cursor-backed state, stack,
+  registers, memory, code breakpoints, and forward/reverse continue while keeping
+  target memory read-only. Live line stepping accepts the mapped runtime
   instruction addresses for the current generated C line and performs bounded
   Step Over batches until the actual instruction pointer leaves that set, so
   control flow does not depend on the next displayed source row. Continuation
@@ -62,7 +64,9 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm)
   covers source-address mapping and concurrent live launch/attach/breakpoint
   behavior using the checked-in debugger fixture and an attach target, including
-  the bounded line-step RPC against a live session.
+  the bounded line-step RPC against a live session. An opt-in `TTD_TEST_TRACE`
+  case exercises replay session snapshots, breakpoint continue in both
+  directions, and read-only memory behavior through the production dispatcher.
 - [`http_server.cppm`](http_server.cppm) serves authenticated `POST /rpc` and
   `GET /health`, chooses an ephemeral port by default, and atomically publishes
   and removes one per-instance discovery record. The listener binds to

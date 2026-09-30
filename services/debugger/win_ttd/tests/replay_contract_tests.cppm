@@ -96,11 +96,21 @@ TEST(WinTtdReplayIntegrationTest, OpensAndNavigatesProvidedTrace) {
     const auto registers = (*session)->registers(*selected_thread);
     ASSERT_TRUE(registers) << registers.error().message;
     ASSERT_FALSE(registers->empty());
+    EXPECT_TRUE(std::ranges::any_of(*registers, [](const model::Register& value) { return value.name == "r8"; }));
     const auto register_values = (*session)->read_registers(*selected_thread);
     ASSERT_TRUE(register_values) << register_values.error().message;
     EXPECT_EQ(register_values->size(), registers->size());
     const auto instruction_pointer = (*session)->instruction_pointer(*selected_thread);
     ASSERT_TRUE(instruction_pointer) << instruction_pointer.error().message;
+    const auto stack = (*session)->stack_trace(*selected_thread, 16U);
+    ASSERT_TRUE(stack) << stack.error().message;
+    ASSERT_FALSE(stack->empty());
+    EXPECT_EQ(stack->front().instruction, *instruction_pointer);
+    const std::array execution_breakpoints{*instruction_pointer};
+    const auto code_breakpoint = (*session)->continue_to_breakpoint(execution_breakpoints, true);
+    ASSERT_TRUE(code_breakpoint) << code_breakpoint.error().message;
+    EXPECT_EQ(code_breakpoint->reason, recode::core::replay::StopReason::watchpoint);
+    ASSERT_TRUE((*session)->seek(info->lifetime.first));
     const auto memory = (*session)->read_memory(*instruction_pointer, 1);
     ASSERT_TRUE(memory) << memory.error().message;
     EXPECT_EQ(memory->transferred_size, 1U);
@@ -160,6 +170,59 @@ protected:
         metadata_ = *metadata;
     }
 
+    /// Positions the selected recorded thread at the first exported compute_value function entry.
+    void seek_to_first_compute_value_entry() {
+        const auto caller = session_->resolve_symbol("debugger_test_entry");
+        ASSERT_TRUE(caller) << caller.error().message;
+        const auto callee = session_->resolve_symbol("compute_value");
+        ASSERT_TRUE(callee) << callee.error().message;
+        const std::array caller_breakpoint{*caller};
+        const auto caller_hit = session_->continue_to_breakpoint(caller_breakpoint, true);
+        ASSERT_TRUE(caller_hit) << caller_hit.error().message;
+        ASSERT_EQ(caller_hit->reason, recode::core::replay::StopReason::watchpoint);
+
+        const auto current_thread = session_->current_thread();
+        ASSERT_TRUE(current_thread) << current_thread.error().message;
+        ASSERT_TRUE(session_->select_thread(*current_thread));
+        bool reached_callee = false;
+        for (std::size_t attempt = 0; attempt < 4'096U; ++attempt) {
+            const auto instruction = session_->instruction_pointer(*current_thread);
+            ASSERT_TRUE(instruction) << instruction.error().message;
+            if (*instruction == *callee) {
+                reached_callee = true;
+                break;
+            }
+            const auto moved = session_->step_forward();
+            ASSERT_TRUE(moved) << moved.error().message;
+            if (moved->reason == recode::core::replay::StopReason::boundary)
+                break;
+        }
+        ASSERT_TRUE(reached_callee) << "The recorded caller did not reach compute_value within 4,096 replay steps";
+    }
+
+    /// Rewinds the selected thread from compute_value entry to its caller's CALL instruction.
+    void rewind_to_compute_value_call() {
+        seek_to_first_compute_value_entry();
+        const auto thread = session_->current_thread();
+        ASSERT_TRUE(thread) << thread.error().message;
+        const auto callee = session_->resolve_symbol("compute_value");
+        ASSERT_TRUE(callee) << callee.error().message;
+        bool rewound_before_call = false;
+        for (std::size_t attempt = 0; attempt < 1'024U; ++attempt) {
+            const auto moved = session_->step_backward();
+            ASSERT_TRUE(moved) << moved.error().message;
+            const auto instruction = session_->instruction_pointer(*thread);
+            ASSERT_TRUE(instruction) << instruction.error().message;
+            if (*instruction != *callee) {
+                rewound_before_call = true;
+                break;
+            }
+            if (moved->reason == recode::core::replay::StopReason::boundary)
+                break;
+        }
+        ASSERT_TRUE(rewound_before_call) << "Reverse replay did not reach the caller's CALL instruction";
+    }
+
     /// Closes the trace so the API's cursor is destroyed before its engine.
     void TearDown() override {
         if (session_)
@@ -198,8 +261,24 @@ TEST_F(ReplayTraceFixture, EnumeratesAndSelectsThreads) {
     const auto threads = session_->threads();
     ASSERT_TRUE(threads) << threads.error().message;
     ASSERT_FALSE(threads->empty());
+    const auto initial_current_thread = session_->current_thread();
+    ASSERT_TRUE(initial_current_thread) << initial_current_thread.error().message;
+    ASSERT_EQ(std::ranges::count_if(*threads, [](const model::Thread& thread) { return thread.current; }), 1U);
+    const auto initially_current =
+        std::ranges::find_if(*threads, [](const model::Thread& thread) { return thread.current; });
+    ASSERT_NE(initially_current, threads->end());
+    EXPECT_EQ(initially_current->id, *initial_current_thread);
+
     ASSERT_TRUE(session_->select_thread(threads->front().id));
     EXPECT_EQ(session_->current_thread().value(), threads->front().id);
+    const auto selected_threads = session_->threads();
+    ASSERT_TRUE(selected_threads) << selected_threads.error().message;
+    ASSERT_EQ(std::ranges::count_if(*selected_threads, [](const model::Thread& thread) { return thread.current; }), 1U);
+    const auto selected_current =
+        std::ranges::find_if(*selected_threads, [](const model::Thread& thread) { return thread.current; });
+    ASSERT_NE(selected_current, selected_threads->end());
+    EXPECT_EQ(selected_current->id, threads->front().id);
+
     const auto instruction = session_->instruction_pointer(threads->front().id);
     ASSERT_TRUE(instruction) << instruction.error().message;
     EXPECT_NE(instruction->offset, 0U);
@@ -221,6 +300,9 @@ TEST_F(ReplayTraceFixture, ReadsRegistersAndMemory) {
     const auto memory = session_->read_memory(*instruction, 1);
     ASSERT_TRUE(memory) << memory.error().message;
     EXPECT_EQ(memory->transferred_size, 1U);
+    const auto extended_register = session_->read_register("r8");
+    ASSERT_TRUE(extended_register) << extended_register.error().message;
+    EXPECT_EQ(extended_register->register_info.name, "r8");
     const auto invalid = session_->read_memory(*instruction, 0);
     ASSERT_FALSE(invalid);
     EXPECT_EQ(invalid.error().code, recode::core::DiagnosticCode::invalid_argument);
@@ -270,6 +352,74 @@ TEST_F(ReplayTraceFixture, FindsExecuteWatchpointWithoutMovingUserCursorFirst) {
     EXPECT_EQ(session_->position().value(), *before);
 }
 
+/// Verifies continue advances the session cursor to an execution breakpoint in the requested direction.
+TEST_F(ReplayTraceFixture, ContinuesToExecuteBreakpointAndReverses) {
+    ASSERT_TRUE(session_->seek(metadata_.lifetime.first));
+    const auto first_instruction = session_->instruction_pointer();
+    ASSERT_TRUE(first_instruction) << first_instruction.error().message;
+    const std::array breakpoint_addresses{*first_instruction};
+
+    const auto forward = session_->continue_to_breakpoint(breakpoint_addresses, true);
+    ASSERT_TRUE(forward) << forward.error().message;
+    EXPECT_EQ(forward->reason, recode::core::replay::StopReason::watchpoint);
+    EXPECT_EQ(session_->position().value(), forward->position);
+
+    const auto backward = session_->continue_to_breakpoint(breakpoint_addresses, false);
+    ASSERT_TRUE(backward) << backward.error().message;
+    EXPECT_EQ(backward->reason, recode::core::replay::StopReason::boundary);
+    EXPECT_EQ(session_->position().value(), backward->position);
+}
+
+/// Verifies TTD Step Over leaves a call site at the caller's return address instead of entering its callee.
+TEST_F(ReplayTraceFixture, StepOverRunsThroughCallOnTheSelectedThread) {
+    rewind_to_compute_value_call();
+    const auto thread = session_->current_thread();
+    ASSERT_TRUE(thread) << thread.error().message;
+    const auto call_instruction = session_->instruction_pointer(*thread);
+    ASSERT_TRUE(call_instruction) << call_instruction.error().message;
+    const auto bytes = session_->read_memory(*call_instruction, 5U);
+    ASSERT_TRUE(bytes) << bytes.error().message;
+    ASSERT_TRUE(bytes->complete());
+    // The unoptimized x64 fixture uses a five-byte direct CALL rel32, whose architectural fall-through is address+5.
+    ASSERT_EQ(bytes->bytes.values().front(), 0xE8U);
+    const recode::core::Address expected_return_address{recode::core::AddressSpaceId{"ram"},
+                                                        call_instruction->offset + 5U};
+
+    const auto stepped = session_->step_over();
+    ASSERT_TRUE(stepped) << stepped.error().message;
+    EXPECT_EQ(stepped->reason, recode::core::replay::StopReason::completed);
+    EXPECT_GT(stepped->instructions_executed, 1U);
+    const auto instruction = session_->instruction_pointer(*thread);
+    ASSERT_TRUE(instruction) << instruction.error().message;
+    EXPECT_EQ(*instruction, expected_return_address);
+}
+
+/// Verifies TTD Step Out returns to the address stored on the selected thread's entry stack.
+TEST_F(ReplayTraceFixture, StepOutReturnsToTheSelectedThreadCaller) {
+    seek_to_first_compute_value_entry();
+    const auto thread = session_->current_thread();
+    ASSERT_TRUE(thread) << thread.error().message;
+    const auto stack_pointer = session_->read_register("rsp", *thread);
+    ASSERT_TRUE(stack_pointer) << stack_pointer.error().message;
+    const auto stack_address = stack_pointer->unsigned_value();
+    ASSERT_TRUE(stack_address.has_value());
+    const auto return_slot = session_->read_memory(
+        recode::core::Address{recode::core::AddressSpaceId{"ram"}, *stack_address}, sizeof(std::uint64_t));
+    ASSERT_TRUE(return_slot) << return_slot.error().message;
+    ASSERT_TRUE(return_slot->complete());
+    std::uint64_t expected_return_address{};
+    // A CALL pushes the architectural return address as a little-endian x64 pointer at the callee's entry RSP.
+    for (std::size_t index = 0; index < sizeof(expected_return_address); ++index)
+        expected_return_address |= static_cast<std::uint64_t>(return_slot->bytes.values()[index]) << (index * 8U);
+
+    const auto stepped = session_->step_out();
+    ASSERT_TRUE(stepped) << stepped.error().message;
+    EXPECT_EQ(stepped->reason, recode::core::replay::StopReason::completed);
+    const auto instruction = session_->instruction_pointer(*thread);
+    ASSERT_TRUE(instruction) << instruction.error().message;
+    EXPECT_EQ(instruction->offset, expected_return_address);
+}
+
 /// Verifies callback-shaped event APIs do not pretend to provide an empty event stream.
 TEST_F(ReplayTraceFixture, ReportsUnsupportedEventPollingExplicitly) {
     const auto events = session_->poll_events();
@@ -280,13 +430,51 @@ TEST_F(ReplayTraceFixture, ReportsUnsupportedEventPollingExplicitly) {
     EXPECT_EQ(sink.error().code, recode::core::DiagnosticCode::unsupported);
 }
 
-/// Verifies invalid positions and unsupported symbol/stack operations fail explicitly.
-TEST_F(ReplayTraceFixture, RejectsInvalidAndUnsupportedOperations) {
+/// Verifies invalid positions fail and stack/symbol services return their supported result categories.
+TEST_F(ReplayTraceFixture, RejectsInvalidPositionAndReportsStackFrames) {
     const auto invalid = session_->seek({std::numeric_limits<std::uint64_t>::max(), 0});
     ASSERT_FALSE(invalid);
     EXPECT_EQ(invalid.error().code, recode::core::DiagnosticCode::invalid_argument);
-    EXPECT_EQ(session_->resolve_symbol("debugger_test_entry").error().code, recode::core::DiagnosticCode::unsupported);
-    EXPECT_EQ(session_->stack_trace().error().code, recode::core::DiagnosticCode::unsupported);
+    const auto stack = session_->stack_trace();
+    ASSERT_TRUE(stack) << stack.error().message;
+    ASSERT_FALSE(stack->empty());
+    EXPECT_EQ(stack->front().level, 0U);
+    EXPECT_NE(stack->front().instruction.offset, 0U);
+    const auto missing_symbol = session_->resolve_symbol("recode_symbol_that_does_not_exist_7f98c2");
+    ASSERT_FALSE(missing_symbol);
+    EXPECT_EQ(missing_symbol.error().code, recode::core::DiagnosticCode::invalid_argument);
+}
+
+/// Verifies a recorded call from debugger_test_entry into compute_value retains its nested caller frames.
+TEST_F(ReplayTraceFixture, ReportsNestedCallStackFramesAtFunctionEntry) {
+    seek_to_first_compute_value_entry();
+
+    const auto selected_thread = session_->current_thread();
+    ASSERT_TRUE(selected_thread) << selected_thread.error().message;
+    const auto current_instruction = session_->instruction_pointer(*selected_thread);
+    ASSERT_TRUE(current_instruction) << current_instruction.error().message;
+
+    const auto stack = session_->stack_trace(*selected_thread, 16U);
+    ASSERT_TRUE(stack) << stack.error().message;
+    ASSERT_FALSE(stack->empty());
+    ASSERT_TRUE(stack->front().stack_pointer.has_value());
+    const auto saved_return_address = session_->read_memory(*stack->front().stack_pointer, sizeof(std::uint64_t));
+    ASSERT_TRUE(saved_return_address) << saved_return_address.error().message;
+    ASSERT_EQ(saved_return_address->transferred_size, sizeof(std::uint64_t));
+    std::uint64_t caller_instruction{};
+    for (std::size_t byte = 0; byte < sizeof(caller_instruction); ++byte)
+        caller_instruction |= static_cast<std::uint64_t>(saved_return_address->bytes.values()[byte]) << (byte * 8U);
+    ASSERT_GE(stack->size(), 3U)
+        << "A frame at compute_value entry must include the debugger_test_entry caller frame; return address at RSP is "
+        << std::hex << caller_instruction;
+    EXPECT_EQ(stack->front().instruction.offset, current_instruction->offset);
+    EXPECT_LT(stack->front().level, stack->at(1U).level);
+    EXPECT_NE(stack->front().instruction.offset, stack->at(1U).instruction.offset);
+    EXPECT_EQ(stack->at(1U).function, "debugger_test_entry");
+    EXPECT_EQ(stack->at(2U).function, "debugger_main_entry");
+    ASSERT_TRUE(stack->at(1U).stack_pointer.has_value());
+    EXPECT_GT(stack->at(1U).stack_pointer->offset, stack->front().stack_pointer->offset);
+    EXPECT_TRUE(stack->front().stack_pointer.has_value());
 }
 
 #endif

@@ -70,6 +70,7 @@ The project uses environment variables. Keep this table up to date.
 | `RECODE_RPC_HTTP_PORT` | JSON-RPC HTTP bind port; unset or `0` selects an ephemeral port recorded in discovery. |
 | `RECODE_RPC_DISCOVERY_DIR` | Optional shared directory for real/mock RPC instance manifests; backend and agent client must use the same directory. |
 | `RECODE_RPC_WORKSPACE` | Worktree path written into the RPC discovery manifest; the VS Code extension derives it from the selected backend executable. |
+| `TTD_EXE` | Optional path override for the Windows Time Travel Debugging recorder executable; defaults to `ttd.exe` on `PATH`. |
 
 - Never hard-code environment-variable values in source code.
 - When adding a new environment variable, add it to the table above and document its purpose.

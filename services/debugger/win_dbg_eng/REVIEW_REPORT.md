@@ -384,3 +384,58 @@ No findings.
 
 - [x] No new critical, high, or medium finding IDs require remediation in this path.
 - [ ] Existing high and medium service findings remain separate follow-up items.
+
+## Self-Review Addendum: Step Over Fixture Documentation (2026-09-29 UTC)
+
+### Review Metadata And Scope
+
+- [x] Scope confirmed: the only change in this module directory is the [`README.md`](README.md) description of the new noinline caller/callee debugger fixture; production DbgEng execution code is unchanged.
+- [x] Reviewed diff: current WinDbgEng module diff against the task worktree base.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-29 UTC.
+- [x] Assumptions: DbgEng `DEBUG_STATUS_STEP_OVER` is already the native implementation of the generic `step_over` contract; the new integration fixture validates its externally visible behavior.
+- [x] Source inspection: existing `step_over` dispatch and the module README were inspected.
+- [x] Test inspection: the caller/callee fixture and semantic integration assertion were inspected in the module-local test review addendum.
+- [x] Validation status: focused debugger integration and full backend build/test results are recorded in the task execution report.
+- [x] Areas not inspected: unrelated pre-existing service findings and non-Windows DbgEng behavior were outside this change.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No new findings in this diff.
+
+#### medium
+
+- [x] No new findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] The README describes the test fixture's purpose without claiming broader DbgEng behavior changes.
+- [x] The service already maps generic Step Over to DbgEng's native step-over execution status; no unnecessary provider rewrite was introduced.
+
+### Reviewed Areas With No Findings
+
+- [x] [`README.md`](README.md): documents the caller/callee fixture added under [`tests/data/debugger_debuggee.cpp`](tests/data/debugger_debuggee.cpp).
+- [x] Existing step-over dispatch in [`win_dbg_eng.cppm`](win_dbg_eng.cppm) remains unchanged.
+
+### Validation Results
+
+- [x] The focused WinDbgEng contract test and the full backend validation are recorded in the task report.
+- [x] C++ formatting, read-only tidy wrapper, and final whitespace checks are recorded in the task report.
+
+### Unresolved Questions And Residual Risks
+
+- [x] No new module-level issue remains from this documentation and test-fixture change.
+- [x] Previously recorded `HIGH-WDBG-*` and `MEDIUM-WDBG-*` findings remain separate follow-up work and were not re-reviewed here.
+
+### Remediation Tracking And Final Follow-Up Decision
+
+- [x] No new critical, high, or medium finding IDs require remediation in this diff.
