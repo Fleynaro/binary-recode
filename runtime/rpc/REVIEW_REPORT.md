@@ -610,6 +610,67 @@ No findings.
 
 - [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
 
+## Self-Review Addendum: Default PacketControlFlags Seed (2026-09-30 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: the current uncommitted diff against `5d83081`, covering default data-type seeding, the RPC bitfield integration regression, and module behavior documentation.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-30 UTC.
+- [x] Assumptions: `dev:extension:real:ready` creates a fresh project; the existing default `Player` types are intentionally seeded in `types/player.h`; the user assigns the fixture prototype manually after startup.
+- [x] Source inspected: [backend_service.cppm](backend_service.cppm) seed descriptors and ordered player-header binding; [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm) seeded-type RPC assertions and the fixture decompilation path; [README.md](README.md) fresh-project behavior description.
+- [x] Test inspection: verified all four field identifiers, bit offsets (0, 1, 4, 8), widths (1, 3, 4, 8), pointer-target assignment in the isolated test, and named generated member references.
+- [x] Validation status: focused RPC tests, formatting, tidy check, live `dev:extension:real:ready` launch, RPC reads, generated-header inspection, and diff check passed.
+- [x] Areas not inspected: no interactive visual inspection of the WebView was possible through the available desktop inventory; the generated source file and type DTO were inspected directly. The live function prototype was not mutated; the test's prototype assignment occurs only in its isolated test project.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No finding IDs are open.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] The type uses the fixture's four-byte storage and maps each named field to the correct bit range.
+- [x] Fresh project initialization binds the type into the existing ordered `types/player.h` file.
+- [x] The focused RPC regression fetches the seeded descriptor, assigns only its pointer type to the fixture function in the test project, and checks `flags->enabled`, `flags->mode`, `flags->retry_count`, and `flags->payload_class` in decompiled C.
+- [x] The live real-ready project was inspected with `rpc-agent`; `type/get` returned the expected bit metadata and the generated `recode/types/player.h` contained all four declarations. Only read RPC methods were sent to that live project.
+
+### Validation Results
+
+- [x] `format.bat rpc`: passed; formatted 23 files (2.55 seconds).
+- [x] `tidy.bat rpc --check`: exited 0 in 1.99 seconds; one translation unit analyzed, with 22 MSVC `.ifc` module consumers skipped by the repository wrapper.
+- [x] `build.bat rpc --gtest_filter=BackendServiceIntegrationTest.BitField*`: passed; RPC target built and its filtered GoogleTest cases passed (CTest entry 56, 38.75 seconds; total wrapper 75.4 seconds).
+- [x] `pnpm run dev:extension:real:ready`: passed and launched the isolated real Extension Development Host with the worktree backend (14.62 seconds).
+- [x] `rpc-agent discover`, `project/status`, `types/get`, and `type/get`: passed for the live worktree instance; status was open/ready and the type metadata matched the requested layout.
+- [x] Generated `recode/types/player.h` inspection: passed; confirmed the `PacketControlFlags` declaration and its 1/3/4/8-bit members.
+- [x] `git diff --check`: passed before and after the module README update.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No blocker or open contract question remains for the requested real-ready scenario.
+- [x] As with the existing demo types, the new type is included when a project has no user-defined data types; existing projects with saved types are not retroactively seeded. The real-ready launcher creates a fresh project, so this does not affect the requested workflow.
+- [x] The user-visible editor panel was not visually inspected; the RPC descriptor and generated header are the persisted source of its type list.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.
+
 ## Debugger RPC Integration Self-Review (2026-09-27 UTC)
 
 ### Review Record

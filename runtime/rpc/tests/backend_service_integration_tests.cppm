@@ -2740,7 +2740,8 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     EXPECT_NE(renamed_source.find("uint32_t param_2"), std::string::npos) << renamed_source;
 }
 
-/// Verifies an RPC-created bitfield type maps onto a real fixture mutator and renders its field reads and writes.
+/// Verifies the default packet-control bitfield seed maps through RPC onto the fixture mutator and renders named
+/// accesses.
 TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndWrites) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto workspace = service().handle("workspace/load", object({}));
@@ -2767,55 +2768,22 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
         return content.str();
     };
 
-    const auto structure = object({
-        {"id", "type.rpc.bitfield.packet-control"},
-        {"name", "PacketControlFlags"},
-        {"kind", "struct"},
-        {"size", std::int64_t{4}},
-        {"alignment", std::int64_t{4}},
-        {"fileId", "type-file.player"},
-        {"fields", JsonValue{JsonValue::Array{object({{"id", "field.rpc.bitfield.packet-control.enabled"},
-                                                      {"name", "enabled"},
-                                                      {"typeId", "type.uint4"},
-                                                      {"offset", std::int64_t{0}},
-                                                      {"length", std::int64_t{4}},
-                                                      {"bitOffset", std::int64_t{0}},
-                                                      {"bitSize", std::int64_t{1}},
-                                                      {"ordinal", std::int64_t{0}}}),
-                                              object({{"id", "field.rpc.bitfield.packet-control.mode"},
-                                                      {"name", "mode"},
-                                                      {"typeId", "type.uint4"},
-                                                      {"offset", std::int64_t{0}},
-                                                      {"length", std::int64_t{4}},
-                                                      {"bitOffset", std::int64_t{1}},
-                                                      {"bitSize", std::int64_t{3}},
-                                                      {"ordinal", std::int64_t{1}}}),
-                                              object({{"id", "field.rpc.bitfield.packet-control.retry-count"},
-                                                      {"name", "retry_count"},
-                                                      {"typeId", "type.uint4"},
-                                                      {"offset", std::int64_t{0}},
-                                                      {"length", std::int64_t{4}},
-                                                      {"bitOffset", std::int64_t{4}},
-                                                      {"bitSize", std::int64_t{4}},
-                                                      {"ordinal", std::int64_t{2}}}),
-                                              object({{"id", "field.rpc.bitfield.packet-control.payload-class"},
-                                                      {"name", "payload_class"},
-                                                      {"typeId", "type.uint4"},
-                                                      {"offset", std::int64_t{0}},
-                                                      {"length", std::int64_t{4}},
-                                                      {"bitOffset", std::int64_t{8}},
-                                                      {"bitSize", std::int64_t{8}},
-                                                      {"ordinal", std::int64_t{3}}})}}},
-    });
-    static_cast<void>(
-        service().handle("type/create", object({{"type", structure}, {"relativePath", "types/player.h"}})));
+    /// Confirms that the fresh-project seed preserves the fixture's exact storage and bit ranges over the RPC DTO.
+    const auto seeded_type = service().handle("type/get", object({{"typeId", "type.packet_control_flags"}}));
+    ASSERT_EQ(seeded_type.at("name").string(), "PacketControlFlags");
+    ASSERT_EQ(seeded_type.at("fields").array().size(), 4U);
+    for (const auto [index, bit_offset, bit_size] :
+         {std::tuple<std::size_t, std::int64_t, std::int64_t>{0U, 0, 1}, {1U, 1, 3}, {2U, 4, 4}, {3U, 8, 8}}) {
+        EXPECT_EQ(seeded_type.at("fields").array()[index].at("bitOffset").integer(), bit_offset);
+        EXPECT_EQ(seeded_type.at("fields").array()[index].at("bitSize").integer(), bit_size);
+    }
     static_cast<void>(
         service().handle("type/create", object({{"type", object({{"id", "type.rpc.bitfield.packet-control-pointer"},
                                                                  {"name", "PacketControlFlagsPtr"},
                                                                  {"kind", "pointer"},
                                                                  {"size", std::int64_t{8}},
                                                                  {"alignment", std::int64_t{8}},
-                                                                 {"targetTypeId", "type.rpc.bitfield.packet-control"},
+                                                                 {"targetTypeId", "type.packet_control_flags"},
                                                                  {"fileId", "type-file.player"}})}})));
     const JsonValue::Array parameters{
         object({{"id", "flags"},

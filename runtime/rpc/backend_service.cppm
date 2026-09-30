@@ -1006,8 +1006,8 @@ private:
             run_native_analysis();
     }
 
-    /// Seeds demo types for empty projects and migrates missing native primitive aliases in existing projects.
-    /// All types and file bindings are persisted as ordinary projection events.
+    /// Seeds demo types for empty projects, including the packet-control bitfield example, and migrates missing native
+    /// primitive aliases in existing projects. All types and file bindings are persisted as ordinary projection events.
     void ensure_builtin_type_projection() {
         if (!facade_)
             return;
@@ -1076,6 +1076,17 @@ private:
             false,       false,
             false,       ""};
         types.push_back(std::move(callback));
+        /// Mirrors the compiled integration fixture so a fresh real-ready project can exercise bitfield assignment.
+        auto packet_control_flags = make_type("type.packet_control_flags", "PacketControlFlags",
+                                              core::DataTypeKind::structure, 4, "type-file.player");
+        packet_control_flags.fields = {
+            {"type.packet_control_flags.field.enabled", "enabled", "type.uint4", 0, 4, 0, 1, 0, "Control enabled"},
+            {"type.packet_control_flags.field.mode", "mode", "type.uint4", 0, 4, 1, 3, 1, "Packet mode"},
+            {"type.packet_control_flags.field.retry_count", "retry_count", "type.uint4", 0, 4, 4, 4, 2, "Retry count"},
+            {"type.packet_control_flags.field.payload_class", "payload_class", "type.uint4", 0, 4, 8, 8, 3,
+             "Payload class"},
+        };
+        types.push_back(std::move(packet_control_flags));
         for (const auto& type : types) {
             if (!seed_default_types && type.file_id != "type-file.primitives")
                 continue;
@@ -1116,11 +1127,11 @@ private:
             true});
         if (!primitives)
             throw RpcError{-32001, "Unable to seed primitive type file: " + primitives.error().message};
-        const auto player_file = facade_->upsert_data_type_file(
-            core::DataTypeFileBinding{"type-file.player",
-                                      "types/player.h",
-                                      {"type.player_kind", "type.player", "type.player_id", "type.player_callback"},
-                                      true});
+        const auto player_file = facade_->upsert_data_type_file(core::DataTypeFileBinding{
+            "type-file.player",
+            "types/player.h",
+            {"type.player_kind", "type.player", "type.player_id", "type.player_callback", "type.packet_control_flags"},
+            true});
         if (!player_file)
             throw RpcError{-32001, "Unable to seed player type file: " + player_file.error().message};
     }

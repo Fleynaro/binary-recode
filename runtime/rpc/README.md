@@ -45,6 +45,11 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - [`backend_service.cppm`](backend_service.cppm) registers the debugger API,
   shuts down sessions before service teardown, and maps listing breakpoints
   between the analyzed PE image and matching loaded runtime module.
+- `BackendService` seeds native primitive aliases and the default `Player`
+  types for new projects. `types/player.h` includes `PacketControlFlags`, a
+  four-byte bitfield sample with named 1-, 3-, 4-, and 8-bit fields that mirrors
+  the analyzer integration fixture. Existing projects with saved type state
+  retain their declarations and only receive missing primitive aliases.
 - [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm) provides the
   deterministic, conservative JSON-graph contraction pass for single-use
   temporary/register COPY chains. It retains stable surviving IDs and attaches
