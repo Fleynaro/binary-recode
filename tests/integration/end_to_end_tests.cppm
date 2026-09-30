@@ -25,15 +25,17 @@ TEST(ArchitectureIntegrationTest, FullPeRuntimePipelineProducesProjectionAndRepo
 }
 
 /// Verifies exact PE functions retain their persisted CFGs and produce C through the native decompiler.
+/// Verifies the abort, engine tick, and bitfield mutator fixture functions produce C through the real native
+/// decompiler.
 TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
     const auto root = std::filesystem::path(RECODE_INTEGRATION_ROOT);
     const auto fixture = root / "services" / "analyzers" / "tests" / "data" / "test_analyzers_integration.exe";
     const auto specification = root / "services" / "sleigh" / "specifications" / "x86-64.sla";
     const auto project_directory =
         std::filesystem::temp_directory_path() /
-        ("recode-fun-140001b10-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        ("recode-bitfield-fixture-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     recode::runtime::project::ProjectConfig config;
-    config.id = recode::core::ProjectId{"fun-140001b10-integration"};
+    config.id = recode::core::ProjectId{"bitfield-fixture-integration"};
     config.directory = project_directory;
     config.primary_artifact = recode::core::BinaryArtifact{recode::core::ArtifactId{"integration-input"},
                                                            "test_analyzers_integration.exe",
@@ -71,11 +73,16 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
     ASSERT_NE(engine_abort, functions.end());
     ASSERT_TRUE(engine_abort->no_return) << "The promoted engine_abort prototype must suppress return flow";
 
-    for (const auto entry : std::array<std::uint64_t, 3>{0x1400013A0, 0x1400014B0, 0x140001B10}) {
+    const std::array<std::pair<std::string_view, std::uint64_t>, 3> fixture_functions = {
+        {{"abort_path_three", 0x1400013A0},
+         {"engine_tick", 0x1400014B0},
+         {"update_packet_control_flags", 0x140001740}}};
+    for (const auto& [function_name, entry] : fixture_functions) {
         const auto function = std::ranges::find_if(
             functions, [entry](const auto& candidate) { return candidate.key.entry.offset == entry; });
         if (function == functions.end()) {
-            ADD_FAILURE() << "The real PE projection is missing function 0x" << std::hex << entry;
+            ADD_FAILURE() << "The real PE projection is missing function " << function_name << " at 0x" << std::hex
+                          << entry;
             continue;
         }
 
@@ -102,8 +109,7 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
         }
         const auto result = facade->decompile(function->key).get();
         if (!result) {
-            ADD_FAILURE() << "Decompilation request failed for 0x" << std::hex << entry << ": "
-                          << result.error().message;
+            ADD_FAILURE() << "Decompilation request failed for " << function_name << ": " << result.error().message;
             continue;
         }
 
@@ -114,16 +120,16 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
             diagnostics += diagnostic.message;
         }
         EXPECT_EQ(result->status, recode::core::DecompilationStatus::complete)
-            << "Function 0x" << std::hex << entry << ": " << diagnostics << "\nBody ranges: " << body_ranges
+            << "Function " << function_name << ": " << diagnostics << "\nBody ranges: " << body_ranges
             << "; projected instruction starts: " << std::dec << function->instruction_starts.size()
             << "\nGenerated source:\n"
             << result->c_source;
-        EXPECT_FALSE(result->c_source.empty()) << "Function 0x" << std::hex << entry;
+        EXPECT_FALSE(result->c_source.empty()) << "Function " << function_name;
         EXPECT_NE(result->c_source.find(';'), std::string::npos)
-            << "Function 0x" << std::hex << entry << " has no C statements:\n"
+            << "Function " << function_name << " has no C statements:\n"
             << result->c_source;
-        EXPECT_FALSE(result->raw_instructions.empty()) << "Function 0x" << std::hex << entry;
-        if (entry == 0x140001B10)
+        EXPECT_FALSE(result->raw_instructions.empty()) << "Function " << function_name;
+        if (function_name == "update_packet_control_flags")
             EXPECT_NE(result->c_source.find("return"), std::string::npos) << result->c_source;
     }
 

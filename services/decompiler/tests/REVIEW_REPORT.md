@@ -796,3 +796,58 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 ### Final Follow-Up Decision
 
 - [x] No new critical, high, or medium findings are proposed for remediation.
+## Self-Review Addendum: Interior-Byte Bitfield Store Regression (2026-09-29 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: new `DecompilerDatatests.ProviderBitfieldStoreAtNonzeroByteOffsetUsesPointerMember` in the uncommitted diff against base `5d83081`.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-29 UTC.
+- [x] Assumptions: the byte store at `flags + 1` represents the `payload_class` range at bit offset 8 in the same structure allocation unit.
+- [x] Source inspected: [decompiler_datatests.cppm](decompiler_datatests.cppm) and PrintC call sites selecting member operators.
+- [x] Test setup and assertions inspected: embedded x86-64 bytes, explicit bitfield layout, pointer-typed parameter.
+- [x] Validation status: focused original and provider bitfield tests passed after formatting.
+- [x] Areas not inspected: generated output under non-Windows compiler ABIs was not exercised.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Finding Remediation Status
+
+- [x] No finding IDs are open in this diff.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] The test fails if output regresses to `flags.payload_class =` and requires `flags->payload_class =`.
+- [x] Named extraction and original XML bitfield tests run in the same focused command.
+- [x] Test comments explain the machine-code store, bitfield layout, and expected pointer syntax.
+
+### Validation Results
+
+- [x] `build.bat decompiler --gtest_filter=DecompilerDatatests.OriginalBitfieldsCoverAllXmlFunctions:DecompilerDatatests.ProviderBitfieldExtraction:DecompilerDatatests.ProviderBitfieldAtNonzeroOffset:DecompilerDatatests.ProviderBitfieldStoreAtNonzeroByteOffsetUsesPointerMember`: passed; 6/6 selected CTest executables, 1.38 seconds CTest time.
+- [x] `format.bat decompiler`: passed for 128 files.
+- [x] `tidy.bat decompiler --check`: exited 0; clang-tidy skipped all 128 module consumers because of MSVC `.ifc` imports.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved question blocks this test.
+- [x] Pointer-to-array and nested embedded-structure bitfield writes have no new dedicated case in this addendum.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.

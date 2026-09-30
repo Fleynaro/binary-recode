@@ -20,10 +20,10 @@ export namespace recode::core::events {
                       "symbol",
                       "symbol-" + symbol.id.value(),
                       encode_fields({{"id", symbol.id.value()},
-                                      {"address", symbol.address ? std::to_string(symbol.address->offset) : ""},
-                                      {"name", symbol.name},
-                                      {"namespace", symbol.namespace_name},
-                                      {"priority", std::to_string(symbol.source_priority)}})};
+                                     {"address", symbol.address ? std::to_string(symbol.address->offset) : ""},
+                                     {"name", symbol.name},
+                                     {"namespace", symbol.namespace_name},
+                                     {"priority", std::to_string(symbol.source_priority)}})};
 }
 
 } // namespace recode::core::events

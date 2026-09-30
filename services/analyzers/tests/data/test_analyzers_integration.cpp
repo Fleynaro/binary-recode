@@ -29,6 +29,7 @@
 // Windows linker pipeline described by build.bat.
 
 #include "resource.h"
+#include "test_analyzers_integration_bitfield.h"
 
 #pragma section(".rdata$media", read)
 #pragma section(".rdata$engine", read)
@@ -490,9 +491,17 @@ extern "C" __declspec(dllexport) __declspec(noinline) unsigned int engine_tick(i
     return result;
 }
 
-/// Holds an exported but unreachable routine as an intentional dead-code control.
-extern "C" __declspec(dllexport) __declspec(noinline) int engine_unused_dead_code(int value) {
-    return value * 0x7f + 0x123;
+/// Updates packed packet flags in an exported but unreachable function retained by the dead-code control fixture.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+update_packet_control_flags(PacketControlFlags* flags, unsigned int mode, unsigned int retry_count) {
+    if (flags == nullptr)
+        return 0U;
+    const unsigned int previous = flags->enabled + flags->mode + flags->retry_count + flags->payload_class;
+    flags->enabled = 1U;
+    flags->mode = mode & 0x7U;
+    flags->retry_count = retry_count & 0x0fU;
+    flags->payload_class = (mode + retry_count) & 0xffU;
+    return previous + flags->enabled + flags->mode + flags->retry_count + flags->payload_class;
 }
 
 // Separate code segment ordering creates genuine linker filler and alignment

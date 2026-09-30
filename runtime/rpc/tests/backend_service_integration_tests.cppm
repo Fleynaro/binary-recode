@@ -39,7 +39,7 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
         ADD_FAILURE() << "Expected RPC error " << code;
     } catch (const RpcError& error) {
         EXPECT_EQ(error.code(), code);
-        EXPECT_NE(std::string(error.what()).find(message_fragment), std::string::npos);
+        EXPECT_NE(std::string(error.what()).find(message_fragment), std::string::npos) << error.what();
     } catch (const std::exception& error) {
         ADD_FAILURE() << "Expected RpcError " << code << ", received std::exception: " << error.what();
     } catch (...) {
@@ -975,7 +975,7 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
         if (operation.at("category").string() == "merge")
             EXPECT_TRUE(simplified_operation_ids.contains(operation.at("id").string()));
 
-    const auto edge_label_function_id = function_id_at_entry("0x140001A00");
+    const auto edge_label_function_id = function_id_at_entry("0x140001A80");
     const auto edge_label_graph =
         service().handle("highPcode/get", object({{"functionId", edge_label_function_id}, {"mode", "simplified"}}));
     ASSERT_NE(edge_label_graph.find("edgeOnlyValueIds"), nullptr);
@@ -1236,7 +1236,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     }
     EXPECT_TRUE(resolved_type_symbol);
 
-    const auto function_id = function_id_at_entry("0x140001A00");
+    const auto function_id = function_id_at_entry("0x140001A80");
     const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
         return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
     });
@@ -1342,7 +1342,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
     const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001A00";
+        return candidate.at("entry").string() == "0x140001A80";
     });
     ASSERT_NE(function, snapshot.at("functions").array().end());
     const auto function_id = function->at("id").string();
@@ -1411,13 +1411,13 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
 }
 
 /// Verifies `param_1` can be renamed to `lol` and then `obj` through RPC using the same stable parameter ID.
-/// The test uses the analyzed `FUN_140001A00` fixture, checks decompiler text, metadata, source maps, and the narrow
+/// The test uses the analyzed `FUN_140001A80` fixture, checks decompiler text, metadata, source maps, and the narrow
 /// changed-file set after each mutation, then restores the original prototype to isolate the shared RPC fixture.
 TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCanonicalName) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
     const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001A00";
+        return candidate.at("entry").string() == "0x140001A80";
     });
     ASSERT_NE(function, snapshot.at("functions").array().end());
     const auto function_id = function->at("id").string();
@@ -1685,7 +1685,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     }
 }
 
-/// Verifies that cursor resolution distinguishes a field token from the same text inside its type name.
+/// Verifies generated type and bit-field width tokens resolve to exact editable identities.
 TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifierBoundaries) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto tree = service().handle("source/tree", object({}));
@@ -1737,6 +1737,40 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     ASSERT_FALSE(field_symbol.is_null());
     EXPECT_EQ(field_symbol.at("entityId").string(), "type.player.field.id");
     EXPECT_EQ(field_symbol.at("editTarget").string(), "name");
+
+    const auto bitfield_width_marker = source_text.find("uint4 mode : 3;");
+    ASSERT_NE(bitfield_width_marker, std::string::npos) << source_text;
+    const auto bitfield_line_number = static_cast<std::int64_t>(std::count(
+        source_text.begin(), source_text.begin() + static_cast<std::ptrdiff_t>(bitfield_width_marker), '\n'));
+    const auto bitfield_line_start = source_text.rfind('\n', bitfield_width_marker);
+    const auto bitfield_line_end = source_text.find('\n', bitfield_width_marker);
+    ASSERT_NE(bitfield_line_end, std::string::npos);
+    const auto bitfield_line = source_text.substr(
+        bitfield_line_start == std::string::npos ? 0U : bitfield_line_start + 1U,
+        bitfield_line_end - (bitfield_line_start == std::string::npos ? 0U : bitfield_line_start + 1U));
+    const auto bitfield_width_position = bitfield_line.find("3", bitfield_line.find(':'));
+    ASSERT_NE(bitfield_width_position, std::string::npos);
+    const auto type_source_map = service().handle("source/map", object({{"documentPath", path}}));
+    const auto mapped_width = std::ranges::find_if(type_source_map.at("entries").array(), [](const auto& entry) {
+        const auto* edit_target = entry.find("editTarget");
+        return edit_target != nullptr && edit_target->string() == "bit-size" &&
+               entry.at("entityId").string() == "type.packet_control_flags.field.mode";
+    });
+    ASSERT_NE(mapped_width, type_source_map.at("entries").array().end());
+    EXPECT_EQ(mapped_width->at("entityId").string(), "type.packet_control_flags.field.mode");
+    EXPECT_EQ(mapped_width->at("bitSize").integer(), 3);
+    EXPECT_EQ(mapped_width->at("range").at("startLine").integer(), bitfield_line_number);
+    EXPECT_EQ(mapped_width->at("range").at("startCharacter").integer(),
+              static_cast<std::int64_t>(bitfield_width_position));
+    const auto bitfield_symbol = service().handle(
+        "source/resolveSymbol", object({{"documentPath", path},
+                                        {"line", bitfield_line_number},
+                                        {"character", static_cast<std::int64_t>(bitfield_width_position)}}));
+    ASSERT_FALSE(bitfield_symbol.is_null());
+    EXPECT_EQ(bitfield_symbol.at("entityType").string(), "field");
+    EXPECT_EQ(bitfield_symbol.at("entityId").string(), "type.packet_control_flags.field.mode");
+    EXPECT_EQ(bitfield_symbol.at("editTarget").string(), "bit-size");
+    EXPECT_EQ(bitfield_symbol.at("bitSize").integer(), 3);
 
     const auto typedef_marker = source_text.find("using PlayerId =");
     ASSERT_NE(typedef_marker, std::string::npos);
@@ -1872,6 +1906,137 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
               orphan.at("entityId").string());
     expect_rpc_error([&] { return service().handle("type/get", object({{"typeId", "type.rpc.orphan"}})); }, -32602,
                      "Unknown data type");
+}
+
+/// Verifies RPC bit-field creation, width/layout edits, persistence, generated C++ syntax, and invalid-layout
+/// diagnostics.
+TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    /// Builds one stable, explicit field record for the RPC create/update requests below.
+    const auto bitfield = [](std::string id, std::string name, std::int64_t bit_offset, std::int64_t bit_size,
+                             std::string comment) {
+        return object({{"id", std::move(id)},
+                       {"name", std::move(name)},
+                       {"typeId", "type.uint32"},
+                       {"offset", std::int64_t{0}},
+                       {"length", std::int64_t{4}},
+                       {"bitOffset", bit_offset},
+                       {"bitSize", bit_size},
+                       {"comment", std::move(comment)}});
+    };
+    const auto initial_fields = JsonValue::Array{
+        bitfield("field.rpc.flags.ready", "ready", 0, 1, "Ready flag"),
+        bitfield("field.rpc.flags.mode", "mode", 1, 3, "Mode bits"),
+    };
+    const auto created =
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.flags"},
+                                                                 {"name", "RpcFlags"},
+                                                                 {"kind", "struct"},
+                                                                 {"size", std::int64_t{4}},
+                                                                 {"alignment", std::int64_t{4}},
+                                                                 {"fileId", "type-file.rpc.flags"},
+                                                                 {"fields", JsonValue{initial_fields}}})},
+                                                {"relativePath", "types/rpc-flags.h"}}));
+    ASSERT_FALSE(created.at("type").is_null());
+    const auto detail = service().handle("type/get", object({{"typeId", "type.rpc.flags"}}));
+    ASSERT_EQ(detail.at("fields").array().size(), 2U);
+    EXPECT_EQ(detail.at("fields").array()[1].at("bitOffset").integer(), 1);
+    EXPECT_EQ(detail.at("fields").array()[1].at("bitSize").integer(), 3);
+
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto header_path = std::filesystem::path(source_tree.at("rootPath").string()) / "types" / "rpc-flags.h";
+    /// Reads the regenerated type header so each mutation is checked against persisted source output.
+    const auto read_header = [&header_path]() {
+        std::ifstream file(header_path, std::ios::binary);
+        if (!file)
+            throw std::runtime_error("Unable to read generated bit-field header: " + header_path.string());
+        std::ostringstream content;
+        content << file.rdbuf();
+        return content.str();
+    };
+    const auto initial_header = read_header();
+    EXPECT_NE(initial_header.find("uint32_t ready : 1;"), std::string::npos) << initial_header;
+    EXPECT_NE(initial_header.find("uint32_t mode : 3;"), std::string::npos) << initial_header;
+    EXPECT_NE(initial_header.find("bit offset 1 | Mode bits"), std::string::npos) << initial_header;
+
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setBitFieldSize",
+                                    object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{2}}}));
+        },
+        -32602, "overlap");
+
+    const auto width_edit = service().handle(
+        "source/setBitFieldSize", object({{"symbolId", "field.rpc.flags.mode"}, {"bitSize", std::int64_t{2}}}));
+    EXPECT_EQ(width_edit.at("entityId").string(), "field.rpc.flags.mode");
+    EXPECT_FALSE(width_edit.at("changedFiles").array().empty());
+    const auto width_edited_detail = service().handle("type/get", object({{"typeId", "type.rpc.flags"}}));
+    EXPECT_EQ(width_edited_detail.at("fields").array()[1].at("bitSize").integer(), 2);
+    const auto width_edited_header = read_header();
+    EXPECT_NE(width_edited_header.find("uint32_t mode : 2;"), std::string::npos) << width_edited_header;
+    EXPECT_EQ(width_edited_header.find("uint32_t mode : 3;"), std::string::npos) << width_edited_header;
+
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setBitFieldSize",
+                                    object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{0}}}));
+        },
+        -32602, "positive");
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setBitFieldSize",
+                                    object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{33}}}));
+        },
+        -32602, "exceeds its integer storage range");
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setBitFieldSize",
+                                    object({{"symbolId", "type.player.field.id"}, {"bitSize", std::int64_t{2}}}));
+        },
+        -32602, "not a bit-field");
+
+    auto edited_fields = initial_fields;
+    edited_fields[1] = bitfield("field.rpc.flags.mode", "mode", 4, 5, "Mode bits");
+    const auto updated =
+        service().handle("type/update", object({{"typeId", "type.rpc.flags"},
+                                                {"expectedRevision", width_edited_detail.at("revision").integer()},
+                                                {"type", object({{"fields", JsonValue{edited_fields}}})}}));
+    EXPECT_EQ(updated.at("type").at("fields").array()[1].at("bitOffset").integer(), 4);
+    EXPECT_EQ(updated.at("type").at("fields").array()[1].at("bitSize").integer(), 5);
+    const auto edited_header = read_header();
+    EXPECT_NE(edited_header.find("uint32_t mode : 5;"), std::string::npos) << edited_header;
+    EXPECT_NE(edited_header.find("bit offset 4 | Mode bits"), std::string::npos) << edited_header;
+
+    const auto overlapping_fields = JsonValue::Array{
+        bitfield("field.rpc.flags.bad.first", "first", 0, 3, ""),
+        bitfield("field.rpc.flags.bad.second", "second", 2, 2, ""),
+    };
+    expect_rpc_error(
+        [&] {
+            return service().handle("type/create",
+                                    object({{"type", object({{"id", "type.rpc.flags.overlap"},
+                                                             {"name", "OverlappingFlags"},
+                                                             {"kind", "struct"},
+                                                             {"size", std::int64_t{4}},
+                                                             {"alignment", std::int64_t{4}},
+                                                             {"fields", JsonValue{overlapping_fields}}})},
+                                            {"relativePath", "types/rpc-flags-overlap.h"}}));
+        },
+        -32602, "Bit-fields");
+
+    const auto out_of_storage_range = JsonValue::Array{bitfield("field.rpc.flags.bad.range", "range", 31, 2, "")};
+    expect_rpc_error(
+        [&] {
+            return service().handle("type/create",
+                                    object({{"type", object({{"id", "type.rpc.flags.bad-storage-range"},
+                                                             {"name", "OutOfStorageRangeFlags"},
+                                                             {"kind", "struct"},
+                                                             {"size", std::int64_t{4}},
+                                                             {"alignment", std::int64_t{4}},
+                                                             {"fields", JsonValue{out_of_storage_range}}})},
+                                            {"relativePath", "types/rpc-flags-out-of-storage-range.h"}}));
+        },
+        -32602, "exceeds its storage length");
 }
 
 /// Verifies type-file creation, ordering, reassignment on deletion, and strict path/member validation.
@@ -2175,9 +2340,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePa
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
     const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001A00";
+        return candidate.at("entry").string() == "0x140001A80";
     });
-    ASSERT_NE(function, snapshot.at("functions").array().end()) << "damage function 0x140001A00 is not projected";
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "damage function 0x140001A80 is not projected";
 
     const auto structure = object({
         {"id", "type.rpc.rooted"},
@@ -2231,9 +2396,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
     const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001A00";
+        return candidate.at("entry").string() == "0x140001A80";
     });
-    ASSERT_NE(function, snapshot.at("functions").array().end()) << "damage function 0x140001A00 is not projected";
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "damage function 0x140001A80 is not projected";
     const auto function_id = function->at("id").string();
     static_cast<void>(service().handle("source/setSymbolType", object({{"symbolId", function_id + ".parameter.0"},
                                                                        {"targetKind", "parameter"},
@@ -2324,7 +2489,7 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
     const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001A00";
+        return candidate.at("entry").string() == "0x140001A80";
     });
     ASSERT_NE(function, snapshot.at("functions").array().end());
     const auto function_id = function->at("id").string();
@@ -2503,9 +2668,9 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
     const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
-        return candidate.at("entry").string() == "0x140001A00";
+        return candidate.at("entry").string() == "0x140001A80";
     });
-    ASSERT_NE(function, snapshot.at("functions").array().end()) << "damage function 0x140001A00 is not projected";
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "damage function 0x140001A80 is not projected";
     const auto function_id = function->at("id").string();
     const auto source_tree = service().handle("source/tree", object({}));
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
@@ -2525,7 +2690,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
 
     /// Extracts a parameter declaration from the generated prototype, throwing when its source mapping is malformed.
     const auto parameter_declaration = [](const std::string& source, std::string_view parameter_name) {
-        const auto signature_start = source.find("FUN_140001A00(");
+        const auto signature_start = source.find("FUN_140001A80(");
         if (signature_start == std::string::npos)
             throw std::runtime_error("Generated damage source has no function signature");
         const auto open = source.find('(', signature_start);
@@ -2605,7 +2770,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     const std::string primitives_include = "#include \"types/primitives.h\"";
     EXPECT_EQ(typed_source.find(type_include), std::string::npos) << typed_source;
     EXPECT_EQ(typed_source.find(primitives_include), std::string::npos) << typed_source;
-    EXPECT_NE(typed_source.find("#include \"functions/FUN_140001A00/FUN_140001A00.h\""), std::string::npos)
+    EXPECT_NE(typed_source.find("#include \"functions/FUN_140001A80/FUN_140001A80.h\""), std::string::npos)
         << typed_source;
 
     auto header_path = source_path;
@@ -2622,6 +2787,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     ASSERT_TRUE(type_file) << "Unable to read generated custom type header: " << type_path;
     const std::string type_content((std::istreambuf_iterator<char>(type_file)), std::istreambuf_iterator<char>());
     EXPECT_NE(type_content.find(primitives_include), std::string::npos) << type_content;
+    EXPECT_NE(type_content.find("uint32_t field_0x18;"), std::string::npos) << type_content;
     type_file.close();
 
     const auto function_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
@@ -2672,13 +2838,13 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
                                                                                        {"ownerTypeId", function_id},
                                                                                        {"newTypeId", "type.uint32"}}));
     EXPECT_EQ(return_type_assigned.at("entityId").string(), function_id);
-    EXPECT_NE(read_source().find("uint32_t default FUN_140001A00("), std::string::npos) << read_source();
+    EXPECT_NE(read_source().find("uint32_t default FUN_140001A80("), std::string::npos) << read_source();
     std::ifstream changed_header_file(header_path, std::ios::binary);
     ASSERT_TRUE(changed_header_file) << "Unable to read generated damage header: " << header_path;
     const std::string changed_header((std::istreambuf_iterator<char>(changed_header_file)),
                                      std::istreambuf_iterator<char>());
     changed_header_file.close();
-    EXPECT_NE(changed_header.find("uint32_t default FUN_140001A00("), std::string::npos) << changed_header;
+    EXPECT_NE(changed_header.find("uint32_t default FUN_140001A80("), std::string::npos) << changed_header;
 
     const auto updated_function_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
     const auto field_entry = std::ranges::find_if(updated_function_map.at("entries").array(), [](const auto& entry) {
@@ -2701,6 +2867,86 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     EXPECT_NE(renamed_source.find("index"), std::string::npos) << renamed_source;
     EXPECT_EQ(renamed_source.find("field_0x18"), std::string::npos) << renamed_source;
     EXPECT_NE(renamed_source.find("uint32_t param_2"), std::string::npos) << renamed_source;
+}
+
+/// Verifies the default packet-control bitfield seed maps through RPC onto the fixture mutator and renders named
+/// accesses.
+TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndWrites) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto workspace = service().handle("workspace/load", object({}));
+    const auto function = std::ranges::find_if(workspace.at("functions").array(), [](const auto& candidate) {
+        return candidate.at("name").string() == "update_packet_control_flags";
+    });
+    ASSERT_NE(function, workspace.at("functions").array().end())
+        << "The compiled PE is missing its packet-control bitfield mutator";
+    const auto function_id = function->at("id").string();
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end())
+        << "The packet-control mutator source file is not generated";
+    const auto source_path = std::filesystem::path(source_file->at("absolutePath").string());
+    /// Reads the fixture function's regenerated C++ after its RPC prototype changes.
+    const auto read_source = [&source_path]() {
+        std::ifstream file(source_path, std::ios::binary);
+        if (!file)
+            throw std::runtime_error("Unable to read generated bitfield mutator source: " + source_path.string());
+        std::ostringstream content;
+        content << file.rdbuf();
+        return content.str();
+    };
+
+    /// Confirms that the fresh-project seed preserves the fixture's exact storage and bit ranges over the RPC DTO.
+    const auto seeded_type = service().handle("type/get", object({{"typeId", "type.packet_control_flags"}}));
+    ASSERT_EQ(seeded_type.at("name").string(), "PacketControlFlags");
+    ASSERT_EQ(seeded_type.at("fields").array().size(), 4U);
+    for (const auto [index, bit_offset, bit_size] :
+         {std::tuple<std::size_t, std::int64_t, std::int64_t>{0U, 0, 1}, {1U, 1, 3}, {2U, 4, 4}, {3U, 8, 8}}) {
+        EXPECT_EQ(seeded_type.at("fields").array()[index].at("bitOffset").integer(), bit_offset);
+        EXPECT_EQ(seeded_type.at("fields").array()[index].at("bitSize").integer(), bit_size);
+    }
+    static_cast<void>(
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.bitfield.packet-control-pointer"},
+                                                                 {"name", "PacketControlFlagsPtr"},
+                                                                 {"kind", "pointer"},
+                                                                 {"size", std::int64_t{8}},
+                                                                 {"alignment", std::int64_t{8}},
+                                                                 {"targetTypeId", "type.packet_control_flags"},
+                                                                 {"fileId", "type-file.player"}})}})));
+    const JsonValue::Array parameters{
+        object({{"id", "flags"},
+                {"name", "flags"},
+                {"typeId", "type.rpc.bitfield.packet-control-pointer"},
+                {"ordinal", std::int64_t{0}}}),
+        object({{"id", "mode"}, {"name", "mode"}, {"typeId", "type.uint4"}, {"ordinal", std::int64_t{1}}}),
+        object(
+            {{"id", "retry-count"}, {"name", "retry_count"}, {"typeId", "type.uint4"}, {"ordinal", std::int64_t{2}}}),
+    };
+    const auto assigned = service().handle("function/prototype/set",
+                                           object({{"functionId", function_id},
+                                                   {"prototype", object({{"returnTypeId", "type.uint4"},
+                                                                         {"callingConvention", "unknown"},
+                                                                         {"compilerSpecId", "windows"},
+                                                                         {"varargs", false},
+                                                                         {"noReturn", false},
+                                                                         {"inline", false},
+                                                                         {"thisCall", false},
+                                                                         {"parameters", JsonValue{parameters}}})}}));
+    EXPECT_EQ(assigned.at("entityId").string(), function_id);
+
+    const auto decompiled_source = read_source();
+    for (const auto field_name : {"flags->enabled", "flags->mode", "flags->retry_count", "flags->payload_class"})
+        EXPECT_NE(decompiled_source.find(field_name), std::string::npos) << decompiled_source;
+    EXPECT_EQ(decompiled_source.find("flags.payload_class"), std::string::npos) << decompiled_source;
+    const auto type_path = std::filesystem::path(source_tree.at("rootPath").string()) / "types" / "player.h";
+    std::ifstream type_file(type_path, std::ios::binary);
+    ASSERT_TRUE(type_file) << "Unable to read generated bitfield type header: " << type_path;
+    const std::string type_header((std::istreambuf_iterator<char>(type_file)), std::istreambuf_iterator<char>());
+    EXPECT_NE(type_header.find("uint4 enabled : 1;"), std::string::npos) << type_header;
+    EXPECT_NE(type_header.find("uint4 mode : 3;"), std::string::npos) << type_header;
+    EXPECT_NE(type_header.find("uint4 retry_count : 4;"), std::string::npos) << type_header;
+    EXPECT_NE(type_header.find("uint4 payload_class : 8;"), std::string::npos) << type_header;
 }
 
 /// Verifies bounded empty-query pages, category totals, keyset continuation, and immutable deletion errors.

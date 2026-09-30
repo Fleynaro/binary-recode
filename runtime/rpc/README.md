@@ -49,6 +49,11 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   leaders from canonical instruction flow for older snapshots without blocks.
   `instructions/get` uses the same recovered or persisted blocks to report each
   instruction's real `blockId` and `isBlockEntry` value.
+- `BackendService` seeds native primitive aliases and the default `Player`
+  types for new projects. `types/player.h` includes `PacketControlFlags`, a
+  four-byte bitfield sample with named 1-, 3-, 4-, and 8-bit fields that mirrors
+  the analyzer integration fixture. Existing projects with saved type state
+  retain their declarations and only receive missing primitive aliases.
 - [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm) provides the
   deterministic, conservative JSON-graph contraction pass for single-use
   temporary/register COPY chains. It retains stable surviving IDs and attaches
@@ -124,6 +129,13 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 - Global search covers projected functions, data-string symbols, types, fields,
   bookmarks, and breakpoints. Type and field source navigation is resolved from
   the generated source map rather than fixed line offsets.
+- Structure field mutations preserve `bitOffset` and `bitSize`; generated type
+  headers emit C++ bit-field declarations, and source maps expose each width
+  literal for `source/setBitFieldSize`. The extension can edit that width from
+  F2 or its editor context action without opening the data-type editor. The same
+  ranges are supplied to the native decompiler provider. The RPC integration
+  suite creates a bitfield type, assigns its pointer to the real fixture's packet-control mutator, and
+  verifies that its packed reads and writes appear in decompiled C++.
 - [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm)
   runs the complete adapter contract against
   `services/analyzers/tests/data/test_analyzers_integration.exe`. The suite

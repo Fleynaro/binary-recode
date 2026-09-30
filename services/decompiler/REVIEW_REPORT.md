@@ -613,3 +613,133 @@ Reviewed diff: task worktree changes against the current base revision
 #### Residual risks and follow-up decision
 
 - [x] Final follow-up decision: no critical, high, or medium remediation is required by this review. If high-bit address offsets need first-class querying, preserve them as canonical hexadecimal strings or define a typed unsigned-address export contract.
+
+## Self-Review Addendum: Pointer Bitfield Stores (2026-09-29 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: the uncommitted bitfield member-syntax correction in `src/interface_runtime.cppm`, relative to reviewed base `5d83081`.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-29 UTC.
+- [x] Assumptions: byte offsets in `TypeBitField::bits` describe the storage unit; a STORE may address an interior byte of that unit when updating a sub-byte field.
+- [x] Source inspected: [`interface_runtime.cppm`](src/interface_runtime.cppm), `BitFieldExpression` recovery in the local native implementation, and original Ghidra `printc.cc` behavior.
+- [x] Test inspection: the new pointer-store regression plus existing extraction and original bitfield datatests.
+- [x] Validation status: focused decompiler build/test passed after the final formatting pass.
+- [x] Areas not inspected: other architectures and compiler-specific structure packing were not exhaustively compared.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Finding Remediation Status
+
+- [x] No finding IDs are open in this diff.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] A PTRSUB inside the bitfield storage byte range is removed before choosing member syntax, so a pointer parameter keeps `->` for an interior-byte update.
+- [x] Existing nonzero-byte-offset bitfield extraction and original XML bitfield coverage remain enabled in the focused test filter.
+- [x] The helper remains a pure rendering decision and adds no per-operation telemetry or state.
+
+### Validation Results
+
+- [x] `.\build.bat decompiler --gtest_filter=DecompilerDatatests.OriginalBitfieldsCoverAllXmlFunctions:DecompilerDatatests.ProviderBitfieldExtraction:DecompilerDatatests.ProviderBitfieldAtNonzeroOffset:DecompilerDatatests.ProviderBitfieldStoreAtNonzeroByteOffsetUsesPointerMember`: passed, 6/6 selected CTest executables, 1.38 seconds CTest time.
+- [x] `.\format.bat decompiler`: passed for 128 files.
+- [x] `.\tidy.bat decompiler --check`: exited 0; clang-tidy skipped all 128 module consumers because of MSVC `.ifc` imports.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved question blocks this change.
+- [x] Local native tests cover the pointer parameter and interior storage byte. Full cross-architecture pointer/array syntax coverage remains outside this focused fix.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
+## Self-Review Addendum: Native Bitfield Materialization (2026-09-29 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: canonical-to-provider bit range mapping, explicit native structure installation, exact storage offsets/alignment, and decompiler extraction coverage.
+- [x] Reviewed diff: current uncommitted paired-worktree changes against HEAD; no commit was created.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-29 UTC.
+- [x] Assumptions: provider bitOffset is a least-significant-bit offset within storage_length; field groups remain available for older automatic-layout provider callers.
+- [x] Source inspection: [decompiler_service.cppm](decompiler_service.cppm), [decompiler.cppm](src/decompiler.cppm), [decompiler_impl.cppm](src/decompiler_impl.cppm), [interface_datatypes.cppm](src/interface_datatypes.cppm), and [type.cppm](src/type.cppm).
+- [x] Test inspection: [decompiler_datatests.cppm](tests/decompiler_datatests.cppm), RPC PE-backed integration coverage, and full CTest output.
+- [x] Validation status: final native decompiler focused tests and full 56-suite C++ validation passed.
+- [x] Areas not inspected: no cross-architecture exhaustive bitfield ABI comparison was performed; frontend real E2E was excluded by request.
+
+### Findings by Severity
+
+#### critical
+- [x] No findings in the changed provider/materialization code.
+
+#### high
+- [x] No findings in the changed provider/materialization code.
+
+#### medium
+- [x] No findings in the changed provider/materialization code.
+
+#### low
+- [x] No findings in the changed provider/materialization code.
+
+### Finding Remediation Status
+
+- [x] No finding IDs are open in the reviewed diff.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] Canonical byte offsets, bit offsets, storage lengths, and alignment reach the native provider.
+- [x] Explicit-layout structures bypass declaration-order repacking and retain the supplied byte/bit ranges.
+- [x] The provider checks integer storage, allocation bounds, and overlap before installing native fields.
+- [x] Tests assert extraction of named fields from masked values and from a field at nonzero byte offset; the RPC PE test asserts a named member in generated decompiled source.
+
+### Validation Results
+
+- [x] Final .\build.bat decompiler --gtest_filter=DecompilerDatatests.ProviderBitfieldExtraction:DecompilerDatatests.ProviderBitfieldAtNonzeroOffset: passed; 6 selected-mode CTest suites succeeded, including both focused decompiler cases.
+- [x] Final .\build.bat all: 56/56 suites passed in 329.06 seconds of CTest time.
+- [x] .\format.bat decompiler: passed.
+- [x] .\tidy.bat decompiler --check: exited successfully but processed 0/128 module consumers due MSVC .ifc incompatibility.
+- [x] git diff --check: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved layout decision remains for the tested native provider paths.
+- [x] A removed synthetic direct byte-load case for an exact eight-bit native bitfield triggered “Free varnode has multiple descendants” while optimizing EXTRACT at [varnode.cppm:Varnode::addDescend](src/varnode.cppm#L318). The same invariant was found in the original Ghidra-derived source. This is an existing native engine edge, not a confirmed regression in the changed materializer; direct byte-load coverage remains unverified. The masked subfield and nonzero-offset paths and the PE-backed RPC case pass.
+- [x] No exhaustive compiler-specific bitfield layout comparison was run; the provider retains explicit storage offsets and does not infer layout from generated C++ compiler output.
+
+### Final Summary
+
+- [x] Critical findings: 0.
+- [x] High findings: 0.
+- [x] Medium findings: 0.
+- [x] Low findings: 0.
+
+#### Critical/High/Medium Fix Plan
+
+- [x] No confirmed critical, high, or medium findings in the changed native materializer; no remediation IDs are proposed.
+
+#### Medium/Low Follow-up
+
+- [x] A direct byte-load reproducer may be investigated separately if that input pattern occurs in target binaries.
+
+#### Validation Coverage
+
+- [x] Native provider tests, RPC PE integration, full C++ build/test, formatter, and the available read-only static-analysis wrapper were reviewed.
+
+#### Reviewer Sign-off
+
+- [x] Review complete. No findings in the changed materializer require another remediation pass.

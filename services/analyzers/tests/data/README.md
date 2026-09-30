@@ -10,7 +10,13 @@ their sources.
 - [`test_analyzers_integration.cpp`](test_analyzers_integration.cpp) defines the
   Entity, Vehicle, Ped, Player, Asset, TextureAsset, and ScriptAsset hierarchies;
   recursive/mutually recursive functions; switches; callbacks; imports; media;
-  strings; tables; globals; stack locals; dead code; and filler boundaries.
+  strings; tables; globals; stack locals; dead code; filler boundaries; and an
+  exported packet-control function that reads and writes packed bitfields.
+- [`test_analyzers_integration_bitfield.h`](test_analyzers_integration_bitfield.h)
+  declares the four-field packet-control structure and mutator signature; the
+  body in [`test_analyzers_integration.cpp`](test_analyzers_integration.cpp)
+  replaces the prior unused-code control so the executable's function count
+  remains stable.
 - [`test_analyzers_integration.rc`](test_analyzers_integration.rc) creates real
   Windows string-table, dialog, and menu resources.
 - [`resource.h`](resource.h) defines resource identifiers used by the source.

@@ -29,6 +29,12 @@ which is applied by [`decompiler_impl.cppm`](decompiler_impl.cppm) before native
 The x86 long-double and forced integer-format coverage is implemented in
 [`../tests/decompiler_datatests.cppm`](../tests/decompiler_datatests.cppm).
 
+`TypeDescription` also supports exact provider structure bit-field ranges through
+`TypeBitFieldDescription::byte_offset`, `bit_offset`, and `storage_length`. Runtime project types set
+`explicit_bitfield_layout`; standalone decompiler providers can continue using declaration-order group packing.
+The native materializer validates integer storage, range bounds, and overlap before installing exact field ranges.
+[`../tests/decompiler_datatests.cppm`](../tests/decompiler_datatests.cppm) covers extraction using explicit offsets.
+
 Provider `TypeKind::unknown` descriptions materialize as native `TYPE_UNKNOWN` base types, preserving width-only names such as `undefined8` instead of treating them as signed integers. The editable-prototype regression is in [`../tests/metadata_provider_tests.cppm`](../tests/metadata_provider_tests.cppm).
 
 When `decompiler=TRACE` is enabled, successful p-code rule rewrites are stored as

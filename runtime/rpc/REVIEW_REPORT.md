@@ -610,6 +610,67 @@ No findings.
 
 - [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
 
+## Self-Review Addendum: Default PacketControlFlags Seed (2026-09-30 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: the current uncommitted diff against `5d83081`, covering default data-type seeding, the RPC bitfield integration regression, and module behavior documentation.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-30 UTC.
+- [x] Assumptions: `dev:extension:real:ready` creates a fresh project; the existing default `Player` types are intentionally seeded in `types/player.h`; the user assigns the fixture prototype manually after startup.
+- [x] Source inspected: [backend_service.cppm](backend_service.cppm) seed descriptors and ordered player-header binding; [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm) seeded-type RPC assertions and the fixture decompilation path; [README.md](README.md) fresh-project behavior description.
+- [x] Test inspection: verified all four field identifiers, bit offsets (0, 1, 4, 8), widths (1, 3, 4, 8), pointer-target assignment in the isolated test, and named generated member references.
+- [x] Validation status: focused RPC tests, formatting, tidy check, live `dev:extension:real:ready` launch, RPC reads, generated-header inspection, and diff check passed.
+- [x] Areas not inspected: no interactive visual inspection of the WebView was possible through the available desktop inventory; the generated source file and type DTO were inspected directly. The live function prototype was not mutated; the test's prototype assignment occurs only in its isolated test project.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No finding IDs are open.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] The type uses the fixture's four-byte storage and maps each named field to the correct bit range.
+- [x] Fresh project initialization binds the type into the existing ordered `types/player.h` file.
+- [x] The focused RPC regression fetches the seeded descriptor, assigns only its pointer type to the fixture function in the test project, and checks `flags->enabled`, `flags->mode`, `flags->retry_count`, and `flags->payload_class` in decompiled C.
+- [x] The live real-ready project was inspected with `rpc-agent`; `type/get` returned the expected bit metadata and the generated `recode/types/player.h` contained all four declarations. Only read RPC methods were sent to that live project.
+
+### Validation Results
+
+- [x] `format.bat rpc`: passed; formatted 23 files (2.55 seconds).
+- [x] `tidy.bat rpc --check`: exited 0 in 1.99 seconds; one translation unit analyzed, with 22 MSVC `.ifc` module consumers skipped by the repository wrapper.
+- [x] `build.bat rpc --gtest_filter=BackendServiceIntegrationTest.BitField*`: passed; RPC target built and its filtered GoogleTest cases passed (CTest entry 56, 38.75 seconds; total wrapper 75.4 seconds).
+- [x] `pnpm run dev:extension:real:ready`: passed and launched the isolated real Extension Development Host with the worktree backend (14.62 seconds).
+- [x] `rpc-agent discover`, `project/status`, `types/get`, and `type/get`: passed for the live worktree instance; status was open/ready and the type metadata matched the requested layout.
+- [x] Generated `recode/types/player.h` inspection: passed; confirmed the `PacketControlFlags` declaration and its 1/3/4/8-bit members.
+- [x] `git diff --check`: passed before and after the module README update.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No blocker or open contract question remains for the requested real-ready scenario.
+- [x] As with the existing demo types, the new type is included when a project has no user-defined data types; existing projects with saved types are not retroactively seeded. The real-ready launcher creates a fresh project, so this does not affect the requested workflow.
+- [x] The user-visible editor panel was not visually inspected; the RPC descriptor and generated header are the persisted source of its type list.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.
+
 ## Debugger RPC Integration Self-Review (2026-09-27 UTC)
 
 ### Review Record
@@ -1240,6 +1301,18 @@ No findings.
 - [x] Source and regression-test inspection completed for the scope stated above.
 - [x] Validation status recorded below.
 - [x] Not inspected: no live user runtime RPC instance was discoverable, so the active VS Code process could not be queried; the checked-in PE fixture exercises the same backend path.
+## Self-Review Addendum: Bitfield RPC and Projection (2026-09-29 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: parsing and serializing field bit ranges, integer-backed type validation, generated C++ header projection, and the existing type create/update RPC contract.
+- [x] Reviewed diff: current uncommitted paired-worktree changes against HEAD; no commit was created.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-29 UTC.
+- [x] Assumptions: positive bitSize declares a structure bitfield; bitOffset is measured from the allocation unit’s least-significant bit; bitOffset plus bitSize must fit both field length and the native BitRange storage.
+- [x] Source inspection: [backend_service.cppm](backend_service.cppm), [API.md](API.md), and [README.md](README.md).
+- [x] Test inspection: [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm), including create/get/edit, invalid overlap/range, regenerated header syntax/comments, and PE-backed decompilation.
+- [x] Validation status: final full C++ build/test passed 56/56 CTest suites; focused RPC bitfield integration passed.
+- [x] Areas not inspected/executed: no live VS Code host or external client session was run; the task explicitly excluded real frontend E2E.
 
 ### Findings by Severity
 
@@ -1286,3 +1359,243 @@ No findings.
 ### Final Follow-up Decision
 
 - [x] No critical, high, or medium finding from this diff requires remediation; unrelated historical findings already recorded elsewhere in this report were not reassessed.
+- [x] No findings in this diff.
+
+#### high
+- [x] No findings in this diff.
+
+#### medium
+- [x] No findings in this diff.
+
+#### low
+- [x] No findings in this diff.
+
+### Finding Remediation Status
+
+- [x] No findings require remediation; no finding IDs are open.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] RPC type detail round-trips bitOffset/bitSize; field mutation retains stable IDs and regenerates declarations with a width and documented bit offset.
+- [x] The parser accepts integer, boolean, enum, and integer-typedef backing types, follows typedef chains without cycling, and rejects ranges wider than the base type.
+- [x] The shared data-type validator rejects bit ranges beyond field allocation length and bit overlap.
+- [x] The full PE integration test creates a bitfield through RPC, assigns it to a function parameter, and observes a named field in generated decompiled source.
+- [x] No new RPC route was added; the implementation reuses the existing type mutation and request-correlation path.
+- [x] The generic JSON-RPC server span already records the RPC method and operation ID in [server.cppm](server.cppm#L147); this change adds no payload logging or per-field spans.
+
+### Validation Results
+
+- [x] Final .\build.bat rpc --gtest_filter=BackendServiceIntegrationTest.BitFieldTypesRoundTripAndRegenerateHeaders: passed; selected RPC test took 30.77 seconds.
+- [x] Final .\build.bat all: passed 56/56 CTest suites, including the RPC suite in 324.43 seconds.
+- [x] .\format.bat rpc: passed.
+- [x] .\tidy.bat rpc --check: exited successfully but parsed 1/23 files and skipped module consumers using MSVC .ifc files.
+- [x] git diff --check: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No RPC contract decision remains open. Union bitfields are deliberately rejected and reported as structure-only support.
+- [x] Runtime RPC does not independently enforce a configured bitfield storage unit’s compiler ABI layout; it preserves explicit offsets and tests the native extraction path.
+
+### Final Summary
+
+- [x] Critical findings: 0.
+- [x] High findings: 0.
+- [x] Medium findings: 0.
+- [x] Low findings: 0.
+
+#### Critical/High/Medium Fix Plan
+
+- [x] No critical, high, or medium findings remain; no remediation IDs are proposed.
+
+#### Medium/Low Follow-up
+
+- [x] No RPC follow-up is required for the implemented structure bitfield contract.
+
+#### Validation Coverage
+
+- [x] RPC model mutation, response serialization, header regeneration, invalid ranges, and real-PE decompiled member rendering were exercised.
+
+#### Reviewer Sign-off
+
+- [x] Review complete. No findings require another remediation pass.
+
+## Self-Review Addendum: Real Bitfield Fixture Decompilation (2026-09-29 UTC)
+
+### Review Metadata and Scope
+
+- [x] **Scope confirmed:** the new RPC integration case and fixture-copy dependency in this module.
+- [x] **Reviewed diff:** current task changes relative to the worktree `HEAD`; no commit was created.
+- [x] **Date and reviewer:** 2026-09-29 UTC, Codex implementation self-review.
+- [x] **Assumptions:** the test's RPC-created structure is the user-authored type contract; successful field access in decompiled source demonstrates its path through prototype assignment, header generation, and native decompilation.
+- [x] **Source inspection:** [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm#L2744), [`tests/CMakeLists.txt`](tests/CMakeLists.txt#L16), and [`API.md`](API.md) inspected.
+- [x] **Test inspection:** the test finds the real fixture export, creates a 32-bit structure with four ranges, creates and assigns its pointer type, reads the generated source/header, and checks all field names and widths.
+- [x] **Validation status:** the focused bitfield RPC integration passed and the final full CTest run passed 56/56; exact commands are in [`../../tasks/2026-09-29_20-45-57_bitfield-integration-fixture.md`](../../tasks/2026-09-29_20-45-57_bitfield-integration-fixture.md).
+- [x] **Areas not exercised:** no live VS Code frontend session was run; frontend real E2E was explicitly excluded. The RPC test invokes the backend integration service against the compiled PE.
+
+### Findings by Severity
+
+#### Critical
+
+- [x] No findings in this task diff.
+
+#### High
+
+- [x] No findings in this task diff.
+
+#### Medium
+
+- [x] No findings in this task diff.
+
+#### Low
+
+- [x] No findings in this task diff.
+
+### Finding Remediation Status
+
+- [x] No findings from this addendum require remediation.
+
+### Verified Strengths
+
+- [x] The RPC case uses the compiler-produced mutator instead of synthetic instruction bytes.
+- [x] The assigned prototype gives the function parameter a pointer to the RPC-created structure, so the generated code's `flags->field` expressions depend on the user type.
+- [x] Header assertions verify all four rendered bitfield widths, while decompiled-source assertions verify every field name is used.
+- [x] `LINK_DEPENDS` ensures edits to the checked-in fixture executable relink the test target and refresh its copied fixture.
+
+### Reviewed Areas With No Findings
+
+- [x] RPC type and prototype request construction in the new test.
+- [x] Generated header and source assertions.
+- [x] Test fixture relink dependency.
+
+### Validation Results
+
+- [x] `build.bat rpc --gtest_filter=BackendServiceIntegrationTest.BitFieldPointerTypeRendersFixtureReadsAndWrites`: passed.
+- [x] Final `build.bat all`: passed 56/56 CTest entries, including the RPC suite.
+- [x] `format.bat rpc` and `tidy.bat rpc --check`: passed; tidy analyzed one file and skipped MSVC module consumers.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No RPC-specific contract question remains open for this integration case.
+- [x] The assertions prove type propagation and readable source shape; they do not execute the native fixture mutator against sample packet values.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation from this review addendum.
+
+## Self-Review Addendum: PacketControlFlags RPC Integration (2026-09-29 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: `BitFieldPointerTypeRendersFixtureReadsAndWrites` assertions and type-file binding in the uncommitted diff against base `5d83081`.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-29 UTC.
+- [x] Assumptions: `types/player.h` is the intended generated header path for this fixture; the fixture's pointer prototype uses the created four-field bitfield.
+- [x] Source inspected: [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm), including type creation, prototype assignment, source regeneration, and header assertions.
+- [x] Test inspection: all four named bitfield member accesses and the incorrect dot form are checked.
+- [x] Validation status: focused real RPC integration test passed after rebuilding the test binary.
+- [x] Areas not inspected: the frontend's real E2E flow was not run by request; the live ready instance was no longer discoverable after build/test.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Finding Remediation Status
+
+- [x] No finding IDs are open in this diff.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] The test creates the exact `PacketControlFlags` layout at `types/player.h` and assigns it to the compiled fixture mutator through runtime service RPC.
+- [x] Generated decompiled source must contain `flags->enabled`, `flags->mode`, `flags->retry_count`, and `flags->payload_class`, and must not contain `flags.payload_class`.
+- [x] Generated header assertions confirm the 1/3/4/8-bit widths.
+
+### Validation Results
+
+- [x] `build.bat rpc --gtest_filter=BackendServiceIntegrationTest.BitFieldPointerTypeRendersFixtureReadsAndWrites`: passed; 1/1 CTest target, 39.80 seconds CTest time.
+- [x] `format.bat rpc`: passed for 23 files.
+- [x] `tidy.bat rpc --check`: exited 0; 1 translation unit analyzed and 22 MSVC module consumers skipped.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No question blocks the RPC regression test.
+- [x] The RPC-created `recode/types/player.h` was verified in the live ready session. That temporary source directory was removed when the session ended; the current `rpc-agent discover` reports no live instance. The integration test now recreates and verifies the same path for repeatable validation.
+- [x] The user can repeat type creation in the next `dev:extension:real:ready` session; no frontend E2E was executed.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
+
+## Inline Bitfield Width Editing Self-Review (2026-09-30)
+
+### Review Record
+
+- [x] Scope confirmed: exact generated-source width ranges, `source/setBitFieldSize`, RPC write/source-change classification, API documentation, and the backend integration tests.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-30 UTC.
+- [x] Reviewed diff: current uncommitted changes relative to this worktree's `HEAD` in [`backend_service.cppm`](backend_service.cppm), [`server.cppm`](server.cppm), [`API.md`](API.md), and [`tests/rpc_tests.cppm`](tests/rpc_tests.cppm) / [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm).
+- [x] Assumptions: canonical type descriptors are authoritative; width edits must preserve field identity and commit through the existing type/file event batch; source tokens use zero-based half-open ranges.
+- [x] Source inspection: method routing, width-token projection and resolution, width validation, layout validation, type-file regeneration, and generic RPC telemetry/write completion were inspected.
+- [x] Test inspection: cursor-range and symbol-resolution coverage, successful RPC mutation and regenerated-header checks, invalid widths/ordinary fields/overlaps, and method classification tests were inspected.
+- [x] Validation status: module-focused checks and the complete C++ repository build/test pass passed; one transient file-lock link failure cleared on retry.
+- [x] Areas not inspected/executed: no live real-backend VS Code host was available for interactive UI use; the frontend Extension Host test uses the mock RPC backend.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- The width range is separate from the field-name range and retains the stable field ID.
+- Width changes validate both integer storage capacity and the complete structure layout before committing, so neighboring bit ranges cannot overlap.
+- The source mutation reuses the existing type-file binding and RPC completion behavior, allowing generated headers and consumers to refresh through established paths.
+
+### Reviewed Areas with No Findings
+
+- `source/resolveSymbol` returns the current width only on the exact width digits.
+- `source/setBitFieldSize` is included in the write and source-change method registries.
+- `API.md` documents the request, source-map target, and rejection conditions.
+
+### Validation Results
+
+- [x] Focused RPC build/test with four selected cases passed after the final assertion correction.
+- [x] Full `build.bat rpc` passed; CTest reported the RPC test target passed in 304.20 seconds.
+- [x] `format.bat rpc` passed.
+- [x] `tidy.bat rpc --check` exited successfully; clang-tidy parsed 1 file and skipped 22 MSVC `.ifc` module consumers, including the changed module interface.
+- [x] `build.bat all` passed: 56/56 CTest targets in 327.23 seconds.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No confirmed critical, high, or medium defect remains in the reviewed diff.
+- [x] Clang-tidy could not parse the MSVC module consumers in this environment; native compilation and tests cover the changed C++ behavior.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

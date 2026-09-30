@@ -80,8 +80,8 @@ public:
     analyze(const FunctionSimilarityFeatures& features) const = 0;
 
     /// Compares two vectors using cosine and Ghidra’s significance calculation.
-    [[nodiscard]] virtual Result<SimilarityComparison>
-    compare(const SimilarityVector& first, const SimilarityVector& second) const = 0;
+    [[nodiscard]] virtual Result<SimilarityComparison> compare(const SimilarityVector& first,
+                                                               const SimilarityVector& second) const = 0;
 };
 
 } // namespace recode::core::contracts

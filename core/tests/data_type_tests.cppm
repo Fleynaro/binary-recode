@@ -33,12 +33,41 @@ TEST(CoreDataTypeTest, CompleteStructurePayloadPreservesStableChildren) {
     EXPECT_EQ(fields.at("id"), "type.player");
     EXPECT_EQ(fields.at("field.0.id"), "field.health");
     EXPECT_EQ(fields.at("field.0.offset"), "8");
+    EXPECT_EQ(fields.at("field.0.bit_offset"), "0");
+    EXPECT_EQ(fields.at("field.0.bit_size"), "0");
     EXPECT_EQ(fields.at("field.0.comment"), "Health points");
     EXPECT_EQ(fields.at("enum.0.value"), "-1");
     EXPECT_EQ(fields.at("enum.0.comment"), "Sentinel");
     EXPECT_EQ(fields.at("signature.parameter.0.type_id"), "type.callback");
     EXPECT_EQ(fields.at("signature.parameter.0.comment"), "Callback argument");
     EXPECT_EQ(fields.at("file_id"), "type-file.player");
+}
+
+/// Verifies that adjacent bit ranges may share storage while actual bit overlap and ordinary-field overlap remain
+/// invalid.
+TEST(CoreDataTypeTest, CompositeLayoutAllowsDisjointBitFieldsToShareStorage) {
+    DataTypeDescriptor type;
+    type.id = "type.flags";
+    type.name = "Flags";
+    type.kind = DataTypeKind::structure;
+    type.size = 8;
+    type.alignment = 4;
+    type.fields = {
+        {"field.ready", "ready", "type.uint32", 0, 4, 0, 1, 0, "Ready flag"},
+        {"field.mode", "mode", "type.uint32", 0, 4, 1, 3, 1, "Mode bits"},
+        {"field.count", "count", "type.uint32", 4, 4, 0, 0, 2, "Item count"},
+    };
+
+    EXPECT_FALSE(validate_data_type_layout(type).has_value());
+
+    type.fields[1].bit_offset = 0;
+    ASSERT_TRUE(validate_data_type_layout(type).has_value());
+    EXPECT_NE(validate_data_type_layout(type)->find("overlap"), std::string::npos);
+
+    type.fields[1].bit_size = 0;
+    type.fields[1].bit_offset = 0;
+    ASSERT_TRUE(validate_data_type_layout(type).has_value());
+    EXPECT_NE(validate_data_type_layout(type)->find("overlap"), std::string::npos);
 }
 
 /// Verifies that generated file bindings preserve multiple type order and readonly policy in events.
@@ -74,6 +103,21 @@ TEST(CoreDataTypeTest, CompositeLayoutRejectsOverlapsAndOutOfBoundsFields) {
 
     type.fields[1].offset = 4;
     EXPECT_FALSE(validate_data_type_layout(type).has_value());
+}
+
+/// Verifies union bitfields are rejected consistently with the runtime provider and structure-only editor.
+TEST(CoreDataTypeTest, UnionLayoutRejectsBitFields) {
+    DataTypeDescriptor type;
+    type.id = "type.union-flags";
+    type.name = "UnionFlags";
+    type.kind = DataTypeKind::union_type;
+    type.size = 4;
+    type.alignment = 4;
+    type.fields = {DataTypeField{"field.ready", "ready", "type.uint4", 0, 4, 0, 1, 0, "Ready flag"}};
+
+    const auto validation = validate_data_type_layout(type);
+    ASSERT_TRUE(validation.has_value());
+    EXPECT_NE(validation->find("not supported in unions"), std::string::npos);
 }
 
 } // namespace

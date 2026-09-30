@@ -1959,7 +1959,11 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
 
         std::uint64_t inferred_size = 0;
         std::uint64_t maximum_alignment = 1;
+        ghidra::uint4 exact_layout_flags = 0;
         if (is_union) {
+            if (!description.bitfields.empty()) {
+                throw std::invalid_argument("Provider unions do not support bitfields: " + effective_name);
+            }
             for (const TypeFieldDescription& field : description.fields) {
                 ghidra::Datatype* field_type =
                     resolve_provider_type(context, types, field.type_name, cache, pointer_size, declarations);
@@ -1970,6 +1974,83 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
                 inferred_size = std::max(inferred_size, static_cast<std::uint64_t>(field_type->getSize()));
                 maximum_alignment = std::max(maximum_alignment, static_cast<std::uint64_t>(field_type->getAlignment()));
             }
+        } else if (description.explicit_bitfield_layout && !description.bitfields.empty()) {
+            auto* structure = static_cast<ghidra::TypeStruct*>(composite);
+            std::uint64_t explicit_end = 0;
+            const bool is_big_endian = types->getArch()->getDefaultDataSpace()->isBigEndian();
+            // Exact provider offsets must survive installation; native auto-layout would repack them by declaration
+            // order.
+            exact_layout_flags = ghidra::Datatype::has_bitfields;
+            for (const TypeFieldDescription& field : description.fields) {
+                ghidra::Datatype* field_type =
+                    resolve_provider_type(context, types, field.type_name, cache, pointer_size, declarations);
+                if (field_type->getSize() <= 0) {
+                    throw std::invalid_argument("Provider structure field has no storage: " + effective_name);
+                }
+                explicit_end = std::max(explicit_end, static_cast<std::uint64_t>(field.offset) +
+                                                          static_cast<std::uint64_t>(field_type->getSize()));
+                maximum_alignment = std::max(maximum_alignment, static_cast<std::uint64_t>(field_type->getAlignment()));
+                fields.emplace_back(field_id++, static_cast<ghidra::int4>(field.offset), field.name, field_type);
+            }
+            for (const TypeBitFieldDescription& description_bitfield : description.bitfields) {
+                if (description_bitfield.name.empty() || description_bitfield.bit_count == 0 ||
+                    description_bitfield.storage_length == 0 ||
+                    static_cast<std::uint64_t>(description_bitfield.bit_offset) + description_bitfield.bit_count >
+                        static_cast<std::uint64_t>(description_bitfield.storage_length) * 8U ||
+                    description_bitfield.group > description.fields.size()) {
+                    throw std::invalid_argument("Provider structure contains an invalid bitfield: " + effective_name);
+                }
+                ghidra::Datatype* field_type = resolve_provider_type(context, types, description_bitfield.type_name,
+                                                                     cache, pointer_size, declarations);
+                const ghidra::type_metatype metatype = field_type->getMetatype();
+                if (metatype != ghidra::TYPE_INT && metatype != ghidra::TYPE_UINT && metatype != ghidra::TYPE_BOOL) {
+                    throw std::invalid_argument("Provider bitfield type is not an integer: " + effective_name);
+                }
+                const std::uint64_t type_bits = static_cast<std::uint64_t>(field_type->getSize()) * 8U;
+                if (description_bitfield.bit_count > type_bits) {
+                    throw std::invalid_argument("Provider bitfield exceeds its storage type: " + effective_name);
+                }
+                const auto byte_offset = static_cast<ghidra::int4>(description_bitfield.byte_offset);
+                const auto storage_length = static_cast<ghidra::int4>(description_bitfield.storage_length);
+                const auto bit_offset = static_cast<ghidra::int4>(description_bitfield.bit_offset);
+                const auto bit_count = static_cast<ghidra::int4>(description_bitfield.bit_count);
+                explicit_end = std::max(explicit_end, static_cast<std::uint64_t>(description_bitfield.byte_offset) +
+                                                          description_bitfield.storage_length);
+                maximum_alignment = std::max(maximum_alignment, static_cast<std::uint64_t>(field_type->getAlignment()));
+                bitfields.emplace_back(static_cast<ghidra::int4>(bitfields.size()), bit_count, is_big_endian,
+                                       description_bitfield.name, field_type);
+                bitfields.back().bits =
+                    ghidra::BitRange(byte_offset, storage_length, bit_offset, bit_count, is_big_endian);
+            }
+
+            for (std::size_t left = 0; left < bitfields.size(); ++left) {
+                for (std::size_t right = left + 1; right < bitfields.size(); ++right) {
+                    const auto overlap = bitfields[left].bits.overlapTest(bitfields[right].bits);
+                    if (overlap != -1 && overlap != 1) {
+                        throw std::invalid_argument("Provider bitfields overlap: " + effective_name);
+                    }
+                }
+                for (const ghidra::TypeField& field : fields) {
+                    const ghidra::BitRange field_range(field.offset, field.type->getSize(), is_big_endian);
+                    const auto overlap = bitfields[left].bits.overlapTest(field_range);
+                    if (overlap != -1 && overlap != 1) {
+                        throw std::invalid_argument("Provider bitfield overlaps an ordinary field: " + effective_name);
+                    }
+                }
+            }
+            std::ranges::stable_sort(fields, {}, &ghidra::TypeField::offset);
+            std::ranges::stable_sort(bitfields, [](const auto& left, const auto& right) {
+                const auto left_end = left.bits.byteOffset + left.bits.byteSize;
+                const auto right_end = right.bits.byteOffset + right.bits.byteSize;
+                if (left_end != right_end)
+                    return left_end < right_end;
+                if (left.bits.byteOffset != right.bits.byteOffset)
+                    return left.bits.byteOffset < right.bits.byteOffset;
+                return left.bits.leastSigBit < right.bits.leastSigBit;
+            });
+            for (std::size_t index = 0; index < bitfields.size(); ++index)
+                bitfields[index].ident = static_cast<ghidra::int4>(index);
+            inferred_size = align_up(explicit_end, maximum_alignment);
         } else {
             const bool has_bitfields = !description.bitfields.empty();
             std::uint64_t cursor = 0;
@@ -2078,7 +2159,7 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
                         field_id++, 0, "__provider_padding",
                         types->getBase(static_cast<ghidra::int4>(description.size), ghidra::TYPE_UNKNOWN));
                 }
-            } else if (description.size > inferred_size) {
+            } else if (!description.explicit_bitfield_layout && description.size > inferred_size) {
                 const ghidra::int4 padding_size = static_cast<ghidra::int4>(description.size - inferred_size);
                 fields.emplace_back(field_id++, -1, "__provider_padding",
                                     types->getBase(padding_size, ghidra::TYPE_UNKNOWN));
@@ -2087,6 +2168,17 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
         if (is_union) {
             auto* union_type = static_cast<ghidra::TypeUnion*>(composite);
             types->assignRawFields(union_type, fields);
+        } else if (description.explicit_bitfield_layout && !description.bitfields.empty()) {
+            auto* structure = static_cast<ghidra::TypeStruct*>(composite);
+            const std::uint64_t final_size = description.size == 0 ? inferred_size : description.size;
+            const std::uint64_t final_alignment =
+                description.alignment == 0 ? maximum_alignment : description.alignment;
+            if (final_size > static_cast<std::uint64_t>(std::numeric_limits<ghidra::int4>::max()) ||
+                final_alignment > static_cast<std::uint64_t>(std::numeric_limits<ghidra::int4>::max())) {
+                throw std::invalid_argument("Provider structure layout exceeds native limits: " + effective_name);
+            }
+            types->assignExplicitFields(structure, fields, bitfields, static_cast<ghidra::int4>(final_size),
+                                        static_cast<ghidra::int4>(final_alignment), exact_layout_flags);
         } else {
             auto* structure = static_cast<ghidra::TypeStruct*>(composite);
             types->assignRawFields(structure, fields, bitfields);

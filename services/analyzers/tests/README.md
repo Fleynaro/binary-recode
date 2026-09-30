@@ -18,10 +18,11 @@ analyzer registration. It does not replace any focused analyzer test.
 
 The fixture exercises hierarchy dispatch, constructors/destructors, global and
 static state, pointers/references, arrays, strings, data pointers, callbacks,
-switches, arithmetic constants, stack locals, Windows imports/resources,
-no-return paths, embedded media, linker filler, address tables, exports, and
-unused code. The native test enables all supported option flags and registers
-all 34 aggregate analyzer instances without manually selecting a subset.
+switches, arithmetic constants, stack locals, a packet-control bitfield
+structure and mutator, Windows imports/resources, no-return paths, embedded
+media, linker filler, address tables, exports, and unused code. The native test
+enables all supported option flags and registers all 34 aggregate analyzer
+instances without manually selecting a subset.
 
 The test asserts scheduler coverage, function and body validity, signatures and
 stack state, code/data/reference interactions, string/media/resource artifacts,

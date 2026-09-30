@@ -11,3 +11,5 @@ splits its conditional `JZ` into target and fallthrough blocks, reports both
 edges, and maps each returned instruction to its owning block.
 
 The tests are built by the `rpc` mode of [`../../../build.bat`](../../../build.bat).
+The checked-in analyzer PE is a link dependency of the RPC test executable, so
+rebuilding the PE reruns the post-build copy and keeps the runtime fixture fresh.

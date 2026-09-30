@@ -143,6 +143,8 @@ public:
             return source_mutation(params, "type");
         if (method == "source/setEnumValue")
             return source_mutation(params, "value");
+        if (method == "source/setBitFieldSize")
+            return source_mutation(params, "bit-size");
         if (method == "source/setComment")
             return source_mutation(params, "comment");
         if (method == "source/refreshEntity")
@@ -1025,8 +1027,8 @@ private:
             run_native_analysis();
     }
 
-    /// Seeds demo types for empty projects and migrates missing native primitive aliases in existing projects.
-    /// All types and file bindings are persisted as ordinary projection events.
+    /// Seeds demo types for empty projects, including the packet-control bitfield example, and migrates missing native
+    /// primitive aliases in existing projects. All types and file bindings are persisted as ordinary projection events.
     void ensure_builtin_type_projection() {
         if (!facade_)
             return;
@@ -1095,6 +1097,17 @@ private:
             false,       false,
             false,       ""};
         types.push_back(std::move(callback));
+        /// Mirrors the compiled integration fixture so a fresh real-ready project can exercise bitfield assignment.
+        auto packet_control_flags = make_type("type.packet_control_flags", "PacketControlFlags",
+                                              core::DataTypeKind::structure, 4, "type-file.player");
+        packet_control_flags.fields = {
+            {"type.packet_control_flags.field.enabled", "enabled", "type.uint4", 0, 4, 0, 1, 0, "Control enabled"},
+            {"type.packet_control_flags.field.mode", "mode", "type.uint4", 0, 4, 1, 3, 1, "Packet mode"},
+            {"type.packet_control_flags.field.retry_count", "retry_count", "type.uint4", 0, 4, 4, 4, 2, "Retry count"},
+            {"type.packet_control_flags.field.payload_class", "payload_class", "type.uint4", 0, 4, 8, 8, 3,
+             "Payload class"},
+        };
+        types.push_back(std::move(packet_control_flags));
         for (const auto& type : types) {
             if (!seed_default_types && type.file_id != "type-file.primitives")
                 continue;
@@ -1135,11 +1148,11 @@ private:
             true});
         if (!primitives)
             throw RpcError{-32001, "Unable to seed primitive type file: " + primitives.error().message};
-        const auto player_file = facade_->upsert_data_type_file(
-            core::DataTypeFileBinding{"type-file.player",
-                                      "types/player.h",
-                                      {"type.player_kind", "type.player", "type.player_id", "type.player_callback"},
-                                      true});
+        const auto player_file = facade_->upsert_data_type_file(core::DataTypeFileBinding{
+            "type-file.player",
+            "types/player.h",
+            {"type.player_kind", "type.player", "type.player_id", "type.player_callback", "type.packet_control_flags"},
+            true});
         if (!player_file)
             throw RpcError{-32001, "Unable to seed player type file: " + player_file.error().message};
     }
@@ -2915,9 +2928,14 @@ private:
                         const auto referenced = facade_->query()->data_type(field.type_id);
                         const auto field_type =
                             referenced ? source_type_spelling_for_id(field.type_id) : std::string{"void"};
-                        result += "    " + field_type + " " + field.name + ";";
-                        result += " // offset " + std::to_string(field.offset) + " | " +
-                                  (field.comment.empty() ? "No comment" : comment(field.comment));
+                        result += "    " + field_type + " " + field.name;
+                        if (field.bit_size != 0)
+                            result += " : " + std::to_string(field.bit_size);
+                        result += ";";
+                        result +=
+                            " // offset " + std::to_string(field.offset) + " | " +
+                            (field.bit_size == 0 ? "" : "bit offset " + std::to_string(field.bit_offset) + " | ") +
+                            (field.comment.empty() ? "No comment" : comment(field.comment));
                         result += "\n";
                     }
                     result += "};\n";
@@ -4380,6 +4398,36 @@ private:
                         const auto field_line = static_cast<std::size_t>(field_range->at("startLine").integer());
                         const auto field_position =
                             static_cast<std::size_t>(field_range->at("startCharacter").integer());
+                        // Publish a separate exact range for the editable digits, preserving the field's stable
+                        // identity.
+                        if (field.bit_size != 0 && field_line < lines.size()) {
+                            const auto colon = lines[field_line].find(':', field_position + field.name.size());
+                            if (colon != std::string::npos) {
+                                const auto width_start = lines[field_line].find_first_not_of(" \t", colon + 1U);
+                                if (width_start != std::string::npos) {
+                                    const auto width_end =
+                                        lines[field_line].find_first_not_of("0123456789", width_start);
+                                    const auto width_text = lines[field_line].substr(
+                                        width_start,
+                                        width_end == std::string::npos ? std::string::npos : width_end - width_start);
+                                    if (width_text == std::to_string(field.bit_size))
+                                        entries.push_back(
+                                            object({{"range", source_range(static_cast<std::uint32_t>(field_line),
+                                                                           static_cast<std::uint32_t>(width_start),
+                                                                           static_cast<std::uint32_t>(field_line),
+                                                                           static_cast<std::uint32_t>(
+                                                                               width_start + width_text.size()))},
+                                                    {"entityType", "field"},
+                                                    {"entityId", field.id},
+                                                    {"name", field.name},
+                                                    {"typeId", field.type_id},
+                                                    {"parentTypeId", type->id},
+                                                    {"fieldId", field.id},
+                                                    {"editTarget", "bit-size"},
+                                                    {"bitSize", static_cast<std::int64_t>(field.bit_size)}}));
+                                }
+                            }
+                        }
                         // The related field ID preserves Change Type on this token while references use the type ID.
                         static_cast<void>(
                             append_type_reference(field.type_id, field_line, 0U, field_position, field.id));
@@ -4554,11 +4602,12 @@ private:
                     const auto section_end = next_marker == lines.end()
                                                  ? static_cast<std::int64_t>(lines.size())
                                                  : static_cast<std::int64_t>(std::distance(lines.begin(), next_marker));
-                    const auto make_symbol =
-                        [&](std::string_view entity_type, std::string_view entity_id, std::string_view symbol_name,
-                            std::string_view edit_target, std::int64_t start_line, std::size_t start_character,
-                            std::size_t end_character, std::string_view type_id = {}, std::string_view value = {},
-                            std::string_view comment_text = {}) -> JsonValue {
+                    const auto make_symbol = [&](std::string_view entity_type, std::string_view entity_id,
+                                                 std::string_view symbol_name, std::string_view edit_target,
+                                                 std::int64_t start_line, std::size_t start_character,
+                                                 std::size_t end_character, std::string_view type_id = {},
+                                                 std::string_view value = {}, std::string_view comment_text = {},
+                                                 std::optional<std::uint32_t> bit_size = std::nullopt) -> JsonValue {
                         if (line != start_line || character < static_cast<std::int64_t>(start_character) ||
                             character >= static_cast<std::int64_t>(end_character))
                             return JsonValue{};
@@ -4580,6 +4629,8 @@ private:
                             result.emplace("typeId", std::string{type_id});
                         if (!value.empty())
                             result.emplace("value", std::string{value});
+                        if (bit_size.has_value())
+                            result.emplace("bitSize", static_cast<std::int64_t>(*bit_size));
                         if (!comment_text.empty())
                             result.emplace("comment", std::string{comment_text});
                         if (entity_type == "field" || entity_type == "type-parameter")
@@ -4639,6 +4690,30 @@ private:
                                                               field.type_id, {}, field.comment);
                                     !result.is_null())
                                     return result;
+                            // Resolve only the displayed decimal width; names, punctuation, and comments keep their own
+                            // actions.
+                            if (field.bit_size != 0) {
+                                const auto colon = lines[candidate_line].find(':', *name_position + field.name.size());
+                                if (colon != std::string::npos) {
+                                    const auto literal_start =
+                                        lines[candidate_line].find_first_not_of(" \t", colon + 1);
+                                    if (literal_start != std::string::npos) {
+                                        const auto literal_end =
+                                            lines[candidate_line].find_first_not_of("0123456789", literal_start);
+                                        const auto literal = lines[candidate_line].substr(
+                                            literal_start, literal_end == std::string::npos
+                                                               ? std::string::npos
+                                                               : literal_end - literal_start);
+                                        if (literal == std::to_string(field.bit_size))
+                                            if (auto result = make_symbol("field", field.id, field.name, "bit-size",
+                                                                          candidate_line, literal_start,
+                                                                          literal_start + literal.size(), field.type_id,
+                                                                          {}, field.comment, field.bit_size);
+                                                !result.is_null())
+                                                return result;
+                                    }
+                                }
+                            }
                             break;
                         }
                     }
@@ -5185,6 +5260,44 @@ private:
                 }
             }
             throw RpcError{-32602, "Unknown type field: " + id};
+        }
+        if (operation == "bit-size") {
+            const auto* requested_width = params.find("bitSize");
+            if (requested_width == nullptr || !std::holds_alternative<std::int64_t>(requested_width->storage()))
+                throw RpcError{-32602, "Bit-field size must be a positive integer"};
+            const auto width = requested_width->integer();
+            if (width <= 0 || width > std::numeric_limits<std::uint32_t>::max())
+                throw RpcError{-32602, "Bit-field size must be a positive unsigned 32-bit integer"};
+            if (!facade_)
+                throw RpcError{-32001, "No project is open"};
+            for (auto type : facade_->query()->data_types()) {
+                const auto field =
+                    std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
+                if (field == type.fields.end())
+                    continue;
+                if (field->bit_size == 0)
+                    throw RpcError{-32602, "The selected field is not a bit-field: " + id};
+                std::set<std::string> active_type_ids;
+                const auto storage_width = integer_bitfield_type_width(field->type_id, active_type_ids);
+                if (!storage_width)
+                    throw RpcError{-32602,
+                                   "Bit-field type must be an integer, boolean, enumeration, or integer typedef"};
+                const auto storage_length_bits = static_cast<std::uint64_t>(field->length) * 8U;
+                if (static_cast<std::uint64_t>(width) > *storage_width ||
+                    static_cast<std::uint64_t>(field->bit_offset) + static_cast<std::uint64_t>(width) >
+                        storage_length_bits)
+                    throw RpcError{-32602, "Bit-field size exceeds its integer storage range"};
+                field->bit_size = static_cast<std::uint32_t>(width);
+                // Validate neighboring storage and bit ranges before committing the edited layout.
+                if (const auto validation = core::validate_data_type_layout(type); validation)
+                    throw RpcError{-32602, *validation};
+                const auto owner_id = type.id;
+                const auto revision = upsert_type_with_binding(std::move(type));
+                if (!revision)
+                    throw RpcError{-32602, revision.error().message};
+                return type_mutation_result(id, revision->value, owner_id);
+            }
+            throw RpcError{-32602, "Unknown bit-field field: " + id};
         }
         if (operation == "value") {
             const auto text = required_string(params, "value");
@@ -5897,6 +6010,32 @@ private:
         return normalized;
     }
 
+    /// Returns the bit width of an integer-backed type, following typedef chains without looping on cycles.
+    [[nodiscard]] std::optional<std::uint64_t>
+    integer_bitfield_type_width(std::string_view type_id, std::set<std::string>& active_type_ids) const {
+        if (!facade_ || !active_type_ids.emplace(type_id).second)
+            return std::nullopt;
+        const auto type = facade_->query()->data_type(type_id);
+        if (!type) {
+            active_type_ids.erase(std::string{type_id});
+            return std::nullopt;
+        }
+        if (type->kind == core::DataTypeKind::typedef_type) {
+            const auto target_width = integer_bitfield_type_width(type->element_type, active_type_ids);
+            active_type_ids.erase(type->id);
+            if (!target_width || type->size == 0)
+                return std::nullopt;
+            return std::min(*target_width, static_cast<std::uint64_t>(type->size) * 8U);
+        }
+        const bool integer_type =
+            type->kind == core::DataTypeKind::boolean || type->kind == core::DataTypeKind::signed_integer ||
+            type->kind == core::DataTypeKind::unsigned_integer || type->kind == core::DataTypeKind::enumeration;
+        active_type_ids.erase(type->id);
+        if (!integer_type || type->size == 0)
+            return std::nullopt;
+        return static_cast<std::uint64_t>(type->size) * 8U;
+    }
+
     /// Parses a complete wire descriptor into the canonical immutable type value.
     [[nodiscard]] core::DataTypeDescriptor
     parse_type_descriptor(const JsonValue& params, std::optional<core::DataTypeDescriptor> base = std::nullopt) const {
@@ -5976,12 +6115,28 @@ private:
                         throw RpcError{-32602, "Field layout value must be numeric: " + std::string(key)};
                     return member->integer();
                 };
+                const auto bit_offset = number("bitOffset", 0);
+                const auto bit_size = number("bitSize", 0);
+                constexpr auto maximum_field_value = std::numeric_limits<std::uint32_t>::max();
+                if (bit_offset < 0 || bit_size < 0 || static_cast<std::uint64_t>(bit_offset) > maximum_field_value ||
+                    static_cast<std::uint64_t>(bit_size) > maximum_field_value)
+                    throw RpcError{-32602, "Bit-field offsets and sizes must be within the unsigned 32-bit range"};
+                if (bit_size != 0) {
+                    if (type.kind == core::DataTypeKind::union_type)
+                        throw RpcError{-32602, "Bit-fields are supported only in structures"};
+                    std::set<std::string> active_type_ids;
+                    const auto storage_bits = integer_bitfield_type_width(field_type, active_type_ids);
+                    if (!storage_bits)
+                        throw RpcError{-32602,
+                                       "Bit-field type must be an integer, boolean, enumeration, or integer typedef"};
+                    if (static_cast<std::uint64_t>(bit_size) > *storage_bits)
+                        throw RpcError{-32602, "Bit-field size exceeds the selected integer type"};
+                }
                 const auto field_id = descriptor_string(value, "id", type.id + ".field." + std::to_string(index));
                 type.fields.push_back(
                     core::DataTypeField{field_id, field_name, field_type, static_cast<std::uint32_t>(offset->integer()),
                                         static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("length", 0))),
-                                        static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("bitOffset", 0))),
-                                        static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("bitSize", 0))),
+                                        static_cast<std::uint32_t>(bit_offset), static_cast<std::uint32_t>(bit_size),
                                         static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("ordinal", index))),
                                         descriptor_string(value, "comment")});
             }

@@ -201,6 +201,12 @@ struct TypeBitFieldDescription {
     std::string type_name;
     std::uint32_t bit_count = 0;
     std::uint32_t group = 0;
+    /// Byte offset of the bit-field's storage within its containing structure.
+    std::uint32_t byte_offset = 0;
+    /// Least-significant-bit offset within the storage described by `byte_offset` and `storage_length`.
+    std::uint32_t bit_offset = 0;
+    /// Number of bytes in the bit-field's storage unit for an explicitly laid-out provider structure.
+    std::uint32_t storage_length = 0;
 };
 
 /// Describes an externally supplied type declaration.
@@ -224,6 +230,10 @@ struct TypeDescription {
     std::string relative_parent_type;
     /// Byte offset of the pointed-to value within `relative_parent_type`.
     std::int32_t relative_offset = 0;
+    /// Explicit byte alignment supplied with a canonical project type; zero lets the native layout infer it.
+    std::uint32_t alignment = 0;
+    /// Uses exact field and bit ranges instead of native declaration-order packing.
+    bool explicit_bitfield_layout = false;
 };
 
 /// Supplies primitive, typedef, array, and structure declarations.

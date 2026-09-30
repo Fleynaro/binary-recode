@@ -26204,20 +26204,25 @@ bool PrintC::checkArrayDeref(const Varnode* vn) const {
 }
 
 /// Bitfield accesses through a LOAD or STORE may have a PTRSUB accessing the
-/// bitfield storage range.  But with any additional PTRSUB or PTRADD, we can use
-/// member syntax.
+/// byte range that stores the field.  Ignore that storage adjustment before
+/// deciding whether the containing object is an array element or a pointer.
 /// \param vn is the root of the pointer expression (the input into LOAD or STORE)
 /// \param field is the bitfield being displayed
 /// \return \b true if member syntax ('.') should be used or \b false for pointer syntax ('->')
 bool PrintC::checkBitFieldMember(const Varnode* vn, const TypeBitField* field) const {
-    if (field->bits.byteOffset != 0) { // Bitfield not at offset 0, a PTRSUB should be present
-        const PcodeOp* op;
-        if (!vn->isWritten())
-            return false;
-        op = vn->getDef();
-        if (op->code() != CPUI_PTRSUB)
-            return false;
-        vn = op->getIn(0); // Skip this PTRSUB
+    if (vn->isWritten() && vn->getDef()->code() == CPUI_PTRSUB) {
+        const PcodeOp* op = vn->getDef();
+        const int4 storageOffset = static_cast<int4>(op->getIn(1)->getOffset());
+        const int4 storageEnd = field->bits.byteOffset + field->bits.byteSize;
+        const bool pointsIntoBitfieldStorage = storageOffset >= field->bits.byteOffset && storageOffset < storageEnd;
+        if (field->bits.byteOffset != 0 || pointsIntoBitfieldStorage) {
+            vn = op->getIn(0); // Skip the PTRSUB locating the bytes used to access this bitfield.
+            if (vn->isWritten() && vn->getDef()->code() == CPUI_PTRSUB &&
+                vn->getHighTypeReadFacing(op)->getMetatype() == TYPE_PTR)
+                return false; // A pointer-typed base is not an array element object; keep the required '->'.
+        }
+    } else if (field->bits.byteOffset != 0) {
+        return false; // A bitfield at a nonzero byte offset requires a PTRSUB storage expression.
     }
     return checkArrayDeref(vn);
 }

@@ -37,7 +37,7 @@ struct DataTypeField {
     std::uint32_t offset{};
     /// Allocated byte length, including an explicit flexible/zero-length value.
     std::uint32_t length{};
-    /// Bit offset within the allocated storage unit.
+    /// Least-significant-bit offset within the allocated storage unit.
     std::uint32_t bit_offset{};
     /// Number of bits occupied by a bit-field; zero means a normal field.
     std::uint32_t bit_size{};
@@ -138,10 +138,15 @@ struct DataTypeDescriptor {
 [[nodiscard]] inline std::optional<std::string> validate_data_type_layout(const DataTypeDescriptor& type) {
     if (type.kind != DataTypeKind::structure && type.kind != DataTypeKind::union_type)
         return std::nullopt;
+    if (type.kind == DataTypeKind::union_type &&
+        std::ranges::any_of(type.fields, [](const auto& field) { return field.bit_size != 0; }))
+        return "Bit-fields are not supported in unions";
     std::uint64_t maximum_end = 0;
     for (const auto& field : type.fields) {
         if (field.length == 0)
             return "Field '" + field.name + "' must have a positive storage length";
+        if (field.bit_size == 0 && field.bit_offset != 0)
+            return "Regular field '" + field.name + "' cannot have a bit offset";
         const auto end = static_cast<std::uint64_t>(field.offset) + field.length;
         maximum_end = std::max(maximum_end, end);
         if (field.bit_size != 0 && static_cast<std::uint64_t>(field.bit_offset) + field.bit_size >
@@ -156,9 +161,19 @@ struct DataTypeDescriptor {
             for (std::size_t right = left + 1; right < type.fields.size(); ++right) {
                 const auto right_end =
                     static_cast<std::uint64_t>(type.fields[right].offset) + type.fields[right].length;
-                if (type.fields[left].offset < right_end && type.fields[right].offset < left_end)
-                    return "Structure fields '" + type.fields[left].name + "' and '" + type.fields[right].name +
-                           "' overlap";
+                if (type.fields[left].offset >= right_end || type.fields[right].offset >= left_end)
+                    continue;
+                const auto& left_field = type.fields[left];
+                const auto& right_field = type.fields[right];
+                if (left_field.bit_size == 0 || right_field.bit_size == 0)
+                    return "Structure fields '" + left_field.name + "' and '" + right_field.name + "' overlap";
+                const auto left_bit_start = static_cast<std::uint64_t>(left_field.offset) * 8U + left_field.bit_offset;
+                const auto right_bit_start =
+                    static_cast<std::uint64_t>(right_field.offset) * 8U + right_field.bit_offset;
+                const auto left_bit_end = left_bit_start + left_field.bit_size;
+                const auto right_bit_end = right_bit_start + right_field.bit_size;
+                if (left_bit_start < right_bit_end && right_bit_start < left_bit_end)
+                    return "Bit-fields '" + left_field.name + "' and '" + right_field.name + "' overlap";
             }
         }
     }
