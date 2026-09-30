@@ -39,7 +39,7 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
         ADD_FAILURE() << "Expected RPC error " << code;
     } catch (const RpcError& error) {
         EXPECT_EQ(error.code(), code);
-        EXPECT_NE(std::string(error.what()).find(message_fragment), std::string::npos);
+        EXPECT_NE(std::string(error.what()).find(message_fragment), std::string::npos) << error.what();
     } catch (const std::exception& error) {
         ADD_FAILURE() << "Expected RpcError " << code << ", received std::exception: " << error.what();
     } catch (...) {
@@ -1627,7 +1627,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     }
 }
 
-/// Verifies that cursor resolution distinguishes a field token from the same text inside its type name.
+/// Verifies generated type and bit-field width tokens resolve to exact editable identities.
 TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifierBoundaries) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto tree = service().handle("source/tree", object({}));
@@ -1679,6 +1679,40 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     ASSERT_FALSE(field_symbol.is_null());
     EXPECT_EQ(field_symbol.at("entityId").string(), "type.player.field.id");
     EXPECT_EQ(field_symbol.at("editTarget").string(), "name");
+
+    const auto bitfield_width_marker = source_text.find("uint4 mode : 3;");
+    ASSERT_NE(bitfield_width_marker, std::string::npos) << source_text;
+    const auto bitfield_line_number = static_cast<std::int64_t>(std::count(
+        source_text.begin(), source_text.begin() + static_cast<std::ptrdiff_t>(bitfield_width_marker), '\n'));
+    const auto bitfield_line_start = source_text.rfind('\n', bitfield_width_marker);
+    const auto bitfield_line_end = source_text.find('\n', bitfield_width_marker);
+    ASSERT_NE(bitfield_line_end, std::string::npos);
+    const auto bitfield_line = source_text.substr(
+        bitfield_line_start == std::string::npos ? 0U : bitfield_line_start + 1U,
+        bitfield_line_end - (bitfield_line_start == std::string::npos ? 0U : bitfield_line_start + 1U));
+    const auto bitfield_width_position = bitfield_line.find("3", bitfield_line.find(':'));
+    ASSERT_NE(bitfield_width_position, std::string::npos);
+    const auto type_source_map = service().handle("source/map", object({{"documentPath", path}}));
+    const auto mapped_width = std::ranges::find_if(type_source_map.at("entries").array(), [](const auto& entry) {
+        const auto* edit_target = entry.find("editTarget");
+        return edit_target != nullptr && edit_target->string() == "bit-size" &&
+               entry.at("entityId").string() == "type.packet_control_flags.field.mode";
+    });
+    ASSERT_NE(mapped_width, type_source_map.at("entries").array().end());
+    EXPECT_EQ(mapped_width->at("entityId").string(), "type.packet_control_flags.field.mode");
+    EXPECT_EQ(mapped_width->at("bitSize").integer(), 3);
+    EXPECT_EQ(mapped_width->at("range").at("startLine").integer(), bitfield_line_number);
+    EXPECT_EQ(mapped_width->at("range").at("startCharacter").integer(),
+              static_cast<std::int64_t>(bitfield_width_position));
+    const auto bitfield_symbol = service().handle(
+        "source/resolveSymbol", object({{"documentPath", path},
+                                        {"line", bitfield_line_number},
+                                        {"character", static_cast<std::int64_t>(bitfield_width_position)}}));
+    ASSERT_FALSE(bitfield_symbol.is_null());
+    EXPECT_EQ(bitfield_symbol.at("entityType").string(), "field");
+    EXPECT_EQ(bitfield_symbol.at("entityId").string(), "type.packet_control_flags.field.mode");
+    EXPECT_EQ(bitfield_symbol.at("editTarget").string(), "bit-size");
+    EXPECT_EQ(bitfield_symbol.at("bitSize").integer(), 3);
 
     const auto typedef_marker = source_text.find("using PlayerId =");
     ASSERT_NE(typedef_marker, std::string::npos);
@@ -1816,7 +1850,8 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
                      "Unknown data type");
 }
 
-/// Verifies RPC bit-field creation, range edits, persistence, generated C++ syntax, and invalid-layout diagnostics.
+/// Verifies RPC bit-field creation, width/layout edits, persistence, generated C++ syntax, and invalid-layout
+/// diagnostics.
 TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     /// Builds one stable, explicit field record for the RPC create/update requests below.
@@ -1866,11 +1901,47 @@ TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders
     EXPECT_NE(initial_header.find("uint32_t mode : 3;"), std::string::npos) << initial_header;
     EXPECT_NE(initial_header.find("bit offset 1 | Mode bits"), std::string::npos) << initial_header;
 
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setBitFieldSize",
+                                    object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{2}}}));
+        },
+        -32602, "overlap");
+
+    const auto width_edit = service().handle(
+        "source/setBitFieldSize", object({{"symbolId", "field.rpc.flags.mode"}, {"bitSize", std::int64_t{2}}}));
+    EXPECT_EQ(width_edit.at("entityId").string(), "field.rpc.flags.mode");
+    EXPECT_FALSE(width_edit.at("changedFiles").array().empty());
+    const auto width_edited_detail = service().handle("type/get", object({{"typeId", "type.rpc.flags"}}));
+    EXPECT_EQ(width_edited_detail.at("fields").array()[1].at("bitSize").integer(), 2);
+    const auto width_edited_header = read_header();
+    EXPECT_NE(width_edited_header.find("uint32_t mode : 2;"), std::string::npos) << width_edited_header;
+    EXPECT_EQ(width_edited_header.find("uint32_t mode : 3;"), std::string::npos) << width_edited_header;
+
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setBitFieldSize",
+                                    object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{0}}}));
+        },
+        -32602, "positive");
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setBitFieldSize",
+                                    object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{33}}}));
+        },
+        -32602, "exceeds its integer storage range");
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setBitFieldSize",
+                                    object({{"symbolId", "type.player.field.id"}, {"bitSize", std::int64_t{2}}}));
+        },
+        -32602, "not a bit-field");
+
     auto edited_fields = initial_fields;
     edited_fields[1] = bitfield("field.rpc.flags.mode", "mode", 4, 5, "Mode bits");
     const auto updated =
         service().handle("type/update", object({{"typeId", "type.rpc.flags"},
-                                                {"expectedRevision", detail.at("revision").integer()},
+                                                {"expectedRevision", width_edited_detail.at("revision").integer()},
                                                 {"type", object({{"fields", JsonValue{edited_fields}}})}}));
     EXPECT_EQ(updated.at("type").at("fields").array()[1].at("bitOffset").integer(), 4);
     EXPECT_EQ(updated.at("type").at("fields").array()[1].at("bitSize").integer(), 5);

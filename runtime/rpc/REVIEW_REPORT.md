@@ -1485,3 +1485,63 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
+
+## Inline Bitfield Width Editing Self-Review (2026-09-30)
+
+### Review Record
+
+- [x] Scope confirmed: exact generated-source width ranges, `source/setBitFieldSize`, RPC write/source-change classification, API documentation, and the backend integration tests.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-30 UTC.
+- [x] Reviewed diff: current uncommitted changes relative to this worktree's `HEAD` in [`backend_service.cppm`](backend_service.cppm), [`server.cppm`](server.cppm), [`API.md`](API.md), and [`tests/rpc_tests.cppm`](tests/rpc_tests.cppm) / [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm).
+- [x] Assumptions: canonical type descriptors are authoritative; width edits must preserve field identity and commit through the existing type/file event batch; source tokens use zero-based half-open ranges.
+- [x] Source inspection: method routing, width-token projection and resolution, width validation, layout validation, type-file regeneration, and generic RPC telemetry/write completion were inspected.
+- [x] Test inspection: cursor-range and symbol-resolution coverage, successful RPC mutation and regenerated-header checks, invalid widths/ordinary fields/overlaps, and method classification tests were inspected.
+- [x] Validation status: module-focused checks and the complete C++ repository build/test pass passed; one transient file-lock link failure cleared on retry.
+- [x] Areas not inspected/executed: no live real-backend VS Code host was available for interactive UI use; the frontend Extension Host test uses the mock RPC backend.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- The width range is separate from the field-name range and retains the stable field ID.
+- Width changes validate both integer storage capacity and the complete structure layout before committing, so neighboring bit ranges cannot overlap.
+- The source mutation reuses the existing type-file binding and RPC completion behavior, allowing generated headers and consumers to refresh through established paths.
+
+### Reviewed Areas with No Findings
+
+- `source/resolveSymbol` returns the current width only on the exact width digits.
+- `source/setBitFieldSize` is included in the write and source-change method registries.
+- `API.md` documents the request, source-map target, and rejection conditions.
+
+### Validation Results
+
+- [x] Focused RPC build/test with four selected cases passed after the final assertion correction.
+- [x] Full `build.bat rpc` passed; CTest reported the RPC test target passed in 304.20 seconds.
+- [x] `format.bat rpc` passed.
+- [x] `tidy.bat rpc --check` exited successfully; clang-tidy parsed 1 file and skipped 22 MSVC `.ifc` module consumers, including the changed module interface.
+- [x] `build.bat all` passed: 56/56 CTest targets in 327.23 seconds.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No confirmed critical, high, or medium defect remains in the reviewed diff.
+- [x] Clang-tidy could not parse the MSVC module consumers in this environment; native compilation and tests cover the changed C++ behavior.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.
