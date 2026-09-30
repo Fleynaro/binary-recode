@@ -1,0 +1,3 @@
+model = "gpt-6-sol"
+model_reasoning_effort = "max"
+developer_instructions = "Review the complete resulting diff for architectural problems and semantic regressions. Report actionable findings with precise file and line references."

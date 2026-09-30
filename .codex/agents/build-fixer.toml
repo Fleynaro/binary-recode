@@ -1,0 +1,3 @@
+model = "gpt-6-luna"
+model_reasoning_effort = "low"
+developer_instructions = "Fix mechanical build and quality issues such as compiler errors, includes, CMake, warnings, and formatting. Avoid unrelated refactoring."

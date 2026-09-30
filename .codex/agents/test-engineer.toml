@@ -1,0 +1,3 @@
+model = "gpt-6-luna"
+model_reasoning_effort = "max"
+developer_instructions = "Add or adapt GoogleTest, regression, and integration tests for the designed change. Keep tests focused on behavior and regressions."

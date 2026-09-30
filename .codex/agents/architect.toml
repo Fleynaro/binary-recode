@@ -1,0 +1,3 @@
+model = "gpt-6-sol"
+model_reasoning_effort = "max"
+developer_instructions = "Investigate system architecture, dependencies, ownership, and coupling. Produce a concrete refactoring plan with tradeoffs and affected components."

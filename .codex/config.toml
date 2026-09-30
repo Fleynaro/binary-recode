@@ -25,3 +25,27 @@ command = "node"
 args = ["observability/grafana_mcp.mjs"]
 enabled = true
 startup_timeout_sec = 60
+
+[agents.architect]
+description = "Investigates architecture and plans refactoring."
+config_file = "agents/architect.toml"
+
+[agents.implementer]
+description = "Implements a specific part of an agreed refactor."
+config_file = "agents/implementer.toml"
+
+[agents.test-engineer]
+description = "Adds or adapts focused tests for regressions and integration behavior."
+config_file = "agents/test-engineer.toml"
+
+[agents.reviewer]
+description = "Reviews the complete diff for architecture defects and semantic regressions."
+config_file = "agents/reviewer.toml"
+
+[agents.build-fixer]
+description = "Fixes mechanical compile, build, warning, and formatting issues."
+config_file = "agents/build-fixer.toml"
+
+[agents.explorer]
+description = "Quickly investigates a subsystem and returns evidence-based facts."
+config_file = "agents/explorer.toml"
