@@ -3374,6 +3374,7 @@ private:
         JsonValue::Array high_pcode_operations;
         JsonValue::Array high_pcode_values;
         JsonValue::Array high_pcode_instructions;
+        JsonValue::Array high_pcode_source_nodes;
         std::vector<GeneratedGlobalSymbol> globals;
         JsonValue::Array entries;
         JsonValue::Array instruction_mappings;
@@ -3810,6 +3811,31 @@ private:
                     range.first = start;
                 range.second = std::max(range.second, end);
             }
+        }
+        // Emit selectable tokens and statement anchors so the editor can resolve both variable tokens
+        // and multi-token expressions without duplicating the entire markup tree in source maps.
+        for (const auto& node : result->markup_nodes) {
+            if (!node.selectable && !node.varnode_ref && !node.primary_operation_ref && node.element != "statement")
+                continue;
+            const auto range = node_ranges.find(node.id);
+            if (range == node_ranges.end())
+                continue;
+            JsonValue::Array operation_ids;
+            if (!node.primary_operation_ref && !node.varnode_ref)
+                for (const auto sequence : node.operation_refs)
+                    operation_ids.emplace_back(high_pcode_operation_id(sequence));
+            JsonValue::Object mapping{{"id", static_cast<std::int64_t>(node.id)},
+                                      {"element", node.element},
+                                      {"range", range_for(range->second.first, range->second.second)},
+                                      {"selectable", node.selectable},
+                                      {"operationIds", std::move(operation_ids)}};
+            if (node.parent_id)
+                mapping.emplace("parentId", static_cast<std::int64_t>(*node.parent_id));
+            if (node.primary_operation_ref)
+                mapping.emplace("primaryOperationId", high_pcode_operation_id(*node.primary_operation_ref));
+            if (node.varnode_ref)
+                mapping.emplace("valueId", high_pcode_value_id(*node.varnode_ref));
+            artifact.high_pcode_source_nodes.emplace_back(std::move(mapping));
         }
         const auto function_markup =
             std::ranges::find_if(result->markup_nodes, [](const auto& node) { return node.element == "function"; });
@@ -4353,8 +4379,8 @@ private:
     }
 
     /// Creates a source-map DTO for a known function document without searching every function path.
-    [[nodiscard]] JsonValue generated_function_source_map(const core::FunctionSnapshot& function,
-                                                          std::string_view path) const {
+    [[nodiscard]] JsonValue generated_function_source_map(const core::FunctionSnapshot& function, std::string_view path,
+                                                          bool include_high_pcode_source_nodes = false) const {
         JsonValue::Array entries;
         JsonValue::Array mappings;
         JsonValue::Array coverage_mappings;
@@ -4380,16 +4406,22 @@ private:
             mappings = artifact.instruction_mappings;
             coverage_mappings = artifact.instruction_coverage_mappings;
         }
-        return object({{"documentPath", std::string{path}},
-                       {"sourceVersion", static_cast<std::int64_t>(source_version())},
-                       {"entries", std::move(entries)},
-                       {"instructionMappings", std::move(mappings)},
-                       {"instructionCoverageMappings", std::move(coverage_mappings)}});
+        JsonValue::Object response{{"documentPath", std::string{path}},
+                                   {"sourceVersion", static_cast<std::int64_t>(source_version())},
+                                   {"entries", std::move(entries)},
+                                   {"instructionMappings", std::move(mappings)},
+                                   {"instructionCoverageMappings", std::move(coverage_mappings)}};
+        if (include_high_pcode_source_nodes && std::filesystem::path(path).extension() == ".cpp")
+            response.emplace("highPcodeSourceNodes", artifact.high_pcode_source_nodes);
+        return JsonValue{std::move(response)};
     }
 
     /// Returns a source map for one generated source, using the direct function map for known function paths.
     [[nodiscard]] JsonValue source_map(const JsonValue& params) const {
         const auto path = required_string(params, "documentPath");
+        const auto* include_high_pcode_source_nodes = params.find("includeHighPcodeSourceNodes");
+        if (include_high_pcode_source_nodes != nullptr && !include_high_pcode_source_nodes->is_boolean())
+            throw RpcError{-32602, "includeHighPcodeSourceNodes must be boolean"};
         JsonValue::Array entries;
         JsonValue::Array mappings;
         if (is_global_header_path(path)) {
@@ -4590,7 +4622,9 @@ private:
             const auto extension = std::filesystem::path(path).extension().string();
             if (!is_function_document_path(path, function, extension))
                 continue;
-            return generated_function_source_map(function, path);
+            return generated_function_source_map(function, path,
+                                                 include_high_pcode_source_nodes != nullptr &&
+                                                     include_high_pcode_source_nodes->boolean());
         }
         return object({{"documentPath", path},
                        {"sourceVersion", static_cast<std::int64_t>(source_version())},

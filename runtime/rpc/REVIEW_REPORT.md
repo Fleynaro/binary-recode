@@ -1,5 +1,64 @@
 # Runtime RPC Change Review
 
+## Self-Review Addendum: C Selection to High P-Code Subgraph (2026-09-30 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: opt-in C-markup-to-High-P-Code source-map records in [`backend_service.cppm`](backend_service.cppm), the `source/map` contract row in [`API.md`](API.md), and the focused call path from the extension.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-30 UTC.
+- [x] Reviewed diff: current task changes relative to this worktree's `HEAD`; no commit was created.
+- [x] Assumptions: existing native markup IDs, varnode create IDs, operation sequence IDs, and generated-source ranges remain the backend authority; operation/value IDs are translated by the same helpers as `highPcode/get`.
+- [x] Source inspection: artifact construction, source-range generation after rename overlays, Clang markup provenance capture, `source/map` internal consumers, and existing High P-Code serialization inspected.
+- [x] Test inspection: current generated-source-map integration coverage and internal `source/map` callers inspected. Tests were not added or run for this task.
+- [x] Validation status: the changed C++ module compiled and its RPC static library linked. Final `recode-backend.exe` linking was blocked by LNK1168 because a running backend held the publication executable open.
+- [x] Files/areas not inspected or exercised: native source mapping against a live user binary and in-editor selection behavior were not manually exercised.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] Detailed node ranges are opt-in through `includeHighPcodeSourceNodes`, so ordinary source-map requests avoid copying the added metadata.
+- [x] Exact native `primaryOperationId` and `valueId` are retained alongside statement operation IDs for expression fallback.
+- [x] Node ranges use the final generated C source after include, comment, and rename transformations.
+
+### Reviewed Areas with No Findings
+
+- [x] Function headers and unrelated source files omit the optional High P-Code mapping array.
+- [x] Existing internal `source_map` callers omit the flag and preserve their prior result shape.
+- [x] Malformed non-boolean requests receive JSON-RPC invalid-parameter handling.
+
+### Validation Results
+
+- [x] `format.bat rpc`: passed; the RPC module was formatted after the final C++ source changes.
+- [x] `tidy.bat rpc --check`: wrapper passed, but skipped 22 module consumers including `backend_service.cppm` because clang-tidy cannot parse the MSVC IFC arguments; one non-module translation unit was processed.
+- [x] `build.bat rpc --no-test`: `backend_service.cppm` compiled and `recode_runtime_rpc.lib` linked; executable linking failed with LNK1168 because the existing process held `recode-backend.exe` open. The wrapper printed a success footer despite Ninja's link failure.
+- [x] RPC integration tests were not run, as tests were not requested.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved implementation question remains.
+- [x] Residual validation risk: the executable could not be relinked while the active backend process held the output file; the source module itself compiled successfully.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs require remediation.
+
 ## Self-Review Addendum: Decompiled Debugger Variable Storage (2026-09-27 UTC)
 
 ### Review Metadata and Scope

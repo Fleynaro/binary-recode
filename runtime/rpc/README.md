@@ -127,6 +127,11 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   direct type includes. Source-map matching uses address-derived paths rather
   than mutable entity IDs, and call-site entries retain the callee entity for
   F12 navigation.
+- Generated function source maps can opt in to native Clang markup ranges
+  associated with P-Code operations and SSA values. The editor context action
+  requests these ranges to identify the selected C expression's High P-Code node
+  before opening its data-flow subgraph; ordinary source-map requests avoid the
+  additional mapping payload.
 - [`API.md`](API.md) documents all runtime methods and the ordinary-function
   prototype get/set/search contract. Prototype template search is bounded and
   performed server-side; shared DTOs are defined in frontend contracts.
