@@ -307,3 +307,65 @@ cmd /c build.bat core --gtest_filter=CoreDataTypeTest.* passed; final cmd /c bui
 
 - [x] No critical, high, medium, or low finding IDs are open from this task diff.
 - [x] No source remediation is proposed for this review.
+
+## Follow-up Review: Existing Type Layout Invariants (2026-09-30 UTC)
+
+### Review Record
+
+- [x] Scope confirmed: inspected the existing `validate_data_type_layout` contract to decide whether the editor UX task needed additional backend consistency checks.
+- [x] Reviewer: Codex implementation self-review.
+- [x] Reviewed diff: read-only inspection of [`data_type.cppm`](data_type.cppm); no backend source change was made.
+- [x] Assumptions: RPC descriptor parsing supplies resolved field storage lengths and the validator owns cross-field and declared-size consistency checks.
+- [x] Source inspection: alignment, enum ranges, union restrictions, duplicate names, field lengths, declared-size bounds, overlaps, and bitfield range validation were inspected in `data_type.cppm:138-220`.
+- [x] Test inspection: behavior is covered in [`data_type_tests.cppm`](../tests/data_type_tests.cppm).
+- [x] Validation status: no C++ source changed; existing implementation and tests were inspected without rerunning native tests.
+- [x] Areas not inspected: datatype serialization, generated header compilation, and non-layout type behavior.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] The shared validator rejects declared-size overflow, invalid alignment, duplicate member names, unsupported union bitfields, and invalid bit ranges before a descriptor can be accepted by the RPC layer.
+- [x] Structure overlaps are permitted only for compatible storage units with disjoint bit ranges.
+- [x] Diagnostics identify the invalid relationship and are written in English.
+
+### Reviewed Areas With No Findings
+
+- [x] Type alignment, enumeration width/range, and function parameter identifier invariants in [`validate_data_type_layout`](data_type.cppm#L138).
+- [x] Composite field bounds and overlap logic in [`validate_data_type_layout`](data_type.cppm#L176).
+- [x] Corresponding core test cases in [`data_type_tests.cppm`](../tests/data_type_tests.cppm#L84).
+
+### Validation Results
+
+- [x] Source/test inspection confirmed the backend consistency checks already requested by this UX task.
+- [x] A C++ build/test run was not performed because no backend code changed.
+
+### Unresolved Questions
+
+- [x] No layout-validation question blocks this task.
+
+### Residual Risks
+
+- [x] This review is limited to layout consistency and does not assess other datatype persistence or compilation behavior.
+
+### Remediation Tracking and Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are open from this review.
+- [x] No low finding requires remediation.
+- [x] No source remediation is proposed for this task.

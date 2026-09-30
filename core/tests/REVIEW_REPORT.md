@@ -202,3 +202,66 @@ cmd /c build.bat core --gtest_filter=CoreDataTypeTest.* and focused event tests 
 
 - [x] No critical, high, medium, or low finding IDs are open from this task diff.
 - [x] No source remediation is proposed for this review.
+
+## Follow-up Review: Existing Type Layout Regression Coverage (2026-09-30 UTC)
+
+### Review Record
+
+- [x] Scope confirmed: inspected relevant existing unit tests for layout contradictions named in the follow-up request.
+- [x] Reviewer: Codex implementation self-review.
+- [x] Reviewed diff: read-only review of [`data_type_tests.cppm`](data_type_tests.cppm); this task changed no backend tests.
+- [x] Assumptions: current editor RPC uses the core validator for type creation and update, so its regression cases define the applicable backend validation contract.
+- [x] Source inspection: overlap, declared-size bounds, union bitfield restrictions, enum range, and incompatible storage unit assertions were inspected.
+- [x] Test inspection: fixtures and expected validation messages in the relevant test cases were reviewed.
+- [x] Validation status: no backend test source changed and no C++ test command was run for this frontend follow-up.
+- [x] Areas not inspected: unrelated core test suites.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] [`CompositeLayoutRejectsOverlapsAndOutOfBoundsFields`](data_type_tests.cppm#L84) covers overlapping fields, fields beyond declared size, and valid boundary layouts.
+- [x] [`UnionLayoutRejectsBitFields`](data_type_tests.cppm#L108) verifies the unsupported union bitfield invariant.
+- [x] [`EnumValidationRejectsDuplicateNamesAndUnderlyingRangeErrors`](data_type_tests.cppm#L123) covers duplicate names and signed/unsigned storage ranges.
+- [x] [`CompositeLayoutRejectsBitFieldsFromDifferentOverlappingStorageUnits`](data_type_tests.cppm#L163) protects consistency of overlapping bitfield storage.
+
+### Reviewed Areas With No Findings
+
+- [x] Composite field layout and bounds in [`data_type_tests.cppm`](data_type_tests.cppm#L84).
+- [x] Union and enum invariants in [`data_type_tests.cppm`](data_type_tests.cppm#L108).
+- [x] Shared storage unit behavior in [`data_type_tests.cppm`](data_type_tests.cppm#L163).
+
+### Validation Results
+
+- [x] Existing test assertions were inspected against the shared validator behavior.
+- [x] No C++ tests were executed because the backend and backend test code were unchanged.
+
+### Unresolved Questions
+
+- [x] No test coverage question blocks the requested frontend work.
+
+### Residual Risks
+
+- [x] This review only considered the layout cases directly relevant to preventing contradictory editor state.
+
+### Remediation Tracking and Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are open from this review.
+- [x] No low finding requires remediation.
+- [x] No test remediation is proposed for this task.

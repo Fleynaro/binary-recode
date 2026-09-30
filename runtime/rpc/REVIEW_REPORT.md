@@ -1803,3 +1803,65 @@ Final cmd /c build.bat all passed 56/56 CTest targets in 502.54 s. Core/RPC form
 
 - [x] No critical, high, medium, or low finding IDs are open from this task diff.
 - [x] No source remediation is proposed for this review.
+
+## Follow-up Review: Type Mutation Validation Gate (2026-09-30 UTC)
+
+### Review Record
+
+- [x] Scope confirmed: inspected the existing RPC validation path for type create/update and the existing bit-field update path while assessing whether this UX task needed backend changes.
+- [x] Reviewer: Codex implementation self-review.
+- [x] Reviewed diff: read-only inspection of [`backend_service.cppm`](backend_service.cppm); this task made no backend source changes.
+- [x] Assumptions: parsed descriptors are the authoritative values passed to create/update; `core::validate_data_type_layout` remains the common consistency contract.
+- [x] Source inspection: `parse_type_descriptor` invokes layout validation before return at `backend_service.cppm:6412`; type create/update both use this parser at `:6539` and `:6570`; the bit-field mutation path validates before persistence at `:5424`.
+- [x] Test inspection: relevant layout cases in [`data_type_tests.cppm`](../../core/tests/data_type_tests.cppm) were reviewed.
+- [x] Validation status: no backend code was changed, so no native build/test command was run for this frontend-focused follow-up.
+- [x] Areas not inspected: unrelated RPCs and error mapping outside type descriptor validation.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] Invalid type layouts are rejected before the create/update persistence path through the shared validator.
+- [x] Field bit ranges and bit-field edits are checked before the edited type is committed.
+- [x] The validation errors flow through the existing RPC invalid-parameter error path, allowing the UI to report a rejected mutation.
+
+### Reviewed Areas With No Findings
+
+- [x] Descriptor validation in [`parse_type_descriptor`](backend_service.cppm#L6412).
+- [x] Type mutation handlers [`type_create`](backend_service.cppm#L6539) and [`type_update`](backend_service.cppm#L6570).
+- [x] Bit-field mutation validation in [`backend_service.cppm`](backend_service.cppm#L5424).
+
+### Validation Results
+
+- [x] Read-only source inspection confirmed the shared validation gate and existing tests; no C++ source or test was modified.
+- [x] Native backend build and tests were not run because this task introduced no backend changes.
+
+### Unresolved Questions
+
+- [x] No backend validation question blocks the requested UI behavior.
+
+### Residual Risks
+
+- [x] This review only covers the existing type validation boundary; unrelated RPC behavior was not audited.
+
+### Remediation Tracking and Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are open from this review.
+- [x] No low finding requires remediation.
+- [x] No backend source remediation is proposed for this task.
