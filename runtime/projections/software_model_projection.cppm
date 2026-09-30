@@ -748,6 +748,7 @@ private:
                         static_cast<std::uint32_t>(std::stoul(fields.at(prefix + "ordinal"))),
                         fields.contains(prefix + "indirect") && fields.at(prefix + "indirect") == "1",
                         fields.contains(prefix + "comment") ? fields.at(prefix + "comment") : std::string{}};
+                    parameter.id = fields.contains(prefix + "id") ? fields.at(prefix + "id") : std::string{};
                     if (fields.contains(prefix + "storage_count")) {
                         const auto count = std::stoull(fields.at(prefix + "storage_count"));
                         for (std::uint64_t piece = 0; piece < count; ++piece) {

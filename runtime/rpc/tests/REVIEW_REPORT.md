@@ -359,3 +359,71 @@
 ### Final Follow-up Decision
 
 - [x] No critical, high, or medium finding from this diff requires remediation; unrelated historical findings already recorded elsewhere in this report were not reassessed.
+
+
+---
+
+# Task-Specific Review: Runtime RPC Integration Tests (2026-09-30)
+
+- Reviewer: Codex agent (/root).
+- Scope: uncommitted redesign diff on branch re/type-editors-redesign-20260930, reviewed against its base; paired frontend branch re-vscode/type-editors-redesign-20260930.
+- Assumptions: existing model, projection, revision, event and RPC ownership remain canonical; C++ projection is validated against configured MSVC x64 only.
+
+## Review Checklist
+
+- [x] Scope confirmed for this module.
+- [x] Source inspection completed: [backend_service_integration_tests.cppm](backend_service_integration_tests.cppm), [CMake configuration](CMakeLists.txt)
+- [x] Relevant tests inspected: RPC validation, persistence, stable parameter identity and generated C++ ABI verification tests were reviewed.
+- [x] Validation status reviewed and recorded below.
+- [x] Finding remediation status recorded; no confirmed defect found in this module's task diff.
+- [x] Final follow-up decision recorded.
+
+## Findings
+
+### critical
+
+No findings.
+
+### high
+
+No findings.
+
+### medium
+
+No findings.
+
+### low
+
+No findings.
+
+## Verified Strengths
+
+- [x] Integration tests verify edits, validation errors, event persistence, stable identities and generated headers.
+- [x] The ABI test compiles nested structs, arrays, gaps, trailing padding, alignment, bitfields, union storage and enum declarations, then checks a runtime bitfield byte.
+- [x] The legacy convention assertion was made robust to imported signatures whose convention is unknown while preserving return/function identity checks.
+
+## Reviewed Areas with No Findings
+
+RPC validation, persistence, stable parameter identity and generated C++ ABI verification tests were reviewed.
+
+## Validation Results
+
+Final cmd /c build.bat all passed all 56 CTest targets; the RPC executable ran 57 GoogleTest cases, with 55 passing and two recorded-trace tests explicitly skipped. The generated-layout test compiled and ran with MSVC through the build wrapper. Direct CTest outside the Visual Studio Developer Command Prompt did not find cstddef; the build wrapper supplied the expected compiler environment.
+
+## Unresolved Questions
+
+- None blocking the reviewed scope. The generated-layout compiler integration is tied to the configured MSVC executable and environment; other compiler/target combinations remain unverified.
+
+## Areas Not Inspected
+
+- No modified file within the listed module scope was deferred; unrelated files and behavior outside this task diff were not reviewed.
+
+## Residual Risks
+
+- Only Windows MSVC x64 was available for generated layout compile/runtime validation.
+- Enum storage remains signed 64-bit; unsigned 64-bit values above INT64_MAX are outside the existing persisted model.
+
+## Remediation Tracking and Final Follow-up Decision
+
+- [x] No critical, high, medium, or low finding IDs are open from this task diff.
+- [x] No source remediation is proposed for this review.

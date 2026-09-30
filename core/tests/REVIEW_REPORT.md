@@ -135,3 +135,70 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 ### Final Follow-up Decision
 
 - [x] No critical, high, or medium finding from this diff requires remediation; unrelated historical findings already recorded elsewhere in this report were not reassessed.
+
+
+---
+
+# Task-Specific Review: Core Validation Tests (2026-09-30)
+
+- Reviewer: Codex agent (/root).
+- Scope: uncommitted redesign diff on branch re/type-editors-redesign-20260930, reviewed against its base; paired frontend branch re-vscode/type-editors-redesign-20260930.
+- Assumptions: existing model, projection, revision, event and RPC ownership remain canonical; C++ projection is validated against configured MSVC x64 only.
+
+## Review Checklist
+
+- [x] Scope confirmed for this module.
+- [x] Source inspection completed: [data_type_tests.cppm](data_type_tests.cppm), [event_codec_tests.cppm](event_codec_tests.cppm)
+- [x] Relevant tests inspected: New datatype domain and event codec regression tests were inspected against validation contracts and expected diagnostics.
+- [x] Validation status reviewed and recorded below.
+- [x] Finding remediation status recorded; no confirmed defect found in this module's task diff.
+- [x] Final follow-up decision recorded.
+
+## Findings
+
+### critical
+
+No findings.
+
+### high
+
+No findings.
+
+### medium
+
+No findings.
+
+### low
+
+No findings.
+
+## Verified Strengths
+
+- [x] Tests exercise signed enum boundaries, unsupported widths, duplicate identifiers, union rules and mismatched bitfield storage.
+- [x] Each new scenario explains its setup and expected invariant in an English comment.
+
+## Reviewed Areas with No Findings
+
+New datatype domain and event codec regression tests were inspected against validation contracts and expected diagnostics.
+
+## Validation Results
+
+cmd /c build.bat core --gtest_filter=CoreDataTypeTest.* and focused event tests passed; final cmd /c build.bat all passed 56/56 CTest targets.
+
+## Unresolved Questions
+
+- None blocking the reviewed scope. The full native suite contains two explicitly skipped recorded-trace scenarios unrelated to these tests.
+
+## Areas Not Inspected
+
+- No modified file within the listed module scope was deferred; unrelated files and behavior outside this task diff were not reviewed.
+
+## Residual Risks
+
+- Only Windows MSVC x64 was available for generated layout compile/runtime validation.
+- Enum storage remains signed 64-bit; unsigned 64-bit values above INT64_MAX are outside the existing persisted model.
+
+## Remediation Tracking and Final Follow-up Decision
+
+- [x] No critical, high, medium, or low finding IDs are open from this task diff.
+- [x] No source remediation is proposed for this review.

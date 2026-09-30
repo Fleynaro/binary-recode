@@ -140,6 +140,7 @@ export namespace recode::core::events {
             const auto& parameter = function.signature->parameters[index];
             fields.emplace(prefix + "name", parameter.name);
             fields.emplace(prefix + "type", parameter.type.value());
+            fields.emplace(prefix + "id", parameter.id);
             fields.emplace(prefix + "ordinal", std::to_string(parameter.ordinal));
             fields.emplace(prefix + "indirect", parameter.indirect ? "1" : "0");
             fields.emplace(prefix + "comment", parameter.comment);

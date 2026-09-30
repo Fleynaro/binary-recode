@@ -457,23 +457,39 @@ private:
         JsonValue::Array parameters;
         for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
             const auto& parameter = signature.parameters[index];
-            parameters.push_back(object({{"id", "parameter." + std::to_string(index)},
-                                         {"name", parameter.name},
-                                         {"typeId", parameter.type.value()},
-                                         {"displayType", type_name_for_id(parameter.type.value())},
-                                         {"ordinal", static_cast<std::int64_t>(parameter.ordinal)},
-                                         {"comment", parameter.comment}}));
+            const auto parameter_id = parameter.id.empty() ? "parameter." + std::to_string(index) : parameter.id;
+            auto value = object({{"id", parameter_id},
+                                 {"name", parameter.name},
+                                 {"typeId", parameter.type.value()},
+                                 {"displayType", type_name_for_id(parameter.type.value())},
+                                 {"ordinal", static_cast<std::int64_t>(parameter.ordinal)},
+                                 {"comment", parameter.comment}});
+            if (parameter.storage.size() == 1) {
+                const auto& storage = parameter.storage.front();
+                const auto space = std::string(storage.space.name());
+                const auto kind = space == "register" ? "register"
+                                  : space == "stack"  ? "stack"
+                                  : space == "ram"    ? "memory"
+                                                      : "";
+                if (kind[0] != '\0') {
+                    const auto token = pcode_storage_token(storage);
+                    value.object().emplace("storage", object({{"name", token}, {"kind", kind}, {"value", token}}));
+                }
+            }
+            parameters.push_back(std::move(value));
         }
-        return object({{"returnTypeId", signature.return_type.value()},
-                       {"returnTypeName", type_name_for_id(signature.return_type.value())},
-                       {"parameters", std::move(parameters)},
-                       {"comment", signature.comment},
-                       {"callingConvention", signature.calling_convention.name},
-                       {"compilerSpecId", signature.calling_convention.compiler_spec_id},
-                       {"varargs", signature.variadic},
-                       {"noReturn", signature.no_return},
-                       {"inline", signature.inline_hint},
-                       {"thisCall", signature.this_call}});
+        return object(
+            {{"returnTypeId", signature.return_type.value()},
+             {"returnTypeName", type_name_for_id(signature.return_type.value())},
+             {"parameters", std::move(parameters)},
+             {"comment", signature.comment},
+             {"callingConvention",
+              signature.calling_convention.name.empty() ? std::string{"unknown"} : signature.calling_convention.name},
+             {"compilerSpecId", signature.calling_convention.compiler_spec_id},
+             {"varargs", signature.variadic},
+             {"noReturn", signature.no_return},
+             {"inline", signature.inline_hint},
+             {"thisCall", signature.this_call}});
     }
 
     /// Produces a stable declaration string for listing metadata from the canonical signature.
@@ -1841,6 +1857,8 @@ private:
             throw RpcError{-32602, "Function prototype references an unknown return type: " + return_type};
         signature.return_type = core::DataTypeId{return_type};
         signature.calling_convention.name = descriptor_string(*prototype, "callingConvention", "unknown");
+        if (signature.calling_convention.name.empty())
+            throw RpcError{-32602, "Function prototype calling convention cannot be empty"};
         signature.calling_convention.compiler_spec_id = descriptor_string(*prototype, "compilerSpecId");
         const auto flag = [prototype](std::string_view key) {
             const auto* value = prototype->find(key);
@@ -1857,6 +1875,8 @@ private:
         const auto* parameters = prototype->find("parameters");
         if (parameters == nullptr || !parameters->is_array())
             throw RpcError{-32602, "Function prototype parameters must be an array"};
+        std::set<std::string> parameter_names;
+        std::set<std::string> parameter_ids;
         for (std::size_t index = 0; index < parameters->array().size(); ++index) {
             const auto& value = parameters->array()[index];
             if (!value.is_object())
@@ -1864,15 +1884,21 @@ private:
             const auto name = required_string(value, "name");
             if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
                 throw RpcError{-32602, "Function prototype parameter name must be a valid C++ identifier"};
+            if (!parameter_names.insert(name).second)
+                throw RpcError{-32602, "Function prototype parameter names must be unique"};
+            const auto id = descriptor_string(value, "id", "parameter." + std::to_string(index));
+            if (id.empty() || id.size() > 256 || !std::regex_match(id, std::regex("[A-Za-z_][A-Za-z0-9_.-]*")))
+                throw RpcError{-32602, "Function prototype parameter ID must be a stable identifier"};
+            if (!parameter_ids.insert(id).second)
+                throw RpcError{-32602, "Function prototype parameter IDs must be unique"};
             const auto type_id = required_string(value, "typeId");
             if (!facade_->query()->data_type(type_id))
                 throw RpcError{-32602, "Function prototype references an unknown parameter type: " + type_id};
-            signature.parameters.push_back(core::FunctionParameter{name,
-                                                                   core::DataTypeId{type_id},
-                                                                   {},
-                                                                   static_cast<std::uint32_t>(index),
-                                                                   false,
-                                                                   descriptor_string(value, "comment")});
+            core::FunctionParameter parameter{name,  core::DataTypeId{type_id},
+                                              {},    static_cast<std::uint32_t>(index),
+                                              false, descriptor_string(value, "comment")};
+            parameter.id = id;
+            signature.parameters.push_back(std::move(parameter));
         }
         auto previous_signature = function.signature;
         if (!previous_signature && facade_) {
@@ -1891,7 +1917,8 @@ private:
             for (auto& parameter : signature.parameters) {
                 const auto same_parameter =
                     std::ranges::find_if(previous_signature->parameters, [&](const auto& previous) {
-                        return previous.name == parameter.name && previous.type == parameter.type;
+                        return previous.name == parameter.name && previous.type == parameter.type &&
+                               previous.ordinal == parameter.ordinal;
                     });
                 if (same_parameter != previous_signature->parameters.end()) {
                     parameter.storage = same_parameter->storage;
@@ -2902,7 +2929,8 @@ private:
                     add_dependency(parameter.type_id);
             }
         }
-        std::string result = "// Generated by ReCode C++23 type projection.\n#pragma once\n\n#include <cstdint>\n";
+        std::string result =
+            "// Generated by ReCode C++23 type projection.\n#pragma once\n\n#include <cstddef>\n#include <cstdint>\n";
         for (const auto& binding : facade_->query()->data_type_files()) {
             if (binding.relative_path == relative_path)
                 continue;
@@ -2921,33 +2949,137 @@ private:
             result += "// <recode-type id=\"" + type.id + "\">\n";
             switch (type.kind) {
                 case core::DataTypeKind::structure:
-                case core::DataTypeKind::union_type:
-                    result += type.kind == core::DataTypeKind::structure ? "struct " : "union ";
+                case core::DataTypeKind::union_type: {
+                    const bool is_structure = type.kind == core::DataTypeKind::structure;
+                    result += "#pragma pack(push, 1)\n";
+                    result += is_structure ? "struct " : "union ";
+                    if (type.alignment != 0)
+                        result += "alignas(" + std::to_string(type.alignment) + ") ";
                     result += type.name + " {\n";
-                    for (const auto& field : type.fields) {
-                        const auto referenced = facade_->query()->data_type(field.type_id);
-                        const auto field_type =
-                            referenced ? source_type_spelling_for_id(field.type_id) : std::string{"void"};
-                        result += "    " + field_type + " " + field.name;
-                        if (field.bit_size != 0)
-                            result += " : " + std::to_string(field.bit_size);
-                        result += ";";
-                        result +=
-                            " // offset " + std::to_string(field.offset) + " | " +
-                            (field.bit_size == 0 ? "" : "bit offset " + std::to_string(field.bit_offset) + " | ") +
-                            (field.comment.empty() ? "No comment" : comment(field.comment));
-                        result += "\n";
+                    std::vector<const core::DataTypeField*> ordered_fields;
+                    ordered_fields.reserve(type.fields.size());
+                    for (const auto& field : type.fields)
+                        ordered_fields.push_back(&field);
+                    std::ranges::stable_sort(ordered_fields, [](const auto* left, const auto* right) {
+                        return left->offset < right->offset ||
+                               (left->offset == right->offset && left->ordinal < right->ordinal);
+                    });
+                    // Synthetic byte arrays fill exact gaps without entering the persisted type descriptor.
+                    std::set<std::string> occupied_names;
+                    for (const auto* field : ordered_fields)
+                        occupied_names.insert(field->name);
+                    std::size_t padding_index = 0;
+                    const auto next_padding_name = [&]() {
+                        std::string name;
+                        do {
+                            name = "recode_padding_" + std::to_string(padding_index++);
+                        } while (occupied_names.contains(name));
+                        occupied_names.insert(name);
+                        return name;
+                    };
+                    const auto emit_padding = [&](std::uint64_t length, std::string_view reason) {
+                        if (length == 0)
+                            return;
+                        const auto name = next_padding_name();
+                        result += "    std::uint8_t " + name + "[" + std::to_string(length) + "]; // " +
+                                  std::string{reason} + " (synthetic)\n";
+                    };
+                    std::uint64_t cursor = 0;
+                    std::size_t index = 0;
+                    while (index < ordered_fields.size()) {
+                        const auto* field = ordered_fields[index];
+                        if (is_structure && field->offset > cursor) {
+                            emit_padding(static_cast<std::uint64_t>(field->offset) - cursor, "layout gap");
+                            cursor = field->offset;
+                        }
+                        if (is_structure && field->bit_size != 0) {
+                            const auto storage_offset = field->offset;
+                            const auto storage_length = field->length;
+                            const auto storage_type = field->type_id;
+                            std::vector<const core::DataTypeField*> storage_fields;
+                            do {
+                                storage_fields.push_back(ordered_fields[index]);
+                                ++index;
+                            } while (index < ordered_fields.size() && ordered_fields[index]->bit_size != 0 &&
+                                     ordered_fields[index]->offset == storage_offset &&
+                                     ordered_fields[index]->length == storage_length &&
+                                     ordered_fields[index]->type_id == storage_type);
+                            std::ranges::stable_sort(storage_fields, [](const auto* left, const auto* right) {
+                                return left->bit_offset < right->bit_offset ||
+                                       (left->bit_offset == right->bit_offset && left->ordinal < right->ordinal);
+                            });
+                            std::uint64_t bit_cursor = 0;
+                            for (const auto* bit_field : storage_fields) {
+                                const auto referenced = facade_->query()->data_type(bit_field->type_id);
+                                const auto field_type =
+                                    referenced ? source_type_spelling_for_id(bit_field->type_id) : std::string{"void"};
+                                if (bit_field->bit_offset > bit_cursor)
+                                    result +=
+                                        "    " + field_type + " : " +
+                                        std::to_string(static_cast<std::uint64_t>(bit_field->bit_offset) - bit_cursor) +
+                                        "; // synthetic bit padding\n";
+                                result += "    " + field_type + " " + bit_field->name + " : " +
+                                          std::to_string(bit_field->bit_size) + "; // offset " +
+                                          std::to_string(bit_field->offset) + " | bit offset " +
+                                          std::to_string(bit_field->bit_offset) + " | " +
+                                          (bit_field->comment.empty() ? "No comment" : comment(bit_field->comment)) +
+                                          "\n";
+                                bit_cursor = static_cast<std::uint64_t>(bit_field->bit_offset) + bit_field->bit_size;
+                            }
+                            cursor = std::max(cursor, static_cast<std::uint64_t>(storage_offset) + storage_length);
+                            continue;
+                        }
+                        const auto referenced = facade_->query()->data_type(field->type_id);
+                        const auto field_declaration = referenced
+                                                           ? source_type_declaration_for_id(field->type_id, field->name)
+                                                           : "void " + field->name;
+                        result += "    " + field_declaration + "; // offset " + std::to_string(field->offset) + " | " +
+                                  (field->comment.empty() ? "No comment" : comment(field->comment)) + "\n";
+                        if (is_structure)
+                            cursor = std::max(cursor, static_cast<std::uint64_t>(field->offset) + field->length);
+                        ++index;
                     }
-                    result += "};\n";
+                    if (is_structure && type.size > cursor)
+                        emit_padding(static_cast<std::uint64_t>(type.size) - cursor, "trailing layout gap");
+                    if (!is_structure) {
+                        std::uint64_t largest_member = 0;
+                        for (const auto* field : ordered_fields)
+                            largest_member = std::max<std::uint64_t>(largest_member, field->length);
+                        if (type.size > largest_member)
+                            // Union members overlap at byte zero, so a backing byte-array member must span the
+                            // complete declared extent rather than only the difference from the largest field.
+                            emit_padding(type.size, "union storage extent");
+                    }
+                    result += "};\n#pragma pack(pop)\n";
+                    if (type.size != 0)
+                        result += "static_assert(sizeof(" + type.name + ") == " + std::to_string(type.size) +
+                                  ", \"ReCode type size mismatch: " + type.name + "\");\n";
+                    if (type.alignment != 0)
+                        result += "static_assert(alignof(" + type.name + ") == " + std::to_string(type.alignment) +
+                                  ", \"ReCode type alignment mismatch: " + type.name + "\");\n";
+                    for (const auto& field : type.fields)
+                        if (field.bit_size == 0)
+                            result += "static_assert(offsetof(" + type.name + ", " + field.name +
+                                      ") == " + std::to_string(field.offset) +
+                                      ", \"ReCode field offset mismatch: " + field.name + "\");\n";
                     break;
-                case core::DataTypeKind::enumeration:
-                    result += "enum class " + type.name + " : " + (type.size <= 4 ? "std::uint32_t" : "std::uint64_t") +
-                              " {\n";
+                }
+                case core::DataTypeKind::enumeration: {
+                    const auto signed_type = type.signed_value ? "int" : "uint";
+                    const auto width = type.size * 8U;
+                    result += "enum class " + type.name + " : std::" + signed_type + std::to_string(width) + "_t {\n";
                     for (const auto& value : type.enum_values)
                         result += "    " + value.name + " = " + std::to_string(value.value) + "," + " // " +
                                   (value.comment.empty() ? "No comment" : comment(value.comment)) + "\n";
                     result += "};\n";
+                    if (type.size != 0)
+                        result += "static_assert(sizeof(" + type.name + ") == " + std::to_string(type.size) +
+                                  ", \"ReCode enum size mismatch: " + type.name + "\");\n";
+                    if (type.alignment != 0)
+                        result += "static_assert(alignof(" + type.name + ") == " + std::to_string(type.alignment) +
+                                  ", \"ReCode enum alignment mismatch: " + type.name + "\");\n";
                     break;
+                }
                 case core::DataTypeKind::typedef_type:
                     result += "using " + type.name + " = " + source_type_spelling_for_id(type.element_type) + ";\n";
                     break;
@@ -5791,6 +5923,44 @@ private:
         return spelling(id, active);
     }
 
+    /// Produces a valid C++ declarator for arrays and pointers while preserving the caller's stable source name.
+    /// @param id Stable ID of the data type being declared.
+    /// @param declarator Name or abstract declarator to place in the generated declaration.
+    /// @return A C++ declaration such as `uint32_t values[4]` or `uint32_t (*pointer)[4]`.
+    [[nodiscard]] std::string source_type_declaration_for_id(std::string_view id, std::string declarator) const {
+        const std::function<std::string(std::string_view, std::string, std::set<std::string>&)> declare =
+            [this, &declare](std::string_view current_id, std::string current_declarator,
+                             std::set<std::string>& active) {
+                if (!facade_)
+                    return std::string{current_id} + " " + current_declarator;
+                const auto type = facade_->query()->data_type(current_id);
+                if (!type)
+                    return std::string{current_id} + " " + current_declarator;
+                if (!active.insert(type->id).second)
+                    return type->name + " " + current_declarator;
+
+                std::string result;
+                if (type->kind == core::DataTypeKind::pointer) {
+                    const auto target = facade_->query()->data_type(type->element_type);
+                    // Parentheses are required because array binding has higher precedence than pointer binding.
+                    current_declarator = target && target->kind == core::DataTypeKind::array
+                                             ? "(*" + current_declarator + ")"
+                                             : "*" + current_declarator;
+                    result = declare(type->element_type, std::move(current_declarator), active);
+                } else if (type->kind == core::DataTypeKind::array) {
+                    current_declarator += "[" + std::to_string(type->element_count) + "]";
+                    result = declare(type->element_type, std::move(current_declarator), active);
+                } else {
+                    result = type->name + " " + current_declarator;
+                }
+
+                active.erase(type->id);
+                return result;
+            };
+        std::set<std::string> active;
+        return declare(id, std::move(declarator), active);
+    }
+
     /// Resolves a stable data-type ID to the complete C++ spelling used by DTOs.
     [[nodiscard]] std::string type_name_for_id(std::string_view id) const {
         const std::function<std::pair<std::string, core::DataTypeKind>(std::string_view, std::set<std::string>&)>
@@ -5886,7 +6056,11 @@ private:
     /// Converts one canonical descriptor into the editor detail DTO.
     [[nodiscard]] JsonValue type_detail(const core::DataTypeDescriptor& type) const {
         auto result = type_summary(type).object();
+        std::uint64_t computed_size = 0;
+        for (const auto& field : type.fields)
+            computed_size = std::max(computed_size, static_cast<std::uint64_t>(field.offset) + field.length);
         result.emplace("size", static_cast<std::int64_t>(type.size));
+        result.emplace("computedSize", static_cast<std::int64_t>(computed_size));
         result.emplace("alignment", static_cast<std::int64_t>(type.alignment));
         result.emplace("signed", type.signed_value);
         result.emplace("category", type.path);
@@ -6061,12 +6235,14 @@ private:
             type.kind = parse_type_kind(kind->string());
         }
         if (const auto* size = source->find("size"); size != nullptr) {
-            if (!size->is_number() || size->integer() < 0)
+            if (!size->is_number() || size->integer() < 0 ||
+                static_cast<std::uint64_t>(size->integer()) > std::numeric_limits<std::uint32_t>::max())
                 throw RpcError{-32602, "type.size must be a non-negative integer"};
             type.size = static_cast<std::uint32_t>(size->integer());
         }
         if (const auto* alignment = source->find("alignment"); alignment != nullptr) {
-            if (!alignment->is_number() || alignment->integer() < 0)
+            if (!alignment->is_number() || alignment->integer() < 0 ||
+                static_cast<std::uint64_t>(alignment->integer()) > std::numeric_limits<std::uint32_t>::max())
                 throw RpcError{-32602, "type.alignment must be a non-negative integer"};
             type.alignment = static_cast<std::uint32_t>(alignment->integer());
         }
@@ -6104,6 +6280,11 @@ private:
                 const auto field_type = descriptor_string(value, "typeId");
                 if (field_type.empty() || (field_type != type.id && !facade_->query()->data_type(field_type)))
                     throw RpcError{-32602, "Field references an unknown data type"};
+                if (field_type == type.id)
+                    throw RpcError{-32602, "A data type cannot contain itself by value; use a pointer type"};
+                const auto referenced_type = facade_->query()->data_type(field_type);
+                if (!referenced_type || referenced_type->size == 0)
+                    throw RpcError{-32602, "Field type has no known positive storage size"};
                 const auto* offset = value.find("offset");
                 if (offset == nullptr || !offset->is_number() || offset->integer() < 0)
                     throw RpcError{-32602, "Field offset must be a non-negative integer"};
@@ -6119,7 +6300,8 @@ private:
                 const auto bit_size = number("bitSize", 0);
                 constexpr auto maximum_field_value = std::numeric_limits<std::uint32_t>::max();
                 if (bit_offset < 0 || bit_size < 0 || static_cast<std::uint64_t>(bit_offset) > maximum_field_value ||
-                    static_cast<std::uint64_t>(bit_size) > maximum_field_value)
+                    static_cast<std::uint64_t>(bit_size) > maximum_field_value || offset->integer() < 0 ||
+                    static_cast<std::uint64_t>(offset->integer()) > maximum_field_value)
                     throw RpcError{-32602, "Bit-field offsets and sizes must be within the unsigned 32-bit range"};
                 if (bit_size != 0) {
                     if (type.kind == core::DataTypeKind::union_type)
@@ -6133,12 +6315,12 @@ private:
                         throw RpcError{-32602, "Bit-field size exceeds the selected integer type"};
                 }
                 const auto field_id = descriptor_string(value, "id", type.id + ".field." + std::to_string(index));
-                type.fields.push_back(
-                    core::DataTypeField{field_id, field_name, field_type, static_cast<std::uint32_t>(offset->integer()),
-                                        static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("length", 0))),
-                                        static_cast<std::uint32_t>(bit_offset), static_cast<std::uint32_t>(bit_size),
-                                        static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("ordinal", index))),
-                                        descriptor_string(value, "comment")});
+                const auto derived_length = referenced_type->size;
+                type.fields.push_back(core::DataTypeField{
+                    field_id, field_name, field_type, static_cast<std::uint32_t>(offset->integer()), derived_length,
+                    static_cast<std::uint32_t>(bit_offset), static_cast<std::uint32_t>(bit_size),
+                    static_cast<std::uint32_t>(std::max<std::int64_t>(0, number("ordinal", index))),
+                    descriptor_string(value, "comment")});
             }
         }
         if (const auto* values = source->find("enumValues"); values != nullptr) {

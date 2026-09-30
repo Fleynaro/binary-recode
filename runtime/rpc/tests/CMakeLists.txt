@@ -11,6 +11,7 @@ target_compile_features(recode_runtime_rpc_tests PRIVATE cxx_std_23)
 target_compile_definitions(recode_runtime_rpc_tests PRIVATE
     RECODE_RUNTIME_RPC_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/test_analyzers_integration.exe"
     RECODE_RUNTIME_RPC_BACKEND_PATH="$<TARGET_FILE:recode-backend>"
+    RECODE_RUNTIME_RPC_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
 )
 # Relinking after the checked-in PE changes reruns the post-build fixture copy, preventing stale RPC integration inputs.
 set_property(TARGET recode_runtime_rpc_tests APPEND PROPERTY LINK_DEPENDS
