@@ -133,16 +133,58 @@ struct DataTypeDescriptor {
     std::uint64_t revision{};
 };
 
-/// Validates composite field storage, bit ranges, overlap, and declared type size.
-/// Returns an English diagnostic when the proposed layout is invalid; a zero type size means "infer later".
+/// Validates type alignment, enum width/range, composite storage, bit ranges, and layout overlap.
+/// Returns an English diagnostic when the proposed descriptor is internally inconsistent.
 [[nodiscard]] inline std::optional<std::string> validate_data_type_layout(const DataTypeDescriptor& type) {
+    if (type.alignment != 0 && !std::has_single_bit(type.alignment))
+        return "Type alignment must be zero or a power of two";
+    if (type.size != 0 && type.alignment != 0 && type.size % type.alignment != 0)
+        return "Declared type size must be a multiple of its alignment";
+    if (type.kind == DataTypeKind::enumeration) {
+        if (type.size != 1 && type.size != 2 && type.size != 4 && type.size != 8)
+            return "Enumeration underlying size must be 1, 2, 4, or 8 bytes";
+        std::set<std::string> names;
+        const auto bits = type.size * 8U;
+        for (const auto& value : type.enum_values) {
+            if (!names.insert(value.name).second)
+                return "Enumeration member name '" + value.name + "' is duplicated";
+            if (type.signed_value) {
+                const auto minimum =
+                    bits == 64U ? std::numeric_limits<std::int64_t>::min() : -(std::int64_t{1} << (bits - 1U));
+                const auto maximum =
+                    bits == 64U ? std::numeric_limits<std::int64_t>::max() : (std::int64_t{1} << (bits - 1U)) - 1;
+                if (value.value < minimum || value.value > maximum)
+                    return "Enumeration member '" + value.name + "' exceeds the signed underlying type range";
+            } else {
+                const auto maximum = bits == 64U ? static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+                                                 : (std::uint64_t{1} << bits) - 1U;
+                if (value.value < 0 || static_cast<std::uint64_t>(value.value) > maximum)
+                    return "Enumeration member '" + value.name +
+                           "' exceeds the supported unsigned underlying type range";
+            }
+        }
+        return std::nullopt;
+    }
+    if (type.kind == DataTypeKind::function_definition && type.function_signature) {
+        std::set<std::string> names;
+        for (const auto& parameter : type.function_signature->parameters) {
+            if (!names.insert(parameter.name).second)
+                return "Function parameter name '" + parameter.name + "' is duplicated";
+        }
+        return std::nullopt;
+    }
     if (type.kind != DataTypeKind::structure && type.kind != DataTypeKind::union_type)
         return std::nullopt;
     if (type.kind == DataTypeKind::union_type &&
         std::ranges::any_of(type.fields, [](const auto& field) { return field.bit_size != 0; }))
         return "Bit-fields are not supported in unions";
     std::uint64_t maximum_end = 0;
+    std::set<std::string> field_names;
     for (const auto& field : type.fields) {
+        if (!field_names.insert(field.name).second)
+            return "Composite field name '" + field.name + "' is duplicated";
+        if (type.kind == DataTypeKind::union_type && field.offset != 0)
+            return "Union field '" + field.name + "' must start at byte offset zero";
         if (field.length == 0)
             return "Field '" + field.name + "' must have a positive storage length";
         if (field.bit_size == 0 && field.bit_offset != 0)
@@ -165,7 +207,8 @@ struct DataTypeDescriptor {
                     continue;
                 const auto& left_field = type.fields[left];
                 const auto& right_field = type.fields[right];
-                if (left_field.bit_size == 0 || right_field.bit_size == 0)
+                if (left_field.bit_size == 0 || right_field.bit_size == 0 || left_field.offset != right_field.offset ||
+                    left_field.length != right_field.length || left_field.type_id != right_field.type_id)
                     return "Structure fields '" + left_field.name + "' and '" + right_field.name + "' overlap";
                 const auto left_bit_start = static_cast<std::uint64_t>(left_field.offset) * 8U + left_field.bit_offset;
                 const auto right_bit_start =

@@ -170,7 +170,9 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   than creating a visible datatype; its generated declaration/header are
   regenerated and reported as changed files. Function and parameter comments are
   rendered above the generated declaration and expose comment source-map targets
-  for F2 and the native `Edit Comment` context action. Native decompiler
+  for F2 and the native `Edit Comment` context action. Signature-local parameter
+  IDs are persisted with function events so table rows keep their identity when
+  declaration order changes. Native decompiler
   placeholders (`undefined`, `undefined1`, `undefined2`, `undefined4`, and `undefined8`) are
   projected as editable unknown types so signature recovery can retain the
   decompiler's parameter list until a user assigns more specific types.
@@ -184,6 +186,15 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   mutation identifiers, changed/invalidated/removed file counts, revision, and
   returned changed paths up to 4 KiB. Read completion summaries remain DEBUG;
   request and response payloads are not logged.
+
+Type descriptors are checked for contradictory layouts before persistence.
+Field storage lengths are derived from the referenced type, composite offsets
+remain absolute, enums are checked against supported signed/unsigned widths,
+and union members must share offset zero. `type/get` reports both declared
+`size` and field-derived `computedSize`; generated readonly headers synthesize
+byte/bit gaps and assert representable sizes, alignments, and ordinary offsets.
+C++ bitfield positions remain compiler and ABI specific even when their
+declared range and storage size pass validation.
 
 ## Validation
 

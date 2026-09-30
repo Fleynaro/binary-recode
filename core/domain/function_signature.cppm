@@ -14,6 +14,8 @@ struct FunctionParameter {
     std::uint32_t ordinal{};
     bool indirect{};
     std::string comment;
+    /// Stable signature-local row identity retained when parameters change order.
+    std::string id;
 };
 
 /// Names an ABI calling convention and its stable resource identity.

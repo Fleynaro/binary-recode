@@ -120,5 +120,76 @@ TEST(CoreDataTypeTest, UnionLayoutRejectsBitFields) {
     EXPECT_NE(validation->find("not supported in unions"), std::string::npos);
 }
 
+/// Verifies enum values are checked against their declared signed underlying width and duplicate identifiers fail.
+TEST(CoreDataTypeTest, EnumValidationRejectsDuplicateNamesAndUnderlyingRangeErrors) {
+    DataTypeDescriptor type;
+    type.id = "type.small-enum";
+    type.name = "SmallEnum";
+    type.kind = DataTypeKind::enumeration;
+    type.size = 1;
+    type.alignment = 1;
+    type.signed_value = true;
+    type.enum_values = {{"enum.low", "Low", -128, 0, ""}, {"enum.high", "High", 127, 1, ""}};
+    EXPECT_FALSE(validate_data_type_layout(type).has_value());
+
+    type.enum_values[1].value = 128;
+    ASSERT_TRUE(validate_data_type_layout(type).has_value());
+    EXPECT_NE(validate_data_type_layout(type)->find("underlying type range"), std::string::npos);
+
+    type.enum_values[1].name = "Low";
+    type.enum_values[1].value = 0;
+    ASSERT_TRUE(validate_data_type_layout(type).has_value());
+    EXPECT_NE(validate_data_type_layout(type)->find("duplicated"), std::string::npos);
+}
+
+/// Verifies fixed enum storage rejects unsupported widths and unsigned negative constants.
+TEST(CoreDataTypeTest, EnumValidationRejectsUnsupportedWidthAndNegativeUnsignedValues) {
+    DataTypeDescriptor type;
+    type.id = "type.wide-enum";
+    type.name = "WideEnum";
+    type.kind = DataTypeKind::enumeration;
+    type.size = 3;
+    type.alignment = 1;
+    ASSERT_TRUE(validate_data_type_layout(type).has_value());
+    EXPECT_NE(validate_data_type_layout(type)->find("size must be 1, 2, 4, or 8"), std::string::npos);
+
+    type.size = 2;
+    type.alignment = 2;
+    type.enum_values = {{"enum.negative", "Negative", -1, 0, ""}};
+    ASSERT_TRUE(validate_data_type_layout(type).has_value());
+    EXPECT_NE(validate_data_type_layout(type)->find("unsigned underlying type range"), std::string::npos);
+}
+
+/// Verifies fields that overlap in bytes cannot claim separate bitfield storage units inside one composite.
+TEST(CoreDataTypeTest, CompositeLayoutRejectsBitFieldsFromDifferentOverlappingStorageUnits) {
+    DataTypeDescriptor type;
+    type.id = "type.storage-units";
+    type.name = "StorageUnits";
+    type.kind = DataTypeKind::structure;
+    type.size = 8;
+    type.alignment = 4;
+    type.fields = {
+        {"field.low", "low", "type.uint32", 0, 4, 0, 1, 0, ""},
+        {"field.high", "high", "type.uint32", 1, 4, 0, 1, 1, ""},
+    };
+    const auto validation = validate_data_type_layout(type);
+    ASSERT_TRUE(validation.has_value());
+    EXPECT_NE(validation->find("overlap"), std::string::npos);
+}
+
+/// Verifies union members retain the common zero offset required by a C++ union declaration.
+TEST(CoreDataTypeTest, UnionLayoutRejectsNonzeroMemberOffset) {
+    DataTypeDescriptor type;
+    type.id = "type.offset-union";
+    type.name = "OffsetUnion";
+    type.kind = DataTypeKind::union_type;
+    type.size = 8;
+    type.alignment = 4;
+    type.fields = {{"field.member", "member", "type.uint32", 4, 4, 0, 0, 0, ""}};
+    const auto validation = validate_data_type_layout(type);
+    ASSERT_TRUE(validation.has_value());
+    EXPECT_NE(validation->find("offset zero"), std::string::npos);
+}
+
 } // namespace
 } // namespace recode::core::tests

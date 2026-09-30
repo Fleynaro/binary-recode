@@ -1794,6 +1794,137 @@ No findings.
 - [x] No critical, high, medium, or low finding IDs are open from this task diff.
 - [x] No source remediation is proposed for this review.
 
+
+---
+
+# Task-Specific Review: Runtime RPC Backend and Projection (2026-09-30)
+
+- Reviewer: Codex agent (/root).
+- Scope: uncommitted redesign diff on branch re/type-editors-redesign-20260930, reviewed against its base; paired frontend branch re-vscode/type-editors-redesign-20260930.
+- Assumptions: existing model, projection, revision, event and RPC ownership remain canonical; C++ projection is validated against configured MSVC x64 only.
+
+## Review Checklist
+
+- [x] Scope confirmed for this module.
+- [x] Source inspection completed: [backend_service.cppm](backend_service.cppm), [API](API.md), [README](README.md), [RPC integration tests](tests/backend_service_integration_tests.cppm)
+- [x] Relevant tests inspected: RPC validation, layout code generation, prototype updates, storage reporting, and API/documentation updates were inspected.
+- [x] Validation status reviewed and recorded below.
+- [x] Finding remediation status recorded; no confirmed defect found in this module's task diff.
+- [x] Final follow-up decision recorded.
+
+## Findings
+
+### critical
+
+No findings.
+
+### high
+
+No findings.
+
+### medium
+
+No findings.
+
+### low
+
+No findings.
+
+## Verified Strengths
+
+- [x] API rejects contradictory layouts before mutation and reports computed size/storage where available.
+- [x] Generated aggregate headers represent explicit gaps and declared extent, with size/alignment/ordinary-field-offset assertions.
+- [x] Reordered parameters do not retain stale ABI locations; the API emits only backend-reported storage.
+- [x] Generated arrays, nested declarations, bitfields and unions were compiled and checked against MSVC x64.
+
+## Reviewed Areas with No Findings
+
+RPC validation, layout code generation, prototype updates, storage reporting, and API/documentation updates were inspected.
+
+## Validation Results
+
+Final cmd /c build.bat all passed 56/56 CTest targets in 502.54 s. Core/RPC formatters passed. cmd /c tidy.bat rpc --check exited 0, processed one translation unit, and skipped 22 MSVC IFC module consumers.
+
+## Unresolved Questions
+
+- None blocking the reviewed scope. Generator evidence is for the supported MSVC x64 configuration only. Arbitrary user-defined ABI storage is not accepted by the current native API and remains unavailable in the UI.
+
+## Areas Not Inspected
+
+- No modified file within the listed module scope was deferred; unrelated files and behavior outside this task diff were not reviewed.
+
+## Residual Risks
+
+- Only Windows MSVC x64 was available for generated layout compile/runtime validation.
+- Enum storage remains signed 64-bit; unsigned 64-bit values above INT64_MAX are outside the existing persisted model.
+
+## Remediation Tracking and Final Follow-up Decision
+
+- [x] No critical, high, medium, or low finding IDs are open from this task diff.
+- [x] No source remediation is proposed for this review.
+
+## Follow-up Review: Type Mutation Validation Gate (2026-09-30 UTC)
+
+### Review Record
+
+- [x] Scope confirmed: inspected the existing RPC validation path for type create/update and the existing bit-field update path while assessing whether this UX task needed backend changes.
+- [x] Reviewer: Codex implementation self-review.
+- [x] Reviewed diff: read-only inspection of [`backend_service.cppm`](backend_service.cppm); this task made no backend source changes.
+- [x] Assumptions: parsed descriptors are the authoritative values passed to create/update; `core::validate_data_type_layout` remains the common consistency contract.
+- [x] Source inspection: `parse_type_descriptor` invokes layout validation before return at `backend_service.cppm:6412`; type create/update both use this parser at `:6539` and `:6570`; the bit-field mutation path validates before persistence at `:5424`.
+- [x] Test inspection: relevant layout cases in [`data_type_tests.cppm`](../../core/tests/data_type_tests.cppm) were reviewed.
+- [x] Validation status: no backend code was changed, so no native build/test command was run for this frontend-focused follow-up.
+- [x] Areas not inspected: unrelated RPCs and error mapping outside type descriptor validation.
+
+### Findings By Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] Invalid type layouts are rejected before the create/update persistence path through the shared validator.
+- [x] Field bit ranges and bit-field edits are checked before the edited type is committed.
+- [x] The validation errors flow through the existing RPC invalid-parameter error path, allowing the UI to report a rejected mutation.
+
+### Reviewed Areas With No Findings
+
+- [x] Descriptor validation in [`parse_type_descriptor`](backend_service.cppm#L6412).
+- [x] Type mutation handlers [`type_create`](backend_service.cppm#L6539) and [`type_update`](backend_service.cppm#L6570).
+- [x] Bit-field mutation validation in [`backend_service.cppm`](backend_service.cppm#L5424).
+
+### Validation Results
+
+- [x] Read-only source inspection confirmed the shared validation gate and existing tests; no C++ source or test was modified.
+- [x] Native backend build and tests were not run because this task introduced no backend changes.
+
+### Unresolved Questions
+
+- [x] No backend validation question blocks the requested UI behavior.
+
+### Residual Risks
+
+- [x] This review only covers the existing type validation boundary; unrelated RPC behavior was not audited.
+
+### Remediation Tracking and Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are open from this review.
+- [x] No low finding requires remediation.
+- [x] No backend source remediation is proposed for this task.
+
 ## Implementation Self-Review — Analyzer Fixture Type Seeding (2026-09-30 UTC)
 
 ### Review Record

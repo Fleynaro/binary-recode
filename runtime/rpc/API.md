@@ -169,14 +169,17 @@ The backend adds `image.preferredImageBase` to `workspace/load`; the existing `i
 
 `FunctionMetadata.prototype` is present when the native or decompiled declaration
 can be recovered. The prototype shape contains `returnTypeId`, `returnTypeName`,
-ordered `parameters` (`id`, `name`, `typeId`, `displayType`, `ordinal`, and
-optional `comment`), optional function-level `comment`, `callingConvention`,
-optional `compilerSpecId`, and the `varargs`, `noReturn`, `inline`, and `thisCall`
-flags. `function/prototype/set`
-validates referenced type IDs and C++ parameter identifiers, then executes
-`AssignFunctionSignature`. Compatible existing ABI storage is retained for
-unchanged parameters; storage is not reused after calling-convention or type
-changes. The prototype is function state and does not create a visible
+ordered `parameters` (`id`, `name`, `typeId`, `displayType`, `ordinal`,
+optional `comment`, and ABI `storage` when one register, stack, or RAM location
+is known), optional function-level `comment`, `callingConvention`, optional
+`compilerSpecId`, and the `varargs`, `noReturn`, `inline`, and `thisCall` flags.
+Storage is omitted when the backend cannot describe one supported location;
+clients must present that state as unavailable rather than infer a register.
+`function/prototype/set` validates referenced type IDs, unique C++ parameter
+identifiers and stable parameter IDs, and a non-empty calling convention, then executes
+`AssignFunctionSignature`. Compatible existing ABI storage is retained only
+when a parameter's type and ordinal still match; storage is not reused after
+calling-convention or type changes. Parameter IDs are serialized with function events and remain attached to rows when declaration order changes. Older events without IDs replay with empty IDs, and the RPC view supplies ordinal-based IDs until the next edit. The prototype is function state and does not create a visible
 function-signature datatype. Omitting the function-level comment preserves its
 saved value; an empty string clears it.
 
@@ -231,7 +234,19 @@ project returns `-32001`.
 
 ### Data Types and Type Files
 
-`DataTypeKindWire` is one of `primitive`, `pointer`, `array`, `struct`, `union`, `enum`, `typedef`, or `function-signature`. A `TypeDetail` includes identity/name/kind, path/category/size/alignment, fields and enum values, optional pointer/array target metadata or function signature, dependency references, optional generated `fileBinding`, and revision. A field contains ID/name/type ID, byte offset/length, optional bit layout/ordinal/comment. Enum values are decimal strings to preserve signed 64-bit values. Generated type files are backend-owned read-only headers.
+`DataTypeKindWire` is one of `primitive`, `pointer`, `array`, `struct`, `union`, `enum`, `typedef`, or `function-signature`. A `TypeDetail` includes identity/name/kind, path/category/declared size/alignment, `computedSize` for the maximum field end before synthesized padding, fields and enum values, optional pointer/array target metadata or function signature, dependency references, optional generated `fileBinding`, and revision. A field contains ID/name/type ID, byte offset and backend-derived storage length, optional bit layout/ordinal/comment. Type mutations ignore a submitted field length and derive it from the referenced type; by-value self references and fields whose type has no known positive size are rejected. Enum values are decimal strings to preserve signed 64-bit values. Generated type files are backend-owned read-only headers.
+
+Type mutations reject invalid type alignments, unsupported enum widths (only 1,
+2, 4, and 8 bytes are represented), duplicate enum and composite member names,
+out-of-range enum values, overlapping structure members, and union members not
+starting at byte offset zero. Structure bitfields may overlap in bytes only
+when they share an identical storage unit and their bit ranges do not overlap.
+Generated composite headers synthesize byte gaps and trailing storage without
+persisting those bytes as members, and emit size/alignment/ordinary-field-offset
+`static_assert`s. Synthetic unnamed bitfields retain declared bit gaps. Native
+C++ bitfield allocation remains implementation-defined; assertions verify
+overall size, alignment, and ordinary member offsets, but cannot prove each
+bitfield's runtime bit position on every compiler or target ABI.
 
 | Method | Parameters | Result and behavior |
 |---|---|---|

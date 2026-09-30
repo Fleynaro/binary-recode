@@ -57,7 +57,8 @@ TEST(CoreEventTest, FunctionStateEventPreservesCompletePrototype) {
                           {StorageLocation{"register", 0x08, 4}, StorageLocation{"stack", 0x20, 4}},
                           0,
                           true,
-                          "input value"});
+                          "input value",
+                          "parameter.value"});
     function.signature = signature;
 
     const auto fields = events::decode_fields(
@@ -71,6 +72,7 @@ TEST(CoreEventTest, FunctionStateEventPreservesCompletePrototype) {
     EXPECT_EQ(fields.at("signature.return_storage.1.space"), "register");
     EXPECT_EQ(fields.at("signature.parameter.0.indirect"), "1");
     EXPECT_EQ(fields.at("signature.parameter.0.comment"), "input value");
+    EXPECT_EQ(fields.at("signature.parameter.0.id"), "parameter.value");
     EXPECT_EQ(fields.at("signature.parameter.0.storage_count"), "2");
     EXPECT_EQ(fields.at("signature.parameter.0.storage.1.space"), "stack");
 }

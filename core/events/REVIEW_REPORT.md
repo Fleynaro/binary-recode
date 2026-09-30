@@ -116,3 +116,70 @@
 ### Final Follow-up Decision
 
 - [x] No critical, high, or medium finding from this diff requires remediation; unrelated historical findings already recorded elsewhere in this report were not reassessed.
+
+
+---
+
+# Task-Specific Review: Function Events (2026-09-30)
+
+- Reviewer: Codex agent (/root).
+- Scope: uncommitted redesign diff on branch re/type-editors-redesign-20260930, reviewed against its base; paired frontend branch re-vscode/type-editors-redesign-20260930.
+- Assumptions: existing model, projection, revision, event and RPC ownership remain canonical; C++ projection is validated against configured MSVC x64 only.
+
+## Review Checklist
+
+- [x] Scope confirmed for this module.
+- [x] Source inspection completed: [function_events.cppm](function_events.cppm), [event codec tests](../tests/event_codec_tests.cppm), [projection replay](../../runtime/projections/software_model_projection.cppm)
+- [x] Relevant tests inspected: Event serialization and compatibility tests were inspected for stable signature-local parameter identity.
+- [x] Validation status reviewed and recorded below.
+- [x] Finding remediation status recorded; no confirmed defect found in this module's task diff.
+- [x] Final follow-up decision recorded.
+
+## Findings
+
+### critical
+
+No findings.
+
+### high
+
+No findings.
+
+### medium
+
+No findings.
+
+### low
+
+No findings.
+
+## Verified Strengths
+
+- [x] Parameter IDs are serialized with signatures so a reorder does not detach identity from parameter data.
+- [x] Event field encoding remains additive and is tested through the existing codec path.
+
+## Reviewed Areas with No Findings
+
+Event serialization and compatibility tests were inspected for stable signature-local parameter identity.
+
+## Validation Results
+
+Focused core event codec test passed; final cmd /c build.bat all passed 56/56 CTest targets. Core clang-tidy skipped MSVC IFC consumers.
+
+## Unresolved Questions
+
+- None blocking the reviewed scope. Older events do not carry parameter IDs; projection supplies a deterministic index-based fallback when replaying them.
+
+## Areas Not Inspected
+
+- No modified file within the listed module scope was deferred; unrelated files and behavior outside this task diff were not reviewed.
+
+## Residual Risks
+
+- Only Windows MSVC x64 was available for generated layout compile/runtime validation.
+- Enum storage remains signed 64-bit; unsigned 64-bit values above INT64_MAX are outside the existing persisted model.
+
+## Remediation Tracking and Final Follow-up Decision
+
+- [x] No critical, high, medium, or low finding IDs are open from this task diff.
+- [x] No source remediation is proposed for this review.
