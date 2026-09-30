@@ -1367,3 +1367,60 @@ No findings.
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs are proposed for remediation from this review addendum.
+
+## Self-Review Addendum: PacketControlFlags RPC Integration (2026-09-29 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: `BitFieldPointerTypeRendersFixtureReadsAndWrites` assertions and type-file binding in the uncommitted diff against base `5d83081`.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-29 UTC.
+- [x] Assumptions: `types/player.h` is the intended generated header path for this fixture; the fixture's pointer prototype uses the created four-field bitfield.
+- [x] Source inspected: [backend_service_integration_tests.cppm](tests/backend_service_integration_tests.cppm), including type creation, prototype assignment, source regeneration, and header assertions.
+- [x] Test inspection: all four named bitfield member accesses and the incorrect dot form are checked.
+- [x] Validation status: focused real RPC integration test passed after rebuilding the test binary.
+- [x] Areas not inspected: the frontend's real E2E flow was not run by request; the live ready instance was no longer discoverable after build/test.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Finding Remediation Status
+
+- [x] No finding IDs are open in this diff.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] The test creates the exact `PacketControlFlags` layout at `types/player.h` and assigns it to the compiled fixture mutator through runtime service RPC.
+- [x] Generated decompiled source must contain `flags->enabled`, `flags->mode`, `flags->retry_count`, and `flags->payload_class`, and must not contain `flags.payload_class`.
+- [x] Generated header assertions confirm the 1/3/4/8-bit widths.
+
+### Validation Results
+
+- [x] `build.bat rpc --gtest_filter=BackendServiceIntegrationTest.BitFieldPointerTypeRendersFixtureReadsAndWrites`: passed; 1/1 CTest target, 39.80 seconds CTest time.
+- [x] `format.bat rpc`: passed for 23 files.
+- [x] `tidy.bat rpc --check`: exited 0; 1 translation unit analyzed and 22 MSVC module consumers skipped.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No question blocks the RPC regression test.
+- [x] The RPC-created `recode/types/player.h` was verified in the live ready session. That temporary source directory was removed when the session ended; the current `rpc-agent discover` reports no live instance. The integration test now recreates and verifies the same path for repeatable validation.
+- [x] The user can repeat type creation in the next `dev:extension:real:ready` session; no frontend E2E was executed.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.

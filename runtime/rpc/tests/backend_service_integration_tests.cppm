@@ -2773,7 +2773,7 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
         {"kind", "struct"},
         {"size", std::int64_t{4}},
         {"alignment", std::int64_t{4}},
-        {"fileId", "type-file.rpc.bitfield.packet-control"},
+        {"fileId", "type-file.player"},
         {"fields", JsonValue{JsonValue::Array{object({{"id", "field.rpc.bitfield.packet-control.enabled"},
                                                       {"name", "enabled"},
                                                       {"typeId", "type.uint4"},
@@ -2807,16 +2807,16 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
                                                       {"bitSize", std::int64_t{8}},
                                                       {"ordinal", std::int64_t{3}}})}}},
     });
-    static_cast<void>(service().handle(
-        "type/create", object({{"type", structure}, {"relativePath", "types/rpc-bitfield-packet-control.h"}})));
-    static_cast<void>(service().handle(
-        "type/create", object({{"type", object({{"id", "type.rpc.bitfield.packet-control-pointer"},
-                                                {"name", "PacketControlFlagsPtr"},
-                                                {"kind", "pointer"},
-                                                {"size", std::int64_t{8}},
-                                                {"alignment", std::int64_t{8}},
-                                                {"targetTypeId", "type.rpc.bitfield.packet-control"},
-                                                {"fileId", "type-file.rpc.bitfield.packet-control-pointer"}})}})));
+    static_cast<void>(
+        service().handle("type/create", object({{"type", structure}, {"relativePath", "types/player.h"}})));
+    static_cast<void>(
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.bitfield.packet-control-pointer"},
+                                                                 {"name", "PacketControlFlagsPtr"},
+                                                                 {"kind", "pointer"},
+                                                                 {"size", std::int64_t{8}},
+                                                                 {"alignment", std::int64_t{8}},
+                                                                 {"targetTypeId", "type.rpc.bitfield.packet-control"},
+                                                                 {"fileId", "type-file.player"}})}})));
     const JsonValue::Array parameters{
         object({{"id", "flags"},
                 {"name", "flags"},
@@ -2841,8 +2841,8 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
     const auto decompiled_source = read_source();
     for (const auto field_name : {"flags->enabled", "flags->mode", "flags->retry_count", "flags->payload_class"})
         EXPECT_NE(decompiled_source.find(field_name), std::string::npos) << decompiled_source;
-    const auto type_path =
-        std::filesystem::path(source_tree.at("rootPath").string()) / "types" / "rpc-bitfield-packet-control.h";
+    EXPECT_EQ(decompiled_source.find("flags.payload_class"), std::string::npos) << decompiled_source;
+    const auto type_path = std::filesystem::path(source_tree.at("rootPath").string()) / "types" / "player.h";
     std::ifstream type_file(type_path, std::ios::binary);
     ASSERT_TRUE(type_file) << "Unable to read generated bitfield type header: " << type_path;
     const std::string type_header((std::istreambuf_iterator<char>(type_file)), std::istreambuf_iterator<char>());

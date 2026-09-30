@@ -613,6 +613,62 @@ Reviewed diff: task worktree changes against the current base revision
 #### Residual risks and follow-up decision
 
 - [x] Final follow-up decision: no critical, high, or medium remediation is required by this review. If high-bit address offsets need first-class querying, preserve them as canonical hexadecimal strings or define a typed unsigned-address export contract.
+
+## Self-Review Addendum: Pointer Bitfield Stores (2026-09-29 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: the uncommitted bitfield member-syntax correction in `src/interface_runtime.cppm`, relative to reviewed base `5d83081`.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-29 UTC.
+- [x] Assumptions: byte offsets in `TypeBitField::bits` describe the storage unit; a STORE may address an interior byte of that unit when updating a sub-byte field.
+- [x] Source inspected: [`interface_runtime.cppm`](src/interface_runtime.cppm), `BitFieldExpression` recovery in the local native implementation, and original Ghidra `printc.cc` behavior.
+- [x] Test inspection: the new pointer-store regression plus existing extraction and original bitfield datatests.
+- [x] Validation status: focused decompiler build/test passed after the final formatting pass.
+- [x] Areas not inspected: other architectures and compiler-specific structure packing were not exhaustively compared.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Finding Remediation Status
+
+- [x] No finding IDs are open in this diff.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] A PTRSUB inside the bitfield storage byte range is removed before choosing member syntax, so a pointer parameter keeps `->` for an interior-byte update.
+- [x] Existing nonzero-byte-offset bitfield extraction and original XML bitfield coverage remain enabled in the focused test filter.
+- [x] The helper remains a pure rendering decision and adds no per-operation telemetry or state.
+
+### Validation Results
+
+- [x] `.\build.bat decompiler --gtest_filter=DecompilerDatatests.OriginalBitfieldsCoverAllXmlFunctions:DecompilerDatatests.ProviderBitfieldExtraction:DecompilerDatatests.ProviderBitfieldAtNonzeroOffset:DecompilerDatatests.ProviderBitfieldStoreAtNonzeroByteOffsetUsesPointerMember`: passed, 6/6 selected CTest executables, 1.38 seconds CTest time.
+- [x] `.\format.bat decompiler`: passed for 128 files.
+- [x] `.\tidy.bat decompiler --check`: exited 0; clang-tidy skipped all 128 module consumers because of MSVC `.ifc` imports.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No unresolved question blocks this change.
+- [x] Local native tests cover the pointer parameter and interior storage byte. Full cross-architecture pointer/array syntax coverage remains outside this focused fix.
+
+### Final Follow-Up Decision
+
+- [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
 ## Self-Review Addendum: Native Bitfield Materialization (2026-09-29 UTC)
 
 ### Review Metadata and Scope

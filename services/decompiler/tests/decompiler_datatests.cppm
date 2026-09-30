@@ -2541,6 +2541,45 @@ TEST(DecompilerDatatests, ProviderBitfieldAtNonzeroOffset) {
     expect_function_body_contains(result, "damage_bitfield", "damage->health");
 }
 
+/// Verifies a byte-sized store into the second byte of a bitfield storage unit keeps pointer-member syntax.
+TEST(DecompilerDatatests, ProviderBitfieldStoreAtNonzeroByteOffsetUsesPointerMember) {
+    const std::uint64_t entry = 0x413400;
+    const std::vector<std::uint8_t> bytes{
+        0xc6, 0x41, 0x01, 0x55,       // mov byte ptr [rcx + 1], 0x55, assign the byte-wide payload field
+        0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1, provide a deterministic return value
+        0xc3,                         // return
+    };
+    TypeDescription packet_flags;
+    packet_flags.name = "PacketControlFlags";
+    packet_flags.size = 4;
+    packet_flags.alignment = 4;
+    packet_flags.kind = TypeKind::structure;
+    packet_flags.explicit_bitfield_layout = true;
+    packet_flags.bitfields = {
+        TypeBitFieldDescription{"enabled", "uint32", 1, 0, 0, 0, 4},
+        TypeBitFieldDescription{"mode", "uint32", 3, 0, 0, 1, 4},
+        TypeBitFieldDescription{"retry_count", "uint32", 4, 0, 0, 4, 4},
+        TypeBitFieldDescription{"payload_class", "uint32", 8, 0, 0, 8, 4},
+    };
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "uint32", Storage{"register", 0, 4},
+                       {PrototypeParameterDescription{"flags", "PacketControlFlags *", Storage{"register", 8, 8}}});
+    const auto metadata = make_metadata(
+        {{entry, "bitfield_store", ""}},
+        {integer_type("uint32", 4, false), packet_flags, pointer_type("PacketControlFlags *", "PacketControlFlags")},
+        {{entry, prototype}});
+    DecompilationResult result;
+    try {
+        result = decompile_embedded(entry, bytes, bytes.size(), "bitfield_store", metadata);
+    } catch (const ghidra::LowlevelError& error) {
+        FAIL() << "Nonzero-offset bitfield store failed before producing a result: " << error.explain;
+    }
+
+    expect_complete_analysis(result);
+    expect_function_body_contains(result, "bitfield_store", "flags->payload_class =");
+    expect_function_body_excludes(result, "bitfield_store", "flags.payload_class =");
+}
+
 /// Exercises the provider volatile-range contract with an unused LOAD. The
 /// original deadvolatile fixture requires this read to remain for side effects.
 /// Original fixture comment: the value returned by the LOAD is unused, but the
