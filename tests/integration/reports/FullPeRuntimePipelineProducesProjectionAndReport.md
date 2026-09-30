@@ -87,37 +87,37 @@
 
 | Space | Entry | Name | Namespace | External | No return | Status | Instructions | Body | Signature (return, parameters, ABI) | Structure |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| ram | 5368713216 | filler_engine_a |  | false | false | decoded | 4 | ram:5368713216-5368713231 | C source: void default filler_engine_a(void) | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713248 | filler_engine_b |  | false | false | decoded | 4 | ram:5368713248-5368713263 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713280 | filler_engine_c |  | false | false | decoded | 4 | ram:5368713280-5368713295 | C source: void default filler_engine_c(void) | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713312 | filler_engine_d |  | false | false | decoded | 4 | ram:5368713312-5368713327 | C source: void default filler_engine_d(void) | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713328 | ?add@Calculator@demangle_fixture@@QEAAHHH@Z |  | false | false | decoded | 4 | ram:5368713328-5368713344 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713360 | ?scale@Calculator@demangle_fixture@@SAHH@Z |  | false | false | decoded | 4 | ram:5368713360-5368713375 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713392 | ?combine@overload_fixture@@YAHHH@Z |  | false | false | decoded | 3 | ram:5368713392-5368713397 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713408 | ?combine@overload_fixture@@YAMMM@Z |  | false | false | decoded | 4 | ram:5368713408-5368713424 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713440 | callback_add |  | false | false | decoded | 2 | ram:5368713440-5368713443 | C source: int4 default callback_add(int4 param_1) | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713456 | callback_rotate |  | false | false | decoded | 3 | ram:5368713456-5368713461 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713472 | callback_mask |  | false | false | decoded | 4 | ram:5368713472-5368713486 | C source: uint4 default callback_mask(uint4 param_1) | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713504 | overloaded_sum |  | false | false | decoded | 3 | ram:5368713504-5368713509 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713520 | overloaded_sum_float |  | false | false | decoded | 4 | ram:5368713520-5368713540 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713552 | recursive_score |  | false | false | decoded | 15 | ram:5368713552-5368713590 | C source: int4 default recursive_score(int4 param_1) | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713600 | mutual_alpha |  | false | false | decoded | 11 | ram:5368713600-5368713631 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713648 | mutual_beta |  | false | false | decoded | 11 | ram:5368713648-5368713680 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713696 | switch_mode |  | false | false | decoded | 9 | ram:5368713696-5368713776 | C source: undefined8 default switch_mode(undefined4 param_1) | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713824 | sparse_mode |  | false | false | decoded | 13 | ram:5368713824-5368713862 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713872 | invoke_callback |  | false | false | decoded | 6 | ram:5368713872-5368713892 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713904 | update_entity |  | false | false | decoded | 19 | ram:5368713904-5368713962 | C source: uint8 default update_entity(int8 *param_1) | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368713984 | update_entity_pointer |  | false | false | decoded | 6 | ram:5368713984-5368713999 | C source: undefined8 default update_entity_pointer(int8 param_1,int4 param_2) | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368714016 | engine_abort |  | false | false | decoded | 5 | ram:5368714016-5368714036 | C source: void default engine_abort(void) | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368714048 | abort_path_one |  | false | false | decoded | 19 | ram:5368714048-5368714095 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368714096 | abort_path_two |  | false | false | decoded | 18 | ram:5368714096-5368714143 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368714144 | abort_path_three |  | false | false | decoded | 18 | ram:5368714144-5368714191 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368714192 | resource_lookup |  | false | false | decoded | 27 | ram:5368714192-5368714311 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368714320 | system_calls |  | false | false | decoded | 10 | ram:5368714320-5368714366 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368714384 | shutdown_engine |  | false | false | decoded | 19 | ram:5368714384-5368714415 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368714416 | engine_tick |  | false | false | decoded | 148 | ram:5368714416-5368715053 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368715072 | update_packet_control_flags |  | false | false | decoded | 49 | ram:5368715072-5368715206 | <none> | blocks=0, thunk=<none>, variables=0 |
-| ram | 5368715216 | fixture_entry |  | false | false | decoded | 40 | ram:5368715216-5368715400 | <none> | blocks=0, thunk=<none>, variables=0 |
+| ram | 5368713216 | filler_engine_a |  | false | false | decoded | 4 | ram:5368713216-5368713231 | C source: void default filler_engine_a(void) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713248 | filler_engine_b |  | false | false | decoded | 4 | ram:5368713248-5368713263 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713280 | filler_engine_c |  | false | false | decoded | 4 | ram:5368713280-5368713295 | C source: void default filler_engine_c(void) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713312 | filler_engine_d |  | false | false | decoded | 4 | ram:5368713312-5368713327 | C source: void default filler_engine_d(void) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713328 | ?add@Calculator@demangle_fixture@@QEAAHHH@Z |  | false | false | decoded | 4 | ram:5368713328-5368713344 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713360 | ?scale@Calculator@demangle_fixture@@SAHH@Z |  | false | false | decoded | 4 | ram:5368713360-5368713375 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713392 | ?combine@overload_fixture@@YAHHH@Z |  | false | false | decoded | 3 | ram:5368713392-5368713397 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713408 | ?combine@overload_fixture@@YAMMM@Z |  | false | false | decoded | 4 | ram:5368713408-5368713424 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713440 | callback_add |  | false | false | decoded | 2 | ram:5368713440-5368713443 | C source: int4 default callback_add(int4 param_1) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713456 | callback_rotate |  | false | false | decoded | 3 | ram:5368713456-5368713461 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713472 | callback_mask |  | false | false | decoded | 4 | ram:5368713472-5368713486 | C source: uint4 default callback_mask(uint4 param_1) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713504 | overloaded_sum |  | false | false | decoded | 3 | ram:5368713504-5368713509 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713520 | overloaded_sum_float |  | false | false | decoded | 4 | ram:5368713520-5368713540 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713552 | recursive_score |  | false | false | decoded | 15 | ram:5368713552-5368713590 | C source: int4 default recursive_score(int4 param_1) | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368713600 | mutual_alpha |  | false | false | decoded | 11 | ram:5368713600-5368713631 | <none> | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368713648 | mutual_beta |  | false | false | decoded | 11 | ram:5368713648-5368713680 | <none> | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368713696 | switch_mode |  | false | false | decoded | 9 | ram:5368713696-5368713776 | C source: undefined8 default switch_mode(undefined4 param_1) | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368713824 | sparse_mode |  | false | false | decoded | 13 | ram:5368713824-5368713862 | <none> | blocks=6, thunk=<none>, variables=0 |
+| ram | 5368713872 | invoke_callback |  | false | false | decoded | 6 | ram:5368713872-5368713892 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713904 | update_entity |  | false | false | decoded | 19 | ram:5368713904-5368713962 | C source: uint8 default update_entity(int8 *param_1) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713984 | update_entity_pointer |  | false | false | decoded | 6 | ram:5368713984-5368713999 | C source: undefined8 default update_entity_pointer(int8 param_1,int4 param_2) | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368714016 | engine_abort |  | false | false | decoded | 5 | ram:5368714016-5368714036 | C source: void default engine_abort(void) | blocks=2, thunk=<none>, variables=0 |
+| ram | 5368714048 | abort_path_one |  | false | false | decoded | 19 | ram:5368714048-5368714095 | <none> | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368714096 | abort_path_two |  | false | false | decoded | 18 | ram:5368714096-5368714143 | <none> | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368714144 | abort_path_three |  | false | false | decoded | 18 | ram:5368714144-5368714191 | <none> | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368714192 | resource_lookup |  | false | false | decoded | 27 | ram:5368714192-5368714311 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368714320 | system_calls |  | false | false | decoded | 10 | ram:5368714320-5368714366 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368714384 | shutdown_engine |  | false | false | decoded | 19 | ram:5368714384-5368714415 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368714416 | engine_tick |  | false | false | decoded | 148 | ram:5368714416-5368715053 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368715072 | update_packet_control_flags |  | false | false | decoded | 49 | ram:5368715072-5368715206 | <none> | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368715216 | fixture_entry |  | false | false | decoded | 40 | ram:5368715216-5368715400 | <none> | blocks=3, thunk=<none>, variables=0 |
 
 ### SQLite Event Types
 
@@ -162,7 +162,7 @@
 | 85 | ListingStateChanged | sleigh | id=instruction-ram-5368715320;space=ram;address=5368715320;length=5;mnemonic=CALL;assembly=0x1400... |
 | 86 | ListingStateChanged | sleigh | id=instruction-ram-5368715325;space=ram;address=5368715325;length=6;mnemonic=MOV;assembly=ECX,dwo... |
 | 107 | ListingStateChanged | sleigh | id=instruction-ram-5368713344;space=ram;address=5368713344;length=1;mnemonic=RET;assembly=;bytes=... |
-| 108 | FunctionStateChanged | sleigh | end=5368713344;entry=5368713328;has_signature=0;id=function-5368713328;name=?add@Calculator@deman... |
+| 108 | FunctionStateChanged | sleigh | block.0.id=function-5368713328.block.0;block.0.instruction.0=5368713328;block.0.instruction.1=536... |
 | 116 | ListingStateChanged | sleigh | id=instruction-ram-5368713424;space=ram;address=5368713424;length=1;mnemonic=RET;assembly=;bytes=... |
 | 123 | ListingStateChanged | sleigh | id=instruction-ram-5368714048;space=ram;address=5368714048;length=4;mnemonic=SUB;assembly=RSP,0x2... |
 | 126 | ListingStateChanged | sleigh | id=instruction-ram-5368714061;space=ram;address=5368714061;length=2;mnemonic=JZ;assembly=0x140001... |
@@ -175,7 +175,7 @@
 | 168 | ListingStateChanged | sleigh | id=instruction-ram-5368714120;space=ram;address=5368714120;length=6;mnemonic=MOV;assembly=dword p... |
 | 171 | ListingStateChanged | sleigh | id=instruction-ram-5368714131;space=ram;address=5368714131;length=5;mnemonic=CALL;assembly=0x1400... |
 | 174 | ListingStateChanged | sleigh | id=instruction-ram-5368714138;space=ram;address=5368714138;length=1;mnemonic=INT3;assembly=;bytes... |
-| 180 | FunctionStateChanged | sleigh | end=5368714143;entry=5368714096;has_signature=0;id=function-5368714096;name=abort_path_two;no_ret... |
+| 180 | FunctionStateChanged | sleigh | block.0.id=function-5368714096.block.0;block.0.instruction.0=5368714096;block.0.instruction.1=536... |
 | 199 | ListingStateChanged | sleigh | id=instruction-ram-5368714416;space=ram;address=5368714416;length=5;mnemonic=MOV;assembly=qword p... |
 | 205 | ListingStateChanged | sleigh | id=instruction-ram-5368714430;space=ram;address=5368714430;length=2;mnemonic=PUSH;assembly=R13;by... |
 | 209 | ListingStateChanged | sleigh | id=instruction-ram-5368714443;space=ram;address=5368714443;length=2;mnemonic=MOV;assembly=EAX,ECX... |
@@ -202,11 +202,11 @@
 | 328 | ListingStateChanged | sleigh | id=instruction-ram-5368714979;space=ram;address=5368714979;length=5;mnemonic=CALL;assembly=0x1400... |
 | 335 | ListingStateChanged | sleigh | id=instruction-ram-5368715017;space=ram;address=5368715017;length=8;mnemonic=MOV;assembly=RBX,qwo... |
 | 339 | ListingStateChanged | sleigh | id=instruction-ram-5368715042;space=ram;address=5368715042;length=2;mnemonic=POP;assembly=R15;byt... |
-| 357 | FunctionStateChanged | sleigh | end=5368713263;entry=5368713248;has_signature=0;id=function-5368713248;name=filler_engine_b;no_re... |
+| 357 | FunctionStateChanged | sleigh | block.0.id=function-5368713248.block.0;block.0.instruction.0=5368713248;block.0.instruction.1=536... |
 | 358 | ListingStateChanged | sleigh | id=instruction-ram-5368713280;space=ram;address=5368713280;length=6;mnemonic=MOV;assembly=EAX,dwo... |
 | 365 | ListingStateChanged | sleigh | id=instruction-ram-5368713321;space=ram;address=5368713321;length=6;mnemonic=MOV;assembly=dword p... |
 | 383 | ListingStateChanged | sleigh | id=instruction-ram-5368713625;space=ram;address=5368713625;length=2;mnemonic=INC;assembly=EAX;byt... |
-| 386 | FunctionStateChanged | sleigh | end=5368713631;entry=5368713600;has_signature=0;id=function-5368713600;name=mutual_alpha;no_retur... |
+| 386 | FunctionStateChanged | sleigh | block.0.id=function-5368713600.block.0;block.0.instruction.0=5368713600;block.0.instruction.1=536... |
 | 401 | ListingStateChanged | sleigh | id=instruction-ram-5368713509;space=ram;address=5368713509;length=1;mnemonic=RET;assembly=;bytes=... |
 | 406 | ListingStateChanged | sleigh | id=instruction-ram-5368713540;space=ram;address=5368713540;length=1;mnemonic=RET;assembly=;bytes=... |
 | 418 | ListingStateChanged | sleigh | id=instruction-ram-5368713578;space=ram;address=5368713578;length=5;mnemonic=CALL;assembly=0x1400... |
@@ -214,7 +214,7 @@
 | 429 | ListingStateChanged | sleigh | id=instruction-ram-5368714215;space=ram;address=5368714215;length=6;mnemonic=MOV;assembly=R9D,0x4... |
 | 436 | ListingStateChanged | sleigh | id=instruction-ram-5368714243;space=ram;address=5368714243;length=4;mnemonic=MOVUPS;assembly=xmmw... |
 | 438 | ListingStateChanged | sleigh | id=instruction-ram-5368714251;space=ram;address=5368714251;length=4;mnemonic=MOVUPS;assembly=xmmw... |
-| 451 | FunctionStateChanged | sleigh | end=5368714311;entry=5368714192;has_signature=0;id=function-5368714192;name=resource_lookup;no_re... |
+| 451 | FunctionStateChanged | sleigh | block.0.id=function-5368714192.block.0;block.0.instruction.0=5368714192;block.0.instruction.1=536... |
 | 457 | ListingStateChanged | sleigh | id=instruction-ram-5368714402;space=ram;address=5368714402;length=1;mnemonic=INT3;assembly=;bytes... |
 | 460 | ListingStateChanged | sleigh | id=instruction-ram-5368714405;space=ram;address=5368714405;length=1;mnemonic=INT3;assembly=;bytes... |
 | 465 | ListingStateChanged | sleigh | id=instruction-ram-5368714410;space=ram;address=5368714410;length=1;mnemonic=INT3;assembly=;bytes... |
@@ -223,14 +223,14 @@
 | 481 | ListingStateChanged | sleigh | id=instruction-ram-5368713851;space=ram;address=5368713851;length=5;mnemonic=MOV;assembly=EAX,0x2... |
 | 489 | ListingStateChanged | sleigh | id=instruction-ram-5368713704;space=ram;address=5368713704;length=7;mnemonic=LEA;assembly=RDX,[0x... |
 | 492 | ListingStateChanged | sleigh | id=instruction-ram-5368713721;space=ram;address=5368713721;length=2;mnemonic=JMP;assembly=RCX;byt... |
-| 495 | FunctionStateChanged | sleigh | end=5368713776;entry=5368713696;has_signature=0;id=function-5368713696;name=switch_mode;no_return... |
+| 495 | FunctionStateChanged | sleigh | block.0.id=function-5368713696.block.0;block.0.instruction.0=5368713696;block.0.instruction.1=536... |
 | 500 | ListingStateChanged | sleigh | id=instruction-ram-5368714343;space=ram;address=5368714343;length=7;mnemonic=MOV;assembly=RCX,qwo... |
 | 502 | ListingStateChanged | sleigh | id=instruction-ram-5368714352;space=ram;address=5368714352;length=3;mnemonic=ADD;assembly=RCX,RAX... |
 | 510 | ListingStateChanged | sleigh | id=instruction-ram-5368713914;space=ram;address=5368713914;length=3;mnemonic=MOV;assembly=RAX,qwo... |
 | 511 | ListingStateChanged | sleigh | id=instruction-ram-5368713917;space=ram;address=5368713917;length=3;mnemonic=MOV;assembly=RBX,RCX... |
 | 517 | ListingStateChanged | sleigh | id=instruction-ram-5368713933;space=ram;address=5368713933;length=6;mnemonic=MOV;assembly=EDX,dwo... |
 | 520 | ListingStateChanged | sleigh | id=instruction-ram-5368713947;space=ram;address=5368713947;length=2;mnemonic=MOV;assembly=EAX,EDI... |
-| 526 | FunctionStateChanged | sleigh | end=5368713962;entry=5368713904;has_signature=0;id=function-5368713904;name=update_entity;no_retu... |
+| 526 | FunctionStateChanged | sleigh | block.0.id=function-5368713904.block.0;block.0.instruction.0=5368713904;block.0.instruction.1=536... |
 | 541 | ListingStateChanged | sleigh | id=instruction-ram-5368715088;space=ram;address=5368715088;length=3;mnemonic=AND;assembly=EAX,0x7... |
 | 544 | ListingStateChanged | sleigh | id=instruction-ram-5368715097;space=ram;address=5368715097;length=3;mnemonic=ADD;assembly=R8B,DL;... |
 | 547 | ListingStateChanged | sleigh | id=instruction-ram-5368715105;space=ram;address=5368715105;length=3;mnemonic=MOV;assembly=EAX,R9D... |
