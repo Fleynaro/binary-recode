@@ -493,3 +493,77 @@ No findings.
 
 - [x] No critical, high, medium, or low finding IDs are open from this task diff.
 - [x] No source remediation is proposed for this review.
+
+## Self-Review Addendum: TTD Caller Frame Recovery (2026-09-30 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: [win_ttd.cppm](win_ttd.cppm), [replay_contract_tests.cppm](tests/replay_contract_tests.cppm), [README.md](README.md), and [GHIDRA_PORT.md](GHIDRA_PORT.md).
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-30 UTC.
+- [x] Reviewed diff: current uncommitted task diff against the backend worktree `HEAD`.
+- [x] Assumption: this provider's frame reconstruction contract is x64 TTD replay; frames reconstructed by the fallback are validated against loaded modules and recorded CALL bytes.
+- [x] Source inspection: checked current-thread context, DbgHelp process/thread tokens, callback lifetime, cursor-backed reads, stack-scan bounds, CALL decoding, frame ordering, and fallback activation.
+- [x] Test inspection: checked the real-trace regression at `compute_value` entry, including caller symbols, frame levels, and stack-pointer progression.
+- [x] Validation status: `build.bat ttd_replay` passed against a generated real trace; `format.bat debugger` passed; `tidy.bat debugger --check` exited 0 and skipped all 18 module consumers that clang-tidy cannot parse with MSVC `.ifc` imports.
+- [x] Excluded areas: other architectures, tail-call reconstruction, DAP rendering in a visible VS Code window, and frontend E2E.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Verified Strengths
+
+- [x] DbgHelp retains the primary unwind path and receives recorded-memory reads through the current replay cursor.
+- [x] The fallback performs one bounded 64 KiB stack read, rejects values outside loaded modules, and only adds caller frames with a decoded CALL ending at the candidate address.
+- [x] A real TTD trace verifies the expected `compute_value` → `debugger_test_entry` → `debugger_main_entry` order and increasing caller stack pointer.
+- [x] User-facing documentation labels the bounded reconstruction and tail-call/out-of-range limitations as partial behavior.
+
+### Reviewed Areas With No Findings
+
+- [x] [win_ttd.cppm](win_ttd.cppm): frame setup, DbgHelp callback registration, frame walk, validated fallback, and symbol cleanup.
+- [x] [replay_contract_tests.cppm](tests/replay_contract_tests.cppm): real-trace call-stack regression.
+- [x] [README.md](README.md) and [GHIDRA_PORT.md](GHIDRA_PORT.md): supported stack behavior and limitations.
+
+### Validation Results
+
+- [x] `TTD_TEST_TRACE=<generated .run> build.bat ttd_replay`: passed 1/1 CTest target after formatting.
+- [x] `cmd /c "format.bat debugger"`: formatted 27 C/C++ files successfully.
+- [x] `cmd /c "tidy.bat debugger --check"`: exited 0; 18 modular consumers were skipped by the repository wrapper due MSVC `.ifc` parsing limitations.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions and Residual Risks
+
+- [x] No blocking questions remain for the supported Windows x64 trace fixture.
+- [x] DbgHelp may still lack deep unwind information; the bounded fallback can omit tail calls and callers whose saved return addresses are outside the scanned stack range.
+- [x] The repository wrapper cannot clang-tidy-check C++ module consumers using MSVC `.ifc` imports; compilation and real-trace tests cover the changed provider instead.
+
+### Critical/High/Medium Fix Plan
+
+- [x] No critical, high, or medium finding IDs remain; no remediation IDs are proposed.
+
+### Medium/Low Follow-up
+
+- [x] No code follow-up is required. Broader stack patterns can be added if a real trace demonstrates a valid non-CALL return convention within the supported x64 scope.
+
+### Validation Coverage
+
+- [x] The changed backend provider was rebuilt and tested against the real recorded fixture; frontend unit and type checks are recorded in the task report.
+- [x] Frontend E2E and visible VS Code rendering were not run.
+
+### Reviewer Sign-off
+
+- [x] Review complete. No findings require another remediation pass.

@@ -782,7 +782,8 @@ public:
         std::vector<model::StackFrame> result;
         if (maximum_frames == 0U)
             return result;
-        const CROSS_PLATFORM_CONTEXT portable_context = cursor_->GetCrossPlatformContext(resolve_thread_id(thread));
+        const auto native_thread = resolve_thread_id(thread);
+        const CROSS_PLATFORM_CONTEXT portable_context = cursor_->GetCrossPlatformContext(native_thread);
         const auto& context = portable_context.Amd64Context;
         const auto loaded_modules = modules();
         if (!loaded_modules)
@@ -827,13 +828,37 @@ public:
         frame.AddrFrame.Mode = AddrModeFlat;
         for (std::size_t level = 1U; level < maximum_frames; ++level) {
             const auto previous_instruction = frame.AddrPC.Offset;
-            if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, symbol_handle(), symbol_handle(), &frame, &native_context,
-                             read_ttd_memory, SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
+            if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, symbol_handle(), symbol_thread_handle(native_thread), &frame,
+                             &native_context, read_ttd_memory, SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
                 break;
             if (frame.AddrPC.Offset == 0U || frame.AddrPC.Offset == previous_instruction)
                 break;
             result.push_back(make_frame(frame.AddrPC.Offset, frame.AddrStack.Offset, frame.AddrFrame.Offset,
                                         static_cast<std::uint32_t>(level)));
+        }
+        // TTD module images can expose stack memory without exposing usable unwind metadata to DbgHelp.
+        // In that case, recover only stack slots that contain a loaded-module address after a real CALL opcode.
+        if (result.size() == 1U && result.size() < maximum_frames) {
+            constexpr std::size_t maximum_stack_scan_bytes = 64U * 1024U;
+            std::vector<std::uint8_t> stack_bytes(maximum_stack_scan_bytes);
+            const auto available = cursor_->QueryMemoryBuffer(static_cast<TTD::GuestAddress>(context.Rsp),
+                                                              TTD::BufferView{stack_bytes.data(), stack_bytes.size()});
+            const auto readable_size = std::min<std::size_t>(available.Memory.Size, stack_bytes.size());
+            for (std::size_t slot = 0U; slot + sizeof(std::uint64_t) <= readable_size && result.size() < maximum_frames;
+                 slot += sizeof(std::uint64_t)) {
+                std::uint64_t caller_instruction{};
+                for (std::size_t byte = 0U; byte < sizeof(caller_instruction); ++byte)
+                    caller_instruction |= static_cast<std::uint64_t>(stack_bytes[slot + byte]) << (byte * 8U);
+                const bool belongs_to_loaded_module = std::ranges::any_of(*loaded_modules, [&](const auto& module) {
+                    return caller_instruction >= module.base.offset &&
+                           caller_instruction - module.base.offset < module.size;
+                });
+                if (!belongs_to_loaded_module || !is_call_return_address(caller_instruction))
+                    continue;
+                const auto frame_pointer = slot == 0U && context.Rbp != 0U ? context.Rbp : 0U;
+                result.push_back(make_frame(caller_instruction, context.Rsp + slot + sizeof(std::uint64_t),
+                                            frame_pointer, static_cast<std::uint32_t>(result.size())));
+            }
         }
         return result;
 #endif
@@ -986,6 +1011,11 @@ private:
         return reinterpret_cast<HANDLE>(const_cast<WinTtdReplaySession*>(this));
     }
 
+    /// Uses a stable DbgHelp thread token distinct from the session token for each recorded native thread.
+    [[nodiscard]] static HANDLE symbol_thread_handle(TTD::ThreadId thread) noexcept {
+        return reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(thread) + 1U);
+    }
+
     /// Releases this session's DbgHelp module cache before its trace engine or cursor is replaced.
     void cleanup_symbol_handler() noexcept {
         if (!symbol_handler_initialized_)
@@ -1000,6 +1030,12 @@ private:
         if (!symbol_handler_initialized_) {
             SymSetOptions(SymGetOptions() | SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME | SYMOPT_LOAD_LINES);
             symbol_handler_initialized_ = SymInitializeW(symbol_handle(), nullptr, FALSE) != FALSE;
+            if (symbol_handler_initialized_ &&
+                SymRegisterCallbackW64(symbol_handle(), read_ttd_symbol_memory,
+                                       reinterpret_cast<ULONG64>(const_cast<WinTtdReplaySession*>(this))) == FALSE) {
+                static_cast<void>(SymCleanup(symbol_handle()));
+                symbol_handler_initialized_ = false;
+            }
         }
         if (!symbol_handler_initialized_)
             return;
@@ -1082,6 +1118,92 @@ private:
         const auto count = std::min<std::size_t>(memory.Memory.Size, size);
         *transferred = static_cast<DWORD>(count);
         return count == size;
+    }
+
+    /// Supplies DbgHelp's symbol-handler reads from the recorded address space for AMD64 unwind metadata.
+    /// @param process_handle DbgHelp's private symbol-session token; the session is carried in user_context.
+    /// @param action Symbol-handler callback action; only CBA_READ_MEMORY is serviced.
+    /// @param callback_data Pointer to DbgHelp's IMAGEHLP_CBA_READ_MEMORY request for CBA_READ_MEMORY.
+    /// @param user_context Session pointer registered with SymRegisterCallbackW64.
+    /// @return TRUE only when the complete requested range was available at the current trace position.
+    /// The callback runs synchronously while stack_trace owns the replay mutex and must not reenter DbgHelp.
+    static BOOL CALLBACK read_ttd_symbol_memory(HANDLE process_handle, ULONG action, ULONG64 callback_data,
+                                                ULONG64 user_context) {
+        static_cast<void>(process_handle);
+        if (action != CBA_READ_MEMORY || callback_data == 0U || user_context == 0U)
+            return FALSE;
+        auto* session = reinterpret_cast<WinTtdReplaySession*>(user_context);
+        auto* request = reinterpret_cast<PIMAGEHLP_CBA_READ_MEMORY>(callback_data);
+        if (session == nullptr || request == nullptr || request->bytesread == nullptr || request->buf == nullptr ||
+            request->bytes == 0U || !session->cursor_) {
+            if (request != nullptr && request->bytesread != nullptr)
+                *request->bytesread = 0U;
+            return FALSE;
+        }
+        *request->bytesread = 0U;
+        const auto memory = session->cursor_->QueryMemoryBuffer(static_cast<TTD::GuestAddress>(request->addr),
+                                                                TTD::BufferView{request->buf, request->bytes});
+        const auto count = std::min<std::size_t>(memory.Memory.Size, request->bytes);
+        *request->bytesread = static_cast<DWORD>(count);
+        return count == request->bytes;
+    }
+
+    /// Checks whether recorded instruction bytes immediately before an address encode a near or indirect CALL.
+    /// @param return_address Candidate saved return address found in the recorded stack range.
+    /// @return True only when a complete x64 CALL instruction ends exactly at the candidate address.
+    [[nodiscard]] bool is_call_return_address(std::uint64_t return_address) const noexcept {
+        constexpr std::size_t call_window_size = 15U;
+        if (return_address < call_window_size)
+            return false;
+        std::array<std::uint8_t, call_window_size> instruction_bytes{};
+        const auto memory =
+            cursor_->QueryMemoryBuffer(static_cast<TTD::GuestAddress>(return_address - call_window_size),
+                                       TTD::BufferView{instruction_bytes.data(), instruction_bytes.size()});
+        if (memory.Memory.Size != instruction_bytes.size())
+            return false;
+
+        // Include legacy and REX prefixes so operand encoding remains part of CALL instruction validation.
+        const auto is_prefix = [](std::uint8_t value) {
+            return value == 0xF0U || value == 0xF2U || value == 0xF3U || value == 0x2EU || value == 0x36U ||
+                   value == 0x3EU || value == 0x26U || value == 0x64U || value == 0x65U || value == 0x66U ||
+                   value == 0x67U || (value >= 0x40U && value <= 0x4FU);
+        };
+        for (std::size_t start = 0U; start < instruction_bytes.size(); ++start) {
+            std::size_t opcode = start;
+            while (opcode < instruction_bytes.size() && is_prefix(instruction_bytes[opcode]))
+                ++opcode;
+            if (opcode >= instruction_bytes.size())
+                continue;
+            const auto operation = instruction_bytes[opcode];
+            if (operation == 0xE8U && instruction_bytes.size() - opcode == 5U)
+                return true;
+            if (operation != 0xFFU || opcode + 1U >= instruction_bytes.size())
+                continue;
+            const auto mod_rm = instruction_bytes[opcode + 1U];
+            if (((mod_rm >> 3U) & 0x07U) != 0x02U)
+                continue;
+            const auto mode = static_cast<std::uint8_t>(mod_rm >> 6U);
+            const auto base = static_cast<std::uint8_t>(mod_rm & 0x07U);
+            std::size_t end = opcode + 2U;
+            std::uint8_t sib_base = 0U;
+            if (mode != 0x03U && base == 0x04U) {
+                if (end >= instruction_bytes.size())
+                    continue;
+                sib_base = static_cast<std::uint8_t>(instruction_bytes[end] & 0x07U);
+                ++end;
+            }
+            if (mode == 0U && base == 0x05U)
+                end += 4U;
+            else if (mode == 0U && base == 0x04U && sib_base == 0x05U)
+                end += 4U;
+            else if (mode == 1U)
+                ++end;
+            else if (mode == 2U)
+                end += 4U;
+            if (end == instruction_bytes.size())
+                return true;
+        }
+        return false;
     }
 #endif
 

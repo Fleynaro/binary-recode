@@ -445,6 +445,38 @@ TEST_F(ReplayTraceFixture, RejectsInvalidPositionAndReportsStackFrames) {
     EXPECT_EQ(missing_symbol.error().code, recode::core::DiagnosticCode::invalid_argument);
 }
 
+/// Verifies a recorded call from debugger_test_entry into compute_value retains its nested caller frames.
+TEST_F(ReplayTraceFixture, ReportsNestedCallStackFramesAtFunctionEntry) {
+    seek_to_first_compute_value_entry();
+
+    const auto selected_thread = session_->current_thread();
+    ASSERT_TRUE(selected_thread) << selected_thread.error().message;
+    const auto current_instruction = session_->instruction_pointer(*selected_thread);
+    ASSERT_TRUE(current_instruction) << current_instruction.error().message;
+
+    const auto stack = session_->stack_trace(*selected_thread, 16U);
+    ASSERT_TRUE(stack) << stack.error().message;
+    ASSERT_FALSE(stack->empty());
+    ASSERT_TRUE(stack->front().stack_pointer.has_value());
+    const auto saved_return_address = session_->read_memory(*stack->front().stack_pointer, sizeof(std::uint64_t));
+    ASSERT_TRUE(saved_return_address) << saved_return_address.error().message;
+    ASSERT_EQ(saved_return_address->transferred_size, sizeof(std::uint64_t));
+    std::uint64_t caller_instruction{};
+    for (std::size_t byte = 0; byte < sizeof(caller_instruction); ++byte)
+        caller_instruction |= static_cast<std::uint64_t>(saved_return_address->bytes.values()[byte]) << (byte * 8U);
+    ASSERT_GE(stack->size(), 3U)
+        << "A frame at compute_value entry must include the debugger_test_entry caller frame; return address at RSP is "
+        << std::hex << caller_instruction;
+    EXPECT_EQ(stack->front().instruction.offset, current_instruction->offset);
+    EXPECT_LT(stack->front().level, stack->at(1U).level);
+    EXPECT_NE(stack->front().instruction.offset, stack->at(1U).instruction.offset);
+    EXPECT_EQ(stack->at(1U).function, "debugger_test_entry");
+    EXPECT_EQ(stack->at(2U).function, "debugger_main_entry");
+    ASSERT_TRUE(stack->at(1U).stack_pointer.has_value());
+    EXPECT_GT(stack->at(1U).stack_pointer->offset, stack->front().stack_pointer->offset);
+    EXPECT_TRUE(stack->front().stack_pointer.has_value());
+}
+
 #endif
 
 } // namespace
