@@ -27,7 +27,7 @@ if defined RECODE_BUILD_DIR (
 set "BUILD_TARGET=recode_app"
 set "TEST_FILTER=^recode_app_smoke$"
 set "GTEST_FILTER="
-set "RUN_TESTS=1"
+set "RUN_TESTS=0"
 set "FULL_BUILD=0"
 set "TTD_CMAKE_OPTION="
 set "TTD_TEST_ENV="
@@ -349,7 +349,7 @@ if defined GTEST_FILTER_SPECIFIED (
 
 if "%PROFILE_TESTS%"=="1" if "%RUN_TESTS%"=="0" (
     echo ERROR: --profile requires a test-enabled build mode.
-    echo Remove --no-test and choose a mode that runs tests.
+    echo Add --test and choose a mode that runs tests.
     exit /b 2
 )
 if "%PROFILE_TESTS%"=="1" if "%PROFILE_HAS_TESTS%"=="0" (
@@ -629,7 +629,7 @@ if /I "%GTEST_FILTER_ARGUMENT:~0,15%"=="--gtest_filter=" set "GTEST_FILTER_VALUE
 if /I "%GTEST_FILTER_ARGUMENT%"=="--gtest_filter" (
     if /I "%~2"=="--profile" set "GTEST_FILTER_PARSE_ERROR=--gtest_filter requires a pattern before --profile."
     if /I "%~2"=="--clean" set "GTEST_FILTER_PARSE_ERROR=--gtest_filter requires a pattern before --clean."
-    if /I "%~2"=="--no-test" set "GTEST_FILTER_PARSE_ERROR=--gtest_filter requires a pattern before --no-test."
+    if /I "%~2"=="--test" set "GTEST_FILTER_PARSE_ERROR=--gtest_filter requires a pattern before --test."
     set "GTEST_FILTER_VALUE=%~2"
     set "GTEST_FILTER_SKIP_NEXT=1"
 )
@@ -649,20 +649,21 @@ exit /b 0
 
 rem Apply one test/build switch and forward the adjacent token to the GoogleTest filter parser.
 :parse_build_argument
-if /I "%~1"=="--no-test" set "RUN_TESTS=0"
+if /I "%~1"=="--test" set "RUN_TESTS=1"
 if /I "%~1"=="--profile" set "PROFILE_TESTS=1"
 if /I "%~1"=="--clean" set "CLEAN_BUILD=1"
 call :parse_gtest_filter_option "%~1" "%~2"
 exit /b 0
 
 :usage
-echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|rpc^|rpc_debugger^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--no-test] [--clean] [--profile] [--gtest_filter=PATTERN]
+echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|rpc^|rpc_debugger^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--test] [--clean] [--profile] [--gtest_filter=PATTERN]
 echo.
 echo Default mode: all. The build directory is preserved for fast incremental builds.
-echo Use a module mode to build and test only that module.
-echo Use all to build every target and run every registered test.
+echo Tests are disabled by default; add --test to run the selected registered tests.
+echo Use a module mode to build only that module.
+echo Use all to build every target; add --test to run every registered test.
 echo Use --clean only when a clean rebuild is required.
-echo Add --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.
+echo Combine --test and --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.
 echo Add --gtest_filter=PATTERN to restrict GoogleTest cases; it also applies during profiled runs.
 endlocal
 exit /b 0
