@@ -253,6 +253,52 @@ TEST_F(DebuggerFixture, StepOverCompletesAtNextStop) {
     EXPECT_EQ(stopped->kind, model::StopReasonKind::step_complete);
 }
 
+/// Verifies step-over crosses a real noinline call without exposing the callee as the stopped frame.
+TEST_F(DebuggerFixture, StepOverRunsPastCallWithoutEnteringCallee) {
+    const auto caller = session_->resolve_symbol("debugger_step_over_caller");
+    ASSERT_TRUE(caller) << caller.error().message;
+    const auto callee = session_->resolve_symbol("debugger_step_over_callee");
+    ASSERT_TRUE(callee) << callee.error().message;
+    const auto called_flag = session_->resolve_symbol("g_debugger_step_over_callee_called");
+    ASSERT_TRUE(called_flag) << called_flag.error().message;
+    const auto caller_breakpoint = session_->add_breakpoint(*caller);
+    ASSERT_TRUE(caller_breakpoint) << caller_breakpoint.error().message;
+    ASSERT_TRUE(session_->enable_breakpoint(entry_breakpoint_.id, false));
+
+    const auto caller_stop = session_->continue_execution(api::OperationContext{}).get();
+    ASSERT_TRUE(caller_stop) << caller_stop.error().message;
+    ASSERT_EQ(caller_stop->kind, model::StopReasonKind::breakpoint);
+    ASSERT_TRUE(caller_stop->breakpoint.has_value());
+    EXPECT_EQ(*caller_stop->breakpoint, caller_breakpoint->id);
+    ASSERT_EQ(session_->instruction_pointer().value().offset, caller->offset);
+
+    const auto initial_flag = session_->read_memory(*called_flag, sizeof(std::uint8_t));
+    ASSERT_TRUE(initial_flag) << initial_flag.error().message;
+    ASSERT_TRUE(initial_flag->complete());
+    ASSERT_EQ(initial_flag->bytes.values().size(), sizeof(std::uint8_t));
+    ASSERT_EQ(initial_flag->bytes.values().front(), core::Byte{});
+
+    bool callee_completed = false;
+    for (unsigned attempt = 0; attempt != 64U && !callee_completed; ++attempt) {
+        const auto stopped = session_->step_over(api::OperationContext{}).get();
+        ASSERT_TRUE(stopped) << stopped.error().message;
+        ASSERT_EQ(stopped->kind, model::StopReasonKind::step_complete);
+
+        const auto frames = session_->stack_trace(std::nullopt, 16);
+        ASSERT_TRUE(frames) << frames.error().message;
+        ASSERT_FALSE(frames->empty());
+        EXPECT_EQ(frames->front().function.find("debugger_step_over_callee"), std::string::npos)
+            << "Step Over stopped inside the known callee";
+
+        const auto called = session_->read_memory(*called_flag, sizeof(std::uint8_t));
+        ASSERT_TRUE(called) << called.error().message;
+        ASSERT_TRUE(called->complete());
+        ASSERT_EQ(called->bytes.values().size(), sizeof(std::uint8_t));
+        callee_completed = called->bytes.values().front() != core::Byte{};
+    }
+    EXPECT_TRUE(callee_completed) << "The Step Over sequence did not advance across the known call";
+}
+
 /// Verifies generic step-out behavior, implemented by the backend's temporary return breakpoint.
 TEST_F(DebuggerFixture, StepOutCompletesAtCaller) {
     ASSERT_TRUE(session_->enable_breakpoint(entry_breakpoint_.id, false));
