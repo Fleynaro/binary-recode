@@ -170,6 +170,59 @@ protected:
         metadata_ = *metadata;
     }
 
+    /// Positions the selected recorded thread at the first exported compute_value function entry.
+    void seek_to_first_compute_value_entry() {
+        const auto caller = session_->resolve_symbol("debugger_test_entry");
+        ASSERT_TRUE(caller) << caller.error().message;
+        const auto callee = session_->resolve_symbol("compute_value");
+        ASSERT_TRUE(callee) << callee.error().message;
+        const std::array caller_breakpoint{*caller};
+        const auto caller_hit = session_->continue_to_breakpoint(caller_breakpoint, true);
+        ASSERT_TRUE(caller_hit) << caller_hit.error().message;
+        ASSERT_EQ(caller_hit->reason, recode::core::replay::StopReason::watchpoint);
+
+        const auto current_thread = session_->current_thread();
+        ASSERT_TRUE(current_thread) << current_thread.error().message;
+        ASSERT_TRUE(session_->select_thread(*current_thread));
+        bool reached_callee = false;
+        for (std::size_t attempt = 0; attempt < 4'096U; ++attempt) {
+            const auto instruction = session_->instruction_pointer(*current_thread);
+            ASSERT_TRUE(instruction) << instruction.error().message;
+            if (*instruction == *callee) {
+                reached_callee = true;
+                break;
+            }
+            const auto moved = session_->step_forward();
+            ASSERT_TRUE(moved) << moved.error().message;
+            if (moved->reason == recode::core::replay::StopReason::boundary)
+                break;
+        }
+        ASSERT_TRUE(reached_callee) << "The recorded caller did not reach compute_value within 4,096 replay steps";
+    }
+
+    /// Rewinds the selected thread from compute_value entry to its caller's CALL instruction.
+    void rewind_to_compute_value_call() {
+        seek_to_first_compute_value_entry();
+        const auto thread = session_->current_thread();
+        ASSERT_TRUE(thread) << thread.error().message;
+        const auto callee = session_->resolve_symbol("compute_value");
+        ASSERT_TRUE(callee) << callee.error().message;
+        bool rewound_before_call = false;
+        for (std::size_t attempt = 0; attempt < 1'024U; ++attempt) {
+            const auto moved = session_->step_backward();
+            ASSERT_TRUE(moved) << moved.error().message;
+            const auto instruction = session_->instruction_pointer(*thread);
+            ASSERT_TRUE(instruction) << instruction.error().message;
+            if (*instruction != *callee) {
+                rewound_before_call = true;
+                break;
+            }
+            if (moved->reason == recode::core::replay::StopReason::boundary)
+                break;
+        }
+        ASSERT_TRUE(rewound_before_call) << "Reverse replay did not reach the caller's CALL instruction";
+    }
+
     /// Closes the trace so the API's cursor is destroyed before its engine.
     void TearDown() override {
         if (session_)
@@ -315,6 +368,56 @@ TEST_F(ReplayTraceFixture, ContinuesToExecuteBreakpointAndReverses) {
     ASSERT_TRUE(backward) << backward.error().message;
     EXPECT_EQ(backward->reason, recode::core::replay::StopReason::boundary);
     EXPECT_EQ(session_->position().value(), backward->position);
+}
+
+/// Verifies TTD Step Over leaves a call site at the caller's return address instead of entering its callee.
+TEST_F(ReplayTraceFixture, StepOverRunsThroughCallOnTheSelectedThread) {
+    rewind_to_compute_value_call();
+    const auto thread = session_->current_thread();
+    ASSERT_TRUE(thread) << thread.error().message;
+    const auto call_instruction = session_->instruction_pointer(*thread);
+    ASSERT_TRUE(call_instruction) << call_instruction.error().message;
+    const auto bytes = session_->read_memory(*call_instruction, 5U);
+    ASSERT_TRUE(bytes) << bytes.error().message;
+    ASSERT_TRUE(bytes->complete());
+    // The unoptimized x64 fixture uses a five-byte direct CALL rel32, whose architectural fall-through is address+5.
+    ASSERT_EQ(bytes->bytes.values().front(), 0xE8U);
+    const recode::core::Address expected_return_address{recode::core::AddressSpaceId{"ram"},
+                                                        call_instruction->offset + 5U};
+
+    const auto stepped = session_->step_over();
+    ASSERT_TRUE(stepped) << stepped.error().message;
+    EXPECT_EQ(stepped->reason, recode::core::replay::StopReason::completed);
+    EXPECT_GT(stepped->instructions_executed, 1U);
+    const auto instruction = session_->instruction_pointer(*thread);
+    ASSERT_TRUE(instruction) << instruction.error().message;
+    EXPECT_EQ(*instruction, expected_return_address);
+}
+
+/// Verifies TTD Step Out returns to the address stored on the selected thread's entry stack.
+TEST_F(ReplayTraceFixture, StepOutReturnsToTheSelectedThreadCaller) {
+    seek_to_first_compute_value_entry();
+    const auto thread = session_->current_thread();
+    ASSERT_TRUE(thread) << thread.error().message;
+    const auto stack_pointer = session_->read_register("rsp", *thread);
+    ASSERT_TRUE(stack_pointer) << stack_pointer.error().message;
+    const auto stack_address = stack_pointer->unsigned_value();
+    ASSERT_TRUE(stack_address.has_value());
+    const auto return_slot = session_->read_memory(
+        recode::core::Address{recode::core::AddressSpaceId{"ram"}, *stack_address}, sizeof(std::uint64_t));
+    ASSERT_TRUE(return_slot) << return_slot.error().message;
+    ASSERT_TRUE(return_slot->complete());
+    std::uint64_t expected_return_address{};
+    // A CALL pushes the architectural return address as a little-endian x64 pointer at the callee's entry RSP.
+    for (std::size_t index = 0; index < sizeof(expected_return_address); ++index)
+        expected_return_address |= static_cast<std::uint64_t>(return_slot->bytes.values()[index]) << (index * 8U);
+
+    const auto stepped = session_->step_out();
+    ASSERT_TRUE(stepped) << stepped.error().message;
+    EXPECT_EQ(stepped->reason, recode::core::replay::StopReason::completed);
+    const auto instruction = session_->instruction_pointer(*thread);
+    ASSERT_TRUE(instruction) << instruction.error().message;
+    EXPECT_EQ(instruction->offset, expected_return_address);
 }
 
 /// Verifies callback-shaped event APIs do not pretend to provide an empty event stream.

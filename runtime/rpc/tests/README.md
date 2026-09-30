@@ -10,4 +10,6 @@ deterministically. The real PE query tests also verify that `FUN_1400013A0`
 splits its conditional `JZ` into target and fallthrough blocks, reports both
 edges, and maps each returned instruction to its owning block.
 
+Recorded-trace integration coverage is enabled by `TTD_TEST_TRACE`; it exercises the trace JSON-RPC path against the same real `.run` used by the native TTD contract suite. TTD-specific Step Over/Step Out behavior is validated directly in [`../../../services/debugger/win_ttd/tests/replay_contract_tests.cppm`](../../../services/debugger/win_ttd/tests/replay_contract_tests.cppm).
+
 The tests are built by the `rpc` mode of [`../../../build.bat`](../../../build.bat).

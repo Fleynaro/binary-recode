@@ -1339,12 +1339,13 @@ private:
         return debugger_detail::serialize_stop_reason(stopped);
     }
 
-    /// Performs one live instruction step or one bounded replay step.
+    /// Performs one live step or a replay step into, over, or out of the selected recorded thread.
     [[nodiscard]] JsonValue step(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto action = debugger_detail::optional_string(params, "action", "into", 16U);
         telemetry::Span span{"debugger.step", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "debugger"};
+        span.attribute("recode.debugger.step.action", action);
         if (record->live) {
             auto task = action == "into"   ? record->live->step_into(debugger_detail::current_operation_context())
                         : action == "over" ? record->live->step_over(debugger_detail::current_operation_context())
@@ -1356,14 +1357,27 @@ private:
             span.result("ok");
             return debugger_detail::serialize_stop_reason(stopped);
         }
-        if (action != "into" && action != "forward" && action != "back")
-            throw RpcError{-32602, "Trace step action must be 'forward' or 'back'"};
-        const auto count = debugger_detail::optional_bounded_integer(params, "count", 1U, 1'000'000U);
-        if (count == 0U)
-            throw RpcError{-32602, "count must be greater than zero"};
-        const auto moved = action == "back" ? debugger_detail::require_result(record->trace->step_backward(count))
-                                            : debugger_detail::require_result(record->trace->step_forward(count));
-        span.result("ok");
+        if (action != "into" && action != "over" && action != "out" && action != "forward" && action != "back")
+            throw RpcError{-32602, "Trace step action must be 'into', 'over', 'out', 'forward', or 'back'"};
+        replay::StepResult moved{};
+        if (action == "over") {
+            moved = debugger_detail::require_result(record->trace->step_over());
+        } else if (action == "out") {
+            moved = debugger_detail::require_result(record->trace->step_out());
+        } else {
+            const auto count = debugger_detail::optional_bounded_integer(params, "count", 1U, 1'000'000U);
+            if (count == 0U)
+                throw RpcError{-32602, "count must be greater than zero"};
+            moved = action == "back" ? debugger_detail::require_result(record->trace->step_backward(count))
+                                     : debugger_detail::require_result(record->trace->step_forward(count));
+        }
+        if ((action == "over" || action == "out") && moved.reason == replay::StopReason::completed) {
+            const auto instruction = record->trace->instruction_pointer();
+            if (instruction && consume_trace_breakpoint_hit(*record, *instruction))
+                moved.reason = replay::StopReason::watchpoint;
+        }
+        span.attribute("recode.debugger.trace.steps", static_cast<std::int64_t>(moved.steps_executed));
+        span.result(std::string{debugger_detail::trace_stop_reason_name(moved.reason)});
         return serialize_step_result(moved);
     }
 
@@ -1868,37 +1882,42 @@ private:
             debugger_detail::require_result(record->trace->continue_to_breakpoint(addresses, direction == "forward"));
         if (result.reason == replay::StopReason::watchpoint) {
             const auto instruction = record->trace->instruction_pointer();
-            if (instruction) {
-                const std::scoped_lock lock(record->mutex);
-                const auto breakpoint = std::ranges::find_if(record->breakpoints, [&](const auto& item) {
-                    return item.second.location == *instruction && item.second.enabled;
-                });
-                if (breakpoint != record->breakpoints.end()) {
-                    const auto breakpoint_id = breakpoint->first;
-                    const auto one_shot = breakpoint->second.one_shot;
-                    ++breakpoint->second.hit_count;
-                    if (one_shot) {
-                        const auto owners = record->breakpoint_owners.find(*instruction);
-                        if (owners != record->breakpoint_owners.end()) {
-                            for (const auto& owner : owners->second) {
-                                const auto group = record->breakpoint_groups.find(owner);
-                                if (group == record->breakpoint_groups.end())
-                                    continue;
-                                group->second.erase(*instruction);
-                                if (group->second.empty())
-                                    record->breakpoint_groups.erase(group);
-                            }
-                            record->breakpoint_owners.erase(owners);
-                        }
-                        record->breakpoints.erase(breakpoint_id);
-                    }
-                }
-            }
+            if (instruction)
+                static_cast<void>(consume_trace_breakpoint_hit(*record, *instruction));
         }
         span.attribute("recode.debugger.trace.breakpoint_count", static_cast<std::int64_t>(addresses.size()));
         span.attribute("recode.debugger.trace.steps", static_cast<std::int64_t>(result.steps_executed));
         span.result(std::string{debugger_detail::trace_stop_reason_name(result.reason)});
         return serialize_step_result(result);
+    }
+
+    /// Increments and retires the logical trace breakpoint at an execution-watchpoint address.
+    [[nodiscard]] bool consume_trace_breakpoint_hit(SessionRecord& record, core::Address address) {
+        const std::scoped_lock lock(record.mutex);
+        const auto breakpoint = std::ranges::find_if(record.breakpoints, [&](const auto& item) {
+            return item.second.location == address && item.second.enabled;
+        });
+        if (breakpoint == record.breakpoints.end())
+            return false;
+        const auto breakpoint_id = breakpoint->first;
+        const auto one_shot = breakpoint->second.one_shot;
+        ++breakpoint->second.hit_count;
+        if (!one_shot)
+            return true;
+        const auto owners = record.breakpoint_owners.find(address);
+        if (owners != record.breakpoint_owners.end()) {
+            for (const auto& owner : owners->second) {
+                const auto group = record.breakpoint_groups.find(owner);
+                if (group == record.breakpoint_groups.end())
+                    continue;
+                group->second.erase(address);
+                if (group->second.empty())
+                    record.breakpoint_groups.erase(group);
+            }
+            record.breakpoint_owners.erase(owners);
+        }
+        record.breakpoints.erase(breakpoint_id);
+        return true;
     }
 
     /// Searches one trace in either direction for a bounded memory access query.

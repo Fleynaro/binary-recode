@@ -3356,6 +3356,78 @@ TEST_F(BackendServiceIntegrationTest, RecordedTraceRpcSupportsReplayInspectionAn
 #endif
 }
 
+/// Verifies RPC Step Over and Step Out stop at a real recorded caller return address around compute_value calls.
+TEST_F(BackendServiceIntegrationTest, RecordedTraceRpcStepOverAndOutStayAtCallerBoundaries) {
+#ifndef _WIN32
+    GTEST_SKIP() << "Windows TTD replay integration requires the Microsoft Replay API";
+#else
+    const char* trace_path = std::getenv("TTD_TEST_TRACE");
+    if (trace_path == nullptr || *trace_path == '\0')
+        GTEST_SKIP() << "Set TTD_TEST_TRACE to a finalized .run file for replay RPC coverage";
+    const auto capabilities = service().handle("debug/capabilities", object({}));
+    if (!capabilities.at("traceAvailable").boolean())
+        GTEST_SKIP() << capabilities.at("traceDiagnostic").string();
+
+    DebugSessionCleanup cleanup{service()};
+    const auto opened = service().handle("debug/trace/open", object({{"tracePath", trace_path}}));
+    const auto session_id = opened.at("session").at("sessionId").string();
+    cleanup.track(session_id, "close");
+    const auto compute = service().handle("debug/session/symbol/resolve",
+                                          object({{"sessionId", session_id}, {"name", "compute_value"}}));
+    const auto compute_address = compute.at("address").string();
+    const auto breakpoint_group =
+        service().handle("debug/session/breakpoints/set", object({{"sessionId", session_id},
+                                                                  {"groupId", "rpc:ttd-step-boundaries"},
+                                                                  {"addresses", JsonValue::Array{compute_address}}}));
+    ASSERT_EQ(breakpoint_group.array().size(), 1U);
+    EXPECT_TRUE(breakpoint_group.array().front().at("verified").boolean());
+
+    /// Continues to the next compute_value entry and selects the thread whose DAP step behavior is under test.
+    const auto enter_first_call = [&]() {
+        const auto hit = service().handle("debug/session/trace/continue",
+                                          object({{"sessionId", session_id}, {"direction", "forward"}}));
+        EXPECT_EQ(hit.at("reason").string(), "watchpoint");
+        const auto state = service().handle("debug/session/state", object({{"sessionId", session_id}}));
+        EXPECT_EQ(state.at("instructionPointer").string(), compute_address);
+        const auto selected_thread =
+            service().handle("debug/session/thread/select",
+                             object({{"sessionId", session_id}, {"threadId", state.at("currentThreadId").string()}}));
+        EXPECT_TRUE(selected_thread.at("selected").boolean());
+        return state.at("instructionPointer").string();
+    };
+
+    const auto first_entry = enter_first_call();
+    ASSERT_EQ(first_entry, compute_address);
+    const auto stepped_out =
+        service().handle("debug/session/step", object({{"sessionId", session_id}, {"action", "out"}}));
+    EXPECT_EQ(stepped_out.at("reason").string(), "completed");
+    auto state = service().handle("debug/session/state", object({{"sessionId", session_id}}));
+    EXPECT_NE(state.at("instructionPointer").string(), compute_address);
+
+    const auto second_entry = enter_first_call();
+    ASSERT_EQ(second_entry, compute_address);
+    bool rewound_to_call = false;
+    for (std::size_t attempt = 0; attempt < 1'024U; ++attempt) {
+        state = service().handle("debug/session/state", object({{"sessionId", session_id}}));
+        if (state.at("instructionPointer").string() != compute_address) {
+            rewound_to_call = true;
+            break;
+        }
+        const auto backward =
+            service().handle("debug/session/step", object({{"sessionId", session_id}, {"action", "back"}}));
+        if (backward.at("reason").string() == "boundary")
+            break;
+    }
+    ASSERT_TRUE(rewound_to_call) << "Reverse replay did not reach the compute_value CALL instruction";
+    const auto stepped_over =
+        service().handle("debug/session/step", object({{"sessionId", session_id}, {"action", "over"}}));
+    EXPECT_EQ(stepped_over.at("reason").string(), "completed");
+    EXPECT_GT(stepped_over.at("instructionsExecuted").integer(), 1);
+    state = service().handle("debug/session/state", object({{"sessionId", session_id}}));
+    EXPECT_NE(state.at("instructionPointer").string(), compute_address);
+#endif
+}
+
 /// Verifies active-project close semantics and that the process-local snapshot returns to the closed state.
 TEST_F(BackendServiceIntegrationTest, ProjectCloseReturnsClosedSnapshot) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

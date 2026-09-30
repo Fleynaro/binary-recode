@@ -316,3 +316,63 @@ No findings.
 
 - [x] No critical, high, medium, or low finding IDs are open from this diff.
 - [x] No source remediation is proposed for this review.
+
+## Self-Review Addendum: Call-Aware TTD Replay Contract (2026-09-30 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: the new replay-session `step_over()` and `step_out()` virtual methods in [debugger.cppm](debugger.cppm) and their contract documentation in [README.md](README.md).
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-30 UTC.
+- [x] Reviewed diff: current task worktree changes relative to `HEAD`.
+- [x] Assumption: replay sessions may implement call-aware stepping differently by provider; this interface defines the behavior without exposing TTD-specific callback details.
+- [x] Source inspection: checked method placement beside forward/backward replay and verified the TTD provider and RPC consumers implement/use the added methods.
+- [x] Test inspection: reviewed TTD replay-contract and RPC integration coverage for calls, return addresses, selected-thread stepping, and stop reasons.
+- [x] Validation status: full `build.bat ttd_all` passed (56/56 CTest targets); focused TTD/RPC tests passed; clang-tidy wrapper completed with the normal MSVC module-consumer skips.
+- [x] Areas not inspected: other debugger-provider implementations outside this task's TTD path were not changed or separately revalidated beyond compilation in the full build.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] The contract keeps call-aware operations distinct from raw counted forward/backward replay.
+- [x] Both methods return the existing `replay::StepResult`, preserving stop reason and executed-count reporting.
+
+### Reviewed Areas With No Findings
+
+- [x] [debugger.cppm](debugger.cppm): replay interface and adjacent method comments.
+- [x] [README.md](README.md): replay-session contract description.
+
+### Validation Results
+
+- [x] `cmd /c "build.bat ttd_all"`: passed; all 56/56 CTest targets completed successfully.
+- [x] `cmd /c "tidy.bat core --check"`: exit code 0; wrapper processed 0 files and skipped 144 MSVC module consumers.
+- [x] `git diff --check`: passed.
+
+### Unresolved Questions
+
+- [x] None for the generic replay contract introduced by this diff.
+
+### Residual Risks
+
+- [x] Provider implementations define call-return events in their native replay model; the shared contract intentionally does not prescribe their provider-specific mechanics.
+
+### Remediation Tracking and Final Follow-up Decision
+
+- [x] No critical, high, medium, or low finding IDs are open from this diff.
+- [x] No source remediation is proposed for this review.

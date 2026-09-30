@@ -259,6 +259,172 @@ public:
         return step(count, false);
     }
 
+    /// Executes one instruction on the selected thread, running through calls until their fall-through address.
+    [[nodiscard]] core::Result<replay::StepResult> step_over() override {
+        std::scoped_lock lock(mutex_);
+#if !defined(RECODE_HAS_TTD_REPLAY)
+        return std::unexpected(detail::unsupported());
+#else
+        if (!cursor_)
+            return std::unexpected(detail::not_open());
+        last_breakpoint_position_.reset();
+
+        const auto starting_position = cursor_->GetPosition();
+        const auto selected_native_thread = selected_thread_native_.value_or(cursor_->GetThreadInfo().Id);
+        auto query_cursor = TTD::Replay::UniqueCursor{cursor_->GetReplayEngine()->NewCursor()};
+        if (!query_cursor)
+            return std::unexpected(detail::native_error("NewCursor", "the step-over cursor was null"));
+        query_cursor->SetPosition(starting_position);
+        const auto selected_unique_thread = query_cursor->GetThreadInfo(selected_native_thread).UniqueId;
+        const auto starting_instruction = query_cursor->GetProgramCounter(selected_native_thread);
+        if (selected_unique_thread == TTD::Replay::UniqueThreadId::Invalid ||
+            starting_instruction == TTD::GuestAddress{})
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "TTD could not identify the selected thread instruction"));
+
+        std::optional<TTD::GuestAddress> return_address;
+        // Only use the selected thread's CALL callback; callbacks from concurrently replayed threads are ignored.
+        auto capture_call = [&](TTD::GuestAddress, TTD::GuestAddress fall_through,
+                                const TTD::Replay::IThreadView* thread_view) {
+            if (thread_view != nullptr && fall_through != TTD::GuestAddress{} &&
+                thread_view->GetThreadInfo().UniqueId == selected_unique_thread)
+                return_address = fall_through;
+        };
+        constexpr std::uint64_t maximum_search_steps = 1'000'000U;
+        const auto selected_start = detail::position(query_cursor->GetPosition(selected_native_thread));
+        replay::StepResult first{};
+        std::uint64_t first_steps_executed{};
+        std::uint64_t first_instructions_executed{};
+        bool advanced_selected_thread = false;
+        bool reached_trace_stop = false;
+        query_cursor->SetEventMask(TTD::Replay::EventMask::None);
+        query_cursor->SetCallReturnCallback(capture_call);
+        for (std::uint64_t attempt = 0; attempt < maximum_search_steps; ++attempt) {
+            const auto native = query_cursor->ReplayForward(TTD::Replay::StepCount{1});
+            first = make_step_result(native, *query_cursor);
+            first_steps_executed += first.steps_executed;
+            first_instructions_executed += first.instructions_executed;
+            first.steps_executed = first_steps_executed;
+            first.instructions_executed = first_instructions_executed;
+            const auto selected_position = detail::position(query_cursor->GetPosition(selected_native_thread));
+            if (selected_position != selected_start) {
+                advanced_selected_thread = true;
+                break;
+            }
+            if (first.reason == replay::StopReason::boundary || first.reason == replay::StopReason::error ||
+                first.reason == replay::StopReason::exception) {
+                reached_trace_stop = true;
+                break;
+            }
+        }
+        query_cursor->SetCallReturnCallback(nullptr, 0U);
+        if (!advanced_selected_thread) {
+            if (!reached_trace_stop)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "TTD Step Over exceeded its 1,000,000 replay-step search "
+                                                         "limit before the selected thread advanced"));
+            cursor_->SetPosition(query_cursor->GetPosition());
+            return first;
+        }
+        first.position = detail::position(query_cursor->GetPosition());
+        first.previous_position = detail::position(starting_position);
+        first.reason = replay::StopReason::completed;
+        if (!return_address) {
+            cursor_->SetPosition(query_cursor->GetPosition());
+            return first;
+        }
+
+        const auto continued = replay_to_thread_instruction(*query_cursor, *return_address, selected_unique_thread,
+                                                            starting_position, first);
+        if (!continued)
+            return std::unexpected(continued.error());
+        cursor_->SetPosition(query_cursor->GetPosition());
+        return *continued;
+#endif
+    }
+
+    /// Replays the selected thread through nested calls until the current frame executes a return.
+    [[nodiscard]] core::Result<replay::StepResult> step_out() override {
+        std::scoped_lock lock(mutex_);
+#if !defined(RECODE_HAS_TTD_REPLAY)
+        return std::unexpected(detail::unsupported());
+#else
+        if (!cursor_)
+            return std::unexpected(detail::not_open());
+        last_breakpoint_position_.reset();
+
+        const auto thread_id =
+            selected_thread_.value_or(std::to_string(static_cast<std::uint64_t>(cursor_->GetThreadInfo().UniqueId)));
+        const auto native_thread = resolve_thread_id(model::ThreadId{thread_id});
+        const auto unique_thread = cursor_->GetThreadInfo(native_thread).UniqueId;
+        if (unique_thread == TTD::Replay::UniqueThreadId::Invalid)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "TTD could not identify the selected thread"));
+        const auto starting_position = cursor_->GetPosition();
+        auto query_cursor = TTD::Replay::UniqueCursor{cursor_->GetReplayEngine()->NewCursor()};
+        if (!query_cursor)
+            return std::unexpected(detail::native_error("NewCursor", "the step-out cursor was null"));
+        query_cursor->SetPosition(starting_position);
+        constexpr std::uint64_t maximum_search_steps = 1'000'000U;
+        std::size_t nested_calls{};
+        std::optional<TTD::GuestAddress> return_address;
+        // Track this thread's nested calls so only a return from the starting frame ends Step Out.
+        auto observe_calls = [&](TTD::GuestAddress instruction, TTD::GuestAddress fall_through,
+                                 const TTD::Replay::IThreadView* thread_view) {
+            if (thread_view == nullptr || thread_view->GetThreadInfo().UniqueId != unique_thread)
+                return;
+            if (fall_through != TTD::GuestAddress{}) {
+                ++nested_calls;
+            } else if (nested_calls != 0U) {
+                --nested_calls;
+            } else if (instruction != TTD::GuestAddress{}) {
+                return_address = instruction;
+            }
+        };
+        query_cursor->SetEventMask(TTD::Replay::EventMask::None);
+        query_cursor->SetCallReturnCallback(observe_calls);
+        std::uint64_t steps_executed{};
+        std::uint64_t instructions_executed{};
+        replay::StepResult last{};
+        bool returned_to_caller = false;
+        bool reached_trace_stop = false;
+        for (std::uint64_t attempt = 0; attempt < maximum_search_steps; ++attempt) {
+            const auto native = query_cursor->ReplayForward(TTD::Replay::StepCount{1});
+            last = make_step_result(native, *query_cursor);
+            steps_executed += last.steps_executed;
+            instructions_executed += last.instructions_executed;
+            if (return_address.has_value() && query_cursor->GetProgramCounter(native_thread) == *return_address) {
+                returned_to_caller = true;
+                break;
+            }
+            if (last.reason == replay::StopReason::boundary || last.reason == replay::StopReason::error ||
+                last.reason == replay::StopReason::exception) {
+                reached_trace_stop = true;
+                break;
+            }
+        }
+        query_cursor->SetCallReturnCallback(nullptr, 0U);
+        if (returned_to_caller) {
+            last.position = detail::position(query_cursor->GetPosition());
+            last.previous_position = detail::position(starting_position);
+            last.reason = replay::StopReason::completed;
+            last.steps_executed = steps_executed;
+            last.instructions_executed = instructions_executed;
+        } else if (!reached_trace_stop) {
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "TTD Step Out exceeded its 1,000,000 replay-step search limit before the selected frame returned"));
+        } else {
+            last.position = detail::position(query_cursor->GetPosition());
+            last.previous_position = detail::position(starting_position);
+            last.steps_executed = steps_executed;
+            last.instructions_executed = instructions_executed;
+        }
+        cursor_->SetPosition(query_cursor->GetPosition());
+        return last;
+#endif
+    }
+
     /// Replays to the nearest requested instruction address, recorded exception, or trace boundary.
     [[nodiscard]] core::Result<replay::StepResult> continue_to_breakpoint(std::span<const core::Address> addresses,
                                                                           bool forward) override {
@@ -735,6 +901,33 @@ public:
     }
 
 private:
+#if defined(RECODE_HAS_TTD_REPLAY)
+    /// Replays to a thread-filtered execute watchpoint and folds any initial single-step counts into the result.
+    [[nodiscard]] core::Result<replay::StepResult>
+    replay_to_thread_instruction(TTD::Replay::ICursorView& replay_cursor, TTD::GuestAddress address,
+                                 TTD::Replay::UniqueThreadId thread_id, const TTD::Replay::Position& starting_position,
+                                 const replay::StepResult& prefix) {
+        if (address == TTD::GuestAddress{} || thread_id == TTD::Replay::UniqueThreadId::Invalid)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "TTD step target and selected thread must be valid"));
+        replay_cursor.SetEventMask(TTD::Replay::EventMask::MemoryWatchpoint | TTD::Replay::EventMask::Exception);
+        const TTD::Replay::MemoryWatchpointData watch{address, 1U, TTD::Replay::DataAccessMask::Execute, thread_id};
+        if (!replay_cursor.AddMemoryWatchpoint(watch))
+            return std::unexpected(
+                detail::native_error("AddMemoryWatchpoint", "the thread-filtered step target was rejected"));
+        const auto native = replay_cursor.ReplayForward(TTD::Replay::Position::Max);
+        replay_cursor.RemoveMemoryWatchpoint(watch);
+        auto result = make_step_result(native, replay_cursor);
+        // This watchpoint is the private completion signal for a debugger step, not a user breakpoint hit.
+        if (result.reason == replay::StopReason::watchpoint)
+            result.reason = replay::StopReason::completed;
+        result.previous_position = detail::position(starting_position);
+        result.steps_executed += prefix.steps_executed;
+        result.instructions_executed += prefix.instructions_executed;
+        return result;
+    }
+#endif
+
     /// Executes one bounded replay operation and maps its result.
     [[nodiscard]] core::Result<replay::StepResult> step(std::uint64_t count, bool forward) {
         std::scoped_lock lock(mutex_);

@@ -426,3 +426,70 @@ No findings.
 
 - [x] No critical, high, medium, or low finding IDs are open from this diff.
 - [x] No source remediation is proposed for this review; residual platform and symbol limits are documented.
+
+## Self-Review Addendum: Call-Aware TTD Stepping (2026-09-30 UTC)
+
+### Review Metadata and Scope
+
+- [x] Scope confirmed: [win_ttd.cppm](win_ttd.cppm), [replay_contract_tests.cppm](tests/replay_contract_tests.cppm), [debugger.cppm](../../../core/contracts/debugger.cppm), and the TTD behavior notes in [README.md](README.md) and [GHIDRA_PORT.md](GHIDRA_PORT.md).
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-30 UTC.
+- [x] Reviewed diff: current task worktree changes relative to HEAD.
+- [x] Assumption: the tested TTD runtime's call/return callback reports architectural fall-through/return addresses for the selected x64 thread; this was verified by the real trace fixture.
+- [x] Source inspection: inspected cursor ownership, selected-thread filtering, callback lifetime/cleanup, replay-boundary handling, internal watchpoint cleanup, and result count aggregation.
+- [x] Test inspection: inspected direct replay tests for a five-byte x64 CALL and RSP return slot, plus the RPC test traversing compute_value and its nested calls.
+- [x] Validation status: final build.bat ttd_all passed all 56/56 CTest targets; focused replay tests passed 2/2; tidy.bat debugger --check exited 0.
+- [x] Areas not inspected/executed: other TTD architectures and live DbgEng behavior are outside this replay implementation; frontend E2E was not run.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings in this diff.
+
+#### high
+
+- [x] No findings in this diff.
+
+#### medium
+
+- [x] No findings in this diff.
+
+#### low
+
+- [x] No findings in this diff.
+
+### Verified Strengths
+
+- [x] Step Over watches only the selected thread's call callback and stops at that call's fall-through address.
+- [x] Step Out counts nested calls from the starting position and only completes at the return address of the starting frame.
+- [x] Both search loops have a finite one-million replay-step limit and report a clear resource error if the requested boundary is not found.
+- [x] Internal execute watchpoints are removed after use and represented as debugger-step completion rather than a user breakpoint.
+- [x] Real-trace tests assert architectural return addresses instead of relying on the fixture's incomplete StackWalk64 frame list.
+
+### Reviewed Areas With No Findings
+
+- [x] [win_ttd.cppm](win_ttd.cppm): replay-step operations and private return-address watchpoint helper.
+- [x] [replay_contract_tests.cppm](tests/replay_contract_tests.cppm): real-trace setup, CALL bytes, RSP decoding, and assertions.
+- [x] [README.md](README.md) and [GHIDRA_PORT.md](GHIDRA_PORT.md): supported stepping behavior and remaining limitations.
+
+### Validation Results
+
+- [x] Focused ttd_replay Step Over/Step Out tests passed 2/2 against a generated real .run trace.
+- [x] Full cmd /c "build.bat ttd_all" passed; CTest completed all 56/56 targets in 306.33 seconds.
+- [x] cmd /c "tidy.bat debugger --check" exited 0; the wrapper skipped module consumers that clang-tidy cannot parse with MSVC .ifc imports.
+- [x] git diff --check passed.
+
+### Unresolved Questions
+
+- [x] None blocking for the supported Windows x64 TTD replay contract.
+
+### Residual Risks
+
+- [x] TTD's callback must decode call and return instructions; traces or architectures outside this implementation's supported x64 surface are not covered.
+- [x] A replay path longer than one million steps returns a bounded resource error; the cursor is not committed when that limit is reached.
+- [x] Deep source-level stack names can remain unavailable where unwind metadata is absent; Step Out no longer depends on the stack walker.
+
+### Remediation Tracking and Final Follow-Up Decision
+
+- [x] No critical, high, medium, or low finding IDs are open from this task diff.
+- [x] No source remediation is proposed for this review.
