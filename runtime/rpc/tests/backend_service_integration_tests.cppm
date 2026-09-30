@@ -2906,14 +2906,14 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
         EXPECT_EQ(seeded_type.at("fields").array()[index].at("bitOffset").integer(), bit_offset);
         EXPECT_EQ(seeded_type.at("fields").array()[index].at("bitSize").integer(), bit_size);
     }
-    static_cast<void>(
-        service().handle("type/create", object({{"type", object({{"id", "type.rpc.bitfield.packet-control-pointer"},
-                                                                 {"name", "PacketControlFlagsPtr"},
-                                                                 {"kind", "pointer"},
-                                                                 {"size", std::int64_t{8}},
-                                                                 {"alignment", std::int64_t{8}},
-                                                                 {"targetTypeId", "type.packet_control_flags"},
-                                                                 {"fileId", "type-file.player"}})}})));
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", object({{"id", "type.rpc.bitfield.packet-control-pointer"},
+                                                {"name", "PacketControlFlagsPtr"},
+                                                {"kind", "pointer"},
+                                                {"size", std::int64_t{8}},
+                                                {"alignment", std::int64_t{8}},
+                                                {"targetTypeId", "type.packet_control_flags"},
+                                                {"fileId", "type-file.test_analyzers_integration"}})}})));
     const JsonValue::Array parameters{
         object({{"id", "flags"},
                 {"name", "flags"},
@@ -2939,7 +2939,8 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
     for (const auto field_name : {"flags->enabled", "flags->mode", "flags->retry_count", "flags->payload_class"})
         EXPECT_NE(decompiled_source.find(field_name), std::string::npos) << decompiled_source;
     EXPECT_EQ(decompiled_source.find("flags.payload_class"), std::string::npos) << decompiled_source;
-    const auto type_path = std::filesystem::path(source_tree.at("rootPath").string()) / "types" / "player.h";
+    const auto type_path =
+        std::filesystem::path(source_tree.at("rootPath").string()) / "types" / "test_analyzers_integration.h";
     std::ifstream type_file(type_path, std::ios::binary);
     ASSERT_TRUE(type_file) << "Unable to read generated bitfield type header: " << type_path;
     const std::string type_header((std::istreambuf_iterator<char>(type_file)), std::istreambuf_iterator<char>());
@@ -2947,6 +2948,104 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
     EXPECT_NE(type_header.find("uint4 mode : 3;"), std::string::npos) << type_header;
     EXPECT_NE(type_header.find("uint4 retry_count : 4;"), std::string::npos) << type_header;
     EXPECT_NE(type_header.find("uint4 payload_class : 8;"), std::string::npos) << type_header;
+}
+
+/// Verifies the real analyzer fixture structures are available in their own generated header and can type a function
+/// parameter through runtime RPC.
+TEST_F(BackendServiceIntegrationTest, AnalyzerFixtureStructuresAreSeededAndAssignable) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    const auto type_files = service().handle("type/file/list", object({}));
+    const auto integration_file = std::ranges::find_if(type_files.array(), [](const auto& candidate) {
+        return candidate.at("relativePath").string() == "types/test_analyzers_integration.h";
+    });
+    ASSERT_NE(integration_file, type_files.array().end())
+        << "The analyzer fixture type header was not bound to the project";
+    EXPECT_TRUE(std::ranges::any_of(integration_file->at("typeIds").array(), [](const auto& type_id) {
+        return type_id.string() == "type.packet_control_flags";
+    }));
+
+    /// Checks a seeded type's source name, ABI size/alignment, and ordered byte offsets through the RPC descriptor.
+    const auto verify_type = [&](std::string_view type_id, std::string_view name, std::int64_t size,
+                                 std::int64_t alignment, std::initializer_list<std::int64_t> expected_offsets) {
+        const auto detail = service().handle("type/get", object({{"typeId", std::string{type_id}}}));
+        EXPECT_EQ(detail.at("name").string(), name);
+        EXPECT_EQ(detail.at("size").integer(), size);
+        EXPECT_EQ(detail.at("alignment").integer(), alignment);
+        ASSERT_EQ(detail.at("fields").array().size(), expected_offsets.size());
+        auto expected_offset = expected_offsets.begin();
+        for (const auto& field : detail.at("fields").array()) {
+            EXPECT_EQ(field.at("offset").integer(), *expected_offset);
+            ++expected_offset;
+        }
+    };
+    verify_type("type.integration.engine_config", "EngineConfig", 32, 8, {0, 8, 16, 24});
+    verify_type("type.integration.calculator", "Calculator", 1, 1, {});
+    verify_type("type.integration.entity", "Entity", 24, 8, {0, 8, 16});
+    verify_type("type.integration.vehicle", "Vehicle", 32, 8, {0, 8, 16, 24});
+    verify_type("type.integration.ped", "Ped", 32, 8, {0, 8, 16, 24});
+    verify_type("type.integration.player", "EnginePlayer", 32, 8, {0, 8, 16, 24, 28});
+    verify_type("type.integration.asset", "Asset", 16, 8, {0, 8});
+    verify_type("type.integration.texture_asset", "TextureAsset", 24, 8, {0, 8, 16, 20});
+    verify_type("type.integration.script_asset", "ScriptAsset", 24, 8, {0, 8, 16});
+
+    const auto entity_pointer = service().handle("type/get", object({{"typeId", "type.integration.entity_pointer"}}));
+    EXPECT_EQ(entity_pointer.at("kind").string(), "pointer");
+    EXPECT_EQ(entity_pointer.at("targetTypeId").string(), "type.integration.entity");
+
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_root = std::filesystem::path(source_tree.at("rootPath").string());
+    /// Reads one generated header and returns its complete text so both moved and retained files can be checked.
+    const auto read_generated_header = [](const std::filesystem::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        if (!file)
+            throw std::runtime_error("Unable to read generated type header: " + path.string());
+        return std::string{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    };
+    const auto integration_header = read_generated_header(source_root / "types" / "test_analyzers_integration.h");
+    for (const auto type_name : {"EngineConfig", "Calculator", "Entity", "Vehicle", "Ped", "EnginePlayer", "Asset",
+                                 "TextureAsset", "ScriptAsset", "PacketControlFlags"})
+        EXPECT_NE(integration_header.find("struct " + std::string{type_name}), std::string::npos) << integration_header;
+    const auto player_header = read_generated_header(source_root / "types" / "player.h");
+    EXPECT_NE(player_header.find("struct Player"), std::string::npos) << player_header;
+    EXPECT_EQ(player_header.find("PacketControlFlags"), std::string::npos) << player_header;
+
+    const auto workspace = service().handle("workspace/load", object({}));
+    const auto function = std::ranges::find_if(workspace.at("functions").array(), [](const auto& candidate) {
+        return candidate.at("name").string() == "update_entity_pointer";
+    });
+    ASSERT_NE(function, workspace.at("functions").array().end())
+        << "The compiled PE is missing its entity pointer fixture function";
+    const auto function_id = function->at("id").string();
+    const JsonValue::Array parameters{
+        object({{"id", "entity"},
+                {"name", "entity"},
+                {"typeId", "type.integration.entity_pointer"},
+                {"ordinal", std::int64_t{0}}}),
+        object({{"id", "tick"}, {"name", "tick"}, {"typeId", "type.int4"}, {"ordinal", std::int64_t{1}}}),
+    };
+    const auto assigned = service().handle("function/prototype/set",
+                                           object({{"functionId", function_id},
+                                                   {"prototype", object({{"returnTypeId", "type.int4"},
+                                                                         {"callingConvention", "unknown"},
+                                                                         {"compilerSpecId", "windows"},
+                                                                         {"varargs", false},
+                                                                         {"noReturn", false},
+                                                                         {"inline", false},
+                                                                         {"thisCall", false},
+                                                                         {"parameters", JsonValue{parameters}}})}}));
+    EXPECT_EQ(assigned.at("entityId").string(), function_id);
+
+    const auto updated_tree = service().handle("source/tree", object({}));
+    const auto function_header = std::ranges::find_if(updated_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-header" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_header, updated_tree.at("files").array().end())
+        << "The entity pointer function header was not regenerated";
+    const auto function_source = read_generated_header(function_header->at("absolutePath").string());
+    EXPECT_NE(function_source.find("#include \"types/test_analyzers_integration.h\""), std::string::npos)
+        << function_source;
+    EXPECT_NE(function_source.find("Entity* entity"), std::string::npos) << function_source;
 }
 
 /// Verifies bounded empty-query pages, category totals, keyset continuation, and immutable deletion errors.

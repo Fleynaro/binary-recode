@@ -1734,3 +1734,74 @@ No findings.
 
 - [x] No critical, high, medium, or low finding IDs are open from this task diff.
 - [x] No source remediation is proposed for this review.
+
+## Implementation Self-Review — Analyzer Fixture Type Seeding (2026-09-30 UTC)
+
+### Review Record
+
+- [x] Scope confirmed: fresh-project type seeding and file bindings in [`backend_service.cppm`](backend_service.cppm), fixture layout and assignment coverage in [`backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm), and behavior documentation in [`README.md`](README.md).
+- [x] Reviewed diff: branch `re/integration-analyzer-types`, changes relative to `b2bee75`.
+- [x] Reviewer/date: Codex implementation self-review, 2026-09-30 UTC.
+- [x] Assumptions: the `dev:extension:real:ready` flow creates a fresh project; the fixture ABI is MSVC x64; current canonical data types represent class layouts as fields but do not model methods or inheritance.
+- [x] Source inspection: reviewed `BackendService::ensure_builtin_type_projection`, its type/file upserts, comments, generated file ownership, and changes to the existing packet-control test.
+- [x] Test inspection: reviewed `AnalyzerFixtureStructuresAreSeededAndAssignable` and `BitFieldPointerTypeRendersFixtureReadsAndWrites`; both selected cases passed.
+- [x] Validation status: focused RPC build/test, format, tidy check, real-ready startup, read-only RPC inspection, generated-header inspection, and diff checks passed.
+- [x] Areas not inspected: the TypePicker was not visually inspected. Existing persisted projects were not migrated or mutated; the seed intentionally applies only to projects with no saved data types.
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings.
+
+#### high
+
+- [x] No findings.
+
+#### medium
+
+- [x] No findings.
+
+#### low
+
+- [x] No findings.
+
+### Finding Remediation Status
+
+- [x] No finding IDs are open.
+
+### Verified Strengths
+
+- [x] The nine struct/class declarations in the compiled analyzer fixture are represented in the generated fixture header; `EnginePlayer` is used for `engine::Player` to avoid colliding with the existing sample `Player` declaration.
+- [x] Field offsets, sizes, alignments, vtable pointers, and flattened inherited members match the MSVC x64 fixture layout recorded in the RPC descriptors.
+- [x] `PacketControlFlags` belongs to `type-file.test_analyzers_integration`, while `types/player.h` remains bound and generated for the existing Player types.
+- [x] Pointer descriptors are selectable through the type summary; the isolated RPC test assigns `EntityPointer` to `update_entity_pointer` and verifies the generated prototype includes the new type header.
+- [x] The live real-ready backend reported the expected ready project and generated file bindings; direct inspection showed all requested declarations in `types/test_analyzers_integration.h` and retained declarations in `types/player.h`.
+
+### Reviewed Areas With No Findings
+
+- [x] [`backend_service.cppm`](backend_service.cppm): fresh-project data type and type-file seeding, with existing project primitive migration left intact.
+- [x] [`backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm): ABI descriptor checks, file ownership, generated headers, and parameter assignment.
+- [x] [`README.md`](README.md): documented flattened class representation and fresh-project scope.
+
+### Validation Results
+
+- [x] `format.bat rpc` passed; 23 files formatted.
+- [x] `build.bat rpc --gtest_filter=BackendServiceIntegrationTest.AnalyzerFixtureStructuresAreSeededAndAssignable:BackendServiceIntegrationTest.BitFieldPointerTypeRendersFixtureReadsAndWrites` passed; the RPC CTest target passed with the two selected cases.
+- [x] `tidy.bat rpc --check` exited 0; one translation unit was analyzed, and 22 MSVC module consumers were skipped because clang-tidy cannot parse `.ifc` files.
+- [x] `pnpm run dev:extension:real:ready` passed and launched the paired worktree's real Extension Development Host; `project/status`, `type/file/list`, `types/get`, and `source/tree` returned the expected data.
+- [x] `git diff --check` passed in the backend and frontend worktrees.
+
+### Unresolved Questions
+
+- [x] No implementation question blocks the fresh real-ready workflow.
+
+### Residual Risks
+
+- [x] Existing projects with persisted types do not receive this fixture seed retroactively; this matches the fresh-project ready launcher and is documented in [`README.md`](README.md).
+- [x] C++ methods and formal inheritance are not represented by the current type descriptor. The generated structs are data-only views with inherited fields flattened at their verified offsets; this limitation is intentional and documented.
+- [x] The new `EnginePlayer` name differs from the fixture-qualified spelling `engine::Player` because generated type headers do not emit namespaces and an existing `Player` type occupies that name.
+
+### Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

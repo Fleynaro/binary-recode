@@ -52,10 +52,14 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   `instructions/get` uses the same recovered or persisted blocks to report each
   instruction's real `blockId` and `isBlockEntry` value.
 - `BackendService` seeds native primitive aliases and the default `Player`
-  types for new projects. `types/player.h` includes `PacketControlFlags`, a
-  four-byte bitfield sample with named 1-, 3-, 4-, and 8-bit fields that mirrors
-  the analyzer integration fixture. Existing projects with saved type state
-  retain their declarations and only receive missing primitive aliases.
+  types for new projects. `types/test_analyzers_integration.h` contains the
+  analyzer fixture's struct/class layouts as data-only structures, plus
+  `PacketControlFlags`, the four-byte sample with named 1-, 3-, 4-, and 8-bit
+  fields. Derived C++ classes flatten inherited members at their original
+  offsets because generated type descriptors do not encode methods or class
+  inheritance. The existing `types/player.h` stays bound to the default Player
+  types. Existing projects with saved type state retain their declarations and
+  only receive missing primitive aliases.
 - [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm) provides the
   deterministic, conservative JSON-graph contraction pass for single-use
   temporary/register COPY chains. It retains stable surviving IDs and attaches
@@ -138,8 +142,13 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
   literal for `source/setBitFieldSize`. The extension can edit that width from
   F2 or its editor context action without opening the data-type editor. The same
   ranges are supplied to the native decompiler provider. The RPC integration
-  suite creates a bitfield type, assigns its pointer to the real fixture's packet-control mutator, and
-  verifies that its packed reads and writes appear in decompiled C++.
+  suite assigns the seeded bitfield pointer to the real fixture's packet-control
+  mutator and verifies that its packed reads and writes appear in decompiled C++.
+- The fresh-project fixture seed keeps `PacketControlFlags` bound to the new
+  `types/test_analyzers_integration.h` header and leaves the default Player
+  header in place. The RPC integration suite checks the fixture structure
+  layouts, retained `types/player.h`, generated declarations, and assigning an
+  `EntityPointer` type to the compiled entity-pointer function.
 - [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm)
   runs the complete adapter contract against
   `services/analyzers/tests/data/test_analyzers_integration.exe`. The suite

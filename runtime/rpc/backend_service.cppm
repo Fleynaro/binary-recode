@@ -1027,8 +1027,9 @@ private:
             run_native_analysis();
     }
 
-    /// Seeds demo types for empty projects, including the packet-control bitfield example, and migrates missing native
-    /// primitive aliases in existing projects. All types and file bindings are persisted as ordinary projection events.
+    /// Seeds demo and analyzer-fixture types for empty projects, including the packet-control bitfield example, and
+    /// migrates missing native primitive aliases in existing projects. All types and file bindings are persisted as
+    /// ordinary projection events.
     void ensure_builtin_type_projection() {
         if (!facade_)
             return;
@@ -1044,6 +1045,12 @@ private:
             type.alignment = size == 0 ? 1 : std::min<std::uint32_t>(size, 8);
             type.file_id = std::move(file_id);
             return type;
+        };
+        /// Creates one ordinary field descriptor with stable identity and source-layout metadata.
+        const auto make_field = [](std::string id, std::string name, std::string type_id, std::uint32_t offset,
+                                   std::uint32_t length, std::uint32_t ordinal, std::string comment) {
+            return core::DataTypeField{std::move(id), std::move(name),   std::move(type_id), offset, length, 0, 0,
+                                       ordinal,       std::move(comment)};
         };
         std::vector<core::DataTypeDescriptor> types;
         /// Adds a native integer alias with its signedness retained by generated headers.
@@ -1097,9 +1104,107 @@ private:
             false,       false,
             false,       ""};
         types.push_back(std::move(callback));
+        /// Creates the fixture header's owner before its structures are appended below.
+        const std::string integration_file_id = "type-file.test_analyzers_integration";
+        /// Adds a complete fixture structure while preserving the MSVC x64 allocation size and alignment.
+        const auto add_integration_structure = [&](std::string id, std::string name, std::uint32_t size,
+                                                   std::uint32_t alignment, std::vector<core::DataTypeField> fields,
+                                                   std::string comment) {
+            auto type =
+                make_type(std::move(id), std::move(name), core::DataTypeKind::structure, size, integration_file_id);
+            type.alignment = alignment;
+            type.fields = std::move(fields);
+            type.comment = std::move(comment);
+            types.push_back(std::move(type));
+        };
+        /// Adds a named pointer descriptor so fixture pointer parameters can be selected in the prototype editor.
+        const auto add_integration_pointer = [&](std::string id, std::string name, std::string target_type_id) {
+            auto type = make_type(std::move(id), std::move(name), core::DataTypeKind::pointer, 8, integration_file_id);
+            type.element_type = std::move(target_type_id);
+            types.push_back(std::move(type));
+        };
+
+        // These data-only views flatten the fixture's C++ inheritance while preserving the exact field offsets.
+        // Function bodies and virtual methods remain binary behavior rather than members in the generated headers.
+        add_integration_structure(
+            "type.integration.engine_config", "EngineConfig", 32, 8,
+            {make_field("type.integration.engine_config.world_id", "world_id", "type.uint4", 0, 4, 0,
+                        "Stable world identifier"),
+             make_field("type.integration.engine_config.display_name", "display_name", "type.integration.char_pointer",
+                        8, 8, 1, "Pointer to the display name bytes"),
+             make_field("type.integration.engine_config.difficulty_levels", "difficulty_levels",
+                        "type.integration.int_pointer", 16, 8, 2, "Pointer to signed difficulty values"),
+             make_field("type.integration.engine_config.difficulty_count", "difficulty_count", "type.uint4", 24, 4, 3,
+                        "Number of difficulty values")},
+            "MSVC x64 layout of the analyzer integration fixture's EngineConfig.");
+        add_integration_structure("type.integration.calculator", "Calculator", 1, 1, {},
+                                  "Empty instance layout of demangle_fixture::Calculator; its methods add no storage.");
+        add_integration_structure(
+            "type.integration.entity", "Entity", 24, 8,
+            {make_field("type.integration.entity.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
+                        "Pointer to the virtual method table"),
+             make_field("type.integration.entity.id", "id", "type.int4", 8, 4, 1, "Stable entity identifier"),
+             make_field("type.integration.entity.name", "name", "type.integration.char_pointer", 16, 8, 2,
+                        "Pointer to the entity name bytes")},
+            "MSVC x64 layout of engine::Entity, including its virtual method table pointer.");
+        add_integration_structure(
+            "type.integration.vehicle", "Vehicle", 32, 8,
+            {make_field("type.integration.vehicle.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
+                        "Inherited pointer to the virtual method table"),
+             make_field("type.integration.vehicle.id", "id", "type.int4", 8, 4, 1, "Inherited entity identifier"),
+             make_field("type.integration.vehicle.name", "name", "type.integration.char_pointer", 16, 8, 2,
+                        "Inherited pointer to the entity name bytes"),
+             make_field("type.integration.vehicle.fuel", "fuel", "type.int4", 24, 4, 3, "Remaining fuel")},
+            "Flattened MSVC x64 layout of engine::Vehicle with engine::Entity fields at their inherited offsets.");
+        add_integration_structure(
+            "type.integration.ped", "Ped", 32, 8,
+            {make_field("type.integration.ped.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
+                        "Inherited pointer to the virtual method table"),
+             make_field("type.integration.ped.id", "id", "type.int4", 8, 4, 1, "Inherited entity identifier"),
+             make_field("type.integration.ped.name", "name", "type.integration.char_pointer", 16, 8, 2,
+                        "Inherited pointer to the entity name bytes"),
+             make_field("type.integration.ped.health", "health", "type.int4", 24, 4, 3, "Current health")},
+            "Flattened MSVC x64 layout of engine::Ped with engine::Entity fields at their inherited offsets.");
+        add_integration_structure(
+            "type.integration.player", "EnginePlayer", 32, 8,
+            {make_field("type.integration.player.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
+                        "Inherited pointer to the virtual method table"),
+             make_field("type.integration.player.id", "id", "type.int4", 8, 4, 1, "Inherited entity identifier"),
+             make_field("type.integration.player.name", "name", "type.integration.char_pointer", 16, 8, 2,
+                        "Inherited pointer to the entity name bytes"),
+             make_field("type.integration.player.health", "health", "type.int4", 24, 4, 3, "Inherited health"),
+             make_field("type.integration.player.selected_weapon", "selected_weapon", "type.uint4", 28, 4, 4,
+                        "Selected weapon handle")},
+            "Flattened MSVC x64 layout of engine::Player; EnginePlayer avoids colliding with the sample Player type.");
+        add_integration_structure(
+            "type.integration.asset", "Asset", 16, 8,
+            {make_field("type.integration.asset.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
+                        "Pointer to the virtual method table"),
+             make_field("type.integration.asset.id", "id", "type.uint4", 8, 4, 1, "Resource identifier")},
+            "MSVC x64 layout of engine::Asset, including its virtual method table pointer.");
+        add_integration_structure(
+            "type.integration.texture_asset", "TextureAsset", 24, 8,
+            {make_field("type.integration.texture_asset.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
+                        "Inherited pointer to the virtual method table"),
+             make_field("type.integration.texture_asset.id", "id", "type.uint4", 8, 4, 1,
+                        "Inherited resource identifier"),
+             make_field("type.integration.texture_asset.width", "width", "type.uint4", 16, 4, 2,
+                        "Texture width in pixels"),
+             make_field("type.integration.texture_asset.height", "height", "type.uint4", 20, 4, 3,
+                        "Texture height in pixels")},
+            "Flattened MSVC x64 layout of engine::TextureAsset with engine::Asset fields at their inherited offsets.");
+        add_integration_structure(
+            "type.integration.script_asset", "ScriptAsset", 24, 8,
+            {make_field("type.integration.script_asset.vfptr", "vfptr", "type.integration.vtable_pointer", 0, 8, 0,
+                        "Inherited pointer to the virtual method table"),
+             make_field("type.integration.script_asset.id", "id", "type.uint4", 8, 4, 1,
+                        "Inherited resource identifier"),
+             make_field("type.integration.script_asset.bytes", "bytes", "type.uint4", 16, 4, 2, "Script byte count")},
+            "Flattened MSVC x64 layout of engine::ScriptAsset with engine::Asset fields at their inherited offsets.");
+
         /// Mirrors the compiled integration fixture so a fresh real-ready project can exercise bitfield assignment.
         auto packet_control_flags = make_type("type.packet_control_flags", "PacketControlFlags",
-                                              core::DataTypeKind::structure, 4, "type-file.player");
+                                              core::DataTypeKind::structure, 4, integration_file_id);
         packet_control_flags.fields = {
             {"type.packet_control_flags.field.enabled", "enabled", "type.uint4", 0, 4, 0, 1, 0, "Control enabled"},
             {"type.packet_control_flags.field.mode", "mode", "type.uint4", 0, 4, 1, 3, 1, "Packet mode"},
@@ -1108,6 +1213,19 @@ private:
              "Payload class"},
         };
         types.push_back(std::move(packet_control_flags));
+
+        add_integration_pointer("type.integration.char_pointer", "CharPointer", "type.int1");
+        add_integration_pointer("type.integration.int_pointer", "IntPointer", "type.int4");
+        add_integration_pointer("type.integration.vtable_pointer", "VTablePointer", "type.void");
+        add_integration_pointer("type.integration.entity_pointer", "EntityPointer", "type.integration.entity");
+        add_integration_pointer("type.integration.vehicle_pointer", "VehiclePointer", "type.integration.vehicle");
+        add_integration_pointer("type.integration.ped_pointer", "PedPointer", "type.integration.ped");
+        add_integration_pointer("type.integration.player_pointer", "EnginePlayerPointer", "type.integration.player");
+        add_integration_pointer("type.integration.asset_pointer", "AssetPointer", "type.integration.asset");
+        add_integration_pointer("type.integration.texture_asset_pointer", "TextureAssetPointer",
+                                "type.integration.texture_asset");
+        add_integration_pointer("type.integration.script_asset_pointer", "ScriptAssetPointer",
+                                "type.integration.script_asset");
         for (const auto& type : types) {
             if (!seed_default_types && type.file_id != "type-file.primitives")
                 continue;
@@ -1148,13 +1266,23 @@ private:
             true});
         if (!primitives)
             throw RpcError{-32001, "Unable to seed primitive type file: " + primitives.error().message};
-        const auto player_file = facade_->upsert_data_type_file(core::DataTypeFileBinding{
-            "type-file.player",
-            "types/player.h",
-            {"type.player_kind", "type.player", "type.player_id", "type.player_callback", "type.packet_control_flags"},
-            true});
+        const auto player_file = facade_->upsert_data_type_file(
+            core::DataTypeFileBinding{"type-file.player",
+                                      "types/player.h",
+                                      {"type.player_kind", "type.player", "type.player_id", "type.player_callback"},
+                                      true});
         if (!player_file)
             throw RpcError{-32001, "Unable to seed player type file: " + player_file.error().message};
+        std::vector<std::string> integration_type_ids;
+        for (const auto& type : types)
+            if (type.file_id == "type-file.test_analyzers_integration")
+                integration_type_ids.push_back(type.id);
+        const auto integration_file = facade_->upsert_data_type_file(
+            core::DataTypeFileBinding{"type-file.test_analyzers_integration", "types/test_analyzers_integration.h",
+                                      std::move(integration_type_ids), true});
+        if (!integration_file)
+            throw RpcError{-32001,
+                           "Unable to seed analyzer integration type file: " + integration_file.error().message};
     }
 
     /// Returns the project status DTO required by the extension lifecycle.
