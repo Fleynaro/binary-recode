@@ -1,4 +1,82 @@
-# Runtime Module Review Report
+# Runtime Refactoring Plan Review — 2026-10-01
+
+## Scope, assumptions, and status
+
+- [x] Scope confirmed: architectural implementation readiness of [`../REFACTOR.md`](../REFACTOR.md), especially sections 3, 4F, and 8. This is a plan review, not a new defect audit of production code.
+- [x] Reviewer/date: Codex, 2026-10-01 UTC.
+- [x] Reviewed version: the staged addition of `REFACTOR.md` against `HEAD` `929b67e`; the plan was not edited during review.
+- [x] Assumptions: preserve existing APIs/behavior; follow [`../AGENTS.md`](../AGENTS.md), including complete primary classes in dedicated `.cppm` modules; future implementation uses the existing wrappers.
+- [x] Source inspection: runtime inventory, target/file sets, telemetry classes/context ownership, projection query/lock boundaries, and supporting RPC contracts inspected.
+- [x] Test inspection: [`tests/runtime_tests.cppm`](tests/runtime_tests.cppm), [`project/tests/project_tests.cppm`](project/tests/project_tests.cppm), RPC tests and registrations inspected.
+- [x] Validation status: static plan/source/build-wrapper comparison completed; no production code changed and no build/test/format/tidy command executed.
+- [x] RPC-specific findings are recorded in [`rpc/REVIEW_REPORT.md`](rpc/REVIEW_REPORT.md#runtime-refactoring-plan-review--2026-10-01).
+- [x] Final follow-up: revise the plan's class/module mapping, RPC dependency seam, JSON compatibility gate, and validation instructions; the revisions are now in [`../REFACTOR.md`](../REFACTOR.md). The later code implementation remains outstanding.
+
+The earlier runtime implementation review below is preserved verbatim. Its finding IDs and status belong to that historical review; they are not findings newly reproduced by this plan review.
+
+## Findings: critical
+
+No findings in the reviewed plan.
+
+## Findings: high
+
+No findings in the reviewed plan.
+
+## Findings: medium
+
+### MEDIUM-PLAN-002: Telemetry split lacks a class-complete module mapping
+
+- [x] Remediation status: plan gap addressed in [`../REFACTOR.md`](../REFACTOR.md#f-telemetry-transport-and-protocol-helpers). Implementing the telemetry split remains outstanding.
+- **References:** [`../REFACTOR.md`](../REFACTOR.md), section 4F, line 173 and checklist line 293; [`telemetry.cppm`](telemetry.cppm), `ContextSnapshot` (line 46), `ContextScope` (line 74), `Span` (line 99), and their implementations (lines 400–550); [`../AGENTS.md`](../AGENTS.md), one-class-per-module rule, line 120.
+- **Affected component:** proposed telemetry package and stable `recode.runtime.telemetry` facade.
+- **Technical evidence:** the plan places snapshot/context scope responsibilities together in `context.cppm` and span/log behavior in `instrumentation.cppm`, without assigning complete classes to dedicated modules. `ContextSnapshot` currently declares both scope/span friendship, and their constructors directly read its opaque private context. Provider state and thread-local operation identity are also accessed by both implementations.
+- **Expected behavior:** an implementer has an explicit, acyclic module map in which each independent primary class has its complete declaration and implementation in one dedicated file, with a defined internal access mechanism and unchanged public imports.
+- **Actual plan:** concern-based file names leave class ownership, friend declarations, opaque access, and common provider/thread-local helpers unresolved. A literal context split retains multiple independent primary classes in one module; leaving declarations in the facade while moving implementations would also violate the repository rule.
+- **Impact:** implementation requires architectural redesign during extraction, with risks of cross-module declaration ownership errors, import cycles, or exposing SDK/private state to resolve access problems.
+- **Failure scenario:** move snapshot/scope into the proposed context module and span into instrumentation while retaining today's friend/access arrangements or facade declarations; the intended class layout and visibility no longer have an explicit valid design.
+- **Root cause:** the proposed mapping divides responsibilities without mapping concrete classes and their private collaborators.
+- **Recommended fix:** specify, for example, `runtime/telemetry/context_snapshot.cppm`, `context_scope.cppm`, and `span.cppm`, each containing one complete class, plus provider/free-function modules as justified. Define the shared opaque SDK bridge and operation-context ownership before moving classes; make the old module a re-export facade. Record named module imports, internal accessibility, and the complete acyclic dependency direction. Do not assume copying friend declarations between named modules is sufficient.
+- **Regression risks:** current-context restoration, move-only token ownership, provider singleton lifetime, exceptions swallowed at telemetry boundaries, and public type identity.
+- **Relevant tests/validation:** retain `ExtractsW3CParentAndRejectsMalformedTraceContext`, `WorkerPoolRestoresCapturedTraceAndOperationContext`, and `NestedSpanAndContextScopesRestoreTheirParentContext`; compile existing consumers through the original telemetry import using `build.bat runtime --test`, then the affected project/RPC modes. Review every moved class's complete definition and imports.
+
+## Findings: low
+
+### LOW-PLAN-001: Validation checklist omits the tidy coverage limitation
+
+- [x] Remediation status: validation instructions clarified in [`../REFACTOR.md`](../REFACTOR.md#8-incremental-implementation-checklist). Future implementation validation remains outstanding.
+- **References:** [`../REFACTOR.md`](../REFACTOR.md), section 8, lines 301–302; [`../tidy.bat`](../tidy.bat), lines 62–90; [`../build.bat`](../build.bat), runtime/project/rpc mode branches; [`../format.bat`](../format.bat), runtime/rpc selectors.
+- **Affected component:** implementation acceptance checklist.
+- **Technical evidence:** the tidy wrapper skips any translation unit with `import`, `export import`, or `export module`, explicitly because it cannot consume MSVC `.ifc` files. The planned refactoring primarily changes such `.cppm` files. The checklist names wrappers generically and places formatting after the final full build/test pass.
+- **Expected behavior:** validation instructions state exact commands, identify actual analyzed/skipped files, and ensure the final edited tree has been compiled/tested.
+- **Actual plan:** a successful wrapper exit can be interpreted as static-analysis coverage of the extracted modules, and the named final test gate precedes a source-mutating formatter.
+- **Impact:** overstated validation evidence and ambiguity about which final source revision was checked; this is a process limitation, not a demonstrated code defect.
+- **Failure scenario:** run the wrapper, receive success with all module interfaces skipped, and mark the module static-analysis gate complete without documenting that omission.
+- **Root cause:** repository wrapper behavior is not incorporated into the checklist.
+- **Recommended fix:** name `build.bat runtime --test`, `build.bat project --test`, and `build.bat rpc --test` for focused checks; name `format.bat runtime`/`rpc` and `tidy.bat runtime --check`/`rpc --check`. Format before the final affected build/test gates, inspect formatter changes, and record tidy skip counts and module coverage limitations. Retain `build.bat all --test` as the final integration gate; do not invent an ad hoc unsupported tidy workflow.
+- **Regression risks:** broad formatting may touch unrelated runtime files; inspect the diff and narrow the selector where available.
+- **Relevant tests/validation:** wrapper source inspection confirms the limitation; future compile/test gates must cover the changed modules and preserved CTest registrations.
+
+## Verified strengths and areas with no findings
+
+- [x] Stable public import facades, full-request backend serialization, and unchanged wire/durable schemas are explicit goals.
+- [x] Loader versus analysis/legacy adapter extraction preserves the legacy promotion contract and commit authority.
+- [x] Projection/event/SQLite ordering is explicitly preserved; the plan does not conflate extraction with a recovery/schema redesign.
+- [x] Debugger process ownership, notification lifetime, shutdown, and CTest debugger resource locking are identified as risks.
+- [x] Documentation, new directory READMEs, port-document links, comments explaining invariants, non-goals, and incremental work are covered.
+- [x] Cleanup proposals are conditional on actual consumers and supported external imports.
+
+## Validation, unresolved questions, and residual risks
+
+- [x] Read-only comparisons covered all plan sections and the 97-path runtime inventory. This review concentrated on proposed boundaries; it did not repeat a full production implementation audit.
+- [x] No builds, tests, formatter, or tidy run: this task changes Markdown review/report artifacts only. Existing test success and runtime behavior were not experimentally revalidated.
+- [x] No SDK/module compilation spike or JSON dependency installation was performed. These remain implementation preparation gates.
+- [ ] Resolve concrete new class/module ownership and internal visibility before committing the telemetry split.
+- [ ] Supported external imports and actual dependency-spike costs remain unknown; the plan correctly makes those gates conditional.
+- [x] No refactoring or plan edits performed. Proposed next action is to fix `MEDIUM-PLAN-001`, `MEDIUM-PLAN-002`, `MEDIUM-PLAN-003`, then `LOW-PLAN-001` in the plan after user authorization. There are no new critical/high plan findings.
+
+---
+
+# Historical Runtime Module Review Report
 
 ## Review Metadata
 

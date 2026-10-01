@@ -1,4 +1,84 @@
-# Runtime RPC Change Review
+# Runtime Refactoring Plan Review — 2026-10-01
+
+## Scope, assumptions, and status
+
+- [x] Scope confirmed: RPC proposals in [`../../REFACTOR.md`](../../REFACTOR.md), sections 4A–4C, 4F–4G, 4I, and the implementation checklist. Supporting source inspection is evidence for plan readiness, not a new production defect audit.
+- [x] Reviewer/date: Codex, 2026-10-01 UTC.
+- [x] Reviewed version: staged `REFACTOR.md` addition against `HEAD` `929b67e`; preserve the plan unchanged.
+- [x] Assumptions: existing `BackendService`/`JsonValue` APIs and wire behavior remain compatible; each primary class occupies a dedicated complete `.cppm` module; dependency adoption remains conditional.
+- [x] Source inspection: backend source/type generation and mutation calls, state ownership, JSON container/accessor/codec implementations, telemetry interactions, CMake file sets, and [`AGENTS.md`](AGENTS.md) contracts inspected.
+- [x] Test inspection: [`tests/rpc_tests.cppm`](tests/rpc_tests.cppm), [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm), and [`tests/CMakeLists.txt`](tests/CMakeLists.txt).
+- [x] Validation status recorded: static review only; no production edits, tests/builds, network endpoint calls, or dependency installation.
+- [x] Final follow-up: the revised plan addresses both RPC design gaps in [`../../REFACTOR.md`](../../REFACTOR.md#4-detailed-refactoring-plan). Implementation of the planned boundaries remains outstanding.
+
+The historical implementation reviews below are preserved. Their findings/status are separate from this dated plan review. General telemetry and validation findings are in [`../REVIEW_REPORT.md`](../REVIEW_REPORT.md#runtime-refactoring-plan-review--2026-10-01).
+
+## Findings: critical
+
+No findings in the reviewed plan.
+
+## Findings: high
+
+No findings in the reviewed plan.
+
+## Findings: medium
+
+### MEDIUM-PLAN-001: Proposed type/source ownership still creates reciprocal dependencies
+
+- [x] Remediation status: dependency seam and collaborator ownership defined in [`../../REFACTOR.md`](../../REFACTOR.md#4-detailed-refactoring-plan). Runtime implementation remains outstanding.
+- **References:** [`../../REFACTOR.md`](../../REFACTOR.md), section 4A, lines 89–102, especially the generation/types rows at lines 93 and 96; [`backend_service.cppm`](backend_service.cppm), `generated_type_file` (line 3030), type spelling calls (lines 3143, 3212, 3223, 3228), `source_type_spelling_for_id` (line 6059), `type_mutation_result` (line 6580), and type CRUD returns (lines 6728–6994).
+- **Affected component:** proposed `service/types.cppm`, `service/source/generation.cppm`, and source mutation coordination.
+- **Technical evidence:** the plan assigns type spelling/declarations to the type endpoint module and generated headers/artifact construction to generation. The generator calls type spelling, while type mutation result construction calls `source_tree()` to regenerate files and collect changes. Source mutations also call `type_mutation_result`. Mapping method groups directly therefore yields type endpoints → source generation → type endpoints, with another reverse edge through source mutation helpers.
+- **Expected behavior:** a specific acyclic ownership/import graph and explicit shared contracts for type rendering, artifact regeneration, and invalidation exist before moving these methods.
+- **Actual plan:** it recognizes cyclic imports as a risk but does not identify this existing reciprocal call path, assign the cross-cutting helpers to a lower layer, name their state owners, or specify who sequences canonical mutation and file reconciliation.
+- **Impact:** extraction can stall on module cycles or require broad shared backend references/callbacks that reproduce the current coupling. Mutation ordering and `changedFiles`/`removedFiles`/`invalidatedFiles` reporting can drift when helpers are moved opportunistically.
+- **Failure scenario:** follow the types and generation rows literally: generation imports types for spelling; types imports generation for `type_mutation_result`/`source_tree`. Resolving this with unrestricted access to the facade defeats the proposed ownership boundary.
+- **Root cause:** grouping endpoints by method domain without a concrete lower-level dependency seam for rendering and mutation reconciliation.
+- **Recommended fix:** add a named lower-level type-rendering module, for example `runtime/rpc/service/source/type_rendering.cppm`, that depends only on core type values/read-query contracts and is used by generation and endpoint DTOs. Specify a single generated-artifact owner and who requests regeneration after canonical writes. Keep mutation orchestration above rendering/generation; move `type_mutation_result` into an explicitly owned reconciliation/result builder or the orchestrator rather than creating reciprocal imports. List exact primary classes, their owned fields, narrow constructor collaborators, module names, and import directions. Do not add a generic service locator or framework.
+- **Regression risks:** root-relative includes, type dependency ordering, empty-header deletion, artifact cache invalidation, source version, and mutation notification timing.
+- **Relevant tests/validation:** retain `TypeUpdateCreatesOrReusesHeaderAndRemovesEmptyOldHeader`, `GeneratedTypeDependenciesUseRootRelativePaths`, `GeneratedSourceMutationsUpdateCanonicalTypes`, `GeneratedAggregateLayoutsCompileAndMatchTheSupportedMsvcAbi`, and write/source-change classification tests; compile after each seam with `build.bat rpc --test` and inspect imports for cycles.
+
+### MEDIUM-PLAN-003: JSON migration needs a representation and wire-compatibility decision
+
+- [x] Remediation status: representation strategy and characterization gate specified in [`../../REFACTOR.md`](../../REFACTOR.md#g-json-library-decision). Runtime implementation remains outstanding.
+- **References:** [`../../REFACTOR.md`](../../REFACTOR.md), section 4G, lines 183–187 and checklist lines 262–263; [`json.cppm`](json.cppm), `JsonValue::Array/Object/Storage` (lines 12–14), `storage` (line 44), mutable `object/array` (lines 84–95), `integer` (line 122), parser number conversion (lines 382–391), and `append_value` (lines 490–510); [`high_pcode_simplifier.cppm`](high_pcode_simplifier.cppm), mutation through `object()` (lines 300–301, 377–398); [`debugger_sessions.cppm`](debugger_sessions.cppm), mutable worker parameters (line 2006).
+- **Affected component:** public `JsonValue` compatibility surface, codec, and proposed nlohmann adapter.
+- **Technical evidence:** this API exposes its actual recursive `std::vector`/`std::map`/`std::variant` representation by reference and pointer; callers mutate returned containers directly. An alternative library DOM cannot directly supply those exact references. Separately, current double serialization uses `std::to_string` (fixed decimal precision), large integer tokens outside signed 64-bit fall back to double, and `integer()` truncates stored doubles. The existing JSON test covers escaped Unicode and duplicate keys, not these representation/number contracts.
+- **Expected behavior:** the spike specifies which DOM owns values, how existing reference lifetimes and mutation semantics are preserved, and which numeric/text behavior is contractual versus an independently approved bug fix.
+- **Actual plan:** calls the surface narrow and recommends migrating parser/serializer behind it, but supplies no representation strategy and only broad numeric/compact-output criteria. A codec/library substitution can pass the present tests while changing emitted numeric values or public C++ APIs. The conditional spike is a useful safeguard but its acceptance criteria do not resolve these gaps.
+- **Impact:** dual-DOM synchronization could add more custom state than it removes; changing container types breaks consumers; replacing float serialization can change wire values despite the behavior-preservation goal.
+- **Failure scenario:** wrap a library-owned DOM, then try to return the current mutable `Object&` or `Array&`; alternatively preserve containers but switch serialization and observe that very small or higher-precision doubles no longer follow today's rounding/text behavior.
+- **Root cause:** DOM replacement and parser/serializer replacement are treated as one adapter decision although the public API exposes storage ownership.
+- **Recommended fix:** explicitly evaluate retaining the current DOM while replacing only parsing via a library SAX builder (or temporary DOM conversion), versus a separately scoped public API migration. Specify alias/reference/mutation/exception compatibility checks and overhead measurements. Characterize double output, integer overflow fallback, fraction-to-integer conversion, nested duplicate keys, raw invalid UTF-8, accepted whitespace, and parse-error mapping before replacement. Decide whether float/Unicode strictness changes are approved correctness fixes; do not silently normalize them during extraction. Do not preserve undefined out-of-range floating-to-integer conversions as an API requirement. Keep the current codec if a simple compatible strategy is unavailable.
+- **Regression risks:** request ID precision/type, debugger full-width values, JSON value precision, error categories, mutable references, deterministic key ordering, and memory/compile overhead.
+- **Relevant tests/validation:** extend `RuntimeRpcJson.ParsesUnicodeAndRejectsDuplicateKeys` with codec/accessor characterization and compile probes using the original aliases and references. Retain server error/correlation, debugger wire-contract, High P-Code simplifier, and process framing tests; use `build.bat rpc --test`. Dependency/SDK spike was not run in this review.
+
+## Findings: low
+
+No additional RPC-specific findings. See `LOW-PLAN-001` in the parent report for wrapper coverage and validation ordering.
+
+## Verified strengths and areas with no findings
+
+- [x] Broad endpoint decomposition and preserving the full dispatch lock are sensible first steps.
+- [x] Explicit canonical-versus-overlay distinction, source-map identity preservation, file permissions, and changed-file reporting address real contracts.
+- [x] Shared method metadata and parameter validation are bounded proposals; domain validation remains local.
+- [x] JSON dependency adoption is conditional and duplicate-key compatibility is explicitly called out; both library retention and alternatives are considered.
+- [x] Mature libraries are not proposed blindly for the worker pool, event format, P-Code transformation, or HTTP server.
+- [x] Existing API/TypeScript synchronization, test-name stability, debugger shutdown, and serialized debugger test resources are recognized.
+
+## Validation, unresolved questions, and residual risks
+
+- [x] Source/test/build comparison completed without implementation. Findings describe deficiencies in the proposed design, not experimentally demonstrated new runtime regressions.
+- [x] No build/tests/format/tidy run because only Markdown report artifacts changed. Current suite passing status is not asserted.
+- [x] The HTTP-style test client directly calls the RPC processor; socket/authentication coverage is not established by that helper. The plan correctly calls for focused HTTP coverage before extraction.
+- [x] The revised plan names endpoint/coordinator/repository owners and specifies post-commit sequencing; implementation must verify concrete fields/collaborators while extracting.
+- [x] The revised plan retains current JsonValue containers, compares parser-only adapter strategies, and requires codec characterization before deciding on dependency adoption.
+- [x] Full frontend/live-debugger behavior, external native import consumers, third-party module compilation, and dependency performance were not exercised.
+- [x] Proposed follow-up: user authorized the plan revision. Findings `MEDIUM-PLAN-001`, `MEDIUM-PLAN-003`, and parent findings `MEDIUM-PLAN-002` and `LOW-PLAN-001` are addressed in the plan; production refactoring remains a separate future implementation task.
+
+---
+
+# Historical Runtime RPC Change Review
 
 ## Self-Review Addendum: C Selection to High P-Code Subgraph (2026-09-30 UTC)
 
