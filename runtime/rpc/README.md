@@ -44,8 +44,13 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
 - [`service/source/`](service/source/README.md) contains type rendering,
   artifact values, change-set values, the generated-artifact cache, source-map
   DTO assembly, cursor/address resolution, and source-tree
-  publication/reconciliation. Text/decompiler artifact construction remains in
-  `BackendService`.
+  publication/reconciliation. `GeneratedSourceTextBuilder` renders type and
+  global headers, while `GeneratedFunctionArtifactBuilder` converts completed
+  native decompilations into generated C, High P-Code DTOs, and source-map
+  entries. `SourceMutationCoordinator` owns source edits and commits canonical
+  updates through `ProjectFacade`. `BackendService` retains decompiler
+  scheduling, canonical snapshots, cache ownership, and lock-scoped lifecycle
+  callbacks for these collaborators.
 - [`debugger/`](debugger/README.md) owns debugger JSON DTO conversion and the
   replay-only trace endpoint group; live session and worker lifecycle remain in
   their existing facades.

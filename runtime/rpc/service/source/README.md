@@ -4,12 +4,16 @@ This package contains values and collaborators shared by generated-source
 production and source-map consumers. `GeneratedSourceRepository` owns the
 process-local function-artifact cache, its derived global-symbol snapshot,
 stable function-path rules, temporary-file publication, permission restoration,
-and generated-root cleanup. `SourceMappingService` owns source-map DTO
-assembly, `SourceResolutionService` owns editor cursor and instruction-address
-resolution, and `GeneratedSourceTreeService` owns staged generated-file
-publication and stale-path reconciliation. `BackendService` retains canonical
-query adaptation, decompiler batching, generated text construction, and the
-callbacks consumed by these services.
+and generated-root cleanup. `GeneratedSourceTextBuilder` owns type and global
+header rendering, and `GeneratedFunctionArtifactBuilder` turns a completed
+decompilation into generated source and mapping values. `SourceMappingService`
+owns source-map DTO assembly, `SourceResolutionService` owns editor cursor and
+instruction-address resolution, and `GeneratedSourceTreeService` owns staged
+generated-file publication and stale-path reconciliation. `SourceMutationCoordinator`
+owns source edit validation, canonical write sequencing, and process-local
+rename overlays. `BackendService` retains canonical query adaptation,
+decompiler scheduling, resource ownership, and the lock-scoped callbacks
+consumed by these services.
 
 ## Navigation
 
@@ -25,6 +29,20 @@ callbacks consumed by these services.
   paths, generated-file write and permission helpers, and generated-root
   cleanup. Calls are serialized by the composing RPC service, and borrowed
   artifact references expire on cache invalidation.
+- [`text_builder.cppm`](text_builder.cppm) owns deterministic type-header and
+  global-header C++ text generation. Its context borrows canonical type-file
+  bindings and type-resolution/rendering callbacks for one synchronous call;
+  the builder owns no project, cache, or filesystem state.
+- [`function_artifact_builder.cppm`](function_artifact_builder.cppm) converts
+  one completed native decompilation into generated C text, High P-Code values
+  and operations, instruction/source mappings, and editable symbol entries.
+  Its context borrows query snapshots and process-local name overlays; the
+  builder does not queue decompilation or own artifact-cache lifetime.
+- [`mutations.cppm`](mutations.cppm) owns source edit validation and applies
+  type, bit-field, enum, comment, rename, and refresh operations. Canonical
+  updates commit through `ProjectFacade`; short-lived callbacks preserve model
+  refresh, type-impact response, generated-artifact, and cache-invalidation
+  ordering under the backend request lock.
 - [`mapping.cppm`](mapping.cppm) assembles source-map DTOs for generated global,
   type, and function documents. It receives canonical query spans and narrow
   callbacks for type/function rendering and cached global entries.
@@ -33,8 +51,9 @@ callbacks consumed by these services.
   snapshots and uses callbacks for source maps, type rendering, and decompiler
   artifacts; the backend still owns those resources and the request lock.
 - [`tree.cppm`](tree.cppm) owns generated tree file publication, stale path
-  reconciliation, and editor inventory DTOs. `BackendService` retains canonical
-  query adaptation, decompiler batching, and artifact construction callbacks.
+  reconciliation, and editor inventory DTOs. `BackendService` supplies the
+  canonical query and generated-artifact callbacks while retaining decompiler
+  scheduling and cache ownership.
 - [`artifact_change_set.cppm`](artifact_change_set.cppm) owns changed, removed,
   and invalidated path values plus source/canonical revisions returned to RPC
   callers.

@@ -1,0 +1,682 @@
+export module recode.runtime.rpc.service.source.mutations;
+
+import recode.core;
+import recode.runtime.api.project;
+import recode.runtime.telemetry;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.protocol.error;
+import recode.runtime.rpc.protocol.parameters;
+import recode.runtime.rpc.service.source.artifact_change_set;
+import recode.runtime.rpc.service.source.generated_function_artifact;
+import recode.runtime.rpc.service.source.generated_source_repository;
+import std;
+
+export namespace recode::runtime::rpc::service::source {
+
+namespace core = recode::core;
+namespace api = recode::runtime::api;
+namespace telemetry = recode::runtime::telemetry;
+using recode::runtime::rpc::JsonValue;
+using recode::runtime::rpc::object;
+using recode::runtime::rpc::RpcError;
+using recode::runtime::rpc::protocol::required_string;
+
+/// Supplies the project, overlay state, and lock-scoped callbacks needed to apply one source edit.
+/// References and callbacks remain valid only for the synchronous, serialized mutation call.
+struct SourceMutationContext final {
+    std::shared_ptr<api::ProjectFacade> facade;
+    std::string project_id;
+    std::vector<core::FunctionSnapshot>& functions;
+    std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
+    std::map<std::string, std::pair<std::string, std::string>>& global_renames;
+    std::map<std::string, std::pair<std::string, std::string>>& function_renames;
+    std::map<std::string, std::string>& global_symbol_names;
+    std::map<std::string, std::string>& parameter_symbol_names;
+    std::map<std::string, std::string>& global_type_overrides;
+    std::uint64_t& source_revision;
+    GeneratedSourceRepository& repository;
+    std::function<void(bool)> refresh_model;
+    std::function<void(std::string_view)> invalidate_function_source_artifacts;
+    std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> generated_function_artifact;
+    std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
+        function_signature_for_source;
+    std::function<JsonValue(std::string, std::uint64_t, std::string)> build_type_mutation_result;
+    std::function<std::optional<std::uint64_t>(std::string_view, std::set<std::string>&)> integer_bitfield_type_width;
+    std::function<std::uint64_t()> source_version;
+    std::function<JsonValue()> source_tree;
+    std::function<std::string(const core::FunctionSnapshot&)> source_artifact_cache_key;
+    std::function<std::optional<std::size_t>(std::string_view, std::string_view, std::size_t)> find_identifier;
+};
+
+/// Applies source-backed symbol edits while preserving canonical commit and overlay ordering.
+/// The RPC service serializes calls and supplies state references plus lifecycle callbacks in `context`.
+class SourceMutationCoordinator final {
+public:
+    /// Validates and applies one generated-source edit, then returns its change-set DTO.
+    /// Canonical data edits commit through `ProjectFacade`; source-only renames update process-local overlays.
+    /// @param params JSON object for the source mutation request.
+    /// @param operation Mutation kind selected by the RPC endpoint.
+    /// @param context Lock-scoped project and presentation state plus backend lifecycle callbacks.
+    [[nodiscard]] static JsonValue apply(const JsonValue& params, std::string_view operation,
+                                         const SourceMutationContext& context) {
+
+        const auto id =
+            operation == "refresh" ? required_string(params, "entityId") : required_string(params, "symbolId");
+        /// Commits a changed type together with the file binding that owns its canonical ID.
+        const auto upsert_type_with_binding = [&](core::DataTypeDescriptor type) {
+            std::optional<core::DataTypeFileBinding> binding;
+            for (const auto& candidate : context.facade->query()->data_type_files()) {
+                if (std::ranges::find(candidate.type_ids, type.id) != candidate.type_ids.end()) {
+                    binding = candidate;
+                    break;
+                }
+            }
+            return context.facade->upsert_data_type_with_file(std::move(type), std::move(binding));
+        };
+        if (operation == "type") {
+            const auto* requested_target = params.find("newTypeId");
+            const auto target =
+                requested_target == nullptr ? required_string(params, "typeId") : required_string(params, "newTypeId");
+            const auto target_kind =
+                params.find("targetKind") == nullptr ? std::string{} : params.at("targetKind").string();
+            const auto owner_type_id =
+                params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
+            if (!context.facade || !context.facade->query()->data_type(target))
+                throw RpcError{-32602, "Unknown assigned data type: " + target};
+            if (target_kind == "global") {
+                if (!context.global_symbol_names.contains(id))
+                    throw RpcError{-32602, "Unknown global variable: " + id};
+                const auto type = context.facade->query()->data_type(target);
+                if (!type || type->kind == core::DataTypeKind::void_type || type->kind == core::DataTypeKind::unknown ||
+                    type->kind == core::DataTypeKind::function_definition)
+                    throw RpcError{-32602, "A global variable requires a concrete object data type"};
+                context.global_type_overrides[id] = target;
+                ++context.source_revision;
+                context.refresh_model(false);
+                auto result = type_mutation_result(context, id, context.source_version(), target);
+                // Keep notifications unique if the assigned type file is already in the impact set.
+                /// Appends the shared generated global header only if type impact did not already include it.
+                const auto append_global_header = [&](std::string_view key) {
+                    auto& paths = result.object().at(std::string{key}).array();
+                    if (std::ranges::none_of(paths,
+                                             [](const auto& path) { return path.string() == "globals/default.h"; }))
+                        paths.emplace_back("globals/default.h");
+                };
+                append_global_header("changedFiles");
+                append_global_header("invalidatedFiles");
+                return result;
+            }
+            if (target_kind == "return-type") {
+                for (const auto& function : context.functions) {
+                    if (function.key.entity.value() != owner_type_id)
+                        continue;
+                    const auto& artifact = context.generated_function_artifact(function);
+                    if (!artifact.signature)
+                        throw RpcError{-32602, "Function return type has no recoverable signature: " + owner_type_id};
+                    auto signature = *artifact.signature;
+                    signature.return_type = core::DataTypeId{target};
+                    const core::contracts::CommandRequest request{
+                        core::CommandId{"rpc-set-return-type-" + id + "-" + std::to_string(context.source_version())},
+                        core::ProjectId{context.project_id},
+                        core::CorrelationId{"rpc-set-return-type-correlation-" + id},
+                        std::nullopt,
+                        context.facade->query()->current_revision(),
+                        core::contracts::ExecutionMode::inline_mode,
+                        core::contracts::WorkPriority::interactive,
+                        core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
+                    const auto committed = context.facade->execute(request);
+                    if (!committed)
+                        throw RpcError{-32602, committed.error().message};
+                    if (committed->status != core::contracts::CommandStatus::completed)
+                        throw RpcError{-32001, "Function return type assignment did not complete"};
+                    context.refresh_model(false);
+                    ++context.source_revision;
+                    const auto revision =
+                        committed->committed_revision.value_or(core::Revision{context.source_version()});
+                    return type_mutation_result(context, id, revision.value, owner_type_id);
+                }
+            }
+            if (target_kind == "parameter") {
+                const auto separator = id.find(".parameter.");
+                if (separator == std::string::npos)
+                    throw RpcError{-32602, "Parameter symbol ID is malformed: " + id};
+                const auto function_id = id.substr(0, separator);
+                const auto index_text = id.substr(separator + std::string_view{".parameter."}.size());
+                std::size_t index{};
+                try {
+                    index = std::stoull(index_text);
+                } catch (const std::exception&) {
+                    throw RpcError{-32602, "Parameter symbol ID has an invalid ordinal: " + id};
+                }
+                for (const auto& function : context.functions) {
+                    if (function.key.entity.value() != function_id)
+                        continue;
+                    std::optional<core::FunctionSignature> recovered_signature = function.signature;
+                    if (!recovered_signature) {
+                        const auto decompiled = context.facade->decompile(function.key).get();
+                        if (!decompiled || decompiled->c_source.empty())
+                            throw RpcError{-32602, "Function parameter has no recoverable signature: " + id};
+                        recovered_signature = context.function_signature_for_source(function, decompiled->c_source);
+                        if (!recovered_signature)
+                            throw RpcError{-32602, "Function parameter signature could not be recovered: " + id};
+                    }
+                    if (index >= recovered_signature->parameters.size())
+                        throw RpcError{-32602, "Function parameter ordinal is outside the recovered signature: " + id};
+                    auto signature = *recovered_signature;
+                    signature.parameters[index].type = core::DataTypeId{target};
+                    const core::contracts::CommandRequest request{
+                        core::CommandId{"rpc-set-parameter-type-" + id + "-" +
+                                        std::to_string(context.source_version())},
+                        core::ProjectId{context.project_id},
+                        core::CorrelationId{"rpc-set-parameter-type-correlation-" + id},
+                        std::nullopt,
+                        context.facade->query()->current_revision(),
+                        core::contracts::ExecutionMode::inline_mode,
+                        core::contracts::WorkPriority::interactive,
+                        core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
+                    const auto committed = context.facade->execute(request);
+                    if (!committed)
+                        throw RpcError{-32602, committed.error().message};
+                    if (committed->status != core::contracts::CommandStatus::completed)
+                        throw RpcError{-32001, "Function parameter type assignment did not complete"};
+                    context.refresh_model(false);
+                    ++context.source_revision;
+                    const auto revision =
+                        committed->committed_revision.value_or(core::Revision{context.source_version()});
+                    return type_mutation_result(context, id, revision.value, function_id);
+                }
+                throw RpcError{-32602, "Unknown function parameter: " + id};
+            }
+            for (auto type : context.facade->query()->data_types()) {
+                if (target_kind == "typedef" && type.id == (owner_type_id.empty() ? id : owner_type_id)) {
+                    if (type.kind != core::DataTypeKind::typedef_type)
+                        throw RpcError{-32602, "Typedef target assignment requires a typedef owner: " + type.id};
+                    type.element_type = target;
+                    const auto owner_id = type.id;
+                    const auto revision = upsert_type_with_binding(std::move(type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    return type_mutation_result(context, id, revision->value, owner_id);
+                }
+                if (target_kind == "return-type" && type.id == owner_type_id && type.function_signature) {
+                    type.function_signature->return_type = target;
+                    const auto owner_id = type.id;
+                    const auto revision = upsert_type_with_binding(std::move(type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    return type_mutation_result(context, id, revision->value, owner_id);
+                }
+                if (target_kind == "return-type")
+                    continue;
+                const auto field =
+                    std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
+                if (field != type.fields.end()) {
+                    field->type_id = target;
+                    const auto owner_type_id = type.id;
+                    const auto revision = upsert_type_with_binding(std::move(type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    return type_mutation_result(context, id, revision->value, owner_type_id);
+                }
+                if (type.function_signature) {
+                    const auto parameter = std::ranges::find_if(
+                        type.function_signature->parameters, [&](const auto& candidate) { return candidate.id == id; });
+                    if (parameter != type.function_signature->parameters.end()) {
+                        parameter->type_id = target;
+                        const auto owner_type_id = type.id;
+                        const auto revision = upsert_type_with_binding(std::move(type));
+                        if (!revision)
+                            throw RpcError{-32001, revision.error().message};
+                        return type_mutation_result(context, id, revision->value, owner_type_id);
+                    }
+                }
+            }
+            throw RpcError{-32602, "Unknown type field: " + id};
+        }
+        if (operation == "bit-size") {
+            const auto* requested_width = params.find("bitSize");
+            if (requested_width == nullptr || !std::holds_alternative<std::int64_t>(requested_width->storage()))
+                throw RpcError{-32602, "Bit-field size must be a positive integer"};
+            const auto width = requested_width->integer();
+            if (width <= 0 || width > std::numeric_limits<std::uint32_t>::max())
+                throw RpcError{-32602, "Bit-field size must be a positive unsigned 32-bit integer"};
+            if (!context.facade)
+                throw RpcError{-32001, "No project is open"};
+            for (auto type : context.facade->query()->data_types()) {
+                const auto field =
+                    std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
+                if (field == type.fields.end())
+                    continue;
+                if (field->bit_size == 0)
+                    throw RpcError{-32602, "The selected field is not a bit-field: " + id};
+                std::set<std::string> active_type_ids;
+                const auto storage_width = context.integer_bitfield_type_width(field->type_id, active_type_ids);
+                if (!storage_width)
+                    throw RpcError{-32602,
+                                   "Bit-field type must be an integer, boolean, enumeration, or integer typedef"};
+                const auto storage_length_bits = static_cast<std::uint64_t>(field->length) * 8U;
+                if (static_cast<std::uint64_t>(width) > *storage_width ||
+                    static_cast<std::uint64_t>(field->bit_offset) + static_cast<std::uint64_t>(width) >
+                        storage_length_bits)
+                    throw RpcError{-32602, "Bit-field size exceeds its integer storage range"};
+                field->bit_size = static_cast<std::uint32_t>(width);
+                // Validate neighboring storage and bit ranges before committing the edited layout.
+                if (const auto validation = core::validate_data_type_layout(type); validation)
+                    throw RpcError{-32602, *validation};
+                const auto owner_id = type.id;
+                const auto revision = upsert_type_with_binding(std::move(type));
+                if (!revision)
+                    throw RpcError{-32602, revision.error().message};
+                return type_mutation_result(context, id, revision->value, owner_id);
+            }
+            throw RpcError{-32602, "Unknown bit-field field: " + id};
+        }
+        if (operation == "value") {
+            const auto text = required_string(params, "value");
+            std::int64_t value{};
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (error != std::errc{} || end != text.data() + text.size())
+                throw RpcError{-32602, "Enum value must be a signed 64-bit integer"};
+            if (!context.facade)
+                throw RpcError{-32001, "No project is open"};
+            for (auto type : context.facade->query()->data_types()) {
+                const auto enum_value =
+                    std::ranges::find_if(type.enum_values, [&](const auto& candidate) { return candidate.id == id; });
+                if (enum_value == type.enum_values.end())
+                    continue;
+                if (std::ranges::any_of(type.enum_values, [&](const auto& candidate) {
+                        return candidate.id != id && candidate.value == value;
+                    }))
+                    throw RpcError{-32602, "An enum value with that number already exists"};
+                enum_value->value = value;
+                const auto owner_id = type.id;
+                const auto revision = upsert_type_with_binding(std::move(type));
+                if (!revision)
+                    throw RpcError{-32001, revision.error().message};
+                return type_mutation_result(context, id, revision->value, owner_id);
+            }
+            throw RpcError{-32602, "Unknown enum value: " + id};
+        }
+        if (operation == "comment") {
+            const auto comment = required_string(params, "comment");
+            if (!context.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto requested_owner =
+                params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
+            for (auto type : context.facade->query()->data_types()) {
+                if (type.id == id && (requested_owner.empty() || requested_owner == type.id)) {
+                    type.comment = comment;
+                    const auto owner_id = type.id;
+                    const auto revision = upsert_type_with_binding(std::move(type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    return type_mutation_result(context, id, revision->value, owner_id);
+                }
+                const auto field =
+                    std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
+                if (field != type.fields.end()) {
+                    field->comment = comment;
+                    const auto owner_id = type.id;
+                    const auto revision = upsert_type_with_binding(std::move(type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    return type_mutation_result(context, id, revision->value, owner_id);
+                }
+                const auto enum_value =
+                    std::ranges::find_if(type.enum_values, [&](const auto& candidate) { return candidate.id == id; });
+                if (enum_value != type.enum_values.end()) {
+                    enum_value->comment = comment;
+                    const auto owner_id = type.id;
+                    const auto revision = upsert_type_with_binding(std::move(type));
+                    if (!revision)
+                        throw RpcError{-32001, revision.error().message};
+                    return type_mutation_result(context, id, revision->value, owner_id);
+                }
+                if (type.function_signature) {
+                    const auto parameter = std::ranges::find_if(
+                        type.function_signature->parameters, [&](const auto& candidate) { return candidate.id == id; });
+                    if (parameter != type.function_signature->parameters.end()) {
+                        parameter->comment = comment;
+                        const auto owner_id = type.id;
+                        const auto revision = upsert_type_with_binding(std::move(type));
+                        if (!revision)
+                            throw RpcError{-32001, revision.error().message};
+                        return type_mutation_result(context, id, revision->value, owner_id);
+                    }
+                }
+            }
+            for (const auto& function : context.functions) {
+                const auto function_id = function.key.entity.value();
+                const auto parameter_prefix = function_id + ".parameter.";
+                const bool is_function_comment = id == function_id;
+                const bool is_parameter_comment = id.starts_with(parameter_prefix);
+                if (!is_function_comment && !is_parameter_comment)
+                    continue;
+                auto signature = function.signature;
+                if (!signature) {
+                    const auto decompiled = context.facade->decompile(function.key).get();
+                    if (decompiled && !decompiled->c_source.empty())
+                        signature = context.function_signature_for_source(function, decompiled->c_source);
+                }
+                if (!signature)
+                    throw RpcError{-32602, "Function comment target has no recoverable signature: " + id};
+                if (is_function_comment) {
+                    signature->comment = comment;
+                } else {
+                    const auto ordinal_text = std::string_view{id}.substr(parameter_prefix.size());
+                    std::size_t ordinal{};
+                    const auto [end, error] =
+                        std::from_chars(ordinal_text.data(), ordinal_text.data() + ordinal_text.size(), ordinal);
+                    if (error != std::errc{} || end != ordinal_text.data() + ordinal_text.size())
+                        throw RpcError{-32602, "Function parameter symbol ID has an invalid ordinal: " + id};
+                    if (ordinal >= signature->parameters.size())
+                        throw RpcError{-32602, "Function parameter ordinal is outside the recovered signature: " + id};
+                    signature->parameters[ordinal].comment = comment;
+                }
+                const core::contracts::CommandRequest request{
+                    core::CommandId{"rpc-set-function-comment-" + id + "-" + std::to_string(context.source_version())},
+                    core::ProjectId{context.project_id},
+                    core::CorrelationId{"rpc-set-function-comment-correlation-" + id},
+                    std::nullopt,
+                    context.facade->query()->current_revision(),
+                    core::contracts::ExecutionMode::inline_mode,
+                    core::contracts::WorkPriority::interactive,
+                    core::contracts::AssignFunctionSignature{function.key, std::move(*signature)}};
+                const auto committed = context.facade->execute(request);
+                if (!committed)
+                    throw RpcError{-32602, committed.error().message};
+                if (committed->status != core::contracts::CommandStatus::completed)
+                    throw RpcError{-32001, "Function comment assignment did not complete"};
+                context.refresh_model(false);
+                ++context.source_revision;
+                const auto revision = committed->committed_revision.value_or(core::Revision{context.source_version()});
+                return type_mutation_result(context, id, revision.value, function_id);
+            }
+            throw RpcError{-32602, "Unknown comment target: " + id};
+        }
+        if (operation == "rename") {
+            const auto name = required_string(params, "newName");
+            if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
+                throw RpcError{-32602, "newName must be a valid C++ identifier"};
+            bool found_symbol = false;
+            if (context.facade) {
+                for (auto type : context.facade->query()->data_types()) {
+                    if (type.id == id) {
+                        if (std::ranges::any_of(context.facade->query()->data_types(), [&](const auto& candidate) {
+                                return candidate.id != id && candidate.name == name;
+                            }))
+                            throw RpcError{-32602, "A data type with that name already exists"};
+                        type.name = name;
+                        const auto canonical_name = type.name;
+                        std::optional<core::DataTypeFileBinding> binding;
+                        for (const auto& candidate : context.facade->query()->data_type_files()) {
+                            if (std::ranges::find(candidate.type_ids, type.id) != candidate.type_ids.end()) {
+                                binding = candidate;
+                                break;
+                            }
+                        }
+                        const auto revision =
+                            context.facade->upsert_data_type_with_file(std::move(type), std::move(binding));
+                        if (!revision)
+                            throw RpcError{-32001, revision.error().message};
+                        auto result = type_mutation_result(context, id, revision->value, id);
+                        result.object().emplace("renamedTo", name);
+                        result.object().emplace("canonicalNameBeforeCommit", canonical_name);
+                        return result;
+                    }
+                    const auto field =
+                        std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
+                    if (field != type.fields.end()) {
+                        if (std::ranges::any_of(type.fields, [&](const auto& candidate) {
+                                return candidate.id != id && candidate.name == name;
+                            }))
+                            throw RpcError{-32602, "A field with that name already exists in the type"};
+                        field->name = name;
+                        const auto owner_type_id = type.id;
+                        const auto revision = context.facade->upsert_data_type(std::move(type));
+                        if (!revision)
+                            throw RpcError{-32001, revision.error().message};
+                        return type_mutation_result(context, id, revision->value, owner_type_id);
+                    }
+                    const auto enum_value = std::ranges::find_if(
+                        type.enum_values, [&](const auto& candidate) { return candidate.id == id; });
+                    if (enum_value != type.enum_values.end()) {
+                        if (std::ranges::any_of(type.enum_values, [&](const auto& candidate) {
+                                return candidate.id != id && candidate.name == name;
+                            }))
+                            throw RpcError{-32602, "An enum value with that name already exists in the type"};
+                        enum_value->name = name;
+                        const auto owner_type_id = type.id;
+                        const auto revision = context.facade->upsert_data_type(std::move(type));
+                        if (!revision)
+                            throw RpcError{-32001, revision.error().message};
+                        return type_mutation_result(context, id, revision->value, owner_type_id);
+                    }
+                    if (type.function_signature) {
+                        const auto parameter =
+                            std::ranges::find_if(type.function_signature->parameters,
+                                                 [&](const auto& candidate) { return candidate.id == id; });
+                        if (parameter != type.function_signature->parameters.end()) {
+                            if (std::ranges::any_of(type.function_signature->parameters, [&](const auto& candidate) {
+                                    return candidate.id != id && candidate.name == name;
+                                }))
+                                throw RpcError{-32602, "A function-signature parameter with that name already exists"};
+                            parameter->name = name;
+                            const auto owner_type_id = type.id;
+                            const auto revision = upsert_type_with_binding(std::move(type));
+                            if (!revision)
+                                throw RpcError{-32001, revision.error().message};
+                            return type_mutation_result(context, id, revision->value, owner_type_id);
+                        }
+                    }
+                }
+            }
+            if (const auto known = context.parameter_symbol_names.find(id);
+                known != context.parameter_symbol_names.end()) {
+                const auto separator = id.rfind(".parameter.");
+                const auto scope = separator == std::string::npos ? id : id.substr(0, separator);
+                const auto duplicate = std::ranges::any_of(context.parameter_symbol_names, [&](const auto& candidate) {
+                    return candidate.first.starts_with(scope + ".parameter.") && candidate.first != id &&
+                           candidate.second == name;
+                });
+                if (duplicate)
+                    throw RpcError{-32602, "A parameter with that name already exists in the function"};
+                auto original_name = known->second;
+                if (const auto existing = context.variable_renames.find(id); existing != context.variable_renames.end())
+                    original_name = existing->second.first;
+                context.variable_renames[id] = {std::move(original_name), name};
+                context.parameter_symbol_names[id] = name;
+                found_symbol = true;
+                ++context.source_revision;
+                context.refresh_model(true);
+                context.invalidate_function_source_artifacts(scope);
+            }
+            if (const auto known = context.global_symbol_names.find(id); known != context.global_symbol_names.end()) {
+                const auto duplicate = std::ranges::any_of(context.global_symbol_names, [&](const auto& candidate) {
+                    const auto current = context.global_renames.find(candidate.first);
+                    const auto& current_name =
+                        current == context.global_renames.end() ? candidate.second : current->second.second;
+                    return candidate.first != id && current_name == name;
+                });
+                if (duplicate)
+                    throw RpcError{-32602, "A global variable with that name already exists"};
+                const auto current = context.global_renames.find(id);
+                context.global_renames[id] = {
+                    current == context.global_renames.end() ? known->second : current->second.first, name};
+                found_symbol = true;
+                ++context.source_revision;
+                context.refresh_model(false);
+            }
+            if (!found_symbol) {
+                for (const auto& function : context.functions) {
+                    if (function.key.entity.value() == id) {
+                        found_symbol = true;
+                        if (!context.facade)
+                            throw RpcError{-32001, "No project is open"};
+                        const core::contracts::CommandRequest request{
+                            core::CommandId{"rpc-rename-" + id + "-" + std::to_string(context.source_version())},
+                            core::ProjectId{context.project_id},
+                            core::CorrelationId{"rpc-rename-correlation-" + id},
+                            std::nullopt,
+                            context.facade->query()->current_revision(),
+                            core::contracts::ExecutionMode::inline_mode,
+                            core::contracts::WorkPriority::interactive,
+                            core::contracts::RenameFunction{function.key, name, "user"}};
+                        const auto committed = context.facade->execute(request);
+                        if (!committed)
+                            throw RpcError{-32602, committed.error().message};
+                        if (committed->status != core::contracts::CommandStatus::completed)
+                            throw RpcError{-32001, "Function rename did not complete"};
+                        context.function_renames.erase(id);
+                        context.refresh_model(false);
+                        ++context.source_revision;
+                        break;
+                    }
+                    for (const auto& variable : function.variables) {
+                        if (variable.id.value() != id)
+                            continue;
+                        const auto duplicate = std::ranges::any_of(function.variables, [&](const auto& candidate) {
+                            return candidate.id.value() != id && candidate.name == name;
+                        });
+                        if (duplicate)
+                            throw RpcError{-32602, "A variable with that name already exists in the function"};
+                        auto original_name = variable.name;
+                        if (const auto existing = context.variable_renames.find(id);
+                            existing != context.variable_renames.end())
+                            original_name = existing->second.first;
+                        context.variable_renames[id] = {std::move(original_name), name};
+                        const auto owner_function_id = function.key.entity.value();
+                        found_symbol = true;
+                        ++context.source_revision;
+                        context.refresh_model(true);
+                        context.invalidate_function_source_artifacts(owner_function_id);
+                        break;
+                    }
+                    if (function.signature) {
+                        for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
+                            const auto parameter_id =
+                                function.key.entity.value() + ".parameter." + std::to_string(index);
+                            if (parameter_id != id)
+                                continue;
+                            const auto duplicate =
+                                std::ranges::any_of(function.signature->parameters,
+                                                    [&](const auto& candidate) { return candidate.name == name; });
+                            if (duplicate)
+                                throw RpcError{-32602, "A parameter with that name already exists in the function"};
+                            auto original_name = function.signature->parameters[index].name;
+                            if (const auto existing = context.variable_renames.find(id);
+                                existing != context.variable_renames.end())
+                                original_name = existing->second.first;
+                            context.variable_renames[id] = {std::move(original_name), name};
+                            const auto owner_function_id = function.key.entity.value();
+                            found_symbol = true;
+                            ++context.source_revision;
+                            context.refresh_model(true);
+                            context.invalidate_function_source_artifacts(owner_function_id);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!found_symbol)
+                throw RpcError{-32602, "Unknown generated symbol: " + id};
+        }
+        const auto tree = context.source_tree();
+        std::vector<std::string> changed;
+        const auto parameter_separator = id.find(".parameter.");
+        const auto local_separator = id.find(".local.");
+        const auto owner_separator = parameter_separator != std::string::npos ? parameter_separator : local_separator;
+        const auto owner_id = owner_separator == std::string::npos ? std::string{} : id.substr(0, owner_separator);
+        const bool scoped_variable_rename = operation == "rename" && owner_separator != std::string::npos;
+        for (const auto& file : tree.at("files").array())
+            if (file.at("entityId").string() == id || file.at("entityId").string() == owner_id ||
+                (operation == "rename" && !scoped_variable_rename &&
+                 file.at("kind").string().starts_with("function-")) ||
+                (operation == "rename" && file.at("kind").string() == "global-header" &&
+                 context.global_symbol_names.contains(id)))
+                changed.push_back(file.at("relativePath").string());
+
+        if (scoped_variable_rename && telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
+            const auto owner = std::ranges::find(context.functions, owner_id,
+                                                 [](const auto& function) { return function.key.entity.value(); });
+            if (owner != context.functions.end()) {
+                const auto* artifact = context.repository.find_artifact(context.source_artifact_cache_key(*owner));
+                if (artifact != nullptr) {
+                    // This opt-in snapshot captures the final artifact after process-local rename overlays.
+                    const auto& source = artifact->source;
+                    constexpr std::size_t snapshot_limit = 64U * 1024U;
+                    const auto captured_size = std::min(source.size(), snapshot_limit);
+                    std::string message{"Generated C source after symbol mutation\n"};
+                    message.append(source.substr(0, captured_size));
+                    const bool truncated = captured_size != source.size();
+                    if (truncated) {
+                        message.append("\n...[truncated ");
+                        message.append(std::to_string(source.size() - captured_size));
+                        message.append(" trailing bytes]");
+                    }
+                    const auto rename = context.variable_renames.find(id);
+                    const auto old_name =
+                        rename == context.variable_renames.end() ? std::string{} : rename->second.first;
+                    const auto new_name =
+                        rename == context.variable_renames.end() ? std::string{} : rename->second.second;
+                    if (rename == context.variable_renames.end()) {
+                        telemetry::log(telemetry::Severity::warning, "decompiler",
+                                       "Final generated source has no matching rename overlay",
+                                       std::array{telemetry::Field{"recode.function.id", owner->key.entity.value()},
+                                                  telemetry::Field{"recode.symbol.id", id},
+                                                  telemetry::Field{"recode.error.code",
+                                                                   std::string{"rename_overlay_unavailable"}}});
+                    }
+                    telemetry::log(
+                        telemetry::Severity::trace, "decompiler", message,
+                        std::array{
+                            telemetry::Field{"recode.function.id", owner->key.entity.value()},
+                            telemetry::Field{"recode.function.name", owner->name},
+                            telemetry::Field{"recode.function.address",
+                                             static_cast<std::int64_t>(owner->key.entry.offset)},
+                            telemetry::Field{"recode.source.path",
+                                             GeneratedSourceRepository::function_source_relative_path(*owner, ".cpp")
+                                                 .generic_string()},
+                            telemetry::Field{"recode.symbol.id", id},
+                            telemetry::Field{"recode.symbol.old_name", old_name},
+                            telemetry::Field{"recode.symbol.new_name", new_name},
+                            telemetry::Field{"recode.source.version", tree.at("sourceVersion").integer()},
+                            telemetry::Field{"recode.source.snapshot_bytes", static_cast<std::int64_t>(source.size())},
+                            telemetry::Field{"recode.source.snapshot_truncated", truncated},
+                            telemetry::Field{"recode.source.new_name_present",
+                                             context.find_identifier(source, new_name, 0).has_value()}});
+                } else {
+                    telemetry::log(telemetry::Severity::warning, "decompiler",
+                                   "Final generated source artifact was unavailable after symbol mutation",
+                                   std::array{telemetry::Field{"recode.function.id", owner->key.entity.value()},
+                                              telemetry::Field{"recode.symbol.id", id},
+                                              telemetry::Field{"recode.error.code",
+                                                               std::string{"final_source_artifact_unavailable"}}});
+                }
+            }
+        }
+        ArtifactChangeSet changes;
+        changes.changed_files = std::move(changed);
+        for (const auto& path : tree.at("removedFiles").array())
+            changes.removed_files.push_back(path.string());
+        changes.invalidated_files = changes.removed_files;
+        changes.source_version = static_cast<std::uint64_t>(tree.at("sourceVersion").integer());
+        auto result = changes.to_json().object();
+        result.emplace("entityId", id);
+        return JsonValue{std::move(result)};
+    }
+
+private:
+    /// Delegates mutation response mapping to the type endpoint's shared impact formatter.
+    /// @param context Request-scoped callback owner used for the existing type DTO mapping.
+    /// @param entity_id Stable type or source-symbol identity returned to the editor.
+    /// @param revision Canonical revision associated with the mutation.
+    /// @param affected_type_id Optional type owner whose generated files also need impact reporting.
+    /// @return The same type-mutation response shape used by the type RPC endpoints.
+    [[nodiscard]] static JsonValue type_mutation_result(const SourceMutationContext& context, std::string entity_id,
+                                                        std::uint64_t revision, std::string affected_type_id = {}) {
+        return context.build_type_mutation_result(std::move(entity_id), revision, std::move(affected_type_id));
+    }
+};
+
+} // namespace recode::runtime::rpc::service::source

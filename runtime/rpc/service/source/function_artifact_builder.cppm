@@ -1,0 +1,895 @@
+export module recode.runtime.rpc.service.source.function_artifact_builder;
+
+import recode.core;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.service.source.generated_function_artifact;
+import recode.runtime.rpc.service.source.generated_global_symbol;
+import recode.runtime.rpc.service.source.type_rendering;
+import recode.runtime.rpc.protocol.error;
+import std;
+
+export namespace recode::runtime::rpc::service::source {
+
+namespace core = recode::core;
+
+/// Supplies project-owned snapshots, overlays, and callbacks for one synchronous artifact build.
+/// All spans and references are borrowed until `GeneratedFunctionArtifactBuilder::build` returns.
+struct GeneratedFunctionArtifactBuildContext final {
+    std::span<const core::DataTypeDescriptor> data_types;
+    std::span<const core::DataObject> data_objects;
+    const std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
+    const std::map<std::string, std::pair<std::string, std::string>>& global_renames;
+    const std::map<std::string, std::pair<std::string, std::string>>& function_renames;
+    const std::map<std::string, std::string>& global_type_overrides;
+    std::map<std::string, std::string>& global_symbol_names;
+    std::map<std::string, std::string>& parameter_symbol_names;
+    std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
+        signature_for_source;
+    std::function<std::string(std::string_view)> type_name;
+    std::function<std::vector<const core::FunctionSnapshot*>(const core::FunctionSnapshot&)> called_functions;
+    std::function<std::filesystem::path(const core::FunctionSnapshot&, std::string_view)> function_source_relative_path;
+    std::function<std::string(const core::FunctionSnapshot&)> function_source_name;
+    std::function<std::optional<std::string>(const core::FunctionSnapshot&, std::uint64_t)>
+        preceding_branch_condition_address;
+    std::function<void(JsonValue::Array&, const core::FunctionSnapshot&, const std::optional<core::FunctionSignature>&,
+                       std::string_view, std::size_t)>
+        append_declaration_entries;
+};
+
+/// Converts one completed native decompilation into the immutable generated source and mapping artifact.
+class GeneratedFunctionArtifactBuilder final {
+public:
+    /// Builds generated text, P-Code DTOs, source mappings, and symbol entries without owning cache or project state.
+    [[nodiscard]] static GeneratedFunctionArtifact build(const core::FunctionSnapshot& function,
+                                                         const core::Decompilation& decompilation,
+                                                         const GeneratedFunctionArtifactBuildContext& context) {
+        const core::Decompilation* result = &decompilation;
+        GeneratedFunctionArtifact artifact;
+        artifact.source = result->c_source;
+        artifact.signature = context.signature_for_source(function, result->c_source);
+        artifact.high_pcode = result->high_pcode;
+        const auto data_objects = context.data_objects;
+        std::map<std::uint32_t, std::string> value_labels;
+        std::map<std::uint32_t, std::vector<std::string>> value_uses;
+        for (const auto& varnode : result->varnode_provenance)
+            value_labels.emplace(varnode.create_index, high_pcode_value_label(varnode));
+        for (const auto& operation : result->pcode_provenance)
+            for (const auto input : operation.input_varnodes)
+                value_uses[input].push_back(high_pcode_operation_id(operation.sequence));
+        for (const auto& varnode : result->varnode_provenance) {
+            JsonValue::Array uses;
+            for (const auto& use : value_uses[varnode.create_index])
+                uses.emplace_back(use);
+            std::optional<std::string> symbol_id;
+            std::string symbol_name = varnode.high_variable_name;
+            std::optional<std::string> display_type;
+            if (!varnode.high_variable_name.empty() && (varnode.space == "ram" || varnode.space == "register" ||
+                                                        varnode.space == "stack" || varnode.space == "unique")) {
+                const bool global = varnode.space == "ram";
+                symbol_id =
+                    global ? global_symbol_id(varnode.space, varnode.offset)
+                           : function.key.entity.value() +
+                                 (varnode.space == "stack" || varnode.space == "unique" ? ".local." : ".parameter.") +
+                                 std::to_string(varnode.create_index);
+                if (global) {
+                    if (const auto rename = context.global_renames.find(*symbol_id);
+                        rename != context.global_renames.end())
+                        symbol_name = rename->second.second;
+                } else {
+                    // One source rename applies to every SSA varnode sharing the HighVariable's old identifier.
+                    for (const auto& [renamed_id, rename] : context.variable_renames)
+                        if (renamed_id.starts_with(function.key.entity.value() + ".") &&
+                            rename.first == varnode.high_variable_name) {
+                            symbol_name = rename.second;
+                            break;
+                        }
+                }
+
+                std::string type_id;
+                if (global) {
+                    const core::Address address{core::AddressSpaceId{varnode.space}, varnode.offset};
+                    const auto data_object = std::ranges::find_if(
+                        data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
+                    if (data_object != data_objects.end())
+                        type_id = data_object->type.value();
+                    if (const auto type = context.global_type_overrides.find(*symbol_id);
+                        type != context.global_type_overrides.end())
+                        type_id = type->second;
+                    if (type_id.empty())
+                        type_id = primitive_global_type_id(varnode.size);
+                } else {
+                    const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                        return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
+                    });
+                    if (variable != function.variables.end()) {
+                        type_id = variable->type.value();
+                    } else if (function.signature) {
+                        const auto parameter =
+                            std::ranges::find_if(function.signature->parameters, [&](const auto& candidate) {
+                                return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
+                            });
+                        if (parameter != function.signature->parameters.end())
+                            type_id = parameter->type.value();
+                    }
+                }
+                if (!type_id.empty())
+                    display_type = context.type_name(type_id);
+            }
+            auto value = object({
+                                    {"id", high_pcode_value_id(varnode.create_index)},
+                                    {"label", value_labels.at(varnode.create_index)},
+                                    {"kind", high_pcode_value_kind(varnode)},
+                                    {"space", varnode.space},
+                                    {"offset", address_string(varnode.offset)},
+                                    {"size", static_cast<std::int64_t>(varnode.size)},
+                                    {"uses", std::move(uses)},
+                                })
+                             .object();
+            if (!varnode.high_variable_name.empty())
+                value.emplace("highVariable", varnode.high_variable_name);
+            if (symbol_id) {
+                // Keep the native storage provenance tied to the exact source symbol token so DAP can
+                // map image RAM, register, and stack locations without treating C names as registers.
+                value.emplace("symbolId", *symbol_id);
+                value.emplace("symbolName", symbol_name);
+                if (display_type)
+                    value.emplace("displayType", *display_type);
+            }
+            if (varnode.defining_op)
+                value.emplace("definingOperationId", high_pcode_operation_id(*varnode.defining_op));
+            artifact.high_pcode_values.emplace_back(JsonValue{std::move(value)});
+        }
+        for (const auto& operation : result->pcode_provenance) {
+            JsonValue::Array inputs;
+            std::string display = operation.opcode;
+            if (!operation.input_varnodes.empty())
+                display += " ";
+            for (std::size_t index = 0; index < operation.input_varnodes.size(); ++index) {
+                if (index != 0)
+                    display += ", ";
+                const auto label = value_labels.find(operation.input_varnodes[index]);
+                display +=
+                    label == value_labels.end() ? high_pcode_value_id(operation.input_varnodes[index]) : label->second;
+                inputs.emplace_back(high_pcode_value_id(operation.input_varnodes[index]));
+            }
+            if (operation.output_varnode) {
+                const auto label = value_labels.find(*operation.output_varnode);
+                display += " -> ";
+                display += label == value_labels.end() ? high_pcode_value_id(*operation.output_varnode) : label->second;
+            }
+            JsonValue::Array clang_nodes;
+            for (const auto node : operation.clang_node_ids)
+                clang_nodes.emplace_back(static_cast<std::int64_t>(node));
+            artifact.high_pcode_operations.push_back(object({
+                {"id", high_pcode_operation_id(operation.sequence)},
+                {"opcode", operation.opcode},
+                {"opcodeValue", static_cast<std::int64_t>(operation.opcode_value)},
+                {"address", address_string(operation.address)},
+                {"addressSpace", operation.address_space},
+                {"category", high_pcode_operation_category(operation.opcode)},
+                {"inputs", std::move(inputs)},
+                {"output",
+                 operation.output_varnode ? JsonValue{high_pcode_value_id(*operation.output_varnode)} : JsonValue{}},
+                {"display", std::move(display)},
+                {"clangNodeIds", std::move(clang_nodes)},
+            }));
+        }
+        for (const auto& instruction : result->instruction_provenance) {
+            JsonValue::Array operations;
+            for (const auto sequence : instruction.pcode_operations)
+                operations.emplace_back(high_pcode_operation_id(sequence));
+            artifact.high_pcode_instructions.push_back(object({
+                {"address", address_string(instruction.address)},
+                {"length", static_cast<std::int64_t>(instruction.length)},
+                {"operations", std::move(operations)},
+            }));
+        }
+        if (artifact.source.empty())
+            throw RpcError{-32001, "Decompiler returned empty C source for " + function.key.entity.value()};
+        for (const auto& [variable_id, rename] : context.variable_renames)
+            if (variable_id.starts_with(function.key.entity.value() + "."))
+                artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
+        for (const auto& [global_id, rename] : context.global_renames) {
+            static_cast<void>(global_id);
+            artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
+        }
+        if (const auto rename = context.function_renames.find(function.key.entity.value());
+            rename != context.function_renames.end())
+            artifact.source =
+                replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
+
+        std::map<std::string, GeneratedGlobalSymbol> globals;
+        for (const auto& node : result->markup_nodes) {
+            if (!node.varnode_ref)
+                continue;
+            const auto varnode = std::ranges::find_if(result->varnode_provenance, [&](const auto& candidate) {
+                return candidate.create_index == *node.varnode_ref;
+            });
+            if (varnode == result->varnode_provenance.end() || varnode->space != "ram" ||
+                varnode->high_variable_name.empty())
+                continue;
+            const auto id = global_symbol_id(varnode->space, varnode->offset);
+            const auto rename = context.global_renames.find(id);
+            const auto name =
+                rename == context.global_renames.end() ? varnode->high_variable_name : rename->second.second;
+            std::string type_id;
+            const core::Address address{core::AddressSpaceId{varnode->space}, varnode->offset};
+            // Only an object's first byte has its declared object type; interior addresses need width fallback.
+            const auto data_object = std::ranges::find_if(
+                data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
+            if (data_object != data_objects.end())
+                type_id = data_object->type.value();
+            globals.try_emplace(id, GeneratedGlobalSymbol{id, name, std::move(type_id), varnode->space, varnode->offset,
+                                                          varnode->size});
+        }
+        for (auto& [unused, global] : globals) {
+            static_cast<void>(unused);
+            artifact.globals.push_back(std::move(global));
+        }
+
+        // The own declaration header carries the function's type dependencies.
+        // Add only directly called function headers to avoid duplicate type includes.
+        const auto callees = context.called_functions(function);
+        const auto own_header = context.function_source_relative_path(function, ".h").generic_string();
+        std::string includes = "#include \"" + own_header + "\"\n";
+        std::set<std::string> included_headers{own_header};
+        for (const auto* callee : callees) {
+            const auto callee_header = context.function_source_relative_path(*callee, ".h");
+            const auto include_path = callee_header.generic_string();
+            if (included_headers.insert(include_path).second)
+                includes += "#include \"" + include_path + "\"\n";
+        }
+        if (!artifact.globals.empty() && included_headers.insert("globals/default.h").second)
+            includes += "#include \"globals/default.h\"\n";
+        includes.push_back('\n');
+        // Markup belongs to the C body; header paths can repeat callee identifiers.
+        const auto source_body_offset = includes.size();
+        artifact.source = includes + artifact.source;
+        auto function_declaration_search_start = source_body_offset;
+        if (artifact.signature) {
+            const auto comments = function_comment_text(*artifact.signature);
+            if (!comments.empty()) {
+                const auto name_offset = artifact.source.find(function.name, source_body_offset);
+                if (name_offset != std::string::npos) {
+                    const auto line_start = artifact.source.rfind('\n', name_offset);
+                    const auto insertion = line_start == std::string::npos ? source_body_offset : line_start + 1U;
+                    artifact.source.insert(insertion, comments);
+                    function_declaration_search_start = insertion + comments.size();
+                }
+            }
+        }
+
+        std::vector<std::size_t> line_starts{0};
+        for (std::size_t index = 0; index < artifact.source.size(); ++index)
+            if (artifact.source[index] == '\n')
+                line_starts.push_back(index + 1);
+        /// Converts generated-text offsets into stable zero-based line and character coordinates.
+        const auto position = [&line_starts](std::size_t offset) {
+            const auto iterator = std::upper_bound(line_starts.begin(), line_starts.end(), offset);
+            const auto line = static_cast<std::uint32_t>(std::distance(line_starts.begin(), iterator) - 1);
+            return std::pair{line, static_cast<std::uint32_t>(offset - line_starts[line])};
+        };
+        /// Converts a generated-text half-open byte range into the corresponding source-map positions.
+        const auto range_for = [&position](std::size_t start, std::size_t end) {
+            const auto [start_line, start_character] = position(start);
+            const auto [end_line, end_character] = position(end);
+            return source_range(start_line, start_character, end_line, end_character);
+        };
+        std::map<std::string, std::pair<std::size_t, std::size_t>> token_ranges;
+        std::map<std::uint64_t, std::pair<std::size_t, std::size_t>> node_ranges;
+        std::map<std::uint64_t, std::pair<std::size_t, std::size_t>> source_anchor_ranges;
+        std::size_t search_cursor = function_declaration_search_start;
+        std::size_t statement_search_cursor = function_declaration_search_start;
+        for (const auto& node : result->markup_nodes) {
+            if (node.content.empty())
+                continue;
+            auto effective_content = node.content;
+            for (const auto& [variable_id, rename] : context.variable_renames)
+                if (variable_id.starts_with(function.key.entity.value() + "."))
+                    effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
+            for (const auto& [global_id, rename] : context.global_renames) {
+                static_cast<void>(global_id);
+                effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
+            }
+            if (const auto rename = context.function_renames.find(function.key.entity.value());
+                rename != context.function_renames.end())
+                effective_content =
+                    replace_identifier(std::move(effective_content), rename->second.first, rename->second.second);
+
+            // Keep a separate source range for each native Clang statement. Debug-only instruction coverage uses
+            // this range, while semantic instruction mappings below continue to use their original token origins.
+            if (node.statement_id) {
+                auto statement_start = artifact.source.find(effective_content, statement_search_cursor);
+                if (statement_start == std::string::npos)
+                    statement_start = artifact.source.find(effective_content, function_declaration_search_start);
+                if (statement_start != std::string::npos) {
+                    const auto statement_end = statement_start + effective_content.size();
+                    statement_search_cursor = statement_end;
+                    auto [range, inserted] =
+                        source_anchor_ranges.try_emplace(*node.statement_id, std::pair{statement_start, statement_end});
+                    if (!inserted) {
+                        range->second.first = std::min(range->second.first, statement_start);
+                        range->second.second = std::max(range->second.second, statement_end);
+                    }
+                }
+            }
+            if (node.originating_addresses.empty())
+                continue;
+            auto start = artifact.source.find(effective_content, search_cursor);
+            if (start == std::string::npos)
+                start = artifact.source.find(effective_content, function_declaration_search_start);
+            if (start == std::string::npos)
+                continue;
+            const auto end = start + effective_content.size();
+            search_cursor = end;
+            node_ranges[node.id] = {start, end};
+            for (const auto address : node.originating_addresses) {
+                auto& range = token_ranges[address_string(address)];
+                if (range.second == 0 || start < range.first)
+                    range.first = start;
+                range.second = std::max(range.second, end);
+            }
+        }
+        // Emit selectable tokens and statement anchors so the editor can resolve both variable tokens
+        // and multi-token expressions without duplicating the entire markup tree in source maps.
+        for (const auto& node : result->markup_nodes) {
+            if (!node.selectable && !node.varnode_ref && !node.primary_operation_ref && node.element != "statement")
+                continue;
+            const auto range = node_ranges.find(node.id);
+            if (range == node_ranges.end())
+                continue;
+            JsonValue::Array operation_ids;
+            if (!node.primary_operation_ref && !node.varnode_ref)
+                for (const auto sequence : node.operation_refs)
+                    operation_ids.emplace_back(high_pcode_operation_id(sequence));
+            JsonValue::Object mapping{{"id", static_cast<std::int64_t>(node.id)},
+                                      {"element", node.element},
+                                      {"range", range_for(range->second.first, range->second.second)},
+                                      {"selectable", node.selectable},
+                                      {"operationIds", std::move(operation_ids)}};
+            if (node.parent_id)
+                mapping.emplace("parentId", static_cast<std::int64_t>(*node.parent_id));
+            if (node.primary_operation_ref)
+                mapping.emplace("primaryOperationId", high_pcode_operation_id(*node.primary_operation_ref));
+            if (node.varnode_ref)
+                mapping.emplace("valueId", high_pcode_value_id(*node.varnode_ref));
+            artifact.high_pcode_source_nodes.emplace_back(std::move(mapping));
+        }
+        const auto function_markup =
+            std::ranges::find_if(result->markup_nodes, [](const auto& node) { return node.element == "function"; });
+        if (function_markup != result->markup_nodes.end()) {
+            auto declaration_end = artifact.source.find('\n', function_declaration_search_start);
+            if (declaration_end == std::string::npos)
+                declaration_end = artifact.source.size();
+            if (declaration_end > function_declaration_search_start)
+                source_anchor_ranges.try_emplace(function_markup->id,
+                                                 std::pair{function_declaration_search_start, declaration_end});
+        }
+        std::set<std::string> mapped_addresses;
+        std::set<std::string> mapped_source_addresses;
+        for (const auto& provenance : result->instruction_provenance) {
+            const auto address = address_string(provenance.address);
+            mapped_addresses.insert(address);
+            const auto token = token_ranges.find(address);
+            if (token == token_ranges.end())
+                continue;
+            JsonValue::Array addresses{JsonValue{address}};
+            mapped_source_addresses.insert(address);
+            // ReCode's Clang branch token is attached to the conditional jump,
+            // while x86 emits the comparison immediately before it. Carry that
+            // neighboring CMP/TEST address into the same source range so a C
+            // condition selects the instruction users actually expect.
+            if (const auto previous_address =
+                    context.preceding_branch_condition_address(function, provenance.address)) {
+                if (!std::ranges::any_of(addresses,
+                                         [&](const auto& value) { return value.string() == *previous_address; }))
+                    addresses.emplace_back(*previous_address);
+                mapped_source_addresses.insert(*previous_address);
+            }
+            artifact.instruction_mappings.push_back(object({
+                {"range", range_for(token->second.first, token->second.second)},
+                {"functionId", function.key.entity.value()},
+                {"addresses", std::move(addresses)},
+            }));
+        }
+        for (const auto& mapping : result->debug_instruction_mappings) {
+            const auto source_anchor = source_anchor_ranges.find(mapping.source_anchor_id);
+            if (source_anchor == source_anchor_ranges.end())
+                continue;
+            const auto address = address_string(mapping.address);
+            const auto range = range_for(source_anchor->second.first, source_anchor->second.second);
+            if (mapping.kind == core::DecompilationDebugMappingKind::coverage) {
+                if (!mapped_source_addresses.contains(address))
+                    artifact.instruction_coverage_mappings.push_back(
+                        object({{"range", range}, {"functionId", function.key.entity.value()}, {"address", address}}));
+                continue;
+            }
+            if (mapped_source_addresses.insert(address).second) {
+                artifact.instruction_mappings.push_back(object({{"range", range},
+                                                                {"functionId", function.key.entity.value()},
+                                                                {"addresses", JsonValue::Array{address}}}));
+            }
+        }
+        if (artifact.instruction_mappings.empty() && !mapped_addresses.empty() &&
+            result->debug_instruction_mappings.empty()) {
+            const auto last_line = static_cast<std::uint32_t>(line_starts.size() - 1);
+            artifact.instruction_mappings.push_back(object({
+                {"range", source_range(0, 0, last_line + 1, 0)},
+                {"functionId", function.key.entity.value()},
+                {"addresses",
+                 [&mapped_addresses] {
+                     JsonValue::Array values;
+                     for (const auto& address : mapped_addresses)
+                         values.emplace_back(address);
+                     return values;
+                 }()},
+            }));
+        }
+        const auto function_name_offset = artifact.source.find(function.name, function_declaration_search_start);
+        context.append_declaration_entries(artifact.entries, function, artifact.signature, artifact.source,
+                                           function_declaration_search_start);
+        // Preserve call-site identity in the same source-map entries used by
+        // the mock backend.  The decompiler's `funcname` nodes carry the
+        // rendered token and the originating call address, while the projected
+        // callee supplies the stable entity ID needed by F12 navigation.
+        for (const auto& node : result->markup_nodes) {
+            if (node.element != "funcname")
+                continue;
+            const auto range = node_ranges.find(node.id);
+            if (range == node_ranges.end())
+                continue;
+            const auto callee = std::ranges::find_if(callees, [&](const auto* candidate) {
+                return node.content == context.function_source_name(*candidate) || node.content == candidate->name;
+            });
+            if (callee == callees.end())
+                continue;
+            artifact.entries.push_back(object({{"range", range_for(range->second.first, range->second.second)},
+                                               {"entityType", "function"},
+                                               {"entityId", (*callee)->key.entity.value()},
+                                               {"name", node.content}}));
+        }
+        // Some decompiler providers omit `funcname` markup for a direct call
+        // even though the generated source and include graph identify it.
+        // Recover those call entries from the rendered body so F12 remains
+        // deterministic for every address-derived FUN_* token.
+        const auto body_start = artifact.source.find('{', function_name_offset);
+        /// Recognizes a C++ identifier boundary when recovering omitted call markup.
+        const auto is_identifier_character = [](char value) {
+            return std::isalnum(static_cast<unsigned char>(value)) || value == '_';
+        };
+        /// Prevents duplicate recovered entries for calls already supplied by decompiler markup.
+        const auto has_function_entry = [&](std::size_t start, std::size_t end, std::string_view entity_id) {
+            return std::ranges::any_of(artifact.entries, [&](const auto& entry) {
+                return entry.at("entityType").string() == "function" && entry.at("entityId").string() == entity_id &&
+                       entry.at("range").at("startLine").integer() == position(start).first &&
+                       entry.at("range").at("startCharacter").integer() == position(start).second &&
+                       entry.at("range").at("endLine").integer() == position(end).first &&
+                       entry.at("range").at("endCharacter").integer() == position(end).second;
+            });
+        };
+        if (body_start != std::string::npos) {
+            for (const auto* callee : callees) {
+                const std::array<std::string, 2> candidate_names{context.function_source_name(*callee), callee->name};
+                for (const auto& candidate_name : candidate_names) {
+                    if (candidate_name.empty())
+                        continue;
+                    std::size_t search = body_start;
+                    while ((search = artifact.source.find(candidate_name, search)) != std::string::npos) {
+                        const auto end = search + candidate_name.size();
+                        const bool bounded =
+                            (search == 0 || !is_identifier_character(artifact.source[search - 1])) &&
+                            (end == artifact.source.size() || !is_identifier_character(artifact.source[end]));
+                        if (bounded && !has_function_entry(search, end, callee->key.entity.value()))
+                            artifact.entries.push_back(object({
+                                {"range", range_for(search, end)},
+                                {"entityType", "function"},
+                                {"entityId", callee->key.entity.value()},
+                                {"name", candidate_name},
+                            }));
+                        search = end;
+                    }
+                }
+            }
+        }
+
+        // Maps decompiler field tokens in function bodies to their stable type-field IDs so
+        // native context actions can rename or retype `object->field` occurrences directly.
+        const auto type_descriptors = context.data_types;
+        /// Resolves a field token through pointer, array, or typedef wrappers to its owning aggregate.
+        const auto find_field_in_type = [&](std::string root_type_id, std::string_view field_name,
+                                            std::optional<std::int64_t> field_offset)
+            -> std::optional<std::tuple<std::string, std::string, std::string, std::string>> {
+            std::set<std::string> visited;
+            while (!root_type_id.empty() && visited.insert(root_type_id).second) {
+                const auto type = std::ranges::find_if(
+                    type_descriptors, [&](const auto& candidate) { return candidate.id == root_type_id; });
+                if (type == type_descriptors.end())
+                    return std::nullopt;
+                if (type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::union_type) {
+                    const auto field = std::ranges::find_if(type->fields, [&](const auto& candidate) {
+                        return candidate.name == field_name &&
+                               (!field_offset || candidate.offset == static_cast<std::uint32_t>(*field_offset));
+                    });
+                    if (field != type->fields.end())
+                        return std::tuple{type->id, field->id, field->name, field->type_id};
+                    return std::nullopt;
+                }
+                if (type->kind != core::DataTypeKind::pointer && type->kind != core::DataTypeKind::array &&
+                    type->kind != core::DataTypeKind::typedef_type)
+                    return std::nullopt;
+                root_type_id = type->element_type;
+            }
+            return std::nullopt;
+        };
+        /// Indexes markup nodes by stable ID so field ownership can walk parent links efficiently.
+        const auto node_by_id = [&] {
+            std::map<std::uint64_t, const core::DecompilationMarkupNode*> result_nodes;
+            for (const auto& node : result->markup_nodes)
+                result_nodes.emplace(node.id, &node);
+            return result_nodes;
+        }();
+        /// Walks markup parents to find the parameter or local variable type that owns a field access.
+        const auto variable_type_for_node =
+            [&](const core::DecompilationMarkupNode& field_node) -> std::optional<std::string> {
+            const core::DecompilationMarkupNode* current = &field_node;
+            while (current != nullptr) {
+                if (current->varnode_ref) {
+                    const auto provenance =
+                        std::ranges::find_if(result->varnode_provenance, [&](const auto& candidate) {
+                            return candidate.create_index == *current->varnode_ref;
+                        });
+                    if (provenance != result->varnode_provenance.end()) {
+                        if (function.signature) {
+                            const auto parameter =
+                                std::ranges::find_if(function.signature->parameters, [&](const auto& candidate) {
+                                    return candidate.name == provenance->high_variable_name;
+                                });
+                            if (parameter != function.signature->parameters.end())
+                                return parameter->type.value();
+                        }
+                        const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                            return candidate.name == provenance->high_variable_name;
+                        });
+                        if (variable != function.variables.end())
+                            return variable->type.value();
+                    }
+                }
+                if (!current->parent_id)
+                    break;
+                const auto parent = node_by_id.find(*current->parent_id);
+                if (parent == node_by_id.end())
+                    break;
+                current = parent->second;
+            }
+            return std::nullopt;
+        };
+        for (const auto& node : result->markup_nodes) {
+            if (node.element != "field" || node.content.empty())
+                continue;
+            const auto range = node_ranges.find(node.id);
+            if (range == node_ranges.end())
+                continue;
+            auto field = variable_type_for_node(node).and_then(
+                [&](const auto& type_id) { return find_field_in_type(type_id, node.content, node.field_offset); });
+            if (!field) {
+                for (const auto& type : type_descriptors) {
+                    if (type.kind != core::DataTypeKind::structure && type.kind != core::DataTypeKind::union_type)
+                        continue;
+                    field = find_field_in_type(type.id, node.content, node.field_offset);
+                    if (field)
+                        break;
+                }
+            }
+            if (!field)
+                continue;
+            const auto& [owner_type_id, field_id, field_name, field_type_id] = *field;
+            artifact.entries.push_back(object({{"range", range_for(range->second.first, range->second.second)},
+                                               {"entityType", "field"},
+                                               {"entityId", field_id},
+                                               {"name", field_name},
+                                               {"typeId", field_type_id},
+                                               {"parentTypeId", owner_type_id},
+                                               {"ownerTypeId", owner_type_id},
+                                               {"fieldId", field_id}}));
+        }
+        const auto parameter_open = function_name_offset == std::string::npos
+                                        ? std::string::npos
+                                        : artifact.source.find('(', function_name_offset + function.name.size());
+        const auto parameter_close =
+            parameter_open == std::string::npos ? std::string::npos : artifact.source.find(')', parameter_open);
+        if (parameter_open != std::string::npos && parameter_close != std::string::npos) {
+            // Native decompilation can print a reliable C declaration while
+            // the projected FunctionSignature is still empty. Recover the
+            // final identifier in each declaration parameter so F2 resolves
+            // the parameter instead of falling back to the function entity.
+            const auto declaration = artifact.source.substr(parameter_open + 1, parameter_close - parameter_open - 1);
+            const std::regex identifier_before_separator("([A-Za-z_][A-Za-z0-9_]*)\\s*(?:,|$)");
+            std::size_t ordinal = 0;
+            for (std::sregex_iterator iterator(declaration.begin(), declaration.end(), identifier_before_separator),
+                 end;
+                 iterator != end; ++iterator, ++ordinal) {
+                const auto parameter_name = (*iterator)[1].str();
+                /// Applies a known source overlay while retaining the native declaration name as fallback.
+                const auto effective_name = [&] {
+                    const auto id = function.key.entity.value() + ".parameter." + std::to_string(ordinal);
+                    if (const auto rename = context.variable_renames.find(id); rename != context.variable_renames.end())
+                        return rename->second.second;
+                    return parameter_name;
+                }();
+                const auto name_offset = artifact.source.find(effective_name, parameter_open + 1);
+                if (name_offset == std::string::npos || name_offset >= parameter_close)
+                    continue;
+                const auto id = function.key.entity.value() + ".parameter." + std::to_string(ordinal);
+                context.parameter_symbol_names[id] = effective_name;
+                artifact.entries.push_back(object({
+                    {"range", range_for(name_offset, name_offset + effective_name.size())},
+                    {"entityType", "parameter"},
+                    {"entityId", id},
+                    {"name", effective_name},
+                }));
+            }
+        }
+        for (const auto& variable : function.variables) {
+            std::size_t variable_cursor = 0;
+            while ((variable_cursor = artifact.source.find(variable.name, variable_cursor)) != std::string::npos) {
+                const auto end = variable_cursor + variable.name.size();
+                const auto left = variable_cursor == 0 ? '\0' : artifact.source[variable_cursor - 1];
+                const auto right = end == artifact.source.size() ? '\0' : artifact.source[end];
+                /// Defines the identifier-token boundary used to avoid matching a variable inside a longer name.
+                const auto identifier_character = [](char character) {
+                    return std::isalnum(static_cast<unsigned char>(character)) || character == '_';
+                };
+                if ((left == '\0' || !identifier_character(left)) && (right == '\0' || !identifier_character(right))) {
+                    const auto is_parameter =
+                        function.signature &&
+                        std::ranges::any_of(function.signature->parameters,
+                                            [&](const auto& parameter) { return parameter.name == variable.name; });
+                    artifact.entries.push_back(object({
+                        {"range", range_for(variable_cursor, end)},
+                        {"entityType", is_parameter ? "parameter" : "local"},
+                        {"entityId", variable.id.value()},
+                        {"name", variable.name},
+                    }));
+                }
+                variable_cursor = end;
+            }
+        }
+        if (function.signature) {
+            for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
+                const auto& parameter = function.signature->parameters[index];
+                std::size_t parameter_cursor = 0;
+                const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                while ((parameter_cursor = artifact.source.find(parameter.name, parameter_cursor)) !=
+                       std::string::npos) {
+                    const auto end = parameter_cursor + parameter.name.size();
+                    artifact.entries.push_back(object({
+                        {"range", range_for(parameter_cursor, end)},
+                        {"entityType", "parameter"},
+                        {"entityId", parameter_id},
+                        {"name", parameter.name},
+                    }));
+                    parameter_cursor = end;
+                }
+            }
+        }
+        for (const auto& node : result->markup_nodes) {
+            if (!node.varnode_ref)
+                continue;
+            const auto varnode = std::ranges::find_if(result->varnode_provenance, [&](const auto& candidate) {
+                return candidate.create_index == *node.varnode_ref;
+            });
+            if (varnode == result->varnode_provenance.end() || varnode->high_variable_name.empty())
+                continue;
+            const bool global = varnode->space == "ram";
+            std::optional<std::size_t> parameter_ordinal;
+            if (!global && artifact.signature) {
+                for (std::size_t index = 0; index < artifact.signature->parameters.size(); ++index) {
+                    const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                    const auto rename = context.variable_renames.find(parameter_id);
+                    const auto& parameter_name = artifact.signature->parameters[index].name;
+                    const auto effective_name =
+                        rename == context.variable_renames.end() ? parameter_name : rename->second.second;
+                    if (varnode->high_variable_name == parameter_name ||
+                        varnode->high_variable_name == effective_name) {
+                        parameter_ordinal = index;
+                        break;
+                    }
+                }
+            }
+            const bool parameter = parameter_ordinal.has_value();
+            const auto symbol_id = global ? global_symbol_id(varnode->space, varnode->offset)
+                                          : function.key.entity.value() + (parameter ? ".parameter." : ".local.") +
+                                                std::to_string(parameter ? *parameter_ordinal : varnode->create_index);
+            const auto global_rename = global ? context.global_renames.find(symbol_id) : context.global_renames.end();
+            const auto variable_rename =
+                global ? context.variable_renames.end() : context.variable_renames.find(symbol_id);
+            const auto symbol_name =
+                global ? (global_rename == context.global_renames.end() ? varnode->high_variable_name
+                                                                        : global_rename->second.second)
+                       : (variable_rename == context.variable_renames.end() ? varnode->high_variable_name
+                                                                            : variable_rename->second.second);
+            if (global)
+                context.global_symbol_names.try_emplace(symbol_id, varnode->high_variable_name);
+            else
+                context.parameter_symbol_names[symbol_id] = symbol_name;
+            const auto range = node_ranges.find(node.id);
+            if (range == node_ranges.end())
+                continue;
+            artifact.entries.push_back(object({
+                {"range", range_for(range->second.first, range->second.second)},
+                {"entityType", global      ? "global"
+                               : parameter ? "parameter"
+                                           : "local"},
+                {"entityId", symbol_id},
+                {"name", symbol_name},
+            }));
+        }
+        return artifact;
+    }
+
+private:
+    /// Returns the stable JSON identity for one native SSA Varnode snapshot.
+    [[nodiscard]] static std::string high_pcode_value_id(std::uint32_t create_index) {
+        return "vn." + std::to_string(create_index);
+    }
+
+    /// Returns the stable JSON identity for one native SSA operation snapshot.
+    [[nodiscard]] static std::string high_pcode_operation_id(std::uint64_t sequence) {
+        return "op." + std::to_string(sequence);
+    }
+
+    /// Maps native operation names to the closed category vocabulary used by the
+    /// frontend filters and visual styling.
+    [[nodiscard]] static std::string high_pcode_operation_category(std::string_view opcode) {
+        if (opcode == "MULTIEQUAL")
+            return "merge";
+        if (opcode == "CALL" || opcode == "CALLIND" || opcode == "CALLOTHER")
+            return "call";
+        if (opcode == "BRANCH" || opcode == "CBRANCH" || opcode == "BRANCHIND" || opcode == "RETURN")
+            return "branch";
+        if (opcode == "LOAD" || opcode == "STORE")
+            return "memory";
+        if (opcode.starts_with("INT_") || opcode.starts_with("FLOAT_"))
+            return "arithmetic";
+        if (opcode.starts_with("BOOL_") || opcode == "INT_EQUAL" || opcode == "INT_NOTEQUAL")
+            return "comparison";
+        if (opcode == "COPY" || opcode == "CAST" || opcode == "SUBPIECE" || opcode == "PIECE" || opcode == "ZEXT" ||
+            opcode == "SEXT")
+            return "cast";
+        return "other";
+    }
+
+    /// Converts a native storage snapshot into a semantic High P-Code value kind.
+    [[nodiscard]] static std::string high_pcode_value_kind(const core::DecompilationVarnodeProvenance& varnode) {
+        if (varnode.space == "const")
+            return "constant";
+        if (varnode.space == "stack")
+            return "stack";
+        if (varnode.space == "register")
+            return varnode.defining_op ? "register" : (varnode.high_variable_name.empty() ? "register" : "parameter");
+        if (varnode.space == "ram")
+            return varnode.defining_op ? "memory" : (varnode.high_variable_name.empty() ? "memory" : "parameter");
+        if (varnode.space == "unique")
+            return "temporary";
+        return "unknown";
+    }
+
+    /// Produces a readable SSA value label while retaining storage provenance.
+    [[nodiscard]] static std::string high_pcode_value_label(const core::DecompilationVarnodeProvenance& varnode) {
+        if (varnode.space == "const")
+            return address_string(varnode.offset);
+        if (!varnode.high_variable_name.empty()) {
+            if (varnode.defining_op)
+                return varnode.high_variable_name + "_" + std::to_string(varnode.create_index);
+            return varnode.high_variable_name;
+        }
+        if (varnode.space == "register") {
+            static constexpr std::array<std::pair<std::uint64_t, std::string_view>, 8> names{{{0x00, "RAX"},
+                                                                                              {0x08, "RCX"},
+                                                                                              {0x10, "RDX"},
+                                                                                              {0x18, "RBX"},
+                                                                                              {0x20, "RSP"},
+                                                                                              {0x28, "RBP"},
+                                                                                              {0x30, "RSI"},
+                                                                                              {0x38, "RDI"}}};
+            if (const auto register_name =
+                    std::ranges::find_if(names, [&](const auto& entry) { return entry.first == varnode.offset; });
+                register_name != names.end())
+                return std::string(register_name->second);
+            return "reg_0x" + address_string(varnode.offset).substr(2);
+        }
+        if (varnode.space == "stack")
+            return "stack_" + address_string(varnode.offset);
+        if (varnode.space == "ram")
+            return "mem[" + address_string(varnode.offset) + "]";
+        if (varnode.space == "unique")
+            return "tmp_" + std::to_string(varnode.create_index);
+        return varnode.space + ":" + address_string(varnode.offset);
+    }
+
+    /// Creates the protocol range object consumed by generated-source navigation and edit actions.
+    [[nodiscard]] static JsonValue source_range(std::uint32_t start_line, std::uint32_t start_character,
+                                                std::uint32_t end_line, std::uint32_t end_character) {
+        return object({{"startLine", static_cast<std::int64_t>(start_line)},
+                       {"startCharacter", static_cast<std::int64_t>(start_character)},
+                       {"endLine", static_cast<std::int64_t>(end_line)},
+                       {"endCharacter", static_cast<std::int64_t>(end_character)}});
+    }
+
+    /// Renders editable function and parameter documentation as stable single-line C++ comments.
+    [[nodiscard]] static std::string function_comment_text(const core::FunctionSignature& signature) {
+        /// Replaces source line breaks so one model comment always occupies one generated line.
+        const auto single_line = [](std::string_view value) {
+            std::string result{value};
+            for (auto& character : result)
+                if (character == '\r' || character == '\n')
+                    character = ' ';
+            return result;
+        };
+        std::string result;
+        if (!signature.comment.empty())
+            result += "// Function comment: " + single_line(signature.comment) + "\n";
+        for (const auto& parameter : signature.parameters)
+            if (!parameter.comment.empty())
+                result += "// Parameter comment (" + parameter.name + "): " + single_line(parameter.comment) + "\n";
+        return result;
+    }
+
+    /// Replaces identifier tokens without changing strings or longer names.
+    [[nodiscard]] static std::string replace_identifier(std::string source, std::string_view old_name,
+                                                        std::string_view new_name) {
+        if (old_name.empty() || old_name == new_name)
+            return source;
+        std::size_t cursor = 0;
+        while ((cursor = source.find(old_name, cursor)) != std::string::npos) {
+            const auto is_identifier = [](char character) {
+                return std::isalnum(static_cast<unsigned char>(character)) || character == '_';
+            };
+            const bool left_boundary = cursor == 0 || !is_identifier(source[cursor - 1]);
+            const auto end = cursor + old_name.size();
+            const bool right_boundary = end == source.size() || !is_identifier(source[end]);
+            if (left_boundary && right_boundary) {
+                source.replace(cursor, old_name.size(), new_name);
+                cursor += new_name.size();
+            } else {
+                cursor = end;
+            }
+        }
+        return source;
+    }
+
+    /// Formats a canonical address using the stable uppercase hexadecimal source spelling.
+    [[nodiscard]] static std::string address_string(const core::Address& address) {
+        return address_string(address.offset);
+    }
+
+    /// Formats an address offset using the stable uppercase hexadecimal source spelling.
+    [[nodiscard]] static std::string address_string(std::uint64_t offset) {
+        std::ostringstream output;
+        output << "0x" << std::hex << std::uppercase << offset;
+        return output.str();
+    }
+
+    /// Builds a stable rename identity for an address-backed global variable.
+    [[nodiscard]] static std::string global_symbol_id(std::string_view space, std::uint64_t offset) {
+        return "global." + std::string(space) + "." + address_string(offset);
+    }
+
+    /// Maps an untyped global width to its emitted primitive type identity.
+    [[nodiscard]] static std::string primitive_global_type_id(std::uint32_t size) {
+        switch (size) {
+            case 1:
+                return "type.uint1";
+            case 2:
+                return "type.uint2";
+            case 4:
+                return "type.uint4";
+            case 8:
+                return "type.uint8";
+            default:
+                return {};
+        }
+    }
+};
+
+} // namespace recode::runtime::rpc::service::source

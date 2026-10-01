@@ -14,11 +14,14 @@ set(RECODE_RUNTIME_RPC_MODULES
     service/search.cppm
     service/types.cppm
     service/source/artifact_change_set.cppm
+    service/source/function_artifact_builder.cppm
     service/source/generated_function_artifact.cppm
     service/source/generated_global_symbol.cppm
     service/source/generated_source_repository.cppm
     service/source/mapping.cppm
+    service/source/mutations.cppm
     service/source/resolution.cppm
+    service/source/text_builder.cppm
     service/source/tree.cppm
     service/source/type_rendering.cppm
     http/request_parser.cppm
