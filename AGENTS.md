@@ -168,7 +168,7 @@ The project uses environment variables. Keep this table up to date.
 ## Review Report Files
 
 - Create every new review report as a new Markdown file inside a `review/` subdirectory in the directory of the reviewed module. Use the filename format `YYYY-MM-DD_HH-mm-ss_{name}.md`, using the UTC task start timestamp and a short descriptive name. For example: `2026-10-01_16-19-42_debugger-review.md`.
-- Never create a new `REVIEW_REPORT.md` or `REVIEW_ARCHITECTURE.md` file. Do not overwrite existing reports. Historical reports already in `review/` may be edited to update completion checkboxes or keep their findings accurate; retain unfinished items and remove completed checklist items when consolidating.
+- Use only the date-and-time-based filenames described above for new review files; do not create legacy fixed-name review files or overwrite historical reports. Historical reports already in `review/` may be edited to update completion checkboxes or keep their findings accurate; retain unfinished items and remove completed checklist items when consolidating.
 - Keep relative Markdown links valid from each report's location after creating or editing it.
 - Review reports must include scope, date, reviewer, reviewed commit or diff, assumptions, inspected source and tests, validation performed, and areas not inspected. Use checkboxes to show completion state, with unfinished findings left unchecked.
 - Order findings by severity: `critical`, `high`, `medium`, then `low`. Give each finding a stable ID and precise source references. Document evidence, expected and actual behavior, impact, reproduction scenario, root cause, recommended fix, regression risks, and relevant validation.
