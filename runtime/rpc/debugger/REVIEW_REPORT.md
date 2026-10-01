@@ -52,3 +52,48 @@ No findings.
 ## Follow-up Decision
 
 - [x] No finding IDs require remediation. Keep the DTO wire-shape assertions during later session extraction.
+
+## Phase 2 Trace Session Review Addendum (2026-10-01)
+
+### Review Scope
+
+- [x] Scope confirmed: [trace_sessions.cppm](trace_sessions.cppm), DTO placement in [dto.cppm](dto.cppm), registry integration in [../debugger_sessions.cppm](../debugger_sessions.cppm), CMake registration, and debugger package documentation.
+- [x] Reviewer/date: Codex implementation self-review, 2026-10-01.
+- [x] Assumptions: replay error mapping, operation spans, cursor wire fields, and synchronized breakpoint policy remain stable.
+- [x] Source/tests inspected: trace context callbacks and routing, DTO serializers, [../tests/rpc_tests.cppm](../tests/rpc_tests.cppm), [../tests/debugger_pcode_tests.cppm](../tests/debugger_pcode_tests.cppm), and recorded-trace integration contract.
+- [x] Validation: clean full build/test passed 56/56.
+- [x] Not inspected: no TTD-enabled trace was run; replay-only behavior was reviewed and compiled, but hardware/runtime trace cases remain conditional.
+
+### Findings
+
+#### critical
+
+- [x] No findings; no remediation items.
+
+#### high
+
+- [x] No findings; no remediation items.
+
+#### medium
+
+- [x] No findings; no remediation items.
+
+#### low
+
+- [x] No findings; no remediation items.
+
+### Verified Strengths and Reviewed Areas
+
+- [x] Trace RPC methods are routed as a replay-only group and use narrow callbacks for registry-owned hit counts, breakpoint state, and typed errors.
+- [x] Stateless debugger wire serialization is separated from session ownership.
+- [x] Live session lifecycle, worker forwarding, and breakpoint/watchpoint mutation ownership remain in the registry and are not represented as completed.
+
+### Validation and Residual Risks
+
+- [x] `build.bat all --clean --test`: passed 56/56, including debugger RPC integration cases.
+- [x] `git diff --check`: passed.
+- [ ] `TTD_TEST_TRACE` was not enabled; recorded-trace replay behavior has no fresh TTD-backed execution evidence from this phase.
+
+### Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

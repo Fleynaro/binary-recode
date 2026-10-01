@@ -12,6 +12,7 @@ import recode.runtime.analysis.registry;
 import recode.runtime.analysis.scheduler;
 import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
+import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.projection;
 import recode.runtime.telemetry;
 import recode.runtime.workers.pool;
@@ -281,6 +282,35 @@ TEST(RuntimeInfrastructureTest, EventCommitAndReplayReconstructCurrentModel) {
     EXPECT_EQ(rebuilt->checkpoint(), projection->checkpoint());
     std::error_code error;
     std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies prepared statements check parameter binding, report execution errors, and finalize on every path.
+TEST(RuntimeInfrastructureTest, SqliteStatementChecksBindingSteppingAndFinalization) {
+    const auto directory = temporary_project_path("sqlite-statement");
+    const auto opened = storage::SqliteConnection::open(directory / "statement.sqlite");
+    ASSERT_TRUE(opened);
+
+    ASSERT_TRUE((*opened)->execute("CREATE TABLE values_under_test(value TEXT NOT NULL CHECK(length(value) >= 0));"));
+    const std::array<std::string, 1> empty_value{""};
+    ASSERT_TRUE((*opened)->execute("INSERT INTO values_under_test(value) VALUES(?);", empty_value));
+    const auto empty_length = (*opened)->scalar_u64("SELECT length(value) FROM values_under_test;");
+    ASSERT_TRUE(empty_length);
+    EXPECT_EQ(*empty_length, 0U);
+
+    const std::array<std::string, 1> unexpected_value{"extra"};
+    const auto bind_failure = (*opened)->execute("SELECT 1;", unexpected_value);
+    ASSERT_FALSE(bind_failure);
+    EXPECT_FALSE(bind_failure.error().message.empty());
+
+    ASSERT_TRUE((*opened)->execute("CREATE TABLE constrained_values(value INTEGER CHECK(value > 0));"));
+    const std::array<std::string, 1> rejected_value{"-1"};
+    const auto step_failure = (*opened)->execute("INSERT INTO constrained_values(value) VALUES(?);", rejected_value);
+    ASSERT_FALSE(step_failure);
+    EXPECT_NE(step_failure.error().message.find("CHECK constraint failed"), std::string::npos);
+
+    const auto missing_row = (*opened)->scalar_u64("SELECT value FROM constrained_values;");
+    ASSERT_FALSE(missing_row);
+    EXPECT_NE(missing_row.error().message.find("returned no row"), std::string::npos);
 }
 
 /// Verifies that an incomplete trailing frame is discarded while a complete history record survives recovery.

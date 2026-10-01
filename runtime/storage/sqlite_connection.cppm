@@ -6,6 +6,7 @@ export module recode.runtime.storage.sqlite_connection;
 
 import std;
 import recode.core.diagnostics;
+import recode.runtime.storage.sqlite.statement;
 
 export namespace recode::runtime::storage {
 
@@ -61,33 +62,73 @@ public:
 
     /// Executes a parameterized SQL statement with text values.
     [[nodiscard]] core::Result<void> execute(std::string_view sql, std::span<const std::string> values) const {
-        sqlite3_stmt* statement{};
-        if (sqlite3_prepare_v2(handle_, std::string(sql).c_str(), -1, &statement, nullptr) != SQLITE_OK)
-            return sqlite_error("Unable to prepare SQLite statement");
-        for (std::size_t index = 0; index < values.size(); ++index)
-            sqlite3_bind_text(statement, static_cast<int>(index + 1), values[index].c_str(), -1, SQLITE_TRANSIENT);
-        const auto result = sqlite3_step(statement);
-        sqlite3_finalize(statement);
-        if (result != SQLITE_DONE)
-            return sqlite_error("SQLite parameterized statement failed");
+        auto prepared = sqlite::SqliteStatement::prepare(handle_, sql);
+        if (!prepared)
+            return std::unexpected(prepared.error());
+        auto statement = std::move(*prepared);
+        for (std::size_t index = 0; index < values.size(); ++index) {
+            if (const auto bound = statement.bind_text(index + 1U, values[index]); !bound) {
+                const auto finalized = statement.finish();
+                if (!finalized)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        bound.error().message + "; statement finalization also failed: " + finalized.error().message));
+                return std::unexpected(bound.error());
+            }
+        }
+        const auto stepped = statement.step();
+        const auto finalized = statement.finish();
+        if (!stepped) {
+            if (!finalized)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    stepped.error().message + "; statement finalization also failed: " + finalized.error().message));
+            return std::unexpected(stepped.error());
+        }
+        if (!finalized)
+            return std::unexpected(finalized.error());
+        if (*stepped != sqlite::StepResult::done)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite statement unexpectedly returned a row"));
         return {};
     }
 
     /// Returns one unsigned integer column from a parameterized query.
     [[nodiscard]] core::Result<std::uint64_t> scalar_u64(std::string_view sql,
                                                          std::span<const std::string> values = {}) const {
-        sqlite3_stmt* statement{};
-        if (sqlite3_prepare_v2(handle_, std::string(sql).c_str(), -1, &statement, nullptr) != SQLITE_OK)
-            return std::unexpected(sqlite_error("Unable to prepare SQLite scalar query").error());
-        for (std::size_t index = 0; index < values.size(); ++index)
-            sqlite3_bind_text(statement, static_cast<int>(index + 1), values[index].c_str(), -1, SQLITE_TRANSIENT);
-        const auto result = sqlite3_step(statement);
-        if (result != SQLITE_ROW) {
-            sqlite3_finalize(statement);
-            return std::unexpected(sqlite_error("SQLite scalar query returned no row").error());
+        auto prepared = sqlite::SqliteStatement::prepare(handle_, sql);
+        if (!prepared)
+            return std::unexpected(prepared.error());
+        auto statement = std::move(*prepared);
+        for (std::size_t index = 0; index < values.size(); ++index) {
+            if (const auto bound = statement.bind_text(index + 1U, values[index]); !bound) {
+                const auto finalized = statement.finish();
+                if (!finalized)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        bound.error().message + "; statement finalization also failed: " + finalized.error().message));
+                return std::unexpected(bound.error());
+            }
         }
-        const auto value = static_cast<std::uint64_t>(sqlite3_column_int64(statement, 0));
-        sqlite3_finalize(statement);
+        const auto stepped = statement.step();
+        if (!stepped) {
+            const auto finalized = statement.finish();
+            if (!finalized)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    stepped.error().message + "; statement finalization also failed: " + finalized.error().message));
+            return std::unexpected(stepped.error());
+        }
+        if (*stepped != sqlite::StepResult::row) {
+            const auto finalized = statement.finish();
+            if (!finalized)
+                return std::unexpected(finalized.error());
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::projection_failure, "SQLite scalar query returned no row"));
+        }
+        const auto value = static_cast<std::uint64_t>(statement.column_int64(0U));
+        if (const auto finalized = statement.finish(); !finalized)
+            return std::unexpected(finalized.error());
         return value;
     }
 

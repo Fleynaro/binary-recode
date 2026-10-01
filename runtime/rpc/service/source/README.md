@@ -4,9 +4,11 @@ This package contains values and collaborators shared by generated-source
 production and source-map consumers. `GeneratedSourceRepository` owns the
 process-local function-artifact cache, its derived global-symbol snapshot,
 stable function-path rules, temporary-file publication, permission restoration,
-and generated-root cleanup. Artifact construction, source-tree reconciliation,
-naming overlays, and source-map algorithms are being moved behind this seam in
-follow-up extraction steps.
+and generated-root cleanup. `SourceMappingService` owns source-map DTO
+assembly, and `GeneratedSourceTreeService` owns staged generated-file
+publication and stale-path reconciliation. `BackendService` retains canonical
+query adaptation, decompiler batching, generated text construction, and the
+callbacks consumed by these services.
 
 ## Navigation
 
@@ -22,6 +24,13 @@ follow-up extraction steps.
   paths, generated-file write and permission helpers, and generated-root
   cleanup. Calls are serialized by the composing RPC service, and borrowed
   artifact references expire on cache invalidation.
+- [`mapping.cppm`](mapping.cppm) assembles source-map DTOs for generated global,
+  type, and function documents. It receives canonical query spans and narrow
+  callbacks for type/function rendering and cached global entries; address and
+  symbol resolution remain in `BackendService`.
+- [`tree.cppm`](tree.cppm) owns generated tree file publication, stale path
+  reconciliation, and editor inventory DTOs. `BackendService` retains canonical
+  query adaptation, decompiler batching, and artifact construction callbacks.
 - [`artifact_change_set.cppm`](artifact_change_set.cppm) owns changed, removed,
   and invalidated path values plus source/canonical revisions returned to RPC
   callers.
@@ -42,10 +51,10 @@ type identity. `GeneratedSourceRepository` stores immutable artifact values and
 the derived global-symbol map, defines address-stable function file paths, owns
 temporary-file publication and permission transitions, and removes the project
 generated root on close. It does not query project state or produce source
-text. The caller supplies function snapshots, stable cache keys, and generated
-values while holding the existing backend request lock. Full file-tree
-reconciliation and source construction remain in the backend until their query
-callbacks and failure behavior can move together.
+text. `GeneratedSourceTreeService` owns ordered type/global/function publication
+and stale-file cleanup, while generated C++ text and function artifacts are
+provided by backend callbacks under the existing request lock. Address and
+symbol source resolution remains in the backend.
 
 ## Build and tests
 

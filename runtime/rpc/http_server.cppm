@@ -20,6 +20,8 @@ export module recode.runtime.rpc.http_server;
 
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
+import recode.runtime.rpc.http.authentication;
+import recode.runtime.rpc.http.request_parser;
 import recode.runtime.telemetry;
 import std;
 
@@ -102,23 +104,6 @@ void close_socket(NativeSocket socket) noexcept {
 #endif
 }
 
-/// Trims HTTP optional whitespace from one header value.
-[[nodiscard]] std::string_view trim_http(std::string_view value) noexcept {
-    while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
-        value.remove_prefix(1U);
-    while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
-        value.remove_suffix(1U);
-    return value;
-}
-
-/// Lowercases an ASCII HTTP header name for case-insensitive lookup.
-[[nodiscard]] std::string lowercase_ascii(std::string_view value) {
-    std::string result(value);
-    std::ranges::transform(result, result.begin(),
-                           [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
-    return result;
-}
-
 /// Owns one bounded, single-request HTTP envelope accepted by the local RPC listener.
 struct HttpRequest {
     std::string method;
@@ -143,50 +128,19 @@ struct HttpRequest {
     }
 
     const auto header_end = boundary + 4U;
-    std::istringstream headers{wire.substr(0, boundary)};
+    const auto parsed_head = http::RequestParser::parse_head(std::string_view{wire}.substr(0U, boundary));
     HttpRequest request;
-    std::string request_line;
-    if (!std::getline(headers, request_line))
-        throw std::runtime_error("HTTP request line is missing");
-    if (!request_line.empty() && request_line.back() == '\r')
-        request_line.pop_back();
-    std::istringstream request_line_stream{request_line};
-    std::string http_version;
-    request_line_stream >> request.method >> request.target >> http_version;
-    if (request.method.empty() || request.target.empty() || (http_version != "HTTP/1.0" && http_version != "HTTP/1.1"))
-        throw std::runtime_error("HTTP request line is invalid");
-
-    std::size_t content_length = 0;
-    std::string line;
-    while (std::getline(headers, line)) {
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        const auto separator = line.find(':');
-        if (separator == std::string::npos)
-            throw std::runtime_error("HTTP header is malformed");
-        auto name = lowercase_ascii(trim_http(std::string_view{line}.substr(0, separator)));
-        const auto value = trim_http(std::string_view{line}.substr(separator + 1U));
-        const auto [iterator, inserted] = request.headers.emplace(std::move(name), std::string(value));
-        if (!inserted)
-            throw std::runtime_error("duplicate HTTP headers are not accepted");
-        if (iterator->first == "content-length") {
-            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), content_length);
-            if (error != std::errc{} || end != value.data() + value.size())
-                throw std::runtime_error("HTTP Content-Length is invalid");
-        }
-        if (iterator->first == "transfer-encoding")
-            throw std::runtime_error("chunked HTTP requests are not supported; send Content-Length");
-    }
-    if (content_length > 64U * 1024U * 1024U)
-        throw std::runtime_error("HTTP JSON-RPC body exceeds 64 MiB");
+    request.method = parsed_head.method;
+    request.target = parsed_head.target;
+    request.headers = parsed_head.headers;
     const auto body_offset = header_end;
-    while (wire.size() - body_offset < content_length) {
+    while (wire.size() - body_offset < parsed_head.content_length) {
         const auto received = ::recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
         if (received <= 0)
             throw std::runtime_error("HTTP request body is truncated");
         wire.append(buffer.data(), static_cast<std::size_t>(received));
     }
-    request.body = wire.substr(body_offset, content_length);
+    request.body = wire.substr(body_offset, parsed_head.content_length);
     return request;
 }
 
@@ -213,18 +167,6 @@ void write_response(NativeSocket socket, int status, std::string_view reason, st
     response += "Connection: close\r\n\r\n";
     response.append(body);
     send_all(socket, response);
-}
-
-/// Returns true only when two bearer tokens match without an early-exit byte comparison.
-[[nodiscard]] bool secure_token_equal(std::string_view supplied, std::string_view expected) noexcept {
-    std::size_t difference = supplied.size() ^ expected.size();
-    const auto maximum = (std::max)(supplied.size(), expected.size());
-    for (std::size_t index = 0; index < maximum; ++index) {
-        const auto left = index < supplied.size() ? static_cast<unsigned char>(supplied[index]) : 0U;
-        const auto right = index < expected.size() ? static_cast<unsigned char>(expected[index]) : 0U;
-        difference |= static_cast<std::size_t>(left ^ right);
-    }
-    return difference == 0U;
 }
 
 /// Formats the UTC launch timestamp as Unix epoch milliseconds for manifest consumers.
@@ -519,9 +461,9 @@ private:
             }
             const auto authorization = request.headers.find("authorization");
             const auto supplied =
-                authorization == request.headers.end() ? std::string_view{} : trim_http(authorization->second);
+                authorization == request.headers.end() ? std::string_view{} : std::string_view{authorization->second};
             const auto expected = "Bearer " + auth_token_;
-            if (!secure_token_equal(supplied, expected)) {
+            if (!http::Authentication::token_matches(supplied, expected)) {
                 write_response(client, 401, "Unauthorized", R"({"error":"Valid bearer authorization is required"})");
                 return;
             }

@@ -9,26 +9,30 @@ The adapter deliberately does not own PE analysis or project state. Those
 responsibilities remain in [`../project/`](../project/),
 [`../api/`](../api/), [`../../services/`](../../services/), and the core event
 and projection modules. The wire contract is defined by
-[`../../../binary-recode-vscode/contracts/src/index.ts`](../../../binary-recode-vscode/contracts/src/index.ts)
-and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-recode-vscode/BACKEND_INTEGRATION.md).
+[`../../../re-vscode/contracts/src/index.ts`](../../../re-vscode/contracts/src/index.ts)
+and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INTEGRATION.md).
 
 ## Files
 
 - [`protocol/`](protocol/README.md) owns stable JSON-RPC errors, shared
   parameter validation, and direct-method metadata including write-completion
   and generated-source invalidation classification.
-- [`service/`](service/README.md) owns extracted service values and will host
-  endpoint collaborators as their state boundaries are moved out of
-  `BackendService`.
+- [`http/`](http/README.md) contains the pure bounded HTTP request-head parser
+  and bearer-token comparison used by the socket listener; platform networking,
+  body reads, and discovery remain in `http_server.cppm`.
+- [`service/`](service/README.md) owns extracted service values plus the project
+  lifecycle and analyzer endpoint collaborators; additional endpoint groups
+  remain on the refactoring checklist.
 - [`service/analysis.cppm`](service/analysis.cppm) maps the analyzer RPC
   catalog, selected options, and result lifecycle around the native project
   callback.
 - [`service/source/`](service/source/README.md) contains type rendering,
-  artifact values, change-set values, and the generated-artifact cache owner;
-  filesystem generation/publication and source-map dispatch are still being
-  extracted from `BackendService`.
-- [`debugger/`](debugger/README.md) owns stateless debugger JSON DTO conversion;
-  session and worker lifecycle remain in their existing facades.
+  artifact values, change-set values, the generated-artifact cache, source-map
+  DTO assembly, and source-tree publication/reconciliation. Text/decompiler
+  artifact construction and address/symbol resolution remain in `BackendService`.
+- [`debugger/`](debugger/README.md) owns debugger JSON DTO conversion and the
+  replay-only trace endpoint group; live session and worker lifecycle remain in
+  their existing facades.
 
 - [`json.cppm`](json.cppm) preserves the public JSON value and serializer while
   parsing JSON text through a private nlohmann SAX adapter that rejects

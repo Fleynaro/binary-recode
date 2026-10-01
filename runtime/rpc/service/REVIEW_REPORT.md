@@ -53,3 +53,49 @@ No findings.
 ## Follow-up Decision
 
 - [x] No finding IDs require remediation. Continue extracting cohesive endpoint owners without widening their state access.
+
+## Phase 2 Project Endpoint Review Addendum (2026-10-01)
+
+### Review Scope
+
+- [x] Scope confirmed: [project.cppm](project.cppm), project dispatch/context adaptation in [../backend_service.cppm](../backend_service.cppm), service CMake registration, [README.md](README.md), and [../tests/project_endpoint_tests.cppm](../tests/project_endpoint_tests.cppm).
+- [x] Reviewer/date: Codex implementation self-review, 2026-10-01.
+- [x] Assumptions: the backend request mutex remains held during callbacks; project facade ownership and existing RPC status/error shapes remain unchanged.
+- [x] Source and test inspection completed, including closed/open status, workspace defaults, descriptor validation, lifecycle callback order, and cleanup failure mapping.
+- [x] Validation: project endpoint filter passed all 3 tests; final clean full build/test passed 56/56.
+- [x] Not inspected: native project loader internals were not changed; they remain owned by the runtime project layer.
+
+### Findings
+
+#### critical
+
+- [x] No findings; no remediation items.
+
+#### high
+
+- [x] No findings; no remediation items.
+
+#### medium
+
+- [x] No findings; no remediation items.
+
+#### low
+
+- [x] No findings; no remediation items.
+
+### Strengths and Reviewed Areas With No Findings
+
+- [x] ProjectRpcService owns status/workspace mapping and endpoint validation/orchestration through narrow callbacks.
+- [x] BackendService retains runtime/facade ownership, state mutation, descriptor persistence, and the serialized dispatch boundary.
+- [x] Cleanup failure is read only after close executes and is mapped to the established RPC error code.
+
+### Validation and Residual Risks
+
+- [x] `build.bat rpc --test --gtest_filter=RuntimeRpcProjectEndpoints.*`: all 3 project endpoint contract cases passed on retry.
+- [x] `build.bat all --clean --test`: passed 56/56.
+- [x] `git diff --check`: passed.
+- [ ] Function, listing, type, and search endpoint groups remain in BackendService and are not claimed as extracted here.
+
+### Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

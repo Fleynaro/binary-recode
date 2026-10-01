@@ -212,6 +212,32 @@ namespace replay = recode::core::replay;
     return "unknown";
 }
 
+/// Serializes the opaque TTD cursor pair without implying that gaps can be advanced arithmetically.
+[[nodiscard]] JsonValue serialize_position(replay::Position position) {
+    return object({{"sequence", std::to_string(position.sequence)}, {"steps", std::to_string(position.steps)}});
+}
+
+/// Serializes trace lifetime and aggregate process metadata for replay clients.
+[[nodiscard]] JsonValue serialize_trace_info(const replay::TraceInfo& info) {
+    return object({{"firstPosition", serialize_position(info.lifetime.first)},
+                   {"lastPosition", serialize_position(info.lifetime.last)},
+                   {"processId", static_cast<std::int64_t>(info.process_id)},
+                   {"pebAddress", address_string(core::Address{core::AddressSpaceId{"ram"}, info.peb_address})},
+                   {"threadCount", static_cast<std::int64_t>(info.thread_count)},
+                   {"moduleCount", static_cast<std::int64_t>(info.module_count)},
+                   {"exceptionCount", static_cast<std::int64_t>(info.exception_count)},
+                   {"keyframeCount", static_cast<std::int64_t>(info.keyframe_count)}});
+}
+
+/// Serializes replay progress, stop category, and opaque cursor positions.
+[[nodiscard]] JsonValue serialize_step_result(const replay::StepResult& step) {
+    return object({{"position", serialize_position(step.position)},
+                   {"previousPosition", serialize_position(step.previous_position)},
+                   {"reason", std::string{trace_stop_reason_name(step.reason)}},
+                   {"stepsExecuted", static_cast<std::int64_t>(step.steps_executed)},
+                   {"instructionsExecuted", static_cast<std::int64_t>(step.instructions_executed)}});
+}
+
 /// Serializes a portable process snapshot without converting its opaque identity to a number.
 [[nodiscard]] JsonValue serialize_process(const model::Process& process) {
     JsonValue::Object value{{"id", process.id.value},

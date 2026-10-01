@@ -2,16 +2,22 @@ find_package(nlohmann_json CONFIG REQUIRED)
 
 set(RECODE_RUNTIME_RPC_MODULES
     debugger/dto.cppm
+    debugger/trace_sessions.cppm
     protocol/error.cppm
     protocol/methods.cppm
     protocol/parameters.cppm
     service/analysis.cppm
     service/listing_row.cppm
+    service/project.cppm
     service/source/artifact_change_set.cppm
     service/source/generated_function_artifact.cppm
     service/source/generated_global_symbol.cppm
     service/source/generated_source_repository.cppm
+    service/source/mapping.cppm
+    service/source/tree.cppm
     service/source/type_rendering.cppm
+    http/request_parser.cppm
+    http/authentication.cppm
     json.cppm
     transport.cppm
     server.cppm

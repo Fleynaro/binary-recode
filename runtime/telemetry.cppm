@@ -26,21 +26,10 @@ module;
 export module recode.runtime.telemetry;
 
 import recode.core.identifiers;
+export import recode.runtime.telemetry.types;
 import std;
 
 export namespace recode::runtime::telemetry {
-
-/// Selects the span kind used to describe a distributed operation boundary.
-enum class SpanKind : std::uint8_t { internal, client, server };
-
-/// Selects the minimum structured log severity accepted by the runtime.
-enum class Severity : std::uint8_t { trace, debug, info, warning, error };
-
-/// Owns a typed log key/value until export and keeps service APIs independent of OpenTelemetry headers.
-struct Field {
-    std::string key;
-    std::variant<std::string, bool, std::int64_t, double> value;
-};
 
 /// Owns an immutable snapshot of active OpenTelemetry context and its logical operation identity.
 class ContextSnapshot final {

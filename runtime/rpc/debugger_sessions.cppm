@@ -15,6 +15,7 @@ export module recode.runtime.rpc.debugger_sessions;
 import recode.core;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.debugger.dto;
+import recode.runtime.rpc.debugger.trace_sessions;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.protocol.parameters;
 import recode.runtime.rpc.debugger_worker;
@@ -29,6 +30,7 @@ namespace debugger_contracts = recode::core::contracts;
 namespace core = recode::core;
 namespace model = recode::core::debugger;
 namespace debugger_dto = recode::runtime::rpc::debugger::dto;
+namespace debugger_services = recode::runtime::rpc::debugger;
 namespace replay = recode::core::replay;
 namespace telemetry = recode::runtime::telemetry;
 namespace live_service = recode::services::debugger::win_dbg_eng;
@@ -309,6 +311,41 @@ public:
                     return forward_worker_request(method, params, record, worker);
             }
         }
+        if (debugger_services::TraceSessionService::handles(method)) {
+            const auto record = find_session_from(params);
+            const debugger_services::TraceSessionContext context{
+                .trace = record->trace,
+                .enabled_breakpoints =
+                    [record] {
+                        const std::scoped_lock lock(record->mutex);
+                        std::vector<core::Address> addresses;
+                        addresses.reserve(record->breakpoints.size());
+                        for (const auto& [id, breakpoint] : record->breakpoints) {
+                            static_cast<void>(id);
+                            if (breakpoint.enabled)
+                                addresses.push_back(breakpoint.location);
+                        }
+                        return addresses;
+                    },
+                .consume_breakpoint_hit =
+                    [this, record](core::Address address) { return consume_trace_breakpoint_hit(*record, address); },
+                .parse_address = debugger_detail::parse_address,
+                .require_trace_info =
+                    [](core::Result<replay::TraceInfo> result) {
+                        return debugger_detail::require_result(std::move(result));
+                    },
+                .require_position =
+                    [](core::Result<replay::Position> result) {
+                        return debugger_detail::require_result(std::move(result));
+                    },
+                .require_success =
+                    [](core::Result<void> result) { debugger_detail::require_result(std::move(result)); },
+                .require_step_result =
+                    [](core::Result<replay::StepResult> result) {
+                        return debugger_detail::require_result(std::move(result));
+                    }};
+            return debugger_services::TraceSessionService::handle(method, params, context);
+        }
         if (method == "debug/capabilities")
             return capabilities();
         if (method == "debug/processes")
@@ -369,18 +406,6 @@ public:
             return enable_watchpoint(params);
         if (method == "debug/session/watchpoint/remove")
             return remove_watchpoint(params);
-        if (method == "debug/session/trace/info")
-            return trace_info(params);
-        if (method == "debug/session/trace/position")
-            return trace_position(params);
-        if (method == "debug/session/trace/seek")
-            return trace_seek(params);
-        if (method == "debug/session/trace/step")
-            return trace_step(params);
-        if (method == "debug/session/trace/continue")
-            return trace_continue(params);
-        if (method == "debug/session/trace/watchpoint")
-            return trace_watchpoint(params);
         throw RpcError{-32601, "Unknown debugger method: " + std::string{method}};
     }
 
@@ -646,7 +671,7 @@ private:
         span.attribute("recode.debugger.session", record->id);
         span.result("ok");
         return object({{"session", debugger_detail::serialize_session(record->id, "trace", record->trace->state())},
-                       {"trace", serialize_trace_info(info)}});
+                       {"trace", debugger_dto::serialize_trace_info(info)}});
     }
 
     /// Closes one session using the requested live detach/terminate or replay-close policy.
@@ -716,7 +741,7 @@ private:
             if (instruction)
                 result.emplace("instructionPointer", debugger_detail::address_string(*instruction));
             const auto position = debugger_detail::require_result(record->trace->position());
-            result.emplace("tracePosition", serialize_position(position));
+            result.emplace("tracePosition", debugger_dto::serialize_position(position));
         }
         return JsonValue{std::move(result)};
     }
@@ -1014,7 +1039,7 @@ private:
         }
         span.attribute("recode.debugger.trace.steps", static_cast<std::int64_t>(moved.steps_executed));
         span.result(std::string{debugger_detail::trace_stop_reason_name(moved.reason)});
-        return serialize_step_result(moved);
+        return debugger_dto::serialize_step_result(moved);
     }
 
     /// Steps over a bounded group of instructions while their runtime VAs remain mapped to one C source line.
@@ -1445,88 +1470,6 @@ private:
         return object({{"watchpointId", static_cast<std::int64_t>(id)}, {"removed", true}});
     }
 
-    /// Returns TTD process, lifetime, thread, module, and exception metadata for one trace session.
-    [[nodiscard]] JsonValue trace_info(const JsonValue& params) {
-        const auto record = find_session_from(params);
-        if (!record->trace)
-            throw RpcError{-32002, "Trace metadata is available only for recorded sessions"};
-        return serialize_trace_info(debugger_detail::require_result(record->trace->trace_info()));
-    }
-
-    /// Returns the current trace cursor's opaque sequence/step pair.
-    [[nodiscard]] JsonValue trace_position(const JsonValue& params) {
-        const auto record = find_session_from(params);
-        if (!record->trace)
-            throw RpcError{-32002, "Trace positions are available only for recorded sessions"};
-        return serialize_position(debugger_detail::require_result(record->trace->position()));
-    }
-
-    /// Seeks one replay session to an opaque position without inventing arithmetic over trace indexes.
-    [[nodiscard]] JsonValue trace_seek(const JsonValue& params) {
-        const auto record = find_session_from(params);
-        if (!record->trace)
-            throw RpcError{-32002, "Trace seeking is available only for recorded sessions"};
-        const auto sequence = debugger_detail::optional_unsigned_decimal(params, "sequence", 0U);
-        const auto steps = debugger_detail::optional_unsigned_decimal(params, "steps", 0U);
-        const replay::Position position{sequence, steps};
-        debugger_detail::require_result(record->trace->seek(position));
-        return serialize_position(debugger_detail::require_result(record->trace->position()));
-    }
-
-    /// Advances or reverses a recorded cursor by the requested bounded number of positions.
-    [[nodiscard]] JsonValue trace_step(const JsonValue& params) {
-        const auto record = find_session_from(params);
-        if (!record->trace)
-            throw RpcError{-32002, "Trace stepping is available only for recorded sessions"};
-        telemetry::Span span{"debugger.trace.step", telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                             "debugger"};
-        const auto direction = debugger_detail::optional_string(params, "direction", "forward", 16U);
-        const auto count = debugger_detail::optional_bounded_integer(params, "count", 1U, 1'000'000U);
-        if (count == 0U)
-            throw RpcError{-32602, "count must be greater than zero"};
-        if (direction != "forward" && direction != "backward")
-            throw RpcError{-32602, "direction must be 'forward' or 'backward'"};
-        const auto result = direction == "forward"
-                                ? debugger_detail::require_result(record->trace->step_forward(count))
-                                : debugger_detail::require_result(record->trace->step_backward(count));
-        span.attribute("recode.debugger.trace.steps", static_cast<std::int64_t>(result.steps_executed));
-        span.result(std::string{debugger_detail::trace_stop_reason_name(result.reason)});
-        return serialize_step_result(result);
-    }
-
-    /// Replays forward or backward until an enabled session breakpoint, exception, or trace boundary.
-    [[nodiscard]] JsonValue trace_continue(const JsonValue& params) {
-        const auto record = find_session_from(params);
-        if (!record->trace)
-            throw RpcError{-32002, "Trace continuation is available only for recorded sessions"};
-        telemetry::Span span{"debugger.trace.continue", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "debugger"};
-        const auto direction = debugger_detail::optional_string(params, "direction", "forward", 16U);
-        if (direction != "forward" && direction != "backward")
-            throw RpcError{-32602, "direction must be 'forward' or 'backward'"};
-        std::vector<core::Address> addresses;
-        {
-            const std::scoped_lock lock(record->mutex);
-            addresses.reserve(record->breakpoints.size());
-            for (const auto& [id, breakpoint] : record->breakpoints) {
-                static_cast<void>(id);
-                if (breakpoint.enabled)
-                    addresses.push_back(breakpoint.location);
-            }
-        }
-        const auto result =
-            debugger_detail::require_result(record->trace->continue_to_breakpoint(addresses, direction == "forward"));
-        if (result.reason == replay::StopReason::watchpoint) {
-            const auto instruction = record->trace->instruction_pointer();
-            if (instruction)
-                static_cast<void>(consume_trace_breakpoint_hit(*record, *instruction));
-        }
-        span.attribute("recode.debugger.trace.breakpoint_count", static_cast<std::int64_t>(addresses.size()));
-        span.attribute("recode.debugger.trace.steps", static_cast<std::int64_t>(result.steps_executed));
-        span.result(std::string{debugger_detail::trace_stop_reason_name(result.reason)});
-        return serialize_step_result(result);
-    }
-
     /// Increments and retires the logical trace breakpoint at an execution-watchpoint address.
     [[nodiscard]] bool consume_trace_breakpoint_hit(SessionRecord& record, core::Address address) {
         const std::scoped_lock lock(record.mutex);
@@ -1554,35 +1497,6 @@ private:
         }
         record.breakpoints.erase(breakpoint_id);
         return true;
-    }
-
-    /// Searches one trace in either direction for a bounded memory access query.
-    [[nodiscard]] JsonValue trace_watchpoint(const JsonValue& params) {
-        const auto record = find_session_from(params);
-        if (!record->trace)
-            throw RpcError{-32002, "Trace watchpoint search is available only for recorded sessions"};
-        const auto address = debugger_detail::parse_address(debugger_detail::required_string(params, "address", 32U));
-        const auto size = debugger_detail::optional_bounded_integer(params, "size", 1U, 1U << 20U);
-        if (size == 0U)
-            throw RpcError{-32602, "size must be greater than zero"};
-        const auto access_name = debugger_detail::optional_string(params, "access", "write", 16U);
-        const auto direction = debugger_detail::optional_string(params, "direction", "forward", 16U);
-        model::WatchpointAccess access{};
-        if (access_name == "execute")
-            access = model::WatchpointAccess::execute;
-        else if (access_name == "read")
-            access = model::WatchpointAccess::read;
-        else if (access_name == "write")
-            access = model::WatchpointAccess::write;
-        else if (access_name == "readWrite")
-            access = model::WatchpointAccess::read_write;
-        else
-            throw RpcError{-32602, "access must be execute, read, write, or readWrite"};
-        if (direction != "forward" && direction != "backward")
-            throw RpcError{-32602, "direction must be 'forward' or 'backward'"};
-        const auto result = debugger_detail::require_result(
-            record->trace->seek_watchpoint(address, static_cast<std::size_t>(size), access, direction == "forward"));
-        return serialize_step_result(result);
     }
 
     /// Starts one isolated worker and exposes its core live session through a stable parent-owned session ID.
@@ -1862,33 +1776,6 @@ private:
             result.emplace(name, item.string());
         }
         return result;
-    }
-
-    /// Serializes the opaque TTD position without encouraging arithmetic over gaps.
-    [[nodiscard]] static JsonValue serialize_position(replay::Position position) {
-        return object({{"sequence", std::to_string(position.sequence)}, {"steps", std::to_string(position.steps)}});
-    }
-
-    /// Serializes trace lifetime and aggregate process metadata for replay clients.
-    [[nodiscard]] static JsonValue serialize_trace_info(const replay::TraceInfo& info) {
-        return object({{"firstPosition", serialize_position(info.lifetime.first)},
-                       {"lastPosition", serialize_position(info.lifetime.last)},
-                       {"processId", static_cast<std::int64_t>(info.process_id)},
-                       {"pebAddress",
-                        debugger_detail::address_string(core::Address{core::AddressSpaceId{"ram"}, info.peb_address})},
-                       {"threadCount", static_cast<std::int64_t>(info.thread_count)},
-                       {"moduleCount", static_cast<std::int64_t>(info.module_count)},
-                       {"exceptionCount", static_cast<std::int64_t>(info.exception_count)},
-                       {"keyframeCount", static_cast<std::int64_t>(info.keyframe_count)}});
-    }
-
-    /// Serializes replay progress and the opaque cursor positions returned by TTD.
-    [[nodiscard]] static JsonValue serialize_step_result(const replay::StepResult& step) {
-        return object({{"position", serialize_position(step.position)},
-                       {"previousPosition", serialize_position(step.previous_position)},
-                       {"reason", std::string{debugger_detail::trace_stop_reason_name(step.reason)}},
-                       {"stepsExecuted", static_cast<std::int64_t>(step.steps_executed)},
-                       {"instructionsExecuted", static_cast<std::int64_t>(step.instructions_executed)}});
     }
 
     mutable std::mutex mutex_;

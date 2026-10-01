@@ -5,7 +5,7 @@ add_library(recode_runtime_telemetry STATIC)
 target_sources(recode_runtime_telemetry PUBLIC
     FILE_SET cxx_modules TYPE CXX_MODULES
     BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
-    FILES telemetry.cppm
+    FILES telemetry.cppm telemetry/types.cppm
 )
 add_library(ReCode::RuntimeTelemetry ALIAS recode_runtime_telemetry)
 target_link_libraries(recode_runtime_telemetry PUBLIC
@@ -29,7 +29,9 @@ set(RECODE_RUNTIME_MODULES
     event_store/append_only_log.cppm
     event_store/replay.cppm
     storage/sqlite_connection.cppm
+    storage/sqlite/statement.cppm
     storage/sqlite_projection_store.cppm
+    projections/software_model/query.cppm
     projections/software_model_projection.cppm
     projections/analysis_projection.cppm
     projections/diagnostics_projection.cppm

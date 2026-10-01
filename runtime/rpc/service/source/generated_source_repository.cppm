@@ -187,6 +187,80 @@ public:
         std::filesystem::permissions(path, writable, std::filesystem::perm_options::remove, error);
     }
 
+    /// Removes one generated file after restoring owner-write permission, if the path still exists.
+    /// @param path Generated file to remove; a missing path is treated as an already-completed removal.
+    /// @return True when a file was removed, or false when it was already absent.
+    /// @throws RpcError when inspecting, changing permissions, or removing the path fails.
+    [[nodiscard]] static bool remove_generated_file(const std::filesystem::path& path) {
+        std::error_code error;
+        if (!std::filesystem::exists(path, error)) {
+            if (error)
+                throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+            return false;
+        }
+        make_generated_writable(path, error);
+        if (error)
+            throw RpcError{-32001, "Unable to make generated source writable: " + path.string()};
+        const auto removed = std::filesystem::remove(path, error);
+        if (error)
+            throw RpcError{-32001,
+                           "Unable to remove generated source: " + path.string() + " (" + error.message() + ")"};
+        return removed;
+    }
+
+    /// Deletes inactive generated files below one directory and returns their project-relative paths.
+    /// @param generated_root Root used to produce stable project-relative paths.
+    /// @param scan_root Directory whose generated files are reconciled.
+    /// @param extensions File extensions eligible for cleanup, such as `.h`, `.cpp`, or both.
+    /// @param active_paths Project-relative files retained by the current generated snapshot.
+    /// @param recursive Whether nested directories are eligible for stale-file removal.
+    /// @return Removed file paths in filesystem traversal order.
+    /// @throws RpcError when directory traversal, permission restoration, or removal fails.
+    [[nodiscard]] static std::vector<std::string> remove_stale_files(const std::filesystem::path& generated_root,
+                                                                     const std::filesystem::path& scan_root,
+                                                                     std::span<const std::string_view> extensions,
+                                                                     const std::set<std::string>& active_paths,
+                                                                     bool recursive) {
+        std::error_code error;
+        if (!std::filesystem::exists(scan_root, error)) {
+            if (error)
+                throw RpcError{-32001, "Unable to inspect generated source directory: " + scan_root.string()};
+            return {};
+        }
+        std::filesystem::recursive_directory_iterator iterator(scan_root, error);
+        if (error)
+            throw RpcError{-32001, "Unable to scan generated source directory: " + error.message()};
+        const std::filesystem::recursive_directory_iterator end;
+        std::vector<std::string> removed_paths;
+        while (iterator != end) {
+            const auto path = iterator->path();
+            if (!recursive) {
+                // Match directory_iterator semantics for global headers without walking unrelated child directories.
+                const auto is_directory = iterator->is_directory(error);
+                if (error)
+                    throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+                if (is_directory)
+                    iterator.disable_recursion_pending();
+            }
+            if (recursive || path.parent_path() == scan_root) {
+                const auto is_regular_file = iterator->is_regular_file(error);
+                if (error)
+                    throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+                if (is_regular_file && std::ranges::find(extensions, path.extension().string()) != extensions.end()) {
+                    const auto relative = std::filesystem::relative(path, generated_root, error).generic_string();
+                    if (error)
+                        throw RpcError{-32001, "Unable to resolve generated source path: " + path.string()};
+                    if (!active_paths.contains(relative) && remove_generated_file(path))
+                        removed_paths.push_back(relative);
+                }
+            }
+            iterator.increment(error);
+            if (error)
+                throw RpcError{-32001, "Unable to scan generated source directory: " + error.message()};
+        }
+        return removed_paths;
+    }
+
     /// Removes one project's generated source tree after making its files writable.
     /// @param project_root Absolute root directory recorded for the project.
     /// @return No value when cleanup succeeds, or a filesystem diagnostic when it fails.

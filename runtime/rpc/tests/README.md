@@ -15,3 +15,13 @@ Recorded-trace integration coverage is enabled by `TTD_TEST_TRACE`; it exercises
 The tests are built by the `rpc` mode of [`../../../build.bat`](../../../build.bat).
 The checked-in analyzer PE is a link dependency of the RPC test executable, so
 rebuilding the PE reruns the post-build copy and keeps the runtime fixture fresh.
+
+[`debugger_pcode_tests.cppm`](debugger_pcode_tests.cppm) owns standalone debugger
+wire-contract and High P-Code simplifier graph tests. It keeps those unit cases
+separate from the real-project setup and generated-source integration fixture;
+the existing GoogleTest executable and test names are preserved.
+
+[`project_endpoint_tests.cppm`](project_endpoint_tests.cppm) checks project status
+and workspace response mapping plus lifecycle callback validation independently
+of PE loading. End-to-end open/close behavior remains covered by the integration
+fixture.

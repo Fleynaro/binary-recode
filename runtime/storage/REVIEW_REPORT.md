@@ -86,3 +86,49 @@
 - [ ] Coordinate `HIGH-001` with runtime project event producers.
 - [ ] Add recovery parity coverage for `MEDIUM-002`.
 - [ ] Repeat SQLite reopen/replay validation after fixes.
+
+## Phase 2 SQLite Statement Review Addendum (2026-10-01)
+
+### Review Scope
+
+- [x] Scope confirmed: [sqlite_connection.cppm](sqlite_connection.cppm), child [sqlite/statement.cppm](sqlite/statement.cppm), [tests/runtime_tests.cppm](../tests/runtime_tests.cppm), CMake registration, and storage documentation.
+- [x] Reviewer/date: Codex implementation self-review, 2026-10-01.
+- [x] Assumptions: the connection outlives its statements; statement destruction is a fallback, while explicit finish is used when deferred SQLite errors matter.
+- [x] Source/tests inspected for ownership, bind/step/finalize return paths, empty text, constraint failure, and no-row scalar query behavior.
+- [x] Validation: clean full build/test passed 56/56; runtime statement test passed.
+- [x] Areas not inspected: schema migration and store transaction orchestration were unchanged; pre-existing storage findings above remain unresolved.
+
+### Findings for This Diff
+
+#### critical
+
+- [x] No findings; no remediation items.
+
+#### high
+
+- [x] No findings; no remediation items.
+
+#### medium
+
+- [x] No new findings in this diff; existing report findings remain tracked above.
+
+#### low
+
+- [x] No findings; no remediation items.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] Connection call sites explicitly check binding, stepping, and finalization results, including combined diagnostics when both execution and finalize fail.
+- [x] Statement ownership is move-only and the SQLite native handle remains private to the module.
+- [x] Empty-string persistence and error-path behavior have runtime coverage.
+
+### Validation and Residual Risks
+
+- [x] `build.bat runtime --test`: passed after the no-row diagnostic correction.
+- [x] `build.bat all --clean --test`: passed 56/56.
+- [x] `git diff --check`: passed.
+- [ ] Pre-existing SQLite event-family/replay parity issues, including tracked findings in this report, are not resolved by the RAII wrapper.
+
+### Final Follow-up Decision
+
+- [x] No new critical, high, or medium finding IDs are proposed for this diff; previously recorded issues remain open.

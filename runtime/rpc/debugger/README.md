@@ -8,7 +8,12 @@ forwarding, replay cursors, and debugger lifecycle remain owned by
 ## Navigation
 
 - [`dto.cppm`](dto.cppm) maps portable debugger model values and event variants
-  into the established JSON-RPC object shapes and stable string spellings.
+  into the established JSON-RPC object shapes and stable string spellings,
+  including opaque TTD cursor, trace-info, and step-result DTOs.
+- [`trace_sessions.cppm`](trace_sessions.cppm) owns replay-only trace RPC
+  validation, cursor movement, breakpoint continuation, watchpoint search, and
+  operation spans. The registry supplies the selected replay handle and narrow
+  callbacks for synchronized breakpoint state and existing error mappings.
 - Parent package: [`runtime/rpc`](../README.md).
 - RPC CMake module set: [`runtime/rpc/CMakeLists.txt`](../CMakeLists.txt).
 - Session lifecycle and operation handlers:

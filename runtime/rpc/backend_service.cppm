@@ -9,11 +9,14 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.listing_row;
 import recode.runtime.rpc.service.analysis;
+import recode.runtime.rpc.service.project;
 import recode.runtime.rpc.service.source.type_rendering;
 import recode.runtime.rpc.service.source.artifact_change_set;
 import recode.runtime.rpc.service.source.generated_global_symbol;
 import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_source_repository;
+import recode.runtime.rpc.service.source.mapping;
+import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.high_pcode_simplifier;
 import analyzer;
@@ -26,8 +29,13 @@ namespace legacy = recode::analyzer;
 namespace api = recode::runtime::api;
 namespace project = recode::runtime::project;
 namespace telemetry = recode::runtime::telemetry;
+namespace source = recode::runtime::rpc::service::source;
 using recode::runtime::rpc::service::AnalysisRpcService;
 using recode::runtime::rpc::service::ListingRow;
+using recode::runtime::rpc::service::ProjectRpcContext;
+using recode::runtime::rpc::service::ProjectRpcService;
+using recode::runtime::rpc::service::ProjectStatusSnapshot;
+using recode::runtime::rpc::service::WorkspaceSnapshot;
 using recode::runtime::rpc::service::source::ArtifactChangeSet;
 using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
 using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
@@ -91,15 +99,15 @@ public:
             return result;
         }
         if (method == "workspace/load")
-            return workspace_load();
+            return ProjectRpcService::workspace_load(project_rpc_context().current_workspace());
         if (method == "workspace/initialize")
-            return workspace_initialize(params);
+            return ProjectRpcService::workspace_initialize(params, project_rpc_context());
         if (method == "project/status")
-            return project_status();
+            return ProjectRpcService::status(project_rpc_context().current_project());
         if (method == "project/create")
-            return project_create(params);
+            return ProjectRpcService::create(params, project_rpc_context());
         if (method == "project/close")
-            return project_close();
+            return ProjectRpcService::close(project_rpc_context());
         if (method == "analysis/catalog")
             return AnalysisRpcService::catalog();
         if (method == "analysis/start")
@@ -1281,73 +1289,49 @@ private:
                            "Unable to seed analyzer integration type file: " + integration_file.error().message};
     }
 
-    /// Returns the project status DTO required by the extension lifecycle.
-    [[nodiscard]] JsonValue project_status() const {
-        if (!project_state_.facade)
-            return object({{"state", "closed"}, {"analysisStatus", "not-analyzed"}});
-        return object({
-            {"state", "open"},
-            {"analysisStatus", project_state_.analyzed ? "ready" : "not-analyzed"},
-            {"project", object({
-                            {"id", project_state_.descriptor.id},
-                            {"name", project_state_.descriptor.name},
-                            {"rootPath", project_state_.descriptor.rootPath},
-                            {"binaryPath", project_state_.descriptor.binaryPath},
-                            {"architecture", project_state_.descriptor.architecture},
-                            {"compiler", project_state_.descriptor.compiler},
-                            {"analysisComplete", project_state_.analyzed},
-                        })},
-        });
-    }
-
-    /// Returns the image/functions snapshot before or after project creation.
-    [[nodiscard]] JsonValue workspace_load() const {
-        JsonValue::Array functions;
-        for (const auto& function : query_state_.functions)
-            functions.push_back(function_summary(function));
-        auto result = object({
-            {"image",
-             object({
-                 {"imageId", query_state_.image_id},
-                 {"name", project_state_.descriptor.name.empty() ? "workspace" : project_state_.descriptor.name},
-                 {"architecture",
-                  project_state_.descriptor.architecture.empty() ? "unknown" : project_state_.descriptor.architecture},
-                 {"imageBase", first_address()},
-                 {"preferredImageBase", address_string(query_state_.preferred_image_base)},
-                 {"imageEnd", last_address()},
-             })},
-            {"functions", std::move(functions)},
-            {"backendVersion", "recode-cpp23/1.0"},
-            {"backendBuildTimestamp", RECODE_BACKEND_BUILD_TIMESTAMP},
-            {"project", project_status()},
-        });
-        return result;
-    }
-
-    /// Returns the generated tree after initializing a project workspace.
-    [[nodiscard]] JsonValue workspace_initialize(const JsonValue& params) {
-        if (const auto* descriptor = params.find("project"); descriptor != nullptr)
-            if (!descriptor->is_object())
-                throw RpcError{-32602, "project must be an object"};
-        if (!project_state_.facade && params.find("project") != nullptr)
-            open_descriptor(*params.find("project"));
-        return source_tree();
-    }
-
-    /// Creates a real project and loads the requested PE image.
-    [[nodiscard]] JsonValue project_create(const JsonValue& params) {
-        open_descriptor(required_object(params, "project"));
-        return project_status();
-    }
-
-    /// Closes the current project and returns the closed status.
-    [[nodiscard]] JsonValue project_close() {
-        close_project();
-        if (!project_state_.cleanup_error.empty()) {
-            const auto failure = std::exchange(project_state_.cleanup_error, {});
-            throw RpcError{-32001, failure};
-        }
-        return project_status();
+    /// Builds the narrow lifecycle adapter used by project and workspace endpoints.
+    /// The caller holds the backend request mutex for every callback invocation.
+    [[nodiscard]] ProjectRpcContext project_rpc_context() {
+        return ProjectRpcContext{
+            .project_open = static_cast<bool>(project_state_.facade),
+            .current_project =
+                [this] {
+                    const auto& descriptor = project_state_.descriptor;
+                    return ProjectStatusSnapshot{static_cast<bool>(project_state_.facade),
+                                                 project_state_.analyzed,
+                                                 descriptor.id,
+                                                 descriptor.name,
+                                                 descriptor.rootPath,
+                                                 descriptor.binaryPath,
+                                                 descriptor.architecture,
+                                                 descriptor.compiler};
+                },
+            .current_workspace =
+                [this] {
+                    JsonValue::Array functions;
+                    for (const auto& function : query_state_.functions)
+                        functions.push_back(function_summary(function));
+                    return WorkspaceSnapshot{
+                        .project =
+                            ProjectStatusSnapshot{
+                                static_cast<bool>(project_state_.facade), project_state_.analyzed,
+                                project_state_.descriptor.id, project_state_.descriptor.name,
+                                project_state_.descriptor.rootPath, project_state_.descriptor.binaryPath,
+                                project_state_.descriptor.architecture, project_state_.descriptor.compiler},
+                        .image_id = query_state_.image_id,
+                        .image_name = project_state_.descriptor.name,
+                        .architecture = project_state_.descriptor.architecture,
+                        .image_base = first_address(),
+                        .preferred_image_base = address_string(query_state_.preferred_image_base),
+                        .image_end = last_address(),
+                        .functions = std::move(functions),
+                    };
+                },
+            .open_project = [this](const JsonValue& descriptor) { open_descriptor(descriptor); },
+            .close_project = [this] { close_project(); },
+            .take_cleanup_error = [this] { return std::exchange(project_state_.cleanup_error, {}); },
+            .source_tree = [this] { return source_tree(); },
+        };
     }
 
     /// Runs the established full profile for a project reopened as analyzed.
@@ -2282,7 +2266,7 @@ private:
         return listing_state_.settings;
     }
 
-    /// Materializes generated files for current functions and returns metadata.
+    /// Adapts canonical query values and backend renderers to the generated source-tree publisher.
     [[nodiscard]] JsonValue source_tree() {
         if (!project_state_.facade)
             return object({{"rootRelativePath", "recode"},
@@ -2290,18 +2274,13 @@ private:
                            {"sourceVersion", std::int64_t{0}},
                            {"removedFiles", JsonValue::Array{}},
                            {"files", JsonValue::Array{}}});
-        const auto root = std::filesystem::path(project_state_.descriptor.rootPath) / "recode";
-        std::error_code error;
-        std::filesystem::create_directories(root, error);
-        if (error)
-            throw RpcError{-32001, "Unable to create generated source root: " + error.message()};
-        JsonValue::Array files;
+
         const auto query = project_state_.facade->query();
         const auto types = query->data_types();
-        const auto type_files = query->data_type_files();
-        std::set<std::string> active_type_paths;
-        JsonValue::Array removed_files;
-        for (const auto& binding : type_files) {
+        const auto bindings = query->data_type_files();
+        std::vector<source::SourceTreeTypeFile> type_files;
+        type_files.reserve(bindings.size());
+        for (const auto& binding : bindings) {
             std::vector<core::DataTypeDescriptor> bound_types;
             for (const auto& type_id : binding.type_ids) {
                 const auto iterator = std::ranges::find(types, type_id, [](const auto& type) { return type.id; });
@@ -2309,68 +2288,9 @@ private:
                     iterator->kind != core::DataTypeKind::array)
                     bound_types.push_back(*iterator);
             }
-            if (bound_types.empty()) {
-                const auto source_path = root / binding.relative_path;
-                if (std::filesystem::exists(source_path)) {
-                    GeneratedSourceRepository::make_generated_writable(source_path, error);
-                    if (!error && std::filesystem::remove(source_path, error) && !error)
-                        removed_files.emplace_back(binding.relative_path);
-                }
-                if (error)
-                    throw RpcError{-32001, "Unable to remove hidden generated type file: " + error.message()};
-                continue;
-            }
-            active_type_paths.insert(binding.relative_path);
-            const auto source_path = root / binding.relative_path;
-            GeneratedSourceRepository::write_generated(source_path,
-                                                       generated_type_file(bound_types, binding.relative_path), error);
-            JsonValue::Array type_ids;
-            for (const auto& type : bound_types)
-                type_ids.emplace_back(type.id);
-            files.push_back(object({{"relativePath", binding.relative_path},
-                                    {"absolutePath", source_path.generic_string()},
-                                    {"kind", "type-header"},
-                                    {"entityId", binding.id},
-                                    {"entityName", std::filesystem::path(binding.relative_path).stem().string()},
-                                    {"fileId", binding.id},
-                                    {"typeIds", std::move(type_ids)},
-                                    {"language", "cpp"}}));
+            type_files.push_back(source::SourceTreeTypeFile{binding, std::move(bound_types)});
         }
-        const auto types_root = root / "types";
-        if (std::filesystem::exists(types_root)) {
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(types_root, error)) {
-                if (error)
-                    break;
-                if (!entry.is_regular_file(error) || entry.path().extension() != ".h")
-                    continue;
-                const auto relative = std::filesystem::relative(entry.path(), root, error).generic_string();
-                if (error || active_type_paths.contains(relative))
-                    continue;
-                GeneratedSourceRepository::make_generated_writable(entry.path(), error);
-                if (!error && std::filesystem::remove(entry.path(), error) && !error)
-                    removed_files.emplace_back(relative);
-            }
-        }
-        std::error_code globals_error;
-        const auto globals_root = root / "globals";
-        std::filesystem::create_directories(globals_root, globals_error);
-        if (globals_error)
-            throw RpcError{-32001, "Unable to create generated global source directory: " + globals_error.message()};
-        for (const auto& entry : std::filesystem::directory_iterator(globals_root, globals_error)) {
-            if (globals_error)
-                break;
-            if (!entry.is_regular_file(globals_error) || entry.path().extension() != ".h" ||
-                entry.path() == globals_root / "default.h")
-                continue;
-            const auto relative = std::filesystem::relative(entry.path(), root, globals_error).generic_string();
-            if (globals_error)
-                break;
-            GeneratedSourceRepository::make_generated_writable(entry.path(), globals_error);
-            if (!globals_error && std::filesystem::remove(entry.path(), globals_error) && !globals_error)
-                removed_files.emplace_back(relative);
-        }
-        if (globals_error)
-            throw RpcError{-32001, "Unable to remove stale generated global source: " + globals_error.message()};
+
         std::vector<const core::FunctionSnapshot*> pending_functions;
         std::vector<core::FunctionKey> pending_keys;
         pending_functions.reserve(query_state_.functions.size());
@@ -2381,91 +2301,50 @@ private:
             pending_functions.push_back(&function);
             pending_keys.push_back(function.key);
         }
-        if (!pending_keys.empty()) {
-            const auto completed = project_state_.facade->decompile_batch(
-                pending_keys, [&](std::size_t offset, std::span<const core::Decompilation> results) {
-                    if (offset > pending_functions.size() || results.size() > pending_functions.size() - offset)
-                        return core::Result<void>{
-                            std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                              "Decompiler returned a malformed batch range"))};
-                    for (std::size_t index = 0; index < results.size(); ++index)
-                        static_cast<void>(
-                            generated_function_artifact(*pending_functions[offset + index], &results[index]));
-                    return core::Result<void>{};
-                });
-            if (!completed)
-                throw RpcError{-32001, "Batch decompilation failed: " + completed.error().message};
-        }
-        std::vector<std::pair<const core::FunctionSnapshot*, const GeneratedFunctionArtifact*>> artifacts;
-        artifacts.reserve(query_state_.functions.size());
-        for (const auto& function : query_state_.functions)
-            artifacts.emplace_back(&function, &generated_function_artifact(function));
-        auto global_symbols = collect_generated_global_symbols();
-        source_state_.repository.set_generated_global_symbols(global_symbols);
-        const auto globals_relative_path = GeneratedSourceRepository::global_header_relative_path();
-        const auto globals_source_path = root / globals_relative_path;
-        GeneratedSourceRepository::write_generated(globals_source_path, generated_global_file(global_symbols), error);
-        files.push_back(object({{"relativePath", globals_relative_path.generic_string()},
-                                {"absolutePath", globals_source_path.generic_string()},
-                                {"kind", "global-header"},
-                                {"entityId", "global-file.default"},
-                                {"entityName", "default"},
-                                {"language", "cpp"}}));
-        std::set<std::string> active_function_paths;
-        for (const auto& function : query_state_.functions) {
-            active_function_paths.insert(
-                GeneratedSourceRepository::function_source_relative_path(function, ".cpp").generic_string());
-            active_function_paths.insert(
-                GeneratedSourceRepository::function_source_relative_path(function, ".h").generic_string());
-        }
-        const auto functions_root = root / "functions";
-        if (std::filesystem::exists(functions_root)) {
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(functions_root, error)) {
-                if (error)
-                    break;
-                if (!entry.is_regular_file(error) ||
-                    (entry.path().extension() != ".cpp" && entry.path().extension() != ".h"))
-                    continue;
-                const auto relative = std::filesystem::relative(entry.path(), root, error).generic_string();
-                if (error || active_function_paths.contains(relative))
-                    continue;
-                GeneratedSourceRepository::make_generated_writable(entry.path(), error);
-                if (!error && std::filesystem::remove(entry.path(), error) && !error)
-                    removed_files.emplace_back(relative);
-            }
-        }
-        for (const auto& [function_pointer, artifact_pointer] : artifacts) {
-            const auto& function = *function_pointer;
-            const auto& artifact = *artifact_pointer;
-            const auto relative_source = GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
-            const auto relative_header = GeneratedSourceRepository::function_source_relative_path(function, ".h");
-            const auto directory = root / relative_source.parent_path();
-            std::filesystem::create_directories(directory, error);
-            const auto source_path = root / relative_source;
-            const auto header_path = root / relative_header;
-            GeneratedSourceRepository::write_generated(source_path, artifact.source, error);
-            GeneratedSourceRepository::write_generated(
-                header_path, generated_function_header(function, artifact.source, artifact.signature), error);
-            files.push_back(object({{"relativePath", relative_source.generic_string()},
-                                    {"absolutePath", source_path.generic_string()},
-                                    {"kind", "function-source"},
-                                    {"entityId", function.key.entity.value()},
-                                    {"entityName", function.name},
-                                    {"language", "cpp"}}));
-            files.push_back(object({{"relativePath", relative_header.generic_string()},
-                                    {"absolutePath", header_path.generic_string()},
-                                    {"kind", "function-header"},
-                                    {"entityId", function.key.entity.value()},
-                                    {"entityName", function.name},
-                                    {"language", "cpp"}}));
-        }
-        return object({{"rootRelativePath", "recode"},
-                       {"rootPath", root.generic_string()},
-                       {"sourceVersion", static_cast<std::int64_t>(source_version())},
-                       {"removedFiles", std::move(removed_files)},
-                       {"files", std::move(files)}});
-    }
 
+        const source::SourceTreeContext context{
+            .project_root = std::filesystem::path(project_state_.descriptor.rootPath),
+            .source_version = source_version(),
+            .type_files = std::span<const source::SourceTreeTypeFile>{type_files},
+            .functions = std::span<const core::FunctionSnapshot>{query_state_.functions},
+            .render_type_file =
+                [this](const auto& bound_types, std::string_view relative_path) {
+                    return generated_type_file(bound_types, relative_path);
+                },
+            .prepare_function_artifacts =
+                [this, &pending_functions, &pending_keys] {
+                    if (pending_keys.empty())
+                        return;
+                    const auto completed = project_state_.facade->decompile_batch(
+                        pending_keys,
+                        [this, &pending_functions](std::size_t offset, std::span<const core::Decompilation> results) {
+                            if (offset > pending_functions.size() || results.size() > pending_functions.size() - offset)
+                                return core::Result<void>{
+                                    std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                                      "Decompiler returned a malformed batch range"))};
+                            for (std::size_t index = 0; index < results.size(); ++index)
+                                static_cast<void>(
+                                    generated_function_artifact(*pending_functions[offset + index], &results[index]));
+                            return core::Result<void>{};
+                        });
+                    if (!completed)
+                        throw RpcError{-32001, "Batch decompilation failed: " + completed.error().message};
+                },
+            .function_artifact = [this](const auto& function) -> const GeneratedFunctionArtifact& {
+                return generated_function_artifact(function);
+            },
+            .render_function_header =
+                [this](const auto& function, const auto& artifact) {
+                    return generated_function_header(function, artifact.source, artifact.signature);
+                },
+            .prepare_global_source =
+                [this] {
+                    auto symbols = collect_generated_global_symbols();
+                    source_state_.repository.set_generated_global_symbols(symbols);
+                    return generated_global_file(symbols);
+                }};
+        return source::GeneratedSourceTreeService::publish(context);
+    }
     /// Resolves function signature and decompiled declaration names to root-relative generated header dependencies.
     [[nodiscard]] std::vector<std::string> function_type_header_includes(const core::FunctionSnapshot& function,
                                                                          std::string_view source) const {
@@ -3997,222 +3876,42 @@ private:
         return JsonValue{std::move(response)};
     }
 
-    /// Returns a source map for one generated source, using the direct function map for known function paths.
+    /// Builds one source-map response through the source-mapping service while borrowing canonical project snapshots.
     [[nodiscard]] JsonValue source_map(const JsonValue& params) const {
         const auto path = required_string(params, "documentPath");
         const auto* include_high_pcode_source_nodes = params.find("includeHighPcodeSourceNodes");
         if (include_high_pcode_source_nodes != nullptr && !include_high_pcode_source_nodes->is_boolean())
             throw RpcError{-32602, "includeHighPcodeSourceNodes must be boolean"};
-        JsonValue::Array entries;
-        JsonValue::Array mappings;
-        if (GeneratedSourceRepository::is_global_header_path(path, project_state_.descriptor.rootPath)) {
-            if (source_state_.repository.generated_global_symbols().empty())
-                source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols());
-            entries = generated_global_source_entries(source_state_.repository.generated_global_symbols());
-            return object({{"documentPath", path},
-                           {"sourceVersion", static_cast<std::int64_t>(source_version())},
-                           {"entries", std::move(entries)},
-                           {"instructionMappings", std::move(mappings)}});
-        }
-        if (project_state_.facade) {
-            for (const auto& file : project_state_.facade->query()->data_type_files()) {
-                if (path.find(file.relative_path) == std::string::npos)
-                    continue;
-                std::vector<core::DataTypeDescriptor> bound_types;
-                for (const auto& type_id : file.type_ids)
-                    if (const auto type = project_state_.facade->query()->data_type(type_id))
-                        bound_types.push_back(*type);
-                const auto source = generated_type_file(bound_types, file.relative_path);
-                std::vector<std::string> lines;
-                std::size_t source_cursor = 0;
-                while (source_cursor <= source.size()) {
-                    const auto line_end = source.find('\n', source_cursor);
-                    lines.push_back(source.substr(
-                        source_cursor, line_end == std::string::npos ? std::string::npos : line_end - source_cursor));
-                    if (line_end == std::string::npos)
-                        break;
-                    source_cursor = line_end + 1U;
-                }
-                const auto token_range = [&](std::string_view token, std::size_t first_line,
-                                             std::size_t last_line) -> std::optional<JsonValue> {
-                    for (std::size_t line_index = first_line; line_index < last_line && line_index < lines.size();
-                         ++line_index) {
-                        const auto character = find_identifier(lines[line_index], token);
-                        if (!character)
-                            continue;
-                        return source_range(static_cast<std::uint32_t>(line_index),
-                                            static_cast<std::uint32_t>(*character),
-                                            static_cast<std::uint32_t>(line_index),
-                                            static_cast<std::uint32_t>(*character + token.size()));
-                    }
-                    return std::nullopt;
-                };
-                // Maps named type tokens independently from the field/signature owner so references keep type identity.
-                const auto append_type_reference = [&](std::string_view referenced_type_id, std::size_t line_index,
-                                                       std::size_t search_start, std::size_t search_end,
-                                                       std::string_view child_id) -> std::optional<std::size_t> {
-                    auto referenced_type = project_state_.facade->query()->data_type(referenced_type_id);
-                    std::set<std::string> visited_type_ids;
-                    while (referenced_type &&
-                           (referenced_type->kind == core::DataTypeKind::pointer ||
-                            referenced_type->kind == core::DataTypeKind::array) &&
-                           visited_type_ids.insert(referenced_type->id).second)
-                        referenced_type = project_state_.facade->query()->data_type(referenced_type->element_type);
-                    if (!referenced_type || line_index >= lines.size())
-                        return std::nullopt;
-                    const auto type_position = find_identifier(lines[line_index], referenced_type->name, search_start);
-                    if (!type_position || *type_position + referenced_type->name.size() > search_end)
-                        return std::nullopt;
-                    const auto type_end = *type_position + referenced_type->name.size();
-                    entries.push_back(object({{"range", source_range(static_cast<std::uint32_t>(line_index),
-                                                                     static_cast<std::uint32_t>(*type_position),
-                                                                     static_cast<std::uint32_t>(line_index),
-                                                                     static_cast<std::uint32_t>(type_end))},
-                                              {"entityType", "type"},
-                                              {"entityId", referenced_type->id},
-                                              {"name", referenced_type->name},
-                                              {"typeId", std::string{referenced_type_id}},
-                                              {"editTarget", "type"}}));
-                    if (!child_id.empty())
-                        entries.back().object().emplace("fieldId", std::string{child_id});
-                    return type_end;
-                };
-                for (const auto& type_id : file.type_ids) {
-                    const auto type = project_state_.facade->query()->data_type(type_id);
-                    if (!type || type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array)
-                        continue;
-                    const auto marker = "// <recode-type id=\"" + type->id + "\">";
-                    const auto marker_iterator = std::ranges::find_if(
-                        lines, [&](const auto& candidate) { return candidate.find(marker) != std::string::npos; });
-                    if (marker_iterator == lines.end())
-                        continue;
-                    const auto marker_line = static_cast<std::size_t>(std::distance(lines.begin(), marker_iterator));
-                    const auto next_marker =
-                        std::ranges::find_if(lines.begin() + marker_line + 1U, lines.end(), [](const auto& candidate) {
-                            return candidate.find("// <recode-type id=\"") != std::string::npos;
-                        });
-                    const auto section_end = next_marker == lines.end()
-                                                 ? lines.size()
-                                                 : static_cast<std::size_t>(std::distance(lines.begin(), next_marker));
-                    const auto type_name_range = token_range(type->name, marker_line + 1U, section_end);
-                    if (type_name_range)
-                        entries.push_back(object({{"range", *type_name_range},
-                                                  {"entityType", "type"},
-                                                  {"entityId", type->id},
-                                                  {"name", type->name}}));
-                    const auto declaration_line = marker_line + 1U;
-                    const auto declaration_name = find_identifier(lines[declaration_line], type->name);
-                    if (type->kind == core::DataTypeKind::typedef_type && declaration_name)
-                        append_type_reference(type->element_type, declaration_line,
-                                              *declaration_name + type->name.size(), lines[declaration_line].size(),
-                                              {});
-                    if (type->kind == core::DataTypeKind::function_definition && type->function_signature &&
-                        declaration_name) {
-                        auto type_cursor = *declaration_name + type->name.size();
-                        const auto return_end =
-                            append_type_reference(type->function_signature->return_type, declaration_line, type_cursor,
-                                                  lines[declaration_line].size(), {});
-                        if (return_end)
-                            type_cursor = *return_end;
-                        for (const auto& parameter : type->function_signature->parameters) {
-                            const auto parameter_name =
-                                find_identifier(lines[declaration_line], parameter.name, type_cursor);
-                            if (!parameter_name)
-                                continue;
-                            append_type_reference(parameter.type_id, declaration_line, type_cursor, *parameter_name,
-                                                  parameter.id);
-                            type_cursor = *parameter_name + parameter.name.size();
-                        }
-                    }
-                    for (const auto& field : type->fields) {
-                        const auto field_range = token_range(field.name, marker_line + 1U, section_end);
-                        if (field_range)
-                            entries.push_back(object({{"range", *field_range},
-                                                      {"entityType", "field"},
-                                                      {"entityId", field.id},
-                                                      {"name", field.name},
-                                                      {"typeId", field.type_id},
-                                                      {"parentTypeId", type->id},
-                                                      {"fieldId", field.id}}));
-                        if (!field_range)
-                            continue;
-                        const auto field_line = static_cast<std::size_t>(field_range->at("startLine").integer());
-                        const auto field_position =
-                            static_cast<std::size_t>(field_range->at("startCharacter").integer());
-                        // Publish a separate exact range for the editable digits, preserving the field's stable
-                        // identity.
-                        if (field.bit_size != 0 && field_line < lines.size()) {
-                            const auto colon = lines[field_line].find(':', field_position + field.name.size());
-                            if (colon != std::string::npos) {
-                                const auto width_start = lines[field_line].find_first_not_of(" \t", colon + 1U);
-                                if (width_start != std::string::npos) {
-                                    const auto width_end =
-                                        lines[field_line].find_first_not_of("0123456789", width_start);
-                                    const auto width_text = lines[field_line].substr(
-                                        width_start,
-                                        width_end == std::string::npos ? std::string::npos : width_end - width_start);
-                                    if (width_text == std::to_string(field.bit_size))
-                                        entries.push_back(
-                                            object({{"range", source_range(static_cast<std::uint32_t>(field_line),
-                                                                           static_cast<std::uint32_t>(width_start),
-                                                                           static_cast<std::uint32_t>(field_line),
-                                                                           static_cast<std::uint32_t>(
-                                                                               width_start + width_text.size()))},
-                                                    {"entityType", "field"},
-                                                    {"entityId", field.id},
-                                                    {"name", field.name},
-                                                    {"typeId", field.type_id},
-                                                    {"parentTypeId", type->id},
-                                                    {"fieldId", field.id},
-                                                    {"editTarget", "bit-size"},
-                                                    {"bitSize", static_cast<std::int64_t>(field.bit_size)}}));
-                                }
-                            }
-                        }
-                        // The related field ID preserves Change Type on this token while references use the type ID.
-                        static_cast<void>(
-                            append_type_reference(field.type_id, field_line, 0U, field_position, field.id));
-                    }
-                    for (const auto& value : type->enum_values)
-                        if (const auto range = token_range(value.name, marker_line + 1U, section_end))
-                            entries.push_back(object({{"range", *range},
-                                                      {"entityType", "enum-value"},
-                                                      {"entityId", value.id},
-                                                      {"name", value.name},
-                                                      {"typeId", type->id},
-                                                      {"parentTypeId", type->id}}));
-                    if (type->function_signature)
-                        for (const auto& parameter : type->function_signature->parameters)
-                            if (const auto range = token_range(parameter.name, marker_line + 1U, section_end))
-                                entries.push_back(object({{"range", *range},
-                                                          {"entityType", "type-parameter"},
-                                                          {"entityId", parameter.id},
-                                                          {"name", parameter.name},
-                                                          {"parentTypeId", type->id},
-                                                          // fieldId is the existing related-child slot used by
-                                                          // native in-place actions.
-                                                          {"fieldId", parameter.id}}));
-                }
-                return object({{"documentPath", path},
-                               {"sourceVersion", static_cast<std::int64_t>(source_version())},
-                               {"entries", std::move(entries)},
-                               {"instructionMappings", std::move(mappings)}});
-            }
-        }
-        for (const auto& function : query_state_.functions) {
-            const auto extension = std::filesystem::path(path).extension().string();
-            if (!GeneratedSourceRepository::is_function_document_path(path, function, extension))
-                continue;
-            return generated_function_source_map(function, path,
-                                                 include_high_pcode_source_nodes != nullptr &&
-                                                     include_high_pcode_source_nodes->boolean());
-        }
-        return object({{"documentPath", path},
-                       {"sourceVersion", static_cast<std::int64_t>(source_version())},
-                       {"entries", std::move(entries)},
-                       {"instructionMappings", std::move(mappings)}});
-    }
 
+        const auto query = project_state_.facade ? project_state_.facade->query() : nullptr;
+        const auto data_type_files = query ? query->data_type_files() : std::vector<core::DataTypeFileBinding>{};
+        const source::SourceMappingContext context{
+            .project_root = project_state_.descriptor.rootPath,
+            .source_version = source_version(),
+            .project_open = query != nullptr,
+            .data_type_files = std::span<const core::DataTypeFileBinding>{data_type_files},
+            .functions = std::span<const core::FunctionSnapshot>{query_state_.functions},
+            .find_type =
+                [query](std::string_view type_id) {
+                    return query ? query->data_type(type_id) : std::optional<core::DataTypeDescriptor>{};
+                },
+            .render_type_file =
+                [this](const auto& types, std::string_view relative_path) {
+                    return generated_type_file(types, relative_path);
+                },
+            .global_entries =
+                [this] {
+                    if (source_state_.repository.generated_global_symbols().empty())
+                        source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols());
+                    return generated_global_source_entries(source_state_.repository.generated_global_symbols());
+                },
+            .function_entries =
+                [this](const auto& function, std::string_view document_path, bool include_pcode) {
+                    return generated_function_source_map(function, document_path, include_pcode);
+                }};
+        return source::SourceMappingService::map(
+            path, include_high_pcode_source_nodes != nullptr && include_high_pcode_source_nodes->boolean(), context);
+    }
     /// Resolves one static instruction address through semantic mappings, then debugger-only coverage as a fallback.
     [[nodiscard]] JsonValue source_resolve_address(const JsonValue& params) const {
         if (!project_state_.facade)

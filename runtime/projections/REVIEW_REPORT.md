@@ -279,3 +279,48 @@ Final cmd /c build.bat all passed 56/56 CTest targets, including runtime event/r
 
 - [x] No critical, high, medium, or low finding IDs are open from this task diff.
 - [x] No source remediation is proposed for this review.
+
+## Phase 2 Query Extraction Self-Review (2026-10-01)
+
+### Review Scope
+
+- [x] Scope confirmed: [software_model_projection.cppm](software_model_projection.cppm), child [software_model/query.cppm](software_model/query.cppm), module registration in [../CMakeLists.txt](../CMakeLists.txt), and runtime query/replay tests.
+- [x] Reviewer/date: Codex implementation self-review, 2026-10-01.
+- [x] Assumptions: projection state/reducer remains authoritative; query locks protect the same maps and queries return stable value copies.
+- [x] Source/tests inspected for context lifetimes, lock acquisition, delegation, and query order.
+- [x] Validation: final clean full build/test passed 56/56.
+- [x] Areas not inspected: event-family reduction was not extracted; see [software_model/REVIEW_REPORT.md](software_model/REVIEW_REPORT.md).
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings; no remediation items.
+
+#### high
+
+- [x] No findings; no remediation items.
+
+#### medium
+
+- [x] No findings; no remediation items.
+
+#### low
+
+- [x] No findings; no remediation items.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] The new query boundary holds only borrowed references and takes the shared lock inside each query operation.
+- [x] The parent projection retains reducer mutation, replay, and rollback ownership.
+- [x] Query tests and module registration pass in the clean full build.
+
+### Validation, Residual Risks, and Follow-up
+
+- [x] `build.bat all --clean --test`: passed 56/56.
+- [x] `git diff --check`: passed.
+- [ ] Reducer/event-family decomposition and independent reducer test coverage remain follow-up work.
+
+### Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

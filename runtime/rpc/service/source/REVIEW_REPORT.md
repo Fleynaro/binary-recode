@@ -55,3 +55,50 @@ No findings.
 ## Follow-up Decision
 
 - [x] No finding IDs require remediation. Continue with source construction and tree reconciliation under the existing path and wire contracts.
+
+## Phase 2 Mapping and Tree Review Addendum (2026-10-01)
+
+### Review Scope
+
+- [x] Scope confirmed: [mapping.cppm](mapping.cppm), [tree.cppm](tree.cppm), stale-file helpers in [generated_source_repository.cppm](generated_source_repository.cppm), and adapters/tests in [../../backend_service.cppm](../../backend_service.cppm), [../../tests/rpc_tests.cppm](../../tests/rpc_tests.cppm), and [../../tests/backend_service_integration_tests.cppm](../../tests/backend_service_integration_tests.cppm).
+- [x] Reviewer/date: Codex implementation self-review, 2026-10-01.
+- [x] Assumptions: generated text, entity identity, range coordinates, publication order, and RPC JSON fields remain compatibility contracts.
+- [x] Source/test inspection completed for global/type/function maps, stage ordering, stale paths, and tree DTO assembly.
+- [x] Validation: focused mapping/tree/repository integration filter passed; final clean full build/test passed 56/56.
+- [x] Not inspected: no new source-text/decompiler generation algorithm was moved; that existing BackendService code is explicitly outside this extraction.
+
+### Findings
+
+#### critical
+
+- [x] No findings; no remediation items.
+
+#### high
+
+- [x] No findings; no remediation items.
+
+#### medium
+
+- [x] No findings; no remediation items.
+
+#### low
+
+- [x] No findings; no remediation items.
+
+### Verified Strengths and Reviewed Areas
+
+- [x] Source map DTO/range assembly consumes canonical snapshots and narrow type/function/global callbacks.
+- [x] Generated-tree stage order, active path inventory, stale-file removal, and returned file inventory reside in a focused service.
+- [x] Recursive type/function cleanup and immediate-child global cleanup preserve their distinct traversal scopes.
+- [x] BackendService remains the adapter for generated text, decompiler batching, and symbol/address resolution.
+
+### Validation and Residual Risks
+
+- [x] Focused source-map, repository, and generated-layout RPC cases passed.
+- [x] `build.bat all --clean --test`: passed 56/56.
+- [x] `format.bat runtime` and `git diff --check` passed.
+- [ ] Full generated artifact construction and source resolve endpoints remain pending; this addendum does not claim complete source ownership.
+
+### Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

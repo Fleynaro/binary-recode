@@ -1,0 +1,132 @@
+export module recode.runtime.rpc.service.project;
+
+import recode.core;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.protocol.error;
+import std;
+
+export namespace recode::runtime::rpc::service {
+
+namespace core = recode::core;
+using recode::runtime::rpc::JsonValue;
+using recode::runtime::rpc::object;
+using recode::runtime::rpc::RpcError;
+
+/// Owns the stable project-lifecycle fields used by status and workspace DTOs.
+struct ProjectStatusSnapshot final {
+    bool open{};
+    bool analyzed{};
+    std::string id;
+    std::string name;
+    std::string root_path;
+    std::string binary_path;
+    std::string architecture;
+    std::string compiler;
+};
+
+/// Holds one complete workspace response snapshot assembled under the backend request lock.
+struct WorkspaceSnapshot final {
+    ProjectStatusSnapshot project;
+    std::string image_id;
+    std::string image_name;
+    std::string architecture;
+    std::string image_base;
+    std::string preferred_image_base;
+    std::string image_end;
+    JsonValue::Array functions;
+};
+
+/// Provides narrow lifecycle callbacks and current snapshots to project endpoints.
+/// The callbacks borrow BackendService and are valid only for the serialized RPC call.
+struct ProjectRpcContext final {
+    bool project_open{};
+    std::function<ProjectStatusSnapshot()> current_project;
+    std::function<WorkspaceSnapshot()> current_workspace;
+    std::function<void(const JsonValue&)> open_project;
+    std::function<void()> close_project;
+    std::function<std::string()> take_cleanup_error;
+    std::function<JsonValue()> source_tree;
+};
+
+/// Owns project and workspace endpoint validation, lifecycle orchestration, and response mapping.
+class ProjectRpcService final {
+public:
+    /// Serializes the current project lifecycle state while preserving the closed-state wire shape.
+    [[nodiscard]] static JsonValue status(const ProjectStatusSnapshot& project) {
+        if (!project.open)
+            return object({{"state", "closed"}, {"analysisStatus", "not-analyzed"}});
+        return object({{"state", "open"},
+                       {"analysisStatus", project.analyzed ? "ready" : "not-analyzed"},
+                       {"project", object({{"id", project.id},
+                                           {"name", project.name},
+                                           {"rootPath", project.root_path},
+                                           {"binaryPath", project.binary_path},
+                                           {"architecture", project.architecture},
+                                           {"compiler", project.compiler},
+                                           {"analysisComplete", project.analyzed}})}});
+    }
+
+    /// Returns the image, function, build, and project status fields for one workspace snapshot.
+    [[nodiscard]] static JsonValue workspace_load(const WorkspaceSnapshot& snapshot) {
+        return object(
+            {{"image", object({{"imageId", snapshot.image_id},
+                               {"name", snapshot.image_name.empty() ? "workspace" : snapshot.image_name},
+                               {"architecture", snapshot.architecture.empty() ? "unknown" : snapshot.architecture},
+                               {"imageBase", snapshot.image_base},
+                               {"preferredImageBase", snapshot.preferred_image_base},
+                               {"imageEnd", snapshot.image_end}})},
+             {"functions", snapshot.functions},
+             {"backendVersion", "recode-cpp23/1.0"},
+             {"backendBuildTimestamp", RECODE_BACKEND_BUILD_TIMESTAMP},
+             {"project", status(snapshot.project)}});
+    }
+
+    /// Optionally opens the supplied project descriptor before returning the generated source tree.
+    /// @param params Workspace initialization parameters.
+    /// @param context Current project state and narrow open/tree callbacks.
+    /// @return The generated source tree for the active or newly opened project.
+    /// @throws RpcError when the descriptor is malformed or a required callback is missing.
+    [[nodiscard]] static JsonValue workspace_initialize(const JsonValue& params, const ProjectRpcContext& context) {
+        const auto* descriptor = params.find("project");
+        if (descriptor != nullptr && !descriptor->is_object())
+            throw RpcError{-32602, "project must be an object"};
+        if (!context.project_open && descriptor != nullptr) {
+            require_callback(static_cast<bool>(context.open_project), "Project open callback is not configured");
+            context.open_project(*descriptor);
+        }
+        require_callback(static_cast<bool>(context.source_tree), "Source tree callback is not configured");
+        return context.source_tree();
+    }
+
+    /// Opens the required project descriptor and maps the resulting lifecycle state.
+    [[nodiscard]] static JsonValue create(const JsonValue& params, const ProjectRpcContext& context) {
+        const auto* descriptor = params.find("project");
+        if (descriptor == nullptr || !descriptor->is_object())
+            throw RpcError{-32602, "Missing or invalid object parameter: project"};
+        require_callback(static_cast<bool>(context.open_project), "Project open callback is not configured");
+        require_callback(static_cast<bool>(context.current_project), "Project state callback is not configured");
+        context.open_project(*descriptor);
+        return status(context.current_project());
+    }
+
+    /// Closes the active project, reports cleanup failure, and serializes the closed state.
+    [[nodiscard]] static JsonValue close(const ProjectRpcContext& context) {
+        require_callback(static_cast<bool>(context.close_project), "Project close callback is not configured");
+        require_callback(static_cast<bool>(context.take_cleanup_error), "Project cleanup callback is not configured");
+        require_callback(static_cast<bool>(context.current_project), "Project state callback is not configured");
+        context.close_project();
+        auto failure = context.take_cleanup_error();
+        if (!failure.empty())
+            throw RpcError{-32001, std::move(failure)};
+        return status(context.current_project());
+    }
+
+private:
+    /// Rejects an incomplete backend adapter before invoking any lifecycle callback.
+    static void require_callback(bool configured, std::string_view diagnostic) {
+        if (!configured)
+            throw std::logic_error(std::string{diagnostic});
+    }
+};
+
+} // namespace recode::runtime::rpc::service

@@ -426,3 +426,49 @@ Reviewed diff: task worktree changes against the current base revision
 #### Residual risks and follow-up decision
 
 - [x] Final follow-up decision: no critical, high, or medium remediation is required by this review. If high-bit address offsets need first-class querying, preserve them as canonical hexadecimal strings or introduce an explicit unsigned-address serialization contract.
+
+## Phase 2 Runtime Module Self-Review (2026-10-01)
+
+### Review Scope
+
+- [x] Scope confirmed: runtime CMake/README changes, [telemetry.cppm](telemetry.cppm), child [telemetry/types.cppm](telemetry/types.cppm), [projections/software_model_projection.cppm](projections/software_model_projection.cppm), and runtime tests.
+- [x] Reviewer/date: Codex implementation self-review, 2026-10-01.
+- [x] Assumptions: public telemetry imports and serialized project query behavior stay stable; reducer and provider ownership remain with their parent modules.
+- [x] Sources/tests inspected: facade re-export, CMake registration, query delegation, SQLite/runtime test changes, and context propagation coverage.
+- [x] Validation: final clean build/test passed 56/56; tidy wrapper passed.
+- [x] Areas not inspected: broader OpenTelemetry SDK/provider lifecycle was not refactored; detailed child reports are in [telemetry/REVIEW_REPORT.md](telemetry/REVIEW_REPORT.md) and [projections/software_model/REVIEW_REPORT.md](projections/software_model/REVIEW_REPORT.md).
+
+### Findings for This Diff
+
+#### critical
+
+- [x] No findings; no remediation items.
+
+#### high
+
+- [x] No findings; no remediation items.
+
+#### medium
+
+- [x] No findings; no remediation items.
+
+#### low
+
+- [x] No findings; no remediation items.
+
+### Verified Strengths and Reviewed Areas
+
+- [x] Existing public telemetry consumers retain the same facade import.
+- [x] QueryContext does not own projection state and query results remain copies under the projection's shared lock.
+- [x] Added module file sets compile in the clean full build.
+
+### Validation and Residual Risks
+
+- [x] `build.bat all --clean --test`: passed 56/56.
+- [x] `tidy.bat runtime --check`: exit 0; 1 translation unit analyzed and 162 module consumers skipped.
+- [x] `git diff --check`: passed.
+- [ ] ContextSnapshot, ContextScope, Span, and provider/log modules remain in the parent telemetry module for later extraction.
+
+### Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

@@ -1,0 +1,181 @@
+export module recode.runtime.projections.software_model.query;
+
+import recode.core;
+import std;
+
+export namespace recode::runtime::projections::software_model::query {
+
+namespace core = recode::core;
+
+/// Borrows the canonical software-model rows while preserving the projection's shared read lock.
+/// Every reference remains valid for the complete query call; mutations stay owned by the projection reducer.
+struct QueryContext final {
+    /// Lock protecting the associated revision, maps, and reference sequence.
+    std::shared_mutex& mutex;
+    /// Current applied-event revision, read only while `mutex` is shared-locked.
+    const core::Revision& revision;
+    /// Durable event timestamps indexed by aggregate identity.
+    const std::map<std::string, std::uint64_t>& last_modified_at;
+    /// Instructions indexed by their canonical address.
+    const std::map<core::Address, core::Instruction>& instructions;
+    /// Functions indexed by their canonical entry address.
+    const std::map<core::Address, core::FunctionSnapshot>& functions;
+    /// Mapped memory regions indexed by stable entity identity.
+    const std::map<core::EntityId, core::MemoryRegion>& regions;
+    /// Symbols indexed by stable entity identity.
+    const std::map<core::EntityId, core::Symbol>& symbols;
+    /// References in durable insertion order.
+    const std::vector<core::Reference>& references;
+    /// Data types indexed by stable type identity.
+    const std::map<std::string, core::DataTypeDescriptor>& types;
+    /// Data-type file bindings indexed by stable binding identity.
+    const std::map<std::string, core::DataTypeFileBinding>& type_files;
+};
+
+/// Implements immutable-copy project queries over the reducer-owned canonical rows.
+class SoftwareModelQuery final {
+public:
+    /// Returns the revision represented by the locked model state.
+    [[nodiscard]] static core::Revision checkpoint(const QueryContext& context) {
+        const std::shared_lock lock(context.mutex);
+        return context.revision;
+    }
+
+    /// Returns the most recent event timestamp for one aggregate identity.
+    [[nodiscard]] static std::optional<std::uint64_t> last_modified_at(const QueryContext& context,
+                                                                       std::string_view entity_id) {
+        const std::shared_lock lock(context.mutex);
+        const auto iterator = context.last_modified_at.find(std::string{entity_id});
+        return iterator == context.last_modified_at.end() ? std::nullopt : std::optional{iterator->second};
+    }
+
+    /// Returns a copy of one instruction at its exact address.
+    [[nodiscard]] static std::optional<core::Instruction> instruction_at(const QueryContext& context,
+                                                                         core::Address address) {
+        const std::shared_lock lock(context.mutex);
+        const auto iterator = context.instructions.find(address);
+        return iterator == context.instructions.end() ? std::nullopt : std::optional{iterator->second};
+    }
+
+    /// Returns a copy of one function at its entry address.
+    [[nodiscard]] static std::optional<core::FunctionSnapshot> function_at(const QueryContext& context,
+                                                                           core::Address address) {
+        const std::shared_lock lock(context.mutex);
+        const auto iterator = context.functions.find(address);
+        return iterator == context.functions.end() ? std::nullopt : std::optional{iterator->second};
+    }
+
+    /// Returns a copy of the function whose body contains the requested address.
+    [[nodiscard]] static std::optional<core::FunctionSnapshot> function_containing(const QueryContext& context,
+                                                                                   core::Address address) {
+        const std::shared_lock lock(context.mutex);
+        for (const auto& [unused, function] : context.functions)
+            if (function.body.contains(address))
+                return function;
+        return std::nullopt;
+    }
+
+    /// Returns all functions in canonical entry-address order.
+    [[nodiscard]] static std::vector<core::FunctionSnapshot> functions(const QueryContext& context) {
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::FunctionSnapshot> result;
+        result.reserve(context.functions.size());
+        for (const auto& [unused, function] : context.functions)
+            result.push_back(function);
+        return result;
+    }
+
+    /// Returns all instructions in canonical address order.
+    [[nodiscard]] static std::vector<core::Instruction> instructions(const QueryContext& context) {
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::Instruction> result;
+        result.reserve(context.instructions.size());
+        for (const auto& [unused, instruction] : context.instructions)
+            result.push_back(instruction);
+        return result;
+    }
+
+    /// Copies instructions contained in normalized inclusive address ranges under one shared lock.
+    [[nodiscard]] static std::vector<core::Instruction> instructions_in(const QueryContext& context,
+                                                                        const core::AddressRangeSet& ranges) {
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::Instruction> result;
+        for (const auto& range : ranges.ranges()) {
+            auto iterator = context.instructions.lower_bound(range.start);
+            while (iterator != context.instructions.end() && iterator->first.space == range.start.space &&
+                   iterator->first.offset <= range.end.offset) {
+                result.push_back(iterator->second);
+                ++iterator;
+            }
+        }
+        return result;
+    }
+
+    /// Returns current data objects; this model has no persisted data-object event family yet.
+    [[nodiscard]] static std::vector<core::DataObject> data_objects(const QueryContext&) {
+        return {};
+    }
+
+    /// Returns copies of references originating at one address in durable insertion order.
+    [[nodiscard]] static std::vector<core::Reference> references_from(const QueryContext& context,
+                                                                      core::Address address) {
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::Reference> result;
+        for (const auto& reference : context.references)
+            if (reference.source == address)
+                result.push_back(reference);
+        return result;
+    }
+
+    /// Returns symbols in stable entity identity order.
+    [[nodiscard]] static std::vector<core::Symbol> symbols(const QueryContext& context) {
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::Symbol> result;
+        result.reserve(context.symbols.size());
+        for (const auto& [unused, symbol] : context.symbols)
+            result.push_back(symbol);
+        return result;
+    }
+
+    /// Returns mapped regions in stable entity identity order.
+    [[nodiscard]] static std::vector<core::MemoryRegion> memory_regions(const QueryContext& context) {
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::MemoryRegion> result;
+        result.reserve(context.regions.size());
+        for (const auto& [unused, region] : context.regions)
+            result.push_back(region);
+        return result;
+    }
+
+    /// Returns data types in stable type identity order.
+    [[nodiscard]] static std::vector<core::DataTypeDescriptor> data_types(const QueryContext& context) {
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::DataTypeDescriptor> result;
+        result.reserve(context.types.size());
+        for (const auto& [unused, type] : context.types)
+            result.push_back(type);
+        return result;
+    }
+
+    /// Returns one data type by stable identity.
+    [[nodiscard]] static std::optional<core::DataTypeDescriptor> data_type(const QueryContext& context,
+                                                                           std::string_view id) {
+        const std::shared_lock lock(context.mutex);
+        const auto iterator = context.types.find(std::string{id});
+        return iterator == context.types.end() ? std::nullopt : std::optional{iterator->second};
+    }
+
+    /// Returns data-type bindings in deterministic path order rather than map identity order.
+    [[nodiscard]] static std::vector<core::DataTypeFileBinding> data_type_files(const QueryContext& context) {
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::DataTypeFileBinding> result;
+        result.reserve(context.type_files.size());
+        for (const auto& [unused, file] : context.type_files)
+            result.push_back(file);
+        std::ranges::sort(result,
+                          [](const auto& left, const auto& right) { return left.relative_path < right.relative_path; });
+        return result;
+    }
+};
+
+} // namespace recode::runtime::projections::software_model::query

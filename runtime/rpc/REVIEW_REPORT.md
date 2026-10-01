@@ -1024,7 +1024,7 @@ No findings.
 
 - [x] `cmd /c build.bat rpc_debugger`: passed; the focused live launch/attach integration test passed 1/1 (3.569 seconds test process total).
 - [x] `cmd /c tidy.bat rpc --check`: passed; one file processed and 20 MSVC module consumers skipped.
-- [x] `cmd /c build.bat all`: passed 56/56; CTest reported 274.56 seconds, with an approximately five-minute wrapper span. The captured log is [`build_all_final.log`](../../build-debugger/Testing/Temporary/build_all_final.log).
+- [x] `cmd /c build.bat all`: passed 56/56; CTest reported 274.56 seconds, with an approximately five-minute wrapper span. The original captured log was `build-debugger/Testing/Temporary/build_all_final.log`; that historical build directory is not retained in this worktree.
 - [x] Frontend extension typecheck, build, 20 unit tests, ESLint, and targeted Prettier check passed after the process-picker adjustment.
 
 ### Unresolved Questions
@@ -1049,7 +1049,7 @@ No findings.
 - [x] Reviewed diff: the current debugger RPC worktree changes, including local process discovery, isolated worker launch/attach, session close, and transport shutdown.
 - [x] Assumptions: the smoke owns an isolated discovery directory and uses local fixture processes; it is a backend/agent smoke, not a VS Code Extension Host or frontend E2E test.
 - [x] Source inspection: [`http_server.cppm`](http_server.cppm), [`debugger_sessions.cppm`](debugger_sessions.cppm), [`debugger_worker.cppm`](debugger_worker.cppm), [`rpc-agent.ps1`](rpc-agent.ps1), and [`API.md`](API.md).
-- [x] Test inspection: [`debugger_http_agent_smoke.ps1`](../../build-debugger/Testing/Temporary/debugger_http_agent_smoke.ps1) invokes process discovery, launch/close, attach/detach, session enumeration, and server shutdown against a separate backend process.
+- [x] Test inspection: the historical `debugger_http_agent_smoke.ps1` exercised process discovery, launch/close, attach/detach, session enumeration, and server shutdown against a separate backend process; the temporary script is not retained in this worktree.
 - [x] Validation status: the live smoke passed in 4.43 seconds; the backend exited with code zero and emitted no stderr diagnostics.
 - [x] Areas not inspected: the headed VS Code Debug view and Quick Pick, real frontend E2E (excluded by user instruction), and remote/non-Windows HTTP hosting.
 
@@ -1087,7 +1087,7 @@ No findings.
 ### Validation Results
 
 - [x] `powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File build-debugger\Testing\Temporary\debugger_http_agent_smoke.ps1`: passed in 4.43 seconds.
-- [x] The retained console output is in [`debugger_http_agent_smoke.log`](../../build-debugger/Testing/Temporary/debugger_http_agent_smoke.log); backend stdout and stderr are retained beside it.
+- [x] The original console output was `debugger_http_agent_smoke.log` under the historical temporary build directory; neither that log nor the adjacent backend output is retained in this worktree.
 - [x] The final `build.bat all` run passed 56/56 CTest targets, including the HTTP-mode dispatcher integration coverage.
 
 ### Unresolved Questions
@@ -2137,3 +2137,50 @@ No findings.
 ## Follow-up Decision
 
 - [x] No critical, high, or medium finding IDs require remediation. Continue with the remaining endpoint and source ownership items.
+
+## Phase 2 Self-Review Addendum (2026-10-01)
+
+### Review Scope and Assumptions
+
+- [x] Scope confirmed: phase-2 RPC diff against `HEAD`, including [backend_service.cppm](backend_service.cppm), [http_server.cppm](http_server.cppm), [CMakeLists.txt](CMakeLists.txt), [README.md](README.md), plus child source, debugger, HTTP, and test reports.
+- [x] Reviewer/date: Codex implementation self-review, 2026-10-01.
+- [x] Assumption: direct method names, lock serialization, JSON-RPC result/error shapes, notification classification, and HTTP discovery/authentication contracts remain stable.
+- [x] Source and tests inspected: project dispatch adapter; HTTP parser/listener call sites; [tests/rpc_tests.cppm](tests/rpc_tests.cppm), [tests/project_endpoint_tests.cppm](tests/project_endpoint_tests.cppm), [tests/debugger_pcode_tests.cppm](tests/debugger_pcode_tests.cppm), and relevant generated-source integration cases.
+- [x] Validation: clean full build/test passed 56/56; project endpoint filter passed 3 cases; tidy and diff checks passed.
+- [x] Not inspected: frontend internals and direct rpc-agent process interoperability were not revalidated in this phase. Child module details are recorded in [service/REVIEW_REPORT.md](service/REVIEW_REPORT.md), [service/source/REVIEW_REPORT.md](service/source/REVIEW_REPORT.md), [debugger/REVIEW_REPORT.md](debugger/REVIEW_REPORT.md), and [http/REVIEW_REPORT.md](http/REVIEW_REPORT.md).
+
+### Findings by Severity
+
+#### critical
+
+- [x] No findings; no remediation items.
+
+#### high
+
+- [x] No findings; no remediation items.
+
+#### medium
+
+- [x] No findings; no remediation items.
+
+#### low
+
+- [x] No findings; no remediation items.
+
+### Verified Strengths and Reviewed Areas
+
+- [x] Project lifecycle/workspace mapping uses a narrow snapshot and callbacks while project resources remain owned by BackendService.
+- [x] Source-map DTO assembly and generated-tree reconciliation are separated from the composition root; source text/decompiler construction and address/symbol resolution are explicitly retained there.
+- [x] Replay-only debugger operations now have a dedicated service while the registry retains synchronized session state and worker lifecycle.
+- [x] HTTP parsing and token comparison are pure helpers with focused bounds/framing tests.
+
+### Validation Results, Questions, and Residual Risks
+
+- [x] `build.bat all --clean --test`: 56/56 passed; total CTest time 381.06 seconds; wrapper 521.48 seconds.
+- [x] `tidy.bat runtime --check`: exit 0; 1 translation unit analyzed, 162 module consumers skipped because MSVC `.ifc` files are unsupported.
+- [x] `git diff --check`: passed with line-ending notices only.
+- [ ] Remaining endpoint groups, live debugger/breakpoint ownership, full API parameter/result audit, and direct HTTP-agent interoperability remain roadmap work in [../../REFACTOR.md](../../REFACTOR.md).
+
+### Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

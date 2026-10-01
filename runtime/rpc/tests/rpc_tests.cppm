@@ -5,6 +5,8 @@ module;
 export module recode.runtime.rpc.tests;
 
 import recode.runtime.rpc.json;
+import recode.runtime.rpc.http.authentication;
+import recode.runtime.rpc.http.request_parser;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.protocol.parameters;
@@ -24,6 +26,46 @@ namespace core = recode::core;
 namespace source = recode::runtime::rpc::service::source;
 namespace debugger_dto = recode::runtime::rpc::debugger::dto;
 namespace debugger_model = recode::core::debugger;
+namespace http = recode::runtime::rpc::http;
+
+/// Verifies HTTP header parsing normalizes lookup data and accepts an exact bounded request body length.
+TEST(RuntimeRpcHttp, ParsesAndNormalizesRequestHeaders) {
+    const auto parsed = http::RequestParser::parse_head(
+        "POST /rpc HTTP/1.1\r\nContent-Length: 4\r\nAuthorization:  Bearer example \t\r\n");
+
+    EXPECT_EQ(parsed.method, "POST");
+    EXPECT_EQ(parsed.target, "/rpc");
+    EXPECT_EQ(parsed.content_length, 4U);
+    EXPECT_EQ(parsed.headers.at("authorization"), "Bearer example");
+    EXPECT_EQ(http::RequestParser::maximum_header_bytes(), 8192U);
+    EXPECT_EQ(http::RequestParser::maximum_body_bytes(), 64U * 1024U * 1024U);
+}
+
+/// Verifies ambiguous HTTP framing and malformed request fields fail before the socket reader accepts a body.
+TEST(RuntimeRpcHttp, RejectsMalformedAndAmbiguousRequestHeads) {
+    EXPECT_THROW(static_cast<void>(http::RequestParser::parse_head("GET /health HTTP/2.0")), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(http::RequestParser::parse_head("GET /health HTTP/1.1 extra")), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(
+                     http::RequestParser::parse_head("POST /rpc HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 1")),
+                 std::runtime_error);
+    EXPECT_THROW(static_cast<void>(http::RequestParser::parse_head("POST /rpc HTTP/1.1\r\nTransfer-Encoding: chunked")),
+                 std::runtime_error);
+    EXPECT_THROW(static_cast<void>(http::RequestParser::parse_head("POST /rpc HTTP/1.1\r\nContent-Length: 12x")),
+                 std::runtime_error);
+    EXPECT_THROW(static_cast<void>(http::RequestParser::parse_head("POST /rpc HTTP/1.1\r\nContent-Length: 67108865")),
+                 std::runtime_error);
+    EXPECT_THROW(static_cast<void>(
+                     http::RequestParser::parse_head("GET /health HTTP/1.1\r\nX-Fill: " + std::string(8192U, 'x'))),
+                 std::runtime_error);
+}
+
+/// Verifies bearer comparison accepts exact credentials and rejects byte and length mismatches.
+TEST(RuntimeRpcHttp, ComparesBearerTokensAcrossTheCompleteInputs) {
+    EXPECT_TRUE(http::Authentication::token_matches("Bearer token", "Bearer token"));
+    EXPECT_FALSE(http::Authentication::token_matches("Bearer Token", "Bearer token"));
+    EXPECT_FALSE(http::Authentication::token_matches("Bearer tokenx", "Bearer token"));
+    EXPECT_FALSE(http::Authentication::token_matches({}, "Bearer token"));
+}
 
 /// Verifies the centralized metadata covers every direct dispatcher method without duplicate wire names.
 TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
@@ -271,6 +313,34 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
         source::GeneratedSourceRepository::is_global_header_path(windows_global_header, project_root.generic_string()));
 }
 
+/// Verifies source-tree reconciliation removes stale generated files and preserves active paths.
+TEST(RuntimeRpcGeneratedSourceRepository, RemovesOnlyStaleFilesAndKeepsActivePaths) {
+    const auto root =
+        std::filesystem::temp_directory_path() /
+        ("recode-source-reconcile-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto generated_root = root / "recode";
+    const auto stale_path = generated_root / "functions" / "FUN_STALE" / "FUN_STALE.cpp";
+    const auto active_path = generated_root / "functions" / "FUN_ACTIVE" / "FUN_ACTIVE.cpp";
+    std::error_code error;
+    source::GeneratedSourceRepository::write_generated(stale_path, "int stale();\n", error);
+    ASSERT_FALSE(error) << error.message();
+    source::GeneratedSourceRepository::write_generated(active_path, "int active();\n", error);
+    ASSERT_FALSE(error) << error.message();
+
+    constexpr std::array<std::string_view, 1> extensions{".cpp"};
+    const std::set<std::string> active_paths{"functions/FUN_ACTIVE/FUN_ACTIVE.cpp"};
+    const auto removed = source::GeneratedSourceRepository::remove_stale_files(
+        generated_root, generated_root / "functions", extensions, active_paths, true);
+
+    EXPECT_EQ(removed, (std::vector<std::string>{"functions/FUN_STALE/FUN_STALE.cpp"}));
+    EXPECT_FALSE(std::filesystem::exists(stale_path));
+    EXPECT_TRUE(std::filesystem::exists(active_path));
+    const auto cleanup_error = source::GeneratedSourceRepository::remove_generated_root(root.string());
+    EXPECT_FALSE(cleanup_error.has_value()) << cleanup_error.value_or("");
+    std::filesystem::remove_all(root, error);
+    EXPECT_FALSE(error) << error.message();
+}
+
 /// Verifies published contents and permissions, plus write, directory, and publication failure diagnostics.
 TEST(RuntimeRpcGeneratedSourceRepository, PublishesFilesAndReportsFilesystemFailures) {
     const auto root =
@@ -370,6 +440,23 @@ TEST(RuntimeRpcDebuggerDto, SerializesPortableSnapshotsWithExistingFieldShapes) 
     EXPECT_EQ(thread_value.at("instructionPointer").string(), "0x1234");
     EXPECT_TRUE(thread_value.at("current").boolean());
     EXPECT_EQ(debugger_dto::serialize_thread(debugger_model::Thread{}).find("instructionPointer"), nullptr);
+
+    const auto position = debugger_dto::serialize_position(core::replay::Position{17U, 23U});
+    EXPECT_EQ(position.at("sequence").string(), "17");
+    EXPECT_EQ(position.at("steps").string(), "23");
+    core::replay::TraceInfo trace_info;
+    trace_info.lifetime = {core::replay::Position{1U, 2U}, core::replay::Position{9U, 10U}};
+    trace_info.process_id = 42U;
+    trace_info.peb_address = 0x1234U;
+    trace_info.thread_count = 3U;
+    const auto trace = debugger_dto::serialize_trace_info(trace_info);
+    EXPECT_EQ(trace.at("firstPosition").at("sequence").string(), "1");
+    EXPECT_EQ(trace.at("lastPosition").at("steps").string(), "10");
+    EXPECT_EQ(trace.at("pebAddress").string(), "0x1234");
+    const auto step = debugger_dto::serialize_step_result(core::replay::StepResult{
+        core::replay::Position{3U, 4U}, core::replay::Position{3U, 3U}, core::replay::StopReason::watchpoint, 1U, 8U});
+    EXPECT_EQ(step.at("reason").string(), "watchpoint");
+    EXPECT_EQ(step.at("instructionsExecuted").integer(), 8);
 }
 
 /// Verifies escaped Unicode and duplicate-key rejection at the JSON boundary.

@@ -5,10 +5,12 @@ import recode.core;
 import recode.core.contracts.projection;
 import recode.core.contracts.project_query;
 import recode.core.events.event;
+import recode.runtime.projections.software_model.query;
 
 export namespace recode::runtime::projections {
 
 namespace core = recode::core;
+namespace model_query = recode::runtime::projections::software_model::query;
 
 /// Decodes the hexadecimal byte representation persisted by ListingStateChanged.
 [[nodiscard]] core::Result<std::vector<std::uint8_t>> decode_hex(std::string_view encoded) {
@@ -136,8 +138,7 @@ public:
 
     /// Returns the current applied event sequence.
     [[nodiscard]] core::Revision checkpoint() const override {
-        std::shared_lock lock(mutex_);
-        return revision_;
+        return model_query::SoftwareModelQuery::checkpoint(query_context());
     }
 
     /// Clears all current rows and applies history in sequence order.
@@ -161,137 +162,86 @@ public:
 
     /// Returns the current revision represented by this query view.
     [[nodiscard]] core::Revision current_revision() const override {
-        return checkpoint();
+        return model_query::SoftwareModelQuery::checkpoint(query_context());
     }
 
     /// Returns the most recent durable event timestamp for one aggregate identity.
     [[nodiscard]] std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const override {
-        std::shared_lock lock(mutex_);
-        const auto iterator = last_modified_at_.find(std::string{entity_id});
-        return iterator == last_modified_at_.end() ? std::nullopt : std::optional{iterator->second};
+        return model_query::SoftwareModelQuery::last_modified_at(query_context(), entity_id);
     }
 
     /// Returns a copy of one exact instruction.
     [[nodiscard]] std::optional<core::Instruction> instruction_at(core::Address address) const override {
-        std::shared_lock lock(mutex_);
-        const auto iterator = instructions_.find(address);
-        return iterator == instructions_.end() ? std::nullopt : std::optional{iterator->second};
+        return model_query::SoftwareModelQuery::instruction_at(query_context(), address);
     }
 
     /// Returns a copy of one function at its entry.
     [[nodiscard]] std::optional<core::FunctionSnapshot> function_at(core::Address address) const override {
-        std::shared_lock lock(mutex_);
-        const auto iterator = functions_.find(address);
-        return iterator == functions_.end() ? std::nullopt : std::optional{iterator->second};
+        return model_query::SoftwareModelQuery::function_at(query_context(), address);
     }
 
     /// Returns a copy of the function whose body contains an address.
     [[nodiscard]] std::optional<core::FunctionSnapshot> function_containing(core::Address address) const override {
-        std::shared_lock lock(mutex_);
-        for (const auto& [unused, function] : functions_)
-            if (function.body.contains(address))
-                return function;
-        return std::nullopt;
+        return model_query::SoftwareModelQuery::function_containing(query_context(), address);
     }
 
     /// Returns all function snapshots in entry order.
     [[nodiscard]] std::vector<core::FunctionSnapshot> functions() const override {
-        std::shared_lock lock(mutex_);
-        std::vector<core::FunctionSnapshot> result;
-        result.reserve(functions_.size());
-        for (const auto& [unused, function] : functions_)
-            result.push_back(function);
-        return result;
+        return model_query::SoftwareModelQuery::functions(query_context());
     }
 
     /// Returns all instruction snapshots in address order.
     [[nodiscard]] std::vector<core::Instruction> instructions() const override {
-        std::shared_lock lock(mutex_);
-        std::vector<core::Instruction> result;
-        result.reserve(instructions_.size());
-        for (const auto& [unused, instruction] : instructions_)
-            result.push_back(instruction);
-        return result;
+        return model_query::SoftwareModelQuery::instructions(query_context());
     }
 
     /// Copies only instructions within the requested normalized ranges under one projection lock.
     [[nodiscard]] std::vector<core::Instruction> instructions_in(const core::AddressRangeSet& ranges) const override {
-        std::shared_lock lock(mutex_);
-        std::vector<core::Instruction> result;
-        for (const auto& range : ranges.ranges()) {
-            auto iterator = instructions_.lower_bound(range.start);
-            while (iterator != instructions_.end() && iterator->first.space == range.start.space &&
-                   iterator->first.offset <= range.end.offset) {
-                result.push_back(iterator->second);
-                ++iterator;
-            }
-        }
-        return result;
+        return model_query::SoftwareModelQuery::instructions_in(query_context(), ranges);
     }
 
     /// Returns current data objects; data events can be added without changing this read contract.
     [[nodiscard]] std::vector<core::DataObject> data_objects() const override {
-        return {};
+        return model_query::SoftwareModelQuery::data_objects(query_context());
     }
 
     /// Returns copies of references from one address.
     [[nodiscard]] std::vector<core::Reference> references_from(core::Address address) const override {
-        std::shared_lock lock(mutex_);
-        std::vector<core::Reference> result;
-        for (const auto& reference : references_)
-            if (reference.source == address)
-                result.push_back(reference);
-        return result;
+        return model_query::SoftwareModelQuery::references_from(query_context(), address);
     }
 
     /// Returns all symbols in stable entity order.
     [[nodiscard]] std::vector<core::Symbol> symbols() const override {
-        std::shared_lock lock(mutex_);
-        std::vector<core::Symbol> result;
-        for (const auto& [unused, symbol] : symbols_)
-            result.push_back(symbol);
-        return result;
+        return model_query::SoftwareModelQuery::symbols(query_context());
     }
 
     /// Returns all mapped regions in stable entity order.
     [[nodiscard]] std::vector<core::MemoryRegion> memory_regions() const override {
-        std::shared_lock lock(mutex_);
-        std::vector<core::MemoryRegion> result;
-        for (const auto& [unused, region] : regions_)
-            result.push_back(region);
-        return result;
+        return model_query::SoftwareModelQuery::memory_regions(query_context());
     }
 
     /// Returns all canonical data types in deterministic stable-ID order.
     [[nodiscard]] std::vector<core::DataTypeDescriptor> data_types() const override {
-        std::shared_lock lock(mutex_);
-        std::vector<core::DataTypeDescriptor> result;
-        result.reserve(types_.size());
-        for (const auto& [unused, type] : types_)
-            result.push_back(type);
-        return result;
+        return model_query::SoftwareModelQuery::data_types(query_context());
     }
 
     /// Returns one canonical data type by stable identity.
     [[nodiscard]] std::optional<core::DataTypeDescriptor> data_type(std::string_view id) const override {
-        std::shared_lock lock(mutex_);
-        const auto iterator = types_.find(std::string{id});
-        return iterator == types_.end() ? std::nullopt : std::optional{iterator->second};
+        return model_query::SoftwareModelQuery::data_type(query_context(), id);
     }
 
     /// Returns all generated type-file bindings in deterministic path order.
     [[nodiscard]] std::vector<core::DataTypeFileBinding> data_type_files() const override {
-        std::shared_lock lock(mutex_);
-        std::vector<core::DataTypeFileBinding> result;
-        result.reserve(type_files_.size());
-        for (const auto& [unused, file] : type_files_)
-            result.push_back(file);
-        std::ranges::sort(result,
-                          [](const auto& left, const auto& right) { return left.relative_path < right.relative_path; });
-        return result;
+        return model_query::SoftwareModelQuery::data_type_files(query_context());
     }
 
 private:
+    /// Creates a borrowed read view whose references remain protected by the projection lock during each query.
+    [[nodiscard]] model_query::QueryContext query_context() const {
+        return {mutex_,   revision_, last_modified_at_, instructions_, functions_,
+                regions_, symbols_,  references_,       types_,        type_files_};
+    }
+
     /// Applies one event while the projection mutex is held.
     [[nodiscard]] core::Result<void> apply_locked(const core::events::EventEnvelope& event) {
         if (event.project != project_)

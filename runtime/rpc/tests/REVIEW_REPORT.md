@@ -485,3 +485,48 @@ No findings.
 ## Follow-up Decision
 
 - [x] No finding IDs require remediation. Split test ownership in a later step while preserving names and the full-suite gate.
+
+## Phase 2 Test Module Review Addendum (2026-10-01)
+
+### Review Scope
+
+- [x] Scope confirmed: extraction of standalone debugger/P-Code cases into [debugger_pcode_tests.cppm](debugger_pcode_tests.cppm), project endpoint contracts in [project_endpoint_tests.cppm](project_endpoint_tests.cppm), and [CMakeLists.txt](CMakeLists.txt)/[README.md](README.md).
+- [x] Reviewer/date: Codex implementation self-review, 2026-10-01.
+- [x] Assumptions: existing GoogleTest names and one RPC CTest executable are preserved; fixture setup remains in the integration module.
+- [x] Source and test inspection completed for moved helpers/cases, RPC error assertion helper, snapshot callback test setup, and registrations.
+- [x] Validation: project filter passed 3/3; full clean all-target CTest passed 56/56.
+- [x] Not inspected: the remaining large integration test fixture was not split by all endpoint domains in this phase.
+
+### Findings
+
+#### critical
+
+- [x] No findings; no remediation items.
+
+#### high
+
+- [x] No findings; no remediation items.
+
+#### medium
+
+- [x] No findings; no remediation items.
+
+#### low
+
+- [x] No findings; no remediation items.
+
+### Verified Strengths and Reviewed Areas
+
+- [x] Project endpoint tests validate closed/open response contracts, defaults, descriptor validation, callback order, and cleanup errors without PE fixtures.
+- [x] Debugger wire/P-Code unit tests compile as a separate C++ module while retaining the existing executable and test names.
+- [x] A stale context snapshot in the first test version was corrected and the focused filter then passed.
+
+### Validation and Residual Risks
+
+- [x] `build.bat all --clean --test`: passed 56/56.
+- [x] `format.bat runtime` and `git diff --check` passed.
+- [ ] The 4,000-line integration fixture remains largely monolithic and needs additional domain moves.
+
+### Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

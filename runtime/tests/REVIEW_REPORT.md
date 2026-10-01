@@ -178,3 +178,48 @@ No findings.
 ## Follow-up Decision
 
 - [x] No finding IDs require remediation. Retain the deterministic shutdown case as worker-pool behavior evolves.
+
+## Phase 2 SQLite Contract Test Review (2026-10-01)
+
+### Review Scope
+
+- [x] Scope confirmed: [runtime_tests.cppm](runtime_tests.cppm) SQLite statement contract case and its relationship to the new [../storage/sqlite/statement.cppm](../storage/sqlite/statement.cppm).
+- [x] Reviewer/date: Codex implementation self-review, 2026-10-01.
+- [x] Assumptions: tests use a temporary SQLite project path and the connection wrapper removes/owns its database resources per existing test conventions.
+- [x] Test/source inspected: empty string round-trip, invalid bind count, constraint step error, and no-row scalar diagnostic assertions.
+- [x] Validation: runtime focused suite passed after the diagnostic correction; clean all-target CTest passed 56/56.
+- [x] Areas not inspected: no unrelated runtime worker/project test cases were changed.
+
+### Findings
+
+#### critical
+
+- [x] No findings; no remediation items.
+
+#### high
+
+- [x] No findings; no remediation items.
+
+#### medium
+
+- [x] No findings; no remediation items.
+
+#### low
+
+- [x] No findings; no remediation items.
+
+### Verified Strengths and Reviewed Areas With No Findings
+
+- [x] The contract test exercises real SQLite rather than mocking bind/step behavior.
+- [x] Failure assertions check diagnostics and verify resources are finalized/usable through subsequent queries.
+- [x] The test documents the runtime behavior it protects.
+
+### Validation and Residual Risks
+
+- [x] `build.bat all --clean --test`: passed 56/56.
+- [x] `git diff --check`: passed.
+- [ ] Higher-level event-family and reopen/replay persistence contracts remain separately tracked under storage.
+
+### Final Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs are proposed for remediation.

@@ -6,5 +6,7 @@ Projection code materializes current query state from committed event envelopes.
 - [`analysis_projection.cppm`](analysis_projection.cppm) tracks analysis-run status.
 - [`diagnostics_projection.cppm`](diagnostics_projection.cppm) keeps bounded diagnostics.
 - [`projection_coordinator.cppm`](projection_coordinator.cppm) is the sole append/apply/checkpoint/publication commit path.
+- [`software_model/`](software_model/README.md) contains the separate
+  read-only query collaborator for the event-backed software model view.
 
 No projection invokes an analyzer or regenerates missing events. SQLite persistence is supplied by [`../storage`](../storage/README.md), while history is owned by [`../event_store`](../event_store/README.md).

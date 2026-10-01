@@ -1,6 +1,6 @@
 # Runtime Subsystem Refactoring Plan
 
-**Status:** implementation in progress. The incremental plan remains the acceptance checklist; completed items below have corresponding source/test changes, and the initial baseline findings are recorded in the task execution report.
+**Status:** implementation in progress. The incremental plan remains the acceptance checklist; completed items below have corresponding source/test changes. Phase-2 work and the final 56/56 CTest result are recorded in [`tasks/2026-10-01_13-36-01_backend-refactor-phase2.md`](tasks/2026-10-01_13-36-01_backend-refactor-phase2.md); the initial baseline findings are in [`tasks/2026-10-01_10-28-33_backend-refactor.md`](tasks/2026-10-01_10-28-33_backend-refactor.md).
 
 ## Scope and inspection basis
 
@@ -281,65 +281,67 @@ Comments must explain invariants and why the surrounding components interact as 
 - [x] Add `runtime/rpc/service/source/type_rendering.cppm`; keep it dependent on core type values and a resolver callback only. It is stateless, imports core and `std` only, and has focused pointer/array/cycle/identifier tests.
 - [ ] Add `GeneratedSourceRepository` and `SourceMutationCoordinator`; enforce endpoint → coordinator → repository → type renderer/query direction and compile before moving reciprocal call paths.
 - [x] Give `ListingRow` its own complete module. It contains the row's fields and construction rules; source-map ownership is tracked separately below.
-- [ ] Move source maps into a read-only consumer of generated artifact values. `source_map` and address/symbol resolution still live in `BackendService`.
+- [x] Move source-map DTO assembly into `SourceMappingService` under `runtime/rpc/service/source/mapping.cppm`; type, global, and function range mapping now uses canonical spans and narrow render/entry callbacks. Address and symbol resolution remain in `BackendService`.
 - [x] Give shared `GeneratedFunctionArtifact` and `ArtifactChangeSet` values dedicated modules.
 - [x] Move generated artifact cache ownership, stable function path naming, generated-file write/permission helpers, and generated-root cleanup into `GeneratedSourceRepository`. The module now owns cache maps, per-function invalidation, temp-file publication, permission restoration, and root deletion; write, directory, publication, cleanup, and path-identity cases have focused coverage.
-- [ ] Move full generated-artifact construction and source-tree reconciliation into `GeneratedSourceRepository`, then test tree scanning, stale-path removal, and `ArtifactChangeSet` integration.
+- [x] Move generated source-tree publication and stale-path reconciliation into `GeneratedSourceTreeService`; type/global/function stage order, removed paths, and file inventory are covered by RPC integration and repository tests. Full source-text/decompiler artifact construction remains in `BackendService`.
 - [x] Update `runtime/rpc/CMakeLists.txt` and add comprehensive `README.md` files for new `protocol`, `service`, `service/source`, and `debugger` module directories.
 - [x] Preserve `recode.runtime.rpc.json` and the current `JsonValue` storage/accessor types while characterizing the existing API and codec outputs.
 - [x] Run the parser-only nlohmann/vcpkg spike, comparing SAX-to-existing-DOM and temporary-DOM conversion; retain the handwritten implementation if neither path is acceptably simple or efficient. The SAX path compiled and passed compatibility cases. A temporary nlohmann DOM would add a second object tree and convert last-key-wins duplicates unless it added a separate duplicate-key event pass; SAX builds the required existing DOM directly and rejects duplicates during key events.
 - [x] Test nested duplicate rejection, numeric boundaries/overflow, floating serialization, UTF-8/escapes, whitespace, trailing input, mutable array/object aliases, and server parse-error mapping before selecting an adapter.
 - [x] Keep the serializer until its serialized output passes explicit compatibility tests; log any approved behavior corrections separately from the adapter change. Invalid raw UTF-8, non-JSON whitespace, and out-of-range floating-to-integer conversion are now rejected with focused tests and an API note.
-- [x] If vcpkg dependencies or the CMake target graph change, refresh the preserved build once with `build.bat rpc --clean` before incremental builds; do not clean for ordinary source edits. Clean RPC refreshes compiled the nlohmann adapter, protocol modules, type renderer, and debugger DTO module before focused incremental checks.
+- [x] If vcpkg dependencies or the CMake target graph change, refresh the preserved build once with `build.bat rpc --clean` before incremental builds; do not clean for ordinary source edits. The final `build.bat all --clean --test` refreshed the complete graph, including the new project endpoint module and RPC test module.
 - [x] Define narrow owners for project lifecycle, query/index snapshots, listing state, source overlays/generated files, and debugger sessions. BackendService now groups its state into lifecycle, query/index, listing-presentation, and source-presentation bundles while retaining its request lock and existing debugger registry owner.
-- [ ] Extract project/workspace lifecycle methods while keeping `BackendService` public construction and dispatch lock behavior.
+- [x] Extract project status/workspace DTOs and create/close/initialize endpoint orchestration into `ProjectRpcService`; resource ownership remains in `BackendService` callbacks, and the existing dispatch lock stays in place.
 - [x] Extract analysis catalog/options/start methods and protect option defaults and analyzer completeness. `AnalysisRpcService` owns catalog and option DTO mapping while native/legacy execution remains behind the project callback; catalog and run integration checks pass.
 - [ ] Extract function/prototype/CFG/instruction/decompiler/P-Code endpoint methods.
 - [ ] Extract listing queries, row/index helpers, bookmarks, breakpoints, and settings.
 - [x] Move the existing temporary-file write/rename fallback, generated-file permissions, and artifact-cache invalidation into `GeneratedSourceRepository`; add write and publish failure coverage before considering a safer protocol separately.
-- [ ] Extract generated-source text construction and full source-tree reconciliation from `BackendService`.
-- [ ] Extract source maps and address/symbol resolution; preserve entry identities and source ranges.
+- [ ] Extract generated-source text construction and decompiler artifact production from `BackendService`; tree publication/reconciliation is now in `GeneratedSourceTreeService`.
+- [ ] Extract source address/symbol resolution; source-map DTO assembly and range production are now in `SourceMappingService`, with focused source-map coverage retained.
 - [ ] Extract source mutations and ensure canonical writes still pass through `ProjectFacade`.
 - [ ] Extract type/file DTOs, validation, CRUD, impact, and member rebinding.
 - [ ] Extract search, dependency, and reference queries.
 - [x] Compare `BackendService::handle`, method metadata, `Server` notification classification, `API.md`, and frontend contracts for exact method coverage. The 54 direct dispatch names match metadata exactly; all 88 API method names match the TypeScript `RpcMethods` keys. Parameter/result/error/notification semantics remain in the broader contract audit below.
-- [x] Add each new module to [`runtime/rpc/CMakeLists.txt`](runtime/rpc/CMakeLists.txt) and update RPC README navigation for the added `protocol` and `service` packages.
+- [x] Add each new module to [`runtime/rpc/CMakeLists.txt`](runtime/rpc/CMakeLists.txt) and update RPC README navigation for the added `protocol`, `service`, `source`, `debugger`, and `http` packages.
 
 ### Debugger, project, projection, and storage
 
 - [x] Extract debugger DTO serialization while preserving wire shapes. Stateless mappings now live in `runtime/rpc/debugger/dto.cppm`, with process/thread wire-shape regression coverage.
-- [ ] Split live-session, breakpoint/watchpoint, and trace/replay method groups behind the existing debugger session facade.
+- [x] Split trace/replay RPC validation, stepping, continuation, and watchpoint search into `TraceSessionService`, retaining synchronized breakpoint/error callbacks and trace DTO wire shapes.
+- [ ] Split live-session lifecycle and breakpoint/watchpoint mutation handlers behind the existing debugger session facade.
 - [ ] Isolate session worker forwarding/notification ownership and preserve shutdown order.
 - [x] Extract primary binary loading from `ProjectSession`; preserve commit callback, seed ordering, and returned summaries. `PrimaryBinaryLoader` accepts borrowed state and narrow commit/decode callbacks; `ProjectSession` keeps the mutation lock and `build.bat project --clean --test` passes.
 - [x] Extract project analysis lifecycle coordination from the session. `AnalysisCoordinator` owns run markers, native scheduling, legacy aggregation, and event commit sequencing while `ProjectSession` retains the lock and commit callback.
 - [x] Move legacy analysis profile and legacy-event conversion behind an explicit compatibility adapter; keep option and promotion behavior unchanged. `LegacyAnalysisAdapter` owns the temporary analyzer context, 34-analyzer default-profile check, provider-body repair, and optional event mapping; `ProjectSession` retains locking and commits.
-- [ ] Split software-model state/event reduction from query code without changing event schemas or locking.
-- [ ] Add the SQLite statement RAII wrapper and check all bind/step/finalize error paths.
+- [x] Split immutable software-model query operations into `SoftwareModelQuery`; projection-owned reducer state, event ordering, and shared-lock lifetime remain unchanged.
+- [x] Add the SQLite statement RAII wrapper and check bind, step, and explicit-finalize error paths; statement contract coverage includes constraint and no-row failures.
 - [ ] Separate SQLite schema setup, event-family writes, and store transaction/checkpoint orchestration.
 - [ ] Preserve event append/apply/persist/flush/publish order and test replay/checkpoint reconstruction.
 - [ ] Add all moved modules to [`runtime/CMakeLists.txt`](runtime/CMakeLists.txt) or [`runtime/project/CMakeLists.txt`](runtime/project/CMakeLists.txt), as appropriate.
 
 ### Telemetry, cleanup, tests, and documentation
 
-- [ ] Split `ContextSnapshot`, `ContextScope`, `Span`, and `Field` into the dedicated complete class modules listed in section 4F; keep `telemetry.cppm` as a re-export facade.
+- [x] Move public telemetry scalar/value types (`SpanKind`, `Severity`, and `Field`) into `runtime/telemetry/types.cppm`; the `telemetry.cppm` public facade re-exports them.
+- [ ] Split `ContextSnapshot`, `ContextScope`, and `Span` implementations into complete modules; provider/context/logging implementation still resides in `telemetry.cppm`.
 - [ ] Define `detail::make_snapshot` and `detail::snapshot_context` beside `ContextSnapshot`, compile their access/factory seam, and verify the public telemetry facade imports them privately rather than re-exporting them.
 - [ ] Compile and review the acyclic context/provider/span/log module imports before migrating call sites; keep OpenTelemetry SDK types private.
-- [ ] Add `runtime/telemetry/README.md`, update the telemetry CMake file set, and verify existing consumers still import only `recode.runtime.telemetry`.
-- [ ] Add focused HTTP parser/auth/limit coverage before changing its ownership.
+- [x] Add `runtime/telemetry/README.md`, register the value-type module, and keep existing callers on the `recode.runtime.telemetry` facade.
+- [x] Add focused HTTP request-parser, bearer comparison, and header/body limit coverage; isolate pure parser and authentication helpers under `runtime/rpc/http/`.
 - [ ] Preserve `rpc-agent.ps1`/`.bat` discovery, health, authentication, and command-line compatibility while moving HTTP implementation modules.
 - [ ] Decide whether unused analysis/resource/dispatcher modules are supported public imports; remove or consolidate only after that check.
 - [x] Correct the worker-pool shutdown comment and assert the existing queued-work drain behavior. The test proves shutdown first rejects new work while accepted items remain pending, then resolves all accepted futures in deterministic order.
-- [ ] Split RPC integration tests by domain while preserving test names and the existing CTest executable initially.
-- [x] Add comprehensive README files for every new C++ module directory and update affected existing READMEs. Current new `protocol`, `service`, `service/source`, `debugger`, `project/loading`, and `project/analysis` packages have navigation and ownership documentation.
+- [ ] Split the full RPC integration fixture into project/function, listing, source, type, protocol, and debugger domains; debugger/P-Code unit coverage and project endpoint contract tests have been split into standalone modules while the large integration fixture remains.
+- [x] Add comprehensive README files for every new C++ module directory and update affected existing READMEs. New `protocol`, `service`, `service/source`, `debugger`, `http`, `storage/sqlite`, `projections/software_model`, `telemetry`, `project/loading`, and `project/analysis` packages have navigation and ownership documentation.
 - [x] Add and review intent comments on every new/modified class, function, method, fixture, test, and non-obvious invariant. New module declarations and test cases have purpose/contract comments; existing method documentation was retained through the extractions.
-- [x] After implementation edits, format the affected runtime sources first with `format.bat runtime` (includes RPC); review formatter changes before validation. The latest source pass formatted 141 files; rerun if additional code changes are made.
+- [x] After implementation edits, format the affected runtime sources first with `format.bat runtime` (includes RPC); review formatter changes before validation. The final project-endpoint pass formatted 163 files, followed by the full clean build/test gate.
 - [x] Run focused `build.bat runtime --test` after runtime module/test changes; the worker shutdown drain case and runtime suite passed.
 - [x] Run focused `build.bat project --test` after project module/test changes; the project suite passed after loader, legacy-adapter, and coordinator extractions.
-- [x] Run complete `build.bat rpc --test` after RPC module/test changes. The final `build.bat all --test` run includes the complete RPC suite; all 56 registered test groups passed.
-- [x] Run `tidy.bat runtime --check` against the configured build. It processed 1 non-module translation unit and skipped 140 module consumers that clang-tidy cannot parse with MSVC `.ifc` files; this is supplemental coverage, while the full build validates the `.cppm` module graph.
-- [x] Run [`build.bat all --test`](build.bat) after formatting and focused checks as the final full build/test gate; all 56 CTest entries passed.
-- [x] Inspect the complete final diff for API drift, module import cycles, dependency changes, documentation gaps, and accidental unrelated files; no unrelated files or whitespace errors were found.
+- [x] Run complete `build.bat rpc --test` after RPC module/test changes. The final clean full run includes the RPC executable and all new endpoint contract tests; all 56 registered CTest entries passed.
+- [x] Run `tidy.bat runtime --check` against the configured build. It processed 1 non-module translation unit and skipped 162 module consumers that clang-tidy cannot parse with MSVC `.ifc` files; this is supplemental coverage, while the full build validates the `.cppm` module graph.
+- [x] Run [`build.bat all --clean --test`](build.bat) after formatting and focused checks as the final full build/test gate. It passed all 56 CTest entries; total CTest time was 381.06 seconds and the clean build/test command took 521.48 seconds.
+- [x] Inspect the complete phase-2 diff for API drift, module imports, documentation gaps, accidental unrelated files, secrets, and declaration comments. The final diff has no whitespace errors; the 13 applicable module-local review reports and their relative links were checked.
 
 ## 9. Expected outcome
 
-After implementation, endpoint groups and runtime infrastructure should have explicit state owners, stable existing import/API facades, documented dependency direction, and focused test locations. The handwritten JSON parser may be replaced behind a behavior-compatible adapter while retaining the current `JsonValue` storage and, initially, its serializer; retain the parser as well if no library reader fits that boundary simply. Consider a library-owned JSON DOM only as a separately scoped public API migration. The event log, project lifecycle, RPC contract, generated-source behavior, debugger semantics, telemetry propagation, and existing test suite must remain behaviorally compatible. This plan intentionally does not implement any of those changes.
+The target outcome is explicit state ownership for endpoint groups and runtime infrastructure, stable public import/API facades, documented dependency direction, and focused test locations. The handwritten JSON parser may be replaced behind a behavior-compatible adapter while retaining the current `JsonValue` storage and, initially, its serializer; retain the parser as well if no library reader fits that boundary simply. Consider a library-owned JSON DOM only as a separately scoped public API migration. The event log, project lifecycle, RPC contract, generated-source behavior, debugger semantics, telemetry propagation, and existing test suite must remain behaviorally compatible. Work is incremental: completed items are checked above and the unchecked endpoint, persistence, telemetry, and integration-test splits remain future work.
