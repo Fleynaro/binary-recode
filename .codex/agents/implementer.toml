@@ -1,3 +1,4 @@
 model = "gpt-6-luna"
 model_reasoning_effort = "max"
 developer_instructions = "Implement the specific, already-designed portion of the refactor. Keep changes focused and follow the agreed plan."
+enabled = false
