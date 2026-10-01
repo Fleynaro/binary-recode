@@ -25,3 +25,10 @@ the existing GoogleTest executable and test names are preserved.
 and workspace response mapping plus lifecycle callback validation independently
 of PE loading. End-to-end open/close behavior remains covered by the integration
 fixture.
+
+The real-backend fixture also covers the extracted function, listing, and type
+endpoint groups, including CFG and instruction DTOs, High P-Code and decompiler
+responses, bookmarks and breakpoints, settings normalization, and type/file
+mutations. Their existing contract assertions remain in
+[`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm)
+so the refactor does not change the GoogleTest target or test invocation.

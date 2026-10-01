@@ -20,12 +20,24 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
 - [`http/`](http/README.md) contains the pure bounded HTTP request-head parser
   and bearer-token comparison used by the socket listener; platform networking,
   body reads, and discovery remain in `http_server.cppm`.
-- [`service/`](service/README.md) owns extracted service values plus the project
-  lifecycle and analyzer endpoint collaborators; additional endpoint groups
-  remain on the refactoring checklist.
+- [`service/`](service/README.md) owns the function, listing, type, project, and
+  analyzer endpoint collaborators plus their service-owned values.
 - [`service/analysis.cppm`](service/analysis.cppm) maps the analyzer RPC
   catalog, selected options, and result lifecycle around the native project
   callback.
+- [`service/functions.cppm`](service/functions.cppm) owns function metadata and
+  prototype endpoints, prototype search and assignment, CFG and instruction
+  queries, decompiler and High P-Code responses, address resolution, deletion
+  diagnostics, and direct dependency results. The backend provides borrowed
+  snapshots and callbacks for its project, source, and generated-artifact
+  owners.
+- [`service/listing.cppm`](service/listing.cppm) owns listing rows and bounded
+  range/edge queries, bookmarks, breakpoint presentation, and listing settings.
+  The backend retains live-session mapping and synchronization for persisted
+  breakpoints.
+- [`service/types.cppm`](service/types.cppm) owns type/file DTO assembly,
+  validation, CRUD, impact queries, member rebinding, and source-mutation
+  response mapping through narrow project and source-tree callbacks.
 - [`service/source/`](service/source/README.md) contains type rendering,
   artifact values, change-set values, the generated-artifact cache, source-map
   DTO assembly, and source-tree publication/reconciliation. Text/decompiler
@@ -65,13 +77,15 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
   runs asynchronously so another RPC request can pause or inspect a session
   while the target executes. Its event queues back HTTP polling through
   `debug/session/events`; the stdio publisher sends `debug/event` notifications.
-- [`backend_service.cppm`](backend_service.cppm) registers the debugger API,
-  shuts down sessions before service teardown, and maps listing breakpoints
-  between the analyzed PE image and matching loaded runtime module.
-- `cfg/get` serializes persisted block ranges and successor edges, recovering
-  leaders from canonical instruction flow for older snapshots without blocks.
-  `instructions/get` uses the same recovered or persisted blocks to report each
-  instruction's real `blockId` and `isBlockEntry` value.
+- [`backend_service.cppm`](backend_service.cppm) owns runtime resources and
+  request-serialized state, builds narrow endpoint contexts, routes methods to
+  their service groups, shuts down sessions before teardown, and maps persisted
+  listing breakpoints between the analyzed PE image and matching loaded runtime
+  module.
+- `FunctionRpcService` keeps CFG and instruction range responses derived from
+  the same canonical block ownership. It recovers leaders from instruction flow
+  for older snapshots without blocks and reports each instruction's real
+  `blockId` and `isBlockEntry` value.
 - `BackendService` seeds native primitive aliases and the default `Player`
   types for new projects. `types/test_analyzers_integration.h` contains the
   analyzer fixture's struct/class layouts as data-only structures, plus

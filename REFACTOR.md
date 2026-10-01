@@ -277,7 +277,7 @@ Comments must explain invariants and why the surrounding components interact as 
 
 - [x] Add `runtime/rpc/protocol/parameters.cppm` for genuinely shared JSON field validation. Common string/boolean/object/array/numeric/decimal-uint64 readers now share `-32602` diagnostics; debugger endpoints import them without depending on `Server`.
 - [x] Add `runtime/rpc/protocol/methods.cppm` and move write/source-change method metadata into one table.
-- [ ] Establish the backend service object/field ownership and named endpoint handler classes from section 4A before moving handler bodies.
+- [x] Establish backend service object/field ownership and named endpoint handler classes from section 4A before moving handler bodies. `FunctionRpcService`, `ListingRpcService`, and `TypeRpcService` now receive narrow snapshots and callbacks while `BackendService` retains resource ownership, cross-group source composition, and the request lock.
 - [x] Add `runtime/rpc/service/source/type_rendering.cppm`; keep it dependent on core type values and a resolver callback only. It is stateless, imports core and `std` only, and has focused pointer/array/cycle/identifier tests.
 - [ ] Add `GeneratedSourceRepository` and `SourceMutationCoordinator`; enforce endpoint → coordinator → repository → type renderer/query direction and compile before moving reciprocal call paths.
 - [x] Give `ListingRow` its own complete module. It contains the row's fields and construction rules; source-map ownership is tracked separately below.
@@ -294,13 +294,13 @@ Comments must explain invariants and why the surrounding components interact as 
 - [x] Define narrow owners for project lifecycle, query/index snapshots, listing state, source overlays/generated files, and debugger sessions. BackendService now groups its state into lifecycle, query/index, listing-presentation, and source-presentation bundles while retaining its request lock and existing debugger registry owner.
 - [x] Extract project status/workspace DTOs and create/close/initialize endpoint orchestration into `ProjectRpcService`; resource ownership remains in `BackendService` callbacks, and the existing dispatch lock stays in place.
 - [x] Extract analysis catalog/options/start methods and protect option defaults and analyzer completeness. `AnalysisRpcService` owns catalog and option DTO mapping while native/legacy execution remains behind the project callback; catalog and run integration checks pass.
-- [ ] Extract function/prototype/CFG/instruction/decompiler/P-Code endpoint methods.
-- [ ] Extract listing queries, row/index helpers, bookmarks, breakpoints, and settings.
+- [x] Extract function/prototype/CFG/instruction/decompiler/P-Code endpoint methods into `FunctionRpcService`; function prototype commits and generated source/high-P-Code artifacts cross narrow callbacks to the existing project and source owners.
+- [x] Extract listing queries, row/address helpers, bookmarks, breakpoints, and settings into `ListingRpcService`; native session breakpoint mapping and launch/close synchronization remain in `BackendService` behind the listing service callback.
 - [x] Move the existing temporary-file write/rename fallback, generated-file permissions, and artifact-cache invalidation into `GeneratedSourceRepository`; add write and publish failure coverage before considering a safer protocol separately.
 - [ ] Extract generated-source text construction and decompiler artifact production from `BackendService`; tree publication/reconciliation is now in `GeneratedSourceTreeService`.
 - [ ] Extract source address/symbol resolution; source-map DTO assembly and range production are now in `SourceMappingService`, with focused source-map coverage retained.
 - [ ] Extract source mutations and ensure canonical writes still pass through `ProjectFacade`.
-- [ ] Extract type/file DTOs, validation, CRUD, impact, and member rebinding.
+- [x] Extract type/file DTOs, validation, CRUD, impact, member rebinding, and source mutation response mapping into `TypeRpcService`; canonical type changes still commit through `ProjectFacade`.
 - [ ] Extract search, dependency, and reference queries.
 - [x] Compare `BackendService::handle`, method metadata, `Server` notification classification, `API.md`, and frontend contracts for exact method coverage. The 54 direct dispatch names match metadata exactly; all 88 API method names match the TypeScript `RpcMethods` keys. Parameter/result/error/notification semantics remain in the broader contract audit below.
 - [x] Add each new module to [`runtime/rpc/CMakeLists.txt`](runtime/rpc/CMakeLists.txt) and update RPC README navigation for the added `protocol`, `service`, `source`, `debugger`, and `http` packages.

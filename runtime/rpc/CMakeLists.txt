@@ -7,8 +7,11 @@ set(RECODE_RUNTIME_RPC_MODULES
     protocol/methods.cppm
     protocol/parameters.cppm
     service/analysis.cppm
+    service/functions.cppm
     service/listing_row.cppm
+    service/listing.cppm
     service/project.cppm
+    service/types.cppm
     service/source/artifact_change_set.cppm
     service/source/generated_function_artifact.cppm
     service/source/generated_global_symbol.cppm

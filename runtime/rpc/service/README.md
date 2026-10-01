@@ -1,23 +1,38 @@
 # RPC Service Internals
 
-This package contains cohesive service-owned values and, as extraction
-continues, endpoint collaborators for the RPC composition root in
-[`../backend_service.cppm`](../backend_service.cppm). Its extracted values are
-`ListingRow`, which stores indexes into the canonical function, instruction,
-and symbol snapshots held by `BackendService`. Project lifecycle and analyzer
-endpoints use narrow snapshot/callback contexts; generated-source algorithms
-live in the `source/` child package.
+This package contains the endpoint collaborators and service-owned values
+composed by [`../backend_service.cppm`](../backend_service.cppm). Function,
+listing, type, project, and analyzer endpoints receive narrow snapshots and
+callbacks; the composition root retains project/session ownership and the
+request lock. Generated-source algorithms live in the `source/` child package.
 
 ## Navigation
 
 - [`analysis.cppm`](analysis.cppm) owns the built-in analyzer catalog, option
   validation, and analysis response mapping; it invokes project work through a
   narrow callback supplied by the backend composition root.
+- [`functions.cppm`](functions.cppm) owns function metadata and prototype
+  endpoints, prototype search and assignment, address resolution, CFG and
+  instruction queries, decompiler and High P-Code responses, and direct
+  dependencies. Project mutation, generated-artifact retrieval, and source
+  refresh cross narrow callbacks; the project facade and source overlays remain
+  owned by `BackendService`.
+- [`listing.cppm`](listing.cppm) owns listing row projection and range/edge
+  queries, bookmarks, breakpoint presentation, and settings. It borrows the
+  canonical snapshots and marker/settings state; live debugger breakpoint
+  synchronization is a callback into the backend composition root.
 - [`project.cppm`](project.cppm) owns project status/workspace DTO mapping and
   create, close, and initialization endpoint orchestration. It accepts current
   snapshots and narrow lifecycle callbacks; project resource ownership remains
   with `BackendService`.
-- [`listing_row.cppm`](listing_row.cppm) defines the complete `ListingRow` value.
+- [`types.cppm`](types.cppm) owns type and generated-file DTOs, descriptor
+  validation, CRUD, impact queries, member rebinding, and source-mutation
+  responses. It commits canonical changes through `ProjectFacade` and asks the
+  backend for type display names, durable timestamps, and the refreshed source
+  tree through narrow callbacks.
+- [`listing_row.cppm`](listing_row.cppm) defines the complete `ListingRow`
+  value and its shared address projection over borrowed function, instruction,
+  and symbol snapshots.
 - [`source/`](source/README.md) contains stateless generated-source support;
   its type renderer depends on core descriptors and a borrowed resolver, while
   its repository owns the process-local generated artifact cache.
@@ -30,14 +45,17 @@ live in the `source/` child package.
 
 `ListingRow` is a non-owning index value. Its indexes are valid only while the
 snapshot vectors owned by the composing `BackendService` remain unchanged; the
-existing request lock protects the row and those vectors together. The module
-depends only on the C++ standard library and imports no RPC JSON or project
-facade types. Source algorithms live under `source/`; the backend adapts its
-current project state to narrow value/callback interfaces.
+existing request lock protects the row and those vectors together. Endpoint
+contexts borrow those vectors and process-local overlays only for the current
+serialized request. The function, listing, and type services do not own the
+project facade, debugger registry, or generated-source repository. Source
+algorithms live under `source/`; the backend adapts those resources to narrow
+callbacks.
 
 ## Build and tests
 
 The module is registered in the RPC CMake module file set. Use
 `build.bat rpc --test` from the repository root to compile the RPC target and
-run its contract and integration tests, including the isolated project endpoint
-contracts in [`tests/project_endpoint_tests.cppm`](../tests/project_endpoint_tests.cppm).
+run its contract and integration tests. The real-backend integration fixture
+covers function, listing, and type endpoint behavior; isolated project endpoint
+contracts live in [`tests/project_endpoint_tests.cppm`](../tests/project_endpoint_tests.cppm).

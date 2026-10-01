@@ -1,0 +1,533 @@
+export module recode.runtime.rpc.service.listing;
+
+import recode.core;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.protocol.error;
+import recode.runtime.rpc.service.listing_row;
+import std;
+
+export namespace recode::runtime::rpc::service {
+
+namespace core = recode::core;
+using recode::runtime::rpc::JsonValue;
+using recode::runtime::rpc::object;
+using recode::runtime::rpc::RpcError;
+using recode::runtime::rpc::service::ListingRow;
+
+/// Supplies immutable listing snapshots, process-local marker state, and narrow presentation callbacks.
+struct ListingRpcContext final {
+    const std::vector<core::FunctionSnapshot>& functions;
+    const std::vector<core::Instruction>& instructions;
+    const std::vector<core::Symbol>& symbols;
+    const std::vector<ListingRow>& listing_rows;
+    const std::vector<std::size_t>& instruction_positions;
+    const std::string& image_id;
+    const std::uint64_t& listing_version;
+    JsonValue::Array& bookmarks;
+    JsonValue::Array& breakpoints;
+    JsonValue& settings;
+    std::uint64_t& marker_sequence;
+    std::uint64_t& service_timestamp;
+    std::function<void(const JsonValue&)> validate_image;
+    std::function<core::Address(std::string_view)> parse_address;
+    std::function<std::string(const core::Address&)> address_string;
+    std::function<JsonValue(const core::FunctionSnapshot&)> listing_function;
+    std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*)> instruction_value;
+    std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> synchronize_listing_address;
+
+    /// Binds query/state references and callbacks for one request protected by the backend request lock.
+    ListingRpcContext(
+        const std::vector<core::FunctionSnapshot>& active_functions,
+        const std::vector<core::Instruction>& active_instructions, const std::vector<core::Symbol>& active_symbols,
+        const std::vector<ListingRow>& active_rows, const std::vector<std::size_t>& active_instruction_positions,
+        const std::string& active_image_id, const std::uint64_t& active_listing_version,
+        JsonValue::Array& active_bookmarks, JsonValue::Array& active_breakpoints, JsonValue& active_settings,
+        std::uint64_t& active_marker_sequence, std::uint64_t& active_service_timestamp,
+        std::function<void(const JsonValue&)> image_validator,
+        std::function<core::Address(std::string_view)> address_parser,
+        std::function<std::string(const core::Address&)> address_formatter,
+        std::function<JsonValue(const core::FunctionSnapshot&)> function_formatter,
+        std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*)> instruction_formatter,
+        std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> breakpoint_synchronizer)
+        : functions(active_functions), instructions(active_instructions), symbols(active_symbols),
+          listing_rows(active_rows), instruction_positions(active_instruction_positions), image_id(active_image_id),
+          listing_version(active_listing_version), bookmarks(active_bookmarks), breakpoints(active_breakpoints),
+          settings(active_settings), marker_sequence(active_marker_sequence),
+          service_timestamp(active_service_timestamp), validate_image(std::move(image_validator)),
+          parse_address(std::move(address_parser)), address_string(std::move(address_formatter)),
+          listing_function(std::move(function_formatter)), instruction_value(std::move(instruction_formatter)),
+          synchronize_listing_address(std::move(breakpoint_synchronizer)) {}
+};
+
+/// Implements listing queries, row projection, process-local markers, settings, and breakpoint presentation.
+class ListingRpcService final {
+public:
+    /// Creates an endpoint service over the active listing snapshot and presentation state.
+    explicit ListingRpcService(ListingRpcContext context) : context_(std::move(context)) {}
+
+    /// Creates normalized settings defaults shared by new projects and the listing settings endpoint.
+    [[nodiscard]] static JsonValue default_settings() {
+        return object({
+            {"showPCode", true},
+            {"showAddresses", true},
+            {"showHexBytes", true},
+            {"showEolComments", true},
+            {"showXRefs", true},
+            {"showJumpArrows", true},
+            {"showFunctionHeaders", true},
+            {"showDataTypes", true},
+            {"showBreakpoints", true},
+            {"showBookmarks", true},
+            {"maxPCodeLines", std::int64_t{20}},
+            {"columnWidths",
+             object({{"address", std::int64_t{128}}, {"bytes", std::int64_t{160}}, {"code", std::int64_t{120}}})},
+        });
+    }
+
+    /// Returns the address used to order one canonical listing row.
+    [[nodiscard]] core::Address listing_row_address(const ListingRow& row) const {
+        return recode::runtime::rpc::service::listing_row_address(row, context_.functions, context_.instructions,
+                                                                  context_.symbols);
+    }
+
+    /// Returns the listing position containing an address, preferring a
+    /// selectable instruction when the address is an exact function entry.
+    [[nodiscard]] std::optional<std::size_t> listing_position(const core::Address& address) const {
+        for (std::size_t position = 0; position < context_.listing_rows.size(); ++position) {
+            const auto& row = context_.listing_rows[position];
+            if (row.function_header)
+                continue;
+            if (row.data_row) {
+                if (row.symbol_index < context_.symbols.size() && context_.symbols[row.symbol_index].address == address)
+                    return position;
+                continue;
+            }
+            if (row.instruction_index >= context_.instructions.size())
+                continue;
+            const auto& instruction = context_.instructions[row.instruction_index];
+            const auto start = instruction.key.address.offset;
+            const auto end = start + std::max<std::uint64_t>(instruction.length, 1U);
+            if (instruction.key.address.space == address.space && address.offset >= start && address.offset < end)
+                return position;
+        }
+        for (std::size_t position = 0; position < context_.listing_rows.size(); ++position) {
+            const auto& row = context_.listing_rows[position];
+            if (row.function_header && row.function_index < context_.functions.size() &&
+                context_.functions[row.function_index].key.entry == address)
+                return position;
+        }
+        return std::nullopt;
+    }
+
+    /// Converts one indexed listing row into the complete frontend entry DTO.
+    [[nodiscard]] JsonValue listing_row_value(const ListingRow& row, std::size_t position) const {
+        if (row.function_header) {
+            if (row.function_index >= context_.functions.size())
+                throw RpcError{-32001, "Listing function header is out of range"};
+            const auto& function = context_.functions[row.function_index];
+            return object({{"id", "header." + function.key.entity.value()},
+                           {"position", static_cast<std::int64_t>(position)},
+                           {"address", context_.address_string(function.key.entry)},
+                           {"byteLength", std::int64_t{0}},
+                           {"bytes", ""},
+                           {"region", "CODE"},
+                           {"xrefs", JsonValue::Array{}},
+                           {"kind", "function-header"},
+                           {"function", context_.listing_function(function)},
+                           {"eolComment", "entry point"}});
+        }
+        if (row.data_row) {
+            if (row.symbol_index >= context_.symbols.size() || !context_.symbols[row.symbol_index].address)
+                throw RpcError{-32001, "Listing data row is out of range"};
+            const auto& symbol = context_.symbols[row.symbol_index];
+            return object({{"id", "data." + symbol.id.value()},
+                           {"position", static_cast<std::int64_t>(position)},
+                           {"address", context_.address_string(*symbol.address)},
+                           {"byteLength", std::int64_t{1}},
+                           {"bytes", ""},
+                           {"region", "DATA"},
+                           {"xrefs", JsonValue::Array{}},
+                           {"kind", "data"},
+                           {"dataTypeId", "type.external"},
+                           {"dataTypeName", "external symbol"},
+                           {"dataTypeKind", "pointer"},
+                           {"value", symbol.name},
+                           {"children", JsonValue::Array{}},
+                           {"expandable", false}});
+        }
+        if (row.instruction_index >= context_.instructions.size())
+            throw RpcError{-32001, "Listing instruction row is out of range"};
+        const auto& instruction = context_.instructions[row.instruction_index];
+        const auto* owner = static_cast<const core::FunctionSnapshot*>(nullptr);
+        for (const auto& function : context_.functions)
+            if (function.body.contains(instruction.key.address)) {
+                owner = &function;
+                break;
+            }
+        auto result = context_.instruction_value(instruction, owner).object();
+        result.emplace("id", "entry." + context_.address_string(instruction.key.address));
+        result.emplace("position", static_cast<std::int64_t>(position));
+        result.emplace("byteLength", static_cast<std::int64_t>(instruction.length));
+        result.emplace("region", "CODE");
+        result.emplace("xrefs", JsonValue::Array{});
+        result.emplace("kind", "instruction");
+        result.emplace("functionId", owner ? owner->key.entity.value() : "");
+        result.emplace("registers", JsonValue::Array{});
+        if (instruction.flow.target) {
+            result.emplace("branchTarget", context_.address_string(*instruction.flow.target));
+            switch (instruction.flow.kind) {
+                case core::FlowKind::conditional_branch:
+                    result.emplace("branchKind", "conditional");
+                    break;
+                case core::FlowKind::call:
+                case core::FlowKind::conditional_call:
+                case core::FlowKind::indirect_call:
+                    result.emplace("branchKind", "call");
+                    break;
+                default:
+                    result.emplace("branchKind", "unconditional");
+                    break;
+            }
+        }
+        return JsonValue{std::move(result)};
+    }
+
+    /// Returns the logical listing document backed by real instruction rows.
+    [[nodiscard]] JsonValue listing_info(const JsonValue& params) const {
+        context_.validate_image(params);
+        return object({{"imageId", context_.image_id},
+                       {"entryCount", static_cast<std::int64_t>(context_.listing_rows.size())},
+                       {"firstAddress", first_address()},
+                       {"lastAddress", last_address()},
+                       {"version", static_cast<std::int64_t>(context_.listing_version)},
+                       {"settings", context_.settings}});
+    }
+
+    /// Returns a bounded logical listing range over canonical instructions.
+    [[nodiscard]] JsonValue listing_range(const JsonValue& params) const {
+        context_.validate_image(params);
+        const auto* start = params.find("startPosition");
+        const auto* count = params.find("count");
+        if (start == nullptr || count == nullptr || !start->is_number() || !count->is_number() ||
+            start->integer() < 0 || count->integer() <= 0)
+            throw RpcError{-32602, "listing range requires non-negative start and positive count"};
+        const auto begin =
+            std::min<std::size_t>(static_cast<std::size_t>(start->integer()), context_.listing_rows.size());
+        const auto end =
+            std::min<std::size_t>(begin + std::min<std::size_t>(static_cast<std::size_t>(count->integer()), 512U),
+                                  context_.listing_rows.size());
+        JsonValue::Array entries;
+        for (std::size_t position = begin; position < end; ++position) {
+            entries.push_back(listing_row_value(context_.listing_rows[position], position));
+        }
+        return object({{"imageId", context_.image_id},
+                       {"startPosition", static_cast<std::int64_t>(begin)},
+                       {"endPosition", static_cast<std::int64_t>(end)},
+                       {"entries", std::move(entries)},
+                       {"version", static_cast<std::int64_t>(context_.listing_version)}});
+    }
+
+    /// Resolves a real instruction address through the sorted listing index.
+    [[nodiscard]] JsonValue listing_resolve_position(const JsonValue& params) const {
+        context_.validate_image(params);
+        const auto address = context_.parse_address(required_string(params, "address"));
+        const auto position = listing_position(address);
+        if (!position)
+            throw RpcError{-32602, "Address does not identify a listing entry"};
+        const auto& row = context_.listing_rows[*position];
+        const auto resolved_address = row.function_header ? context_.functions[row.function_index].key.entry
+                                      : row.data_row      ? *context_.symbols[row.symbol_index].address
+                                                          : context_.instructions[row.instruction_index].key.address;
+        return object(
+            {{"imageId", context_.image_id},
+             {"position", static_cast<std::int64_t>(*position)},
+             {"entryId", row.function_header ? "header." + context_.functions[row.function_index].key.entity.value()
+                         : row.data_row      ? "data." + context_.symbols[row.symbol_index].id.value()
+                                             : "entry." + context_.address_string(resolved_address)},
+             {"address", context_.address_string(resolved_address)}});
+    }
+
+    /// Returns bounded real control-flow edges derived from decoded instruction
+    /// targets and fallthrough metadata.
+    [[nodiscard]] JsonValue listing_edges(const JsonValue& params) const {
+        context_.validate_image(params);
+        const auto* start = params.find("startPosition");
+        const auto* end = params.find("endPosition");
+        if (start == nullptr || end == nullptr || !start->is_number() || !end->is_number())
+            throw RpcError{-32602, "listing edges require startPosition and endPosition"};
+        const auto range_start = static_cast<std::size_t>(std::max<std::int64_t>(0, start->integer()));
+        const auto range_end = std::min<std::size_t>(
+            context_.listing_rows.size(), static_cast<std::size_t>(std::max<std::int64_t>(0, end->integer())));
+        JsonValue::Array edges;
+        const auto append_edge = [&](std::size_t source_index, const core::Address& target, std::string_view kind,
+                                     std::string_view reference_type, std::string_view source_kind,
+                                     std::string_view label) {
+            const auto source_position = context_.instruction_positions[source_index];
+            const auto target_position = listing_position(target);
+            if (!target_position || (source_position < range_start && *target_position < range_start) ||
+                (source_position >= range_end && *target_position >= range_end))
+                return;
+            const auto& source = context_.instructions[source_index];
+            const auto source_id = "entry." + context_.address_string(source.key.address);
+            const auto target_row = context_.listing_rows[*target_position];
+            const auto target_address =
+                target_row.function_header ? context_.functions[target_row.function_index].key.entry
+                : target_row.data_row      ? *context_.symbols[target_row.symbol_index].address
+                                           : context_.instructions[target_row.instruction_index].key.address;
+            const auto target_id = target_row.function_header
+                                       ? "header." + context_.functions[target_row.function_index].key.entity.value()
+                                   : target_row.data_row
+                                       ? "data." + context_.symbols[target_row.symbol_index].id.value()
+                                       : "entry." + context_.address_string(target_address);
+            edges.push_back(object({{"id", "edge." + source_id + "." + target_id + "." + std::string(reference_type)},
+                                    {"sourceId", source_id},
+                                    {"targetId", target_id},
+                                    {"sourceAddress", context_.address_string(source.key.address)},
+                                    {"targetAddress", context_.address_string(target_address)},
+                                    {"sourcePosition", static_cast<std::int64_t>(source_position)},
+                                    {"targetPosition", static_cast<std::int64_t>(*target_position)},
+                                    {"kind", std::string(kind)},
+                                    {"referenceType", std::string(reference_type)},
+                                    {"sourceInstructionKind", std::string(source_kind)},
+                                    {"sourceMnemonic", source.mnemonic},
+                                    {"label", std::string(label)}}));
+        };
+        for (std::size_t index = 0; index < context_.instructions.size(); ++index) {
+            const auto& instruction = context_.instructions[index];
+            if (instruction.flow.target) {
+                switch (instruction.flow.kind) {
+                    case core::FlowKind::conditional_branch:
+                        append_edge(index, *instruction.flow.target, "conditional", "jump", "conditional-branch",
+                                    "conditional branch");
+                        break;
+                    case core::FlowKind::call:
+                    case core::FlowKind::conditional_call:
+                    case core::FlowKind::indirect_call:
+                        append_edge(index, *instruction.flow.target, "call", "call", "call", "call");
+                        break;
+                    case core::FlowKind::branch:
+                    case core::FlowKind::indirect_branch:
+                        append_edge(index, *instruction.flow.target, "unconditional", "jump", "unconditional-branch",
+                                    "jump");
+                        break;
+                    case core::FlowKind::none:
+                    case core::FlowKind::return_op:
+                        break;
+                }
+            }
+        }
+        if (edges.size() > 512U)
+            edges.resize(512U);
+        return object({{"imageId", context_.image_id},
+                       {"edges", std::move(edges)},
+                       {"version", static_cast<std::int64_t>(context_.listing_version)}});
+    }
+
+    /// Returns persisted process-local bookmarks.
+    [[nodiscard]] JsonValue listing_bookmarks() const {
+        return context_.bookmarks;
+    }
+
+    /// Creates a validated process-local bookmark for a real listing row.
+    [[nodiscard]] JsonValue bookmark_create(const JsonValue& params) {
+        const auto entry = required_string(params, "entryId");
+        const auto address = required_string(params, "address");
+        validate_entry(entry, address);
+        const auto color = required_string(params, "color");
+        if (!valid_color(color))
+            throw RpcError{-32602, "Invalid bookmark color"};
+        const auto comment = required_string(params, "comment");
+        const auto id = "bookmark." + std::to_string(++context_.marker_sequence);
+        const auto last_modified = current_time_millis();
+        auto bookmark = object({{"id", id},
+                                {"entryId", entry},
+                                {"address", address},
+                                {"color", color},
+                                {"comment", comment},
+                                {"lastModified", static_cast<std::int64_t>(last_modified)}});
+        context_.bookmarks.push_back(bookmark);
+        return bookmark;
+    }
+
+    /// Updates one bookmark by stable ID.
+    [[nodiscard]] JsonValue bookmark_update(const JsonValue& params) {
+        const auto id = required_string(params, "bookmarkId");
+        for (auto& bookmark : context_.bookmarks) {
+            if (bookmark.at("id").string() != id)
+                continue;
+            const auto color = required_string(params, "color");
+            if (!valid_color(color))
+                throw RpcError{-32602, "Invalid bookmark color"};
+            bookmark.object()["color"] = color;
+            bookmark.object()["comment"] = required_string(params, "comment");
+            bookmark.object()["lastModified"] = static_cast<std::int64_t>(current_time_millis());
+            return bookmark;
+        }
+        throw RpcError{-32602, "Unknown bookmark"};
+    }
+
+    /// Deletes one bookmark by stable ID.
+    [[nodiscard]] JsonValue bookmark_delete(const JsonValue& params) {
+        const auto id = required_string(params, "bookmarkId");
+        const auto iterator =
+            std::ranges::find(context_.bookmarks, id, [](const auto& bookmark) { return bookmark.at("id").string(); });
+        if (iterator == context_.bookmarks.end())
+            throw RpcError{-32602, "Unknown bookmark"};
+        context_.bookmarks.erase(iterator);
+        return object({{"bookmarkId", id}});
+    }
+
+    /// Returns persisted process-local breakpoints.
+    [[nodiscard]] JsonValue listing_breakpoints() const {
+        return context_.breakpoints;
+    }
+
+    /// Creates, updates, or removes one validated breakpoint.
+    [[nodiscard]] JsonValue breakpoint_set(const JsonValue& params) {
+        const auto entry = required_string(params, "entryId");
+        const auto address = required_string(params, "address");
+        validate_entry(entry, address);
+        const auto enabled = params.find("enabled");
+        if (enabled == nullptr || !enabled->is_boolean())
+            throw RpcError{-32602, "enabled must be boolean"};
+        const auto* requested_name = params.find("name");
+        if (requested_name != nullptr && (!requested_name->is_string() || requested_name->string().empty() ||
+                                          requested_name->string().size() > 128U))
+            throw RpcError{-32602, "name must contain between one and 128 characters"};
+        const auto* requested_one_shot = params.find("oneShot");
+        if (requested_one_shot != nullptr && !requested_one_shot->is_boolean())
+            throw RpcError{-32602, "oneShot must be boolean"};
+        const auto iterator = std::ranges::find_if(
+            context_.breakpoints, [&](const auto& breakpoint) { return breakpoint.at("entryId").string() == entry; });
+        if (!enabled->boolean()) {
+            const auto removed_address =
+                iterator == context_.breakpoints.end() ? address : iterator->at("address").string();
+            if (iterator != context_.breakpoints.end())
+                context_.breakpoints.erase(iterator);
+            context_.synchronize_listing_address(removed_address, false, std::nullopt, false);
+            return JsonValue{};
+        }
+        const auto one_shot = requested_one_shot != nullptr ? requested_one_shot->boolean()
+                              : iterator != context_.breakpoints.end() && iterator->find("oneShot") != nullptr
+                                  ? iterator->at("oneShot").boolean()
+                                  : false;
+        if (iterator != context_.breakpoints.end()) {
+            const auto old_address = iterator->at("address").string();
+            iterator->object()["address"] = address;
+            if (requested_name != nullptr)
+                iterator->object()["name"] = requested_name->string();
+            if (iterator->find("name") == nullptr)
+                iterator->object()["name"] = "Breakpoint at " + address;
+            iterator->object()["oneShot"] = one_shot;
+            iterator->object()["lastModified"] = static_cast<std::int64_t>(current_time_millis());
+            if (old_address != address)
+                context_.synchronize_listing_address(old_address, false, std::nullopt, false);
+            context_.synchronize_listing_address(address, true, std::nullopt, one_shot);
+            return *iterator;
+        }
+        const auto name = requested_name == nullptr ? "Breakpoint at " + address : requested_name->string();
+        auto breakpoint = object({{"id", "breakpoint." + std::to_string(++context_.marker_sequence)},
+                                  {"entryId", entry},
+                                  {"address", address},
+                                  {"name", name},
+                                  {"oneShot", one_shot},
+                                  {"enabled", true},
+                                  {"lastModified", static_cast<std::int64_t>(current_time_millis())}});
+        context_.breakpoints.push_back(breakpoint);
+        context_.synchronize_listing_address(address, true, std::nullopt, one_shot);
+        return breakpoint;
+    }
+
+    /// Returns current normalized listing settings.
+    [[nodiscard]] JsonValue settings_get() const {
+        return context_.settings;
+    }
+
+    /// Validates and stores normalized listing settings.
+    [[nodiscard]] JsonValue settings_set(const JsonValue& params) {
+        if (!params.is_object())
+            throw RpcError{-32602, "Listing settings must be an object"};
+        const auto& defaults = default_settings();
+        const auto boolean_keys = {"showPCode",       "showAddresses",  "showHexBytes",        "showEolComments",
+                                   "showXRefs",       "showJumpArrows", "showFunctionHeaders", "showDataTypes",
+                                   "showBreakpoints", "showBookmarks"};
+        auto normalized = defaults.object();
+        for (const auto key : boolean_keys) {
+            const auto* value = params.find(key);
+            if (value == nullptr || !value->is_boolean())
+                throw RpcError{-32602, "Listing settings member must be boolean: " + std::string(key)};
+            normalized[key] = *value;
+        }
+        const auto* max_pcode_lines = params.find("maxPCodeLines");
+        if (max_pcode_lines == nullptr || !max_pcode_lines->is_number())
+            throw RpcError{-32602, "maxPCodeLines must be an integer"};
+        normalized["maxPCodeLines"] = std::clamp(max_pcode_lines->integer(), std::int64_t{1}, std::int64_t{1000});
+        const auto* column_widths = params.find("columnWidths");
+        if (column_widths == nullptr || !column_widths->is_object())
+            throw RpcError{-32602, "columnWidths must be an object"};
+        auto normalized_widths = defaults.at("columnWidths").object();
+        const auto width_limits = std::array<std::tuple<std::string_view, std::int64_t, std::int64_t>, 3>{
+            {{"address", 80, 240}, {"bytes", 96, 240}, {"code", 64, 180}}};
+        for (const auto& [key, minimum, maximum] : width_limits) {
+            const auto* width = column_widths->find(key);
+            if (width == nullptr || !width->is_number())
+                throw RpcError{-32602, "column width must be an integer: " + std::string(key)};
+            normalized_widths[std::string(key)] = std::clamp(width->integer(), minimum, maximum);
+        }
+        normalized["columnWidths"] = JsonValue{std::move(normalized_widths)};
+        context_.settings = JsonValue{std::move(normalized)};
+        return context_.settings;
+    }
+
+private:
+    ListingRpcContext context_;
+
+    /// Validates that the entry ID and address identify the same real instruction row.
+    void validate_entry(std::string_view entry, std::string_view address) const {
+        const auto parsed = context_.parse_address(address);
+        const auto iterator = std::ranges::find_if(context_.instructions, [&](const auto& instruction) {
+            return "entry." + context_.address_string(instruction.key.address) == entry &&
+                   instruction.key.address == parsed;
+        });
+        if (iterator == context_.instructions.end())
+            throw RpcError{-32602, "Listing entry and address do not identify the same instruction"};
+    }
+
+    /// Returns whether a marker color is part of the frontend contract.
+    [[nodiscard]] static bool valid_color(std::string_view color) {
+        return color == "blue" || color == "green" || color == "yellow" || color == "red" || color == "purple";
+    }
+
+    /// Advances the stable service timestamp beyond both wall-clock time and the previous emitted marker time.
+    [[nodiscard]] std::uint64_t current_time_millis() {
+        const auto wall_clock = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        context_.service_timestamp = std::max(wall_clock, context_.service_timestamp + 1U);
+        return context_.service_timestamp;
+    }
+
+    /// Returns the first listing row address, or zero when the listing has no entries.
+    [[nodiscard]] std::string first_address() const {
+        return context_.listing_rows.empty()
+                   ? "0x0"
+                   : context_.address_string(listing_row_address(context_.listing_rows.front()));
+    }
+
+    /// Returns the last listing row address, or zero when the listing has no entries.
+    [[nodiscard]] std::string last_address() const {
+        return context_.listing_rows.empty()
+                   ? "0x0"
+                   : context_.address_string(listing_row_address(context_.listing_rows.back()));
+    }
+
+    /// Reads a required non-empty string from listing parameters.
+    [[nodiscard]] static std::string required_string(const JsonValue& value, std::string_view key) {
+        const auto* member = value.find(key);
+        if (member == nullptr || !member->is_string() || member->string().empty())
+            throw RpcError{-32602, "Missing or invalid parameter: " + std::string(key)};
+        return member->string();
+    }
+};
+
+} // namespace recode::runtime::rpc::service
