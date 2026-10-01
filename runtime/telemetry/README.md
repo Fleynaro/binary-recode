@@ -19,7 +19,7 @@ value types while keeping OpenTelemetry SDK headers and provider handles private
   [`../README.md`](../README.md), including
   [`../workers/`](../workers/README.md) for queued context restoration.
 - Telemetry environment and deployment behavior:
-  [`../../OBSERVABILITY.md`](../../OBSERVABILITY.md) and the environment table
+  [`../../docs/OBSERVABILITY.md`](../../docs/OBSERVABILITY.md) and the environment table
   in [`../../AGENTS.md`](../../AGENTS.md).
 - Supported build and validation entry point:
   [`../../build.bat`](../../build.bat), with the `runtime` mode and runtime

@@ -1,6 +1,6 @@
 # Event Store
 
-The event-store modules implement the authoritative project history described by [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md).
+The event-store modules implement the authoritative project history described by [`../../docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md).
 
 - [`event_codec.cppm`](event_codec.cppm) encodes explicit metadata and payload fields rather than object layouts.
 - [`append_only_log.cppm`](append_only_log.cppm) writes framed records to `events.log`, assigns global sequence/event IDs, detects checksum failures, and truncates only an incomplete final frame.

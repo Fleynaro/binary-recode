@@ -1,4 +1,4 @@
-﻿# Independent Two-Commit Code Review
+# Independent Two-Commit Code Review
 
 ## Review Metadata
 
@@ -283,13 +283,13 @@
 ### LOW-002: Architecture specification contains stale pre-migration build evidence
 
 - [ ] **Remediation status:** Open.
-- **Source reference:** `ARCHITECTURE.md:40-48`, especially line 44, which says the build adds `features` and lacks the core/runtime graph, contradicting the current `CMakeLists.txt:13-18`.
+- **Source reference:** `docs/ARCHITECTURE.md:40-48`, especially line 44, which says the build adds `features` and lacks the core/runtime graph, contradicting the current `CMakeLists.txt:13-18`.
 - **Affected component:** Architecture documentation and review traceability.
 - **Technical evidence:** The document says the current build is still the former feature graph while the committed migration removed that graph and added core/runtime/services/tests.
 - **Expected behavior:** Architecture evidence should describe the current committed source and target graph.
 - **Actual behavior:** Readers can follow incorrect feature paths or infer that core/runtime were not implemented.
 - **Impact:** Review and maintenance decisions may be based on obsolete dependency information.
-- **Reproduction/failure scenario:** Follow the build-root evidence table from `ARCHITECTURE.md`; it points to behavior that no longer matches `CMakeLists.txt`.
+- **Reproduction/failure scenario:** Follow the build-root evidence table from `docs/ARCHITECTURE.md`; it points to behavior that no longer matches `CMakeLists.txt`.
 - **Root cause:** Migration updated service documentation but not all architecture evidence sections.
 - **Recommended fix:** Refresh stale tables and distinguish historical migration notes from current implementation facts.
 - **Regression risks:** Documentation links and source references must be rechecked after future moves.

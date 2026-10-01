@@ -8,7 +8,7 @@ Study commit `08a5162` (`feat(observability): add distributed tracing and local 
 
 - 2026-09-24 13:16:41 UTC: Task started; inspected repository status and the target commit summary.
 - 2026-09-24: Created paired backend/frontend worktrees with `scripts/create_agent_worktree.bat observability-logs`; backend work is isolated on `re/observability-logs` at the requested commit.
-- 2026-09-24: Reviewed `OBSERVABILITY.md`, the telemetry API, existing instrumentation, decompiler service/native stage boundaries, and project/loader/Sleigh/BSim runtime paths. Confirmed that the backend had only nine structured-log call sites, mainly RPC and worker errors, despite broader span coverage.
+- 2026-09-24: Reviewed `docs/OBSERVABILITY.md`, the telemetry API, existing instrumentation, decompiler service/native stage boundaries, and project/loader/Sleigh/BSim runtime paths. Confirmed that the backend had only nine structured-log call sites, mainly RPC and worker errors, despite broader span coverage.
 - 2026-09-24: Added aggregate lifecycle logs and recoverable/failure diagnostics across decompiler, project runtime, PE loading, Sleigh, and BSim. Formatted the affected runtime and service modules.
 - 2026-09-24 13:22:17 UTC: Completed initial formatting/diff check and began focused `build.bat project` validation in the isolated worktree.
 - 2026-09-24: `build.bat project` succeeded; the project end-to-end test passed. `build.bat bsim` and both registered BSim tests also passed.

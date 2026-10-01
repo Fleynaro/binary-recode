@@ -128,7 +128,7 @@ The project uses environment variables. Keep this table up to date.
 - Instrument meaningful operation, service, RPC, and worker boundaries with spans, and emit structured logs for important lifecycle transitions, outcomes, and failures. Correlate logs and spans with the operation ID and propagate the active context across RPC calls and queued or asynchronous work.
 - Record useful bounded attributes, result categories, and sanitized errors. Never include secrets, raw binary contents, or full request/response payloads; do not turn high-cardinality values into indexed labels.
 - Instrument aggregate and stage boundaries rather than hot per-item loops. Pure helpers do not need artificial spans or logs when their caller already instruments the meaningful operation.
-- Use the existing API in [`runtime/telemetry.cppm`](runtime/telemetry.cppm) and follow [`OBSERVABILITY.md`](OBSERVABILITY.md). Include focused telemetry/context-propagation coverage when the feature changes those contracts or boundaries.
+- Use the existing API in [`runtime/telemetry.cppm`](runtime/telemetry.cppm) and follow [`OBSERVABILITY.md`](docs/OBSERVABILITY.md). Include focused telemetry/context-propagation coverage when the feature changes those contracts or boundaries.
 
 ## Code Quality
 

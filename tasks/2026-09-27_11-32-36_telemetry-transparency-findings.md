@@ -89,7 +89,7 @@ These reads generally had one rpc.server span and no exact operation logs. Their
 
 ### High — Tempo cannot find a trace by the documented operation ID
 
-[runtime/rpc/API.md](../runtime/rpc/API.md) and [OBSERVABILITY.md](../OBSERVABILITY.md) document operation ID as the key for Loki-to-Tempo correlation and a Tempo query on span.recode.operation_id. For inspected mutations, Loki structured metadata retained the operation ID, but retrieved Tempo spans did not, and the documented Tempo filter returned no results. Search by rpc.method and direct lookup by response trace ID worked.
+[runtime/rpc/API.md](../runtime/rpc/API.md) and [OBSERVABILITY.md](../docs/OBSERVABILITY.md) document operation ID as the key for Loki-to-Tempo correlation and a Tempo query on span.recode.operation_id. For inspected mutations, Loki structured metadata retained the operation ID, but retrieved Tempo spans did not, and the documented Tempo filter returned no results. Search by rpc.method and direct lookup by response trace ID worked.
 
 The span constructor in [runtime/telemetry.cppm](../runtime/telemetry.cppm) sets recode.operation_id. [observability/collector/config.yaml](../observability/collector/config.yaml) has memory_limiter and batch processors and no explicit attribute-removal processor. The point where the attribute disappears remains unproven; this is an observed export/query discrepancy, not a confirmed root cause.
 
@@ -134,13 +134,13 @@ These are audit recommendations; no code was changed.
 - Visual VS Code inspection was unavailable; launch output and live RPC discovery confirmed startup.
 - Calls were made directly through HTTP from rpc-agent. No matching recode-vscode Loki logs were found, so this sample mainly measures backend telemetry.
 - Loki index-level statistics returned zero entries in a window where direct filtered queries returned logs. The reason is unknown; exact operation queries and trace retrieval worked.
-- TRACE snapshots contain binary-derived text. The policy describes the 64 KiB per-record cap and trust implications in [OBSERVABILITY.md](../OBSERVABILITY.md).
+- TRACE snapshots contain binary-derived text. The policy describes the 64 KiB per-record cap and trust implications in [OBSERVABILITY.md](../docs/OBSERVABILITY.md).
 - No automated tests were run because this was an investigation-only task and no code changed. The real-ready launch/build completed successfully.
 
 ## Source References
 
 - [Expanded decompiler trace task](2026-09-24_16-27-00_decompiler-trace-internals.md)
 - [RPC API](../runtime/rpc/API.md), [RPC server](../runtime/rpc/server.cppm), [RPC backend service](../runtime/rpc/backend_service.cppm)
-- [Telemetry implementation](../runtime/telemetry.cppm), [observability policy](../OBSERVABILITY.md), [collector configuration](../observability/collector/config.yaml)
+- [Telemetry implementation](../runtime/telemetry.cppm), [observability policy](../docs/OBSERVABILITY.md), [collector configuration](../observability/collector/config.yaml)
 - [Decompiler stage instrumentation](../services/decompiler/src/decompiler_impl.cppm), [action/rule instrumentation](../services/decompiler/src/interface_runtime.cppm)
 - [Frontend RPC contract](../../re-vscode/contracts/src/index.ts), [real-ready script](../../re-vscode/package.json)

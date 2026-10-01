@@ -22,7 +22,7 @@ Add numerous opt-in TRACE logs and, where useful, spans inside the decompiler. I
 - [`services/decompiler/src/interface_runtime.cppm`](../services/decompiler/src/interface_runtime.cppm): emits TRACE records when native child actions change IR, when rules successfully rewrite an operation (including rule name, opcode before/after, and p-code address), and captures bounded post-pass Low P-code after changed ActionPool passes. Failed rule attempts and per-op traversal remain unlogged.
 - [`runtime/telemetry.cppm`](../runtime/telemetry.cppm): added `enabled()` for level checks before constructing large optional records/snapshots; global/component filtering, including exact component `decompiler`, is reused by `log()`.
 - [`services/decompiler/CMakeLists.txt`](../services/decompiler/CMakeLists.txt): linked the decompiler engine to the telemetry module required by its opt-in internal hooks.
-- [`OBSERVABILITY.md`](../OBSERVABILITY.md): documented opt-in traces, per-record cap, changed-action/rule behavior, and binary-derived-data caution.
+- [`OBSERVABILITY.md`](../docs/OBSERVABILITY.md): documented opt-in traces, per-record cap, changed-action/rule behavior, and binary-derived-data caution.
 - Detailed content snapshots are emitted only when `RECODE_LOG_LEVELS` resolves `decompiler` to TRACE; the default INFO level avoids IR serialization and per-rule record construction.
 
 ## Problems and Resolutions

@@ -1,6 +1,6 @@
 # Runtime Workers
 
-The worker modules implement the single runtime-owned bounded pool required by [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md).
+The worker modules implement the single runtime-owned bounded pool required by [`../../docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md).
 
 - [`worker_pool.cppm`](worker_pool.cppm) owns worker threads, deterministic priority/sequence scheduling, queue backpressure, shutdown, and explicit OpenTelemetry/operation-context snapshots retained by each work item.
 - [`task.cppm`](task.cppm) and [`cancellation.cppm`](cancellation.cppm) expose the core-owned task/cancellation contracts.
