@@ -20,17 +20,20 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
 - [`http/`](http/README.md) contains the pure bounded HTTP request-head parser
   and bearer-token comparison used by the socket listener; platform networking,
   body reads, and discovery remain in `http_server.cppm`.
-- [`service/`](service/README.md) owns the function, listing, type, project, and
-  analyzer endpoint collaborators plus their service-owned values.
+- [`service/`](service/README.md) owns the function, listing, type, project,
+  search, and analyzer endpoint collaborators plus their service-owned values.
 - [`service/analysis.cppm`](service/analysis.cppm) maps the analyzer RPC
   catalog, selected options, and result lifecycle around the native project
   callback.
 - [`service/functions.cppm`](service/functions.cppm) owns function metadata and
   prototype endpoints, prototype search and assignment, CFG and instruction
-  queries, decompiler and High P-Code responses, address resolution, deletion
-  diagnostics, and direct dependency results. The backend provides borrowed
-  snapshots and callbacks for its project, source, and generated-artifact
-  owners.
+  queries, decompiler and High P-Code responses, address resolution, and deletion
+  diagnostics. The backend provides borrowed snapshots and callbacks for its
+  project, source, and generated-artifact owners.
+- [`service/search.cppm`](service/search.cppm) owns global search and deletion,
+  direct function dependencies, and generated-source symbol reference queries. It
+  uses bounded callbacks for source navigation, generated artifacts, marker updates,
+  and live debugger watchpoints.
 - [`service/listing.cppm`](service/listing.cppm) owns listing rows and bounded
   range/edge queries, bookmarks, breakpoint presentation, and listing settings.
   The backend retains live-session mapping and synchronization for persisted
@@ -40,8 +43,9 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
   response mapping through narrow project and source-tree callbacks.
 - [`service/source/`](service/source/README.md) contains type rendering,
   artifact values, change-set values, the generated-artifact cache, source-map
-  DTO assembly, and source-tree publication/reconciliation. Text/decompiler
-  artifact construction and address/symbol resolution remain in `BackendService`.
+  DTO assembly, cursor/address resolution, and source-tree
+  publication/reconciliation. Text/decompiler artifact construction remains in
+  `BackendService`.
 - [`debugger/`](debugger/README.md) owns debugger JSON DTO conversion and the
   replay-only trace endpoint group; live session and worker lifecycle remain in
   their existing facades.
@@ -194,7 +198,7 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
   `services/analyzers/tests/data/test_analyzers_integration.exe`. The suite
   creates one temporary project and loads the real PE once, then covers lifecycle,
   analysis, listing, CFG/decompiler queries, source maps, markers, settings,
-  search, framed transport, and data-type editor mutations. Type-file ownership
+  search, symbol references, function dependencies, framed transport, and data-type editor mutations. Type-file ownership
   and generated source locations are checked as integration invariants.
 - `type/update` accepts `relativePath` without `fileId` to reuse a matching
   generated header or create a custom one. Rebinding preserves type ownership and

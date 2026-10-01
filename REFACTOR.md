@@ -298,10 +298,10 @@ Comments must explain invariants and why the surrounding components interact as 
 - [x] Extract listing queries, row/address helpers, bookmarks, breakpoints, and settings into `ListingRpcService`; native session breakpoint mapping and launch/close synchronization remain in `BackendService` behind the listing service callback.
 - [x] Move the existing temporary-file write/rename fallback, generated-file permissions, and artifact-cache invalidation into `GeneratedSourceRepository`; add write and publish failure coverage before considering a safer protocol separately.
 - [ ] Extract generated-source text construction and decompiler artifact production from `BackendService`; tree publication/reconciliation is now in `GeneratedSourceTreeService`.
-- [ ] Extract source address/symbol resolution; source-map DTO assembly and range production are now in `SourceMappingService`, with focused source-map coverage retained.
+- [x] Extract source address/symbol resolution into `SourceResolutionService`; source-map DTO assembly remains in `SourceMappingService`, and existing cursor/instruction mapping coverage remains in the RPC integration suite.
 - [ ] Extract source mutations and ensure canonical writes still pass through `ProjectFacade`.
 - [x] Extract type/file DTOs, validation, CRUD, impact, member rebinding, and source mutation response mapping into `TypeRpcService`; canonical type changes still commit through `ProjectFacade`.
-- [ ] Extract search, dependency, and reference queries.
+- [x] Extract search, dependency, and reference queries into `SearchRpcService`; the backend passes canonical snapshots and narrow source-map, generated-artifact, marker, and live-debugger callbacks.
 - [x] Compare `BackendService::handle`, method metadata, `Server` notification classification, `API.md`, and frontend contracts for exact method coverage. The 54 direct dispatch names match metadata exactly; all 88 API method names match the TypeScript `RpcMethods` keys. Parameter/result/error/notification semantics remain in the broader contract audit below.
 - [x] Add each new module to [`runtime/rpc/CMakeLists.txt`](runtime/rpc/CMakeLists.txt) and update RPC README navigation for the added `protocol`, `service`, `source`, `debugger`, and `http` packages.
 

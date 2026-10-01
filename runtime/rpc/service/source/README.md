@@ -5,7 +5,8 @@ production and source-map consumers. `GeneratedSourceRepository` owns the
 process-local function-artifact cache, its derived global-symbol snapshot,
 stable function-path rules, temporary-file publication, permission restoration,
 and generated-root cleanup. `SourceMappingService` owns source-map DTO
-assembly, and `GeneratedSourceTreeService` owns staged generated-file
+assembly, `SourceResolutionService` owns editor cursor and instruction-address
+resolution, and `GeneratedSourceTreeService` owns staged generated-file
 publication and stale-path reconciliation. `BackendService` retains canonical
 query adaptation, decompiler batching, generated text construction, and the
 callbacks consumed by these services.
@@ -26,8 +27,11 @@ callbacks consumed by these services.
   artifact references expire on cache invalidation.
 - [`mapping.cppm`](mapping.cppm) assembles source-map DTOs for generated global,
   type, and function documents. It receives canonical query spans and narrow
-  callbacks for type/function rendering and cached global entries; address and
-  symbol resolution remain in `BackendService`.
+  callbacks for type/function rendering and cached global entries.
+- [`resolution.cppm`](resolution.cppm) owns cursor-to-symbol and static
+  instruction-to-generated-source resolution. It borrows project/function
+  snapshots and uses callbacks for source maps, type rendering, and decompiler
+  artifacts; the backend still owns those resources and the request lock.
 - [`tree.cppm`](tree.cppm) owns generated tree file publication, stale path
   reconciliation, and editor inventory DTOs. `BackendService` retains canonical
   query adaptation, decompiler batching, and artifact construction callbacks.
@@ -53,11 +57,13 @@ temporary-file publication and permission transitions, and removes the project
 generated root on close. It does not query project state or produce source
 text. `GeneratedSourceTreeService` owns ordered type/global/function publication
 and stale-file cleanup, while generated C++ text and function artifacts are
-provided by backend callbacks under the existing request lock. Address and
-symbol source resolution remains in the backend.
+provided by backend callbacks under the existing request lock.
+`SourceResolutionService` resolves source cursors and instruction addresses from
+those generated views without owning project state.
 
 ## Build and tests
 
 The source modules are registered in the RPC CMake module file set. Run
 `build.bat rpc --test` from the repository root to compile the modules with the
-backend and run generated-layout, source-map, and cache-ownership coverage.
+backend and run generated-layout, source-map, source-resolution, and cache-ownership
+coverage.

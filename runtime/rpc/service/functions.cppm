@@ -262,16 +262,6 @@ public:
         throw RpcError{-32001, "Instruction deletion is not yet supported by the native event model"};
     }
 
-    /// Returns direct dependency IDs from native basic-block successors.
-    [[nodiscard]] JsonValue function_dependencies(const JsonValue& params) const {
-        const auto& function = context_.find_function(required_string(params, "functionId"));
-        JsonValue::Array dependencies;
-        for (const auto& block : function.blocks)
-            for (const auto& successor : block.successors)
-                dependencies.push_back(successor.value());
-        return dependencies;
-    }
-
     /// Validates and durably replaces an ordinary function prototype through the shared core command.
     [[nodiscard]] JsonValue function_prototype_set(const JsonValue& params) {
         if (!context_.facade)

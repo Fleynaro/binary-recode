@@ -1,8 +1,8 @@
 # RPC Service Internals
 
 This package contains the endpoint collaborators and service-owned values
-composed by [`../backend_service.cppm`](../backend_service.cppm). Function,
-listing, type, project, and analyzer endpoints receive narrow snapshots and
+composed by [`../backend_service.cppm`](../backend_service.cppm). Function, listing,
+type, project, search, and analyzer endpoints receive narrow snapshots and
 callbacks; the composition root retains project/session ownership and the
 request lock. Generated-source algorithms live in the `source/` child package.
 
@@ -13,10 +13,14 @@ request lock. Generated-source algorithms live in the `source/` child package.
   narrow callback supplied by the backend composition root.
 - [`functions.cppm`](functions.cppm) owns function metadata and prototype
   endpoints, prototype search and assignment, address resolution, CFG and
-  instruction queries, decompiler and High P-Code responses, and direct
-  dependencies. Project mutation, generated-artifact retrieval, and source
-  refresh cross narrow callbacks; the project facade and source overlays remain
-  owned by `BackendService`.
+  instruction queries, decompiler and High P-Code responses. Project mutation,
+  generated-artifact retrieval, and source refresh cross narrow callbacks; the
+  project facade and source overlays remain owned by `BackendService`.
+- [`search.cppm`](search.cppm) owns deterministic global search and paging, marker
+  and live-watchpoint deletion, direct function dependencies, and generated-source
+  symbol references. It borrows canonical query snapshots and uses narrow callbacks
+  for source maps, generated artifacts, marker synchronization, and debugger
+  watchpoints.
 - [`listing.cppm`](listing.cppm) owns listing row projection and range/edge
   queries, bookmarks, breakpoint presentation, and settings. It borrows the
   canonical snapshots and marker/settings state; live debugger breakpoint
@@ -47,8 +51,8 @@ request lock. Generated-source algorithms live in the `source/` child package.
 snapshot vectors owned by the composing `BackendService` remain unchanged; the
 existing request lock protects the row and those vectors together. Endpoint
 contexts borrow those vectors and process-local overlays only for the current
-serialized request. The function, listing, and type services do not own the
-project facade, debugger registry, or generated-source repository. Source
+serialized request. The function, listing, type, and search services do not own the project facade,
+debugger registry, or generated-source repository. Source
 algorithms live under `source/`; the backend adapts those resources to narrow
 callbacks.
 
@@ -57,5 +61,5 @@ callbacks.
 The module is registered in the RPC CMake module file set. Use
 `build.bat rpc --test` from the repository root to compile the RPC target and
 run its contract and integration tests. The real-backend integration fixture
-covers function, listing, and type endpoint behavior; isolated project endpoint
+covers function, listing, type, and search endpoint behavior; isolated project endpoint
 contracts live in [`tests/project_endpoint_tests.cppm`](../tests/project_endpoint_tests.cppm).

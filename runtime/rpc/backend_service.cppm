@@ -13,12 +13,14 @@ import recode.runtime.rpc.service.functions;
 import recode.runtime.rpc.service.types;
 import recode.runtime.rpc.service.analysis;
 import recode.runtime.rpc.service.project;
+import recode.runtime.rpc.service.search;
 import recode.runtime.rpc.service.source.type_rendering;
 import recode.runtime.rpc.service.source.artifact_change_set;
 import recode.runtime.rpc.service.source.generated_global_symbol;
 import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.mapping;
+import recode.runtime.rpc.service.source.resolution;
 import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.high_pcode_simplifier;
@@ -43,6 +45,8 @@ using recode::runtime::rpc::service::ListingRpcService;
 using recode::runtime::rpc::service::ProjectRpcContext;
 using recode::runtime::rpc::service::ProjectRpcService;
 using recode::runtime::rpc::service::ProjectStatusSnapshot;
+using recode::runtime::rpc::service::SearchRpcContext;
+using recode::runtime::rpc::service::SearchRpcService;
 using recode::runtime::rpc::service::TypeRpcContext;
 using recode::runtime::rpc::service::TypeRpcService;
 using recode::runtime::rpc::service::WorkspaceSnapshot;
@@ -50,6 +54,8 @@ using recode::runtime::rpc::service::source::ArtifactChangeSet;
 using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
 using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
+using recode::runtime::rpc::service::source::SourceResolutionContext;
+using recode::runtime::rpc::service::source::SourceResolutionService;
 using recode::runtime::rpc::service::source::TypeRendering;
 
 /// Adapts the native project facade and canonical projection to the frontend
@@ -169,9 +175,9 @@ public:
         if (method == "source/map")
             return source_map(params);
         if (method == "source/resolveAddress")
-            return source_resolve_address(params);
+            return source_resolution_service().source_resolve_address(params);
         if (method == "source/resolveSymbol")
-            return source_resolve_symbol(params);
+            return source_resolution_service().source_resolve_symbol(params);
         if (method == "source/renameSymbol")
             return source_mutation(params, "rename");
         if (method == "source/setSymbolType")
@@ -205,13 +211,13 @@ public:
         if (method == "type/impact")
             return type_rpc_service().type_impact(params);
         if (method == "search/global")
-            return search_global(params);
+            return search_rpc_service().search_global(params);
         if (method == "search/delete")
-            return search_delete(params);
+            return search_rpc_service().search_delete(params);
         if (method == "function/dependencies")
-            return function_rpc_service().function_dependencies(params);
+            return search_rpc_service().function_dependencies(params);
         if (method == "symbol/references")
-            return symbol_references(params);
+            return search_rpc_service().symbol_references(params);
         throw RpcError{-32601, "Unknown method: " + std::string(method)};
     }
 
@@ -1404,6 +1410,51 @@ private:
                 break;
             }
         return instruction_value(instruction, owner);
+    }
+
+    /// Builds search endpoints from canonical query values and narrow source, marker, and debugger callbacks.
+    [[nodiscard]] SearchRpcService search_rpc_service() {
+        return SearchRpcService{SearchRpcContext{
+            .query = project_state_.facade ? project_state_.facade->query() : nullptr,
+            .functions = query_state_.functions,
+            .image_id = query_state_.image_id,
+            .project_root = project_state_.descriptor.rootPath,
+            .bookmarks = listing_state_.bookmarks,
+            .breakpoints = listing_state_.breakpoints,
+            .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& { return find_function(id); },
+            .address_string = [](const core::Address& address) { return address_string(address); },
+            .type_name = [this](std::string_view id) { return type_name_for_id(id); },
+            .source_map =
+                [this](std::string_view path) { return source_map(object({{"documentPath", std::string{path}}})); },
+            .generated_function_artifact = [this](const core::FunctionSnapshot& function)
+                -> const GeneratedFunctionArtifact& { return generated_function_artifact(function); },
+            .generated_function_source_map =
+                [this](const core::FunctionSnapshot& function, std::string_view path) {
+                    return generated_function_source_map(function, path);
+                },
+            .is_generated_global_symbol =
+                [this](std::string_view id) {
+                    if (source_state_.repository.generated_global_symbols().empty())
+                        source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols());
+                    const std::string symbol_id{id};
+                    return source_state_.global_symbol_names.contains(symbol_id) ||
+                           source_state_.repository.generated_global_symbols().contains(symbol_id);
+                },
+            .live_sessions = [this] { return debug_sessions_.handle("debug/sessions", object({})); },
+            .live_watchpoints =
+                [this](std::string_view session_id) {
+                    return debug_sessions_.handle("debug/session/watchpoints",
+                                                  object({{"sessionId", std::string{session_id}}}));
+                },
+            .remove_watchpoint =
+                [this](std::string_view session_id, std::uint64_t watchpoint_id) {
+                    static_cast<void>(
+                        debug_sessions_.handle("debug/session/watchpoint/remove",
+                                               object({{"sessionId", std::string{session_id}},
+                                                       {"watchpointId", static_cast<std::int64_t>(watchpoint_id)}})));
+                },
+            .synchronize_listing_address = [this](std::string_view address,
+                                                  bool enabled) { synchronize_listing_address(address, enabled); }}};
     }
 
     /// Builds listing endpoints from canonical snapshots, process-local state, and bounded callbacks.
@@ -3113,385 +3164,24 @@ private:
         return source::SourceMappingService::map(
             path, include_high_pcode_source_nodes != nullptr && include_high_pcode_source_nodes->boolean(), context);
     }
-    /// Resolves one static instruction address through semantic mappings, then debugger-only coverage as a fallback.
-    [[nodiscard]] JsonValue source_resolve_address(const JsonValue& params) const {
-        if (!project_state_.facade)
-            throw RpcError{-32001, "Open the matching ReCode project before resolving an instruction to source"};
-        const auto address = parse_address(required_string(params, "address"));
-        const auto instruction = query_state_.instruction_index_by_address.find(address);
-        if (instruction == query_state_.instruction_index_by_address.end())
-            return JsonValue{};
-        const auto serialized_address = address_string(address);
-        for (std::size_t function_index = 0; function_index < query_state_.function_instruction_indices.size();
-             ++function_index) {
-            const auto& instruction_indices = query_state_.function_instruction_indices[function_index];
-            if (std::ranges::find(instruction_indices, instruction->second) == instruction_indices.end())
-                continue;
-            const auto& function = query_state_.functions[function_index];
-            const auto& artifact = generated_function_artifact(function);
-            const JsonValue* best_range = nullptr;
-            std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
-            for (const auto& mapping : artifact.instruction_mappings) {
-                const auto& addresses = mapping.at("addresses").array();
-                if (!std::ranges::any_of(addresses, [&](const auto& candidate) {
-                        return candidate.is_string() && candidate.string() == serialized_address;
-                    }))
-                    continue;
-                const auto& range = mapping.at("range");
-                const auto line_span = range.at("endLine").integer() - range.at("startLine").integer();
-                if (best_range == nullptr || line_span < best_line_span) {
-                    best_range = &range;
-                    best_line_span = line_span;
-                }
-            }
-            if (best_range == nullptr) {
-                for (const auto& mapping : artifact.instruction_coverage_mappings) {
-                    if (mapping.at("address").string() == serialized_address) {
-                        best_range = &mapping.at("range");
-                        break;
-                    }
-                }
-            }
-            if (best_range == nullptr)
-                return JsonValue{};
-            const auto path = (std::filesystem::path(project_state_.descriptor.rootPath) / "recode" /
-                               GeneratedSourceRepository::function_source_relative_path(function, ".cpp"))
-                                  .lexically_normal()
-                                  .generic_string();
-            const auto& range = *best_range;
-            return object({{"documentPath", path},
-                           {"functionId", function.key.entity.value()},
-                           {"address", serialized_address},
-                           {"range", range},
-                           {"line", range.at("startLine")}});
-        }
-        return JsonValue{};
-    }
-
-    /// Resolves a cursor to a generated function symbol when possible.
-    [[nodiscard]] JsonValue source_resolve_symbol(const JsonValue& params) const {
-        if (!params.find("documentPath") || !params.find("line") || !params.find("character"))
-            throw RpcError{-32602, "Source symbol resolution requires documentPath, line, and character"};
-        const auto path = required_string(params, "documentPath");
-        if (!params.at("line").is_number() || !params.at("character").is_number())
-            throw RpcError{-32602, "Source line and character must be numbers"};
-        const auto line = params.at("line").integer();
-        const auto character = params.at("character").integer();
-        if (line < 0 || character < 0)
-            throw RpcError{-32602, "Source line and character must be non-negative"};
-        std::string normalized_path = path;
-        std::ranges::replace(normalized_path, '\\', '/');
-        bool known_document = false;
-        if (GeneratedSourceRepository::is_global_header_path(normalized_path, project_state_.descriptor.rootPath)) {
-            known_document = true;
-            // Reuse the editor source-map ranges so cursor resolution and F2/context selection stay aligned.
-            const auto mappings = source_map(object({{"documentPath", path}}));
-            for (const auto& entry : mappings.at("entries").array()) {
-                const auto& range = entry.at("range");
-                const auto start_line = range.at("startLine").integer();
-                const auto start_character = range.at("startCharacter").integer();
-                const auto end_line = range.at("endLine").integer();
-                const auto end_character = range.at("endCharacter").integer();
-                if (line < start_line || line > end_line || (line == start_line && character < start_character) ||
-                    (line == end_line && character >= end_character))
-                    continue;
-                auto result = entry.object();
-                result.emplace("documentPath", path);
-                return JsonValue{std::move(result)};
-            }
-        }
-        if (project_state_.facade) {
-            for (const auto& file : project_state_.facade->query()->data_type_files()) {
-                std::string normalized_relative_path = file.relative_path;
-                std::ranges::replace(normalized_relative_path, '\\', '/');
-                const auto absolute_file_path =
-                    (std::filesystem::path(project_state_.descriptor.rootPath) / "recode" / file.relative_path)
-                        .generic_string();
-                if (normalized_path != normalized_relative_path && normalized_path != absolute_file_path)
-                    continue;
-                known_document = true;
-                const auto source = generated_type_file(
-                    [&] {
-                        std::vector<core::DataTypeDescriptor> bound_types;
-                        for (const auto& type_id : file.type_ids) {
-                            if (const auto type = project_state_.facade->query()->data_type(type_id))
-                                bound_types.push_back(*type);
-                        }
-                        return bound_types;
-                    }(),
-                    file.relative_path);
-                std::vector<std::string> lines;
-                std::size_t line_start = 0;
-                while (line_start <= source.size()) {
-                    const auto line_end = source.find('\n', line_start);
-                    lines.push_back(source.substr(line_start, line_end == std::string::npos ? std::string::npos
-                                                                                            : line_end - line_start));
-                    if (line_end == std::string::npos)
-                        break;
-                    line_start = line_end + 1;
-                }
-                for (const auto& type_id : file.type_ids) {
-                    const auto type = project_state_.facade->query()->data_type(type_id);
-                    if (!type)
-                        continue;
-                    const auto marker = "// <recode-type id=\"" + type->id + "\">";
-                    const auto marker_iterator = std::ranges::find_if(
-                        lines, [&](const auto& candidate) { return candidate.find(marker) != std::string::npos; });
-                    if (marker_iterator == lines.end())
-                        continue;
-                    const auto marker_line = static_cast<std::int64_t>(std::distance(lines.begin(), marker_iterator));
-                    const auto next_marker =
-                        std::ranges::find_if(lines.begin() + marker_line + 1, lines.end(), [](const auto& candidate) {
-                            return candidate.find("// <recode-type id=\"") != std::string::npos;
-                        });
-                    const auto section_end = next_marker == lines.end()
-                                                 ? static_cast<std::int64_t>(lines.size())
-                                                 : static_cast<std::int64_t>(std::distance(lines.begin(), next_marker));
-                    const auto make_symbol = [&](std::string_view entity_type, std::string_view entity_id,
-                                                 std::string_view symbol_name, std::string_view edit_target,
-                                                 std::int64_t start_line, std::size_t start_character,
-                                                 std::size_t end_character, std::string_view type_id = {},
-                                                 std::string_view value = {}, std::string_view comment_text = {},
-                                                 std::optional<std::uint32_t> bit_size = std::nullopt) -> JsonValue {
-                        if (line != start_line || character < static_cast<std::int64_t>(start_character) ||
-                            character >= static_cast<std::int64_t>(end_character))
-                            return JsonValue{};
-                        auto result =
-                            object({{"documentPath", path},
-                                    {"entityType", std::string{entity_type}},
-                                    {"entityId", std::string{entity_id}},
-                                    {"name", std::string{symbol_name}},
-                                    {"editTarget", std::string{edit_target}},
-                                    {"typeKind", type_wire_kind(type->kind)},
-                                    {"parentTypeId", type->id},
-                                    {"ownerTypeId", type->id},
-                                    {"range", object({{"startLine", start_line},
-                                                      {"startCharacter", static_cast<std::int64_t>(start_character)},
-                                                      {"endLine", start_line},
-                                                      {"endCharacter", static_cast<std::int64_t>(end_character)}})}})
-                                .object();
-                        if (!type_id.empty())
-                            result.emplace("typeId", std::string{type_id});
-                        if (!value.empty())
-                            result.emplace("value", std::string{value});
-                        if (bit_size.has_value())
-                            result.emplace("bitSize", static_cast<std::int64_t>(*bit_size));
-                        if (!comment_text.empty())
-                            result.emplace("comment", std::string{comment_text});
-                        if (entity_type == "field" || entity_type == "type-parameter")
-                            result.emplace("fieldId", std::string{entity_id});
-                        return JsonValue{std::move(result)};
-                    };
-                    if (!type->comment.empty() && line == marker_line - 1)
-                        return make_symbol("type", type->id, type->name, "comment", line, 0,
-                                           lines[marker_line - 1].size(), {}, {}, type->comment);
-                    const auto declaration_line = marker_line + 1;
-                    const auto declaration_name = find_identifier(lines[declaration_line], type->name);
-                    if (declaration_name)
-                        if (auto result = make_symbol("type", type->id, type->name, "name", declaration_line,
-                                                      *declaration_name, *declaration_name + type->name.size());
-                            !result.is_null())
-                            return result;
-                    if (type->kind == core::DataTypeKind::typedef_type) {
-                        const auto target_name = source_type_spelling_for_id(type->element_type);
-                        const auto target_position =
-                            find_identifier(lines[declaration_line], target_name,
-                                            declaration_name ? *declaration_name + type->name.size() : 0U);
-                        if (target_position)
-                            if (auto result = make_symbol("type", type->id, type->name, "type", declaration_line,
-                                                          *target_position, *target_position + target_name.size(),
-                                                          type->element_type, {}, type->comment);
-                                !result.is_null())
-                                return result;
-                    }
-                    for (const auto& field : type->fields) {
-                        for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
-                             ++candidate_line) {
-                            const auto referenced = project_state_.facade->query()->data_type(field.type_id);
-                            const auto field_type_name =
-                                referenced ? source_type_spelling_for_id(field.type_id) : field.type_id;
-                            const auto type_position = find_identifier(lines[candidate_line], field_type_name);
-                            const auto name_position =
-                                find_identifier(lines[candidate_line], field.name,
-                                                type_position ? *type_position + field_type_name.size() : 0U);
-                            if (!name_position)
-                                continue;
-                            const auto comment_position = lines[candidate_line].find("//");
-                            if (comment_position != std::string::npos)
-                                if (auto result =
-                                        make_symbol("field", field.id, field.name, "comment", candidate_line,
-                                                    comment_position + 3, lines[candidate_line].size(), field.type_id,
-                                                    {}, field.comment.empty() ? "No comment" : field.comment);
-                                    !result.is_null())
-                                    return result;
-                            if (auto result =
-                                    make_symbol("field", field.id, field.name, "name", candidate_line, *name_position,
-                                                *name_position + field.name.size(), field.type_id, {}, field.comment);
-                                !result.is_null())
-                                return result;
-                            if (type_position)
-                                if (auto result = make_symbol("field", field.id, field.name, "type", candidate_line,
-                                                              *type_position, *type_position + field_type_name.size(),
-                                                              field.type_id, {}, field.comment);
-                                    !result.is_null())
-                                    return result;
-                            // Resolve only the displayed decimal width; names, punctuation, and comments keep their own
-                            // actions.
-                            if (field.bit_size != 0) {
-                                const auto colon = lines[candidate_line].find(':', *name_position + field.name.size());
-                                if (colon != std::string::npos) {
-                                    const auto literal_start =
-                                        lines[candidate_line].find_first_not_of(" \t", colon + 1);
-                                    if (literal_start != std::string::npos) {
-                                        const auto literal_end =
-                                            lines[candidate_line].find_first_not_of("0123456789", literal_start);
-                                        const auto literal = lines[candidate_line].substr(
-                                            literal_start, literal_end == std::string::npos
-                                                               ? std::string::npos
-                                                               : literal_end - literal_start);
-                                        if (literal == std::to_string(field.bit_size))
-                                            if (auto result = make_symbol("field", field.id, field.name, "bit-size",
-                                                                          candidate_line, literal_start,
-                                                                          literal_start + literal.size(), field.type_id,
-                                                                          {}, field.comment, field.bit_size);
-                                                !result.is_null())
-                                                return result;
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    for (const auto& value : type->enum_values) {
-                        for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
-                             ++candidate_line) {
-                            const auto name_position = find_identifier(lines[candidate_line], value.name);
-                            if (!name_position)
-                                continue;
-                            const auto comment_position = lines[candidate_line].find("//");
-                            if (comment_position != std::string::npos)
-                                if (auto result =
-                                        make_symbol("enum-value", value.id, value.name, "comment", candidate_line,
-                                                    comment_position + 3, lines[candidate_line].size(), type->id,
-                                                    std::to_string(value.value),
-                                                    value.comment.empty() ? "No comment" : value.comment);
-                                    !result.is_null())
-                                    return result;
-                            if (auto result = make_symbol("enum-value", value.id, value.name, "name", candidate_line,
-                                                          *name_position, *name_position + value.name.size(), type->id,
-                                                          std::to_string(value.value), value.comment);
-                                !result.is_null())
-                                return result;
-                            const auto equals = lines[candidate_line].find('=', *name_position + value.name.size());
-                            if (equals != std::string::npos) {
-                                const auto literal_start = lines[candidate_line].find_first_not_of(" \t", equals + 1);
-                                const auto literal_end = lines[candidate_line].find_first_of(", ", literal_start);
-                                if (literal_start != std::string::npos)
-                                    if (auto result = make_symbol(
-                                            "enum-value", value.id, value.name, "value", candidate_line, literal_start,
-                                            literal_end == std::string::npos ? comment_position : literal_end, type->id,
-                                            std::to_string(value.value), value.comment);
-                                        !result.is_null())
-                                        return result;
-                            }
-                            break;
-                        }
-                    }
-                    if (type->function_signature) {
-                        std::string signature_line =
-                            "using " + type->name + " = " +
-                            source_type_spelling_for_id(type->function_signature->return_type) + "(*) (";
-                        const auto signature_line_number =
-                            marker_line + 1 + static_cast<std::int64_t>(type->function_signature->parameters.size());
-                        const auto& signature_source = lines[signature_line_number];
-                        const auto return_prefix = signature_source.find(" = ") + 3;
-                        const auto return_end = signature_source.find("(*)", return_prefix);
-                        if (return_prefix < signature_source.size() && return_end != std::string::npos)
-                            if (auto result = make_symbol("type", type->id, type->name, "type", signature_line_number,
-                                                          return_prefix, return_end,
-                                                          type->function_signature->return_type, {}, type->comment);
-                                !result.is_null())
-                                return result;
-                        for (std::size_t parameter_index = 0;
-                             parameter_index < type->function_signature->parameters.size(); ++parameter_index) {
-                            const auto& parameter = type->function_signature->parameters[parameter_index];
-                            const auto comment_line = marker_line + 1 + static_cast<std::int64_t>(parameter_index);
-                            if (auto result =
-                                    make_symbol("type-parameter", parameter.id, parameter.name, "comment", comment_line,
-                                                0, lines[comment_line].size(), parameter.type_id, {},
-                                                parameter.comment.empty() ? "No comment" : parameter.comment);
-                                !result.is_null())
-                                return result;
-                            if (signature_line.back() != '(')
-                                signature_line += ", ";
-                            const auto start_character = signature_line.size();
-                            signature_line += source_type_spelling_for_id(parameter.type_id) + " " + parameter.name;
-                            const auto name_position = find_identifier(signature_line, parameter.name, start_character);
-                            if (name_position)
-                                if (auto result = make_symbol("type-parameter", parameter.id, parameter.name, "name",
-                                                              signature_line_number, *name_position,
-                                                              *name_position + parameter.name.size(), parameter.type_id,
-                                                              {}, parameter.comment);
-                                    !result.is_null())
-                                    return result;
-                            const auto parameter_type_name = source_type_spelling_for_id(parameter.type_id);
-                            if (auto result = make_symbol("type-parameter", parameter.id, parameter.name, "type",
-                                                          signature_line_number, start_character,
-                                                          start_character + parameter_type_name.size(),
-                                                          parameter.type_id, {}, parameter.comment);
-                                !result.is_null())
-                                return result;
-                        }
-                    }
-                }
-            }
-        }
-        for (const auto& function : query_state_.functions) {
-            if (!GeneratedSourceRepository::is_function_document_path(path, function, ".cpp") &&
-                !GeneratedSourceRepository::is_function_document_path(path, function, ".h"))
-                continue;
-            known_document = true;
-            const auto mapped = source_map(object({{"documentPath", path}}));
-            const JsonValue* best_entry = nullptr;
-            std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
-            std::int64_t best_character_span = std::numeric_limits<std::int64_t>::max();
-            bool best_is_fallback = true;
-            for (const auto& entry : mapped.at("entries").array()) {
-                const auto& range = entry.at("range");
-                const auto start_line = range.at("startLine").integer();
-                const auto end_line = range.at("endLine").integer();
-                const auto start_character = range.at("startCharacter").integer();
-                const auto end_character = range.at("endCharacter").integer();
-                const bool after_start = line > start_line || (line == start_line && character >= start_character);
-                const bool before_end = line < end_line || (line == end_line && character < end_character);
-                if (!after_start || !before_end)
-                    continue;
-
-                // Broad prototype ranges overlap parameter names and must not hide their precise identities.
-                const auto line_span = end_line - start_line;
-                const auto character_span =
-                    line_span == 0 ? end_character - start_character : std::numeric_limits<std::int64_t>::max();
-                const bool is_fallback =
-                    entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "prototype";
-                if (best_entry == nullptr || line_span < best_line_span ||
-                    (line_span == best_line_span && character_span < best_character_span) ||
-                    (line_span == best_line_span && character_span == best_character_span && best_is_fallback &&
-                     !is_fallback)) {
-                    best_entry = &entry;
-                    best_line_span = line_span;
-                    best_character_span = character_span;
-                    best_is_fallback = is_fallback;
-                }
-            }
-            if (best_entry != nullptr) {
-                auto result = best_entry->object();
-                result.emplace("documentPath", path);
-                return JsonValue(std::move(result));
-            }
-        }
-        if (!known_document)
-            throw RpcError{-32602, "Unknown source document: " + path};
-        return JsonValue{};
+    /// Builds source resolution from canonical snapshots and narrow generation/mapping callbacks.
+    [[nodiscard]] SourceResolutionService source_resolution_service() {
+        return SourceResolutionService{SourceResolutionContext{
+            .query = project_state_.facade ? project_state_.facade->query() : nullptr,
+            .functions = query_state_.functions,
+            .instruction_index_by_address = query_state_.instruction_index_by_address,
+            .function_instruction_indices = query_state_.function_instruction_indices,
+            .project_root = project_state_.descriptor.rootPath,
+            .parse_address = [](std::string_view address) { return parse_address(address); },
+            .address_string = [](const core::Address& address) { return address_string(address); },
+            .generated_function_artifact = [this](const core::FunctionSnapshot& function)
+                -> const GeneratedFunctionArtifact& { return generated_function_artifact(function); },
+            .source_map =
+                [this](std::string_view path) { return source_map(object({{"documentPath", std::string{path}}})); },
+            .render_type_file = [this](const std::vector<core::DataTypeDescriptor>& types,
+                                       std::string_view path) { return generated_type_file(types, path); },
+            .type_wire_kind = [](core::DataTypeKind kind) { return type_wire_kind(kind); },
+            .source_type_spelling = [this](std::string_view id) { return source_type_spelling_for_id(id); }}};
     }
 
     /// Recovers the mutable function signature from generated C when analysis has not projected one yet.
@@ -4396,585 +4086,6 @@ private:
     [[nodiscard]] JsonValue type_mutation_result(std::string entity_id, std::uint64_t revision,
                                                  std::string affected_type_id = {}) {
         return type_rpc_service().type_mutation_result(std::move(entity_id), revision, std::move(affected_type_id));
-    }
-
-    [[nodiscard]] JsonValue search_global(const JsonValue& params) {
-        const auto* query_value = params.find("query");
-        if (query_value == nullptr || !query_value->is_string())
-            throw RpcError{-32602, "Missing or invalid parameter: query"};
-        const auto raw_query = query_value->string();
-        const auto filter = required_string(params, "filter");
-        const auto request_id = required_string(params, "requestId");
-        static constexpr std::array<std::string_view, 7> filters{"all",     "functions", "types",      "fields",
-                                                                 "strings", "bookmarks", "breakpoints"};
-        if (std::ranges::find(filters, filter) == filters.end())
-            throw RpcError{-32602, "Unsupported search filter: " + filter};
-        const auto first_query_character = raw_query.find_first_not_of(" \t\r\n");
-        const auto query = first_query_character == std::string::npos
-                               ? std::string{}
-                               : raw_query.substr(first_query_character,
-                                                  raw_query.find_last_not_of(" \t\r\n") - first_query_character + 1U);
-        const auto lowered_query = lower(query);
-        const auto* category_filter_value = params.find("categoryFilter");
-        if (category_filter_value != nullptr && !category_filter_value->is_string())
-            throw RpcError{-32602, "Invalid categoryFilter"};
-        const auto category_filter =
-            category_filter_value == nullptr ? std::string{"all"} : category_filter_value->string();
-        const auto* page_category_value = params.find("pageCategory");
-        if (page_category_value != nullptr &&
-            (!page_category_value->is_string() || page_category_value->string().empty()))
-            throw RpcError{-32602, "Invalid pageCategory"};
-        const auto page_category = page_category_value == nullptr ? std::string{} : page_category_value->string();
-        const auto is_function_category = [](std::string_view value) {
-            return value == "export" || value == "import" || value == "internal";
-        };
-        const auto is_type_category = [](std::string_view value) {
-            return value == "primitive" || value == "struct" || value == "union" || value == "enum" ||
-                   value == "typedef" || value == "pointer" || value == "array" || value == "function-signature" ||
-                   value == "field";
-        };
-        const auto valid_group = [&](std::string_view value) {
-            if (filter == "all")
-                return value == "functions" || value == "types" || value == "fields" || value == "strings" ||
-                       value == "bookmarks" || value == "breakpoints";
-            if (filter == "functions")
-                return is_function_category(value);
-            if (filter == "types")
-                return is_type_category(value);
-            if (filter == "fields")
-                return value == "fields";
-            return value == filter;
-        };
-        const auto valid_category_filter =
-            category_filter == "all" || ((filter == "functions" && is_function_category(category_filter)) ||
-                                         (filter == "types" && is_type_category(category_filter)));
-        if (!valid_category_filter)
-            throw RpcError{-32602, "Unsupported categoryFilter: " + category_filter};
-        if (!page_category.empty() && !valid_group(page_category))
-            throw RpcError{-32602, "Unsupported pageCategory: " + page_category};
-
-        constexpr std::int64_t initial_page_size = 5;
-        constexpr std::int64_t maximum_page_size = 30;
-        auto page_size = page_category.empty() ? initial_page_size : maximum_page_size;
-        if (const auto* limit = params.find("limit"); limit != nullptr) {
-            if (!limit->is_number() || limit->integer() <= 0 || limit->integer() > maximum_page_size)
-                throw RpcError{-32602, "Search page limit must be between 1 and 30"};
-            page_size = limit->integer();
-        }
-        std::optional<std::int64_t> cursor_timestamp;
-        std::string cursor_id;
-        if (const auto* cursor = params.find("cursor"); cursor != nullptr) {
-            if (!cursor->is_object())
-                throw RpcError{-32602, "Invalid search cursor"};
-            const auto* timestamp = cursor->find("lastModified");
-            const auto* id = cursor->find("id");
-            if (timestamp == nullptr || !timestamp->is_number() || timestamp->integer() < 0 || id == nullptr ||
-                !id->is_string() || id->string().empty() || page_category.empty())
-                throw RpcError{-32602, "Invalid search cursor"};
-            cursor_timestamp = timestamp->integer();
-            cursor_id = id->string();
-        }
-
-        /// Keeps only one bounded, ordered page candidate instead of retaining every matching entity.
-        struct SearchCandidate {
-            JsonValue result;
-            std::string bucket;
-            std::string source_path;
-            std::string source_kind;
-        };
-        const auto candidate_precedes = [](const SearchCandidate& left, const SearchCandidate& right) {
-            const auto left_time = left.result.at("lastModified").integer();
-            const auto right_time = right.result.at("lastModified").integer();
-            if (left_time != right_time)
-                return left_time > right_time;
-            return left.result.at("id").string() < right.result.at("id").string();
-        };
-        std::map<std::string, std::vector<SearchCandidate>> pages;
-        std::map<std::string, std::int64_t> category_counts;
-        const auto query_view = project_state_.facade ? project_state_.facade->query()
-                                                      : std::shared_ptr<const core::contracts::IProjectQuery>{};
-        const auto entity_last_modified = [&query_view](std::string_view id) {
-            return query_view ? query_view->last_modified_at(id).value_or(0) : std::uint64_t{};
-        };
-        const auto add_result = [&](JsonValue result, std::string source_path = {}, std::string source_kind = {}) {
-            const auto& kind = result.at("kind").string();
-            const auto bucket = (filter == "functions" || filter == "types") ? result.at("category").string() : kind;
-            ++category_counts[bucket];
-            if ((!page_category.empty() && page_category != bucket) ||
-                (category_filter != "all" && category_filter != bucket))
-                return;
-            if (cursor_timestamp.has_value()) {
-                const auto timestamp = result.at("lastModified").integer();
-                const auto& id = result.at("id").string();
-                if (timestamp > *cursor_timestamp || (timestamp == *cursor_timestamp && id <= cursor_id))
-                    return;
-            }
-            SearchCandidate candidate{std::move(result), bucket, std::move(source_path), std::move(source_kind)};
-            auto& page = pages[bucket];
-            const auto position = std::ranges::lower_bound(page, candidate, candidate_precedes);
-            if (position == page.end() && page.size() >= static_cast<std::size_t>(page_size))
-                return;
-            page.insert(position, std::move(candidate));
-            if (page.size() > static_cast<std::size_t>(page_size))
-                page.pop_back();
-        };
-        const auto query_matches = [&lowered_query](std::string_view value) {
-            return lowered_query.empty() || lower(std::string{value}).find(lowered_query) != std::string::npos;
-        };
-        JsonValue::Array results;
-        const auto source_target = [&](std::string_view relative_path, std::int64_t line, std::int64_t column) {
-            return object({{"kind", "source"},
-                           {"file", (std::filesystem::path(project_state_.descriptor.rootPath) / "recode" /
-                                     std::filesystem::path(relative_path))
-                                        .generic_string()},
-                           {"line", line},
-                           {"column", column}});
-        };
-        const auto source_navigation = [&](std::string_view relative_path, std::string_view entity_id,
-                                           std::string_view entity_type) {
-            const auto absolute_path =
-                (std::filesystem::path(project_state_.descriptor.rootPath) / "recode" / relative_path).generic_string();
-            auto navigation = source_target(relative_path, std::int64_t{0}, std::int64_t{0});
-            const auto mapping = source_map(object({{"documentPath", absolute_path}}));
-            for (const auto& entry : mapping.at("entries").array()) {
-                if (entry.at("entityId").string() != entity_id || entry.at("entityType").string() != entity_type)
-                    continue;
-                navigation.object()["line"] = entry.at("range").at("startLine");
-                navigation.object()["column"] = entry.at("range").at("startCharacter");
-                break;
-            }
-            return navigation;
-        };
-        for (const auto& function : query_state_.functions) {
-            const auto name = function.name.empty() ? function.key.entity.value() : function.name;
-            if ((filter == "all" || filter == "functions") && query_matches(name))
-                add_result(object(
-                    {{"id", function.key.entity.value()},
-                     {"kind", "functions"},
-                     {"entityKind", "functions"},
-                     {"category", "internal"},
-                     {"name", name},
-                     {"detail", "native function"},
-                     {"lastModified", static_cast<std::int64_t>(entity_last_modified(function.key.entity.value()))},
-                     {"navigation", object({{"kind", "listing"},
-                                            {"imageId", query_state_.image_id},
-                                            {"address", address_string(function.key.entry)}})}}));
-        }
-        if (query_view) {
-            for (const auto& symbol : query_view->symbols()) {
-                if (filter != "all" && filter != "functions")
-                    continue;
-                if (!query_matches(symbol.name))
-                    continue;
-                const auto address = symbol.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0});
-                const auto imported = symbol.id.value().starts_with("import-");
-                add_result(object({{"id", symbol.id.value()},
-                                   {"kind", "functions"},
-                                   {"entityKind", "functions"},
-                                   {"category", imported ? "import" : "export"},
-                                   {"name", symbol.name},
-                                   {"detail", imported ? "external symbol" : "exported symbol"},
-                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(symbol.id.value()))},
-                                   {"navigation", object({{"kind", "listing"},
-                                                          {"imageId", query_state_.image_id},
-                                                          {"address", address_string(address)}})}}));
-            }
-            if (filter == "all" || filter == "strings") {
-                for (const auto& symbol : query_view->symbols()) {
-                    if (symbol.kind != core::SymbolKind::data || !symbol.address)
-                        continue;
-                    if (!query_matches(symbol.name))
-                        continue;
-                    add_result(
-                        object({{"id", symbol.id.value()},
-                                {"kind", "strings"},
-                                {"entityKind", "strings"},
-                                {"name", symbol.name},
-                                {"detail", "native data string"},
-                                {"lastModified", static_cast<std::int64_t>(entity_last_modified(symbol.id.value()))},
-                                {"navigation", object({{"kind", "listing"},
-                                                       {"imageId", query_state_.image_id},
-                                                       {"address", address_string(*symbol.address)}})}}));
-                }
-            }
-            if (filter == "all" || filter == "bookmarks") {
-                for (const auto& bookmark : listing_state_.bookmarks) {
-                    if (!lowered_query.empty() &&
-                        !query_matches(bookmark.at("id").string() + " " + bookmark.at("comment").string() + " " +
-                                       bookmark.at("address").string()))
-                        continue;
-                    add_result(object({{"id", bookmark.at("id")},
-                                       {"kind", "bookmarks"},
-                                       {"entityKind", "bookmarks"},
-                                       {"name", bookmark.at("id")},
-                                       {"detail", bookmark.at("address")},
-                                       {"comment", bookmark.at("comment")},
-                                       {"lastModified", bookmark.at("lastModified")},
-                                       {"navigation", object({{"kind", "listing"},
-                                                              {"imageId", query_state_.image_id},
-                                                              {"address", bookmark.at("address")}})}}));
-                }
-            }
-            if (filter == "all" || filter == "breakpoints") {
-                for (const auto& breakpoint : listing_state_.breakpoints) {
-                    if (!lowered_query.empty() &&
-                        !query_matches(breakpoint.at("name").string() + " " + breakpoint.at("id").string() + " " +
-                                       breakpoint.at("entryId").string() + " " + breakpoint.at("address").string()))
-                        continue;
-                    add_result(object({{"id", breakpoint.at("id")},
-                                       {"kind", "breakpoints"},
-                                       {"entityKind", "breakpoints"},
-                                       {"name", breakpoint.at("name")},
-                                       {"detail", breakpoint.at("address")},
-                                       {"lastModified", breakpoint.at("lastModified")},
-                                       {"navigation", object({{"kind", "listing"},
-                                                              {"imageId", query_state_.image_id},
-                                                              {"address", breakpoint.at("address")}})}}));
-                }
-                // Live memory watchpoints are session-owned rather than PE-owned, so enumerate them on demand.
-                try {
-                    const auto sessions = debug_sessions_.handle("debug/sessions", object({}));
-                    for (const auto& session : sessions.array()) {
-                        if (session.at("kind").string() != "live")
-                            continue;
-                        const auto session_id = session.at("sessionId").string();
-                        const auto watchpoints =
-                            debug_sessions_.handle("debug/session/watchpoints", object({{"sessionId", session_id}}));
-                        for (const auto& watchpoint : watchpoints.array()) {
-                            const auto id =
-                                "watchpoint." + session_id + "." + std::to_string(watchpoint.at("id").integer());
-                            const auto name = watchpoint.at("name").string();
-                            const auto address = watchpoint.at("address").string();
-                            const auto detail = watchpoint.at("access").string() + " " +
-                                                std::to_string(watchpoint.at("size").integer()) + " byte(s) at " +
-                                                address;
-                            if (!lowered_query.empty() &&
-                                !query_matches(name + " " + id + " " + address + " " + detail))
-                                continue;
-                            add_result(object({{"id", id},
-                                               {"kind", "breakpoints"},
-                                               {"entityKind", "breakpoints"},
-                                               {"name", name},
-                                               {"detail", detail},
-                                               {"lastModified", std::int64_t{0}},
-                                               {"navigation", object({{"kind", "listing"},
-                                                                      {"imageId", query_state_.image_id},
-                                                                      {"address", address}})}}));
-                        }
-                    }
-                } catch (const std::exception& error) {
-                    telemetry::log(telemetry::Severity::warning, "search",
-                                   "Live watchpoints could not be included in global search",
-                                   std::array{telemetry::Field{"recode.error.type", std::string{error.what()}}});
-                }
-            }
-        }
-        if (query_view) {
-            const auto type_category = [](core::DataTypeKind kind) -> std::string_view {
-                switch (kind) {
-                    case core::DataTypeKind::pointer:
-                        return "pointer";
-                    case core::DataTypeKind::array:
-                        return "array";
-                    case core::DataTypeKind::structure:
-                        return "struct";
-                    case core::DataTypeKind::union_type:
-                        return "union";
-                    case core::DataTypeKind::enumeration:
-                        return "enum";
-                    case core::DataTypeKind::typedef_type:
-                        return "typedef";
-                    case core::DataTypeKind::function_definition:
-                        return "function-signature";
-                    default:
-                        return "primitive";
-                }
-            };
-            std::unordered_map<std::string, std::string> type_file_paths;
-            for (const auto& binding : query_view->data_type_files())
-                for (const auto& type_id : binding.type_ids)
-                    type_file_paths[type_id] = binding.relative_path;
-            const auto type_file = [&](const core::DataTypeDescriptor& type) -> std::string {
-                if (const auto binding = type_file_paths.find(type.id); binding != type_file_paths.end())
-                    return binding->second;
-                return "types/" + type.name + ".h";
-            };
-            const auto append_type = [&](const core::DataTypeDescriptor& type) {
-                const auto relative_path = type_file(type);
-                const auto detail = relative_path + " | " + std::to_string(type.size) + " B | " +
-                                    std::to_string(type.fields.size()) + " fields";
-                if (!lowered_query.empty() &&
-                    !query_matches(type.id + " " + type.name + " " + relative_path + " " + detail + " " + type.comment))
-                    return;
-                add_result(object({{"id", type.id},
-                                   {"kind", "types"},
-                                   {"entityKind", "types"},
-                                   {"category", std::string(type_category(type.kind))},
-                                   {"name", type.name},
-                                   {"detail", detail},
-                                   {"comment", type.comment.empty() ? "No comment" : type.comment},
-                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(type.id))}}),
-                           relative_path, "type");
-            };
-            const auto append_field = [&](const core::DataTypeDescriptor& parent, const core::DataTypeField& field) {
-                const auto relative_path = type_file(parent);
-                const auto detail = parent.name + "." + field.name + " : " + type_name_for_id(field.type_id);
-                if (!lowered_query.empty() && !query_matches(field.id + " " + field.name + " " + detail + " " +
-                                                             field.comment + " " + parent.name + " " + relative_path))
-                    return;
-                add_result(object({{"id", field.id},
-                                   {"kind", "fields"},
-                                   {"entityKind", "fields"},
-                                   {"category", "field"},
-                                   {"name", field.name},
-                                   {"detail", detail},
-                                   {"comment", field.comment.empty() ? "No comment" : field.comment},
-                                   {"parentName", parent.name},
-                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(parent.id))}}),
-                           relative_path, "field");
-            };
-            for (const auto& type : query_view->data_types()) {
-                if (filter == "all" || filter == "types")
-                    append_type(type);
-                if (filter == "all" || filter == "types" || filter == "fields")
-                    for (const auto& field : type.fields)
-                        append_field(type, field);
-            }
-        }
-        for (auto& [bucket, page] : pages) {
-            static_cast<void>(bucket);
-            for (auto& candidate : page) {
-                if (!candidate.source_kind.empty())
-                    candidate.result.object()["navigation"] = source_navigation(
-                        candidate.source_path, candidate.result.at("id").string(), candidate.source_kind);
-                results.emplace_back(std::move(candidate.result));
-            }
-        }
-        std::ranges::stable_sort(results, [](const auto& left, const auto& right) {
-            const auto left_time = left.at("lastModified").integer();
-            const auto right_time = right.at("lastModified").integer();
-            if (left_time != right_time)
-                return left_time > right_time;
-            return left.at("id").string() < right.at("id").string();
-        });
-        auto serialized_category_counts = object({});
-        std::int64_t total_count{};
-        if (category_filter == "all") {
-            for (const auto& [category, count] : category_counts) {
-                serialized_category_counts.object()[category] = count;
-                total_count += count;
-            }
-        } else {
-            for (const auto& [category, count] : category_counts)
-                serialized_category_counts.object()[category] = count;
-            if (const auto count = category_counts.find(category_filter); count != category_counts.end())
-                total_count = count->second;
-        }
-        return object({{"requestId", request_id},
-                       {"results", std::move(results)},
-                       {"isComplete", true},
-                       {"totalCount", total_count},
-                       {"categoryCounts", std::move(serialized_category_counts)}});
-    }
-
-    /// Rejects deletion of immutable native analysis facts.
-    [[nodiscard]] JsonValue search_delete(const JsonValue& params) {
-        const auto id = required_string(params, "id");
-        const auto kind = required_string(params, "kind");
-        if (kind == "bookmarks") {
-            const auto iterator = std::ranges::find(listing_state_.bookmarks, id,
-                                                    [](const auto& bookmark) { return bookmark.at("id").string(); });
-            if (iterator == listing_state_.bookmarks.end())
-                throw RpcError{-32602, "Unknown bookmark"};
-            listing_state_.bookmarks.erase(iterator);
-            return object({{"deletedId", id}});
-        }
-        if (kind == "breakpoints") {
-            const auto iterator = std::ranges::find(
-                listing_state_.breakpoints, id, [](const auto& breakpoint) { return breakpoint.at("id").string(); });
-            if (iterator == listing_state_.breakpoints.end()) {
-                constexpr std::string_view prefix{"watchpoint."};
-                const auto separator = id.rfind('.');
-                if (!id.starts_with(prefix) || separator == std::string::npos || separator <= prefix.size())
-                    throw RpcError{-32602, "Unknown breakpoint"};
-                const auto session_id = id.substr(prefix.size(), separator - prefix.size());
-                std::uint64_t watchpoint_id{};
-                const auto id_text = std::string_view{id}.substr(separator + 1U);
-                const auto [end, error] =
-                    std::from_chars(id_text.data(), id_text.data() + id_text.size(), watchpoint_id);
-                if (error != std::errc{} || end != id_text.data() + id_text.size())
-                    throw RpcError{-32602, "Unknown breakpoint"};
-                static_cast<void>(debug_sessions_.handle(
-                    "debug/session/watchpoint/remove",
-                    object({{"sessionId", session_id}, {"watchpointId", static_cast<std::int64_t>(watchpoint_id)}})));
-                return object({{"deletedId", id}});
-            }
-            const auto address = iterator->at("address").string();
-            listing_state_.breakpoints.erase(iterator);
-            synchronize_listing_address(address, false);
-            return object({{"deletedId", id}});
-        }
-        throw RpcError{-32001, "Native analysis entities cannot be deleted through this runtime"};
-    }
-
-    /// Returns exact generated source ranges for one stable entity and marks declaration locations.
-    [[nodiscard]] JsonValue symbol_references(const JsonValue& params) const {
-        const auto symbol_id = required_string(params, "symbolId");
-        if (!project_state_.facade)
-            throw RpcError{-32001, "No project is open"};
-        // Stable IDs may belong to canonical type children or generated locals, not only indexed code symbols.
-        auto known_symbol = std::ranges::any_of(project_state_.facade->query()->symbols(),
-                                                [&](const auto& symbol) { return symbol.id.value() == symbol_id; });
-        const auto data_types = project_state_.facade->query()->data_types();
-        for (const auto& type : data_types) {
-            known_symbol =
-                known_symbol || type.id == symbol_id ||
-                std::ranges::any_of(type.fields, [&](const auto& field) { return field.id == symbol_id; }) ||
-                std::ranges::any_of(type.enum_values, [&](const auto& value) { return value.id == symbol_id; });
-            if (type.function_signature)
-                for (const auto& parameter : type.function_signature->parameters)
-                    known_symbol = known_symbol || parameter.id == symbol_id;
-        }
-        for (const auto& function : query_state_.functions) {
-            known_symbol = known_symbol || function.key.entity.value() == symbol_id ||
-                           std::ranges::any_of(function.variables,
-                                               [&](const auto& variable) { return variable.id.value() == symbol_id; });
-            if (function.signature)
-                for (std::size_t index = 0; index < function.signature->parameters.size(); ++index)
-                    known_symbol = known_symbol ||
-                                   function.key.entity.value() + ".parameter." + std::to_string(index) == symbol_id;
-        }
-        // Address-derived globals are discovered from decompiler markup, not the canonical symbol index.
-        if (!known_symbol && source_state_.repository.generated_global_symbols().empty())
-            source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols());
-        known_symbol = known_symbol || source_state_.global_symbol_names.contains(symbol_id) ||
-                       source_state_.repository.generated_global_symbols().contains(symbol_id);
-        if (!known_symbol)
-            throw RpcError{-32602, "Unknown symbol"};
-
-        const auto root = std::filesystem::path(project_state_.descriptor.rootPath) / "recode";
-        std::map<std::string, std::set<std::string>> type_declarations;
-        for (const auto& file : project_state_.facade->query()->data_type_files()) {
-            const auto path = (root / file.relative_path).generic_string();
-            auto& declarations = type_declarations[path];
-            for (const auto& type_id : file.type_ids) {
-                declarations.insert(type_id);
-                const auto type = project_state_.facade->query()->data_type(type_id);
-                if (!type)
-                    continue;
-                for (const auto& field : type->fields)
-                    declarations.insert(field.id);
-                for (const auto& value : type->enum_values)
-                    declarations.insert(value.id);
-                if (type->function_signature)
-                    for (const auto& parameter : type->function_signature->parameters)
-                        declarations.insert(parameter.id);
-            }
-        }
-        JsonValue::Array references;
-        std::set<std::tuple<std::string, std::int64_t, std::int64_t, std::int64_t, std::int64_t>> seen_ranges;
-        // Processes one map at a time so references do not duplicate every function's complete source map in memory.
-        const auto append_document_references = [&](std::string_view document_path, std::string_view kind,
-                                                    const JsonValue::Array& entries) {
-            std::optional<std::tuple<std::int64_t, std::int64_t, std::int64_t, std::int64_t>>
-                first_variable_declaration;
-            // Generated C++ declares locals and parameters before their uses, so the earliest exact mapped token is
-            // the declaration when no dedicated edit-target marker exists.
-            for (const auto& entry : entries) {
-                const auto entity_type = entry.at("entityType").string();
-                if (entry.at("entityId").string() != symbol_id ||
-                    (entity_type != "local" && entity_type != "parameter"))
-                    continue;
-                const auto& range = entry.at("range");
-                const auto candidate = std::tuple{range.at("startLine").integer(), range.at("startCharacter").integer(),
-                                                  range.at("endLine").integer(), range.at("endCharacter").integer()};
-                if (!first_variable_declaration || candidate < *first_variable_declaration)
-                    first_variable_declaration = candidate;
-            }
-            for (const auto& entry : entries) {
-                const auto entity_type = entry.at("entityType").string();
-                const auto entity_id = entry.at("entityId").string();
-                const auto* edit_target = entry.find("editTarget");
-                bool matches_entity = entity_id == symbol_id;
-                bool matches_referenced_type = false;
-                auto reference_entity_type = entity_type;
-                auto reference_name = entry.at("name").string();
-                const bool type_token = entity_type == "type" || (kind == "global-header" && edit_target != nullptr &&
-                                                                  edit_target->string() == "type");
-                if (type_token && (edit_target == nullptr || edit_target->string() == "type")) {
-                    const auto* mapped_type_id = entry.find("typeId");
-                    const auto referenced_type_id =
-                        edit_target != nullptr && mapped_type_id != nullptr ? mapped_type_id->string() : entity_id;
-                    auto referenced_type = project_state_.facade->query()->data_type(referenced_type_id);
-                    std::set<std::string> visited_type_ids;
-                    while (referenced_type &&
-                           (referenced_type->kind == core::DataTypeKind::pointer ||
-                            referenced_type->kind == core::DataTypeKind::array) &&
-                           visited_type_ids.insert(referenced_type->id).second)
-                        referenced_type = project_state_.facade->query()->data_type(referenced_type->element_type);
-                    if (referenced_type && referenced_type->id == symbol_id) {
-                        matches_referenced_type = true;
-                        reference_entity_type = "type";
-                        reference_name = referenced_type->name;
-                    }
-                }
-                // A global's declared type shares its stable global ID but is not a reference to the variable.
-                if (kind == "global-header" && entity_type == "global" && matches_entity && edit_target != nullptr &&
-                    edit_target->string() == "type")
-                    matches_entity = false;
-                if (!matches_entity && !matches_referenced_type)
-                    continue;
-                const auto& range = entry.at("range");
-                // Function source maps contain both the exact function name and a larger fallback edit range.
-                if (edit_target != nullptr && edit_target->string() == "prototype" &&
-                    (range.at("startLine").integer() != range.at("endLine").integer() ||
-                     range.at("endCharacter").integer() - range.at("startCharacter").integer() !=
-                         static_cast<std::int64_t>(reference_name.size())))
-                    continue;
-                const bool is_declaration =
-                    (edit_target != nullptr && edit_target->string() == "prototype") ||
-                    (kind == "function-header" && entity_type == "parameter") ||
-                    (kind == "global-header" && edit_target != nullptr && edit_target->string() == "name") ||
-                    (kind == "type-header" && edit_target == nullptr &&
-                     type_declarations[std::string{document_path}].contains(symbol_id)) ||
-                    ((entity_type == "local" || entity_type == "parameter") && first_variable_declaration &&
-                     *first_variable_declaration ==
-                         std::tuple{range.at("startLine").integer(), range.at("startCharacter").integer(),
-                                    range.at("endLine").integer(), range.at("endCharacter").integer()});
-                const auto path = std::string{document_path};
-                const auto key = std::tuple{path, range.at("startLine").integer(), range.at("startCharacter").integer(),
-                                            range.at("endLine").integer(), range.at("endCharacter").integer()};
-                if (!seen_ranges.insert(key).second)
-                    continue;
-                references.push_back(object({{"documentPath", path},
-                                             {"range", range},
-                                             {"entityType", reference_entity_type},
-                                             {"entityId", symbol_id},
-                                             {"name", reference_name},
-                                             {"isDeclaration", is_declaration}}));
-            }
-        };
-
-        const auto global_path = (root / "globals" / "default.h").generic_string();
-        const auto global_map = source_map(object({{"documentPath", global_path}}));
-        append_document_references(global_path, "global-header", global_map.at("entries").array());
-        for (const auto& file : project_state_.facade->query()->data_type_files()) {
-            const auto path = (root / file.relative_path).generic_string();
-            const auto map = source_map(object({{"documentPath", path}}));
-            append_document_references(path, "type-header", map.at("entries").array());
-        }
-        for (const auto& function : query_state_.functions) {
-            const auto source_path =
-                (root / GeneratedSourceRepository::function_source_relative_path(function, ".cpp")).generic_string();
-            const auto header_path =
-                (root / GeneratedSourceRepository::function_source_relative_path(function, ".h")).generic_string();
-            // Direct artifact maps avoid rescanning the complete function index for each source document.
-            const auto& artifact = generated_function_artifact(function);
-            append_document_references(source_path, "function-source", artifact.entries);
-            const auto header_map = generated_function_source_map(function, header_path);
-            append_document_references(header_path, "function-header", header_map.at("entries").array());
-        }
-        return references;
     }
 
     /// Validates an image ID parameter against the loaded image.
