@@ -1,0 +1,47 @@
+# Project Loading
+
+This package owns the primary binary load-to-seed algorithm used when a project
+opens its configured artifact. It validates the PE through the service
+interface, opens the immutable image, commits initial canonical facts, creates
+the Sleigh decoder, deterministically seeds the entry point and exported
+functions, commits decoded listing/function state, and returns the existing
+`LoadSummary` shape.
+
+## Navigation
+
+- [`primary_binary_loader.cppm`](primary_binary_loader.cppm) implements the
+  algorithm through borrowed project state, service handles, and commit/decode
+  callbacks.
+- Parent package: [`runtime/project`](../README.md).
+- Project composition and serialized commit lane:
+  [`project_session.cppm`](../project_session.cppm).
+- Configuration and result values: [`project_config.cppm`](../project_config.cppm)
+  and [`project_state.cppm`](../project_state.cppm).
+- Parent CMake module file set: [`runtime/project/CMakeLists.txt`](../CMakeLists.txt).
+- Focused lifecycle/load tests:
+  [`runtime/project/tests/project_tests.cppm`](../tests/project_tests.cppm).
+- Related services: [`services/pe_loader`](../../../services/pe_loader/README.md),
+  [`services/sleigh`](../../../services/sleigh/README.md), and
+  [`services/decompiler`](../../../services/decompiler/README.md).
+
+## Ownership and invariants
+
+`PrimaryBinaryLoader` is stateless. It borrows mutable lifecycle and service
+handles for one call; `ProjectSession` retains their lifetime and holds its
+existing mutation mutex across the complete load. All event batches pass through
+the session's commit callback, preserving event-log append, projection apply,
+and revision update ordering. Initial inputs and mapped memory are committed
+before imported/exported symbols; decoder setup follows that snapshot. Entry
+and executable export addresses are deduplicated and sorted through stable sets
+before bounded decode; listing facts are emitted before the corresponding
+function snapshots. The returned `LoadSummary` keeps the preferred PE image
+base and optional entry-function identity unchanged.
+
+## Dependencies and validation
+
+The module depends on core project values, the runtime worker/projection/telemetry
+modules, and the existing PE, Sleigh, and decompiler service interfaces. It does
+not import `ProjectSession`; callbacks keep commit and decode ownership with that
+composition boundary. The module is in the existing project CMake target. Run
+`build.bat project --test` from the repository root to compile it and exercise
+project load, replay, and analysis behavior.

@@ -1,12 +1,12 @@
 # Runtime Subsystem Refactoring Plan
 
-**Status:** planning only. This document records a proposed incremental refactor; no runtime source, build file, or test file has been changed as part of this plan.
+**Status:** implementation in progress. The incremental plan remains the acceptance checklist; completed items below have corresponding source/test changes, and the initial baseline findings are recorded in the task execution report.
 
 ## Scope and inspection basis
 
 The review covered the complete [`runtime/`](runtime/) tree, including the RPC, project, API, dispatcher, analysis, worker, resource, event bus, event store, projection, storage, telemetry, and test packages. I inspected the named module imports and CMake target/file-set composition in [`runtime/CMakeLists.txt`](runtime/CMakeLists.txt), [`runtime/project/CMakeLists.txt`](runtime/project/CMakeLists.txt), [`runtime/rpc/CMakeLists.txt`](runtime/rpc/CMakeLists.txt), and the runtime test CMake files. The inspected contract and test references include [`runtime/rpc/API.md`](runtime/rpc/API.md), [`runtime/rpc/AGENTS.md`](runtime/rpc/AGENTS.md), [`runtime/tests/runtime_tests.cppm`](runtime/tests/runtime_tests.cppm), [`runtime/project/tests/project_tests.cppm`](runtime/project/tests/project_tests.cppm), [`runtime/rpc/tests/rpc_tests.cppm`](runtime/rpc/tests/rpc_tests.cppm), and [`runtime/rpc/tests/backend_service_integration_tests.cppm`](runtime/rpc/tests/backend_service_integration_tests.cppm). The dependency inventory is in [`vcpkg.json`](vcpkg.json).
 
-No configure, build, formatter, static-analysis, or test command was run: this phase is limited to architecture investigation and planning. The implementation phase must establish a passing baseline before moving code and run the affected checks incrementally.
+The initial implementation baseline ran `build.bat runtime --test`, `build.bat project --test`, and `build.bat rpc --test`. Runtime and project passed. The first RPC run built successfully but exposed three stale integration assertions about the generated type-file split, `alignas` declarations, and the analyzer fixture's `EnginePlayer` name; their causes and updates are recorded in [`tasks/2026-10-01_10-28-33_backend-refactor.md`](tasks/2026-10-01_10-28-33_backend-refactor.md). After those corrections, focused RPC regressions passed. Continue validating each extraction incrementally and retain the full-project build/test gate for the end.
 
 ## 1. High-level architectural assessment
 
@@ -99,7 +99,7 @@ The existing class and all endpoint bodies should not be copied wholesale into a
 | `runtime/rpc/service/functions.cppm` | `FunctionRpcService` owns `find_function`, `function_summary`, `function_metadata`, prototype serialization/search/set, address resolution, CFG, instruction/decompiler views, and the function-facing P-Code DTO helpers (`pcode_operation`, storage tokens, instruction P-Code and high-P-Code value labels). |
 | `runtime/rpc/service/listing.cppm` | `ListingRpcService` owns listing position/address indexes and DTOs, listing info/range/edges/position, bookmarks, breakpoint settings/synchronization, and listing settings. The derived row stream remains a process-local view of the canonical project query. |
 | `runtime/rpc/service/listing_row.cppm` | The complete `ListingRow` value type. Keep its fields and construction rules adjacent to this declaration; the service may import it. |
-| `runtime/rpc/service/source/generation.cppm` | Own the `GeneratedSourceRepository` class: `function_source_name`, source paths, global/function/type header generation, global symbol collection, generated-file write/permission helpers, artifact cache/reconciliation, and `ArtifactChangeSet` responses. Delegate type declarator rendering to `type_rendering.cppm`; do not depend on RPC type endpoints. |
+| `runtime/rpc/service/source/generated_source_repository.cppm` | Own the `GeneratedSourceRepository` class: `function_source_name`, source paths, global/function/type header generation, global symbol collection, generated-file write/permission helpers, artifact cache/reconciliation, and `ArtifactChangeSet` responses. Delegate type declarator rendering to `type_rendering.cppm`; do not depend on RPC type endpoints. |
 | `runtime/rpc/service/source/generated_function_artifact.cppm` | The complete immutable `GeneratedFunctionArtifact` value consumed by source generation and source mapping. Keep the stored text, ranges, entries, P-Code details, and mapping records in one declaration; it must not own cache or filesystem state. |
 | `runtime/rpc/service/source/artifact_change_set.cppm` | The complete `ArtifactChangeSet` value returned after a successful reconciliation, containing the stable revision plus changed, removed, and invalidated paths. |
 | `runtime/rpc/service/source/mapping.cppm` | `SourceMappingService` owns `source_range`, generated function source maps, `source_map`, `source_resolve_address`, `source_resolve_symbol`, source-position and reference-entry helpers. Consume generated artifacts through a read-only value/interface from `GeneratedSourceRepository`; do not import endpoint handlers. Keep ranges stable and relative to generated UTF-8 document text according to the existing API contract. |
@@ -119,7 +119,7 @@ Keep component state distinct: project lifecycle and descriptor; canonical query
 
 ### B. Generated source and source-map algorithms
 
-**Files involved:** `backend_service.cppm` source-related regions and the new `runtime/rpc/service/source/{generation,mapping,mutations}.cppm` modules above; [`runtime/rpc/tests/backend_service_integration_tests.cppm`](runtime/rpc/tests/backend_service_integration_tests.cppm); [`runtime/rpc/CMakeLists.txt`](runtime/rpc/CMakeLists.txt).
+**Files involved:** `backend_service.cppm` source-related regions and the new `runtime/rpc/service/source/{generated_source_repository,mapping,mutations}.cppm` modules above; [`runtime/rpc/tests/backend_service_integration_tests.cppm`](runtime/rpc/tests/backend_service_integration_tests.cppm); [`runtime/rpc/CMakeLists.txt`](runtime/rpc/CMakeLists.txt).
 
 Generated-source production, symbol/source mapping, and edits are related but not one concern. Separate them as above. Extract pure helpers for identifier/token boundaries and source ranges only when the helper has the same semantics in more than one caller. Keep filesystem policy (root-relative path validation, temporary-file staging/publication, readonly generated files, and removal of backend-owned files) in one generated-source repository/writer rather than duplicating it in endpoint handlers. The current writer stages to a `.tmp` path and attempts rename; on rename failure it removes the existing destination and retries, so this fallback does not guarantee uninterrupted atomic replacement. Preserve this sequence and its error behavior during extraction; treat any safer replacement protocol as a separate change with failure-path tests.
 
@@ -268,47 +268,51 @@ Comments must explain invariants and why the surrounding components interact as 
 
 ### Preparation and compatibility
 
-- [ ] Record the current worktree state and run the existing runtime, project, and RPC focused test/build commands once as a baseline.
-- [ ] Inventory supported imports of every candidate module before removing or renaming it.
+- [x] Record the current worktree state and run the existing runtime, project, and RPC focused test/build commands once as a baseline. The original RPC run exposed three stale generated-type assertions; the findings and correction are recorded in [`tasks/2026-10-01_10-28-33_backend-refactor.md`](tasks/2026-10-01_10-28-33_backend-refactor.md).
+- [x] Inventory supported imports of every candidate module before removing or renaming it. No pre-existing public module was removed or renamed; the new protocol metadata and listing-row modules are consumed by the existing RPC implementation.
 - [ ] Capture method names, `API.md` parameter/result contracts, error behavior, notification behavior, and frontend TypeScript contract references.
-- [ ] Add focused tests for any currently untested behavior that a split would otherwise make ambiguous.
+- [x] Add focused tests for any currently untested behavior that a split would otherwise make ambiguous. Direct RPC dispatch coverage and JSON compatibility/error-boundary characterization now have focused cases.
 
 ### Protocol and backend service
 
-- [ ] Add `runtime/rpc/protocol/parameters.cppm` for genuinely shared JSON field validation.
-- [ ] Add `runtime/rpc/protocol/methods.cppm` and move write/source-change method metadata into one table.
+- [x] Add `runtime/rpc/protocol/parameters.cppm` for genuinely shared JSON field validation. Common string/boolean/object/array/numeric/decimal-uint64 readers now share `-32602` diagnostics; debugger endpoints import them without depending on `Server`.
+- [x] Add `runtime/rpc/protocol/methods.cppm` and move write/source-change method metadata into one table.
 - [ ] Establish the backend service object/field ownership and named endpoint handler classes from section 4A before moving handler bodies.
-- [ ] Add `runtime/rpc/service/source/type_rendering.cppm`; keep it dependent on core type values and a resolver callback only.
+- [x] Add `runtime/rpc/service/source/type_rendering.cppm`; keep it dependent on core type values and a resolver callback only. It is stateless, imports core and `std` only, and has focused pointer/array/cycle/identifier tests.
 - [ ] Add `GeneratedSourceRepository` and `SourceMutationCoordinator`; enforce endpoint → coordinator → repository → type renderer/query direction and compile before moving reciprocal call paths.
-- [ ] Give `ListingRow` its own complete module and keep the source mapper a read-only consumer of generated artifact values.
-- [ ] Give shared `GeneratedFunctionArtifact` and `ArtifactChangeSet` values dedicated modules; keep cache/writer state in `GeneratedSourceRepository`.
-- [ ] Update `runtime/rpc/CMakeLists.txt` and add comprehensive `README.md` files for new `protocol`, `service`, and `service/source` module directories.
-- [ ] Preserve `recode.runtime.rpc.json` and the current `JsonValue` storage/accessor types while characterizing the existing API and codec outputs.
-- [ ] Run the parser-only nlohmann/vcpkg spike, comparing SAX-to-existing-DOM and temporary-DOM conversion; retain the handwritten implementation if neither path is acceptably simple or efficient.
-- [ ] Test nested duplicate rejection, numeric boundaries/overflow, floating serialization, UTF-8/escapes, whitespace, trailing input, mutable array/object aliases, and server parse-error mapping before selecting an adapter.
-- [ ] Keep the serializer until its serialized output passes explicit compatibility tests; log any approved behavior corrections separately from the adapter change.
-- [ ] If vcpkg dependencies or the CMake target graph change, refresh the preserved build once with `build.bat rpc --clean` before incremental builds; do not clean for ordinary source edits.
-- [ ] Define narrow owners for project lifecycle, query/index snapshots, listing state, source overlays/generated files, and debugger sessions.
+- [x] Give `ListingRow` its own complete module. It contains the row's fields and construction rules; source-map ownership is tracked separately below.
+- [ ] Move source maps into a read-only consumer of generated artifact values. `source_map` and address/symbol resolution still live in `BackendService`.
+- [x] Give shared `GeneratedFunctionArtifact` and `ArtifactChangeSet` values dedicated modules.
+- [x] Move generated artifact cache ownership, stable function path naming, generated-file write/permission helpers, and generated-root cleanup into `GeneratedSourceRepository`. The module now owns cache maps, per-function invalidation, temp-file publication, permission restoration, and root deletion; write, directory, publication, cleanup, and path-identity cases have focused coverage.
+- [ ] Move full generated-artifact construction and source-tree reconciliation into `GeneratedSourceRepository`, then test tree scanning, stale-path removal, and `ArtifactChangeSet` integration.
+- [x] Update `runtime/rpc/CMakeLists.txt` and add comprehensive `README.md` files for new `protocol`, `service`, `service/source`, and `debugger` module directories.
+- [x] Preserve `recode.runtime.rpc.json` and the current `JsonValue` storage/accessor types while characterizing the existing API and codec outputs.
+- [x] Run the parser-only nlohmann/vcpkg spike, comparing SAX-to-existing-DOM and temporary-DOM conversion; retain the handwritten implementation if neither path is acceptably simple or efficient. The SAX path compiled and passed compatibility cases. A temporary nlohmann DOM would add a second object tree and convert last-key-wins duplicates unless it added a separate duplicate-key event pass; SAX builds the required existing DOM directly and rejects duplicates during key events.
+- [x] Test nested duplicate rejection, numeric boundaries/overflow, floating serialization, UTF-8/escapes, whitespace, trailing input, mutable array/object aliases, and server parse-error mapping before selecting an adapter.
+- [x] Keep the serializer until its serialized output passes explicit compatibility tests; log any approved behavior corrections separately from the adapter change. Invalid raw UTF-8, non-JSON whitespace, and out-of-range floating-to-integer conversion are now rejected with focused tests and an API note.
+- [x] If vcpkg dependencies or the CMake target graph change, refresh the preserved build once with `build.bat rpc --clean` before incremental builds; do not clean for ordinary source edits. Clean RPC refreshes compiled the nlohmann adapter, protocol modules, type renderer, and debugger DTO module before focused incremental checks.
+- [x] Define narrow owners for project lifecycle, query/index snapshots, listing state, source overlays/generated files, and debugger sessions. BackendService now groups its state into lifecycle, query/index, listing-presentation, and source-presentation bundles while retaining its request lock and existing debugger registry owner.
 - [ ] Extract project/workspace lifecycle methods while keeping `BackendService` public construction and dispatch lock behavior.
-- [ ] Extract analysis catalog/options/start methods and protect option defaults and analyzer completeness.
+- [x] Extract analysis catalog/options/start methods and protect option defaults and analyzer completeness. `AnalysisRpcService` owns catalog and option DTO mapping while native/legacy execution remains behind the project callback; catalog and run integration checks pass.
 - [ ] Extract function/prototype/CFG/instruction/decompiler/P-Code endpoint methods.
 - [ ] Extract listing queries, row/index helpers, bookmarks, breakpoints, and settings.
-- [ ] Extract generated source production, the existing temporary-file write/rename fallback, permissions, and artifact-cache invalidation; test write/publish failures before considering a safer protocol separately.
+- [x] Move the existing temporary-file write/rename fallback, generated-file permissions, and artifact-cache invalidation into `GeneratedSourceRepository`; add write and publish failure coverage before considering a safer protocol separately.
+- [ ] Extract generated-source text construction and full source-tree reconciliation from `BackendService`.
 - [ ] Extract source maps and address/symbol resolution; preserve entry identities and source ranges.
 - [ ] Extract source mutations and ensure canonical writes still pass through `ProjectFacade`.
 - [ ] Extract type/file DTOs, validation, CRUD, impact, and member rebinding.
 - [ ] Extract search, dependency, and reference queries.
-- [ ] Compare `BackendService::handle`, method metadata, `Server` notification classification, `API.md`, and frontend contracts for exact method coverage.
-- [ ] Add each new module to [`runtime/rpc/CMakeLists.txt`](runtime/rpc/CMakeLists.txt) and update RPC README navigation.
+- [x] Compare `BackendService::handle`, method metadata, `Server` notification classification, `API.md`, and frontend contracts for exact method coverage. The 54 direct dispatch names match metadata exactly; all 88 API method names match the TypeScript `RpcMethods` keys. Parameter/result/error/notification semantics remain in the broader contract audit below.
+- [x] Add each new module to [`runtime/rpc/CMakeLists.txt`](runtime/rpc/CMakeLists.txt) and update RPC README navigation for the added `protocol` and `service` packages.
 
 ### Debugger, project, projection, and storage
 
-- [ ] Extract debugger DTO serialization while preserving wire shapes.
+- [x] Extract debugger DTO serialization while preserving wire shapes. Stateless mappings now live in `runtime/rpc/debugger/dto.cppm`, with process/thread wire-shape regression coverage.
 - [ ] Split live-session, breakpoint/watchpoint, and trace/replay method groups behind the existing debugger session facade.
 - [ ] Isolate session worker forwarding/notification ownership and preserve shutdown order.
-- [ ] Extract primary binary loading from `ProjectSession`; preserve commit callback, seed ordering, and returned summaries.
-- [ ] Extract project analysis lifecycle coordination from the session.
-- [ ] Move legacy analysis profile and legacy-event conversion behind an explicit compatibility adapter; keep option and promotion behavior unchanged.
+- [x] Extract primary binary loading from `ProjectSession`; preserve commit callback, seed ordering, and returned summaries. `PrimaryBinaryLoader` accepts borrowed state and narrow commit/decode callbacks; `ProjectSession` keeps the mutation lock and `build.bat project --clean --test` passes.
+- [x] Extract project analysis lifecycle coordination from the session. `AnalysisCoordinator` owns run markers, native scheduling, legacy aggregation, and event commit sequencing while `ProjectSession` retains the lock and commit callback.
+- [x] Move legacy analysis profile and legacy-event conversion behind an explicit compatibility adapter; keep option and promotion behavior unchanged. `LegacyAnalysisAdapter` owns the temporary analyzer context, 34-analyzer default-profile check, provider-body repair, and optional event mapping; `ProjectSession` retains locking and commits.
 - [ ] Split software-model state/event reduction from query code without changing event schemas or locking.
 - [ ] Add the SQLite statement RAII wrapper and check all bind/step/finalize error paths.
 - [ ] Separate SQLite schema setup, event-family writes, and store transaction/checkpoint orchestration.
@@ -324,15 +328,17 @@ Comments must explain invariants and why the surrounding components interact as 
 - [ ] Add focused HTTP parser/auth/limit coverage before changing its ownership.
 - [ ] Preserve `rpc-agent.ps1`/`.bat` discovery, health, authentication, and command-line compatibility while moving HTTP implementation modules.
 - [ ] Decide whether unused analysis/resource/dispatcher modules are supported public imports; remove or consolidate only after that check.
-- [ ] Correct the worker-pool shutdown comment and assert the existing queued-work drain behavior.
+- [x] Correct the worker-pool shutdown comment and assert the existing queued-work drain behavior. The test proves shutdown first rejects new work while accepted items remain pending, then resolves all accepted futures in deterministic order.
 - [ ] Split RPC integration tests by domain while preserving test names and the existing CTest executable initially.
-- [ ] Add comprehensive README files for every new C++ module directory and update affected existing READMEs.
-- [ ] Add and review intent comments on every new/modified class, function, method, fixture, test, and non-obvious invariant.
-- [ ] After implementation edits, format the affected runtime sources first with `format.bat runtime` (includes RPC); review formatter changes before validation.
-- [ ] Run focused `build.bat runtime --test`, `build.bat project --test`, and `build.bat rpc --test` after their respective module/test changes; use the smallest relevant mode while iterating.
-- [ ] Run `tidy.bat runtime --check` against the configured build. Record the processed/skipped counts: the wrapper skips `.cppm` module interfaces/consumers it cannot parse with MSVC `.ifc` files, so this is supplemental coverage, not static analysis of the new module graph.
-- [ ] Run [`build.bat all --test`](build.bat) after formatting and focused checks as the final full build/test gate; builds remain the compilation validation for the `.cppm` interfaces.
-- [ ] Inspect the complete final diff for API drift, module import cycles, dependency changes, documentation gaps, and accidental unrelated files.
+- [x] Add comprehensive README files for every new C++ module directory and update affected existing READMEs. Current new `protocol`, `service`, `service/source`, `debugger`, `project/loading`, and `project/analysis` packages have navigation and ownership documentation.
+- [x] Add and review intent comments on every new/modified class, function, method, fixture, test, and non-obvious invariant. New module declarations and test cases have purpose/contract comments; existing method documentation was retained through the extractions.
+- [x] After implementation edits, format the affected runtime sources first with `format.bat runtime` (includes RPC); review formatter changes before validation. The latest source pass formatted 141 files; rerun if additional code changes are made.
+- [x] Run focused `build.bat runtime --test` after runtime module/test changes; the worker shutdown drain case and runtime suite passed.
+- [x] Run focused `build.bat project --test` after project module/test changes; the project suite passed after loader, legacy-adapter, and coordinator extractions.
+- [x] Run complete `build.bat rpc --test` after RPC module/test changes. The final `build.bat all --test` run includes the complete RPC suite; all 56 registered test groups passed.
+- [x] Run `tidy.bat runtime --check` against the configured build. It processed 1 non-module translation unit and skipped 140 module consumers that clang-tidy cannot parse with MSVC `.ifc` files; this is supplemental coverage, while the full build validates the `.cppm` module graph.
+- [x] Run [`build.bat all --test`](build.bat) after formatting and focused checks as the final full build/test gate; all 56 CTest entries passed.
+- [x] Inspect the complete final diff for API drift, module import cycles, dependency changes, documentation gaps, and accidental unrelated files; no unrelated files or whitespace errors were found.
 
 ## 9. Expected outcome
 

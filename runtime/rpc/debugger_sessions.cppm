@@ -14,7 +14,9 @@ export module recode.runtime.rpc.debugger_sessions;
 
 import recode.core;
 import recode.runtime.rpc.json;
-import recode.runtime.rpc.server;
+import recode.runtime.rpc.debugger.dto;
+import recode.runtime.rpc.protocol.error;
+import recode.runtime.rpc.protocol.parameters;
 import recode.runtime.rpc.debugger_worker;
 import recode.runtime.telemetry;
 import recode.service.debugger.win_dbg_eng;
@@ -26,6 +28,7 @@ export namespace recode::runtime::rpc {
 namespace debugger_contracts = recode::core::contracts;
 namespace core = recode::core;
 namespace model = recode::core::debugger;
+namespace debugger_dto = recode::runtime::rpc::debugger::dto;
 namespace replay = recode::core::replay;
 namespace telemetry = recode::runtime::telemetry;
 namespace live_service = recode::services::debugger::win_dbg_eng;
@@ -144,66 +147,31 @@ private:
 enum class DebuggerSessionHosting : std::uint8_t { managed_workers, in_process_worker };
 
 namespace debugger_detail {
+using debugger_dto::address_string;
+using debugger_dto::byte_order_name;
+using debugger_dto::bytes_hex;
+using debugger_dto::event_kind_name;
+using debugger_dto::execution_state_name;
+using debugger_dto::process_state_name;
+using debugger_dto::serialize_event;
+using debugger_dto::serialize_module;
+using debugger_dto::serialize_process;
+using debugger_dto::serialize_register;
+using debugger_dto::serialize_register_value;
+using debugger_dto::serialize_session;
+using debugger_dto::serialize_stop_reason;
+using debugger_dto::serialize_thread;
+using debugger_dto::session_state_name;
+using debugger_dto::stop_reason_name;
+using debugger_dto::thread_state_name;
+using debugger_dto::trace_stop_reason_name;
+using debugger_dto::watchpoint_access_name;
 
-/// Returns a required string member after checking the JSON value type and length.
-[[nodiscard]] inline std::string required_string(const JsonValue& params, std::string_view key,
-                                                 std::size_t maximum_length = 32'768U) {
-    const auto* value = params.find(key);
-    if (value == nullptr || !value->is_string() || value->string().empty() || value->string().size() > maximum_length)
-        throw RpcError{-32602, std::string{key} + " must be a non-empty string within the supported length"};
-    return value->string();
-}
-
-/// Returns an optional string member after validating its type and maximum length.
-[[nodiscard]] inline std::string optional_string(const JsonValue& params, std::string_view key,
-                                                 std::string fallback = {}, std::size_t maximum_length = 32'768U) {
-    const auto* value = params.find(key);
-    if (value == nullptr || value->is_null())
-        return fallback;
-    if (!value->is_string() || value->string().size() > maximum_length)
-        throw RpcError{-32602, std::string{key} + " must be a string within the supported length"};
-    return value->string();
-}
-
-/// Returns a required boolean member without accepting coercible JSON values.
-[[nodiscard]] inline bool optional_boolean(const JsonValue& params, std::string_view key, bool fallback) {
-    const auto* value = params.find(key);
-    if (value == nullptr)
-        return fallback;
-    if (!value->is_boolean())
-        throw RpcError{-32602, std::string{key} + " must be a boolean"};
-    return value->boolean();
-}
-
-/// Returns a positive bounded integer member for counts, timeouts, and sizes.
-[[nodiscard]] inline std::uint64_t optional_bounded_integer(const JsonValue& params, std::string_view key,
-                                                            std::uint64_t fallback, std::uint64_t maximum) {
-    const auto* value = params.find(key);
-    if (value == nullptr)
-        return fallback;
-    if (!value->is_number())
-        throw RpcError{-32602, std::string{key} + " must be an integer"};
-    const auto integer = value->integer();
-    if (integer < 0 || static_cast<std::uint64_t>(integer) > maximum)
-        throw RpcError{-32602, std::string{key} + " must be between 0 and " + std::to_string(maximum)};
-    return static_cast<std::uint64_t>(integer);
-}
-
-/// Parses an optional full-width unsigned value from decimal text without JavaScript precision loss.
-[[nodiscard]] inline std::uint64_t optional_unsigned_decimal(const JsonValue& params, std::string_view key,
-                                                             std::uint64_t fallback) {
-    const auto* value = params.find(key);
-    if (value == nullptr)
-        return fallback;
-    if (!value->is_string() || value->string().empty() || value->string().size() > 20U)
-        throw RpcError{-32602, std::string{key} + " must be a decimal uint64 string"};
-    std::uint64_t parsed{};
-    const auto& digits = value->string();
-    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), parsed, 10);
-    if (error != std::errc{} || end != digits.data() + digits.size())
-        throw RpcError{-32602, std::string{key} + " must be a decimal uint64 string"};
-    return parsed;
-}
+using protocol::optional_boolean;
+using protocol::optional_bounded_integer;
+using protocol::optional_string;
+using protocol::optional_unsigned_decimal;
+using protocol::required_string;
 
 /// Converts a portable error into a JSON-RPC diagnostic with remediation metadata.
 [[noreturn]] inline void throw_error(const core::Error& error) {
@@ -269,29 +237,6 @@ inline void require_result(core::Result<void> result) {
     return {core::AddressSpaceId{"ram"}, offset};
 }
 
-/// Formats a 64-bit target address as the canonical hexadecimal JSON string.
-[[nodiscard]] inline std::string address_string(core::Address address) {
-    std::array<char, 18> buffer{};
-    buffer[0] = '0';
-    buffer[1] = 'x';
-    const auto [end, error] = std::to_chars(buffer.data() + 2U, buffer.data() + buffer.size(), address.offset, 16);
-    if (error != std::errc{})
-        return "0x0";
-    return std::string{buffer.data(), end};
-}
-
-/// Encodes preserved register or memory bytes as lowercase hexadecimal.
-[[nodiscard]] inline std::string bytes_hex(std::span<const core::Byte> bytes) {
-    constexpr std::string_view digits{"0123456789abcdef"};
-    std::string value{"0x"};
-    value.reserve(2U + bytes.size() * 2U);
-    for (const auto byte : bytes) {
-        value.push_back(digits[byte >> 4U]);
-        value.push_back(digits[byte & 0x0fU]);
-    }
-    return value;
-}
-
 /// Parses bounded hexadecimal byte strings without accepting odd nibbles or separators.
 [[nodiscard]] inline std::vector<core::Byte> parse_bytes(std::string_view value) {
     if (value.starts_with("0x") || value.starts_with("0X"))
@@ -308,315 +253,6 @@ inline void require_result(core::Result<void> result) {
         result.push_back(static_cast<core::Byte>(byte));
     }
     return result;
-}
-
-/// Returns a stable wire name for a debugger session lifecycle state.
-[[nodiscard]] inline std::string_view session_state_name(model::SessionState state) {
-    switch (state) {
-        case model::SessionState::created:
-            return "created";
-        case model::SessionState::launching:
-            return "launching";
-        case model::SessionState::attaching:
-            return "attaching";
-        case model::SessionState::running:
-            return "running";
-        case model::SessionState::stopped:
-            return "stopped";
-        case model::SessionState::exiting:
-            return "exiting";
-        case model::SessionState::exited:
-            return "exited";
-        case model::SessionState::detached:
-            return "detached";
-        case model::SessionState::failed:
-            return "failed";
-    }
-    return "unknown";
-}
-
-/// Returns a stable wire name for a target process lifecycle state.
-[[nodiscard]] inline std::string_view process_state_name(model::ProcessState state) {
-    switch (state) {
-        case model::ProcessState::unknown:
-            return "unknown";
-        case model::ProcessState::created:
-            return "created";
-        case model::ProcessState::running:
-            return "running";
-        case model::ProcessState::stopped:
-            return "stopped";
-        case model::ProcessState::exited:
-            return "exited";
-        case model::ProcessState::detached:
-            return "detached";
-    }
-    return "unknown";
-}
-
-/// Returns a stable wire name for a target thread lifecycle state.
-[[nodiscard]] inline std::string_view thread_state_name(model::ThreadState state) {
-    switch (state) {
-        case model::ThreadState::unknown:
-            return "unknown";
-        case model::ThreadState::running:
-            return "running";
-        case model::ThreadState::stopped:
-            return "stopped";
-        case model::ThreadState::blocked:
-            return "blocked";
-        case model::ThreadState::exited:
-            return "exited";
-    }
-    return "unknown";
-}
-
-/// Returns a stable wire name for an execution control outcome.
-[[nodiscard]] inline std::string_view execution_state_name(model::ExecutionState state) {
-    switch (state) {
-        case model::ExecutionState::unknown:
-            return "unknown";
-        case model::ExecutionState::running:
-            return "running";
-        case model::ExecutionState::stopped:
-            return "stopped";
-        case model::ExecutionState::exited:
-            return "exited";
-    }
-    return "unknown";
-}
-
-/// Returns a stable wire name for the reason a live operation stopped.
-[[nodiscard]] inline std::string_view stop_reason_name(model::StopReasonKind reason) {
-    switch (reason) {
-        case model::StopReasonKind::initial_stop:
-            return "initialStop";
-        case model::StopReasonKind::breakpoint:
-            return "breakpoint";
-        case model::StopReasonKind::watchpoint:
-            return "watchpoint";
-        case model::StopReasonKind::exception:
-            return "exception";
-        case model::StopReasonKind::pause:
-            return "pause";
-        case model::StopReasonKind::step_complete:
-            return "stepComplete";
-        case model::StopReasonKind::thread_event:
-            return "threadEvent";
-        case model::StopReasonKind::process_exit:
-            return "processExit";
-        case model::StopReasonKind::module_event:
-            return "moduleEvent";
-        case model::StopReasonKind::unknown:
-            return "unknown";
-    }
-    return "unknown";
-}
-
-/// Returns a stable wire name for an event retained by the debugger session.
-[[nodiscard]] inline std::string_view event_kind_name(model::EventKind kind) {
-    switch (kind) {
-        case model::EventKind::process_created:
-            return "processCreated";
-        case model::EventKind::process_exited:
-            return "processExited";
-        case model::EventKind::thread_created:
-            return "threadCreated";
-        case model::EventKind::thread_exited:
-            return "threadExited";
-        case model::EventKind::module_loaded:
-            return "moduleLoaded";
-        case model::EventKind::module_unloaded:
-            return "moduleUnloaded";
-        case model::EventKind::breakpoint_hit:
-            return "breakpointHit";
-        case model::EventKind::watchpoint_hit:
-            return "watchpointHit";
-        case model::EventKind::exception:
-            return "exception";
-        case model::EventKind::execution_stopped:
-            return "executionStopped";
-    }
-    return "unknown";
-}
-
-/// Returns a stable wire name for the target byte order of a register sample.
-[[nodiscard]] inline std::string_view byte_order_name(model::ByteOrder order) {
-    switch (order) {
-        case model::ByteOrder::unknown:
-            return "unknown";
-        case model::ByteOrder::little:
-            return "little";
-        case model::ByteOrder::big:
-            return "big";
-    }
-    return "unknown";
-}
-
-/// Returns a stable wire name for live or trace watchpoint access modes.
-[[nodiscard]] inline std::string_view watchpoint_access_name(model::WatchpointAccess access) {
-    switch (access) {
-        case model::WatchpointAccess::execute:
-            return "execute";
-        case model::WatchpointAccess::read:
-            return "read";
-        case model::WatchpointAccess::write:
-            return "write";
-        case model::WatchpointAccess::read_write:
-            return "readWrite";
-    }
-    return "unknown";
-}
-
-/// Returns a stable wire name for a time-travel replay step outcome.
-[[nodiscard]] inline std::string_view trace_stop_reason_name(replay::StopReason reason) {
-    switch (reason) {
-        case replay::StopReason::completed:
-            return "completed";
-        case replay::StopReason::boundary:
-            return "boundary";
-        case replay::StopReason::watchpoint:
-            return "watchpoint";
-        case replay::StopReason::exception:
-            return "exception";
-        case replay::StopReason::thread_event:
-            return "threadEvent";
-        case replay::StopReason::error:
-            return "error";
-        case replay::StopReason::unknown:
-            return "unknown";
-    }
-    return "unknown";
-}
-
-/// Serializes a portable process snapshot without converting its opaque identity to a number.
-[[nodiscard]] inline JsonValue serialize_process(const model::Process& process) {
-    JsonValue::Object value{{"id", process.id.value},
-                            {"image", process.image},
-                            {"commandLine", process.command_line},
-                            {"state", std::string{process_state_name(process.state)}},
-                            {"targetDescription", process.target_description}};
-    if (process.exit_code)
-        value.emplace("exitCode", *process.exit_code);
-    return JsonValue{std::move(value)};
-}
-
-/// Serializes a portable thread snapshot, including the last known instruction pointer when available.
-[[nodiscard]] inline JsonValue serialize_thread(const model::Thread& thread) {
-    JsonValue::Object value{{"id", thread.id.value},
-                            {"name", thread.name},
-                            {"state", std::string{thread_state_name(thread.state)}},
-                            {"current", thread.current}};
-    if (thread.instruction_pointer)
-        value.emplace("instructionPointer", address_string(*thread.instruction_pointer));
-    return JsonValue{std::move(value)};
-}
-
-/// Serializes a module and retains both its loaded runtime base and image identity.
-[[nodiscard]] inline JsonValue serialize_module(const model::Module& module) {
-    return object({{"name", module.name},
-                   {"path", module.path},
-                   {"base", address_string(module.base)},
-                   {"size", static_cast<std::int64_t>(module.size)},
-                   {"symbolsLoaded", module.symbols_loaded}});
-}
-
-/// Serializes architecture register metadata separately from any sampled value.
-[[nodiscard]] inline JsonValue serialize_register(const model::Register& reg) {
-    return object({{"name", reg.name},
-                   {"bitWidth", static_cast<std::int64_t>(reg.bit_width)},
-                   {"generalPurpose", reg.general_purpose},
-                   {"instructionPointer", reg.instruction_pointer},
-                   {"stackPointer", reg.stack_pointer},
-                   {"framePointer", reg.frame_pointer},
-                   {"flags", reg.flags},
-                   {"vector", reg.vector}});
-}
-
-/// Serializes a register value with raw bytes and explicit endian metadata.
-[[nodiscard]] inline JsonValue serialize_register_value(const model::RegisterValue& value) {
-    return object({{"register", serialize_register(value.register_info)},
-                   {"hexBytes", bytes_hex(value.raw_value.values())},
-                   {"byteOrder", std::string{byte_order_name(value.byte_order)}}});
-}
-
-/// Serializes the generic reason that a live operation reached a stopping point.
-[[nodiscard]] inline JsonValue serialize_stop_reason(const model::StopReason& reason) {
-    JsonValue::Object value{{"kind", std::string{stop_reason_name(reason.kind)}}, {"description", reason.description}};
-    if (reason.breakpoint)
-        value.emplace("breakpointId", static_cast<std::int64_t>(reason.breakpoint->value));
-    if (reason.watchpoint)
-        value.emplace("watchpointId", static_cast<std::int64_t>(reason.watchpoint->value));
-    if (reason.thread)
-        value.emplace("threadId", reason.thread->value);
-    if (reason.exception) {
-        value.emplace("exception", object({{"code", static_cast<std::int64_t>(reason.exception->code)},
-                                           {"location", address_string(reason.exception->location)},
-                                           {"firstChance", reason.exception->first_chance},
-                                           {"description", reason.exception->description}}));
-    }
-    return JsonValue{std::move(value)};
-}
-
-/// Serializes one queued core event into the session-neutral part of a debug notification.
-[[nodiscard]] inline JsonValue serialize_event(const model::DebugEvent& event) {
-    JsonValue::Object value{{"sequence", std::to_string(event.sequence)},
-                            {"kind", std::string{event_kind_name(event.kind)}}};
-    std::visit(
-        [&value](const auto& payload) {
-            using Payload = std::remove_cvref_t<decltype(payload)>;
-            if constexpr (std::is_same_v<Payload, model::ProcessCreatedEvent>) {
-                value.emplace("process", serialize_process(payload.process));
-            } else if constexpr (std::is_same_v<Payload, model::ProcessExitedEvent>) {
-                value.emplace("processId", payload.process.value);
-                value.emplace("exitCode", payload.exit_code);
-            } else if constexpr (std::is_same_v<Payload, model::ThreadCreatedEvent>) {
-                value.emplace("processId", payload.process.value);
-                value.emplace("thread", serialize_thread(payload.thread));
-            } else if constexpr (std::is_same_v<Payload, model::ThreadExitedEvent>) {
-                value.emplace("processId", payload.process.value);
-                value.emplace("threadId", payload.thread.value);
-                value.emplace("exitCode", payload.exit_code);
-            } else if constexpr (std::is_same_v<Payload, model::ModuleLoadedEvent>) {
-                value.emplace("processId", payload.process.value);
-                value.emplace("module", serialize_module(payload.module));
-            } else if constexpr (std::is_same_v<Payload, model::ModuleUnloadedEvent>) {
-                value.emplace("processId", payload.process.value);
-                value.emplace("base", address_string(payload.base));
-                value.emplace("name", payload.name);
-            } else if constexpr (std::is_same_v<Payload, model::BreakpointHitEvent>) {
-                value.emplace("breakpointId", static_cast<std::int64_t>(payload.breakpoint.id.value));
-                value.emplace("address", address_string(payload.breakpoint.location));
-                value.emplace("threadId", payload.thread.value);
-            } else if constexpr (std::is_same_v<Payload, model::WatchpointHitEvent>) {
-                value.emplace("watchpointId", static_cast<std::int64_t>(payload.watchpoint.id.value));
-                value.emplace("address", address_string(payload.watchpoint.location));
-                value.emplace("threadId", payload.thread.value);
-            } else if constexpr (std::is_same_v<Payload, model::ExceptionEvent>) {
-                value.emplace("processId", payload.process.value);
-                value.emplace("threadId", payload.thread.value);
-                value.emplace("exception", serialize_stop_reason(model::StopReason{model::StopReasonKind::exception,
-                                                                                   {},
-                                                                                   {},
-                                                                                   payload.thread,
-                                                                                   payload.exception,
-                                                                                   payload.exception.description})
-                                               .at("exception"));
-            } else if constexpr (std::is_same_v<Payload, model::ExecutionStoppedEvent>) {
-                value.emplace("reason", serialize_stop_reason(payload.reason));
-                value.emplace("executionState", std::string{execution_state_name(payload.state)});
-            }
-        },
-        event.payload);
-    return JsonValue{std::move(value)};
-}
-
-/// Serializes one live or trace session's public lifecycle identity.
-[[nodiscard]] inline JsonValue serialize_session(std::string_view session_id, std::string_view kind,
-                                                 model::SessionState state) {
-    return object({{"sessionId", std::string{session_id}},
-                   {"kind", std::string{kind}},
-                   {"state", std::string{session_state_name(state)}}});
 }
 
 /// Captures the active JSON-RPC logical operation ID for the debugger worker queue.

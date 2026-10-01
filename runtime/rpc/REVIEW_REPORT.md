@@ -2075,3 +2075,65 @@ Final cmd /c build.bat all passed 56/56 CTest targets in 502.54 s. Core/RPC form
 ### Final Follow-up Decision
 
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
+
+---
+
+# RPC Backend Refactor Review
+
+## Review Scope
+
+- [x] Scope confirmed: working-tree diff against `HEAD` on 2026-10-01 for `BackendService`, JSON adaptation, server method metadata integration, debugger session DTO call sites, RPC CMake/dependency wiring, and API/package documentation.
+- [x] Reviewer: Codex. Assumptions: existing JSON-RPC wire shapes, direct dispatch behavior, notification side effects, and the request serialization boundary are compatibility contracts.
+- [x] Sources inspected: [`backend_service.cppm`](backend_service.cppm), [`json.cppm`](json.cppm), [`server.cppm`](server.cppm), [`debugger_sessions.cppm`](debugger_sessions.cppm), [`CMakeLists.txt`](CMakeLists.txt), [`API.md`](API.md), and [`README.md`](README.md). Extracted packages and tests have module-local reports beside their sources.
+- [x] Tests inspected: [`tests/rpc_tests.cppm`](tests/rpc_tests.cppm) and [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm).
+- [x] Validation status: final full build/test and tidy retry passed; C++ module consumers are skipped by the tidy wrapper.
+- [x] Areas not inspected: frontend implementation internals; only its method-contract inventory was compared.
+
+## Findings
+
+### Critical
+
+No findings.
+
+### High
+
+No findings.
+
+### Medium
+
+No findings.
+
+### Low
+
+No findings.
+
+## Verified Strengths
+
+- [x] Dispatch remains serialized across service state, and direct method metadata coverage is tested against dispatcher names.
+- [x] The SAX parser builds the existing `JsonValue` representation, checks duplicate keys before insertion, and retains the current serializer.
+- [x] Shared errors remain source-compatible through the existing server export, and parse failures retain the JSON-RPC error boundary.
+- [x] CMake makes `nlohmann-json` an explicit vcpkg dependency and links it to the RPC target.
+
+## Reviewed Areas With No Findings
+
+- [x] Changed wire conversions, notification classification, generated-source repository call sites, and error propagation showed no defect in the final full-suite run.
+- [x] README/API notes and module registrations match the implemented extraction scope.
+
+## Validation Results
+
+- [x] `build.bat all --test` passed all 56/56 CTest entries; full RPC CTest entry passed in 387.75 s. Log: [`../../build/refactor_all_test.log`](../../build/refactor_all_test.log).
+- [x] `tidy.bat runtime --check` exited 0, processing 1 translation unit and skipping 140 MSVC module consumers. Log: [`../../build/refactor_tidy_retry.log`](../../build/refactor_tidy_retry.log).
+- [x] `git diff --check` passed.
+
+## Unresolved Questions
+
+- [ ] Endpoint-group extraction, complete API parameter/result/error audit, and source-map/tree ownership remain explicit unchecked plan items in [`../../REFACTOR.md`](../../REFACTOR.md); these are follow-up scope rather than review blockers.
+
+## Residual Risks
+
+- [x] The request handler and many endpoint bodies remain large; this tranche establishes supporting ownership seams but does not complete the refactor roadmap.
+- [x] `clang-tidy` cannot parse the MSVC `.ifc` module consumers in this configuration, so successful compilation and runtime tests provide the primary coverage for those files.
+
+## Follow-up Decision
+
+- [x] No critical, high, or medium finding IDs require remediation. Continue with the remaining endpoint and source ownership items.

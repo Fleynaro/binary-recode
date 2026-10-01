@@ -1,3 +1,7 @@
+module;
+
+#include <nlohmann/json.hpp>
+
 export module recode.runtime.rpc.json;
 
 import std;
@@ -118,11 +122,15 @@ public:
         return std::get<std::string>(storage_);
     }
 
-    /// Converts a JSON integer or integral double and throws otherwise.
+    /// Converts a JSON integer or in-range double by truncation and throws for other types or out-of-range values.
     [[nodiscard]] std::int64_t integer() const {
         if (const auto* value = std::get_if<std::int64_t>(&storage_))
             return *value;
-        return static_cast<std::int64_t>(std::get<double>(storage_));
+        const auto floating = std::get<double>(storage_);
+        constexpr double signed_limit = 9'223'372'036'854'775'808.0;
+        if (!std::isfinite(floating) || floating < -signed_limit || floating >= signed_limit)
+            throw std::out_of_range("JSON number is outside the signed integer range");
+        return static_cast<std::int64_t>(floating);
     }
 
     /// Converts a JSON boolean and throws when the value has another type.
@@ -157,290 +165,163 @@ namespace recode::runtime::rpc {
 
 /// Implements JSON parsing and serialization while keeping the parser private
 /// to the value module so RPC handlers cannot depend on parser internals.
-class JsonValue::Parser final {
+class JsonValue::Parser final : public nlohmann::json_sax<nlohmann::json> {
 public:
-    /// Stores the input view without copying the framed request body.
+    /// Stores the source view without copying the framed request and converts SAX events into the stable JsonValue DOM.
     explicit Parser(std::string_view source) : source_(source) {}
 
-    /// Parses one complete JSON document.
+    /// Parses exactly one JSON text and returns its representation-preserving DOM.
     [[nodiscard]] JsonValue document() {
-        skip_space();
-        auto value = value_node();
-        skip_space();
-        if (position_ != source_.size())
-            fail("unexpected trailing JSON content");
-        return value;
+        const bool parsed = nlohmann::json::sax_parse(source_.begin(), source_.end(), this,
+                                                      nlohmann::json::input_format_t::json, true, false);
+        if (!parsed)
+            throw std::runtime_error(error_.empty() ? "invalid JSON document" : std::move(error_));
+        if (!root_seen_ || !frames_.empty())
+            throw std::runtime_error("JSON document did not produce one complete value");
+        return std::move(root_);
     }
 
-private:
-    /// Parses a JSON value based on its leading byte.
-    [[nodiscard]] JsonValue value_node() {
-        skip_space();
-        if (position_ >= source_.size())
-            fail("unexpected end of JSON");
-        switch (source_[position_]) {
-            case '{':
-                return object_node();
-            case '[':
-                return array_node();
-            case '"':
-                return JsonValue{string_node()};
-            case 't':
-                literal("true");
-                return JsonValue{true};
-            case 'f':
-                literal("false");
-                return JsonValue{false};
-            case 'n':
-                literal("null");
-                return JsonValue{nullptr};
-            default:
-                return number_node();
-        }
+    /// Adds a JSON null scalar to the current container or document root.
+    bool null() override {
+        return add_value(JsonValue{});
     }
 
-    /// Parses an object and rejects duplicate keys.
-    [[nodiscard]] JsonValue object_node() {
-        expect('{');
-        JsonValue::Object result;
-        skip_space();
-        if (consume('}'))
-            return JsonValue{std::move(result)};
-        while (true) {
-            skip_space();
-            if (position_ >= source_.size() || source_[position_] != '"')
-                fail("object key expected");
-            auto key = string_node();
-            skip_space();
-            expect(':');
-            auto [iterator, inserted] = result.emplace(std::move(key), value_node());
-            if (!inserted)
-                fail("duplicate object key");
-            skip_space();
-            if (consume('}'))
-                return JsonValue{std::move(result)};
-            expect(',');
-        }
+    /// Adds a JSON boolean scalar to the current container or document root.
+    bool boolean(bool value) override {
+        return add_value(JsonValue{value});
     }
 
-    /// Parses a JSON array.
-    [[nodiscard]] JsonValue array_node() {
-        expect('[');
-        JsonValue::Array result;
-        skip_space();
-        if (consume(']'))
-            return JsonValue{std::move(result)};
-        while (true) {
-            result.push_back(value_node());
-            skip_space();
-            if (consume(']'))
-                return JsonValue{std::move(result)};
-            expect(',');
-        }
+    /// Preserves a signed integer exactly in the stable JsonValue variant.
+    bool number_integer(number_integer_t value) override {
+        return add_value(JsonValue{static_cast<std::int64_t>(value)});
     }
 
-    /// Parses a JSON string, including Unicode escape and surrogate pairs.
-    [[nodiscard]] std::string string_node() {
-        expect('"');
-        std::string result;
-        while (position_ < source_.size()) {
-            const auto byte = static_cast<unsigned char>(source_[position_++]);
-            if (byte == '"')
-                return result;
-            if (byte < 0x20U)
-                fail("unescaped control character in string");
-            if (byte != '\\') {
-                result.push_back(static_cast<char>(byte));
-                continue;
-            }
-            if (position_ >= source_.size())
-                fail("unterminated string escape");
-            switch (source_[position_++]) {
-                case '"':
-                    result.push_back('"');
-                    break;
-                case '\\':
-                    result.push_back('\\');
-                    break;
-                case '/':
-                    result.push_back('/');
-                    break;
-                case 'b':
-                    result.push_back('\b');
-                    break;
-                case 'f':
-                    result.push_back('\f');
-                    break;
-                case 'n':
-                    result.push_back('\n');
-                    break;
-                case 'r':
-                    result.push_back('\r');
-                    break;
-                case 't':
-                    result.push_back('\t');
-                    break;
-                case 'u':
-                    append_code_point(result, unicode_escape());
-                    break;
-                default:
-                    fail("unsupported string escape");
-            }
-        }
-        fail("unterminated JSON string");
+    /// Keeps representable unsigned values exact and maps larger values to the legacy floating representation.
+    bool number_unsigned(number_unsigned_t value) override {
+        constexpr auto maximum = static_cast<number_unsigned_t>((std::numeric_limits<std::int64_t>::max)());
+        if (value <= maximum)
+            return add_value(JsonValue{static_cast<std::int64_t>(value)});
+        return add_value(JsonValue{static_cast<double>(value)});
     }
 
-    /// Parses one or two UTF-16 escape units and returns a Unicode scalar.
-    [[nodiscard]] std::uint32_t unicode_escape() {
-        const auto first = hex_quad();
-        if (first >= 0xd800U && first <= 0xdbffU) {
-            if (position_ + 6U > source_.size() || source_[position_] != '\\' || source_[position_ + 1U] != 'u')
-                fail("high surrogate is missing its low surrogate");
-            position_ += 2U;
-            const auto second = hex_quad();
-            if (second < 0xdc00U || second > 0xdfffU)
-                fail("invalid low surrogate");
-            return 0x10000U + ((first - 0xd800U) << 10U) + (second - 0xdc00U);
-        }
-        if (first >= 0xdc00U && first <= 0xdfffU)
-            fail("unexpected low surrogate");
-        return first;
+    /// Adds a finite parsed floating-point value without changing JsonValue's public storage type.
+    bool number_float(number_float_t value, const string_t& source_text) override {
+        static_cast<void>(source_text);
+        return add_value(JsonValue{value});
     }
 
-    /// Reads one four-digit hexadecimal Unicode escape.
-    [[nodiscard]] std::uint32_t hex_quad() {
-        if (position_ + 4U > source_.size())
-            fail("truncated Unicode escape");
-        std::uint32_t value = 0;
-        for (std::size_t index = 0; index < 4U; ++index) {
-            const auto digit = hex_digit(source_[position_++]);
-            if (!digit)
-                fail("invalid Unicode escape");
-            value = (value << 4U) | *digit;
-        }
-        return value;
+    /// Transfers one decoded UTF-8 string scalar into the current container or document root.
+    bool string(string_t& value) override {
+        return add_value(JsonValue{std::move(value)});
     }
 
-    /// Appends one Unicode scalar encoded as UTF-8.
-    static void append_code_point(std::string& output, std::uint32_t code_point) {
-        if (code_point <= 0x7fU) {
-            output.push_back(static_cast<char>(code_point));
-        } else if (code_point <= 0x7ffU) {
-            output.push_back(static_cast<char>(0xc0U | (code_point >> 6U)));
-            output.push_back(static_cast<char>(0x80U | (code_point & 0x3fU)));
-        } else if (code_point <= 0xffffU) {
-            output.push_back(static_cast<char>(0xe0U | (code_point >> 12U)));
-            output.push_back(static_cast<char>(0x80U | ((code_point >> 6U) & 0x3fU)));
-            output.push_back(static_cast<char>(0x80U | (code_point & 0x3fU)));
-        } else if (code_point <= 0x10ffffU) {
-            output.push_back(static_cast<char>(0xf0U | (code_point >> 18U)));
-            output.push_back(static_cast<char>(0x80U | ((code_point >> 12U) & 0x3fU)));
-            output.push_back(static_cast<char>(0x80U | ((code_point >> 6U) & 0x3fU)));
-            output.push_back(static_cast<char>(0x80U | (code_point & 0x3fU)));
-        } else {
-            fail_static("invalid Unicode scalar");
-        }
+    /// Rejects binary SAX values because the RPC wire format is JSON text rather than CBOR or MessagePack.
+    bool binary(binary_t& value) override {
+        static_cast<void>(value);
+        return fail("binary values are not valid JSON text");
     }
 
-    /// Parses a JSON number while rejecting malformed exponent/fraction forms.
-    [[nodiscard]] JsonValue number_node() {
-        const auto start = position_;
-        if (position_ < source_.size() && source_[position_] == '-')
-            ++position_;
-        if (position_ >= source_.size() || !std::isdigit(static_cast<unsigned char>(source_[position_])))
-            fail("invalid JSON value");
-        if (source_[position_] == '0') {
-            ++position_;
-        } else {
-            while (position_ < source_.size() && std::isdigit(static_cast<unsigned char>(source_[position_])))
-                ++position_;
-        }
-        bool floating = false;
-        if (position_ < source_.size() && source_[position_] == '.') {
-            floating = true;
-            ++position_;
-            const auto fraction_start = position_;
-            while (position_ < source_.size() && std::isdigit(static_cast<unsigned char>(source_[position_])))
-                ++position_;
-            if (fraction_start == position_)
-                fail("JSON fraction requires digits");
-        }
-        if (position_ < source_.size() && (source_[position_] == 'e' || source_[position_] == 'E')) {
-            floating = true;
-            ++position_;
-            if (position_ < source_.size() && (source_[position_] == '+' || source_[position_] == '-'))
-                ++position_;
-            const auto exponent_start = position_;
-            while (position_ < source_.size() && std::isdigit(static_cast<unsigned char>(source_[position_])))
-                ++position_;
-            if (exponent_start == position_)
-                fail("JSON exponent requires digits");
-        }
-        const auto token = source_.substr(start, position_ - start);
-        try {
-            if (!floating) {
-                std::int64_t value{};
-                const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), value);
-                if (error == std::errc{} && end == token.data() + token.size())
-                    return JsonValue{value};
-            }
-            return JsonValue{std::stod(std::string(token))};
-        } catch (const std::exception&) {
-            fail("JSON number is out of range");
-        }
+    /// Begins an object frame whose members are accumulated before it is attached to its parent.
+    bool start_object(std::size_t element_count) override {
+        static_cast<void>(element_count);
+        Frame frame;
+        frame.object_mode = true;
+        frames_.push_back(std::move(frame));
+        return true;
     }
 
-    /// Consumes a literal token.
-    void literal(std::string_view value) {
-        if (source_.substr(position_, value.size()) != value)
-            fail("invalid JSON literal");
-        position_ += value.size();
+    /// Records an object key and rejects duplicate names before parsing the duplicate value.
+    bool key(string_t& value) override {
+        if (frames_.empty() || !frames_.back().object_mode)
+            return fail("object key appeared outside an object");
+        auto& frame = frames_.back();
+        if (frame.members.contains(value))
+            return fail("duplicate object key");
+        frame.pending_key = std::move(value);
+        return true;
     }
 
-    /// Consumes one required punctuation character.
-    void expect(char value) {
-        if (position_ >= source_.size() || source_[position_++] != value)
-            fail("invalid JSON syntax");
+    /// Completes the current object and attaches its DOM value to its parent container.
+    bool end_object() override {
+        if (frames_.empty() || !frames_.back().object_mode)
+            return fail("object end appeared without an open object");
+        if (frames_.back().pending_key)
+            return fail("object ended before a member value");
+        JsonValue value{std::move(frames_.back().members)};
+        frames_.pop_back();
+        return add_value(std::move(value));
     }
 
-    /// Consumes a punctuation character when it is present.
-    [[nodiscard]] bool consume(char value) {
-        if (position_ < source_.size() && source_[position_] == value) {
-            ++position_;
-            return true;
-        }
+    /// Begins an array frame whose values are accumulated before it is attached to its parent.
+    bool start_array(std::size_t element_count) override {
+        static_cast<void>(element_count);
+        Frame frame;
+        frame.object_mode = false;
+        frames_.push_back(std::move(frame));
+        return true;
+    }
+
+    /// Completes the current array and attaches its DOM value to its parent container.
+    bool end_array() override {
+        if (frames_.empty() || frames_.back().object_mode)
+            return fail("array end appeared without an open array");
+        JsonValue value{std::move(frames_.back().elements)};
+        frames_.pop_back();
+        return add_value(std::move(value));
+    }
+
+    /// Stores a sanitized parser position without copying input tokens into errors or logs.
+    bool parse_error(std::size_t position, const std::string& last_token,
+                     const nlohmann::detail::exception& exception) override {
+        static_cast<void>(last_token);
+        static_cast<void>(exception);
+        if (error_.empty())
+            error_ = "invalid JSON document at byte " + std::to_string(position);
         return false;
     }
 
-    /// Skips JSON whitespace.
-    void skip_space() {
-        while (position_ < source_.size() && std::isspace(static_cast<unsigned char>(source_[position_])))
-            ++position_;
+private:
+    /// Owns one unfinished object or array and its pending object key until the matching closing event.
+    struct Frame final {
+        bool object_mode{};
+        JsonValue::Array elements;
+        JsonValue::Object members;
+        std::optional<std::string> pending_key;
+    };
+
+    /// Adds one completed scalar or container to its parent while enforcing a single document root.
+    [[nodiscard]] bool add_value(JsonValue value) {
+        if (frames_.empty()) {
+            if (root_seen_)
+                return fail("JSON document contains more than one root value");
+            root_ = std::move(value);
+            root_seen_ = true;
+            return true;
+        }
+        auto& frame = frames_.back();
+        if (!frame.object_mode) {
+            frame.elements.push_back(std::move(value));
+            return true;
+        }
+        if (!frame.pending_key)
+            return fail("object value appeared without a key");
+        const bool inserted = frame.members.emplace(std::move(*frame.pending_key), std::move(value)).second;
+        frame.pending_key.reset();
+        return inserted || fail("duplicate object key");
     }
 
-    /// Reports a parse failure with a source position.
-    [[noreturn]] void fail(std::string_view message) const {
-        throw std::runtime_error(std::string(message) + " at byte " + std::to_string(position_));
-    }
-
-    /// Reports a parse failure from a static helper.
-    [[noreturn]] static void fail_static(std::string_view message) {
-        throw std::runtime_error(std::string(message));
-    }
-
-    /// Converts one hexadecimal character to a nibble.
-    [[nodiscard]] static std::optional<std::uint32_t> hex_digit(char value) {
-        if (value >= '0' && value <= '9')
-            return static_cast<std::uint32_t>(value - '0');
-        if (value >= 'a' && value <= 'f')
-            return static_cast<std::uint32_t>(value - 'a' + 10);
-        if (value >= 'A' && value <= 'F')
-            return static_cast<std::uint32_t>(value - 'A' + 10);
-        return std::nullopt;
+    /// Retains the first callback diagnostic and stops the library parser without echoing request data.
+    [[nodiscard]] bool fail(std::string message) {
+        if (error_.empty())
+            error_ = std::move(message);
+        return false;
     }
 
     std::string_view source_;
-    std::size_t position_{};
+    std::vector<Frame> frames_;
+    JsonValue root_;
+    bool root_seen_{};
+    std::string error_;
 };
 
 namespace {

@@ -107,6 +107,68 @@ TEST(RuntimeInfrastructureTest, WorkerPoolCapacityWaiterWakesAfterDequeue) {
     EXPECT_EQ(deferred_task->get(), 3);
 }
 
+/// Verifies shutdown waits for active work, drains accepted queued tasks, and rejects work submitted after closure.
+TEST(RuntimeInfrastructureTest, WorkerPoolShutdownDrainsAcceptedQueue) {
+    workers::WorkerPool pool(workers::WorkerPoolConfig{1, 2});
+    const core::ProjectId project{"worker-shutdown-project"};
+    std::promise<void> worker_started;
+    std::promise<void> release_worker;
+    auto release_signal = release_worker.get_future().share();
+    auto active =
+        pool.submit(project, core::contracts::WorkPriority::background, [&](core::contracts::CancellationToken) {
+            worker_started.set_value();
+            release_signal.wait();
+            return 1;
+        });
+    ASSERT_TRUE(active);
+
+    auto started_signal = worker_started.get_future();
+    if (started_signal.wait_for(std::chrono::seconds{2}) != std::future_status::ready) {
+        release_worker.set_value();
+        FAIL() << "Worker did not start within the bounded shutdown test deadline";
+        return;
+    }
+
+    auto first_queued = pool.submit(project, core::contracts::WorkPriority::background,
+                                    [](core::contracts::CancellationToken) { return 2; });
+    auto second_queued = pool.submit(project, core::contracts::WorkPriority::background,
+                                     [](core::contracts::CancellationToken) { return 3; });
+    if (!first_queued || !second_queued) {
+        release_worker.set_value();
+        FAIL() << "The bounded queue rejected work before shutdown began";
+        return;
+    }
+
+    /// Waits until shutdown rejects new work, proving the queued items remain pending when the worker is released.
+    std::atomic_bool shutdown_rejected_new_work{};
+    std::thread releaser([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto probe = pool.submit(project, core::contracts::WorkPriority::background,
+                                           [](core::contracts::CancellationToken) { return 4; });
+            if (!probe && probe.error().code == core::DiagnosticCode::project_closed) {
+                shutdown_rejected_new_work.store(true);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        release_worker.set_value();
+    });
+    pool.shutdown();
+    releaser.join();
+
+    EXPECT_TRUE(shutdown_rejected_new_work.load());
+    EXPECT_EQ(active->get(), 1);
+    EXPECT_EQ(first_queued->get(), 2);
+    EXPECT_EQ(second_queued->get(), 3);
+    EXPECT_EQ(pool.queued(), 0U);
+
+    auto rejected = pool.submit(project, core::contracts::WorkPriority::background,
+                                [](core::contracts::CancellationToken) { return 4; });
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::project_closed);
+}
+
 /// Verifies generated logical operation IDs are distinct from transport correlation identifiers.
 TEST(RuntimeTelemetryTest, OperationIdentityIsStrongAndUniquelyGenerated) {
     static_assert(!std::is_same_v<core::OperationId, core::CorrelationId>);

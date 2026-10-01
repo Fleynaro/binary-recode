@@ -5,6 +5,9 @@ target_sources(recode_runtime_project PUBLIC
     FILES
         project_config.cppm
         project_state.cppm
+        loading/primary_binary_loader.cppm
+        analysis/analysis_coordinator.cppm
+        analysis/legacy_analysis_adapter.cppm
         project_session.cppm
         project_manager.cppm
         runtime_core.cppm

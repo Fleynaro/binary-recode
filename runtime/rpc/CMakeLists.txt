@@ -1,4 +1,17 @@
+find_package(nlohmann_json CONFIG REQUIRED)
+
 set(RECODE_RUNTIME_RPC_MODULES
+    debugger/dto.cppm
+    protocol/error.cppm
+    protocol/methods.cppm
+    protocol/parameters.cppm
+    service/analysis.cppm
+    service/listing_row.cppm
+    service/source/artifact_change_set.cppm
+    service/source/generated_function_artifact.cppm
+    service/source/generated_global_symbol.cppm
+    service/source/generated_source_repository.cppm
+    service/source/type_rendering.cppm
     json.cppm
     transport.cppm
     server.cppm
@@ -25,6 +38,7 @@ target_link_libraries(recode_runtime_rpc PUBLIC
     ReCode::WinDbgEng
     ReCode::WinTtdReplay
 )
+target_link_libraries(recode_runtime_rpc PRIVATE nlohmann_json::nlohmann_json)
 if(WIN32)
     target_link_libraries(recode_runtime_rpc PUBLIC ws2_32)
 endif()

@@ -1,7 +1,9 @@
 export module recode.runtime.rpc.server;
 
 import recode.runtime.rpc.json;
+export import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.transport;
+import recode.runtime.rpc.protocol.methods;
 import recode.runtime.telemetry;
 import recode.core.identifiers;
 import std;
@@ -9,29 +11,6 @@ import std;
 export namespace recode::runtime::rpc {
 
 namespace core = recode::core;
-
-/// Represents a JSON-RPC error that can be returned without losing its code or
-/// structured diagnostic data.
-class RpcError final : public std::runtime_error {
-public:
-    /// Creates a protocol/domain error with an optional JSON data value.
-    RpcError(std::int64_t code, std::string message, std::optional<JsonValue> data = std::nullopt)
-        : std::runtime_error(message), code_(code), data_(std::move(data)) {}
-
-    /// Returns the JSON-RPC error code.
-    [[nodiscard]] std::int64_t code() const noexcept {
-        return code_;
-    }
-
-    /// Returns optional structured error data.
-    [[nodiscard]] const std::optional<JsonValue>& data() const noexcept {
-        return data_;
-    }
-
-private:
-    std::int64_t code_;
-    std::optional<JsonValue> data_;
-};
 
 /// Dispatches framed JSON-RPC requests in wire order while preserving response IDs.
 class Server final {
@@ -43,53 +22,12 @@ public:
 
     /// Returns whether a method mutates backend state and must publish a completion event.
     [[nodiscard]] static bool is_write_method(std::string_view method) {
-        static constexpr std::array write_methods{
-            std::string_view{"workspace/initialize"},
-            std::string_view{"project/create"},
-            std::string_view{"project/close"},
-            std::string_view{"analysis/start"},
-            std::string_view{"instruction/delete"},
-            std::string_view{"listing/bookmark/create"},
-            std::string_view{"listing/bookmark/update"},
-            std::string_view{"listing/bookmark/delete"},
-            std::string_view{"listing/breakpoint/set"},
-            std::string_view{"listing/settings/set"},
-            std::string_view{"source/renameSymbol"},
-            std::string_view{"source/setSymbolType"},
-            std::string_view{"function/prototype/set"},
-            std::string_view{"source/setEnumValue"},
-            std::string_view{"source/setBitFieldSize"},
-            std::string_view{"source/setComment"},
-            std::string_view{"source/refreshEntity"},
-            std::string_view{"type/create"},
-            std::string_view{"type/update"},
-            std::string_view{"type/delete"},
-            std::string_view{"type/file/create"},
-            std::string_view{"type/file/update"},
-            std::string_view{"type/file/delete"},
-            std::string_view{"search/delete"},
-        };
-        return std::ranges::find(write_methods, method) != write_methods.end();
+        return protocol::is_write_method(method);
     }
 
     /// Returns whether a write also changes generated files and requires source invalidation metadata.
     [[nodiscard]] static bool is_source_change_method(std::string_view method) {
-        static constexpr std::array source_change_methods{
-            std::string_view{"source/renameSymbol"},
-            std::string_view{"source/setSymbolType"},
-            std::string_view{"function/prototype/set"},
-            std::string_view{"source/setEnumValue"},
-            std::string_view{"source/setBitFieldSize"},
-            std::string_view{"source/setComment"},
-            std::string_view{"source/refreshEntity"},
-            std::string_view{"type/create"},
-            std::string_view{"type/update"},
-            std::string_view{"type/delete"},
-            std::string_view{"type/file/create"},
-            std::string_view{"type/file/update"},
-            std::string_view{"type/file/delete"},
-        };
-        return std::ranges::find(source_change_methods, method) != source_change_methods.end();
+        return protocol::is_source_change_method(method);
     }
 
     /// Reads and dispatches until clean input EOF under the provided service identity.

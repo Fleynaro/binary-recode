@@ -1,0 +1,94 @@
+export module recode.runtime.rpc.protocol.methods;
+
+import std;
+
+export namespace recode::runtime::rpc::protocol {
+
+/// Describes one directly dispatched RPC method and its post-success side effects.
+struct MethodMetadata final {
+    std::string_view name;
+    bool writes_state{};
+    bool changes_generated_source{};
+};
+
+/// Returns the stable metadata inventory for directly dispatched backend methods.
+[[nodiscard]] std::span<const MethodMetadata> method_metadata() noexcept {
+    static constexpr std::array methods{
+        MethodMetadata{"analysis/catalog"},
+        MethodMetadata{"analysis/start", true},
+        MethodMetadata{"cfg/get"},
+        MethodMetadata{"debug/attach"},
+        MethodMetadata{"debug/launch"},
+        MethodMetadata{"decompiler/get"},
+        MethodMetadata{"function/dependencies"},
+        MethodMetadata{"function/get"},
+        MethodMetadata{"function/prototype/search"},
+        MethodMetadata{"function/prototype/set", true, true},
+        MethodMetadata{"function/resolveAddress"},
+        MethodMetadata{"highPcode/get"},
+        MethodMetadata{"instruction/delete", true},
+        MethodMetadata{"instructions/get"},
+        MethodMetadata{"listing/bookmark/create", true},
+        MethodMetadata{"listing/bookmark/delete", true},
+        MethodMetadata{"listing/bookmark/update", true},
+        MethodMetadata{"listing/bookmarks"},
+        MethodMetadata{"listing/breakpoint/set", true},
+        MethodMetadata{"listing/breakpoints"},
+        MethodMetadata{"listing/edges"},
+        MethodMetadata{"listing/info"},
+        MethodMetadata{"listing/range"},
+        MethodMetadata{"listing/resolvePosition"},
+        MethodMetadata{"listing/settings/get"},
+        MethodMetadata{"listing/settings/set", true},
+        MethodMetadata{"project/close", true},
+        MethodMetadata{"project/create", true},
+        MethodMetadata{"project/status"},
+        MethodMetadata{"search/delete", true},
+        MethodMetadata{"search/global"},
+        MethodMetadata{"source/map"},
+        MethodMetadata{"source/refreshEntity", true, true},
+        MethodMetadata{"source/renameSymbol", true, true},
+        MethodMetadata{"source/resolveAddress"},
+        MethodMetadata{"source/resolveSymbol"},
+        MethodMetadata{"source/setBitFieldSize", true, true},
+        MethodMetadata{"source/setComment", true, true},
+        MethodMetadata{"source/setEnumValue", true, true},
+        MethodMetadata{"source/setSymbolType", true, true},
+        MethodMetadata{"source/tree"},
+        MethodMetadata{"symbol/references"},
+        MethodMetadata{"type/create", true, true},
+        MethodMetadata{"type/delete", true, true},
+        MethodMetadata{"type/file/create", true, true},
+        MethodMetadata{"type/file/delete", true, true},
+        MethodMetadata{"type/file/list"},
+        MethodMetadata{"type/file/update", true, true},
+        MethodMetadata{"type/get"},
+        MethodMetadata{"type/impact"},
+        MethodMetadata{"type/update", true, true},
+        MethodMetadata{"types/get"},
+        MethodMetadata{"workspace/initialize", true},
+        MethodMetadata{"workspace/load"},
+    };
+    return methods;
+}
+
+/// Looks up a directly dispatched method; prefix-routed debugger methods are handled separately.
+[[nodiscard]] const MethodMetadata* find_method(std::string_view name) noexcept {
+    const auto methods = method_metadata();
+    const auto found = std::ranges::find(methods, name, &MethodMetadata::name);
+    return found == methods.end() ? nullptr : std::addressof(*found);
+}
+
+/// Returns whether a directly dispatched method commits backend state.
+[[nodiscard]] bool is_write_method(std::string_view name) noexcept {
+    const auto* metadata = find_method(name);
+    return metadata != nullptr && metadata->writes_state;
+}
+
+/// Returns whether a successful write invalidates generated source documents.
+[[nodiscard]] bool is_source_change_method(std::string_view name) noexcept {
+    const auto* metadata = find_method(name);
+    return metadata != nullptr && metadata->changes_generated_source;
+}
+
+} // namespace recode::runtime::rpc::protocol

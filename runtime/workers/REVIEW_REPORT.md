@@ -53,3 +53,60 @@
 ## Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs are proposed for remediation.
+
+---
+
+# Worker Pool Change Review
+
+## Review Scope
+
+- [x] Scope confirmed: working-tree diff against `HEAD` on 2026-10-01 for the shutdown/destructor contract comment in [`worker_pool.cppm`](worker_pool.cppm).
+- [x] Reviewer: Codex. Assumption: shutdown rejects new work and drains tasks already accepted by the bounded queue.
+- [x] Source inspected: destructor/shutdown implementation and test-owned synchronization.
+- [x] Tests inspected: [`../tests/runtime_tests.cppm`](../tests/runtime_tests.cppm), including `WorkerPoolShutdownDrainsAcceptedQueue`.
+- [x] Validation status: final complete build/test passed.
+- [x] Areas not inspected: unrelated worker scheduling/cancellation internals.
+
+## Findings
+
+### Critical
+
+No findings.
+
+### High
+
+No findings.
+
+### Medium
+
+No findings.
+
+### Low
+
+No findings.
+
+## Verified Strengths
+
+- [x] The updated comment describes the implemented drain behavior rather than claiming queued work is discarded.
+- [x] A deterministic test exercises active work, pending accepted work, post-shutdown rejection, and completion ordering.
+
+## Reviewed Areas With No Findings
+
+- [x] The implementation change is documentation-only; the added runtime test validates the existing shutdown behavior.
+
+## Validation Results
+
+- [x] `build.bat runtime --test` passed after adding the regression case.
+- [x] `build.bat all --test` passed 56/56 CTest entries; log: [`../../build/refactor_all_test.log`](../../build/refactor_all_test.log).
+
+## Unresolved Questions
+
+- [ ] Broader runtime worker refactoring remains tracked in [`../../REFACTOR.md`](../../REFACTOR.md).
+
+## Residual Risks
+
+- [x] Long-running tasks still determine shutdown latency by design; this change did not alter that behavior.
+
+## Follow-up Decision
+
+- [x] No finding IDs require remediation. Preserve the shutdown behavior test as the pool implementation is reorganized.

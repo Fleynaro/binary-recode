@@ -1,0 +1,224 @@
+export module recode.runtime.rpc.service.source.generated_source_repository;
+
+import recode.core;
+import recode.runtime.rpc.service.source.generated_function_artifact;
+import recode.runtime.rpc.service.source.generated_global_symbol;
+import recode.runtime.rpc.protocol.error;
+import std;
+
+export namespace recode::runtime::rpc::service::source {
+
+/// Owns process-local generated function artifacts and derived global-symbol snapshots.
+/// The RPC service serializes access; cached references remain valid until the matching entry is erased.
+class GeneratedSourceRepository final {
+public:
+    /// Returns the stable Ghidra-style source basename derived only from a function entry address.
+    /// @param function Canonical function snapshot whose display name must not affect generated paths.
+    /// @return Uppercase hexadecimal basename without an address prefix, such as `FUN_140001000`.
+    [[nodiscard]] static std::string function_source_name(const recode::core::FunctionSnapshot& function) {
+        std::ostringstream address;
+        address << std::hex << std::uppercase << function.key.entry.offset;
+        return "FUN_" + address.str();
+    }
+
+    /// Returns one project-relative generated source path for a function and extension.
+    /// @param function Canonical function snapshot whose entry address determines the path.
+    /// @param extension Generated suffix, normally `.cpp` or `.h`.
+    /// @return Relative path under `functions/<stable-name>/`.
+    [[nodiscard]] static std::filesystem::path
+    function_source_relative_path(const recode::core::FunctionSnapshot& function, std::string_view extension) {
+        const auto name = function_source_name(function);
+        return std::filesystem::path("functions") / name / (name + std::string(extension));
+    }
+
+    /// Matches a source or header document path to a function after normalizing Windows separators.
+    /// @param path Absolute or root-relative frontend document path.
+    /// @param function Canonical function snapshot whose generated path is expected.
+    /// @param extension Expected generated suffix, normally `.cpp` or `.h`.
+    /// @return True when the normalized path ends in the function's generated relative path.
+    [[nodiscard]] static bool is_function_document_path(std::string path,
+                                                        const recode::core::FunctionSnapshot& function,
+                                                        std::string_view extension) {
+        std::ranges::replace(path, '\\', '/');
+        const auto expected = function_source_relative_path(function, extension).generic_string();
+        return path == expected || path.ends_with("/" + expected);
+    }
+
+    /// Returns the stable project-relative path of the generated global header.
+    /// @return Relative path shared by source-tree publication and source-map requests.
+    [[nodiscard]] static std::filesystem::path global_header_relative_path() {
+        return std::filesystem::path{"globals/default.h"};
+    }
+
+    /// Matches the generated global header by relative, `recode`-prefixed, or project-absolute path.
+    /// @param path Absolute or root-relative frontend document path.
+    /// @param project_root Absolute root directory recorded for the open project.
+    /// @return True when the normalized path names the generated global header.
+    [[nodiscard]] static bool is_global_header_path(std::string_view path, std::string_view project_root) {
+        std::string normalized{path};
+        std::ranges::replace(normalized, '\\', '/');
+        const auto relative = global_header_relative_path().generic_string();
+        if (normalized == relative || normalized == "recode/" + relative)
+            return true;
+        auto absolute = (std::filesystem::path(project_root) / "recode" / relative).generic_string();
+        std::ranges::replace(absolute, '\\', '/');
+        return normalized == absolute;
+    }
+
+    /// Finds one cached artifact by its stable function-and-revision key.
+    /// @param key Stable cache key produced by the source generation caller.
+    /// @return A borrowed artifact pointer, or null when the key is not cached.
+    [[nodiscard]] const GeneratedFunctionArtifact* find_artifact(std::string_view key) const {
+        const auto artifact = artifacts_.find(std::string{key});
+        return artifact == artifacts_.end() ? nullptr : &artifact->second;
+    }
+
+    /// Reports whether the repository has an artifact for a stable function-and-revision key.
+    /// @param key Stable cache key produced by the source generation caller.
+    /// @return True when the artifact is already cached.
+    [[nodiscard]] bool contains_artifact(std::string_view key) const {
+        return artifacts_.contains(std::string{key});
+    }
+
+    /// Returns a cached artifact or generates and stores it exactly once for the current serialized caller.
+    /// @param key Stable cache key produced by the source generation caller.
+    /// @param factory Produces the artifact only when no matching entry exists; exceptions leave the cache unchanged.
+    /// @return A borrowed artifact reference valid until that cache entry is erased.
+    [[nodiscard]] const GeneratedFunctionArtifact&
+    get_or_create_artifact(std::string key, std::function<GeneratedFunctionArtifact()> factory) const {
+        if (const auto cached = artifacts_.find(key); cached != artifacts_.end())
+            return cached->second;
+        auto [artifact, inserted] = artifacts_.try_emplace(std::move(key), factory());
+        static_cast<void>(inserted);
+        return artifact->second;
+    }
+
+    /// Removes every generated function artifact while retaining process-local source overlays.
+    void clear_artifacts() const noexcept {
+        artifacts_.clear();
+    }
+
+    /// Removes cached artifacts for one function across every canonical revision.
+    /// @param function_id Stable function entity ID followed by the cache-key delimiter.
+    void invalidate_function(std::string_view function_id) const {
+        const auto prefix = std::string{function_id} + ":";
+        std::erase_if(artifacts_, [&](const auto& artifact) { return artifact.first.starts_with(prefix); });
+    }
+
+    /// Returns the most recently derived global-symbol view without copying it.
+    /// @return A borrowed map whose lifetime is tied to this repository.
+    [[nodiscard]] const std::map<std::string, GeneratedGlobalSymbol>& generated_global_symbols() const noexcept {
+        return generated_global_symbols_;
+    }
+
+    /// Replaces the cached global-symbol view after a source artifact scan.
+    /// @param symbols Complete symbol map derived from the current generated function artifacts.
+    void set_generated_global_symbols(std::map<std::string, GeneratedGlobalSymbol> symbols) const {
+        generated_global_symbols_ = std::move(symbols);
+    }
+
+    /// Clears the derived global-symbol view after the canonical query snapshot changes.
+    void clear_generated_global_symbols() const noexcept {
+        generated_global_symbols_.clear();
+    }
+
+    /// Publishes one generated file through the existing temporary-file and rename fallback.
+    /// @param path Destination path; its parent directories are created as needed.
+    /// @param text Complete UTF-8 file contents to publish.
+    /// @param error Receives filesystem errors from permission and rename operations.
+    /// @throws RpcError when directory creation, writing, publication, or permission updates fail.
+    static void write_generated(const std::filesystem::path& path, std::string_view text, std::error_code& error) {
+        error.clear();
+        const auto temporary = path.string() + ".tmp";
+        std::filesystem::create_directories(path.parent_path(), error);
+        if (error)
+            throw RpcError{-32001, "Unable to create generated source directory: " + error.message()};
+        if (std::filesystem::exists(path, error)) {
+            if (error)
+                throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+            make_generated_writable(path, error);
+            if (error)
+                throw RpcError{-32001, "Unable to make generated source writable: " + path.string()};
+        } else if (error) {
+            throw RpcError{-32001, "Unable to inspect generated source: " + path.string()};
+        }
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output)
+            throw RpcError{-32001, "Unable to write generated source: " + path.string()};
+        output.write(text.data(), static_cast<std::streamsize>(text.size()));
+        output.close();
+        if (!output) {
+            std::error_code cleanup_error;
+            std::filesystem::remove(temporary, cleanup_error);
+            throw RpcError{-32001, "Unable to write generated source: " + path.string()};
+        }
+        std::filesystem::rename(temporary, path, error);
+        if (error) {
+            error.clear();
+            std::filesystem::remove(path, error);
+            error.clear();
+            std::filesystem::rename(temporary, path, error);
+        }
+        if (error) {
+            const auto publish_error = error.message();
+            std::error_code cleanup_error;
+            std::filesystem::remove(temporary, cleanup_error);
+            throw RpcError{-32001, "Unable to publish generated source: " + path.string() + " (" + publish_error + ")"};
+        }
+        make_generated_readonly(path, error);
+        if (error)
+            throw RpcError{-32001, "Unable to set generated source readonly: " + path.string()};
+    }
+
+    /// Adds the owner write permission before replacing or removing a generated file.
+    /// @param path Existing generated file or directory to make writable.
+    /// @param error Receives the operating system permission error, if any.
+    static void make_generated_writable(const std::filesystem::path& path, std::error_code& error) {
+        std::filesystem::permissions(path, std::filesystem::perms::owner_write, std::filesystem::perm_options::add,
+                                     error);
+    }
+
+    /// Removes write permission after publishing a generated file.
+    /// @param path Existing generated file to mark read-only.
+    /// @param error Receives the operating system permission error, if any.
+    static void make_generated_readonly(const std::filesystem::path& path, std::error_code& error) {
+        const auto writable = std::filesystem::perms::owner_write | std::filesystem::perms::group_write |
+                              std::filesystem::perms::others_write;
+        std::filesystem::permissions(path, writable, std::filesystem::perm_options::remove, error);
+    }
+
+    /// Removes one project's generated source tree after making its files writable.
+    /// @param project_root Absolute root directory recorded for the project.
+    /// @return No value when cleanup succeeds, or a filesystem diagnostic when it fails.
+    [[nodiscard]] static std::optional<std::string> remove_generated_root(std::string_view project_root) noexcept {
+        if (project_root.empty())
+            return std::nullopt;
+        std::error_code error;
+        const auto root = std::filesystem::path(project_root) / "recode";
+        if (!std::filesystem::exists(root, error)) {
+            if (error)
+                return "Unable to inspect generated source root: " + error.message();
+            return std::nullopt;
+        }
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(root, error)) {
+            if (error)
+                break;
+            if (!entry.is_regular_file(error))
+                continue;
+            make_generated_writable(entry.path(), error);
+            if (error)
+                break;
+        }
+        if (!error)
+            std::filesystem::remove_all(root, error);
+        if (error)
+            return "Unable to remove generated source root: " + error.message();
+        return std::nullopt;
+    }
+
+private:
+    mutable std::map<std::string, GeneratedFunctionArtifact> artifacts_;
+    mutable std::map<std::string, GeneratedGlobalSymbol> generated_global_symbols_;
+};
+
+} // namespace recode::runtime::rpc::service::source

@@ -1739,19 +1739,32 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     EXPECT_EQ(field_symbol.at("entityId").string(), "type.player.field.id");
     EXPECT_EQ(field_symbol.at("editTarget").string(), "name");
 
-    const auto bitfield_width_marker = source_text.find("uint4 mode : 3;");
-    ASSERT_NE(bitfield_width_marker, std::string::npos) << source_text;
-    const auto bitfield_line_number = static_cast<std::int64_t>(std::count(
-        source_text.begin(), source_text.begin() + static_cast<std::ptrdiff_t>(bitfield_width_marker), '\n'));
-    const auto bitfield_line_start = source_text.rfind('\n', bitfield_width_marker);
-    const auto bitfield_line_end = source_text.find('\n', bitfield_width_marker);
+    // The analyzer's bit-field fixture has its own generated header; reading it here protects both file binding and
+    // cursor-to-width mapping without coupling it to the unrelated built-in Player declaration.
+    const auto integration_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
+        return file.at("relativePath").string() == "types/test_analyzers_integration.h";
+    });
+    ASSERT_NE(integration_file, tree.at("files").array().end());
+    const auto integration_path = integration_file->at("absolutePath").string();
+    std::ifstream integration_file_stream(integration_path);
+    ASSERT_TRUE(integration_file_stream) << "Unable to read analyzer integration header: " << integration_path;
+    std::ostringstream integration_source;
+    integration_source << integration_file_stream.rdbuf();
+    const auto integration_source_text = integration_source.str();
+    const auto bitfield_width_marker = integration_source_text.find("uint4 mode : 3;");
+    ASSERT_NE(bitfield_width_marker, std::string::npos) << integration_source_text;
+    const auto bitfield_line_number = static_cast<std::int64_t>(
+        std::count(integration_source_text.begin(),
+                   integration_source_text.begin() + static_cast<std::ptrdiff_t>(bitfield_width_marker), '\n'));
+    const auto bitfield_line_start = integration_source_text.rfind('\n', bitfield_width_marker);
+    const auto bitfield_line_end = integration_source_text.find('\n', bitfield_width_marker);
     ASSERT_NE(bitfield_line_end, std::string::npos);
-    const auto bitfield_line = source_text.substr(
+    const auto bitfield_line = integration_source_text.substr(
         bitfield_line_start == std::string::npos ? 0U : bitfield_line_start + 1U,
         bitfield_line_end - (bitfield_line_start == std::string::npos ? 0U : bitfield_line_start + 1U));
     const auto bitfield_width_position = bitfield_line.find("3", bitfield_line.find(':'));
     ASSERT_NE(bitfield_width_position, std::string::npos);
-    const auto type_source_map = service().handle("source/map", object({{"documentPath", path}}));
+    const auto type_source_map = service().handle("source/map", object({{"documentPath", integration_path}}));
     const auto mapped_width = std::ranges::find_if(type_source_map.at("entries").array(), [](const auto& entry) {
         const auto* edit_target = entry.find("editTarget");
         return edit_target != nullptr && edit_target->string() == "bit-size" &&
@@ -1764,7 +1777,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     EXPECT_EQ(mapped_width->at("range").at("startCharacter").integer(),
               static_cast<std::int64_t>(bitfield_width_position));
     const auto bitfield_symbol = service().handle(
-        "source/resolveSymbol", object({{"documentPath", path},
+        "source/resolveSymbol", object({{"documentPath", integration_path},
                                         {"line", bitfield_line_number},
                                         {"character", static_cast<std::int64_t>(bitfield_width_position)}}));
     ASSERT_FALSE(bitfield_symbol.is_null());
@@ -3290,11 +3303,14 @@ TEST_F(BackendServiceIntegrationTest, AnalyzerFixtureStructuresAreSeededAndAssig
         return std::string{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     };
     const auto integration_header = read_generated_header(source_root / "types" / "test_analyzers_integration.h");
-    for (const auto type_name : {"EngineConfig", "Calculator", "Entity", "Vehicle", "Ped", "EnginePlayer", "Asset",
-                                 "TextureAsset", "ScriptAsset", "PacketControlFlags"})
-        EXPECT_NE(integration_header.find("struct " + std::string{type_name}), std::string::npos) << integration_header;
+    for (const auto type_id :
+         {"type.integration.engine_config", "type.integration.calculator", "type.integration.entity",
+          "type.integration.vehicle", "type.integration.ped", "type.integration.player", "type.integration.asset",
+          "type.integration.texture_asset", "type.integration.script_asset", "type.packet_control_flags"})
+        EXPECT_NE(integration_header.find("// <recode-type id=\"" + std::string{type_id} + "\">"), std::string::npos)
+            << integration_header;
     const auto player_header = read_generated_header(source_root / "types" / "player.h");
-    EXPECT_NE(player_header.find("struct Player"), std::string::npos) << player_header;
+    EXPECT_NE(player_header.find("// <recode-type id=\"type.player\">"), std::string::npos) << player_header;
     EXPECT_EQ(player_header.find("PacketControlFlags"), std::string::npos) << player_header;
 
     const auto workspace = service().handle("workspace/load", object({}));
@@ -3364,7 +3380,8 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
         "search/global", object({{"query", "health"}, {"filter", "fields"}, {"requestId", "rpc-field"}}));
     ASSERT_FALSE(field_search.at("results").array().empty());
     EXPECT_EQ(field_search.at("results").array().front().at("category").string(), "field");
-    EXPECT_EQ(field_search.at("results").array().front().at("parentName").string(), "Player");
+    // The latest analyzer-promoted `health` field belongs to EnginePlayer, so category ordering must retain its owner.
+    EXPECT_EQ(field_search.at("results").array().front().at("parentName").string(), "EnginePlayer");
     EXPECT_EQ(field_search.at("results").array().front().at("navigation").at("kind").string(), "source");
     EXPECT_GT(field_search.at("results").array().front().at("navigation").at("line").integer(), 0);
 

@@ -120,3 +120,61 @@ No missing test was classified as critical in this directory. Runtime lifetime g
 ### Final Follow-Up Decision
 
 - [x] No critical, high, or medium finding IDs from this diff are proposed for remediation.
+
+---
+
+# Runtime Test Changes Review
+
+## Review Scope
+
+- [x] Scope confirmed: working-tree diff against `HEAD` on 2026-10-01 for the worker-pool shutdown regression case in [`runtime_tests.cppm`](runtime_tests.cppm).
+- [x] Reviewer: Codex. Assumption: accepted queued tasks must drain during shutdown while new submissions are rejected.
+- [x] Source and fixture inspected: test setup and assertions for active, queued, and post-shutdown work.
+- [x] Test inspection status: changed case inspected; full runtime suite also ran in the final all-target validation.
+- [x] Validation status: final full build/test passed.
+- [x] Areas not inspected: other unchanged runtime tests.
+
+## Findings
+
+### Critical
+
+No findings.
+
+### High
+
+No findings.
+
+### Medium
+
+No findings.
+
+### Low
+
+No findings.
+
+## Verified Strengths
+
+- [x] The case coordinates worker entry with a promise/future instead of relying on timing sleeps.
+- [x] Assertions cover rejection after shutdown and deterministic completion of already accepted queue items.
+- [x] The test contains an intent comment explaining the lifecycle contract.
+
+## Reviewed Areas With No Findings
+
+- [x] Synchronization and future assertions match the worker-pool drain contract.
+
+## Validation Results
+
+- [x] `build.bat runtime --test` passed after the test was added.
+- [x] `build.bat all --test` passed 56/56 CTest entries; log: [`../../build/refactor_all_test.log`](../../build/refactor_all_test.log).
+
+## Unresolved Questions
+
+- [ ] None for this test change; broader worker ownership tasks remain in [`../../REFACTOR.md`](../../REFACTOR.md).
+
+## Residual Risks
+
+- [x] Scheduler fairness and stress behavior remain outside the scope of this deterministic shutdown regression case.
+
+## Follow-up Decision
+
+- [x] No finding IDs require remediation. Retain the deterministic shutdown case as worker-pool behavior evolves.

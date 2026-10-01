@@ -427,3 +427,61 @@ Final cmd /c build.bat all passed all 56 CTest targets; the RPC executable ran 5
 
 - [x] No critical, high, medium, or low finding IDs are open from this task diff.
 - [x] No source remediation is proposed for this review.
+
+---
+
+# RPC Test Changes Review
+
+## Review Scope
+
+- [x] Scope confirmed: working-tree diff against `HEAD` on 2026-10-01 for [`rpc_tests.cppm`](rpc_tests.cppm), integration assertion corrections in [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm), and test target registration.
+- [x] Reviewer: Codex. Assumptions: existing integration test names and CTest executable remain stable during this tranche.
+- [x] Sources inspected: added protocol, JSON, type-rendering, repository, debugger DTO, server, and listing cases plus corrected generated-type assertions.
+- [x] Test inspection status: complete for changed tests; the final full suite also exercised unchanged integration fixtures.
+- [x] Validation status: all 56 CTest entries passed.
+- [x] Areas not inspected: unrelated test modules outside the RPC target.
+
+## Findings
+
+### Critical
+
+No findings.
+
+### High
+
+No findings.
+
+### Medium
+
+No findings.
+
+### Low
+
+No findings.
+
+## Verified Strengths
+
+- [x] Added cases assert behavioral contracts and failure boundaries instead of implementation details alone.
+- [x] Filesystem tests cover destination preservation and explicitly close handles before Windows cleanup.
+- [x] Corrected stale integration expectations after inspecting generated headers and fixture ownership.
+
+## Reviewed Areas With No Findings
+
+- [x] Test setup/cleanup, expected wire fields, and focused regression coverage were inspected without finding flaky or misleading assertions.
+
+## Validation Results
+
+- [x] `build.bat all --test` passed 56/56 CTest entries, including the complete RPC suite (387.75 s). Log: [`../../../build/refactor_all_test.log`](../../../build/refactor_all_test.log).
+- [x] `git diff --check` passed.
+
+## Unresolved Questions
+
+- [ ] Test-file decomposition is still an unchecked plan item; preserving current CTest registration is intentional for this tranche.
+
+## Residual Risks
+
+- [x] The full RPC integration executable takes several minutes because it runs PE decompilation and compiler-backed layout cases.
+
+## Follow-up Decision
+
+- [x] No finding IDs require remediation. Split test ownership in a later step while preserving names and the full-suite gate.

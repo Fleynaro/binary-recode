@@ -14,8 +14,25 @@ and [`../../../binary-recode-vscode/BACKEND_INTEGRATION.md`](../../../binary-rec
 
 ## Files
 
-- [`json.cppm`](json.cppm) provides the small UTF-8-aware JSON value/parser used
-  by the process adapter.
+- [`protocol/`](protocol/README.md) owns stable JSON-RPC errors, shared
+  parameter validation, and direct-method metadata including write-completion
+  and generated-source invalidation classification.
+- [`service/`](service/README.md) owns extracted service values and will host
+  endpoint collaborators as their state boundaries are moved out of
+  `BackendService`.
+- [`service/analysis.cppm`](service/analysis.cppm) maps the analyzer RPC
+  catalog, selected options, and result lifecycle around the native project
+  callback.
+- [`service/source/`](service/source/README.md) contains type rendering,
+  artifact values, change-set values, and the generated-artifact cache owner;
+  filesystem generation/publication and source-map dispatch are still being
+  extracted from `BackendService`.
+- [`debugger/`](debugger/README.md) owns stateless debugger JSON DTO conversion;
+  session and worker lifecycle remain in their existing facades.
+
+- [`json.cppm`](json.cppm) preserves the public JSON value and serializer while
+  parsing JSON text through a private nlohmann SAX adapter that rejects
+  duplicate keys and malformed UTF-8.
 - [`transport.cppm`](transport.cppm) implements binary stdin/stdout framing and
   protocol-safe stderr diagnostics, with sanitized structured OTel transport logs.
 - [`server.cppm`](server.cppm) validates envelopes, dispatches requests through

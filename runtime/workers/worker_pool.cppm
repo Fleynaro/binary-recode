@@ -32,7 +32,7 @@ public:
             workers_.emplace_back([this, index] { worker_loop(index); });
     }
 
-    /// Requests shutdown, drains no unstarted work, and joins all workers.
+    /// Stops accepting work, resolves every accepted queue entry, and joins the worker threads.
     ~WorkerPool() {
         shutdown();
     }

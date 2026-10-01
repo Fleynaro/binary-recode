@@ -7,9 +7,370 @@ export module recode.runtime.rpc.tests;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
+import recode.runtime.rpc.protocol.parameters;
+import recode.runtime.rpc.protocol.methods;
+import recode.runtime.rpc.service.source.type_rendering;
+import recode.runtime.rpc.service.source.artifact_change_set;
+import recode.runtime.rpc.service.source.generated_source_repository;
+import recode.runtime.rpc.protocol.error;
+import recode.runtime.rpc.debugger.dto;
+import recode.core;
 import std;
 
 namespace recode::runtime::rpc::tests {
+
+namespace protocol = recode::runtime::rpc::protocol;
+namespace core = recode::core;
+namespace source = recode::runtime::rpc::service::source;
+namespace debugger_dto = recode::runtime::rpc::debugger::dto;
+namespace debugger_model = recode::core::debugger;
+
+/// Verifies the centralized metadata covers every direct dispatcher method without duplicate wire names.
+TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
+    constexpr std::array dispatched_methods{
+        std::string_view{"analysis/catalog"},
+        std::string_view{"analysis/start"},
+        std::string_view{"cfg/get"},
+        std::string_view{"debug/attach"},
+        std::string_view{"debug/launch"},
+        std::string_view{"decompiler/get"},
+        std::string_view{"function/dependencies"},
+        std::string_view{"function/get"},
+        std::string_view{"function/prototype/search"},
+        std::string_view{"function/prototype/set"},
+        std::string_view{"function/resolveAddress"},
+        std::string_view{"highPcode/get"},
+        std::string_view{"instruction/delete"},
+        std::string_view{"instructions/get"},
+        std::string_view{"listing/bookmark/create"},
+        std::string_view{"listing/bookmark/delete"},
+        std::string_view{"listing/bookmark/update"},
+        std::string_view{"listing/bookmarks"},
+        std::string_view{"listing/breakpoint/set"},
+        std::string_view{"listing/breakpoints"},
+        std::string_view{"listing/edges"},
+        std::string_view{"listing/info"},
+        std::string_view{"listing/range"},
+        std::string_view{"listing/resolvePosition"},
+        std::string_view{"listing/settings/get"},
+        std::string_view{"listing/settings/set"},
+        std::string_view{"project/close"},
+        std::string_view{"project/create"},
+        std::string_view{"project/status"},
+        std::string_view{"search/delete"},
+        std::string_view{"search/global"},
+        std::string_view{"source/map"},
+        std::string_view{"source/refreshEntity"},
+        std::string_view{"source/renameSymbol"},
+        std::string_view{"source/resolveAddress"},
+        std::string_view{"source/resolveSymbol"},
+        std::string_view{"source/setBitFieldSize"},
+        std::string_view{"source/setComment"},
+        std::string_view{"source/setEnumValue"},
+        std::string_view{"source/setSymbolType"},
+        std::string_view{"source/tree"},
+        std::string_view{"symbol/references"},
+        std::string_view{"type/create"},
+        std::string_view{"type/delete"},
+        std::string_view{"type/file/create"},
+        std::string_view{"type/file/delete"},
+        std::string_view{"type/file/list"},
+        std::string_view{"type/file/update"},
+        std::string_view{"type/get"},
+        std::string_view{"type/impact"},
+        std::string_view{"type/update"},
+        std::string_view{"types/get"},
+        std::string_view{"workspace/initialize"},
+        std::string_view{"workspace/load"},
+    };
+    const auto metadata = protocol::method_metadata();
+    ASSERT_EQ(metadata.size(), dispatched_methods.size());
+    for (std::size_t index = 0; index < dispatched_methods.size(); ++index) {
+        const auto* found = protocol::find_method(dispatched_methods[index]);
+        ASSERT_NE(found, nullptr) << dispatched_methods[index];
+        EXPECT_EQ(found->name, dispatched_methods[index]);
+        EXPECT_EQ(std::ranges::count(metadata, dispatched_methods[index], &protocol::MethodMetadata::name), 1U);
+    }
+    EXPECT_EQ(protocol::find_method("debug/session/state"), nullptr);
+    EXPECT_FALSE(protocol::is_write_method("unrecognized/method"));
+}
+
+/// Verifies shared field readers preserve defaults, exact unsigned text, and stable invalid-parameter errors.
+TEST(RuntimeRpcProtocol, ReadsCommonParametersWithoutChangingTheirWireDiagnostics) {
+    const auto params = object({
+        {"name", "main"},
+        {"nullable", nullptr},
+        {"enabled", true},
+        {"count", std::int64_t{4}},
+        {"integralFloat", 4.0},
+        {"maximum", "18446744073709551615"},
+        {"definition", object({{"kind", "structure"}})},
+        {"items", JsonValue{JsonValue::Array{JsonValue{std::int64_t{1}}, JsonValue{std::int64_t{2}}}}},
+    });
+
+    EXPECT_EQ(protocol::required_string(params, "name"), "main");
+    EXPECT_EQ(protocol::optional_string(params, "nullable", "fallback"), "fallback");
+    EXPECT_EQ(protocol::optional_string(params, "missing", "fallback"), "fallback");
+    EXPECT_TRUE(protocol::optional_boolean(params, "enabled", false));
+    EXPECT_FALSE(protocol::optional_boolean(params, "missingBoolean", false));
+    EXPECT_EQ(protocol::optional_bounded_integer(params, "count", 0U, 8U), 4U);
+    EXPECT_EQ(protocol::optional_bounded_integer(params, "integralFloat", 0U, 8U), 4U);
+    EXPECT_EQ(protocol::optional_bounded_integer(params, "missingCount", 3U, 8U), 3U);
+    EXPECT_EQ(protocol::optional_unsigned_decimal(params, "maximum", 0U), (std::numeric_limits<std::uint64_t>::max)());
+    EXPECT_EQ(protocol::required_object(params, "definition").at("kind").string(), "structure");
+    EXPECT_EQ(protocol::required_array(params, "items", 2U, 2U).size(), 2U);
+
+    try {
+        static_cast<void>(protocol::required_string(params, "count"));
+        FAIL() << "Expected an invalid-parameter error for a non-string member";
+    } catch (const RpcError& error) {
+        EXPECT_EQ(error.code(), -32602);
+        EXPECT_EQ(std::string_view{error.what()}, "count must be a non-empty string within the supported length");
+    }
+}
+
+/// Verifies bounded integer fields reject fractional coercion and values outside their documented limits.
+TEST(RuntimeRpcProtocol, RejectsInvalidCommonParameterShapesAndBounds) {
+    const auto params = object({
+        {"fraction", 3.5},
+        {"negative", std::int64_t{-1}},
+        {"tooLarge", std::int64_t{9}},
+        {"boolean", true},
+        {"object", object({})},
+        {"array", JsonValue{JsonValue::Array{JsonValue{std::int64_t{1}}}}},
+        {"badDecimal", "18446744073709551616"},
+    });
+
+    EXPECT_THROW(static_cast<void>(protocol::optional_bounded_integer(params, "fraction", 0U, 8U)), RpcError);
+    EXPECT_THROW(static_cast<void>(protocol::optional_bounded_integer(params, "negative", 0U, 8U)), RpcError);
+    EXPECT_THROW(static_cast<void>(protocol::optional_bounded_integer(params, "tooLarge", 0U, 8U)), RpcError);
+    EXPECT_THROW(static_cast<void>(protocol::optional_bounded_integer(params, "boolean", 0U, 8U)), RpcError);
+    EXPECT_THROW(static_cast<void>(protocol::required_object(params, "array")), RpcError);
+    EXPECT_THROW(static_cast<void>(protocol::required_array(params, "object")), RpcError);
+    EXPECT_THROW(static_cast<void>(protocol::required_array(params, "array", 2U, 8U)), RpcError);
+    EXPECT_THROW(static_cast<void>(protocol::optional_unsigned_decimal(params, "badDecimal", 0U)), RpcError);
+}
+
+/// Verifies pure type rendering preserves pointer/array binding and frontend kind aliases with cyclic-safe lookup.
+TEST(RuntimeRpcTypeRendering, RendersResolvedAndRecursiveTypeGraphs) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    types.emplace(
+        "u32", core::DataTypeDescriptor{.id = "u32", .name = "uint32_t", .kind = core::DataTypeKind::unsigned_integer});
+    types.emplace("array", core::DataTypeDescriptor{.id = "array",
+                                                    .name = "Values",
+                                                    .kind = core::DataTypeKind::array,
+                                                    .element_type = "u32",
+                                                    .element_count = 4U});
+    types.emplace("pointer", core::DataTypeDescriptor{.id = "pointer",
+                                                      .name = "ValuePointer",
+                                                      .kind = core::DataTypeKind::pointer,
+                                                      .element_type = "u32"});
+    types.emplace("pointer_to_array", core::DataTypeDescriptor{.id = "pointer_to_array",
+                                                               .name = "ArrayPointer",
+                                                               .kind = core::DataTypeKind::pointer,
+                                                               .element_type = "array"});
+    types.emplace("array_of_pointer", core::DataTypeDescriptor{.id = "array_of_pointer",
+                                                               .name = "PointerArray",
+                                                               .kind = core::DataTypeKind::array,
+                                                               .element_type = "pointer",
+                                                               .element_count = 4U});
+    types.emplace("recursive", core::DataTypeDescriptor{.id = "recursive",
+                                                        .name = "RecursiveNode",
+                                                        .kind = core::DataTypeKind::pointer,
+                                                        .element_type = "recursive"});
+
+    /// Supplies descriptor copies to demonstrate the renderer does not retain query-owned references.
+    const auto resolve = [&types](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+        const auto iterator = types.find(id);
+        return iterator == types.end() ? std::nullopt : std::optional{iterator->second};
+    };
+
+    EXPECT_EQ(source::TypeRendering::source_declaration("array", "values", resolve), "uint32_t values[4]");
+    EXPECT_EQ(source::TypeRendering::source_declaration("pointer_to_array", "pointer", resolve),
+              "uint32_t (*pointer)[4]");
+    EXPECT_EQ(source::TypeRendering::source_declaration("array_of_pointer", "pointers", resolve),
+              "uint32_t *pointers[4]");
+    EXPECT_EQ(source::TypeRendering::display_name("recursive", resolve), "RecursiveNode*");
+    EXPECT_EQ(source::TypeRendering::display_name("missing", resolve), "missing");
+    EXPECT_EQ(source::TypeRendering::wire_kind(core::DataTypeKind::structure), "struct");
+    EXPECT_EQ(source::TypeRendering::parse_wire_kind("structure"), core::DataTypeKind::structure);
+    EXPECT_EQ(source::TypeRendering::parse_wire_kind("unsupported"), std::nullopt);
+    EXPECT_EQ(source::TypeRendering::find_identifier("Player player Player2", "player"), 7U);
+    EXPECT_EQ(source::TypeRendering::find_identifier("Player2", "Player"), std::nullopt);
+}
+
+/// Verifies source change values preserve path order, wire field names, and an optional canonical revision.
+TEST(RuntimeRpcArtifactChangeSet, SerializesExistingSourceMutationFields) {
+    source::ArtifactChangeSet changes;
+    changes.changed_files = {"types/example.h", "functions/FUN_1000/FUN_1000.cpp"};
+    changes.removed_files = {"functions/FUN_2000/FUN_2000.cpp"};
+    changes.invalidated_files = {"types/example.h"};
+    changes.source_version = 42;
+    changes.revision = 41;
+
+    EXPECT_EQ(changes.to_json().stringify(),
+              "{\"changedFiles\":[\"types/example.h\",\"functions/FUN_1000/FUN_1000.cpp\"],"
+              "\"invalidatedFiles\":[\"types/example.h\"],\"removedFiles\":[\"functions/FUN_2000/FUN_2000.cpp\"],"
+              "\"revision\":41,\"sourceVersion\":42}");
+}
+
+/// Verifies repository cache hits reuse immutable artifacts and function invalidation preserves neighboring IDs.
+TEST(RuntimeRpcGeneratedSourceRepository, CachesArtifactsAndInvalidatesOneFunction) {
+    source::GeneratedSourceRepository repository;
+    int factory_calls = 0;
+    const auto& first = repository.get_or_create_artifact("FUN_1000:7", [&] {
+        ++factory_calls;
+        source::GeneratedFunctionArtifact artifact;
+        artifact.source = "int first();";
+        return artifact;
+    });
+    const auto& cached = repository.get_or_create_artifact("FUN_1000:7", [&] {
+        ++factory_calls;
+        return source::GeneratedFunctionArtifact{};
+    });
+    static_cast<void>(repository.get_or_create_artifact("FUN_10000:7", [&] {
+        ++factory_calls;
+        return source::GeneratedFunctionArtifact{};
+    }));
+
+    EXPECT_EQ(factory_calls, 2);
+    EXPECT_EQ(&first, &cached);
+    EXPECT_EQ(first.source, "int first();");
+
+    repository.invalidate_function("FUN_1000");
+
+    EXPECT_FALSE(repository.contains_artifact("FUN_1000:7"));
+    EXPECT_TRUE(repository.contains_artifact("FUN_10000:7"));
+}
+
+/// Verifies generated paths depend on the entry address and accept normalized frontend document paths.
+TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayNameChanges) {
+    core::FunctionSnapshot function;
+    function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0xABCDU};
+    function.name = "renamed_display_name";
+
+    EXPECT_EQ(source::GeneratedSourceRepository::function_source_name(function), "FUN_ABCD");
+    EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp").generic_string(),
+              "functions/FUN_ABCD/FUN_ABCD.cpp");
+    EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path(
+        "C:\\project\\recode\\functions\\FUN_ABCD\\FUN_ABCD.cpp", function, ".cpp"));
+    EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path("functions/FUN_ABCD/FUN_ABCD.h", function,
+                                                                              ".cpp"));
+
+    const auto project_root = std::filesystem::temp_directory_path() / "recode-source-path-check";
+    const auto global_header =
+        project_root / "recode" / source::GeneratedSourceRepository::global_header_relative_path();
+    EXPECT_EQ(source::GeneratedSourceRepository::global_header_relative_path().generic_string(), "globals/default.h");
+    EXPECT_TRUE(
+        source::GeneratedSourceRepository::is_global_header_path("globals/default.h", project_root.generic_string()));
+    EXPECT_TRUE(source::GeneratedSourceRepository::is_global_header_path(global_header.generic_string(),
+                                                                         project_root.generic_string()));
+    auto windows_global_header = global_header.generic_string();
+    std::ranges::replace(windows_global_header, '/', '\\');
+    EXPECT_TRUE(
+        source::GeneratedSourceRepository::is_global_header_path(windows_global_header, project_root.generic_string()));
+}
+
+/// Verifies published contents and permissions, plus write, directory, and publication failure diagnostics.
+TEST(RuntimeRpcGeneratedSourceRepository, PublishesFilesAndReportsFilesystemFailures) {
+    const auto root =
+        std::filesystem::temp_directory_path() /
+        ("recode-generated-source-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code error;
+    std::filesystem::create_directories(root, error);
+    ASSERT_FALSE(error);
+
+    const auto path = root / "recode" / "functions" / "sample.cpp";
+    source::GeneratedSourceRepository::write_generated(path, "int sample() { return 7; }\n", error);
+    ASSERT_FALSE(error);
+    std::ifstream input(path, std::ios::binary);
+    ASSERT_TRUE(input);
+    const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    input.close();
+    EXPECT_EQ(contents, "int sample() { return 7; }\n");
+    EXPECT_EQ(std::filesystem::status(path, error).permissions() & std::filesystem::perms::owner_write,
+              std::filesystem::perms::none);
+    ASSERT_FALSE(error);
+
+    source::GeneratedSourceRepository::make_generated_writable(path, error);
+    ASSERT_FALSE(error);
+    EXPECT_EQ(std::filesystem::status(path, error).permissions() & std::filesystem::perms::owner_write,
+              std::filesystem::perms::owner_write);
+    ASSERT_FALSE(error);
+    source::GeneratedSourceRepository::make_generated_readonly(path, error);
+    ASSERT_FALSE(error);
+
+    const auto write_failure_target = root / "write-failure.cpp";
+    std::filesystem::create_directory(write_failure_target.string() + ".tmp", error);
+    ASSERT_FALSE(error);
+    try {
+        source::GeneratedSourceRepository::write_generated(write_failure_target, "source", error);
+        FAIL() << "an existing temporary directory must prevent opening the generated file stream";
+    } catch (const RpcError& exception) {
+        EXPECT_EQ(exception.code(), -32001);
+        EXPECT_NE(std::string_view{exception.what()}.find("Unable to write generated source:"), std::string_view::npos);
+    }
+
+    const auto blocker = root / "file-blocker";
+    {
+        std::ofstream output(blocker, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(output);
+        output << "not a directory";
+    }
+    try {
+        source::GeneratedSourceRepository::write_generated(blocker / "child.cpp", "", error);
+        FAIL() << "a regular-file parent must prevent generated-source directory creation";
+    } catch (const RpcError& exception) {
+        EXPECT_EQ(exception.code(), -32001);
+        EXPECT_NE(std::string_view{exception.what()}.find("Unable to create generated source directory:"),
+                  std::string_view::npos);
+    }
+    EXPECT_FALSE(std::filesystem::exists(blocker / "child.cpp"));
+
+    const auto publish_failure_target = root / "publish-failure.cpp";
+    const auto retained_file = publish_failure_target / "existing.txt";
+    std::filesystem::create_directories(publish_failure_target, error);
+    ASSERT_FALSE(error);
+    {
+        std::ofstream output(retained_file, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(output);
+        output << "retain existing content";
+    }
+    try {
+        source::GeneratedSourceRepository::write_generated(publish_failure_target, "replacement", error);
+        FAIL() << "a nonempty destination directory must prevent publishing over it";
+    } catch (const RpcError& exception) {
+        EXPECT_EQ(exception.code(), -32001);
+        EXPECT_NE(std::string_view{exception.what()}.find("Unable to publish generated source:"),
+                  std::string_view::npos);
+    }
+    EXPECT_TRUE(std::filesystem::exists(retained_file));
+    EXPECT_FALSE(std::filesystem::exists(publish_failure_target.string() + ".tmp"));
+
+    const auto cleanup_error = source::GeneratedSourceRepository::remove_generated_root(root.string());
+    ASSERT_FALSE(cleanup_error.has_value()) << cleanup_error.value_or("");
+    EXPECT_FALSE(std::filesystem::exists(root / "recode"));
+    std::filesystem::remove_all(root, error);
+    EXPECT_FALSE(error) << error.message();
+}
+
+/// Verifies debugger DTO extraction retains stable process/thread fields and conditionally emits known addresses.
+TEST(RuntimeRpcDebuggerDto, SerializesPortableSnapshotsWithExistingFieldShapes) {
+    const debugger_model::Process process{debugger_model::ProcessId{"42"},       "demo.exe",   "demo.exe --flag",
+                                          debugger_model::ProcessState::running, std::nullopt, "sample target"};
+    const auto process_value = debugger_dto::serialize_process(process);
+    EXPECT_EQ(
+        process_value.stringify(),
+        R"({"commandLine":"demo.exe --flag","id":"42","image":"demo.exe","state":"running","targetDescription":"sample target"})");
+
+    const debugger_model::Thread thread{debugger_model::ThreadId{"thread-1"}, "main",
+                                        debugger_model::ThreadState::stopped, true,
+                                        core::Address{core::AddressSpaceId{"ram"}, 0x1234U}};
+    const auto thread_value = debugger_dto::serialize_thread(thread);
+    EXPECT_EQ(thread_value.at("instructionPointer").string(), "0x1234");
+    EXPECT_TRUE(thread_value.at("current").boolean());
+    EXPECT_EQ(debugger_dto::serialize_thread(debugger_model::Thread{}).find("instructionPointer"), nullptr);
+}
 
 /// Verifies escaped Unicode and duplicate-key rejection at the JSON boundary.
 TEST(RuntimeRpcJson, ParsesUnicodeAndRejectsDuplicateKeys) {
@@ -18,6 +379,66 @@ TEST(RuntimeRpcJson, ParsesUnicodeAndRejectsDuplicateKeys) {
     EXPECT_EQ(value.at("text").string(), "caf\xC3\xA9");
     EXPECT_EQ(value.at("nested").array().size(), 3U);
     EXPECT_THROW(static_cast<void>(JsonValue::parse(R"({"a":1,"a":2})")), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(JsonValue::parse(R"({"outer":{"a":1,"a":2}})")), std::runtime_error);
+    EXPECT_EQ(JsonValue::parse(R"("\ud83d\ude00")").string(), "\xF0\x9F\x98\x80");
+    EXPECT_THROW(static_cast<void>(JsonValue::parse(R"("\ud83d")")), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(JsonValue::parse(R"("\ude00")")), std::runtime_error);
+}
+
+/// Verifies signed request IDs, integer boundaries, overflow storage, fractional conversion, and compact wire output.
+TEST(RuntimeRpcJson, PreservesNumericBoundariesAndCompatibilitySerialization) {
+    const auto minimum = JsonValue::parse("-9223372036854775808");
+    const auto maximum = JsonValue::parse("9223372036854775807");
+    const auto request_id = JsonValue::parse("9007199254740993");
+    const auto underflow = JsonValue::parse("-9223372036854775809");
+    const auto overflow = JsonValue::parse("9223372036854775808");
+    const auto fraction = JsonValue::parse("-12.75");
+    const auto exponent = JsonValue::parse("1.25e2");
+
+    EXPECT_EQ(minimum.integer(), (std::numeric_limits<std::int64_t>::min)());
+    EXPECT_EQ(maximum.integer(), (std::numeric_limits<std::int64_t>::max)());
+    EXPECT_EQ(request_id.integer(), 9'007'199'254'740'993LL);
+    EXPECT_TRUE(std::holds_alternative<double>(underflow.storage()));
+    EXPECT_TRUE(std::holds_alternative<double>(overflow.storage()));
+    EXPECT_EQ(underflow.stringify(), "-9223372036854775808.000000");
+    EXPECT_EQ(overflow.stringify(), "9223372036854775808.000000");
+    EXPECT_EQ(fraction.integer(), -12);
+    EXPECT_EQ(exponent.integer(), 125);
+    EXPECT_THROW(static_cast<void>(JsonValue{9.223372036854776e18}.integer()), std::out_of_range);
+    EXPECT_THROW(static_cast<void>(JsonValue{-9.223372036854778e18}.integer()), std::out_of_range);
+
+    EXPECT_EQ(JsonValue{0.125}.stringify(), "0.125000");
+    EXPECT_EQ(JsonValue{1.23456789}.stringify(), "1.234568");
+    EXPECT_EQ(JsonValue::parse(R"({"z":1,"a":2})").stringify(), R"({"a":2,"z":1})");
+}
+
+/// Verifies strict JSON whitespace, trailing-content rejection, and raw UTF-8 validation at the input boundary.
+TEST(RuntimeRpcJson, RejectsNonJsonWhitespaceTrailingContentAndInvalidUtf8) {
+    const auto standard_whitespace = JsonValue::parse(" \t\r\n{\"value\":1} \r\n");
+    EXPECT_EQ(standard_whitespace.at("value").integer(), 1);
+    EXPECT_THROW(static_cast<void>(JsonValue::parse("\v{}")), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(JsonValue::parse("\f{}")), std::runtime_error);
+    EXPECT_THROW(static_cast<void>(JsonValue::parse("{} trailing")), std::runtime_error);
+
+    std::string invalid_utf8 = R"({"value":")";
+    invalid_utf8.push_back(static_cast<char>(0xc3U));
+    invalid_utf8.push_back('(');
+    invalid_utf8 += R"("})";
+    EXPECT_THROW(static_cast<void>(JsonValue::parse(invalid_utf8)), std::runtime_error);
+}
+
+/// Verifies public mutable aliases continue to edit the original array and object storage in place.
+TEST(RuntimeRpcJson, MutableContainerAccessorsAliasOwnedStorage) {
+    JsonValue value{JsonValue::Object{}};
+    auto& object_alias = value.object();
+    object_alias.emplace("items", JsonValue{JsonValue::Array{}});
+    auto& array_alias = value.at("items").array();
+    array_alias.emplace_back("first");
+
+    EXPECT_EQ(value.at("items").array().front().string(), "first");
+    EXPECT_EQ(value.object().size(), 1U);
+    EXPECT_EQ(std::addressof(value.object()), std::addressof(object_alias));
+    EXPECT_EQ(std::addressof(value.at("items").array()), std::addressof(array_alias));
 }
 
 /// Verifies that framed responses preserve IDs and never write diagnostics to
@@ -54,6 +475,22 @@ TEST(RuntimeRpcServer, CorrelatesSuccessAndErrors) {
     EXPECT_NE(output.str().find("\"id\":1"), std::string::npos);
     EXPECT_NE(output.str().find("\"code\":-32601"), std::string::npos);
     EXPECT_NE(output.str().find("\"id\":2"), std::string::npos);
+}
+
+/// Verifies malformed framed JSON is reported as JSON-RPC parse error -32700 without losing stream framing.
+TEST(RuntimeRpcServer, MapsMalformedJsonToParseError) {
+    const std::string malformed = "{";
+    std::ostringstream framed;
+    framed << "Content-Length: " << malformed.size() << "\r\n\r\n" << malformed;
+    std::istringstream input{framed.str()};
+    std::ostringstream output;
+    std::ostringstream diagnostics;
+    Transport transport{input, output, diagnostics};
+    Server server{transport, [](std::string_view, const JsonValue&) { return JsonValue{}; }};
+
+    EXPECT_EQ(server.run(), 0);
+    EXPECT_NE(output.str().find("\"code\":-32700"), std::string::npos);
+    EXPECT_NE(output.str().find("\"jsonrpc\":\"2.0\""), std::string::npos);
 }
 
 /// Verifies every mutating API method belongs to the notification set and representative queries do not.

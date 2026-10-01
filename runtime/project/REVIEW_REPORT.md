@@ -387,3 +387,61 @@
 ### Final Follow-up Decision
 
 - [x] No critical, high, or medium finding from this diff requires remediation; unrelated historical findings already recorded elsewhere in this report were not reassessed.
+
+---
+
+# Project Runtime Refactor Review
+
+## Review Scope
+
+- [x] Scope confirmed: working-tree diff against `HEAD` on 2026-10-01, limited to the project-session integration, CMake registration, and package documentation.
+- [x] Reviewer: Codex. Assumption: the existing project facade API, lifecycle lock, and event commit order remain compatibility contracts.
+- [x] Sources inspected: [`project_session.cppm`](project_session.cppm), [`CMakeLists.txt`](CMakeLists.txt), [`README.md`](README.md), and [`GHIDRA_PORT.md`](GHIDRA_PORT.md). Extracted implementations are separately reviewed in `analysis/REVIEW_REPORT.md` and `loading/REVIEW_REPORT.md`.
+- [x] Tests inspected: [`tests/project_tests.cppm`](tests/project_tests.cppm) and the project CTest registration.
+- [x] Validation status: `build.bat project --clean --test` and the final `build.bat all --test` passed.
+- [x] Areas not inspected: frontend code beyond the project/RPC contract references already recorded in `REFACTOR.md`; no frontend files changed in this diff.
+
+## Findings
+
+### Critical
+
+No findings.
+
+### High
+
+No findings.
+
+### Medium
+
+No findings.
+
+### Low
+
+No findings.
+
+## Verified Strengths
+
+- [x] `ProjectSession` retains the mutation lock and commit callback boundary while delegating load and analysis work.
+- [x] CMake registers the new project modules in the owning target and package documentation links them in place.
+
+## Reviewed Areas With No Findings
+
+- [x] Session composition, import dependencies, and existing lifecycle-facing tests showed no defect in the reviewed diff.
+- [x] Port documentation accurately describes the compatibility adapter as a migration boundary rather than claiming full equivalence.
+
+## Validation Results
+
+- [x] `build.bat project --clean --test` passed after the extraction.
+- [x] `build.bat all --test` passed 56/56 CTest entries; log: [`../../build/refactor_all_test.log`](../../build/refactor_all_test.log).
+
+## Unresolved Questions
+
+- [ ] Broader API contract audit and remaining project lifecycle extraction are open roadmap items, not review blockers; see [`../../REFACTOR.md`](../../REFACTOR.md).
+
+## Residual Risks
+
+- [x] Existing project test coverage exercises the extracted paths, but the remaining backend lifecycle methods still reside in `BackendService` and require later ownership work.
+
+## Follow-up Decision
+
+- [x] No finding IDs require remediation. Continue with the unchecked lifecycle and endpoint ownership items in the refactor plan.

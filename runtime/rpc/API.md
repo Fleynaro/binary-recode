@@ -59,6 +59,8 @@ The real backend logs successful write calls once at INFO with the method, opera
 
 Request parameters use the same DTOs as the VS Code JSON-RPC stream. The reserved object `params.__recode` carries tracing metadata and is ignored by method-specific service logic:
 
+The JSON boundary accepts only the four JSON whitespace bytes (space, tab, carriage return, and line feed), rejects malformed UTF-8 and trailing content, and reports malformed input as parse error `-32700`. This is an intentional correction for invalid JSON that the former hand-written parser accepted. The compatibility DOM still preserves signed 64-bit integers, sorted compact object serialization, and its existing six-decimal `std::to_string` formatting for floating-point output. Converting a floating-point `JsonValue` to a signed integer truncates in-range values and throws for non-finite or out-of-range values.
+
 ```json
 {
   "jsonrpc": "2.0",

@@ -6,7 +6,14 @@ import recode.runtime.project.config;
 import recode.runtime.project.runtime_core;
 import recode.runtime.telemetry;
 import recode.runtime.rpc.json;
-import recode.runtime.rpc.server;
+import recode.runtime.rpc.protocol.error;
+import recode.runtime.rpc.service.listing_row;
+import recode.runtime.rpc.service.analysis;
+import recode.runtime.rpc.service.source.type_rendering;
+import recode.runtime.rpc.service.source.artifact_change_set;
+import recode.runtime.rpc.service.source.generated_global_symbol;
+import recode.runtime.rpc.service.source.generated_function_artifact;
+import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.high_pcode_simplifier;
 import analyzer;
@@ -19,10 +26,20 @@ namespace legacy = recode::analyzer;
 namespace api = recode::runtime::api;
 namespace project = recode::runtime::project;
 namespace telemetry = recode::runtime::telemetry;
+using recode::runtime::rpc::service::AnalysisRpcService;
+using recode::runtime::rpc::service::ListingRow;
+using recode::runtime::rpc::service::source::ArtifactChangeSet;
+using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
+using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
+using recode::runtime::rpc::service::source::GeneratedSourceRepository;
+using recode::runtime::rpc::service::source::TypeRendering;
 
 /// Adapts the native project facade and canonical projection to the frontend
 /// RPC DTOs. Presentation indexes and marker state stay process-local, while
-/// analytical rows always originate from the native query view.
+/// analytical rows always originate from the native query view. Separate
+/// lifecycle, canonical-query, listing-presentation, and source-presentation
+/// state bundles make those ownership boundaries explicit; the request mutex
+/// serializes access to every bundle and the debugger registry.
 class BackendService final {
 public:
     /// Starts one process-wide runtime core and selects parent-managed or private-worker debugger ownership.
@@ -45,7 +62,7 @@ public:
         debug_sessions_.shutdown();
     }
 
-    /// Dispatches one validated method and returns its JSON result.
+    /// Dispatches one validated method under the lock that protects all service state and returns its JSON result.
     [[nodiscard]] JsonValue handle(std::string_view method, const JsonValue& params) {
         std::unique_lock lock{mutex_, std::defer_lock};
         {
@@ -84,7 +101,7 @@ public:
         if (method == "project/close")
             return project_close();
         if (method == "analysis/catalog")
-            return analysis_catalog();
+            return AnalysisRpcService::catalog();
         if (method == "analysis/start")
             return analysis_start(params);
         if (method == "function/get")
@@ -233,42 +250,15 @@ private:
         const auto wall_clock = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
                 .count());
-        service_timestamp_ = std::max(wall_clock, service_timestamp_ + 1U);
-        return service_timestamp_;
+        listing_state_.service_timestamp = std::max(wall_clock, listing_state_.service_timestamp + 1U);
+        return listing_state_.service_timestamp;
     }
 
     /// Reads the latest durable entity timestamp, using zero for legacy or non-projected entities.
     [[nodiscard]] std::uint64_t entity_last_modified(std::string_view id) const {
-        if (!facade_)
+        if (!project_state_.facade)
             return 0;
-        return facade_->query()->last_modified_at(id).value_or(0);
-    }
-
-    /// Returns the stable Ghidra-style source basename derived only from the
-    /// function entry address.  Display-name changes must never move generated
-    /// files, matching the mock backend's `FUN_<address>` convention.
-    [[nodiscard]] static std::string function_source_name(const core::FunctionSnapshot& function) {
-        const auto address = address_string(function.key.entry);
-        return "FUN_" + address.substr(2);
-    }
-
-    /// Returns one project-relative generated function path for the requested
-    /// extension.  The directory and filename intentionally use the same
-    /// address-derived basename as the mock backend.
-    [[nodiscard]] static std::filesystem::path function_source_relative_path(const core::FunctionSnapshot& function,
-                                                                             std::string_view extension) {
-        const auto name = function_source_name(function);
-        return std::filesystem::path("functions") / name / (name + std::string(extension));
-    }
-
-    /// Tests whether a document path is the generated source/header belonging
-    /// to one function, accepting both frontend absolute paths and relative
-    /// paths while normalizing Windows separators.
-    [[nodiscard]] static bool is_function_document_path(std::string path, const core::FunctionSnapshot& function,
-                                                        std::string_view extension) {
-        std::ranges::replace(path, '\\', '/');
-        const auto expected = function_source_relative_path(function, extension).generic_string();
-        return path == expected || path.ends_with("/" + expected);
+        return project_state_.facade->query()->last_modified_at(id).value_or(0);
     }
 
     /// Returns the directly called projected functions in deterministic source
@@ -276,12 +266,12 @@ private:
     /// to renamed functions still include the correct stable header.
     [[nodiscard]] std::vector<const core::FunctionSnapshot*>
     called_functions(const core::FunctionSnapshot& function) const {
-        const auto function_index = function_index_by_entry_.find(function.key.entry);
-        if (function_index == function_index_by_entry_.end())
+        const auto function_index = query_state_.function_index_by_entry.find(function.key.entry);
+        if (function_index == query_state_.function_index_by_entry.end())
             return {};
         std::set<std::size_t> callee_indices;
-        for (const auto instruction_index : function_instruction_indices_[function_index->second]) {
-            const auto& instruction = instructions_[instruction_index];
+        for (const auto instruction_index : query_state_.function_instruction_indices[function_index->second]) {
+            const auto& instruction = query_state_.instructions[instruction_index];
             const auto is_call = instruction.flow.kind == core::FlowKind::call ||
                                  instruction.flow.kind == core::FlowKind::conditional_call ||
                                  instruction.flow.kind == core::FlowKind::indirect_call ||
@@ -289,17 +279,18 @@ private:
                                  instruction.flow.kind == core::FlowKind::conditional_branch;
             if (!is_call || !instruction.flow.target)
                 continue;
-            const auto callee = function_index_by_entry_.find(*instruction.flow.target);
-            if (callee != function_index_by_entry_.end() &&
-                functions_[callee->second].key.entity != function.key.entity)
+            const auto callee = query_state_.function_index_by_entry.find(*instruction.flow.target);
+            if (callee != query_state_.function_index_by_entry.end() &&
+                query_state_.functions[callee->second].key.entity != function.key.entity)
                 callee_indices.insert(callee->second);
         }
         std::vector<const core::FunctionSnapshot*> result;
         result.reserve(callee_indices.size());
         for (const auto index : callee_indices)
-            result.push_back(&functions_[index]);
+            result.push_back(&query_state_.functions[index]);
         std::ranges::sort(result, [](const auto* left, const auto* right) {
-            return function_source_name(*left) < function_source_name(*right);
+            return GeneratedSourceRepository::function_source_name(*left) <
+                   GeneratedSourceRepository::function_source_name(*right);
         });
         return result;
     }
@@ -388,7 +379,7 @@ private:
 
     /// Returns the active image identifier, or the stable empty-workspace ID.
     [[nodiscard]] const std::string& image_id() const noexcept {
-        return image_id_;
+        return query_state_.image_id;
     }
 
     /// Converts one native function snapshot into a frontend summary.
@@ -398,7 +389,7 @@ private:
             {"name", function.name.empty() ? function.key.entity.value() : function.name},
             {"entry", address_string(function.key.entry)},
             {"end", address_string(function_end(function))},
-            {"imageId", image_id_},
+            {"imageId", query_state_.image_id},
             {"callingConvention", function.signature ? function.signature->calling_convention.name : "unknown"},
             {"parameterCount",
              static_cast<std::int64_t>(function.signature ? function.signature->parameters.size() : 0U)},
@@ -412,8 +403,8 @@ private:
     [[nodiscard]] JsonValue function_metadata(const core::FunctionSnapshot& function) const {
         auto result = function_summary(function).object();
         auto signature = function.signature;
-        if (!signature && facade_) {
-            const auto decompiled = facade_->decompile(function.key).get();
+        if (!signature && project_state_.facade) {
+            const auto decompiled = project_state_.facade->decompile(function.key).get();
             if (decompiled && !decompiled->c_source.empty())
                 signature = function_signature_for_source(function, decompiled->c_source);
         }
@@ -421,7 +412,8 @@ private:
         if (signature)
             for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
                 const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
-                if (const auto rename = variable_renames_.find(parameter_id); rename != variable_renames_.end())
+                if (const auto rename = source_state_.variable_renames.find(parameter_id);
+                    rename != source_state_.variable_renames.end())
                     signature->parameters[index].name = rename->second.second;
             }
         result.emplace("signature", signature ? function_signature_text(function.name, *signature) : function.name);
@@ -595,8 +587,8 @@ private:
         const auto space = std::string(location.space.name());
         const auto hexadecimal_offset = std::format("0x{:x}", location.offset);
         if (space == "register") {
-            if (facade_) {
-                const auto name = facade_->register_name(space, location.offset, location.size);
+            if (project_state_.facade) {
+                const auto name = project_state_.facade->register_name(space, location.offset, location.size);
                 if (!name.empty())
                     return name;
             }
@@ -615,8 +607,8 @@ private:
 
     /// Returns the default processor context shared with the project's x86 decode path.
     [[nodiscard]] core::ProcessorContext instruction_processor_context() const {
-        if (descriptor_.architecture.find("64") != std::string::npos ||
-            descriptor_.architecture.find("x64") != std::string::npos)
+        if (project_state_.descriptor.architecture.find("64") != std::string::npos ||
+            project_state_.descriptor.architecture.find("x64") != std::string::npos)
             return core::ProcessorContext{{{"addrsize", 2}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 1}}};
         return core::ProcessorContext{{{"addrsize", 1}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 0}}};
     }
@@ -624,7 +616,8 @@ private:
     /// Returns one instruction's stored or lazily decoded p-code from the bounded FIFO project cache.
     [[nodiscard]] JsonValue::Array instruction_pcode(const core::Instruction& instruction) const {
         const auto key = address_string(instruction.key.address);
-        if (const auto cached = instruction_pcode_cache_.find(key); cached != instruction_pcode_cache_.end())
+        if (const auto cached = query_state_.instruction_pcode_cache.find(key);
+            cached != query_state_.instruction_pcode_cache.end())
             return cached->second;
 
         JsonValue::Array result;
@@ -634,10 +627,10 @@ private:
         };
         if (!instruction.pcode.operations.empty()) {
             append_operations(instruction.pcode.operations);
-        } else if (facade_ && !instruction.bytes.empty()) {
+        } else if (project_state_.facade && !instruction.bytes.empty()) {
             const core::contracts::DecodeRequest request{instruction.key.address, instruction.bytes,
                                                          instruction_processor_context()};
-            const auto decoded = facade_->decode_instruction(request);
+            const auto decoded = project_state_.facade->decode_instruction(request);
             if (decoded) {
                 append_operations(decoded->pcode);
             } else {
@@ -647,12 +640,12 @@ private:
             }
         }
 
-        if (instruction_pcode_cache_.size() >= instruction_pcode_cache_limit) {
-            instruction_pcode_cache_.erase(instruction_pcode_cache_order_.front());
-            instruction_pcode_cache_order_.pop_front();
+        if (query_state_.instruction_pcode_cache.size() >= instruction_pcode_cache_limit) {
+            query_state_.instruction_pcode_cache.erase(query_state_.instruction_pcode_cache_order.front());
+            query_state_.instruction_pcode_cache_order.pop_front();
         }
-        instruction_pcode_cache_order_.push_back(key);
-        instruction_pcode_cache_.emplace(key, result);
+        query_state_.instruction_pcode_cache_order.push_back(key);
+        query_state_.instruction_pcode_cache.emplace(key, result);
         return result;
     }
 
@@ -785,96 +778,102 @@ private:
     /// Refreshes indexed views from the canonical projection and optionally preserves unaffected source artifacts.
     /// @param preserve_source_artifacts Keeps cached generated source for entities outside a scoped overlay mutation.
     void refresh_model(bool preserve_source_artifacts = false) {
-        instructions_.clear();
-        function_index_by_entry_.clear();
-        instruction_index_by_address_.clear();
-        function_instruction_indices_.clear();
-        instruction_pcode_cache_.clear();
-        instruction_pcode_cache_order_.clear();
-        functions_.clear();
-        symbols_.clear();
-        listing_rows_.clear();
-        instruction_positions_.clear();
-        if (!facade_)
+        query_state_.instructions.clear();
+        query_state_.function_index_by_entry.clear();
+        query_state_.instruction_index_by_address.clear();
+        query_state_.function_instruction_indices.clear();
+        query_state_.instruction_pcode_cache.clear();
+        query_state_.instruction_pcode_cache_order.clear();
+        query_state_.functions.clear();
+        query_state_.symbols.clear();
+        query_state_.listing_rows.clear();
+        query_state_.instruction_positions.clear();
+        if (!project_state_.facade)
             return;
-        const auto query = facade_->query();
+        const auto query = project_state_.facade->query();
         if (!query)
             return;
-        functions_ = query->functions();
-        for (auto& function : functions_) {
-            if (const auto rename = function_renames_.find(function.key.entity.value());
-                rename != function_renames_.end())
+        query_state_.functions = query->functions();
+        for (auto& function : query_state_.functions) {
+            if (const auto rename = source_state_.function_renames.find(function.key.entity.value());
+                rename != source_state_.function_renames.end())
                 function.name = rename->second.second;
             if (function.signature)
                 for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
                     const auto id = function.key.entity.value() + ".parameter." + std::to_string(index);
-                    if (const auto rename = variable_renames_.find(id); rename != variable_renames_.end())
+                    if (const auto rename = source_state_.variable_renames.find(id);
+                        rename != source_state_.variable_renames.end())
                         function.signature->parameters[index].name = rename->second.second;
                 }
             for (auto& variable : function.variables)
-                if (const auto rename = variable_renames_.find(variable.id.value()); rename != variable_renames_.end())
+                if (const auto rename = source_state_.variable_renames.find(variable.id.value());
+                    rename != source_state_.variable_renames.end())
                     variable.name = rename->second.second;
         }
-        instructions_ = query->instructions();
-        symbols_ = query->symbols();
-        std::ranges::sort(functions_,
+        query_state_.instructions = query->instructions();
+        query_state_.symbols = query->symbols();
+        std::ranges::sort(query_state_.functions,
                           [](const auto& left, const auto& right) { return left.key.entry < right.key.entry; });
-        std::ranges::sort(instructions_,
+        std::ranges::sort(query_state_.instructions,
                           [](const auto& left, const auto& right) { return left.key.address < right.key.address; });
         // Older persisted function events did not contain CFG fields, so recover their views from canonical flow facts.
-        for (auto& function : functions_)
+        for (auto& function : query_state_.functions)
             if (function.blocks.empty())
-                function.blocks = core::build_basic_blocks(function, instructions_);
-        function_instruction_indices_.resize(functions_.size());
-        for (std::size_t function_index = 0; function_index < functions_.size(); ++function_index) {
-            const auto& function = functions_[function_index];
-            function_index_by_entry_.emplace(function.key.entry, function_index);
-            auto& owned_instructions = function_instruction_indices_[function_index];
+                function.blocks = core::build_basic_blocks(function, query_state_.instructions);
+        query_state_.function_instruction_indices.resize(query_state_.functions.size());
+        for (std::size_t function_index = 0; function_index < query_state_.functions.size(); ++function_index) {
+            const auto& function = query_state_.functions[function_index];
+            query_state_.function_index_by_entry.emplace(function.key.entry, function_index);
+            auto& owned_instructions = query_state_.function_instruction_indices[function_index];
             for (const auto& range : function.body.ranges()) {
-                auto instruction = std::ranges::lower_bound(instructions_, range.start, {},
+                auto instruction = std::ranges::lower_bound(query_state_.instructions, range.start, {},
                                                             [](const auto& value) { return value.key.address; });
-                while (instruction != instructions_.end() && instruction->key.address.space == range.start.space &&
+                while (instruction != query_state_.instructions.end() &&
+                       instruction->key.address.space == range.start.space &&
                        instruction->key.address.offset <= range.end.offset) {
-                    owned_instructions.push_back(static_cast<std::size_t>(instruction - instructions_.begin()));
+                    owned_instructions.push_back(
+                        static_cast<std::size_t>(instruction - query_state_.instructions.begin()));
                     ++instruction;
                 }
             }
         }
-        for (std::size_t index = 0; index < instructions_.size(); ++index)
-            instruction_index_by_address_.try_emplace(instructions_[index].key.address, index);
+        for (std::size_t index = 0; index < query_state_.instructions.size(); ++index)
+            query_state_.instruction_index_by_address.try_emplace(query_state_.instructions[index].key.address, index);
         if (!preserve_source_artifacts)
-            source_artifacts_.clear();
-        generated_global_symbols_.clear();
+            source_state_.repository.clear_artifacts();
+        source_state_.repository.clear_generated_global_symbols();
         std::size_t next_function = 0;
-        for (std::size_t instruction_index = 0; instruction_index < instructions_.size(); ++instruction_index) {
-            const auto& instruction = instructions_[instruction_index];
-            while (next_function < functions_.size() &&
-                   functions_[next_function].key.entry.offset <= instruction.key.address.offset) {
-                listing_rows_.push_back(ListingRow{true, instruction_index, next_function});
+        for (std::size_t instruction_index = 0; instruction_index < query_state_.instructions.size();
+             ++instruction_index) {
+            const auto& instruction = query_state_.instructions[instruction_index];
+            while (next_function < query_state_.functions.size() &&
+                   query_state_.functions[next_function].key.entry.offset <= instruction.key.address.offset) {
+                query_state_.listing_rows.push_back(ListingRow{true, instruction_index, next_function});
                 ++next_function;
             }
-            listing_rows_.push_back(ListingRow{false, instruction_index, 0});
+            query_state_.listing_rows.push_back(ListingRow{false, instruction_index, 0});
         }
-        while (next_function < functions_.size()) {
-            listing_rows_.push_back(ListingRow{true, instructions_.size(), next_function});
+        while (next_function < query_state_.functions.size()) {
+            query_state_.listing_rows.push_back(ListingRow{true, query_state_.instructions.size(), next_function});
             ++next_function;
         }
-        for (std::size_t symbol_index = 0; symbol_index < symbols_.size(); ++symbol_index) {
-            const auto& symbol = symbols_[symbol_index];
+        for (std::size_t symbol_index = 0; symbol_index < query_state_.symbols.size(); ++symbol_index) {
+            const auto& symbol = query_state_.symbols[symbol_index];
             if (!symbol.address)
                 continue;
-            const auto covered = std::ranges::any_of(instructions_, [&](const auto& instruction) {
+            const auto covered = std::ranges::any_of(query_state_.instructions, [&](const auto& instruction) {
                 const auto start = instruction.key.address.offset;
                 const auto end = start + std::max<std::uint64_t>(instruction.length, 1U);
                 return instruction.key.address.space == symbol.address->space && symbol.address->offset >= start &&
                        symbol.address->offset < end;
             });
             if (!covered)
-                listing_rows_.push_back(ListingRow{false, instructions_.size(), 0, true, symbol_index});
+                query_state_.listing_rows.push_back(
+                    ListingRow{false, query_state_.instructions.size(), 0, true, symbol_index});
         }
         // The frontend scrolls by this logical stream, so every row must share one address order.
         // Headers remain immediately before their entry instruction at equal addresses.
-        std::ranges::stable_sort(listing_rows_, [&](const auto& left, const auto& right) {
+        std::ranges::stable_sort(query_state_.listing_rows, [&](const auto& left, const auto& right) {
             const auto left_address = listing_row_address(left);
             const auto right_address = listing_row_address(right);
             if (left_address != right_address)
@@ -883,108 +882,89 @@ private:
                 return left.function_header;
             return left.data_row < right.data_row;
         });
-        instruction_positions_.assign(instructions_.size(), listing_rows_.size());
-        for (std::size_t position = 0; position < listing_rows_.size(); ++position) {
-            const auto& row = listing_rows_[position];
-            if (!row.function_header && !row.data_row && row.instruction_index < instruction_positions_.size())
-                instruction_positions_[row.instruction_index] = position;
+        query_state_.instruction_positions.assign(query_state_.instructions.size(), query_state_.listing_rows.size());
+        for (std::size_t position = 0; position < query_state_.listing_rows.size(); ++position) {
+            const auto& row = query_state_.listing_rows[position];
+            if (!row.function_header && !row.data_row &&
+                row.instruction_index < query_state_.instruction_positions.size())
+                query_state_.instruction_positions[row.instruction_index] = position;
         }
-        if (!instructions_.empty()) {
-            image_id_ = "image." + descriptor_.id;
-            listing_version_ = query->current_revision().value;
+        if (!query_state_.instructions.empty()) {
+            query_state_.image_id = "image." + project_state_.descriptor.id;
+            listing_state_.listing_version = query->current_revision().value;
         }
     }
 
     /// Evicts generated source for one function after a parameter or local name overlay changes.
     /// @param function_id Stable ID of the function whose source artifact must be regenerated.
     void invalidate_function_source_artifacts(std::string_view function_id) {
-        const auto prefix = std::string{function_id} + ":";
-        std::erase_if(source_artifacts_, [&](const auto& artifact) { return artifact.first.starts_with(prefix); });
+        source_state_.repository.invalidate_function(function_id);
     }
 
     /// Writes the user-visible project descriptor after successful PE loading.
     void write_descriptor() {
         std::error_code error;
-        std::filesystem::create_directories(std::filesystem::path(descriptor_.rootPath) / ".recode", error);
+        std::filesystem::create_directories(std::filesystem::path(project_state_.descriptor.rootPath) / ".recode",
+                                            error);
         if (error)
             throw RpcError{-32001, "Unable to create project metadata directory: " + error.message()};
-        std::ofstream output(std::filesystem::path(descriptor_.rootPath) / ".recode" / "project.json",
+        std::ofstream output(std::filesystem::path(project_state_.descriptor.rootPath) / ".recode" / "project.json",
                              std::ios::binary | std::ios::trunc);
         if (!output)
             throw RpcError{-32001, "Unable to write .recode/project.json"};
         output << object({
-                             {"id", descriptor_.id},
-                             {"name", descriptor_.name},
-                             {"rootPath", descriptor_.rootPath},
-                             {"binaryPath", descriptor_.binaryPath},
-                             {"architecture", descriptor_.architecture},
-                             {"compiler", descriptor_.compiler},
-                             {"analysisComplete", analyzed_},
+                             {"id", project_state_.descriptor.id},
+                             {"name", project_state_.descriptor.name},
+                             {"rootPath", project_state_.descriptor.rootPath},
+                             {"binaryPath", project_state_.descriptor.binaryPath},
+                             {"architecture", project_state_.descriptor.architecture},
+                             {"compiler", project_state_.descriptor.compiler},
+                             {"analysisComplete", project_state_.analyzed},
                          })
                       .stringify();
     }
 
     /// Removes backend-owned generated files and records cleanup failures for the closing RPC.
     void remove_generated_root(std::string_view root_path) noexcept {
-        if (root_path.empty())
-            return;
-        std::error_code error;
-        const auto root = std::filesystem::path(root_path) / "recode";
-        if (!std::filesystem::exists(root, error)) {
-            if (error)
-                cleanup_error_ = "Unable to inspect generated source root: " + error.message();
-            return;
-        }
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(root, error)) {
-            if (error)
-                break;
-            if (!entry.is_regular_file(error))
-                continue;
-            make_generated_writable(entry.path(), error);
-            if (error)
-                break;
-        }
-        if (!error)
-            std::filesystem::remove_all(root, error);
-        if (error)
-            cleanup_error_ = "Unable to remove generated source root: " + error.message();
+        if (const auto failure = GeneratedSourceRepository::remove_generated_root(root_path))
+            project_state_.cleanup_error = *failure;
     }
 
     /// Closes the active facade and clears every project-scoped process-local value.
     void close_project() noexcept {
-        const auto previous_root = descriptor_.rootPath;
+        const auto previous_root = project_state_.descriptor.rootPath;
         clear_listing_breakpoints_from_debug_sessions();
-        if (facade_)
-            facade_->close();
+        if (project_state_.facade)
+            project_state_.facade->close();
         remove_generated_root(previous_root);
-        facade_.reset();
-        functions_.clear();
-        instructions_.clear();
-        function_index_by_entry_.clear();
-        instruction_index_by_address_.clear();
-        function_instruction_indices_.clear();
-        instruction_pcode_cache_.clear();
-        instruction_pcode_cache_order_.clear();
-        symbols_.clear();
-        listing_rows_.clear();
-        instruction_positions_.clear();
-        bookmarks_.clear();
-        breakpoints_.clear();
-        marker_sequence_ = 0;
-        source_artifacts_.clear();
-        function_renames_.clear();
-        variable_renames_.clear();
-        global_renames_.clear();
-        global_type_overrides_.clear();
-        global_symbol_names_.clear();
-        generated_global_symbols_.clear();
-        parameter_symbol_names_.clear();
-        source_revision_ = 0;
-        listing_version_ = 0;
-        descriptor_ = {};
-        preferred_image_base_ = 0;
-        image_id_ = "no-image";
-        analyzed_ = false;
+        project_state_.facade.reset();
+        query_state_.functions.clear();
+        query_state_.instructions.clear();
+        query_state_.function_index_by_entry.clear();
+        query_state_.instruction_index_by_address.clear();
+        query_state_.function_instruction_indices.clear();
+        query_state_.instruction_pcode_cache.clear();
+        query_state_.instruction_pcode_cache_order.clear();
+        query_state_.symbols.clear();
+        query_state_.listing_rows.clear();
+        query_state_.instruction_positions.clear();
+        listing_state_.bookmarks.clear();
+        listing_state_.breakpoints.clear();
+        listing_state_.marker_sequence = 0;
+        source_state_.repository.clear_artifacts();
+        source_state_.function_renames.clear();
+        source_state_.variable_renames.clear();
+        source_state_.global_renames.clear();
+        source_state_.global_type_overrides.clear();
+        source_state_.global_symbol_names.clear();
+        source_state_.repository.clear_generated_global_symbols();
+        source_state_.parameter_symbol_names.clear();
+        source_state_.source_revision = 0;
+        listing_state_.listing_version = 0;
+        project_state_.descriptor = {};
+        query_state_.preferred_image_base = 0;
+        query_state_.image_id = "no-image";
+        project_state_.analyzed = false;
     }
 
     /// Opens and loads a descriptor through the native runtime facade.
@@ -1004,22 +984,22 @@ private:
         if (!std::filesystem::is_regular_file(next.binaryPath))
             throw RpcError{-32001, "Binary does not exist: " + next.binaryPath};
         close_project();
-        if (!cleanup_error_.empty()) {
-            const auto failure = std::exchange(cleanup_error_, {});
+        if (!project_state_.cleanup_error.empty()) {
+            const auto failure = std::exchange(project_state_.cleanup_error, {});
             throw RpcError{-32001, failure};
         }
-        descriptor_ = next;
+        project_state_.descriptor = next;
         core::BinaryArtifact artifact;
-        artifact.id = core::ArtifactId{descriptor_.id + ".binary"};
-        artifact.display_name = descriptor_.name;
+        artifact.id = core::ArtifactId{project_state_.descriptor.id + ".binary"};
+        artifact.display_name = project_state_.descriptor.name;
         artifact.format = "PE";
-        artifact.locator = descriptor_.binaryPath;
-        artifact.byte_size = std::filesystem::file_size(descriptor_.binaryPath);
-        artifact.architecture_hint = descriptor_.architecture;
+        artifact.locator = project_state_.descriptor.binaryPath;
+        artifact.byte_size = std::filesystem::file_size(project_state_.descriptor.binaryPath);
+        artifact.architecture_hint = project_state_.descriptor.architecture;
         artifact.primary = true;
         project::ProjectConfig config;
-        config.id = core::ProjectId{descriptor_.id};
-        config.directory = std::filesystem::path(descriptor_.rootPath) / ".recode" / "runtime";
+        config.id = core::ProjectId{project_state_.descriptor.id};
+        config.directory = std::filesystem::path(project_state_.descriptor.rootPath) / ".recode" / "runtime";
         config.primary_artifact = std::move(artifact);
         config.load_options.strict = true;
         config.load_options.parse_directories = true;
@@ -1027,19 +1007,19 @@ private:
         auto opened = api::ProjectFacade::open(runtime_, std::move(config));
         if (!opened)
             throw RpcError{-32001, "Unable to open native project: " + opened.error().message};
-        facade_ = std::move(*opened);
-        const auto loaded = facade_->load();
+        project_state_.facade = std::move(*opened);
+        const auto loaded = project_state_.facade->load();
         if (!loaded) {
-            facade_->close();
-            facade_.reset();
+            project_state_.facade->close();
+            project_state_.facade.reset();
             throw RpcError{-32001, "Unable to load PE image: " + loaded.error().message};
         }
-        preferred_image_base_ = loaded->preferred_image_base;
-        analyzed_ = false;
+        query_state_.preferred_image_base = loaded->preferred_image_base;
+        project_state_.analyzed = false;
         ensure_builtin_type_projection();
         refresh_model();
         write_descriptor();
-        if (descriptor_.analysisComplete)
+        if (project_state_.descriptor.analysisComplete)
             run_native_analysis();
     }
 
@@ -1047,9 +1027,9 @@ private:
     /// migrates missing native primitive aliases in existing projects. All types and file bindings are persisted as
     /// ordinary projection events.
     void ensure_builtin_type_projection() {
-        if (!facade_)
+        if (!project_state_.facade)
             return;
-        const auto existing_types = facade_->query()->data_types();
+        const auto existing_types = project_state_.facade->query()->data_types();
         const bool seed_default_types = existing_types.empty();
         const auto make_type = [](std::string id, std::string name, core::DataTypeKind kind, std::uint32_t size,
                                   std::string file_id) {
@@ -1247,19 +1227,19 @@ private:
                 continue;
             if (std::ranges::any_of(existing_types, [&](const auto& existing) { return existing.id == type.id; }))
                 continue;
-            const auto result = facade_->upsert_data_type(type);
+            const auto result = project_state_.facade->upsert_data_type(type);
             if (!result)
                 throw RpcError{-32001, "Unable to seed native data type: " + result.error().message};
         }
         if (!seed_default_types) {
-            auto type_files = facade_->query()->data_type_files();
+            auto type_files = project_state_.facade->query()->data_type_files();
             auto primitive_file =
                 std::ranges::find_if(type_files, [](const auto& file) { return file.id == "type-file.primitives"; });
             const bool create_binding = primitive_file == type_files.end();
             core::DataTypeFileBinding binding =
                 create_binding ? core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {}, true}
                                : *primitive_file;
-            const auto migrated_types = facade_->query()->data_types();
+            const auto migrated_types = project_state_.facade->query()->data_types();
             // Keep persisted header membership/order and append only newly seeded primitive aliases.
             for (const auto& type : migrated_types) {
                 if (type.file_id == binding.id &&
@@ -1267,13 +1247,13 @@ private:
                     binding.type_ids.push_back(type.id);
             }
             if (create_binding || binding.type_ids != primitive_file->type_ids) {
-                const auto result = facade_->upsert_data_type_file(binding);
+                const auto result = project_state_.facade->upsert_data_type_file(binding);
                 if (!result)
                     throw RpcError{-32001, "Unable to migrate primitive type file: " + result.error().message};
             }
             return;
         }
-        const auto primitives = facade_->upsert_data_type_file(core::DataTypeFileBinding{
+        const auto primitives = project_state_.facade->upsert_data_type_file(core::DataTypeFileBinding{
             "type-file.primitives",
             "types/primitives.h",
             {"type.int1", "type.uint1", "type.int2", "type.uint2", "type.int4", "type.uint4", "type.int8", "type.uint8",
@@ -1282,7 +1262,7 @@ private:
             true});
         if (!primitives)
             throw RpcError{-32001, "Unable to seed primitive type file: " + primitives.error().message};
-        const auto player_file = facade_->upsert_data_type_file(
+        const auto player_file = project_state_.facade->upsert_data_type_file(
             core::DataTypeFileBinding{"type-file.player",
                                       "types/player.h",
                                       {"type.player_kind", "type.player", "type.player_id", "type.player_callback"},
@@ -1293,7 +1273,7 @@ private:
         for (const auto& type : types)
             if (type.file_id == "type-file.test_analyzers_integration")
                 integration_type_ids.push_back(type.id);
-        const auto integration_file = facade_->upsert_data_type_file(
+        const auto integration_file = project_state_.facade->upsert_data_type_file(
             core::DataTypeFileBinding{"type-file.test_analyzers_integration", "types/test_analyzers_integration.h",
                                       std::move(integration_type_ids), true});
         if (!integration_file)
@@ -1303,19 +1283,19 @@ private:
 
     /// Returns the project status DTO required by the extension lifecycle.
     [[nodiscard]] JsonValue project_status() const {
-        if (!facade_)
+        if (!project_state_.facade)
             return object({{"state", "closed"}, {"analysisStatus", "not-analyzed"}});
         return object({
             {"state", "open"},
-            {"analysisStatus", analyzed_ ? "ready" : "not-analyzed"},
+            {"analysisStatus", project_state_.analyzed ? "ready" : "not-analyzed"},
             {"project", object({
-                            {"id", descriptor_.id},
-                            {"name", descriptor_.name},
-                            {"rootPath", descriptor_.rootPath},
-                            {"binaryPath", descriptor_.binaryPath},
-                            {"architecture", descriptor_.architecture},
-                            {"compiler", descriptor_.compiler},
-                            {"analysisComplete", analyzed_},
+                            {"id", project_state_.descriptor.id},
+                            {"name", project_state_.descriptor.name},
+                            {"rootPath", project_state_.descriptor.rootPath},
+                            {"binaryPath", project_state_.descriptor.binaryPath},
+                            {"architecture", project_state_.descriptor.architecture},
+                            {"compiler", project_state_.descriptor.compiler},
+                            {"analysisComplete", project_state_.analyzed},
                         })},
         });
     }
@@ -1323,17 +1303,19 @@ private:
     /// Returns the image/functions snapshot before or after project creation.
     [[nodiscard]] JsonValue workspace_load() const {
         JsonValue::Array functions;
-        for (const auto& function : functions_)
+        for (const auto& function : query_state_.functions)
             functions.push_back(function_summary(function));
         auto result = object({
-            {"image", object({
-                          {"imageId", image_id_},
-                          {"name", descriptor_.name.empty() ? "workspace" : descriptor_.name},
-                          {"architecture", descriptor_.architecture.empty() ? "unknown" : descriptor_.architecture},
-                          {"imageBase", first_address()},
-                          {"preferredImageBase", address_string(preferred_image_base_)},
-                          {"imageEnd", last_address()},
-                      })},
+            {"image",
+             object({
+                 {"imageId", query_state_.image_id},
+                 {"name", project_state_.descriptor.name.empty() ? "workspace" : project_state_.descriptor.name},
+                 {"architecture",
+                  project_state_.descriptor.architecture.empty() ? "unknown" : project_state_.descriptor.architecture},
+                 {"imageBase", first_address()},
+                 {"preferredImageBase", address_string(query_state_.preferred_image_base)},
+                 {"imageEnd", last_address()},
+             })},
             {"functions", std::move(functions)},
             {"backendVersion", "recode-cpp23/1.0"},
             {"backendBuildTimestamp", RECODE_BACKEND_BUILD_TIMESTAMP},
@@ -1347,7 +1329,7 @@ private:
         if (const auto* descriptor = params.find("project"); descriptor != nullptr)
             if (!descriptor->is_object())
                 throw RpcError{-32602, "project must be an object"};
-        if (!facade_ && params.find("project") != nullptr)
+        if (!project_state_.facade && params.find("project") != nullptr)
             open_descriptor(*params.find("project"));
         return source_tree();
     }
@@ -1361,8 +1343,8 @@ private:
     /// Closes the current project and returns the closed status.
     [[nodiscard]] JsonValue project_close() {
         close_project();
-        if (!cleanup_error_.empty()) {
-            const auto failure = std::exchange(cleanup_error_, {});
+        if (!project_state_.cleanup_error.empty()) {
+            const auto failure = std::exchange(project_state_.cleanup_error, {});
             throw RpcError{-32001, failure};
         }
         return project_status();
@@ -1380,498 +1362,29 @@ private:
 
     /// Retries native analysis once after a stale revision, preserving the requested profile.
     void run_native_analysis_impl(std::optional<legacy::AnalysisOptions> options) {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
-        auto analyzed = options ? facade_->analyze(*options) : facade_->analyze();
+        auto analyzed = options ? project_state_.facade->analyze(*options) : project_state_.facade->analyze();
         if (!analyzed && analyzed.error().message.find("revision changed") != std::string::npos)
-            analyzed = options ? facade_->analyze(*options) : facade_->analyze();
+            analyzed = options ? project_state_.facade->analyze(*options) : project_state_.facade->analyze();
         if (!analyzed)
             throw RpcError{-32001, "Native analysis failed: " + analyzed.error().message};
-        analyzed_ = true;
+        project_state_.analyzed = true;
         refresh_model();
         write_descriptor();
     }
 
-    /// Creates one setting descriptor for the analyzer configuration dialog.
-    [[nodiscard]] static JsonValue analyzer_setting(std::string id, std::string label, std::string description,
-                                                    std::string kind, JsonValue default_value,
-                                                    JsonValue::Array options = {}) {
-        JsonValue::Object setting{{"id", std::move(id)},
-                                  {"label", std::move(label)},
-                                  {"description", std::move(description)},
-                                  {"kind", std::move(kind)},
-                                  {"defaultValue", std::move(default_value)}};
-        if (!options.empty())
-            setting.emplace("options", std::move(options));
-        return JsonValue{std::move(setting)};
-    }
-
-    /// Creates one selectable registered analyzer descriptor and its settings.
-    [[nodiscard]] static JsonValue analyzer_definition(std::string id, std::string name, std::string description,
-                                                       std::string detail, bool default_enabled,
-                                                       JsonValue::Array settings = {}) {
-        return object({{"id", std::move(id)},
-                       {"name", std::move(name)},
-                       {"description", std::move(description)},
-                       {"detail", std::move(detail)},
-                       {"defaultEnabled", default_enabled},
-                       {"settings", std::move(settings)}});
-    }
-
-    /// Returns the real built-in analyzer catalog; PE image parsing is a load step.
-    [[nodiscard]] JsonValue analysis_catalog() const {
-        return JsonValue::Array{
-            analyzer_definition("aggressive-instruction-finder", "Aggressive Instruction Finder",
-                                "Searches undefined executable memory for likely instruction starts.",
-                                "Requires a sufficiently large known function set before searching.", false,
-                                {analyzer_setting("minimumFunctions", "Minimum known functions",
-                                                  "Begin aggressive discovery only after this many functions exist.",
-                                                  "number", std::int64_t{20})}),
-            analyzer_definition(
-                "apply-data-archives", "Apply Data Archives",
-                "Applies selected datatype archives to the loaded program.",
-                "Enter archive paths separated by semicolons. This analyzer is opt-in.", false,
-                {analyzer_setting("archivePaths", "Data archive paths",
-                                  "Filesystem paths to datatype archives, separated by semicolons.", "text", ""),
-                 analyzer_setting("applySourceLanguageArchives", "Apply processor archives",
-                                  "Include datatype archives associated with the source language.", "checkbox", true)}),
-            analyzer_definition(
-                "ascii-strings", "ASCII Strings", "Finds and defines printable ASCII strings.",
-                "String length, alignment, termination, and overlap policies are configurable.", true,
-                {analyzer_setting("minimumLength", "Minimum string length", "Ignore shorter strings.", "number",
-                                  std::int64_t{5}),
-                 analyzer_setting("alignment", "String alignment", "Required start alignment.", "select", "1",
-                                  {"1", "2", "4"}),
-                 analyzer_setting("requireNullTermination", "Require null termination",
-                                  "Only define strings with a null terminator.", "checkbox", true),
-                 analyzer_setting("searchAccessibleMemory", "Search accessible memory",
-                                  "Include readable, writable, or executable memory regions.", "checkbox", true),
-                 analyzer_setting("allowMiddleReferences", "Allow references into strings",
-                                  "Keep strings even when references target their interior.", "checkbox", true),
-                 analyzer_setting("allowExistingSubstrings", "Allow existing data overlaps",
-                                  "Permit string matches overlapping existing data.", "checkbox", true),
-                 analyzer_setting("endAlignment", "String end alignment", "Required alignment for string terminators.",
-                                  "number", std::int64_t{4}),
-                 analyzer_setting("forceModelReload", "Reload string model",
-                                  "Reload the configured string model before scanning.", "checkbox", false),
-                 analyzer_setting("modelFile", "String model file", "Path to the string recognition model.", "text",
-                                  "StringModel.sng"),
-                 analyzer_setting("createOneTime", "Create one-time strings",
-                                  "Create accepted strings only once per analysis run.", "checkbox", true)}),
-            analyzer_definition(
-                "call-convention-id", "Call Convention ID",
-                "Identifies explicit calling-convention information in decompiler output.",
-                "Only applies conventions emitted by the native decompiler.", false,
-                {analyzer_setting("decompilerTimeoutMs", "Decompiler timeout (ms)",
-                                  "Maximum time allowed for each decompiler request.", "number", std::int64_t{30000})}),
-            analyzer_definition("call-fixup-installer", "Call-Fixup Installer",
-                                "Applies known call-fixup behavior to matching external calls.",
-                                "Uses the built-in call-fixup rules for the loaded processor.", true),
-            analyzer_definition("constant-propagation", "Constant Propagation",
-                                "Tracks stable values through instruction and p-code flow.",
-                                "Provides value facts used by reference and address-table analyzers.", true),
-            analyzer_definition(
-                "condense-filler-bytes", "Condense Filler Bytes",
-                "Identifies repeated filler bytes following analyzed functions.",
-                "Automatically detects the dominant filler byte unless configured otherwise.", true,
-                {analyzer_setting("minimumLength", "Minimum filler length", "Ignore shorter undefined filler runs.",
-                                  "number", std::int64_t{1}),
-                 analyzer_setting("autoDetect", "Detect filler byte automatically",
-                                  "Choose the dominant adjacent byte value.", "checkbox", true),
-                 analyzer_setting("fillerByte", "Filler byte", "Byte value used when auto-detection is off.", "number",
-                                  std::int64_t{0})}),
-            analyzer_definition(
-                "create-address-tables", "Create Address Tables",
-                "Discovers contiguous pointer tables in initialized image memory.",
-                "Tables are opt-in because pointer-like data can produce false positives.", false,
-                {analyzer_setting("minimumEntries", "Minimum table entries",
-                                  "Require this many valid pointers in a table.", "number", std::int64_t{2}),
-                 analyzer_setting("alignment", "Pointer alignment", "Required byte alignment for table starts.",
-                                  "number", std::int64_t{4}),
-                 analyzer_setting("autoLabel", "Label discovered tables",
-                                  "Assign generated labels to recognized tables.", "checkbox", false),
-                 analyzer_setting("relocationGuide", "Use relocations as guidance",
-                                  "Prefer pointer candidates supported by relocations.", "checkbox", true),
-                 analyzer_setting("pointerAlignment", "Pointer alignment",
-                                  "Required alignment for table pointer values.", "number", std::int64_t{1}),
-                 analyzer_setting("minimumPointerAddress", "Minimum pointer address",
-                                  "Ignore pointers below this virtual address.", "number", std::int64_t{0x1024}),
-                 analyzer_setting("maximumDistance", "Maximum table distance",
-                                  "Maximum gap between candidate table entries.", "number", std::int64_t{0xffffff}),
-                 analyzer_setting("allowOffcuts", "Allow pointer offcuts",
-                                  "Accept pointers into the middle of known objects.", "checkbox", false)}),
-            analyzer_definition("data-reference", "Data Reference", "Finds references from code to data objects.",
-                                "Uses decoded operands, p-code, and known address facts.", true),
-            analyzer_definition(
-                "decompiler-parameter-id", "Decompiler Parameter ID",
-                "Recovers parameter and return-value information from decompiler output.",
-                "This additional decompiler pass is opt-in.", false,
-                {analyzer_setting("decompilerTimeoutMs", "Decompiler timeout (ms)",
-                                  "Maximum time allowed for each decompiler request.", "number", std::int64_t{30000})}),
-            analyzer_definition(
-                "decompiler-switch-analysis", "Decompiler Switch Analysis",
-                "Recovers switch tables and case edges from decompiler flow.",
-                "Switch recovery is opt-in and runs after initial disassembly.", false,
-                {analyzer_setting("decompilerTimeoutMs", "Decompiler timeout (ms)",
-                                  "Maximum time allowed for each decompiler request.", "number", std::int64_t{30000})}),
-            analyzer_definition(
-                "demangler-microsoft", "Microsoft Demangler", "Demangles Microsoft C++ symbol names and namespaces.",
-                "Applies recognized names and supported function signatures.", true,
-                {analyzer_setting("applyFunctionSignatures", "Apply function signatures",
-                                  "Apply supported signatures recovered from mangled names.", "checkbox", true),
-                 analyzer_setting("applyNamespaces", "Apply namespaces",
-                                  "Create namespace hierarchy from qualified names.", "checkbox", true)}),
-            analyzer_definition(
-                "disassemble-entry-points", "Disassemble Entry Points",
-                "Disassembles executable entry points and metadata-provided function starts.",
-                "Seeds initial function discovery from PE metadata.", true,
-                {analyzer_setting("respectExecuteFlag", "Restrict to executable regions",
-                                  "Do not disassemble memory without the PE execute permission.", "checkbox", true),
-                 analyzer_setting("maximumInstructions", "Maximum instructions",
-                                  "Upper bound on instructions decoded in this analysis run.", "number",
-                                  std::int64_t{100000})}),
-            analyzer_definition("embedded-media", "Embedded Media",
-                                "Finds validated embedded images, audio, and media payloads.",
-                                "Only recognized and structurally valid media formats are materialized.", true),
-            analyzer_definition("external-entry-references", "External Entry References",
-                                "Resolves calls and references to imported or external entry points.",
-                                "Uses the PE import table and external symbol model.", true),
-            analyzer_definition(
-                "function-id", "Function ID", "Matches function signatures against configured Function ID databases.",
-                "Uses the available database set and conservative match limits.", true,
-                {analyzer_setting("databasePaths", "Function ID database paths",
-                                  "Semicolon-separated paths to signature databases.", "text", ""),
-                 analyzer_setting("minimumInstructions", "Minimum instructions",
-                                  "Skip shorter functions during fingerprinting.", "number", std::int64_t{10}),
-                 analyzer_setting("maximumMatches", "Maximum candidate matches",
-                                  "Limit ambiguous candidates returned per function.", "number", std::int64_t{3})}),
-            analyzer_definition(
-                "function-start-search", "Function Start Search",
-                "Uses processor pattern files to find additional function boundaries.",
-                "Post-analysis searches can be enabled independently.", true,
-                {analyzer_setting("afterCode", "Search after code analysis",
-                                  "Run a follow-up function-start pass after code is defined.", "checkbox", false),
-                 analyzer_setting("afterData", "Search after data analysis",
-                                  "Run a follow-up function-start pass after data is defined.", "checkbox", false),
-                 analyzer_setting("patternRoot", "Processor pattern directory",
-                                  "Optional directory containing function-start pattern files.", "text", "")}),
-            analyzer_definition(
-                "non-returning-functions", "Non-Returning Functions",
-                "Identifies known and call-graph-inferred non-returning functions.",
-                "Known-name and call-site discovery can be enabled independently.", true,
-                {analyzer_setting("knownFunctions", "Mark known functions", "Use the built-in no-return function list.",
-                                  "checkbox", true),
-                 analyzer_setting("discoveredFunctions", "Discover from call sites",
-                                  "Infer no-return behavior from repeated caller evidence.", "checkbox", true),
-                 analyzer_setting("callSiteThreshold", "Minimum caller count",
-                                  "Require this many distinct callers for inferred functions.", "number",
-                                  std::int64_t{3}),
-                 analyzer_setting("noReturnNamesFile", "No-return names file",
-                                  "Optional file containing additional no-return function names.", "text", "")}),
-            analyzer_definition("pdb-universal", "PDB Universal", "Loads symbols and types from a PDB file.",
-                                "Provide a PDB path to enable this optional analyzer.", false,
-                                {analyzer_setting("pdbPath", "PDB path", "Path to the PDB file to load.", "text", "")}),
-            analyzer_definition("pdb-msdia", "PDB MSDIA", "Loads PDB records through Microsoft's DIA provider.",
-                                "Requires a compatible DIA installation and an explicit PDB path.", false,
-                                {analyzer_setting("pdbPath", "PDB path", "Path to the PDB file to load.", "text", "")}),
-            analyzer_definition("reference", "Reference", "Creates control-flow and operand references.",
-                                "Includes direct, indirect, and computed flow targets.", true),
-            analyzer_definition("scalar-operand-references", "Scalar Operand References",
-                                "Creates references for scalar operands that resolve to image addresses.",
-                                "Uses propagated constants to avoid register-relative false positives.", true),
-            analyzer_definition(
-                "shared-return-calls", "Shared Return Calls",
-                "Recognizes shared return sequences and call-return flow overrides.",
-                "The default policy limits conversion to contiguous function bodies.", true,
-                {analyzer_setting("contiguousOnly", "Require contiguous functions",
-                                  "Only apply to functions with contiguous bodies.", "checkbox", true),
-                 analyzer_setting("allowConditionalJumps", "Allow conditional jumps",
-                                  "Consider conditional shared-return jump patterns.", "checkbox", false)}),
-            analyzer_definition(
-                "stack", "Stack", "Recovers stack frames, variables, and stack references.",
-                "Optional stack parameters are disabled unless requested.", true,
-                {analyzer_setting("createParameters", "Create stack parameters",
-                                  "Treat positive stack offsets as function parameters.", "checkbox", false)}),
-            analyzer_definition("subroutine-references", "Subroutine References",
-                                "Follows control-flow calls and creates discovered function bodies.",
-                                "Seeds reachable callees during automatic analysis.", true),
-            analyzer_definition("variadic-function-signature-override", "Variadic Function Signature Override",
-                                "Infers variadic call signatures from format strings.",
-                                "Applies overrides only when a supported format string is validated.", false),
-            analyzer_definition("windows-pe-x86-propagate-external-parameters", "Windows PE x86 External Parameters",
-                                "Propagates parameter information to Windows PE x86 imports.",
-                                "Applies only to supported x86 calling conventions and imports.", true),
-            analyzer_definition("windows-resource-reference", "Windows Resource Reference",
-                                "Connects references to strings and records in the PE resource section.",
-                                "Requires a successfully parsed Windows resource directory.", true),
-            analyzer_definition("x86-constant-reference", "x86 Constant Reference",
-                                "Creates references for constant addresses used by x86 LEA instructions.",
-                                "Runs only for x86 and x86-64 images.", true),
-        };
-    }
-
-    /// Validates the request and maps selected analyzer settings to native options.
-    [[nodiscard]] legacy::AnalysisOptions selected_analysis_options(const JsonValue& params) const {
-        const auto* ids = params.find("analyzerIds");
-        if (ids == nullptr || !ids->is_array() || ids->array().empty())
-            throw RpcError{-32602, "analyzerIds must contain at least one analyzer"};
-        const auto* all_settings = params.find("settings");
-        if (all_settings != nullptr && !all_settings->is_object())
-            throw RpcError{-32602, "settings must be an object keyed by analyzer ID"};
-
-        legacy::AnalysisOptions options;
-        options.aggressive_instruction_finder = false;
-        options.apply_data_archives = false;
-        options.ascii_strings = false;
-        options.call_convention_id = false;
-        options.call_fixup_installer = false;
-        options.condense_filler_bytes = false;
-        options.constant_propagation = false;
-        options.create_address_tables = false;
-        options.data_reference = false;
-        options.decompiler_parameter_id = false;
-        options.decompiler_switch_analysis = false;
-        options.demangler_microsoft = false;
-        options.disassemble_entry_points = false;
-        options.embedded_media = false;
-        options.external_entry_references = false;
-        options.function_id = false;
-        options.function_start_search = false;
-        options.function_start_after_code = false;
-        options.function_start_after_data = false;
-        options.known_non_returning_functions = false;
-        options.discovered_non_returning_functions = false;
-        options.reference = false;
-        options.scalar_operand_references = false;
-        options.shared_return_calls = false;
-        options.stack = false;
-        options.subroutine_references = false;
-        options.variadic_function_signature_override = false;
-        options.windows_pe_x86_propagate_external_parameters = false;
-        options.windows_resource_reference = false;
-        options.x86_constant_reference = false;
-        options.maximum_disassembly_instructions = 200000U;
-        options.maximum_events = 300000U;
-
-        const auto catalog = analysis_catalog().array();
-        std::set<std::string> selected_ids;
-        for (const auto& item : ids->array()) {
-            if (!item.is_string())
-                throw RpcError{-32602, "analyzerIds must contain only strings"};
-            const auto& id = item.string();
-            const auto definition =
-                std::ranges::find(catalog, id, [](const JsonValue& entry) { return entry.at("id").string(); });
-            if (definition == catalog.end())
-                throw RpcError{-32602, "Unsupported analyzer ID: " + id};
-            selected_ids.insert(id);
-        }
-
-        for (const auto& id : selected_ids) {
-            const JsonValue* settings = all_settings == nullptr ? nullptr : all_settings->find(id);
-            if (settings != nullptr && !settings->is_object())
-                throw RpcError{-32602, "Analyzer settings must be an object: " + id};
-            const auto definition =
-                std::ranges::find(catalog, id, [](const JsonValue& entry) { return entry.at("id").string(); });
-            const auto& schema = definition->at("settings").array();
-            if (settings != nullptr) {
-                for (const auto& [key, value] : settings->object()) {
-                    static_cast<void>(value);
-                    if (std::ranges::none_of(schema,
-                                             [&](const JsonValue& entry) { return entry.at("id").string() == key; }))
-                        throw RpcError{-32602, "Unsupported setting '" + key + "' for analyzer '" + id + "'"};
-                }
-            }
-            const auto value = [&](std::string_view key) -> const JsonValue* {
-                return settings == nullptr ? nullptr : settings->find(key);
-            };
-            const auto boolean = [&](std::string_view key, bool fallback) {
-                const auto* setting = value(key);
-                if (setting == nullptr)
-                    return fallback;
-                if (!setting->is_boolean())
-                    throw RpcError{-32602, "Analyzer setting must be boolean: " + std::string(key)};
-                return setting->boolean();
-            };
-            const auto number = [&](std::string_view key, std::uint32_t fallback, std::uint32_t maximum = 0xffffffU) {
-                const auto* setting = value(key);
-                if (setting == nullptr)
-                    return fallback;
-                if (!setting->is_number() || setting->integer() < 0 ||
-                    static_cast<std::uint64_t>(setting->integer()) > maximum)
-                    throw RpcError{-32602,
-                                   "Analyzer setting must be a bounded non-negative integer: " + std::string(key)};
-                return static_cast<std::uint32_t>(setting->integer());
-            };
-            const auto address = [&](std::string_view key, std::uint64_t fallback) {
-                const auto* setting = value(key);
-                if (setting == nullptr)
-                    return fallback;
-                if (!setting->is_number() || setting->integer() < 0)
-                    throw RpcError{-32602,
-                                   "Analyzer address setting must be a non-negative integer: " + std::string(key)};
-                return static_cast<std::uint64_t>(setting->integer());
-            };
-            const auto text = [&](std::string_view key, std::string fallback = {}) {
-                const auto* setting = value(key);
-                if (setting == nullptr)
-                    return fallback;
-                if (!setting->is_string())
-                    throw RpcError{-32602, "Analyzer setting must be text: " + std::string(key)};
-                return setting->string();
-            };
-            if (id == "aggressive-instruction-finder") {
-                options.aggressive_instruction_finder = true;
-                options.aggressive_minimum_functions = std::max(20U, number("minimumFunctions", 20U));
-            } else if (id == "apply-data-archives") {
-                options.apply_data_archives = true;
-                options.apply_source_language_archives = boolean("applySourceLanguageArchives", true);
-                std::stringstream paths{text("archivePaths")};
-                for (std::string path; std::getline(paths, path, ';');)
-                    if (!path.empty())
-                        options.data_archive_paths.emplace_back(path);
-            } else if (id == "ascii-strings") {
-                options.ascii_strings = true;
-                options.ascii_minimum_length = std::max(1U, number("minimumLength", 5U));
-                const auto alignment = text("alignment");
-                if (alignment != "" && alignment != "1" && alignment != "2" && alignment != "4")
-                    throw RpcError{-32602, "Unsupported ASCII string alignment"};
-                options.ascii_alignment = alignment == "2" ? 2U : alignment == "4" ? 4U : 1U;
-                options.ascii_end_alignment = std::max(1U, number("endAlignment", 4U));
-                options.ascii_require_null_termination = boolean("requireNullTermination", true);
-                options.ascii_search_accessible_memory = boolean("searchAccessibleMemory", true);
-                options.ascii_allow_middle_references = boolean("allowMiddleReferences", true);
-                options.ascii_allow_existing_substrings = boolean("allowExistingSubstrings", true);
-                options.ascii_force_model_reload = boolean("forceModelReload", false);
-                options.ascii_model_file = text("modelFile", "StringModel.sng");
-                options.ascii_create_one_time = boolean("createOneTime", true);
-            } else if (id == "call-convention-id") {
-                options.call_convention_id = true;
-                options.decompiler_timeout = std::chrono::milliseconds(number("decompilerTimeoutMs", 30000U));
-            } else if (id == "call-fixup-installer")
-                options.call_fixup_installer = true;
-            else if (id == "constant-propagation")
-                options.constant_propagation = true;
-            else if (id == "condense-filler-bytes") {
-                options.condense_filler_bytes = true;
-                options.filler_minimum_length = std::max(1U, number("minimumLength", 1U));
-                options.filler_auto_detect = boolean("autoDetect", true);
-                options.filler_byte = static_cast<std::uint8_t>(number("fillerByte", 0U, 255U));
-            } else if (id == "create-address-tables") {
-                options.create_address_tables = true;
-                options.address_table_minimum_entries = std::max(2U, number("minimumEntries", 2U));
-                options.address_table_alignment = std::max(1U, number("alignment", 4U));
-                options.address_table_auto_label = boolean("autoLabel", false);
-                options.address_table_relocation_guide = boolean("relocationGuide", true);
-                options.address_table_pointer_alignment = std::max(1U, number("pointerAlignment", 1U));
-                options.address_table_minimum_pointer_address = address("minimumPointerAddress", 0x1024U);
-                options.address_table_maximum_distance = std::max(1U, number("maximumDistance", 0xffffffU));
-                options.address_table_allow_offcuts = boolean("allowOffcuts", false);
-            } else if (id == "data-reference")
-                options.data_reference = true;
-            else if (id == "decompiler-parameter-id") {
-                options.decompiler_parameter_id = true;
-                options.decompiler_timeout = std::chrono::milliseconds(number("decompilerTimeoutMs", 30000U));
-            } else if (id == "decompiler-switch-analysis") {
-                options.decompiler_switch_analysis = true;
-                options.decompiler_timeout = std::chrono::milliseconds(number("decompilerTimeoutMs", 30000U));
-            } else if (id == "demangler-microsoft") {
-                options.demangler_microsoft = true;
-                options.demangler_apply_function_signatures = boolean("applyFunctionSignatures", true);
-                options.demangler_apply_namespaces = boolean("applyNamespaces", true);
-            } else if (id == "disassemble-entry-points") {
-                options.disassemble_entry_points = true;
-                options.respect_execute_flag = boolean("respectExecuteFlag", true);
-                options.maximum_disassembly_instructions = number("maximumInstructions", 100000U, 16000000U);
-            } else if (id == "embedded-media")
-                options.embedded_media = true;
-            else if (id == "external-entry-references")
-                options.external_entry_references = true;
-            else if (id == "function-id") {
-                options.function_id = true;
-                options.function_id_minimum_instructions = number("minimumInstructions", 10U);
-                options.function_id_maximum_matches = number("maximumMatches", 3U);
-                std::stringstream paths{text("databasePaths")};
-                for (std::string path; std::getline(paths, path, ';');)
-                    if (!path.empty())
-                        options.fid_database_paths.emplace_back(path);
-            } else if (id == "function-start-search") {
-                options.function_start_search = true;
-                options.function_start_after_code = boolean("afterCode", false);
-                options.function_start_after_data = boolean("afterData", false);
-                options.pattern_root = text("patternRoot");
-            } else if (id == "non-returning-functions") {
-                options.known_non_returning_functions = boolean("knownFunctions", true);
-                options.discovered_non_returning_functions = boolean("discoveredFunctions", true);
-                options.non_return_threshold = number("callSiteThreshold", 3U);
-                options.no_return_names_file = text("noReturnNamesFile");
-            } else if (id == "pdb-universal") {
-                options.pdb_universal = true;
-                options.pdb_path = text("pdbPath");
-            } else if (id == "pdb-msdia") {
-                options.pdb_msdia = true;
-                options.pdb_path = text("pdbPath");
-            } else if (id == "reference")
-                options.reference = true;
-            else if (id == "scalar-operand-references")
-                options.scalar_operand_references = true;
-            else if (id == "shared-return-calls") {
-                options.shared_return_calls = true;
-                options.shared_return_assume_contiguous_functions_only = boolean("contiguousOnly", true);
-                options.shared_return_allow_conditional_jumps = boolean("allowConditionalJumps", false);
-            } else if (id == "stack") {
-                options.stack = true;
-                options.create_stack_parameters = boolean("createParameters", false);
-            } else if (id == "subroutine-references")
-                options.subroutine_references = true;
-            else if (id == "variadic-function-signature-override")
-                options.variadic_function_signature_override = true;
-            else if (id == "windows-pe-x86-propagate-external-parameters")
-                options.windows_pe_x86_propagate_external_parameters = true;
-            else if (id == "windows-resource-reference")
-                options.windows_resource_reference = true;
-            else if (id == "x86-constant-reference")
-                options.x86_constant_reference = true;
-        }
-        if (selected_ids.contains("pdb-msdia") && selected_ids.contains("pdb-universal")) {
-            const auto configured_pdb_path = [&](std::string_view id) {
-                const auto* analyzer_settings = all_settings == nullptr ? nullptr : all_settings->find(id);
-                const auto* path = analyzer_settings == nullptr ? nullptr : analyzer_settings->find("pdbPath");
-                return path == nullptr ? std::string{} : path->string();
-            };
-            if (configured_pdb_path("pdb-msdia") != configured_pdb_path("pdb-universal"))
-                throw RpcError{-32602, "Both PDB analyzers must use the same PDB path"};
-        }
-        return options;
-    }
-
     /// Executes selected native analyzers and returns their lifecycle events.
     [[nodiscard]] JsonValue analysis_start(const JsonValue& params) {
-        if (!facade_)
-            throw RpcError{-32001, "No project is open"};
-        const auto* ids = params.find("analyzerIds");
-        const auto options = selected_analysis_options(params);
-        run_native_analysis(options);
-        JsonValue::Array events;
-        for (const auto& id : ids->array()) {
-            events.push_back(
-                object({{"analyzerId", id.string()}, {"phase", "started"}, {"message", "Started analyzer"}}));
-            events.push_back(object(
-                {{"analyzerId", id.string()}, {"phase", "progress"}, {"message", "Committed analyzer results"}}));
-            events.push_back(
-                object({{"analyzerId", id.string()}, {"phase", "completed"}, {"message", "Analyzer completed"}}));
-        }
-        return object({
-            {"analysisId", "analysis." + std::to_string(listing_version_)},
-            {"status", "completed"},
-            {"events", std::move(events)},
-        });
+        return AnalysisRpcService::start(
+            params, static_cast<bool>(project_state_.facade), listing_state_.listing_version,
+            [this](legacy::AnalysisOptions options) { run_native_analysis(std::move(options)); });
     }
-
     /// Finds a function by its stable projected ID.
     [[nodiscard]] const core::FunctionSnapshot& find_function(std::string_view id) const {
-        const auto iterator =
-            std::ranges::find(functions_, id, [](const auto& function) { return function.key.entity.value(); });
-        if (iterator == functions_.end())
+        const auto iterator = std::ranges::find(query_state_.functions, id,
+                                                [](const auto& function) { return function.key.entity.value(); });
+        if (iterator == query_state_.functions.end())
             throw RpcError{-32602, "Unknown function: " + std::string(id)};
         return *iterator;
     }
@@ -1883,7 +1396,7 @@ private:
 
     /// Searches function prototypes and signature types on the backend, returning only a bounded ranked page.
     [[nodiscard]] JsonValue function_prototype_search(const JsonValue& params) const {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto* query_value = params.find("query");
         if (query_value == nullptr || !query_value->is_string())
@@ -1950,13 +1463,13 @@ private:
                 *worst = std::move(candidate);
         };
 
-        for (const auto& function : functions_)
+        for (const auto& function : query_state_.functions)
             add_match("function", function.key.entity.value(), function.name, {}, address_string(function.key.entry));
         std::map<std::string, std::string> type_paths;
-        for (const auto& file : facade_->query()->data_type_files())
+        for (const auto& file : project_state_.facade->query()->data_type_files())
             for (const auto& type_id : file.type_ids)
                 type_paths.insert_or_assign(type_id, file.relative_path);
-        for (const auto& type : facade_->query()->data_types()) {
+        for (const auto& type : project_state_.facade->query()->data_types()) {
             if (!type.function_signature)
                 continue;
             const auto path = type_paths.contains(type.id) ? type_paths.at(type.id) : type.path;
@@ -1971,7 +1484,7 @@ private:
 
     /// Validates and durably replaces an ordinary function prototype through the shared core command.
     [[nodiscard]] JsonValue function_prototype_set(const JsonValue& params) {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto function_id = required_string(params, "functionId");
         const auto& function = find_function(function_id);
@@ -1981,7 +1494,7 @@ private:
 
         core::FunctionSignature signature;
         const auto return_type = required_string(*prototype, "returnTypeId");
-        if (!facade_->query()->data_type(return_type))
+        if (!project_state_.facade->query()->data_type(return_type))
             throw RpcError{-32602, "Function prototype references an unknown return type: " + return_type};
         signature.return_type = core::DataTypeId{return_type};
         signature.calling_convention.name = descriptor_string(*prototype, "callingConvention", "unknown");
@@ -2020,7 +1533,7 @@ private:
             if (!parameter_ids.insert(id).second)
                 throw RpcError{-32602, "Function prototype parameter IDs must be unique"};
             const auto type_id = required_string(value, "typeId");
-            if (!facade_->query()->data_type(type_id))
+            if (!project_state_.facade->query()->data_type(type_id))
                 throw RpcError{-32602, "Function prototype references an unknown parameter type: " + type_id};
             core::FunctionParameter parameter{name,  core::DataTypeId{type_id},
                                               {},    static_cast<std::uint32_t>(index),
@@ -2029,8 +1542,8 @@ private:
             signature.parameters.push_back(std::move(parameter));
         }
         auto previous_signature = function.signature;
-        if (!previous_signature && facade_) {
-            const auto decompiled = facade_->decompile(function.key).get();
+        if (!previous_signature && project_state_.facade) {
+            const auto decompiled = project_state_.facade->decompile(function.key).get();
             if (decompiled && !decompiled->c_source.empty())
                 previous_signature = function_signature_for_source(function, decompiled->c_source);
         }
@@ -2065,36 +1578,36 @@ private:
         }
         const core::contracts::CommandRequest request{
             core::CommandId{"rpc-set-function-prototype-" + function_id + "-" + std::to_string(source_version())},
-            core::ProjectId{descriptor_.id},
+            core::ProjectId{project_state_.descriptor.id},
             core::CorrelationId{"rpc-set-function-prototype-correlation-" + function_id},
             std::nullopt,
-            facade_->query()->current_revision(),
+            project_state_.facade->query()->current_revision(),
             core::contracts::ExecutionMode::inline_mode,
             core::contracts::WorkPriority::interactive,
             core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
-        const auto committed = facade_->execute(request);
+        const auto committed = project_state_.facade->execute(request);
         if (!committed)
             throw RpcError{-32602, committed.error().message};
         if (committed->status != core::contracts::CommandStatus::completed)
             throw RpcError{-32001, "Function prototype assignment did not complete"};
         // A complete prototype replaces every parameter name, so discard stale process-local parameter overlays.
         const auto parameter_prefix = function_id + ".parameter.";
-        std::erase_if(variable_renames_,
+        std::erase_if(source_state_.variable_renames,
                       [&](const auto& rename) { return rename.first.starts_with(parameter_prefix); });
-        std::erase_if(parameter_symbol_names_,
+        std::erase_if(source_state_.parameter_symbol_names,
                       [&](const auto& parameter) { return parameter.first.starts_with(parameter_prefix); });
         refresh_model();
-        ++source_revision_;
+        ++source_state_.source_revision;
         const auto revision = committed->committed_revision.value_or(core::Revision{source_version()});
         return type_mutation_result(function_id, revision.value);
     }
 
     /// Resolves an address to a containing native function or JSON null.
     [[nodiscard]] JsonValue function_resolve_address(const JsonValue& params) const {
-        if (required_string(params, "imageId") != image_id_)
+        if (required_string(params, "imageId") != query_state_.image_id)
             throw RpcError{-32602, "Unknown image ID"};
         const auto address = parse_address(required_string(params, "address"));
-        for (const auto& function : functions_)
+        for (const auto& function : query_state_.functions)
             if (function.body.contains(address))
                 return function_summary(function);
         return JsonValue{};
@@ -2122,9 +1635,9 @@ private:
             const core::Instruction* terminal_instruction = nullptr;
             if (!block.instruction_starts.empty()) {
                 const auto address = core::Address{function.key.entry.space, block.instruction_starts.back()};
-                if (const auto found = instruction_index_by_address_.find(address);
-                    found != instruction_index_by_address_.end())
-                    terminal_instruction = &instructions_[found->second];
+                if (const auto found = query_state_.instruction_index_by_address.find(address);
+                    found != query_state_.instruction_index_by_address.end())
+                    terminal_instruction = &query_state_.instructions[found->second];
             }
             for (const auto& successor : block.successors) {
                 std::string kind = "unconditional";
@@ -2161,13 +1674,13 @@ private:
                        {"entryBlockId", entry_id},
                        {"blocks", std::move(blocks)},
                        {"edges", std::move(edges)},
-                       {"version", static_cast<std::int64_t>(listing_version_)}});
+                       {"version", static_cast<std::int64_t>(listing_state_.listing_version)}});
     }
 
     /// Converts a native instruction to an instruction DTO with an owner.
     [[nodiscard]] JsonValue instruction_dto(const core::Instruction& instruction) const {
         const auto* owner = static_cast<const core::FunctionSnapshot*>(nullptr);
-        for (const auto& function : functions_)
+        for (const auto& function : query_state_.functions)
             if (function.body.contains(instruction.key.address)) {
                 owner = &function;
                 break;
@@ -2177,7 +1690,7 @@ private:
 
     /// Returns a bounded instruction address range.
     [[nodiscard]] JsonValue instructions_get(const JsonValue& params) const {
-        if (required_string(params, "imageId") != image_id_)
+        if (required_string(params, "imageId") != query_state_.image_id)
             throw RpcError{-32602, "Unknown image ID"};
         const auto start = parse_address(required_string(params, "startAddress"));
         const auto end = parse_address(required_string(params, "endAddress"));
@@ -2190,7 +1703,7 @@ private:
             limit = std::min<std::size_t>(static_cast<std::size_t>(max->integer()), 512U);
         }
         JsonValue::Array values;
-        for (const auto& instruction : instructions_) {
+        for (const auto& instruction : query_state_.instructions) {
             if (instruction.key.address.space != start.space || instruction.key.address.offset < start.offset ||
                 instruction.key.address.offset > end.offset)
                 continue;
@@ -2198,13 +1711,13 @@ private:
             if (values.size() >= limit)
                 break;
         }
-        return object({{"imageId", image_id_},
+        return object({{"imageId", query_state_.image_id},
                        {"startAddress", values.empty() ? address_string(start) : values.front().at("address").string()},
                        {"endAddress", values.empty() ? address_string(end) : values.back().at("address").string()},
                        {"instructions", std::move(values)},
                        {"hasMoreBefore", false},
                        {"hasMoreAfter", false},
-                       {"version", static_cast<std::int64_t>(listing_version_)}});
+                       {"version", static_cast<std::int64_t>(listing_state_.listing_version)}});
     }
 
     /// Returns generated C for a function and records lookup duration, source revision, and cache outcome.
@@ -2215,7 +1728,7 @@ private:
         try {
             const auto function_id = required_string(params, "functionId");
             span.attribute("recode.function.id", function_id);
-            if (!facade_)
+            if (!project_state_.facade)
                 throw RpcError{-32001, "No project is open"};
             const auto& function = find_function(function_id);
             span.attribute("recode.function.address", static_cast<std::int64_t>(function.key.entry.offset));
@@ -2252,48 +1765,40 @@ private:
         throw RpcError{-32001, "Instruction deletion is not yet supported by the native event model"};
     }
 
-    /// Indexes either a visible function header or a visible native instruction.
-    struct ListingRow final {
-        bool function_header{};
-        std::size_t instruction_index{};
-        std::size_t function_index{};
-        bool data_row{};
-        std::size_t symbol_index{};
-    };
-
     /// Returns the address used to order one canonical listing row.
     [[nodiscard]] core::Address listing_row_address(const ListingRow& row) const {
         if (row.function_header)
-            return functions_[row.function_index].key.entry;
+            return query_state_.functions[row.function_index].key.entry;
         if (row.data_row)
-            return *symbols_[row.symbol_index].address;
-        return instructions_[row.instruction_index].key.address;
+            return *query_state_.symbols[row.symbol_index].address;
+        return query_state_.instructions[row.instruction_index].key.address;
     }
 
     /// Returns the listing position containing an address, preferring a
     /// selectable instruction when the address is an exact function entry.
     [[nodiscard]] std::optional<std::size_t> listing_position(const core::Address& address) const {
-        for (std::size_t position = 0; position < listing_rows_.size(); ++position) {
-            const auto& row = listing_rows_[position];
+        for (std::size_t position = 0; position < query_state_.listing_rows.size(); ++position) {
+            const auto& row = query_state_.listing_rows[position];
             if (row.function_header)
                 continue;
             if (row.data_row) {
-                if (row.symbol_index < symbols_.size() && symbols_[row.symbol_index].address == address)
+                if (row.symbol_index < query_state_.symbols.size() &&
+                    query_state_.symbols[row.symbol_index].address == address)
                     return position;
                 continue;
             }
-            if (row.instruction_index >= instructions_.size())
+            if (row.instruction_index >= query_state_.instructions.size())
                 continue;
-            const auto& instruction = instructions_[row.instruction_index];
+            const auto& instruction = query_state_.instructions[row.instruction_index];
             const auto start = instruction.key.address.offset;
             const auto end = start + std::max<std::uint64_t>(instruction.length, 1U);
             if (instruction.key.address.space == address.space && address.offset >= start && address.offset < end)
                 return position;
         }
-        for (std::size_t position = 0; position < listing_rows_.size(); ++position) {
-            const auto& row = listing_rows_[position];
-            if (row.function_header && row.function_index < functions_.size() &&
-                functions_[row.function_index].key.entry == address)
+        for (std::size_t position = 0; position < query_state_.listing_rows.size(); ++position) {
+            const auto& row = query_state_.listing_rows[position];
+            if (row.function_header && row.function_index < query_state_.functions.size() &&
+                query_state_.functions[row.function_index].key.entry == address)
                 return position;
         }
         return std::nullopt;
@@ -2302,9 +1807,9 @@ private:
     /// Converts one indexed listing row into the complete frontend entry DTO.
     [[nodiscard]] JsonValue listing_row_value(const ListingRow& row, std::size_t position) const {
         if (row.function_header) {
-            if (row.function_index >= functions_.size())
+            if (row.function_index >= query_state_.functions.size())
                 throw RpcError{-32001, "Listing function header is out of range"};
-            const auto& function = functions_[row.function_index];
+            const auto& function = query_state_.functions[row.function_index];
             return object({{"id", "header." + function.key.entity.value()},
                            {"position", static_cast<std::int64_t>(position)},
                            {"address", address_string(function.key.entry)},
@@ -2317,9 +1822,9 @@ private:
                            {"eolComment", "entry point"}});
         }
         if (row.data_row) {
-            if (row.symbol_index >= symbols_.size() || !symbols_[row.symbol_index].address)
+            if (row.symbol_index >= query_state_.symbols.size() || !query_state_.symbols[row.symbol_index].address)
                 throw RpcError{-32001, "Listing data row is out of range"};
-            const auto& symbol = symbols_[row.symbol_index];
+            const auto& symbol = query_state_.symbols[row.symbol_index];
             return object({{"id", "data." + symbol.id.value()},
                            {"position", static_cast<std::int64_t>(position)},
                            {"address", address_string(*symbol.address)},
@@ -2335,11 +1840,11 @@ private:
                            {"children", JsonValue::Array{}},
                            {"expandable", false}});
         }
-        if (row.instruction_index >= instructions_.size())
+        if (row.instruction_index >= query_state_.instructions.size())
             throw RpcError{-32001, "Listing instruction row is out of range"};
-        const auto& instruction = instructions_[row.instruction_index];
+        const auto& instruction = query_state_.instructions[row.instruction_index];
         const auto* owner = static_cast<const core::FunctionSnapshot*>(nullptr);
-        for (const auto& function : functions_)
+        for (const auto& function : query_state_.functions)
             if (function.body.contains(instruction.key.address)) {
                 owner = &function;
                 break;
@@ -2375,12 +1880,12 @@ private:
     /// Returns the logical listing document backed by real instruction rows.
     [[nodiscard]] JsonValue listing_info(const JsonValue& params) const {
         validate_image(params);
-        return object({{"imageId", image_id_},
-                       {"entryCount", static_cast<std::int64_t>(listing_rows_.size())},
+        return object({{"imageId", query_state_.image_id},
+                       {"entryCount", static_cast<std::int64_t>(query_state_.listing_rows.size())},
                        {"firstAddress", first_address()},
                        {"lastAddress", last_address()},
-                       {"version", static_cast<std::int64_t>(listing_version_)},
-                       {"settings", settings_}});
+                       {"version", static_cast<std::int64_t>(listing_state_.listing_version)},
+                       {"settings", listing_state_.settings}});
     }
 
     /// Returns a bounded logical listing range over canonical instructions.
@@ -2391,18 +1896,20 @@ private:
         if (start == nullptr || count == nullptr || !start->is_number() || !count->is_number() ||
             start->integer() < 0 || count->integer() <= 0)
             throw RpcError{-32602, "listing range requires non-negative start and positive count"};
-        const auto begin = std::min<std::size_t>(static_cast<std::size_t>(start->integer()), listing_rows_.size());
-        const auto end = std::min<std::size_t>(
-            begin + std::min<std::size_t>(static_cast<std::size_t>(count->integer()), 512U), listing_rows_.size());
+        const auto begin =
+            std::min<std::size_t>(static_cast<std::size_t>(start->integer()), query_state_.listing_rows.size());
+        const auto end =
+            std::min<std::size_t>(begin + std::min<std::size_t>(static_cast<std::size_t>(count->integer()), 512U),
+                                  query_state_.listing_rows.size());
         JsonValue::Array entries;
         for (std::size_t position = begin; position < end; ++position) {
-            entries.push_back(listing_row_value(listing_rows_[position], position));
+            entries.push_back(listing_row_value(query_state_.listing_rows[position], position));
         }
-        return object({{"imageId", image_id_},
+        return object({{"imageId", query_state_.image_id},
                        {"startPosition", static_cast<std::int64_t>(begin)},
                        {"endPosition", static_cast<std::int64_t>(end)},
                        {"entries", std::move(entries)},
-                       {"version", static_cast<std::int64_t>(listing_version_)}});
+                       {"version", static_cast<std::int64_t>(listing_state_.listing_version)}});
     }
 
     /// Resolves a real instruction address through the sorted listing index.
@@ -2412,16 +1919,17 @@ private:
         const auto position = listing_position(address);
         if (!position)
             throw RpcError{-32602, "Address does not identify a listing entry"};
-        const auto& row = listing_rows_[*position];
-        const auto resolved_address = row.function_header ? functions_[row.function_index].key.entry
-                                      : row.data_row      ? *symbols_[row.symbol_index].address
-                                                          : instructions_[row.instruction_index].key.address;
-        return object({{"imageId", image_id_},
-                       {"position", static_cast<std::int64_t>(*position)},
-                       {"entryId", row.function_header ? "header." + functions_[row.function_index].key.entity.value()
-                                   : row.data_row      ? "data." + symbols_[row.symbol_index].id.value()
-                                                       : "entry." + address_string(resolved_address)},
-                       {"address", address_string(resolved_address)}});
+        const auto& row = query_state_.listing_rows[*position];
+        const auto resolved_address = row.function_header ? query_state_.functions[row.function_index].key.entry
+                                      : row.data_row ? *query_state_.symbols[row.symbol_index].address
+                                                     : query_state_.instructions[row.instruction_index].key.address;
+        return object(
+            {{"imageId", query_state_.image_id},
+             {"position", static_cast<std::int64_t>(*position)},
+             {"entryId", row.function_header ? "header." + query_state_.functions[row.function_index].key.entity.value()
+                         : row.data_row      ? "data." + query_state_.symbols[row.symbol_index].id.value()
+                                             : "entry." + address_string(resolved_address)},
+             {"address", address_string(resolved_address)}});
     }
 
     /// Returns bounded real control-flow edges derived from decoded instruction
@@ -2434,26 +1942,28 @@ private:
             throw RpcError{-32602, "listing edges require startPosition and endPosition"};
         const auto range_start = static_cast<std::size_t>(std::max<std::int64_t>(0, start->integer()));
         const auto range_end = std::min<std::size_t>(
-            listing_rows_.size(), static_cast<std::size_t>(std::max<std::int64_t>(0, end->integer())));
+            query_state_.listing_rows.size(), static_cast<std::size_t>(std::max<std::int64_t>(0, end->integer())));
         JsonValue::Array edges;
         const auto append_edge = [&](std::size_t source_index, const core::Address& target, std::string_view kind,
                                      std::string_view reference_type, std::string_view source_kind,
                                      std::string_view label) {
-            const auto source_position = instruction_positions_[source_index];
+            const auto source_position = query_state_.instruction_positions[source_index];
             const auto target_position = listing_position(target);
             if (!target_position || (source_position < range_start && *target_position < range_start) ||
                 (source_position >= range_end && *target_position >= range_end))
                 return;
-            const auto& source = instructions_[source_index];
+            const auto& source = query_state_.instructions[source_index];
             const auto source_id = "entry." + address_string(source.key.address);
-            const auto target_row = listing_rows_[*target_position];
-            const auto target_address = target_row.function_header ? functions_[target_row.function_index].key.entry
-                                        : target_row.data_row ? *symbols_[target_row.symbol_index].address
-                                                              : instructions_[target_row.instruction_index].key.address;
-            const auto target_id = target_row.function_header
-                                       ? "header." + functions_[target_row.function_index].key.entity.value()
-                                   : target_row.data_row ? "data." + symbols_[target_row.symbol_index].id.value()
-                                                         : "entry." + address_string(target_address);
+            const auto target_row = query_state_.listing_rows[*target_position];
+            const auto target_address =
+                target_row.function_header ? query_state_.functions[target_row.function_index].key.entry
+                : target_row.data_row      ? *query_state_.symbols[target_row.symbol_index].address
+                                           : query_state_.instructions[target_row.instruction_index].key.address;
+            const auto target_id =
+                target_row.function_header
+                    ? "header." + query_state_.functions[target_row.function_index].key.entity.value()
+                : target_row.data_row ? "data." + query_state_.symbols[target_row.symbol_index].id.value()
+                                      : "entry." + address_string(target_address);
             edges.push_back(object({{"id", "edge." + source_id + "." + target_id + "." + std::string(reference_type)},
                                     {"sourceId", source_id},
                                     {"targetId", target_id},
@@ -2467,8 +1977,8 @@ private:
                                     {"sourceMnemonic", source.mnemonic},
                                     {"label", std::string(label)}}));
         };
-        for (std::size_t index = 0; index < instructions_.size(); ++index) {
-            const auto& instruction = instructions_[index];
+        for (std::size_t index = 0; index < query_state_.instructions.size(); ++index) {
+            const auto& instruction = query_state_.instructions[index];
             if (instruction.flow.target) {
                 switch (instruction.flow.kind) {
                     case core::FlowKind::conditional_branch:
@@ -2493,14 +2003,14 @@ private:
         }
         if (edges.size() > 512U)
             edges.resize(512U);
-        return object({{"imageId", image_id_},
+        return object({{"imageId", query_state_.image_id},
                        {"edges", std::move(edges)},
-                       {"version", static_cast<std::int64_t>(listing_version_)}});
+                       {"version", static_cast<std::int64_t>(listing_state_.listing_version)}});
     }
 
     /// Returns persisted process-local bookmarks.
     [[nodiscard]] JsonValue listing_bookmarks() const {
-        return bookmarks_;
+        return listing_state_.bookmarks;
     }
 
     /// Creates a validated process-local bookmark for a real listing row.
@@ -2512,7 +2022,7 @@ private:
         if (!valid_color(color))
             throw RpcError{-32602, "Invalid bookmark color"};
         const auto comment = required_string(params, "comment");
-        const auto id = "bookmark." + std::to_string(++marker_sequence_);
+        const auto id = "bookmark." + std::to_string(++listing_state_.marker_sequence);
         const auto last_modified = current_time_millis();
         auto bookmark = object({{"id", id},
                                 {"entryId", entry},
@@ -2520,14 +2030,14 @@ private:
                                 {"color", color},
                                 {"comment", comment},
                                 {"lastModified", static_cast<std::int64_t>(last_modified)}});
-        bookmarks_.push_back(bookmark);
+        listing_state_.bookmarks.push_back(bookmark);
         return bookmark;
     }
 
     /// Updates one bookmark by stable ID.
     [[nodiscard]] JsonValue bookmark_update(const JsonValue& params) {
         const auto id = required_string(params, "bookmarkId");
-        for (auto& bookmark : bookmarks_) {
+        for (auto& bookmark : listing_state_.bookmarks) {
             if (bookmark.at("id").string() != id)
                 continue;
             const auto color = required_string(params, "color");
@@ -2544,17 +2054,17 @@ private:
     /// Deletes one bookmark by stable ID.
     [[nodiscard]] JsonValue bookmark_delete(const JsonValue& params) {
         const auto id = required_string(params, "bookmarkId");
-        const auto iterator =
-            std::ranges::find(bookmarks_, id, [](const auto& bookmark) { return bookmark.at("id").string(); });
-        if (iterator == bookmarks_.end())
+        const auto iterator = std::ranges::find(listing_state_.bookmarks, id,
+                                                [](const auto& bookmark) { return bookmark.at("id").string(); });
+        if (iterator == listing_state_.bookmarks.end())
             throw RpcError{-32602, "Unknown bookmark"};
-        bookmarks_.erase(iterator);
+        listing_state_.bookmarks.erase(iterator);
         return object({{"bookmarkId", id}});
     }
 
     /// Returns persisted process-local breakpoints.
     [[nodiscard]] JsonValue listing_breakpoints() const {
-        return breakpoints_;
+        return listing_state_.breakpoints;
     }
 
     /// Creates, updates, or removes one validated breakpoint.
@@ -2572,20 +2082,22 @@ private:
         const auto* requested_one_shot = params.find("oneShot");
         if (requested_one_shot != nullptr && !requested_one_shot->is_boolean())
             throw RpcError{-32602, "oneShot must be boolean"};
-        const auto iterator = std::ranges::find_if(
-            breakpoints_, [&](const auto& breakpoint) { return breakpoint.at("entryId").string() == entry; });
+        const auto iterator = std::ranges::find_if(listing_state_.breakpoints, [&](const auto& breakpoint) {
+            return breakpoint.at("entryId").string() == entry;
+        });
         if (!enabled->boolean()) {
-            const auto removed_address = iterator == breakpoints_.end() ? address : iterator->at("address").string();
-            if (iterator != breakpoints_.end())
-                breakpoints_.erase(iterator);
+            const auto removed_address =
+                iterator == listing_state_.breakpoints.end() ? address : iterator->at("address").string();
+            if (iterator != listing_state_.breakpoints.end())
+                listing_state_.breakpoints.erase(iterator);
             synchronize_listing_address(removed_address, false);
             return JsonValue{};
         }
         const auto one_shot = requested_one_shot != nullptr ? requested_one_shot->boolean()
-                              : iterator != breakpoints_.end() && iterator->find("oneShot") != nullptr
+                              : iterator != listing_state_.breakpoints.end() && iterator->find("oneShot") != nullptr
                                   ? iterator->at("oneShot").boolean()
                                   : false;
-        if (iterator != breakpoints_.end()) {
+        if (iterator != listing_state_.breakpoints.end()) {
             const auto old_address = iterator->at("address").string();
             iterator->object()["address"] = address;
             if (requested_name != nullptr)
@@ -2600,14 +2112,14 @@ private:
             return *iterator;
         }
         const auto name = requested_name == nullptr ? "Breakpoint at " + address : requested_name->string();
-        auto breakpoint = object({{"id", "breakpoint." + std::to_string(++marker_sequence_)},
+        auto breakpoint = object({{"id", "breakpoint." + std::to_string(++listing_state_.marker_sequence)},
                                   {"entryId", entry},
                                   {"address", address},
                                   {"name", name},
                                   {"oneShot", one_shot},
                                   {"enabled", true},
                                   {"lastModified", static_cast<std::int64_t>(current_time_millis())}});
-        breakpoints_.push_back(breakpoint);
+        listing_state_.breakpoints.push_back(breakpoint);
         synchronize_listing_address(address, true, std::nullopt, one_shot);
         return breakpoint;
     }
@@ -2616,7 +2128,7 @@ private:
     void synchronize_listing_address(std::string_view static_address, bool enabled,
                                      std::optional<std::string_view> only_session = std::nullopt,
                                      bool one_shot = false) noexcept {
-        if (preferred_image_base_ == 0U || descriptor_.binaryPath.empty())
+        if (query_state_.preferred_image_base == 0U || project_state_.descriptor.binaryPath.empty())
             return;
         JsonValue sessions;
         try {
@@ -2625,8 +2137,8 @@ private:
             return;
         }
         const auto normalized_project =
-            lower(std::filesystem::path(descriptor_.binaryPath).lexically_normal().generic_string());
-        const std::filesystem::path project_path{descriptor_.binaryPath};
+            lower(std::filesystem::path(project_state_.descriptor.binaryPath).lexically_normal().generic_string());
+        const std::filesystem::path project_path{project_state_.descriptor.binaryPath};
         const auto project_filename = lower(project_path.filename().generic_string());
         const auto project_module_name = lower(project_path.stem().generic_string());
         core::Address static_target;
@@ -2687,10 +2199,10 @@ private:
                             }
                         }
                     }
-                    if (matching_module != nullptr && static_target.offset >= preferred_image_base_) {
+                    if (matching_module != nullptr && static_target.offset >= query_state_.preferred_image_base) {
                         const auto module_base = parse_address(matching_module->at("base").string());
                         const auto module_size = static_cast<std::uint64_t>(matching_module->at("size").integer());
-                        const auto rva = static_target.offset - preferred_image_base_;
+                        const auto rva = static_target.offset - query_state_.preferred_image_base;
                         if (rva < module_size && rva <= std::numeric_limits<std::uint64_t>::max() - module_base.offset)
                             runtime_addresses.emplace_back(address_string(module_base.offset + rva));
                     }
@@ -2718,20 +2230,20 @@ private:
 
     /// Replays all persisted listing breakpoints after a matching live session starts.
     void sync_listing_breakpoints_for_session(std::string_view session_id) noexcept {
-        for (const auto& breakpoint : breakpoints_)
+        for (const auto& breakpoint : listing_state_.breakpoints)
             synchronize_listing_address(breakpoint.at("address").string(), true, session_id,
                                         breakpoint.find("oneShot") != nullptr && breakpoint.at("oneShot").boolean());
     }
 
     /// Removes persisted listing-owned engine breakpoints before the analyzed project mapping is cleared.
     void clear_listing_breakpoints_from_debug_sessions() noexcept {
-        for (const auto& breakpoint : breakpoints_)
+        for (const auto& breakpoint : listing_state_.breakpoints)
             synchronize_listing_address(breakpoint.at("address").string(), false);
     }
 
     /// Returns current normalized listing settings.
     [[nodiscard]] JsonValue settings_get() const {
-        return settings_;
+        return listing_state_.settings;
     }
 
     /// Validates and stores normalized listing settings.
@@ -2766,25 +2278,25 @@ private:
             normalized_widths[std::string(key)] = std::clamp(width->integer(), minimum, maximum);
         }
         normalized["columnWidths"] = JsonValue{std::move(normalized_widths)};
-        settings_ = JsonValue{std::move(normalized)};
-        return settings_;
+        listing_state_.settings = JsonValue{std::move(normalized)};
+        return listing_state_.settings;
     }
 
     /// Materializes generated files for current functions and returns metadata.
     [[nodiscard]] JsonValue source_tree() {
-        if (!facade_)
+        if (!project_state_.facade)
             return object({{"rootRelativePath", "recode"},
                            {"rootPath", ""},
                            {"sourceVersion", std::int64_t{0}},
                            {"removedFiles", JsonValue::Array{}},
                            {"files", JsonValue::Array{}}});
-        const auto root = std::filesystem::path(descriptor_.rootPath) / "recode";
+        const auto root = std::filesystem::path(project_state_.descriptor.rootPath) / "recode";
         std::error_code error;
         std::filesystem::create_directories(root, error);
         if (error)
             throw RpcError{-32001, "Unable to create generated source root: " + error.message()};
         JsonValue::Array files;
-        const auto query = facade_->query();
+        const auto query = project_state_.facade->query();
         const auto types = query->data_types();
         const auto type_files = query->data_type_files();
         std::set<std::string> active_type_paths;
@@ -2800,7 +2312,7 @@ private:
             if (bound_types.empty()) {
                 const auto source_path = root / binding.relative_path;
                 if (std::filesystem::exists(source_path)) {
-                    make_generated_writable(source_path, error);
+                    GeneratedSourceRepository::make_generated_writable(source_path, error);
                     if (!error && std::filesystem::remove(source_path, error) && !error)
                         removed_files.emplace_back(binding.relative_path);
                 }
@@ -2810,7 +2322,8 @@ private:
             }
             active_type_paths.insert(binding.relative_path);
             const auto source_path = root / binding.relative_path;
-            write_generated(source_path, generated_type_file(bound_types, binding.relative_path), error);
+            GeneratedSourceRepository::write_generated(source_path,
+                                                       generated_type_file(bound_types, binding.relative_path), error);
             JsonValue::Array type_ids;
             for (const auto& type : bound_types)
                 type_ids.emplace_back(type.id);
@@ -2833,7 +2346,7 @@ private:
                 const auto relative = std::filesystem::relative(entry.path(), root, error).generic_string();
                 if (error || active_type_paths.contains(relative))
                     continue;
-                make_generated_writable(entry.path(), error);
+                GeneratedSourceRepository::make_generated_writable(entry.path(), error);
                 if (!error && std::filesystem::remove(entry.path(), error) && !error)
                     removed_files.emplace_back(relative);
             }
@@ -2852,7 +2365,7 @@ private:
             const auto relative = std::filesystem::relative(entry.path(), root, globals_error).generic_string();
             if (globals_error)
                 break;
-            make_generated_writable(entry.path(), globals_error);
+            GeneratedSourceRepository::make_generated_writable(entry.path(), globals_error);
             if (!globals_error && std::filesystem::remove(entry.path(), globals_error) && !globals_error)
                 removed_files.emplace_back(relative);
         }
@@ -2860,16 +2373,16 @@ private:
             throw RpcError{-32001, "Unable to remove stale generated global source: " + globals_error.message()};
         std::vector<const core::FunctionSnapshot*> pending_functions;
         std::vector<core::FunctionKey> pending_keys;
-        pending_functions.reserve(functions_.size());
-        pending_keys.reserve(functions_.size());
-        for (const auto& function : functions_) {
-            if (source_artifacts_.contains(source_artifact_cache_key(function)))
+        pending_functions.reserve(query_state_.functions.size());
+        pending_keys.reserve(query_state_.functions.size());
+        for (const auto& function : query_state_.functions) {
+            if (source_state_.repository.contains_artifact(source_artifact_cache_key(function)))
                 continue;
             pending_functions.push_back(&function);
             pending_keys.push_back(function.key);
         }
         if (!pending_keys.empty()) {
-            const auto completed = facade_->decompile_batch(
+            const auto completed = project_state_.facade->decompile_batch(
                 pending_keys, [&](std::size_t offset, std::span<const core::Decompilation> results) {
                     if (offset > pending_functions.size() || results.size() > pending_functions.size() - offset)
                         return core::Result<void>{
@@ -2884,14 +2397,14 @@ private:
                 throw RpcError{-32001, "Batch decompilation failed: " + completed.error().message};
         }
         std::vector<std::pair<const core::FunctionSnapshot*, const GeneratedFunctionArtifact*>> artifacts;
-        artifacts.reserve(functions_.size());
-        for (const auto& function : functions_)
+        artifacts.reserve(query_state_.functions.size());
+        for (const auto& function : query_state_.functions)
             artifacts.emplace_back(&function, &generated_function_artifact(function));
         auto global_symbols = collect_generated_global_symbols();
-        generated_global_symbols_ = global_symbols;
-        const auto globals_relative_path = std::filesystem::path{"globals/default.h"};
+        source_state_.repository.set_generated_global_symbols(global_symbols);
+        const auto globals_relative_path = GeneratedSourceRepository::global_header_relative_path();
         const auto globals_source_path = root / globals_relative_path;
-        write_generated(globals_source_path, generated_global_file(global_symbols), error);
+        GeneratedSourceRepository::write_generated(globals_source_path, generated_global_file(global_symbols), error);
         files.push_back(object({{"relativePath", globals_relative_path.generic_string()},
                                 {"absolutePath", globals_source_path.generic_string()},
                                 {"kind", "global-header"},
@@ -2899,9 +2412,11 @@ private:
                                 {"entityName", "default"},
                                 {"language", "cpp"}}));
         std::set<std::string> active_function_paths;
-        for (const auto& function : functions_) {
-            active_function_paths.insert(function_source_relative_path(function, ".cpp").generic_string());
-            active_function_paths.insert(function_source_relative_path(function, ".h").generic_string());
+        for (const auto& function : query_state_.functions) {
+            active_function_paths.insert(
+                GeneratedSourceRepository::function_source_relative_path(function, ".cpp").generic_string());
+            active_function_paths.insert(
+                GeneratedSourceRepository::function_source_relative_path(function, ".h").generic_string());
         }
         const auto functions_root = root / "functions";
         if (std::filesystem::exists(functions_root)) {
@@ -2914,7 +2429,7 @@ private:
                 const auto relative = std::filesystem::relative(entry.path(), root, error).generic_string();
                 if (error || active_function_paths.contains(relative))
                     continue;
-                make_generated_writable(entry.path(), error);
+                GeneratedSourceRepository::make_generated_writable(entry.path(), error);
                 if (!error && std::filesystem::remove(entry.path(), error) && !error)
                     removed_files.emplace_back(relative);
             }
@@ -2922,15 +2437,15 @@ private:
         for (const auto& [function_pointer, artifact_pointer] : artifacts) {
             const auto& function = *function_pointer;
             const auto& artifact = *artifact_pointer;
-            const auto relative_source = function_source_relative_path(function, ".cpp");
-            const auto relative_header = function_source_relative_path(function, ".h");
+            const auto relative_source = GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
+            const auto relative_header = GeneratedSourceRepository::function_source_relative_path(function, ".h");
             const auto directory = root / relative_source.parent_path();
             std::filesystem::create_directories(directory, error);
             const auto source_path = root / relative_source;
             const auto header_path = root / relative_header;
-            write_generated(source_path, artifact.source, error);
-            write_generated(header_path, generated_function_header(function, artifact.source, artifact.signature),
-                            error);
+            GeneratedSourceRepository::write_generated(source_path, artifact.source, error);
+            GeneratedSourceRepository::write_generated(
+                header_path, generated_function_header(function, artifact.source, artifact.signature), error);
             files.push_back(object({{"relativePath", relative_source.generic_string()},
                                     {"absolutePath", source_path.generic_string()},
                                     {"kind", "function-source"},
@@ -2954,7 +2469,7 @@ private:
     /// Resolves function signature and decompiled declaration names to root-relative generated header dependencies.
     [[nodiscard]] std::vector<std::string> function_type_header_includes(const core::FunctionSnapshot& function,
                                                                          std::string_view source) const {
-        if (!facade_)
+        if (!project_state_.facade)
             return {};
 
         std::set<std::string> referenced_types;
@@ -2966,7 +2481,7 @@ private:
         for (const auto& variable : function.variables)
             referenced_types.insert(variable.type.value());
 
-        const auto bindings = facade_->query()->data_type_files();
+        const auto bindings = project_state_.facade->query()->data_type_files();
         std::set<std::string> include_paths;
         const auto source_declaration = source.substr(0, source.find('{'));
         /// Matches a primitive alias as a complete C++ identifier, not as part of a longer name.
@@ -2995,7 +2510,7 @@ private:
             std::optional<core::DataTypeDescriptor> type;
             // Pointer and array wrapper descriptors have no emitted header; resolve them to the declaration they use.
             while (!type_id.empty() && visited.insert(type_id).second) {
-                type = facade_->query()->data_type(type_id);
+                type = project_state_.facade->query()->data_type(type_id);
                 if (!type || (type->kind != core::DataTypeKind::pointer && type->kind != core::DataTypeKind::array))
                     break;
                 type_id = type->element_type;
@@ -3016,7 +2531,7 @@ private:
             if (binding.id != "type-file.primitives")
                 continue;
             const bool used_in_declaration = std::ranges::any_of(binding.type_ids, [&](const auto& type_id) {
-                const auto type = facade_->query()->data_type(type_id);
+                const auto type = project_state_.facade->query()->data_type(type_id);
                 return type && contains_identifier(source_declaration, type->name);
             });
             if (used_in_declaration)
@@ -3037,7 +2552,7 @@ private:
         };
         std::set<std::string> dependencies;
         const std::function<void(std::string_view)> add_dependency = [&](std::string_view id) {
-            const auto type = facade_ ? facade_->query()->data_type(id) : std::nullopt;
+            const auto type = project_state_.facade ? project_state_.facade->query()->data_type(id) : std::nullopt;
             if (!type)
                 return;
             if (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) {
@@ -3059,7 +2574,7 @@ private:
         }
         std::string result =
             "// Generated by ReCode C++23 type projection.\n#pragma once\n\n#include <cstddef>\n#include <cstdint>\n";
-        for (const auto& binding : facade_->query()->data_type_files()) {
+        for (const auto& binding : project_state_.facade->query()->data_type_files()) {
             if (binding.relative_path == relative_path)
                 continue;
             const bool referenced =
@@ -3138,7 +2653,7 @@ private:
                             });
                             std::uint64_t bit_cursor = 0;
                             for (const auto* bit_field : storage_fields) {
-                                const auto referenced = facade_->query()->data_type(bit_field->type_id);
+                                const auto referenced = project_state_.facade->query()->data_type(bit_field->type_id);
                                 const auto field_type =
                                     referenced ? source_type_spelling_for_id(bit_field->type_id) : std::string{"void"};
                                 if (bit_field->bit_offset > bit_cursor)
@@ -3157,7 +2672,7 @@ private:
                             cursor = std::max(cursor, static_cast<std::uint64_t>(storage_offset) + storage_length);
                             continue;
                         }
-                        const auto referenced = facade_->query()->data_type(field->type_id);
+                        const auto referenced = project_state_.facade->query()->data_type(field->type_id);
                         const auto field_declaration = referenced
                                                            ? source_type_declaration_for_id(field->type_id, field->name)
                                                            : "void " + field->name;
@@ -3253,64 +2768,12 @@ private:
         return result;
     }
 
-    /// Writes one generated file atomically enough for extension consumption.
-    static void write_generated(const std::filesystem::path& path, std::string_view text, std::error_code& error) {
-        const auto temporary = path.string() + ".tmp";
-        std::filesystem::create_directories(path.parent_path(), error);
-        if (error)
-            throw RpcError{-32001, "Unable to create generated source directory: " + error.message()};
-        if (std::filesystem::exists(path))
-            make_generated_writable(path, error);
-        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-        if (!output)
-            throw RpcError{-32001, "Unable to write generated source: " + path.string()};
-        output << text;
-        output.close();
-        std::filesystem::rename(temporary, path, error);
-        if (error) {
-            error.clear();
-            std::filesystem::remove(path, error);
-            error.clear();
-            std::filesystem::rename(temporary, path, error);
-        }
-        if (error)
-            throw RpcError{-32001,
-                           "Unable to publish generated source: " + path.string() + " (" + error.message() + ")"};
-        make_generated_readonly(path, error);
-        if (error)
-            throw RpcError{-32001, "Unable to set generated source readonly: " + path.string()};
-    }
-
-    /// Adds the owner write permission before replacing a generated file.
-    static void make_generated_writable(const std::filesystem::path& path, std::error_code& error) {
-        std::filesystem::permissions(path, std::filesystem::perms::owner_write, std::filesystem::perm_options::add,
-                                     error);
-    }
-
-    /// Restores readonly permissions after publishing a generated file.
-    static void make_generated_readonly(const std::filesystem::path& path, std::error_code& error) {
-        const auto writable = std::filesystem::perms::owner_write | std::filesystem::perms::group_write |
-                              std::filesystem::perms::others_write;
-        std::filesystem::permissions(path, writable, std::filesystem::perm_options::remove, error);
-    }
-
-    /// Holds a source-tree snapshot of one global identity, its selected name, type, address, and storage size.
-    /// The value is owned by its function artifact; `(space, address)` is stable across all referencing functions.
-    struct GeneratedGlobalSymbol final {
-        std::string id;
-        std::string name;
-        std::string type_id;
-        std::string space;
-        std::uint64_t address{};
-        std::uint32_t size{};
-    };
-
     /// Renders all discovered globals and imports the generated headers for their canonical types.
     [[nodiscard]] std::string generated_global_file(const std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
         std::string result = "// Generated by ReCode C++23 global projection.\n#pragma once\n";
         std::set<std::string> dependencies;
-        const auto type_files =
-            facade_ ? facade_->query()->data_type_files() : std::vector<core::DataTypeFileBinding>{};
+        const auto type_files = project_state_.facade ? project_state_.facade->query()->data_type_files()
+                                                      : std::vector<core::DataTypeFileBinding>{};
         const auto primitive_file =
             std::ranges::find(type_files, "type-file.primitives", &core::DataTypeFileBinding::id);
         const bool has_primitive_file = primitive_file != type_files.end();
@@ -3321,9 +2784,9 @@ private:
         /// Recursively collects emitted type headers while avoiding cycles in malformed type graphs.
         const std::function<void(std::string_view, std::set<std::string>&)> add_dependency =
             [&](std::string_view type_id, std::set<std::string>& visited) {
-                if (!facade_ || !visited.insert(std::string{type_id}).second)
+                if (!project_state_.facade || !visited.insert(std::string{type_id}).second)
                     return;
-                const auto type = facade_->query()->data_type(type_id);
+                const auto type = project_state_.facade->query()->data_type(type_id);
                 if (!type)
                     return;
                 if (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) {
@@ -3370,7 +2833,8 @@ private:
         });
         for (const auto* symbol : ordered_symbols) {
             result += "// <recode-global id=\"" + symbol->id + "\">\nextern ";
-            const auto type = symbol->type_id.empty() ? std::nullopt : facade_->query()->data_type(symbol->type_id);
+            const auto type =
+                symbol->type_id.empty() ? std::nullopt : project_state_.facade->query()->data_type(symbol->type_id);
             if (type && type->kind == core::DataTypeKind::array) {
                 result += source_type_spelling_for_id(type->element_type) + " " + symbol->name + "[" +
                           std::to_string(type->element_count) + "]";
@@ -3447,14 +2911,14 @@ private:
             auto type_id = symbol.type_id.empty() ? primitive_global_type_id(symbol.size) : symbol.type_id;
             if (type_id.empty())
                 type_id = "type.uint1";
-            auto type = facade_ ? facade_->query()->data_type(type_id) : std::nullopt;
+            auto type = project_state_.facade ? project_state_.facade->query()->data_type(type_id) : std::nullopt;
             if (!type)
                 continue;
             const auto outer_type_kind = type->kind;
             std::set<std::string> visited;
             while ((type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) &&
                    visited.insert(type->id).second) {
-                type = facade_->query()->data_type(type->element_type);
+                type = project_state_.facade->query()->data_type(type->element_type);
                 if (!type)
                     break;
             }
@@ -3484,50 +2948,22 @@ private:
         return entries;
     }
 
-    /// Matches the canonical global header by its root-relative or absolute generated path.
-    [[nodiscard]] bool is_global_header_path(std::string_view path) const {
-        std::string normalized{path};
-        std::ranges::replace(normalized, '\\', '/');
-        const auto relative = std::string_view{"globals/default.h"};
-        if (normalized == relative || normalized == "recode/globals/default.h")
-            return true;
-        auto absolute = (std::filesystem::path(descriptor_.rootPath) / "recode" / relative).generic_string();
-        std::ranges::replace(absolute, '\\', '/');
-        return normalized == absolute;
-    }
-
-    /// Stores the generated C text and the exact ranges used by both navigation
-    /// directions. The JSON arrays are cached because source/tree, source/map,
-    /// and source/resolveSymbol must observe one immutable publication.
-    struct GeneratedFunctionArtifact final {
-        std::string source;
-        std::string high_pcode;
-        std::optional<core::FunctionSignature> signature;
-        JsonValue::Array high_pcode_operations;
-        JsonValue::Array high_pcode_values;
-        JsonValue::Array high_pcode_instructions;
-        JsonValue::Array high_pcode_source_nodes;
-        std::vector<GeneratedGlobalSymbol> globals;
-        JsonValue::Array entries;
-        JsonValue::Array instruction_mappings;
-        JsonValue::Array instruction_coverage_mappings;
-    };
-
     /// Collects stable global declarations and applies process-local type overlays and width defaults.
     [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol> collect_generated_global_symbols() const {
         std::map<std::string, GeneratedGlobalSymbol> symbols;
-        for (const auto& function : functions_) {
+        for (const auto& function : query_state_.functions) {
             const auto& artifact = generated_function_artifact(function);
             for (const auto& source_symbol : artifact.globals) {
                 auto symbol = source_symbol;
-                if (const auto type = global_type_overrides_.find(symbol.id); type != global_type_overrides_.end())
+                if (const auto type = source_state_.global_type_overrides.find(symbol.id);
+                    type != source_state_.global_type_overrides.end())
                     symbol.type_id = type->second;
                 else if (symbol.type_id.empty())
                     symbol.type_id = primitive_global_type_id(symbol.size);
                 const auto [existing, inserted] = symbols.try_emplace(symbol.id, std::move(symbol));
                 if (!inserted) {
-                    if (const auto type = global_type_overrides_.find(source_symbol.id);
-                        type != global_type_overrides_.end())
+                    if (const auto type = source_state_.global_type_overrides.find(source_symbol.id);
+                        type != source_state_.global_type_overrides.end())
                         existing->second.type_id = type->second;
                     else if (!source_symbol.type_id.empty())
                         existing->second.type_id = source_symbol.type_id;
@@ -3627,7 +3063,8 @@ private:
 
     /// Returns the canonical-revision cache key; process-local overlays explicitly invalidate their affected artifacts.
     [[nodiscard]] std::string source_artifact_cache_key(const core::FunctionSnapshot& function) const {
-        const auto revision = facade_ ? facade_->query()->current_revision().value : std::uint64_t{};
+        const auto revision =
+            project_state_.facade ? project_state_.facade->query()->current_revision().value : std::uint64_t{};
         return function.key.entity.value() + ":" + std::to_string(revision);
     }
 
@@ -3644,17 +3081,17 @@ private:
         if (cache_hit != nullptr)
             *cache_hit = false;
         const auto cache_key = source_artifact_cache_key(function);
-        if (const auto cached = source_artifacts_.find(cache_key); cached != source_artifacts_.end()) {
+        if (const auto* cached = source_state_.repository.find_artifact(cache_key); cached != nullptr) {
             if (cache_hit != nullptr)
                 *cache_hit = true;
-            return cached->second;
+            return *cached;
         }
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         const core::Decompilation* result = supplied_decompilation;
         std::optional<core::Decompilation> owned_decompilation;
         if (!result) {
-            auto task = facade_->decompile(function.key);
+            auto task = project_state_.facade->decompile(function.key);
             if (!task.valid())
                 throw RpcError{-32001, "Decompiler task could not be queued for " + function.key.entity.value()};
             auto decompiled = task.get();
@@ -3668,7 +3105,7 @@ private:
         artifact.source = result->c_source;
         artifact.signature = function_signature_for_source(function, result->c_source);
         artifact.high_pcode = result->high_pcode;
-        const auto data_objects = facade_->query()->data_objects();
+        const auto data_objects = project_state_.facade->query()->data_objects();
         std::map<std::uint32_t, std::string> value_labels;
         std::map<std::uint32_t, std::vector<std::string>> value_uses;
         for (const auto& varnode : result->varnode_provenance)
@@ -3692,11 +3129,12 @@ private:
                                  (varnode.space == "stack" || varnode.space == "unique" ? ".local." : ".parameter.") +
                                  std::to_string(varnode.create_index);
                 if (global) {
-                    if (const auto rename = global_renames_.find(*symbol_id); rename != global_renames_.end())
+                    if (const auto rename = source_state_.global_renames.find(*symbol_id);
+                        rename != source_state_.global_renames.end())
                         symbol_name = rename->second.second;
                 } else {
                     // One source rename applies to every SSA varnode sharing the HighVariable's old identifier.
-                    for (const auto& [renamed_id, rename] : variable_renames_)
+                    for (const auto& [renamed_id, rename] : source_state_.variable_renames)
                         if (renamed_id.starts_with(function.key.entity.value() + ".") &&
                             rename.first == varnode.high_variable_name) {
                             symbol_name = rename.second;
@@ -3711,7 +3149,8 @@ private:
                         data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
                     if (data_object != data_objects.end())
                         type_id = data_object->type.value();
-                    if (const auto type = global_type_overrides_.find(*symbol_id); type != global_type_overrides_.end())
+                    if (const auto type = source_state_.global_type_overrides.find(*symbol_id);
+                        type != source_state_.global_type_overrides.end())
                         type_id = type->second;
                     if (type_id.empty())
                         type_id = primitive_global_type_id(varnode.size);
@@ -3804,14 +3243,15 @@ private:
         }
         if (artifact.source.empty())
             throw RpcError{-32001, "Decompiler returned empty C source for " + function.key.entity.value()};
-        for (const auto& [variable_id, rename] : variable_renames_)
+        for (const auto& [variable_id, rename] : source_state_.variable_renames)
             if (variable_id.starts_with(function.key.entity.value() + "."))
                 artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
-        for (const auto& [global_id, rename] : global_renames_) {
+        for (const auto& [global_id, rename] : source_state_.global_renames) {
             static_cast<void>(global_id);
             artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
         }
-        if (const auto rename = function_renames_.find(function.key.entity.value()); rename != function_renames_.end())
+        if (const auto rename = source_state_.function_renames.find(function.key.entity.value());
+            rename != source_state_.function_renames.end())
             artifact.source =
                 replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
 
@@ -3826,8 +3266,9 @@ private:
                 varnode->high_variable_name.empty())
                 continue;
             const auto id = global_symbol_id(varnode->space, varnode->offset);
-            const auto rename = global_renames_.find(id);
-            const auto name = rename == global_renames_.end() ? varnode->high_variable_name : rename->second.second;
+            const auto rename = source_state_.global_renames.find(id);
+            const auto name =
+                rename == source_state_.global_renames.end() ? varnode->high_variable_name : rename->second.second;
             std::string type_id;
             const core::Address address{core::AddressSpaceId{varnode->space}, varnode->offset};
             // Only an object's first byte has its declared object type; interior addresses need width fallback.
@@ -3846,11 +3287,12 @@ private:
         // The own declaration header carries the function's type dependencies.
         // Add only directly called function headers to avoid duplicate type includes.
         const auto callees = called_functions(function);
-        const auto own_header = function_source_relative_path(function, ".h").generic_string();
+        const auto own_header =
+            GeneratedSourceRepository::function_source_relative_path(function, ".h").generic_string();
         std::string includes = "#include \"" + own_header + "\"\n";
         std::set<std::string> included_headers{own_header};
         for (const auto* callee : callees) {
-            const auto callee_header = function_source_relative_path(*callee, ".h");
+            const auto callee_header = GeneratedSourceRepository::function_source_relative_path(*callee, ".h");
             const auto include_path = callee_header.generic_string();
             if (included_headers.insert(include_path).second)
                 includes += "#include \"" + include_path + "\"\n";
@@ -3898,15 +3340,15 @@ private:
             if (node.content.empty())
                 continue;
             auto effective_content = node.content;
-            for (const auto& [variable_id, rename] : variable_renames_)
+            for (const auto& [variable_id, rename] : source_state_.variable_renames)
                 if (variable_id.starts_with(function.key.entity.value() + "."))
                     effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
-            for (const auto& [global_id, rename] : global_renames_) {
+            for (const auto& [global_id, rename] : source_state_.global_renames) {
                 static_cast<void>(global_id);
                 effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
             }
-            if (const auto rename = function_renames_.find(function.key.entity.value());
-                rename != function_renames_.end())
+            if (const auto rename = source_state_.function_renames.find(function.key.entity.value());
+                rename != source_state_.function_renames.end())
                 effective_content =
                     replace_identifier(std::move(effective_content), rename->second.first, rename->second.second);
 
@@ -3993,25 +3435,27 @@ private:
             // while x86 emits the comparison immediately before it. Carry that
             // neighboring CMP/TEST address into the same source range so a C
             // condition selects the instruction users actually expect.
-            const auto current_instruction =
-                instruction_index_by_address_.find(core::Address{function.key.entry.space, provenance.address});
-            const auto is_branch = current_instruction != instruction_index_by_address_.end() &&
-                                   (instructions_[current_instruction->second].mnemonic.starts_with("J") ||
-                                    instructions_[current_instruction->second].mnemonic.starts_with("B"));
+            const auto current_instruction = query_state_.instruction_index_by_address.find(
+                core::Address{function.key.entry.space, provenance.address});
+            const auto is_branch = current_instruction != query_state_.instruction_index_by_address.end() &&
+                                   (query_state_.instructions[current_instruction->second].mnemonic.starts_with("J") ||
+                                    query_state_.instructions[current_instruction->second].mnemonic.starts_with("B"));
             if (is_branch) {
-                const auto function_index = function_index_by_entry_.find(function.key.entry);
+                const auto function_index = query_state_.function_index_by_entry.find(function.key.entry);
                 std::optional<std::size_t> previous;
-                if (function_index != function_index_by_entry_.end())
-                    for (const auto instruction_index : function_instruction_indices_[function_index->second]) {
-                        const auto& candidate = instructions_[instruction_index];
+                if (function_index != query_state_.function_index_by_entry.end())
+                    for (const auto instruction_index :
+                         query_state_.function_instruction_indices[function_index->second]) {
+                        const auto& candidate = query_state_.instructions[instruction_index];
                         if (candidate.key.address.offset < provenance.address &&
                             (candidate.mnemonic == "CMP" || candidate.mnemonic == "TEST" ||
                              candidate.mnemonic == "TST") &&
-                            (!previous || candidate.key.address.offset > instructions_[*previous].key.address.offset))
+                            (!previous ||
+                             candidate.key.address.offset > query_state_.instructions[*previous].key.address.offset))
                             previous = instruction_index;
                     }
                 if (previous) {
-                    const auto previous_address = address_string(instructions_[*previous].key.address);
+                    const auto previous_address = address_string(query_state_.instructions[*previous].key.address);
                     if (!std::ranges::any_of(addresses,
                                              [&](const auto& value) { return value.string() == previous_address; }))
                         addresses.emplace_back(previous_address);
@@ -4078,7 +3522,8 @@ private:
             if (range == node_ranges.end())
                 continue;
             const auto callee = std::ranges::find_if(callees, [&](const auto* candidate) {
-                return node.content == function_source_name(*candidate) || node.content == candidate->name;
+                return node.content == GeneratedSourceRepository::function_source_name(*candidate) ||
+                       node.content == candidate->name;
             });
             if (callee == callees.end())
                 continue;
@@ -4106,7 +3551,8 @@ private:
         };
         if (body_start != std::string::npos) {
             for (const auto* callee : callees) {
-                const std::array<std::string, 2> candidate_names{function_source_name(*callee), callee->name};
+                const std::array<std::string, 2> candidate_names{
+                    GeneratedSourceRepository::function_source_name(*callee), callee->name};
                 for (const auto& candidate_name : candidate_names) {
                     if (candidate_name.empty())
                         continue;
@@ -4131,8 +3577,8 @@ private:
 
         // Maps decompiler field tokens in function bodies to their stable type-field IDs so
         // native context actions can rename or retype `object->field` occurrences directly.
-        const auto type_descriptors =
-            facade_ ? facade_->query()->data_types() : std::vector<core::DataTypeDescriptor>{};
+        const auto type_descriptors = project_state_.facade ? project_state_.facade->query()->data_types()
+                                                            : std::vector<core::DataTypeDescriptor>{};
         const auto find_field_in_type = [&](std::string root_type_id, std::string_view field_name,
                                             std::optional<std::int64_t> field_offset)
             -> std::optional<std::tuple<std::string, std::string, std::string, std::string>> {
@@ -4246,7 +3692,8 @@ private:
                 const auto parameter_name = (*iterator)[1].str();
                 const auto effective_name = [&] {
                     const auto id = function.key.entity.value() + ".parameter." + std::to_string(ordinal);
-                    if (const auto rename = variable_renames_.find(id); rename != variable_renames_.end())
+                    if (const auto rename = source_state_.variable_renames.find(id);
+                        rename != source_state_.variable_renames.end())
                         return rename->second.second;
                     return parameter_name;
                 }();
@@ -4254,7 +3701,7 @@ private:
                 if (name_offset == std::string::npos || name_offset >= parameter_close)
                     continue;
                 const auto id = function.key.entity.value() + ".parameter." + std::to_string(ordinal);
-                parameter_symbol_names_[id] = effective_name;
+                source_state_.parameter_symbol_names[id] = effective_name;
                 artifact.entries.push_back(object({
                     {"range", range_for(name_offset, name_offset + effective_name.size())},
                     {"entityType", "parameter"},
@@ -4318,10 +3765,10 @@ private:
             if (!global && artifact.signature) {
                 for (std::size_t index = 0; index < artifact.signature->parameters.size(); ++index) {
                     const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
-                    const auto rename = variable_renames_.find(parameter_id);
+                    const auto rename = source_state_.variable_renames.find(parameter_id);
                     const auto& parameter_name = artifact.signature->parameters[index].name;
                     const auto effective_name =
-                        rename == variable_renames_.end() ? parameter_name : rename->second.second;
+                        rename == source_state_.variable_renames.end() ? parameter_name : rename->second.second;
                     if (varnode->high_variable_name == parameter_name ||
                         varnode->high_variable_name == effective_name) {
                         parameter_ordinal = index;
@@ -4333,17 +3780,19 @@ private:
             const auto symbol_id = global ? global_symbol_id(varnode->space, varnode->offset)
                                           : function.key.entity.value() + (parameter ? ".parameter." : ".local.") +
                                                 std::to_string(parameter ? *parameter_ordinal : varnode->create_index);
-            const auto global_rename = global ? global_renames_.find(symbol_id) : global_renames_.end();
-            const auto variable_rename = global ? variable_renames_.end() : variable_renames_.find(symbol_id);
+            const auto global_rename =
+                global ? source_state_.global_renames.find(symbol_id) : source_state_.global_renames.end();
+            const auto variable_rename =
+                global ? source_state_.variable_renames.end() : source_state_.variable_renames.find(symbol_id);
             const auto symbol_name =
-                global ? (global_rename == global_renames_.end() ? varnode->high_variable_name
-                                                                 : global_rename->second.second)
-                       : (variable_rename == variable_renames_.end() ? varnode->high_variable_name
-                                                                     : variable_rename->second.second);
+                global ? (global_rename == source_state_.global_renames.end() ? varnode->high_variable_name
+                                                                              : global_rename->second.second)
+                       : (variable_rename == source_state_.variable_renames.end() ? varnode->high_variable_name
+                                                                                  : variable_rename->second.second);
             if (global)
-                global_symbol_names_.try_emplace(symbol_id, varnode->high_variable_name);
+                source_state_.global_symbol_names.try_emplace(symbol_id, varnode->high_variable_name);
             else
-                parameter_symbol_names_[symbol_id] = symbol_name;
+                source_state_.parameter_symbol_names[symbol_id] = symbol_name;
             const auto range = node_ranges.find(node.id);
             if (range == node_ranges.end())
                 continue;
@@ -4356,8 +3805,7 @@ private:
                 {"name", symbol_name},
             }));
         }
-        source_artifacts_.emplace(cache_key, std::move(artifact));
-        return source_artifacts_.at(cache_key);
+        return source_state_.repository.get_or_create_artifact(cache_key, [&] { return std::move(artifact); });
     }
 
     /// Returns the requested Full SSA or backend-simplified graph with bounded mode and result telemetry.
@@ -4460,8 +3908,9 @@ private:
             const auto segment = source.substr(segment_start, segment_end - segment_start);
             const auto& parameter = signature->parameters[index];
             const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
-            const auto rename = variable_renames_.find(parameter_id);
-            const auto& effective_name = rename == variable_renames_.end() ? parameter.name : rename->second.second;
+            const auto rename = source_state_.variable_renames.find(parameter_id);
+            const auto& effective_name =
+                rename == source_state_.variable_renames.end() ? parameter.name : rename->second.second;
             if (const auto name_position = find_identifier(segment, effective_name)) {
                 const auto [start_line, start_character] = source_position(source, segment_start + *name_position);
                 const auto [end_line, end_character] =
@@ -4556,22 +4005,22 @@ private:
             throw RpcError{-32602, "includeHighPcodeSourceNodes must be boolean"};
         JsonValue::Array entries;
         JsonValue::Array mappings;
-        if (is_global_header_path(path)) {
-            if (generated_global_symbols_.empty())
-                generated_global_symbols_ = collect_generated_global_symbols();
-            entries = generated_global_source_entries(generated_global_symbols_);
+        if (GeneratedSourceRepository::is_global_header_path(path, project_state_.descriptor.rootPath)) {
+            if (source_state_.repository.generated_global_symbols().empty())
+                source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols());
+            entries = generated_global_source_entries(source_state_.repository.generated_global_symbols());
             return object({{"documentPath", path},
                            {"sourceVersion", static_cast<std::int64_t>(source_version())},
                            {"entries", std::move(entries)},
                            {"instructionMappings", std::move(mappings)}});
         }
-        if (facade_) {
-            for (const auto& file : facade_->query()->data_type_files()) {
+        if (project_state_.facade) {
+            for (const auto& file : project_state_.facade->query()->data_type_files()) {
                 if (path.find(file.relative_path) == std::string::npos)
                     continue;
                 std::vector<core::DataTypeDescriptor> bound_types;
                 for (const auto& type_id : file.type_ids)
-                    if (const auto type = facade_->query()->data_type(type_id))
+                    if (const auto type = project_state_.facade->query()->data_type(type_id))
                         bound_types.push_back(*type);
                 const auto source = generated_type_file(bound_types, file.relative_path);
                 std::vector<std::string> lines;
@@ -4602,13 +4051,13 @@ private:
                 const auto append_type_reference = [&](std::string_view referenced_type_id, std::size_t line_index,
                                                        std::size_t search_start, std::size_t search_end,
                                                        std::string_view child_id) -> std::optional<std::size_t> {
-                    auto referenced_type = facade_->query()->data_type(referenced_type_id);
+                    auto referenced_type = project_state_.facade->query()->data_type(referenced_type_id);
                     std::set<std::string> visited_type_ids;
                     while (referenced_type &&
                            (referenced_type->kind == core::DataTypeKind::pointer ||
                             referenced_type->kind == core::DataTypeKind::array) &&
                            visited_type_ids.insert(referenced_type->id).second)
-                        referenced_type = facade_->query()->data_type(referenced_type->element_type);
+                        referenced_type = project_state_.facade->query()->data_type(referenced_type->element_type);
                     if (!referenced_type || line_index >= lines.size())
                         return std::nullopt;
                     const auto type_position = find_identifier(lines[line_index], referenced_type->name, search_start);
@@ -4629,7 +4078,7 @@ private:
                     return type_end;
                 };
                 for (const auto& type_id : file.type_ids) {
-                    const auto type = facade_->query()->data_type(type_id);
+                    const auto type = project_state_.facade->query()->data_type(type_id);
                     if (!type || type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array)
                         continue;
                     const auto marker = "// <recode-type id=\"" + type->id + "\">";
@@ -4750,9 +4199,9 @@ private:
                                {"instructionMappings", std::move(mappings)}});
             }
         }
-        for (const auto& function : functions_) {
+        for (const auto& function : query_state_.functions) {
             const auto extension = std::filesystem::path(path).extension().string();
-            if (!is_function_document_path(path, function, extension))
+            if (!GeneratedSourceRepository::is_function_document_path(path, function, extension))
                 continue;
             return generated_function_source_map(function, path,
                                                  include_high_pcode_source_nodes != nullptr &&
@@ -4766,18 +4215,19 @@ private:
 
     /// Resolves one static instruction address through semantic mappings, then debugger-only coverage as a fallback.
     [[nodiscard]] JsonValue source_resolve_address(const JsonValue& params) const {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "Open the matching ReCode project before resolving an instruction to source"};
         const auto address = parse_address(required_string(params, "address"));
-        const auto instruction = instruction_index_by_address_.find(address);
-        if (instruction == instruction_index_by_address_.end())
+        const auto instruction = query_state_.instruction_index_by_address.find(address);
+        if (instruction == query_state_.instruction_index_by_address.end())
             return JsonValue{};
         const auto serialized_address = address_string(address);
-        for (std::size_t function_index = 0; function_index < function_instruction_indices_.size(); ++function_index) {
-            const auto& instruction_indices = function_instruction_indices_[function_index];
+        for (std::size_t function_index = 0; function_index < query_state_.function_instruction_indices.size();
+             ++function_index) {
+            const auto& instruction_indices = query_state_.function_instruction_indices[function_index];
             if (std::ranges::find(instruction_indices, instruction->second) == instruction_indices.end())
                 continue;
-            const auto& function = functions_[function_index];
+            const auto& function = query_state_.functions[function_index];
             const auto& artifact = generated_function_artifact(function);
             const JsonValue* best_range = nullptr;
             std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
@@ -4804,8 +4254,8 @@ private:
             }
             if (best_range == nullptr)
                 return JsonValue{};
-            const auto path = (std::filesystem::path(descriptor_.rootPath) / "recode" /
-                               function_source_relative_path(function, ".cpp"))
+            const auto path = (std::filesystem::path(project_state_.descriptor.rootPath) / "recode" /
+                               GeneratedSourceRepository::function_source_relative_path(function, ".cpp"))
                                   .lexically_normal()
                                   .generic_string();
             const auto& range = *best_range;
@@ -4832,7 +4282,7 @@ private:
         std::string normalized_path = path;
         std::ranges::replace(normalized_path, '\\', '/');
         bool known_document = false;
-        if (is_global_header_path(normalized_path)) {
+        if (GeneratedSourceRepository::is_global_header_path(normalized_path, project_state_.descriptor.rootPath)) {
             known_document = true;
             // Reuse the editor source-map ranges so cursor resolution and F2/context selection stay aligned.
             const auto mappings = source_map(object({{"documentPath", path}}));
@@ -4850,12 +4300,13 @@ private:
                 return JsonValue{std::move(result)};
             }
         }
-        if (facade_) {
-            for (const auto& file : facade_->query()->data_type_files()) {
+        if (project_state_.facade) {
+            for (const auto& file : project_state_.facade->query()->data_type_files()) {
                 std::string normalized_relative_path = file.relative_path;
                 std::ranges::replace(normalized_relative_path, '\\', '/');
                 const auto absolute_file_path =
-                    (std::filesystem::path(descriptor_.rootPath) / "recode" / file.relative_path).generic_string();
+                    (std::filesystem::path(project_state_.descriptor.rootPath) / "recode" / file.relative_path)
+                        .generic_string();
                 if (normalized_path != normalized_relative_path && normalized_path != absolute_file_path)
                     continue;
                 known_document = true;
@@ -4863,7 +4314,7 @@ private:
                     [&] {
                         std::vector<core::DataTypeDescriptor> bound_types;
                         for (const auto& type_id : file.type_ids) {
-                            if (const auto type = facade_->query()->data_type(type_id))
+                            if (const auto type = project_state_.facade->query()->data_type(type_id))
                                 bound_types.push_back(*type);
                         }
                         return bound_types;
@@ -4880,7 +4331,7 @@ private:
                     line_start = line_end + 1;
                 }
                 for (const auto& type_id : file.type_ids) {
-                    const auto type = facade_->query()->data_type(type_id);
+                    const auto type = project_state_.facade->query()->data_type(type_id);
                     if (!type)
                         continue;
                     const auto marker = "// <recode-type id=\"" + type->id + "\">";
@@ -4956,7 +4407,7 @@ private:
                     for (const auto& field : type->fields) {
                         for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
                              ++candidate_line) {
-                            const auto referenced = facade_->query()->data_type(field.type_id);
+                            const auto referenced = project_state_.facade->query()->data_type(field.type_id);
                             const auto field_type_name =
                                 referenced ? source_type_spelling_for_id(field.type_id) : field.type_id;
                             const auto type_position = find_identifier(lines[candidate_line], field_type_name);
@@ -5095,8 +4546,9 @@ private:
                 }
             }
         }
-        for (const auto& function : functions_) {
-            if (!is_function_document_path(path, function, ".cpp") && !is_function_document_path(path, function, ".h"))
+        for (const auto& function : query_state_.functions) {
+            if (!GeneratedSourceRepository::is_function_document_path(path, function, ".cpp") &&
+                !GeneratedSourceRepository::is_function_document_path(path, function, ".h"))
                 continue;
             known_document = true;
             const auto mapped = source_map(object({{"documentPath", path}}));
@@ -5147,7 +4599,7 @@ private:
     function_signature_for_source(const core::FunctionSnapshot& function, std::string_view source) const {
         if (function.signature)
             return function.signature;
-        if (!facade_ || source.empty())
+        if (!project_state_.facade || source.empty())
             return std::nullopt;
 
         const auto open = source.find('(');
@@ -5177,7 +4629,7 @@ private:
             return normalized;
         };
         std::map<std::string, core::DataTypeId> type_ids_by_spelling;
-        for (const auto& candidate : facade_->query()->data_types())
+        for (const auto& candidate : project_state_.facade->query()->data_types())
             type_ids_by_spelling.try_emplace(normalize(source_type_spelling_for_id(candidate.id)),
                                              core::DataTypeId{candidate.id});
         const auto resolve_type = [&](std::string_view spelling) -> std::optional<core::DataTypeId> {
@@ -5291,7 +4743,7 @@ private:
                                                 const std::optional<core::FunctionSignature>& signature,
                                                 std::size_t search_start = 0U,
                                                 bool include_parameter_names = false) const {
-        if (!facade_ || !signature)
+        if (!project_state_.facade || !signature)
             return;
         const auto function_id = function.key.entity.value();
         const auto name_offset = source.find(function.name, search_start);
@@ -5320,10 +4772,10 @@ private:
             if (type_id == "type.void")
                 return "void";
             std::set<std::string> visited;
-            auto type = facade_->query()->data_type(type_id);
+            auto type = project_state_.facade->query()->data_type(type_id);
             while (type && (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) &&
                    visited.insert(type->id).second)
-                type = facade_->query()->data_type(type->element_type);
+                type = project_state_.facade->query()->data_type(type->element_type);
             if (!type)
                 return std::nullopt;
             return type->name;
@@ -5391,13 +4843,13 @@ private:
             operation == "refresh" ? required_string(params, "entityId") : required_string(params, "symbolId");
         const auto upsert_type_with_binding = [&](core::DataTypeDescriptor type) {
             std::optional<core::DataTypeFileBinding> binding;
-            for (const auto& candidate : facade_->query()->data_type_files()) {
+            for (const auto& candidate : project_state_.facade->query()->data_type_files()) {
                 if (std::ranges::find(candidate.type_ids, type.id) != candidate.type_ids.end()) {
                     binding = candidate;
                     break;
                 }
             }
-            return facade_->upsert_data_type_with_file(std::move(type), std::move(binding));
+            return project_state_.facade->upsert_data_type_with_file(std::move(type), std::move(binding));
         };
         if (operation == "type") {
             const auto* requested_target = params.find("newTypeId");
@@ -5407,17 +4859,17 @@ private:
                 params.find("targetKind") == nullptr ? std::string{} : params.at("targetKind").string();
             const auto owner_type_id =
                 params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
-            if (!facade_ || !facade_->query()->data_type(target))
+            if (!project_state_.facade || !project_state_.facade->query()->data_type(target))
                 throw RpcError{-32602, "Unknown assigned data type: " + target};
             if (target_kind == "global") {
-                if (!global_symbol_names_.contains(id))
+                if (!source_state_.global_symbol_names.contains(id))
                     throw RpcError{-32602, "Unknown global variable: " + id};
-                const auto type = facade_->query()->data_type(target);
+                const auto type = project_state_.facade->query()->data_type(target);
                 if (!type || type->kind == core::DataTypeKind::void_type || type->kind == core::DataTypeKind::unknown ||
                     type->kind == core::DataTypeKind::function_definition)
                     throw RpcError{-32602, "A global variable requires a concrete object data type"};
-                global_type_overrides_[id] = target;
-                ++source_revision_;
+                source_state_.global_type_overrides[id] = target;
+                ++source_state_.source_revision;
                 refresh_model();
                 auto result = type_mutation_result(id, source_version(), target);
                 // Keep notifications unique if the assigned type file is already in the impact set.
@@ -5432,7 +4884,7 @@ private:
                 return result;
             }
             if (target_kind == "return-type") {
-                for (const auto& function : functions_) {
+                for (const auto& function : query_state_.functions) {
                     if (function.key.entity.value() != owner_type_id)
                         continue;
                     const auto& artifact = generated_function_artifact(function);
@@ -5442,20 +4894,20 @@ private:
                     signature.return_type = core::DataTypeId{target};
                     const core::contracts::CommandRequest request{
                         core::CommandId{"rpc-set-return-type-" + id + "-" + std::to_string(source_version())},
-                        core::ProjectId{descriptor_.id},
+                        core::ProjectId{project_state_.descriptor.id},
                         core::CorrelationId{"rpc-set-return-type-correlation-" + id},
                         std::nullopt,
-                        facade_->query()->current_revision(),
+                        project_state_.facade->query()->current_revision(),
                         core::contracts::ExecutionMode::inline_mode,
                         core::contracts::WorkPriority::interactive,
                         core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
-                    const auto committed = facade_->execute(request);
+                    const auto committed = project_state_.facade->execute(request);
                     if (!committed)
                         throw RpcError{-32602, committed.error().message};
                     if (committed->status != core::contracts::CommandStatus::completed)
                         throw RpcError{-32001, "Function return type assignment did not complete"};
                     refresh_model();
-                    ++source_revision_;
+                    ++source_state_.source_revision;
                     const auto revision = committed->committed_revision.value_or(core::Revision{source_version()});
                     return type_mutation_result(id, revision.value, owner_type_id);
                 }
@@ -5472,12 +4924,12 @@ private:
                 } catch (const std::exception&) {
                     throw RpcError{-32602, "Parameter symbol ID has an invalid ordinal: " + id};
                 }
-                for (const auto& function : functions_) {
+                for (const auto& function : query_state_.functions) {
                     if (function.key.entity.value() != function_id)
                         continue;
                     std::optional<core::FunctionSignature> recovered_signature = function.signature;
                     if (!recovered_signature) {
-                        const auto decompiled = facade_->decompile(function.key).get();
+                        const auto decompiled = project_state_.facade->decompile(function.key).get();
                         if (!decompiled || decompiled->c_source.empty())
                             throw RpcError{-32602, "Function parameter has no recoverable signature: " + id};
                         recovered_signature = function_signature_for_source(function, decompiled->c_source);
@@ -5490,26 +4942,26 @@ private:
                     signature.parameters[index].type = core::DataTypeId{target};
                     const core::contracts::CommandRequest request{
                         core::CommandId{"rpc-set-parameter-type-" + id + "-" + std::to_string(source_version())},
-                        core::ProjectId{descriptor_.id},
+                        core::ProjectId{project_state_.descriptor.id},
                         core::CorrelationId{"rpc-set-parameter-type-correlation-" + id},
                         std::nullopt,
-                        facade_->query()->current_revision(),
+                        project_state_.facade->query()->current_revision(),
                         core::contracts::ExecutionMode::inline_mode,
                         core::contracts::WorkPriority::interactive,
                         core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
-                    const auto committed = facade_->execute(request);
+                    const auto committed = project_state_.facade->execute(request);
                     if (!committed)
                         throw RpcError{-32602, committed.error().message};
                     if (committed->status != core::contracts::CommandStatus::completed)
                         throw RpcError{-32001, "Function parameter type assignment did not complete"};
                     refresh_model();
-                    ++source_revision_;
+                    ++source_state_.source_revision;
                     const auto revision = committed->committed_revision.value_or(core::Revision{source_version()});
                     return type_mutation_result(id, revision.value, function_id);
                 }
                 throw RpcError{-32602, "Unknown function parameter: " + id};
             }
-            for (auto type : facade_->query()->data_types()) {
+            for (auto type : project_state_.facade->query()->data_types()) {
                 if (target_kind == "typedef" && type.id == (owner_type_id.empty() ? id : owner_type_id)) {
                     if (type.kind != core::DataTypeKind::typedef_type)
                         throw RpcError{-32602, "Typedef target assignment requires a typedef owner: " + type.id};
@@ -5562,9 +5014,9 @@ private:
             const auto width = requested_width->integer();
             if (width <= 0 || width > std::numeric_limits<std::uint32_t>::max())
                 throw RpcError{-32602, "Bit-field size must be a positive unsigned 32-bit integer"};
-            if (!facade_)
+            if (!project_state_.facade)
                 throw RpcError{-32001, "No project is open"};
-            for (auto type : facade_->query()->data_types()) {
+            for (auto type : project_state_.facade->query()->data_types()) {
                 const auto field =
                     std::ranges::find_if(type.fields, [&](const auto& candidate) { return candidate.id == id; });
                 if (field == type.fields.end())
@@ -5599,9 +5051,9 @@ private:
             const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
             if (error != std::errc{} || end != text.data() + text.size())
                 throw RpcError{-32602, "Enum value must be a signed 64-bit integer"};
-            if (!facade_)
+            if (!project_state_.facade)
                 throw RpcError{-32001, "No project is open"};
-            for (auto type : facade_->query()->data_types()) {
+            for (auto type : project_state_.facade->query()->data_types()) {
                 const auto enum_value =
                     std::ranges::find_if(type.enum_values, [&](const auto& candidate) { return candidate.id == id; });
                 if (enum_value == type.enum_values.end())
@@ -5621,11 +5073,11 @@ private:
         }
         if (operation == "comment") {
             const auto comment = required_string(params, "comment");
-            if (!facade_)
+            if (!project_state_.facade)
                 throw RpcError{-32001, "No project is open"};
             const auto requested_owner =
                 params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
-            for (auto type : facade_->query()->data_types()) {
+            for (auto type : project_state_.facade->query()->data_types()) {
                 if (type.id == id && (requested_owner.empty() || requested_owner == type.id)) {
                     type.comment = comment;
                     const auto owner_id = type.id;
@@ -5667,7 +5119,7 @@ private:
                     }
                 }
             }
-            for (const auto& function : functions_) {
+            for (const auto& function : query_state_.functions) {
                 const auto function_id = function.key.entity.value();
                 const auto parameter_prefix = function_id + ".parameter.";
                 const bool is_function_comment = id == function_id;
@@ -5676,7 +5128,7 @@ private:
                     continue;
                 auto signature = function.signature;
                 if (!signature) {
-                    const auto decompiled = facade_->decompile(function.key).get();
+                    const auto decompiled = project_state_.facade->decompile(function.key).get();
                     if (decompiled && !decompiled->c_source.empty())
                         signature = function_signature_for_source(function, decompiled->c_source);
                 }
@@ -5697,20 +5149,20 @@ private:
                 }
                 const core::contracts::CommandRequest request{
                     core::CommandId{"rpc-set-function-comment-" + id + "-" + std::to_string(source_version())},
-                    core::ProjectId{descriptor_.id},
+                    core::ProjectId{project_state_.descriptor.id},
                     core::CorrelationId{"rpc-set-function-comment-correlation-" + id},
                     std::nullopt,
-                    facade_->query()->current_revision(),
+                    project_state_.facade->query()->current_revision(),
                     core::contracts::ExecutionMode::inline_mode,
                     core::contracts::WorkPriority::interactive,
                     core::contracts::AssignFunctionSignature{function.key, std::move(*signature)}};
-                const auto committed = facade_->execute(request);
+                const auto committed = project_state_.facade->execute(request);
                 if (!committed)
                     throw RpcError{-32602, committed.error().message};
                 if (committed->status != core::contracts::CommandStatus::completed)
                     throw RpcError{-32001, "Function comment assignment did not complete"};
                 refresh_model();
-                ++source_revision_;
+                ++source_state_.source_revision;
                 const auto revision = committed->committed_revision.value_or(core::Revision{source_version()});
                 return type_mutation_result(id, revision.value, function_id);
             }
@@ -5721,23 +5173,24 @@ private:
             if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
                 throw RpcError{-32602, "newName must be a valid C++ identifier"};
             bool found_symbol = false;
-            if (facade_) {
-                for (auto type : facade_->query()->data_types()) {
+            if (project_state_.facade) {
+                for (auto type : project_state_.facade->query()->data_types()) {
                     if (type.id == id) {
-                        if (std::ranges::any_of(facade_->query()->data_types(), [&](const auto& candidate) {
-                                return candidate.id != id && candidate.name == name;
-                            }))
+                        if (std::ranges::any_of(
+                                project_state_.facade->query()->data_types(),
+                                [&](const auto& candidate) { return candidate.id != id && candidate.name == name; }))
                             throw RpcError{-32602, "A data type with that name already exists"};
                         type.name = name;
                         const auto canonical_name = type.name;
                         std::optional<core::DataTypeFileBinding> binding;
-                        for (const auto& candidate : facade_->query()->data_type_files()) {
+                        for (const auto& candidate : project_state_.facade->query()->data_type_files()) {
                             if (std::ranges::find(candidate.type_ids, type.id) != candidate.type_ids.end()) {
                                 binding = candidate;
                                 break;
                             }
                         }
-                        const auto revision = facade_->upsert_data_type_with_file(std::move(type), std::move(binding));
+                        const auto revision =
+                            project_state_.facade->upsert_data_type_with_file(std::move(type), std::move(binding));
                         if (!revision)
                             throw RpcError{-32001, revision.error().message};
                         auto result = type_mutation_result(id, revision->value, id);
@@ -5754,7 +5207,7 @@ private:
                             throw RpcError{-32602, "A field with that name already exists in the type"};
                         field->name = name;
                         const auto owner_type_id = type.id;
-                        const auto revision = facade_->upsert_data_type(std::move(type));
+                        const auto revision = project_state_.facade->upsert_data_type(std::move(type));
                         if (!revision)
                             throw RpcError{-32001, revision.error().message};
                         return type_mutation_result(id, revision->value, owner_type_id);
@@ -5768,7 +5221,7 @@ private:
                             throw RpcError{-32602, "An enum value with that name already exists in the type"};
                         enum_value->name = name;
                         const auto owner_type_id = type.id;
-                        const auto revision = facade_->upsert_data_type(std::move(type));
+                        const auto revision = project_state_.facade->upsert_data_type(std::move(type));
                         if (!revision)
                             throw RpcError{-32001, revision.error().message};
                         return type_mutation_result(id, revision->value, owner_type_id);
@@ -5792,63 +5245,69 @@ private:
                     }
                 }
             }
-            if (const auto known = parameter_symbol_names_.find(id); known != parameter_symbol_names_.end()) {
+            if (const auto known = source_state_.parameter_symbol_names.find(id);
+                known != source_state_.parameter_symbol_names.end()) {
                 const auto separator = id.rfind(".parameter.");
                 const auto scope = separator == std::string::npos ? id : id.substr(0, separator);
-                const auto duplicate = std::ranges::any_of(parameter_symbol_names_, [&](const auto& candidate) {
-                    return candidate.first.starts_with(scope + ".parameter.") && candidate.first != id &&
-                           candidate.second == name;
-                });
+                const auto duplicate =
+                    std::ranges::any_of(source_state_.parameter_symbol_names, [&](const auto& candidate) {
+                        return candidate.first.starts_with(scope + ".parameter.") && candidate.first != id &&
+                               candidate.second == name;
+                    });
                 if (duplicate)
                     throw RpcError{-32602, "A parameter with that name already exists in the function"};
                 auto original_name = known->second;
-                if (const auto existing = variable_renames_.find(id); existing != variable_renames_.end())
+                if (const auto existing = source_state_.variable_renames.find(id);
+                    existing != source_state_.variable_renames.end())
                     original_name = existing->second.first;
-                variable_renames_[id] = {std::move(original_name), name};
-                parameter_symbol_names_[id] = name;
+                source_state_.variable_renames[id] = {std::move(original_name), name};
+                source_state_.parameter_symbol_names[id] = name;
                 found_symbol = true;
-                ++source_revision_;
+                ++source_state_.source_revision;
                 refresh_model(true);
                 invalidate_function_source_artifacts(scope);
             }
-            if (const auto known = global_symbol_names_.find(id); known != global_symbol_names_.end()) {
-                const auto duplicate = std::ranges::any_of(global_symbol_names_, [&](const auto& candidate) {
-                    const auto current = global_renames_.find(candidate.first);
-                    const auto& current_name =
-                        current == global_renames_.end() ? candidate.second : current->second.second;
-                    return candidate.first != id && current_name == name;
-                });
+            if (const auto known = source_state_.global_symbol_names.find(id);
+                known != source_state_.global_symbol_names.end()) {
+                const auto duplicate =
+                    std::ranges::any_of(source_state_.global_symbol_names, [&](const auto& candidate) {
+                        const auto current = source_state_.global_renames.find(candidate.first);
+                        const auto& current_name =
+                            current == source_state_.global_renames.end() ? candidate.second : current->second.second;
+                        return candidate.first != id && current_name == name;
+                    });
                 if (duplicate)
                     throw RpcError{-32602, "A global variable with that name already exists"};
-                const auto current = global_renames_.find(id);
-                global_renames_[id] = {current == global_renames_.end() ? known->second : current->second.first, name};
+                const auto current = source_state_.global_renames.find(id);
+                source_state_.global_renames[id] = {
+                    current == source_state_.global_renames.end() ? known->second : current->second.first, name};
                 found_symbol = true;
-                ++source_revision_;
+                ++source_state_.source_revision;
                 refresh_model();
             }
             if (!found_symbol) {
-                for (const auto& function : functions_) {
+                for (const auto& function : query_state_.functions) {
                     if (function.key.entity.value() == id) {
                         found_symbol = true;
-                        if (!facade_)
+                        if (!project_state_.facade)
                             throw RpcError{-32001, "No project is open"};
                         const core::contracts::CommandRequest request{
                             core::CommandId{"rpc-rename-" + id + "-" + std::to_string(source_version())},
-                            core::ProjectId{descriptor_.id},
+                            core::ProjectId{project_state_.descriptor.id},
                             core::CorrelationId{"rpc-rename-correlation-" + id},
                             std::nullopt,
-                            facade_->query()->current_revision(),
+                            project_state_.facade->query()->current_revision(),
                             core::contracts::ExecutionMode::inline_mode,
                             core::contracts::WorkPriority::interactive,
                             core::contracts::RenameFunction{function.key, name, "user"}};
-                        const auto committed = facade_->execute(request);
+                        const auto committed = project_state_.facade->execute(request);
                         if (!committed)
                             throw RpcError{-32602, committed.error().message};
                         if (committed->status != core::contracts::CommandStatus::completed)
                             throw RpcError{-32001, "Function rename did not complete"};
-                        function_renames_.erase(id);
+                        source_state_.function_renames.erase(id);
                         refresh_model();
-                        ++source_revision_;
+                        ++source_state_.source_revision;
                         break;
                     }
                     for (const auto& variable : function.variables) {
@@ -5860,12 +5319,13 @@ private:
                         if (duplicate)
                             throw RpcError{-32602, "A variable with that name already exists in the function"};
                         auto original_name = variable.name;
-                        if (const auto existing = variable_renames_.find(id); existing != variable_renames_.end())
+                        if (const auto existing = source_state_.variable_renames.find(id);
+                            existing != source_state_.variable_renames.end())
                             original_name = existing->second.first;
-                        variable_renames_[id] = {std::move(original_name), name};
+                        source_state_.variable_renames[id] = {std::move(original_name), name};
                         const auto owner_function_id = function.key.entity.value();
                         found_symbol = true;
-                        ++source_revision_;
+                        ++source_state_.source_revision;
                         refresh_model(true);
                         invalidate_function_source_artifacts(owner_function_id);
                         break;
@@ -5882,12 +5342,13 @@ private:
                             if (duplicate)
                                 throw RpcError{-32602, "A parameter with that name already exists in the function"};
                             auto original_name = function.signature->parameters[index].name;
-                            if (const auto existing = variable_renames_.find(id); existing != variable_renames_.end())
+                            if (const auto existing = source_state_.variable_renames.find(id);
+                                existing != source_state_.variable_renames.end())
                                 original_name = existing->second.first;
-                            variable_renames_[id] = {std::move(original_name), name};
+                            source_state_.variable_renames[id] = {std::move(original_name), name};
                             const auto owner_function_id = function.key.entity.value();
                             found_symbol = true;
-                            ++source_revision_;
+                            ++source_state_.source_revision;
                             refresh_model(true);
                             invalidate_function_source_artifacts(owner_function_id);
                             break;
@@ -5899,7 +5360,7 @@ private:
                 throw RpcError{-32602, "Unknown generated symbol: " + id};
         }
         const auto tree = source_tree();
-        JsonValue::Array changed;
+        std::vector<std::string> changed;
         const auto parameter_separator = id.find(".parameter.");
         const auto local_separator = id.find(".local.");
         const auto owner_separator = parameter_separator != std::string::npos ? parameter_separator : local_separator;
@@ -5910,17 +5371,17 @@ private:
                 (operation == "rename" && !scoped_variable_rename &&
                  file.at("kind").string().starts_with("function-")) ||
                 (operation == "rename" && file.at("kind").string() == "global-header" &&
-                 global_symbol_names_.contains(id)))
-                changed.emplace_back(file.at("relativePath"));
+                 source_state_.global_symbol_names.contains(id)))
+                changed.push_back(file.at("relativePath").string());
 
         if (scoped_variable_rename && telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
-            const auto owner = std::ranges::find(functions_, owner_id,
+            const auto owner = std::ranges::find(query_state_.functions, owner_id,
                                                  [](const auto& function) { return function.key.entity.value(); });
-            if (owner != functions_.end()) {
-                const auto artifact = source_artifacts_.find(source_artifact_cache_key(*owner));
-                if (artifact != source_artifacts_.end()) {
+            if (owner != query_state_.functions.end()) {
+                const auto* artifact = source_state_.repository.find_artifact(source_artifact_cache_key(*owner));
+                if (artifact != nullptr) {
                     // This opt-in snapshot captures the final artifact after process-local rename overlays.
-                    const auto& source = artifact->second.source;
+                    const auto& source = artifact->source;
                     constexpr std::size_t snapshot_limit = 64U * 1024U;
                     const auto captured_size = std::min(source.size(), snapshot_limit);
                     std::string message{"Generated C source after symbol mutation\n"};
@@ -5931,10 +5392,12 @@ private:
                         message.append(std::to_string(source.size() - captured_size));
                         message.append(" trailing bytes]");
                     }
-                    const auto rename = variable_renames_.find(id);
-                    const auto old_name = rename == variable_renames_.end() ? std::string{} : rename->second.first;
-                    const auto new_name = rename == variable_renames_.end() ? std::string{} : rename->second.second;
-                    if (rename == variable_renames_.end()) {
+                    const auto rename = source_state_.variable_renames.find(id);
+                    const auto old_name =
+                        rename == source_state_.variable_renames.end() ? std::string{} : rename->second.first;
+                    const auto new_name =
+                        rename == source_state_.variable_renames.end() ? std::string{} : rename->second.second;
+                    if (rename == source_state_.variable_renames.end()) {
                         telemetry::log(telemetry::Severity::warning, "decompiler",
                                        "Final generated source has no matching rename overlay",
                                        std::array{telemetry::Field{"recode.function.id", owner->key.entity.value()},
@@ -5950,7 +5413,8 @@ private:
                             telemetry::Field{"recode.function.address",
                                              static_cast<std::int64_t>(owner->key.entry.offset)},
                             telemetry::Field{"recode.source.path",
-                                             function_source_relative_path(*owner, ".cpp").generic_string()},
+                                             GeneratedSourceRepository::function_source_relative_path(*owner, ".cpp")
+                                                 .generic_string()},
                             telemetry::Field{"recode.symbol.id", id},
                             telemetry::Field{"recode.symbol.old_name", old_name},
                             telemetry::Field{"recode.symbol.new_name", new_name},
@@ -5969,120 +5433,42 @@ private:
                 }
             }
         }
-        return object({{"entityId", id},
-                       {"changedFiles", std::move(changed)},
-                       {"removedFiles", tree.at("removedFiles")},
-                       {"invalidatedFiles", tree.at("removedFiles")},
-                       {"sourceVersion", tree.at("sourceVersion")}});
+        ArtifactChangeSet changes;
+        changes.changed_files = std::move(changed);
+        for (const auto& path : tree.at("removedFiles").array())
+            changes.removed_files.push_back(path.string());
+        changes.invalidated_files = changes.removed_files;
+        changes.source_version = static_cast<std::uint64_t>(tree.at("sourceVersion").integer());
+        auto result = changes.to_json().object();
+        result.emplace("entityId", id);
+        return JsonValue{std::move(result)};
     }
 
     /// Converts a canonical type kind to the frontend wire spelling.
     [[nodiscard]] static std::string type_wire_kind(core::DataTypeKind kind) {
-        switch (kind) {
-            case core::DataTypeKind::void_type:
-                return "primitive";
-            case core::DataTypeKind::boolean:
-                return "primitive";
-            case core::DataTypeKind::signed_integer:
-                return "primitive";
-            case core::DataTypeKind::unsigned_integer:
-                return "primitive";
-            case core::DataTypeKind::floating_point:
-                return "primitive";
-            case core::DataTypeKind::pointer:
-                return "pointer";
-            case core::DataTypeKind::array:
-                return "array";
-            case core::DataTypeKind::structure:
-                return "struct";
-            case core::DataTypeKind::union_type:
-                return "union";
-            case core::DataTypeKind::typedef_type:
-                return "typedef";
-            case core::DataTypeKind::enumeration:
-                return "enum";
-            case core::DataTypeKind::function_definition:
-                return "function-signature";
-            case core::DataTypeKind::unknown:
-                return "unknown";
-        }
-        return "unknown";
+        return TypeRendering::wire_kind(kind);
     }
 
     /// Parses a frontend type kind and rejects unsupported spellings.
     [[nodiscard]] static core::DataTypeKind parse_type_kind(std::string_view value) {
-        static const std::map<std::string_view, core::DataTypeKind> kinds{
-            {"primitive", core::DataTypeKind::unsigned_integer},
-            {"unknown", core::DataTypeKind::unknown},
-            {"void", core::DataTypeKind::void_type},
-            {"boolean", core::DataTypeKind::boolean},
-            {"signed_integer", core::DataTypeKind::signed_integer},
-            {"unsigned_integer", core::DataTypeKind::unsigned_integer},
-            {"floating_point", core::DataTypeKind::floating_point},
-            {"pointer", core::DataTypeKind::pointer},
-            {"array", core::DataTypeKind::array},
-            {"struct", core::DataTypeKind::structure},
-            {"structure", core::DataTypeKind::structure},
-            {"union", core::DataTypeKind::union_type},
-            {"typedef", core::DataTypeKind::typedef_type},
-            {"enum", core::DataTypeKind::enumeration},
-            {"enumeration", core::DataTypeKind::enumeration},
-            {"function-signature", core::DataTypeKind::function_definition},
-            {"function_definition", core::DataTypeKind::function_definition},
-        };
-        const auto iterator = kinds.find(value);
-        if (iterator == kinds.end())
+        const auto kind = TypeRendering::parse_wire_kind(value);
+        if (!kind)
             throw RpcError{-32602, "Unsupported data type kind: " + std::string(value)};
-        return iterator->second;
+        return *kind;
     }
 
     /// Finds one complete identifier token without matching a substring inside another identifier.
     [[nodiscard]] static std::optional<std::size_t> find_identifier(std::string_view line, std::string_view token,
                                                                     std::size_t start = 0) {
-        if (token.empty())
-            return std::nullopt;
-        const auto is_identifier_character = [](char value) {
-            return std::isalnum(static_cast<unsigned char>(value)) || value == '_';
-        };
-        for (auto position = line.find(token, start); position != std::string_view::npos;
-             position = line.find(token, position + 1U)) {
-            const bool starts_identifier = position == 0 || !is_identifier_character(line[position - 1U]);
-            const auto end = position + token.size();
-            const bool ends_identifier = end == line.size() || !is_identifier_character(line[end]);
-            if (starts_identifier && ends_identifier)
-                return position;
-        }
-        return std::nullopt;
+        return TypeRendering::find_identifier(line, token, start);
     }
 
     /// Resolves a stable data-type ID to the unparenthesized spelling emitted in generated source.
     [[nodiscard]] std::string source_type_spelling_for_id(std::string_view id) const {
-        const std::function<std::string(std::string_view, std::set<std::string>&)> spelling =
-            [this, &spelling](std::string_view current_id, std::set<std::string>& active) {
-                if (!facade_)
-                    return std::string{current_id};
-                const auto type = facade_->query()->data_type(current_id);
-                if (!type)
-                    return std::string{current_id};
-                if (!active.insert(type->id).second)
-                    return type->name;
-                if (type->kind == core::DataTypeKind::pointer) {
-                    const auto result = spelling(type->element_type, active) + "*";
-                    active.erase(type->id);
-                    return result;
-                }
-                if (type->kind == core::DataTypeKind::array) {
-                    const auto result =
-                        spelling(type->element_type, active) + "[" + std::to_string(type->element_count) + "]";
-                    active.erase(type->id);
-                    return result;
-                }
-                const auto result = type->name;
-                active.erase(type->id);
-                return result;
-            };
-        std::set<std::string> active;
-        return spelling(id, active);
+        const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            return project_state_.facade ? project_state_.facade->query()->data_type(type_id) : std::nullopt;
+        };
+        return TypeRendering::source_spelling(id, resolver);
     }
 
     /// Produces a valid C++ declarator for arrays and pointers while preserving the caller's stable source name.
@@ -6090,91 +5476,37 @@ private:
     /// @param declarator Name or abstract declarator to place in the generated declaration.
     /// @return A C++ declaration such as `uint32_t values[4]` or `uint32_t (*pointer)[4]`.
     [[nodiscard]] std::string source_type_declaration_for_id(std::string_view id, std::string declarator) const {
-        const std::function<std::string(std::string_view, std::string, std::set<std::string>&)> declare =
-            [this, &declare](std::string_view current_id, std::string current_declarator,
-                             std::set<std::string>& active) {
-                if (!facade_)
-                    return std::string{current_id} + " " + current_declarator;
-                const auto type = facade_->query()->data_type(current_id);
-                if (!type)
-                    return std::string{current_id} + " " + current_declarator;
-                if (!active.insert(type->id).second)
-                    return type->name + " " + current_declarator;
-
-                std::string result;
-                if (type->kind == core::DataTypeKind::pointer) {
-                    const auto target = facade_->query()->data_type(type->element_type);
-                    // Parentheses are required because array binding has higher precedence than pointer binding.
-                    current_declarator = target && target->kind == core::DataTypeKind::array
-                                             ? "(*" + current_declarator + ")"
-                                             : "*" + current_declarator;
-                    result = declare(type->element_type, std::move(current_declarator), active);
-                } else if (type->kind == core::DataTypeKind::array) {
-                    current_declarator += "[" + std::to_string(type->element_count) + "]";
-                    result = declare(type->element_type, std::move(current_declarator), active);
-                } else {
-                    result = type->name + " " + current_declarator;
-                }
-
-                active.erase(type->id);
-                return result;
-            };
-        std::set<std::string> active;
-        return declare(id, std::move(declarator), active);
+        const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            return project_state_.facade ? project_state_.facade->query()->data_type(type_id) : std::nullopt;
+        };
+        return TypeRendering::source_declaration(id, std::move(declarator), resolver);
     }
 
     /// Resolves a stable data-type ID to the complete C++ spelling used by DTOs.
     [[nodiscard]] std::string type_name_for_id(std::string_view id) const {
-        const std::function<std::pair<std::string, core::DataTypeKind>(std::string_view, std::set<std::string>&)>
-            spelling = [this, &spelling](std::string_view current_id,
-                                         std::set<std::string>& active) -> std::pair<std::string, core::DataTypeKind> {
-            if (!facade_)
-                return {std::string{current_id}, core::DataTypeKind::unknown};
-            const auto type = facade_->query()->data_type(current_id);
-            if (!type)
-                return {std::string{current_id}, core::DataTypeKind::unknown};
-            if (!active.insert(type->id).second)
-                return {type->name, type->kind};
-            if (type->kind == core::DataTypeKind::pointer) {
-                const auto target = spelling(type->element_type, active);
-                const bool points_to_array = target.second == core::DataTypeKind::array;
-                const auto result = points_to_array ? "(" + target.first + ")*" : target.first + "*";
-                active.erase(type->id);
-                return {result, type->kind};
-            }
-            if (type->kind == core::DataTypeKind::array) {
-                const auto element = spelling(type->element_type, active);
-                const bool contains_pointer = element.second == core::DataTypeKind::pointer;
-                const auto suffix = "[" + std::to_string(type->element_count) + "]";
-                const auto result = contains_pointer ? "(" + element.first + ")" + suffix : element.first + suffix;
-                active.erase(type->id);
-                return {result, type->kind};
-            }
-            const auto result = std::pair{type->name, type->kind};
-            active.erase(type->id);
-            return result;
+        const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            return project_state_.facade ? project_state_.facade->query()->data_type(type_id) : std::nullopt;
         };
-        std::set<std::string> active;
-        return spelling(id, active).first;
+        return TypeRendering::display_name(id, resolver);
     }
 
     /// Converts a canonical generated-file binding to its complete wire DTO.
     [[nodiscard]] JsonValue type_file_value(const core::DataTypeFileBinding& file) const {
         JsonValue::Array ids;
         for (const auto& id : file.type_ids) {
-            const auto type = facade_ ? facade_->query()->data_type(id) : std::nullopt;
+            const auto type = project_state_.facade ? project_state_.facade->query()->data_type(id) : std::nullopt;
             if (type && type->kind != core::DataTypeKind::pointer && type->kind != core::DataTypeKind::array)
                 ids.emplace_back(id);
         }
         const auto path = std::filesystem::path(file.relative_path);
-        return object(
-            {{"fileId", file.id},
-             {"relativePath", file.relative_path},
-             {"absolutePath", (std::filesystem::path(descriptor_.rootPath) / "recode" / path).generic_string()},
-             {"headerName", path.filename().string()},
-             {"typeIds", std::move(ids)},
-             {"readonly", true},
-             {"revision", static_cast<std::int64_t>(file.revision)}});
+        return object({{"fileId", file.id},
+                       {"relativePath", file.relative_path},
+                       {"absolutePath",
+                        (std::filesystem::path(project_state_.descriptor.rootPath) / "recode" / path).generic_string()},
+                       {"headerName", path.filename().string()},
+                       {"typeIds", std::move(ids)},
+                       {"readonly", true},
+                       {"revision", static_cast<std::int64_t>(file.revision)}});
     }
 
     /// Converts one canonical descriptor into the complete type summary DTO.
@@ -6284,7 +5616,7 @@ private:
             result.emplace("functionSignature", JsonValue{});
         }
         result.emplace("fileBinding", JsonValue{});
-        for (const auto& file : facade_->query()->data_type_files()) {
+        for (const auto& file : project_state_.facade->query()->data_type_files()) {
             if (file.id != type.file_id)
                 continue;
             result["fileBinding"] = type_file_value(file);
@@ -6296,19 +5628,19 @@ private:
     /// Returns currently projected type summaries, including native seeded/PDB types.
     [[nodiscard]] JsonValue types_get() const {
         JsonValue::Array result;
-        if (!facade_)
+        if (!project_state_.facade)
             return result;
-        for (const auto& type : facade_->query()->data_types())
+        for (const auto& type : project_state_.facade->query()->data_types())
             result.push_back(type_summary(type));
         return result;
     }
 
     /// Returns one complete immutable type descriptor.
     [[nodiscard]] JsonValue type_get(const JsonValue& params) const {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto id = required_string(params, "typeId");
-        const auto type = facade_->query()->data_type(id);
+        const auto type = project_state_.facade->query()->data_type(id);
         if (!type)
             throw RpcError{-32602, "Unknown data type: " + id};
         return type_detail(*type);
@@ -6349,9 +5681,9 @@ private:
     /// Returns the bit width of an integer-backed type, following typedef chains without looping on cycles.
     [[nodiscard]] std::optional<std::uint64_t>
     integer_bitfield_type_width(std::string_view type_id, std::set<std::string>& active_type_ids) const {
-        if (!facade_ || !active_type_ids.emplace(type_id).second)
+        if (!project_state_.facade || !active_type_ids.emplace(type_id).second)
             return std::nullopt;
-        const auto type = facade_->query()->data_type(type_id);
+        const auto type = project_state_.facade->query()->data_type(type_id);
         if (!type) {
             active_type_ids.erase(std::string{type_id});
             return std::nullopt;
@@ -6440,11 +5772,12 @@ private:
                 if (field_name.empty() || !std::regex_match(field_name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
                     throw RpcError{-32602, "Field name must be a valid C++ identifier"};
                 const auto field_type = descriptor_string(value, "typeId");
-                if (field_type.empty() || (field_type != type.id && !facade_->query()->data_type(field_type)))
+                if (field_type.empty() ||
+                    (field_type != type.id && !project_state_.facade->query()->data_type(field_type)))
                     throw RpcError{-32602, "Field references an unknown data type"};
                 if (field_type == type.id)
                     throw RpcError{-32602, "A data type cannot contain itself by value; use a pointer type"};
-                const auto referenced_type = facade_->query()->data_type(field_type);
+                const auto referenced_type = project_state_.facade->query()->data_type(field_type);
                 if (!referenced_type || referenced_type->size == 0)
                     throw RpcError{-32602, "Field type has no known positive storage size"};
                 const auto* offset = value.find("offset");
@@ -6521,7 +5854,7 @@ private:
             value.return_type =
                 descriptor_string(*signature, "returnTypeId", descriptor_string(*signature, "returnType"));
             if (value.return_type.empty() ||
-                (value.return_type != type.id && !facade_->query()->data_type(value.return_type)))
+                (value.return_type != type.id && !project_state_.facade->query()->data_type(value.return_type)))
                 throw RpcError{-32602, "Function signature references an unknown return type"};
             value.calling_convention = descriptor_string(*signature, "callingConvention", "unknown");
             if (const auto* storage = signature->find("returnStorage"); storage != nullptr && !storage->is_null()) {
@@ -6559,7 +5892,7 @@ private:
                         throw RpcError{-32602, "Signature parameter name must be a valid C++ identifier"};
                     const auto parameter_type = descriptor_string(parameter, "typeId");
                     if (parameter_type.empty() ||
-                        (parameter_type != type.id && !facade_->query()->data_type(parameter_type)))
+                        (parameter_type != type.id && !project_state_.facade->query()->data_type(parameter_type)))
                         throw RpcError{-32602, "Signature parameter references an unknown data type"};
                     value.parameters.push_back(core::DataTypeParameter{
                         descriptor_string(parameter, "id", type.id + ".parameter." + std::to_string(index)),
@@ -6580,19 +5913,19 @@ private:
     [[nodiscard]] JsonValue type_mutation_result(std::string entity_id, std::uint64_t revision,
                                                  std::string affected_type_id = {}) {
         const auto tree = source_tree();
-        JsonValue::Array changed;
-        JsonValue::Array invalidated;
+        std::vector<std::string> changed;
+        std::vector<std::string> invalidated;
         std::set<std::string> affected_paths;
-        if (facade_) {
+        if (project_state_.facade) {
             const auto add_file = [&](std::string_view file_id) {
-                for (const auto& file : facade_->query()->data_type_files())
+                for (const auto& file : project_state_.facade->query()->data_type_files())
                     if (file.id == file_id)
                         affected_paths.insert(file.relative_path);
             };
             if (!affected_type_id.empty()) {
-                if (const auto type = facade_->query()->data_type(affected_type_id)) {
+                if (const auto type = project_state_.facade->query()->data_type(affected_type_id)) {
                     add_file(type->file_id);
-                    for (const auto& dependent : facade_->query()->data_types()) {
+                    for (const auto& dependent : project_state_.facade->query()->data_types()) {
                         if (dependent.id == type->id)
                             continue;
                         const bool references =
@@ -6608,9 +5941,9 @@ private:
                             add_file(dependent.file_id);
                     }
                 }
-            } else if (const auto type = facade_->query()->data_type(entity_id)) {
+            } else if (const auto type = project_state_.facade->query()->data_type(entity_id)) {
                 add_file(type->file_id);
-                for (const auto& dependent : facade_->query()->data_types()) {
+                for (const auto& dependent : project_state_.facade->query()->data_types()) {
                     if (dependent.id == type->id)
                         continue;
                     const bool references =
@@ -6634,36 +5967,39 @@ private:
             const bool affected_function =
                 file.at("entityId").string() == entity_id && (kind == "function-source" || kind == "function-header");
             if ((kind == "type-header" && affected_paths.contains(relative_path)) || affected_function) {
-                changed.emplace_back(relative_path);
-                invalidated.emplace_back(relative_path);
+                changed.push_back(relative_path);
+                invalidated.push_back(relative_path);
             }
         }
-        auto result = object({{"entityId", entity_id},
-                              {"changedFiles", std::move(changed)},
-                              {"removedFiles", tree.at("removedFiles")},
-                              {"invalidatedFiles", std::move(invalidated)},
-                              {"sourceVersion", static_cast<std::int64_t>(tree.at("sourceVersion").integer())},
-                              {"revision", static_cast<std::int64_t>(revision)}});
-        if (facade_) {
-            if (const auto type = facade_->query()->data_type(entity_id))
-                result.object().emplace("type", type_detail(*type));
-            for (const auto& file : facade_->query()->data_type_files()) {
+        ArtifactChangeSet changes;
+        changes.changed_files = std::move(changed);
+        changes.invalidated_files = std::move(invalidated);
+        for (const auto& path : tree.at("removedFiles").array())
+            changes.removed_files.push_back(path.string());
+        changes.source_version = static_cast<std::uint64_t>(tree.at("sourceVersion").integer());
+        changes.revision = revision;
+        auto result = changes.to_json().object();
+        result.emplace("entityId", entity_id);
+        if (project_state_.facade) {
+            if (const auto type = project_state_.facade->query()->data_type(entity_id))
+                result.emplace("type", type_detail(*type));
+            for (const auto& file : project_state_.facade->query()->data_type_files()) {
                 if (file.id != entity_id)
                     continue;
-                result.object().emplace("fileBinding", type_file_value(file));
+                result.emplace("fileBinding", type_file_value(file));
                 break;
             }
         }
-        return result;
+        return JsonValue{std::move(result)};
     }
 
     /// Moves ordered type members to one file while removing duplicate ownership from previous bindings.
     [[nodiscard]] std::uint64_t rebind_type_file_members(std::string_view file_id,
                                                          const std::vector<std::string>& type_ids) {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
-        auto latest_revision = facade_->query()->current_revision().value;
-        for (auto binding : facade_->query()->data_type_files()) {
+        auto latest_revision = project_state_.facade->query()->current_revision().value;
+        for (auto binding : project_state_.facade->query()->data_type_files()) {
             if (binding.id == file_id)
                 continue;
             const auto original_size = binding.type_ids.size();
@@ -6672,24 +6008,24 @@ private:
             if (binding.type_ids.size() == original_size)
                 continue;
             if (binding.type_ids.empty()) {
-                const auto removed = facade_->remove_data_type_file(binding.id);
+                const auto removed = project_state_.facade->remove_data_type_file(binding.id);
                 if (!removed)
                     throw RpcError{-32001, removed.error().message};
                 latest_revision = removed->value;
             } else {
-                const auto updated = facade_->upsert_data_type_file(std::move(binding));
+                const auto updated = project_state_.facade->upsert_data_type_file(std::move(binding));
                 if (!updated)
                     throw RpcError{-32001, updated.error().message};
                 latest_revision = updated->value;
             }
         }
         for (const auto& type_id : type_ids) {
-            const auto type = facade_->query()->data_type(type_id);
+            const auto type = project_state_.facade->query()->data_type(type_id);
             if (!type || type->file_id == file_id)
                 continue;
             auto moved = *type;
             moved.file_id = std::string(file_id);
-            const auto updated = facade_->upsert_data_type(std::move(moved));
+            const auto updated = project_state_.facade->upsert_data_type(std::move(moved));
             if (!updated)
                 throw RpcError{-32001, updated.error().message};
             latest_revision = updated->value;
@@ -6699,17 +6035,17 @@ private:
 
     /// Creates a new type and an optional generated-file binding.
     [[nodiscard]] JsonValue type_create(const JsonValue& params) {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         auto type = parse_type_descriptor(params);
         if (type.id.empty())
-            type.id = "type." + type.name + "." + std::to_string(++marker_sequence_);
-        if (facade_->query()->data_type(type.id))
+            type.id = "type." + type.name + "." + std::to_string(++listing_state_.marker_sequence);
+        if (project_state_.facade->query()->data_type(type.id))
             throw RpcError{-32602, "Data type ID already exists: " + type.id};
         if (type.file_id.empty()) {
             type.file_id = "type-file." + type.id;
         }
-        auto files = facade_->query()->data_type_files();
+        auto files = project_state_.facade->query()->data_type_files();
         auto file = std::ranges::find_if(files, [&](const auto& candidate) { return candidate.id == type.file_id; });
         core::DataTypeFileBinding binding;
         if (file == files.end()) {
@@ -6722,7 +6058,7 @@ private:
             if (std::ranges::find(binding.type_ids, type.id) == binding.type_ids.end())
                 binding.type_ids.push_back(type.id);
         }
-        const auto revision = facade_->upsert_data_type_with_file(type, std::move(binding));
+        const auto revision = project_state_.facade->upsert_data_type_with_file(type, std::move(binding));
         if (!revision)
             throw RpcError{-32001, revision.error().message};
         return type_mutation_result(type.id, revision->value);
@@ -6730,10 +6066,10 @@ private:
 
     /// Updates a type and target binding, then removes its emptied previous header.
     [[nodiscard]] JsonValue type_update(const JsonValue& params) {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto id = required_string(params, "typeId");
-        const auto existing = facade_->query()->data_type(id);
+        const auto existing = project_state_.facade->query()->data_type(id);
         if (!existing)
             throw RpcError{-32602, "Unknown data type: " + id};
         if (const auto expected = expected_revision(params); expected && expected->value != existing->revision)
@@ -6753,7 +6089,7 @@ private:
             if (!requested_path->is_string())
                 throw RpcError{-32602, "relativePath must be a string"};
             const auto path = validated_type_path(requested_path->string());
-            const auto bindings = facade_->query()->data_type_files();
+            const auto bindings = project_state_.facade->query()->data_type_files();
             const auto matching =
                 std::ranges::find(bindings, path, [](const auto& file) { return file.relative_path; });
             if (matching != bindings.end()) {
@@ -6762,7 +6098,7 @@ private:
             } else {
                 std::string generated_id;
                 do {
-                    generated_id = "type-file." + id + "." + std::to_string(++marker_sequence_);
+                    generated_id = "type-file." + id + "." + std::to_string(++listing_state_.marker_sequence);
                 } while (std::ranges::any_of(bindings, [&](const auto& file) { return file.id == generated_id; }));
                 type.file_id = generated_id;
                 target_binding = core::DataTypeFileBinding{generated_id, path, {id}, true};
@@ -6771,7 +6107,7 @@ private:
         }
         const auto new_file_id = type.file_id;
         if (!new_file_id.empty() && !target_binding) {
-            const auto bindings = facade_->query()->data_type_files();
+            const auto bindings = project_state_.facade->query()->data_type_files();
             const auto target = std::ranges::find(bindings, new_file_id, [](const auto& file) { return file.id; });
             if (target == bindings.end())
                 throw RpcError{-32602, "Unknown target type file: " + new_file_id};
@@ -6792,33 +6128,34 @@ private:
                 target_binding_changed = true;
             }
         }
-        const auto revision = target_binding_changed ? facade_->upsert_data_type_with_file(type, target_binding)
-                                                     : facade_->upsert_data_type(type);
+        const auto revision = target_binding_changed
+                                  ? project_state_.facade->upsert_data_type_with_file(type, target_binding)
+                                  : project_state_.facade->upsert_data_type(type);
         if (!revision)
             throw RpcError{-32001, revision.error().message};
         auto latest_revision = revision->value;
         if (previous_file_id != new_file_id) {
-            auto bindings = facade_->query()->data_type_files();
+            auto bindings = project_state_.facade->query()->data_type_files();
             for (auto& binding : bindings) {
                 const auto old_member = std::ranges::find(binding.type_ids, id);
                 if (binding.id == previous_file_id && old_member != binding.type_ids.end()) {
                     binding.type_ids.erase(old_member);
-                    const auto file_revision = facade_->upsert_data_type_file(std::move(binding));
+                    const auto file_revision = project_state_.facade->upsert_data_type_file(std::move(binding));
                     if (!file_revision)
                         throw RpcError{-32001, file_revision.error().message};
                     latest_revision = file_revision->value;
                 } else if (binding.id == new_file_id && old_member == binding.type_ids.end()) {
                     binding.type_ids.push_back(id);
-                    const auto file_revision = facade_->upsert_data_type_file(std::move(binding));
+                    const auto file_revision = project_state_.facade->upsert_data_type_file(std::move(binding));
                     if (!file_revision)
                         throw RpcError{-32001, file_revision.error().message};
                     latest_revision = file_revision->value;
                 }
             }
-            for (const auto& binding : facade_->query()->data_type_files()) {
+            for (const auto& binding : project_state_.facade->query()->data_type_files()) {
                 if (binding.id != previous_file_id || !binding.type_ids.empty())
                     continue;
-                const auto file_revision = facade_->remove_data_type_file(binding.id);
+                const auto file_revision = project_state_.facade->remove_data_type_file(binding.id);
                 if (!file_revision)
                     throw RpcError{-32001, file_revision.error().message};
                 latest_revision = file_revision->value;
@@ -6829,15 +6166,15 @@ private:
 
     /// Removes one type after rejecting projected dependents.
     [[nodiscard]] JsonValue type_delete(const JsonValue& params) {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto id = required_string(params, "typeId");
-        if (!facade_->query()->data_type(id))
+        if (!project_state_.facade->query()->data_type(id))
             throw RpcError{-32602, "Unknown data type: " + id};
         if (const auto expected = expected_revision(params);
-            expected && expected->value != facade_->query()->data_type(id)->revision)
+            expected && expected->value != project_state_.facade->query()->data_type(id)->revision)
             throw RpcError{-32602, "Stale data type revision for " + id};
-        for (const auto& type : facade_->query()->data_types())
+        for (const auto& type : project_state_.facade->query()->data_types())
             if (type.id != id &&
                 (type.element_type == id ||
                  std::ranges::any_of(type.fields, [&](const auto& field) { return field.type_id == id; }) ||
@@ -6846,16 +6183,16 @@ private:
                    std::ranges::any_of(type.function_signature->parameters,
                                        [&](const auto& parameter) { return parameter.type_id == id; })))))
                 throw RpcError{-32602, "Data type has dependents: " + type.id};
-        const auto revision = facade_->remove_data_type(id);
+        const auto revision = project_state_.facade->remove_data_type(id);
         if (!revision)
             throw RpcError{-32001, revision.error().message};
         auto latest_revision = revision->value;
-        for (auto file : facade_->query()->data_type_files()) {
+        for (auto file : project_state_.facade->query()->data_type_files()) {
             const auto iterator = std::ranges::find(file.type_ids, id);
             if (iterator == file.type_ids.end())
                 continue;
             file.type_ids.erase(iterator);
-            const auto file_revision = facade_->upsert_data_type_file(std::move(file));
+            const auto file_revision = project_state_.facade->upsert_data_type_file(std::move(file));
             if (!file_revision)
                 throw RpcError{-32001, file_revision.error().message};
             latest_revision = file_revision->value;
@@ -6866,12 +6203,12 @@ private:
     /// Returns all generated type-file bindings from the canonical projection.
     [[nodiscard]] JsonValue type_file_list(const JsonValue& params) const {
         JsonValue::Array result;
-        if (!facade_)
+        if (!project_state_.facade)
             return result;
         const auto* requested = params.find("fileId");
         if (requested != nullptr && !requested->is_string())
             throw RpcError{-32602, "fileId must be a string"};
-        for (const auto& file : facade_->query()->data_type_files()) {
+        for (const auto& file : project_state_.facade->query()->data_type_files()) {
             if (requested != nullptr && file.id != requested->string())
                 continue;
             result.push_back(type_file_value(file));
@@ -6881,7 +6218,7 @@ private:
 
     /// Creates one generated type header binding.
     [[nodiscard]] JsonValue type_file_create(const JsonValue& params) {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto& value = params.find("file") != nullptr ? *params.find("file") : params;
         const auto path = validated_type_path(descriptor_string(value, "relativePath"));
@@ -6892,21 +6229,22 @@ private:
             ids = members->array();
         }
         core::DataTypeFileBinding file{
-            descriptor_string(value, "fileId",
-                              descriptor_string(value, "id", "type-file." + std::to_string(++marker_sequence_))),
+            descriptor_string(
+                value, "fileId",
+                descriptor_string(value, "id", "type-file." + std::to_string(++listing_state_.marker_sequence))),
             path,
             {},
             true};
         for (const auto& id : ids) {
-            if (!id.is_string() || !facade_->query()->data_type(id.string()))
+            if (!id.is_string() || !project_state_.facade->query()->data_type(id.string()))
                 throw RpcError{-32602, "Type file references an unknown type"};
             file.type_ids.push_back(id.string());
         }
         const auto file_id = file.id;
-        const auto revision = facade_->upsert_data_type_file(std::move(file));
+        const auto revision = project_state_.facade->upsert_data_type_file(std::move(file));
         if (!revision)
             throw RpcError{-32001, revision.error().message};
-        const auto bindings = facade_->query()->data_type_files();
+        const auto bindings = project_state_.facade->query()->data_type_files();
         const auto saved =
             std::ranges::find_if(bindings, [&](const auto& candidate) { return candidate.id == file_id; });
         if (saved == bindings.end())
@@ -6917,13 +6255,13 @@ private:
 
     /// Replaces one generated type-file binding and its ordered members.
     [[nodiscard]] JsonValue type_file_update(const JsonValue& params) {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto& value = params.find("file") != nullptr ? *params.find("file") : params;
         const auto id = descriptor_string(value, "fileId", descriptor_string(value, "id"));
         if (id.empty())
             throw RpcError{-32602, "Type file ID is required"};
-        const auto files = facade_->query()->data_type_files();
+        const auto files = project_state_.facade->query()->data_type_files();
         auto existing = std::ranges::find_if(files, [&](const auto& file) { return file.id == id; });
         if (existing == files.end())
             throw RpcError{-32602, "Unknown type file: " + id};
@@ -6936,12 +6274,12 @@ private:
                 throw RpcError{-32602, "file.typeIds must be an array"};
             file.type_ids.clear();
             for (const auto& member : members->array()) {
-                if (!member.is_string() || !facade_->query()->data_type(member.string()))
+                if (!member.is_string() || !project_state_.facade->query()->data_type(member.string()))
                     throw RpcError{-32602, "Type file references an unknown type"};
                 file.type_ids.push_back(member.string());
             }
         }
-        const auto revision = facade_->upsert_data_type_file(file);
+        const auto revision = project_state_.facade->upsert_data_type_file(file);
         if (!revision)
             throw RpcError{-32001, revision.error().message};
         const auto latest_revision = rebind_type_file_members(id, file.type_ids);
@@ -6950,16 +6288,16 @@ private:
 
     /// Deletes an empty generated type-file binding.
     [[nodiscard]] JsonValue type_file_delete(const JsonValue& params) {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto id = required_string(params, "fileId");
-        const auto files = facade_->query()->data_type_files();
+        const auto files = project_state_.facade->query()->data_type_files();
         const auto iterator = std::ranges::find_if(files, [&](const auto& file) { return file.id == id; });
         if (iterator == files.end())
             throw RpcError{-32602, "Unknown type file: " + id};
         if (const auto expected = expected_revision(params); expected && expected->value != iterator->revision)
             throw RpcError{-32602, "Stale type file revision for " + id};
-        auto latest_revision = facade_->query()->current_revision();
+        auto latest_revision = project_state_.facade->query()->current_revision();
         if (!iterator->type_ids.empty()) {
             const auto* reassignment = params.find("reassignFileId");
             if (reassignment == nullptr || !reassignment->is_string() || reassignment->string().empty())
@@ -6973,21 +6311,21 @@ private:
             for (const auto& type_id : iterator->type_ids) {
                 if (std::ranges::find(target.type_ids, type_id) == target.type_ids.end())
                     target.type_ids.push_back(type_id);
-                if (const auto type = facade_->query()->data_type(type_id)) {
+                if (const auto type = project_state_.facade->query()->data_type(type_id)) {
                     auto moved = *type;
                     moved.file_id = target_id;
-                    const auto type_revision = facade_->upsert_data_type(std::move(moved));
+                    const auto type_revision = project_state_.facade->upsert_data_type(std::move(moved));
                     if (!type_revision)
                         throw RpcError{-32001, type_revision.error().message};
                     latest_revision = *type_revision;
                 }
             }
-            const auto target_revision = facade_->upsert_data_type_file(std::move(target));
+            const auto target_revision = project_state_.facade->upsert_data_type_file(std::move(target));
             if (!target_revision)
                 throw RpcError{-32001, target_revision.error().message};
             latest_revision = *target_revision;
         }
-        const auto revision = facade_->remove_data_type_file(id);
+        const auto revision = project_state_.facade->remove_data_type_file(id);
         if (!revision)
             throw RpcError{-32001, revision.error().message};
         latest_revision = *revision;
@@ -6996,17 +6334,17 @@ private:
 
     /// Computes projected type/function/file impact before an edit is committed.
     [[nodiscard]] JsonValue type_impact(const JsonValue& params) const {
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         const auto id = required_string(params, "typeId");
-        if (!facade_->query()->data_type(id))
+        if (!project_state_.facade->query()->data_type(id))
             throw RpcError{-32602, "Unknown data type: " + id};
         JsonValue::Array types;
         JsonValue::Array functions;
         JsonValue::Array files;
         JsonValue::Array affected_paths;
         JsonValue::Array references;
-        for (const auto& type : facade_->query()->data_types()) {
+        for (const auto& type : project_state_.facade->query()->data_types()) {
             if (type.id == id || type.element_type == id ||
                 std::ranges::any_of(type.fields, [&](const auto& field) { return field.type_id == id; }) ||
                 (type.function_signature &&
@@ -7015,7 +6353,7 @@ private:
                                       [&](const auto& parameter) { return parameter.type_id == id; }))))
                 types.emplace_back(type.id);
         }
-        for (const auto& binding : facade_->query()->data_type_files()) {
+        for (const auto& binding : project_state_.facade->query()->data_type_files()) {
             if (std::ranges::find(binding.type_ids, id) != binding.type_ids.end() ||
                 std::ranges::any_of(types, [&](const auto& affected) {
                     return std::ranges::find(binding.type_ids, affected.string()) != binding.type_ids.end();
@@ -7024,7 +6362,7 @@ private:
                 affected_paths.emplace_back(binding.relative_path);
             }
         }
-        for (const auto& function : facade_->query()->functions()) {
+        for (const auto& function : project_state_.facade->query()->functions()) {
             if (function.signature && (function.signature->return_type.value() == id ||
                                        std::ranges::any_of(function.signature->parameters, [&](const auto& parameter) {
                                            return parameter.type.value() == id;
@@ -7133,7 +6471,8 @@ private:
         };
         std::map<std::string, std::vector<SearchCandidate>> pages;
         std::map<std::string, std::int64_t> category_counts;
-        const auto query_view = facade_ ? facade_->query() : std::shared_ptr<const core::contracts::IProjectQuery>{};
+        const auto query_view = project_state_.facade ? project_state_.facade->query()
+                                                      : std::shared_ptr<const core::contracts::IProjectQuery>{};
         const auto entity_last_modified = [&query_view](std::string_view id) {
             return query_view ? query_view->last_modified_at(id).value_or(0) : std::uint64_t{};
         };
@@ -7165,7 +6504,7 @@ private:
         JsonValue::Array results;
         const auto source_target = [&](std::string_view relative_path, std::int64_t line, std::int64_t column) {
             return object({{"kind", "source"},
-                           {"file", (std::filesystem::path(descriptor_.rootPath) / "recode" /
+                           {"file", (std::filesystem::path(project_state_.descriptor.rootPath) / "recode" /
                                      std::filesystem::path(relative_path))
                                         .generic_string()},
                            {"line", line},
@@ -7174,7 +6513,7 @@ private:
         const auto source_navigation = [&](std::string_view relative_path, std::string_view entity_id,
                                            std::string_view entity_type) {
             const auto absolute_path =
-                (std::filesystem::path(descriptor_.rootPath) / "recode" / relative_path).generic_string();
+                (std::filesystem::path(project_state_.descriptor.rootPath) / "recode" / relative_path).generic_string();
             auto navigation = source_target(relative_path, std::int64_t{0}, std::int64_t{0});
             const auto mapping = source_map(object({{"documentPath", absolute_path}}));
             for (const auto& entry : mapping.at("entries").array()) {
@@ -7186,7 +6525,7 @@ private:
             }
             return navigation;
         };
-        for (const auto& function : functions_) {
+        for (const auto& function : query_state_.functions) {
             const auto name = function.name.empty() ? function.key.entity.value() : function.name;
             if ((filter == "all" || filter == "functions") && query_matches(name))
                 add_result(object(
@@ -7198,7 +6537,7 @@ private:
                      {"detail", "native function"},
                      {"lastModified", static_cast<std::int64_t>(entity_last_modified(function.key.entity.value()))},
                      {"navigation", object({{"kind", "listing"},
-                                            {"imageId", image_id_},
+                                            {"imageId", query_state_.image_id},
                                             {"address", address_string(function.key.entry)}})}}));
         }
         if (query_view) {
@@ -7209,16 +6548,16 @@ private:
                     continue;
                 const auto address = symbol.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0});
                 const auto imported = symbol.id.value().starts_with("import-");
-                add_result(object(
-                    {{"id", symbol.id.value()},
-                     {"kind", "functions"},
-                     {"entityKind", "functions"},
-                     {"category", imported ? "import" : "export"},
-                     {"name", symbol.name},
-                     {"detail", imported ? "external symbol" : "exported symbol"},
-                     {"lastModified", static_cast<std::int64_t>(entity_last_modified(symbol.id.value()))},
-                     {"navigation",
-                      object({{"kind", "listing"}, {"imageId", image_id_}, {"address", address_string(address)}})}}));
+                add_result(object({{"id", symbol.id.value()},
+                                   {"kind", "functions"},
+                                   {"entityKind", "functions"},
+                                   {"category", imported ? "import" : "export"},
+                                   {"name", symbol.name},
+                                   {"detail", imported ? "external symbol" : "exported symbol"},
+                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(symbol.id.value()))},
+                                   {"navigation", object({{"kind", "listing"},
+                                                          {"imageId", query_state_.image_id},
+                                                          {"address", address_string(address)}})}}));
             }
             if (filter == "all" || filter == "strings") {
                 for (const auto& symbol : query_view->symbols()) {
@@ -7234,12 +6573,12 @@ private:
                                 {"detail", "native data string"},
                                 {"lastModified", static_cast<std::int64_t>(entity_last_modified(symbol.id.value()))},
                                 {"navigation", object({{"kind", "listing"},
-                                                       {"imageId", image_id_},
+                                                       {"imageId", query_state_.image_id},
                                                        {"address", address_string(*symbol.address)}})}}));
                 }
             }
             if (filter == "all" || filter == "bookmarks") {
-                for (const auto& bookmark : bookmarks_) {
+                for (const auto& bookmark : listing_state_.bookmarks) {
                     if (!lowered_query.empty() &&
                         !query_matches(bookmark.at("id").string() + " " + bookmark.at("comment").string() + " " +
                                        bookmark.at("address").string()))
@@ -7252,12 +6591,12 @@ private:
                                        {"comment", bookmark.at("comment")},
                                        {"lastModified", bookmark.at("lastModified")},
                                        {"navigation", object({{"kind", "listing"},
-                                                              {"imageId", image_id_},
+                                                              {"imageId", query_state_.image_id},
                                                               {"address", bookmark.at("address")}})}}));
                 }
             }
             if (filter == "all" || filter == "breakpoints") {
-                for (const auto& breakpoint : breakpoints_) {
+                for (const auto& breakpoint : listing_state_.breakpoints) {
                     if (!lowered_query.empty() &&
                         !query_matches(breakpoint.at("name").string() + " " + breakpoint.at("id").string() + " " +
                                        breakpoint.at("entryId").string() + " " + breakpoint.at("address").string()))
@@ -7269,7 +6608,7 @@ private:
                                        {"detail", breakpoint.at("address")},
                                        {"lastModified", breakpoint.at("lastModified")},
                                        {"navigation", object({{"kind", "listing"},
-                                                              {"imageId", image_id_},
+                                                              {"imageId", query_state_.image_id},
                                                               {"address", breakpoint.at("address")}})}}));
                 }
                 // Live memory watchpoints are session-owned rather than PE-owned, so enumerate them on demand.
@@ -7292,15 +6631,15 @@ private:
                             if (!lowered_query.empty() &&
                                 !query_matches(name + " " + id + " " + address + " " + detail))
                                 continue;
-                            add_result(object(
-                                {{"id", id},
-                                 {"kind", "breakpoints"},
-                                 {"entityKind", "breakpoints"},
-                                 {"name", name},
-                                 {"detail", detail},
-                                 {"lastModified", std::int64_t{0}},
-                                 {"navigation",
-                                  object({{"kind", "listing"}, {"imageId", image_id_}, {"address", address}})}}));
+                            add_result(object({{"id", id},
+                                               {"kind", "breakpoints"},
+                                               {"entityKind", "breakpoints"},
+                                               {"name", name},
+                                               {"detail", detail},
+                                               {"lastModified", std::int64_t{0}},
+                                               {"navigation", object({{"kind", "listing"},
+                                                                      {"imageId", query_state_.image_id},
+                                                                      {"address", address}})}}));
                         }
                     }
                 } catch (const std::exception& error) {
@@ -7423,17 +6762,17 @@ private:
         const auto id = required_string(params, "id");
         const auto kind = required_string(params, "kind");
         if (kind == "bookmarks") {
-            const auto iterator =
-                std::ranges::find(bookmarks_, id, [](const auto& bookmark) { return bookmark.at("id").string(); });
-            if (iterator == bookmarks_.end())
+            const auto iterator = std::ranges::find(listing_state_.bookmarks, id,
+                                                    [](const auto& bookmark) { return bookmark.at("id").string(); });
+            if (iterator == listing_state_.bookmarks.end())
                 throw RpcError{-32602, "Unknown bookmark"};
-            bookmarks_.erase(iterator);
+            listing_state_.bookmarks.erase(iterator);
             return object({{"deletedId", id}});
         }
         if (kind == "breakpoints") {
             const auto iterator = std::ranges::find(
-                breakpoints_, id, [](const auto& breakpoint) { return breakpoint.at("id").string(); });
-            if (iterator == breakpoints_.end()) {
+                listing_state_.breakpoints, id, [](const auto& breakpoint) { return breakpoint.at("id").string(); });
+            if (iterator == listing_state_.breakpoints.end()) {
                 constexpr std::string_view prefix{"watchpoint."};
                 const auto separator = id.rfind('.');
                 if (!id.starts_with(prefix) || separator == std::string::npos || separator <= prefix.size())
@@ -7451,7 +6790,7 @@ private:
                 return object({{"deletedId", id}});
             }
             const auto address = iterator->at("address").string();
-            breakpoints_.erase(iterator);
+            listing_state_.breakpoints.erase(iterator);
             synchronize_listing_address(address, false);
             return object({{"deletedId", id}});
         }
@@ -7471,12 +6810,12 @@ private:
     /// Returns exact generated source ranges for one stable entity and marks declaration locations.
     [[nodiscard]] JsonValue symbol_references(const JsonValue& params) const {
         const auto symbol_id = required_string(params, "symbolId");
-        if (!facade_)
+        if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
         // Stable IDs may belong to canonical type children or generated locals, not only indexed code symbols.
-        auto known_symbol = std::ranges::any_of(facade_->query()->symbols(),
+        auto known_symbol = std::ranges::any_of(project_state_.facade->query()->symbols(),
                                                 [&](const auto& symbol) { return symbol.id.value() == symbol_id; });
-        const auto data_types = facade_->query()->data_types();
+        const auto data_types = project_state_.facade->query()->data_types();
         for (const auto& type : data_types) {
             known_symbol =
                 known_symbol || type.id == symbol_id ||
@@ -7486,7 +6825,7 @@ private:
                 for (const auto& parameter : type.function_signature->parameters)
                     known_symbol = known_symbol || parameter.id == symbol_id;
         }
-        for (const auto& function : functions_) {
+        for (const auto& function : query_state_.functions) {
             known_symbol = known_symbol || function.key.entity.value() == symbol_id ||
                            std::ranges::any_of(function.variables,
                                                [&](const auto& variable) { return variable.id.value() == symbol_id; });
@@ -7496,21 +6835,21 @@ private:
                                    function.key.entity.value() + ".parameter." + std::to_string(index) == symbol_id;
         }
         // Address-derived globals are discovered from decompiler markup, not the canonical symbol index.
-        if (!known_symbol && generated_global_symbols_.empty())
-            generated_global_symbols_ = collect_generated_global_symbols();
-        known_symbol =
-            known_symbol || global_symbol_names_.contains(symbol_id) || generated_global_symbols_.contains(symbol_id);
+        if (!known_symbol && source_state_.repository.generated_global_symbols().empty())
+            source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols());
+        known_symbol = known_symbol || source_state_.global_symbol_names.contains(symbol_id) ||
+                       source_state_.repository.generated_global_symbols().contains(symbol_id);
         if (!known_symbol)
             throw RpcError{-32602, "Unknown symbol"};
 
-        const auto root = std::filesystem::path(descriptor_.rootPath) / "recode";
+        const auto root = std::filesystem::path(project_state_.descriptor.rootPath) / "recode";
         std::map<std::string, std::set<std::string>> type_declarations;
-        for (const auto& file : facade_->query()->data_type_files()) {
+        for (const auto& file : project_state_.facade->query()->data_type_files()) {
             const auto path = (root / file.relative_path).generic_string();
             auto& declarations = type_declarations[path];
             for (const auto& type_id : file.type_ids) {
                 declarations.insert(type_id);
-                const auto type = facade_->query()->data_type(type_id);
+                const auto type = project_state_.facade->query()->data_type(type_id);
                 if (!type)
                     continue;
                 for (const auto& field : type->fields)
@@ -7556,13 +6895,13 @@ private:
                     const auto* mapped_type_id = entry.find("typeId");
                     const auto referenced_type_id =
                         edit_target != nullptr && mapped_type_id != nullptr ? mapped_type_id->string() : entity_id;
-                    auto referenced_type = facade_->query()->data_type(referenced_type_id);
+                    auto referenced_type = project_state_.facade->query()->data_type(referenced_type_id);
                     std::set<std::string> visited_type_ids;
                     while (referenced_type &&
                            (referenced_type->kind == core::DataTypeKind::pointer ||
                             referenced_type->kind == core::DataTypeKind::array) &&
                            visited_type_ids.insert(referenced_type->id).second)
-                        referenced_type = facade_->query()->data_type(referenced_type->element_type);
+                        referenced_type = project_state_.facade->query()->data_type(referenced_type->element_type);
                     if (referenced_type && referenced_type->id == symbol_id) {
                         matches_referenced_type = true;
                         reference_entity_type = "type";
@@ -7609,14 +6948,16 @@ private:
         const auto global_path = (root / "globals" / "default.h").generic_string();
         const auto global_map = source_map(object({{"documentPath", global_path}}));
         append_document_references(global_path, "global-header", global_map.at("entries").array());
-        for (const auto& file : facade_->query()->data_type_files()) {
+        for (const auto& file : project_state_.facade->query()->data_type_files()) {
             const auto path = (root / file.relative_path).generic_string();
             const auto map = source_map(object({{"documentPath", path}}));
             append_document_references(path, "type-header", map.at("entries").array());
         }
-        for (const auto& function : functions_) {
-            const auto source_path = (root / function_source_relative_path(function, ".cpp")).generic_string();
-            const auto header_path = (root / function_source_relative_path(function, ".h")).generic_string();
+        for (const auto& function : query_state_.functions) {
+            const auto source_path =
+                (root / GeneratedSourceRepository::function_source_relative_path(function, ".cpp")).generic_string();
+            const auto header_path =
+                (root / GeneratedSourceRepository::function_source_relative_path(function, ".h")).generic_string();
             // Direct artifact maps avoid rescanning the complete function index for each source document.
             const auto& artifact = generated_function_artifact(function);
             append_document_references(source_path, "function-source", artifact.entries);
@@ -7628,17 +6969,17 @@ private:
 
     /// Validates an image ID parameter against the loaded image.
     void validate_image(const JsonValue& params) const {
-        if (required_string(params, "imageId") != image_id_)
+        if (required_string(params, "imageId") != query_state_.image_id)
             throw RpcError{-32602, "Unknown image ID"};
     }
 
     /// Validates a listing entry/address pair against the indexed rows.
     void validate_entry(std::string_view entry, std::string_view address) const {
         const auto parsed = parse_address(address);
-        const auto iterator = std::ranges::find_if(instructions_, [&](const auto& instruction) {
+        const auto iterator = std::ranges::find_if(query_state_.instructions, [&](const auto& instruction) {
             return "entry." + address_string(instruction.key.address) == entry && instruction.key.address == parsed;
         });
-        if (iterator == instructions_.end())
+        if (iterator == query_state_.instructions.end())
             throw RpcError{-32602, "Listing entry and address do not identify the same instruction"};
     }
 
@@ -7656,22 +6997,27 @@ private:
 
     /// Returns the first projected instruction address or zero for an empty image.
     [[nodiscard]] std::string first_address() const {
-        return listing_rows_.empty() ? "0x0" : address_string(listing_row_address(listing_rows_.front()));
+        return query_state_.listing_rows.empty()
+                   ? "0x0"
+                   : address_string(listing_row_address(query_state_.listing_rows.front()));
     }
 
     /// Returns the last projected instruction address or zero for an empty image.
     [[nodiscard]] std::string last_address() const {
-        return listing_rows_.empty() ? "0x0" : address_string(listing_row_address(listing_rows_.back()));
+        return query_state_.listing_rows.empty()
+                   ? "0x0"
+                   : address_string(listing_row_address(query_state_.listing_rows.back()));
     }
 
     /// Returns the revision visible to generated-source consumers, including
     /// process-local variable renames that have no canonical event yet.
     [[nodiscard]] std::uint64_t source_version() const {
-        const auto canonical = facade_ ? facade_->query()->current_revision().value : std::uint64_t{};
-        return std::max(canonical, source_revision_);
+        const auto canonical =
+            project_state_.facade ? project_state_.facade->query()->current_revision().value : std::uint64_t{};
+        return std::max(canonical, source_state_.source_revision);
     }
 
-    /// Stores the frontend project identity without owning project resources.
+    /// Stores the frontend project identity while the runtime facade owns project resources.
     struct Descriptor final {
         std::string id;
         std::string name;
@@ -7682,39 +7028,58 @@ private:
         bool analysisComplete{};
     };
 
+    /// Groups project lifecycle values that are replaced or cleared together after open and close transitions.
+    struct ProjectLifecycleState final {
+        std::shared_ptr<api::ProjectFacade> facade;
+        Descriptor descriptor;
+        std::string cleanup_error;
+        bool analyzed{};
+    };
+
+    /// Keeps canonical query snapshots and their address indexes coherent under the backend request lock.
+    struct QueryIndexState final {
+        std::vector<core::FunctionSnapshot> functions;
+        std::vector<core::Instruction> instructions;
+        std::vector<core::Symbol> symbols;
+        std::vector<ListingRow> listing_rows;
+        std::vector<std::size_t> instruction_positions;
+        std::map<core::Address, std::size_t> function_index_by_entry;
+        std::map<core::Address, std::size_t> instruction_index_by_address;
+        std::vector<std::vector<std::size_t>> function_instruction_indices;
+        std::string image_id{"no-image"};
+        std::uint64_t preferred_image_base{};
+        mutable std::map<std::string, JsonValue::Array> instruction_pcode_cache;
+        mutable std::deque<std::string> instruction_pcode_cache_order;
+    };
+
+    /// Owns UI-facing listing markers, settings, and stable service timestamps independently of canonical facts.
+    struct ListingPresentationState final {
+        JsonValue::Array bookmarks;
+        JsonValue::Array breakpoints;
+        JsonValue settings{BackendService::default_settings()};
+        std::uint64_t listing_version{};
+        std::uint64_t marker_sequence{};
+        std::uint64_t service_timestamp{};
+    };
+
+    /// Owns process-local naming overlays and generated source artifacts layered over canonical project data.
+    struct SourcePresentationState final {
+        GeneratedSourceRepository repository;
+        std::map<std::string, std::pair<std::string, std::string>> function_renames;
+        std::map<std::string, std::pair<std::string, std::string>> variable_renames;
+        std::map<std::string, std::pair<std::string, std::string>> global_renames;
+        std::map<std::string, std::string> global_type_overrides;
+        mutable std::map<std::string, std::string> global_symbol_names;
+        mutable std::map<std::string, std::string> parameter_symbol_names;
+        std::uint64_t source_revision{};
+    };
+
     std::shared_ptr<project::RuntimeCore> runtime_;
     DebugSessionRegistry debug_sessions_;
-    std::shared_ptr<api::ProjectFacade> facade_;
-    Descriptor descriptor_;
-    std::vector<core::FunctionSnapshot> functions_;
-    std::vector<core::Instruction> instructions_;
-    mutable std::map<std::string, JsonValue::Array> instruction_pcode_cache_;
-    mutable std::deque<std::string> instruction_pcode_cache_order_;
-    std::vector<core::Symbol> symbols_;
-    std::vector<ListingRow> listing_rows_;
-    std::vector<std::size_t> instruction_positions_;
-    std::map<core::Address, std::size_t> function_index_by_entry_;
-    std::map<core::Address, std::size_t> instruction_index_by_address_;
-    std::vector<std::vector<std::size_t>> function_instruction_indices_;
-    JsonValue::Array bookmarks_;
-    JsonValue::Array breakpoints_;
-    JsonValue settings_{default_settings()};
-    std::string image_id_{"no-image"};
-    std::uint64_t preferred_image_base_{};
-    std::uint64_t listing_version_{};
-    std::uint64_t marker_sequence_{};
-    std::uint64_t service_timestamp_{};
-    std::uint64_t source_revision_{};
-    std::string cleanup_error_;
-    mutable std::map<std::string, GeneratedFunctionArtifact> source_artifacts_;
-    std::map<std::string, std::pair<std::string, std::string>> function_renames_;
-    std::map<std::string, std::pair<std::string, std::string>> variable_renames_;
-    std::map<std::string, std::pair<std::string, std::string>> global_renames_;
-    std::map<std::string, std::string> global_type_overrides_;
-    mutable std::map<std::string, std::string> global_symbol_names_;
-    mutable std::map<std::string, GeneratedGlobalSymbol> generated_global_symbols_;
-    mutable std::map<std::string, std::string> parameter_symbol_names_;
-    bool analyzed_{};
+    ProjectLifecycleState project_state_;
+    QueryIndexState query_state_;
+    ListingPresentationState listing_state_;
+    SourcePresentationState source_state_;
     mutable std::mutex mutex_;
 };
 
