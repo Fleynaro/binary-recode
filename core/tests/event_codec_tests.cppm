@@ -1,3 +1,4 @@
+// Module purpose: This module verifies event round-trip, deterministic encoding, and replay compatibility. The checks protect the shared core contracts that runtime persistence and analysis depend on.
 module;
 
 #include <gtest/gtest.h>

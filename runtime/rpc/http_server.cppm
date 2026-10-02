@@ -1,3 +1,4 @@
+// Module purpose: This module owns the platform socket listener for authenticated HTTP JSON-RPC requests, joining bounded parsing with the shared processor while keeping networking out of endpoint services.
 module;
 
 #if defined(_WIN32)

@@ -1,3 +1,4 @@
+// Module purpose: This module persists event identities, payloads, checkpoints, and materialized software-model rows in SQLite so projection state can be recovered durably.
 export module recode.runtime.storage.projection;
 
 import std;

@@ -1,3 +1,4 @@
+// Module purpose: This module records generated-source artifact additions, updates, and removals as a deterministic change set for incremental publication.
 export module recode.runtime.rpc.service.source.artifact_change_set;
 
 import recode.runtime.rpc.json;

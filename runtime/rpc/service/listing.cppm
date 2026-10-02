@@ -1,3 +1,4 @@
+// Module purpose: This module projects canonical snapshots into bounded listing rows, range and edge results, bookmarks, breakpoint state, and listing settings.
 export module recode.runtime.rpc.service.listing;
 
 import recode.core;

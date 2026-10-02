@@ -1,3 +1,4 @@
+// Module purpose: This module creates typed, replayable event payloads for function snapshots, signatures, and control-flow graph changes. Keeping the event schema in core allows durable history to rebuild projections without calling feature services.
 export module recode.core.events.function;
 
 import std;

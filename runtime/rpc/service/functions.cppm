@@ -1,3 +1,4 @@
+// Module purpose: This module implements function metadata and prototype endpoints, CFG and instruction queries, decompiler results, and related function operations using borrowed project snapshots.
 export module recode.runtime.rpc.service.functions;
 
 import recode.core;

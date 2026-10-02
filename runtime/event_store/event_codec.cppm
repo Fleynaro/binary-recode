@@ -1,3 +1,4 @@
+// Module purpose: This module encodes and decodes typed event envelopes deterministically so committed project changes can survive restart and replay.
 export module recode.runtime.event_store.codec;
 
 import std;

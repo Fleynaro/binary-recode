@@ -1,3 +1,4 @@
+// Module purpose: This module defines project lifecycle states and operation results so callers can distinguish successful transitions from load and initialization failures.
 export module recode.runtime.project.state;
 
 import std;

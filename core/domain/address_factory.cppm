@@ -1,3 +1,4 @@
+// Module purpose: This module defines construction and parsing of addresses while preserving their address-space identity. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
 export module recode.core.address_factory;
 
 import std;

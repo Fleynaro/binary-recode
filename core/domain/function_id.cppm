@@ -1,3 +1,4 @@
+// Module purpose: This module defines stable function identity used by matching and analysis. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
 export module recode.core.function_id;
 
 import std;

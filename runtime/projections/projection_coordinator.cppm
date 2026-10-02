@@ -1,3 +1,4 @@
+// Module purpose: This module applies each committed event to registered read models as one coordinated step, keeping query views aligned with event history.
 export module recode.runtime.projections.coordinator;
 
 import std;

@@ -1,3 +1,4 @@
+// Module purpose: This module defines stable JSON-RPC error values and conversion rules, keeping client-visible failure categories consistent across endpoints.
 export module recode.runtime.rpc.protocol.error;
 
 import recode.runtime.rpc.json;

@@ -1,3 +1,4 @@
+// Module purpose: This module defines relationships between instruction locations and their referenced targets. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
 export module recode.core.instruction_reference;
 
 import std;

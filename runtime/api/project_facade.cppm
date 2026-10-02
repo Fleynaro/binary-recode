@@ -1,3 +1,4 @@
+// Module purpose: This module exposes project operations through a narrow facade, hiding session composition from RPC and command callers.
 export module recode.runtime.api.project;
 
 import std;

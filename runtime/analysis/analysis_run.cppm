@@ -1,3 +1,4 @@
+// Module purpose: This module models one analyzer execution and its outcome, keeping progress, cancellation, and result state tied to the operation that produced them.
 export module recode.runtime.analysis.run;
 
 import std;

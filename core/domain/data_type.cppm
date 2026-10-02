@@ -1,3 +1,4 @@
+// Module purpose: This module defines the canonical immutable descriptor graph for primitive, aggregate, enum, pointer, array, and function types, preserving stable child identities across edits.
 export module recode.core.data_type;
 
 import std;

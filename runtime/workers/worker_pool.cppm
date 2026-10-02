@@ -1,3 +1,4 @@
+// Module purpose: This module owns bounded worker threads and deterministic priority scheduling, applying queue backpressure and propagating operation and trace context with each work item.
 export module recode.runtime.workers.pool;
 
 import std;

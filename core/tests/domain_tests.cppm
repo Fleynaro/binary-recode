@@ -1,3 +1,4 @@
+// Module purpose: This module verifies immutable domain-value invariants and address-aware analysis behavior. The checks protect the shared core contracts that runtime persistence and analysis depend on.
 module;
 
 #include <gtest/gtest.h>

@@ -1,3 +1,4 @@
+// Module purpose: This module coordinates native and legacy analysis, provider repair, and optional fact promotion while the project session retains commit serialization.
 export module recode.runtime.project.analysis.coordinator;
 
 import analyzer;

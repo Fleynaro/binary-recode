@@ -1,3 +1,4 @@
+// Module purpose: This module implements focused immutable-copy reads over the software-model projection, separate from event application and persistence.
 export module recode.runtime.projections.software_model.query;
 
 import recode.core;

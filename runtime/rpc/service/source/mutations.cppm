@@ -1,3 +1,4 @@
+// Module purpose: This module validates generated-source edits and commits accepted semantic changes through the project facade, preventing the generated view from becoming a second source of truth.
 export module recode.runtime.rpc.service.source.mutations;
 
 import recode.core;

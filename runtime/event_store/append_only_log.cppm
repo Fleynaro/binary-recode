@@ -1,3 +1,4 @@
+// Module purpose: This module owns framed append-only event-history I/O and torn-tail recovery, providing durable ordering independently of the storage backend.
 export module recode.runtime.event_store.log;
 
 import std;

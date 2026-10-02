@@ -1,3 +1,4 @@
+// Module purpose: This module verifies project-session loading, analysis, mutation, and lifecycle behavior so event history and owned resources remain consistent.
 module;
 
 #include <gtest/gtest.h>

@@ -1,3 +1,4 @@
+// Module purpose: This module provides a bounded operation-scoped progress channel so background work can report useful updates without unbounded accumulation.
 export module recode.runtime.workers.progress;
 
 import std;

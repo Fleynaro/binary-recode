@@ -1,3 +1,4 @@
+// Module purpose: This module defines the complete listing-row value and shared address projection over borrowed function, instruction, and symbol snapshots.
 export module recode.runtime.rpc.service.listing_row;
 
 import recode.core;

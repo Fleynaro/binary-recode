@@ -1,3 +1,4 @@
+// Module purpose: This module performs constant-time bearer-token comparison for HTTP requests, isolating credential validation from socket and method routing.
 export module recode.runtime.rpc.http.authentication;
 
 import std;

@@ -1,3 +1,4 @@
+// Module purpose: This module renders deterministic generated type and global headers from canonical descriptors, separate from RPC routing and project ownership.
 export module recode.runtime.rpc.service.source.text_builder;
 
 import recode.core;

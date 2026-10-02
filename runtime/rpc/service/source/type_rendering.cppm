@@ -1,3 +1,4 @@
+// Module purpose: This module maps canonical data-type descriptors to source-language declarations so generated headers reflect the shared type model.
 export module recode.runtime.rpc.service.source.type_rendering;
 
 import recode.core;

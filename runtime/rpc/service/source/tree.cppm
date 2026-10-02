@@ -1,3 +1,4 @@
+// Module purpose: This module publishes and reconciles generated source-tree files, removing stale paths while retaining backend ownership of semantic edits.
 export module recode.runtime.rpc.service.source.tree;
 
 import recode.core;

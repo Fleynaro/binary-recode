@@ -1,3 +1,4 @@
+// Module purpose: This module assembles source-map DTOs that connect generated locations to canonical addresses and symbols for editor navigation.
 export module recode.runtime.rpc.service.source.mapping;
 
 import recode.core;

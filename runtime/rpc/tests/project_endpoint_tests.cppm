@@ -1,3 +1,4 @@
+// Module purpose: This module verifies project status and lifecycle behavior exposed by project RPC endpoints.
 module;
 
 #include <gtest/gtest.h>

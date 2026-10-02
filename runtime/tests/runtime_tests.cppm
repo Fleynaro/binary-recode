@@ -1,3 +1,4 @@
+// Module purpose: This module verifies worker context propagation, event commit and replay, projection persistence, and trigger coalescing across runtime boundaries.
 module;
 
 #include <gtest/gtest.h>

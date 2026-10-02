@@ -1,3 +1,4 @@
+// Module purpose: This module owns process-wide runtime facilities shared by project sessions, including the worker pool and committed-event bus, giving them one lifecycle.
 export module recode.runtime.project.runtime_core;
 
 import std;

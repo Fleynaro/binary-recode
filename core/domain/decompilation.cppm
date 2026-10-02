@@ -1,3 +1,4 @@
+// Module purpose: This module defines decompiler output and source provenance used by analysis and navigation. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
 export module recode.core.decompilation;
 
 import std;

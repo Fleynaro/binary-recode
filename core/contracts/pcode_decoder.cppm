@@ -1,3 +1,4 @@
+// Module purpose: This module declares the machine-instruction to p-code decoding boundary. It keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without changing the core interface.
 export module recode.core.contracts.pcode_decoder;
 
 import std;

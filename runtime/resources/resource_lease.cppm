@@ -1,3 +1,4 @@
+// Module purpose: This module represents a scoped lease on a shared runtime resource, making acquisition and release follow explicit ownership.
 export module recode.runtime.resources.lease;
 
 import std;

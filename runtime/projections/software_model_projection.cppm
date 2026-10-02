@@ -1,3 +1,4 @@
+// Module purpose: This module materializes queryable memory, instruction, function, symbol, reference, and data-type state from committed events.
 export module recode.runtime.projections.software_model;
 
 import std;

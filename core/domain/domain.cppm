@@ -1,3 +1,4 @@
+// Module purpose: This is the public aggregate import for immutable core values, allowing services and runtime code to share canonical analysis concepts without importing implementations.
 export module recode.core.domain;
 
 export import recode.core.identifiers;

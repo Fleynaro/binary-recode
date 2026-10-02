@@ -1,3 +1,4 @@
+// Module purpose: This module verifies debugger p-code endpoint formatting and address semantics at the RPC boundary.
 module;
 
 #include <gtest/gtest.h>

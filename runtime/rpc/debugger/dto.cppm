@@ -1,3 +1,4 @@
+// Module purpose: This module converts debugger domain values to and from RPC DTOs, keeping wire-format concerns separate from debugger semantics.
 export module recode.runtime.rpc.debugger.dto;
 
 import recode.core;

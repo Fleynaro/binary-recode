@@ -1,3 +1,4 @@
+// Module purpose: This module defines processor and language metadata required to interpret decoded machine data. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
 export module recode.core.architecture;
 
 import std;

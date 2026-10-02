@@ -1,3 +1,4 @@
+// Module purpose: This module owns RPC-facing live and replay session records and routes operations to their backends, preserving session identity across requests.
 module;
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN

@@ -1,3 +1,4 @@
+// Module purpose: This module verifies core contract value ownership, validation, and result behavior. The checks protect the shared core contracts that runtime persistence and analysis depend on.
 module;
 
 #include <gtest/gtest.h>

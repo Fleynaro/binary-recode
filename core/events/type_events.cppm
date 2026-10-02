@@ -1,3 +1,4 @@
+// Module purpose: This module creates typed, replayable event payloads for canonical data-type snapshots and generated type-file bindings. Keeping the event schema in core allows durable history to rebuild projections without calling feature services.
 export module recode.core.events.type;
 
 import std;

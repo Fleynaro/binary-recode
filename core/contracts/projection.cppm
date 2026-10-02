@@ -1,3 +1,4 @@
+// Module purpose: This module declares the event-applied projection storage boundary. It keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without changing the core interface.
 export module recode.core.contracts.projection;
 
 import std;

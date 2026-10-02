@@ -1,3 +1,4 @@
+// Module purpose: This module declares the query boundary for function-identification databases. It keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without changing the core interface.
 export module recode.core.contracts.function_id_database;
 
 import std;

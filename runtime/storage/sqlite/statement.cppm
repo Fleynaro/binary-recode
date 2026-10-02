@@ -1,3 +1,4 @@
+// Module purpose: This module owns SQLite statement preparation, binding, stepping, and finalization so prepared database resources are always released safely.
 module;
 
 #include <sqlite3.h>

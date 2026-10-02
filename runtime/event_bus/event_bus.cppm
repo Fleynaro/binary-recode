@@ -1,3 +1,4 @@
+// Module purpose: This module publishes committed envelopes after projection application, allowing subscribers to react without becoming a command or persistence channel.
 export module recode.runtime.event_bus;
 
 import std;

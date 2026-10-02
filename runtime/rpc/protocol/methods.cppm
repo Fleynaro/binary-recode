@@ -1,3 +1,4 @@
+// Module purpose: This module catalogs RPC methods and metadata so dispatch can apply write-completion and generated-source invalidation behavior consistently.
 export module recode.runtime.rpc.protocol.methods;
 
 import std;

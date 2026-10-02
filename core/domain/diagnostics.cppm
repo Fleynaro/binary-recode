@@ -1,3 +1,4 @@
+// Module purpose: This module defines structured errors and diagnostics that cross core service boundaries. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
 export module recode.core.diagnostics;
 
 import std;

@@ -1,3 +1,4 @@
+// Module purpose: This module supervises isolated debugger worker processes and correlates framed responses and notifications, containing process-global debugger state per live session.
 module;
 
 #if defined(_WIN32)

@@ -1,3 +1,4 @@
+// Module purpose: This module materializes analyzer run status from committed events so clients can query analysis lifecycle independently from transient workers.
 export module recode.runtime.projections.analysis;
 
 import std;

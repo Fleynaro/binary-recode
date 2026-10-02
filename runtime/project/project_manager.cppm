@@ -1,3 +1,4 @@
+// Module purpose: This module owns open project sessions and coordinates selection and closure through one runtime entry point.
 export module recode.runtime.project.manager;
 
 import std;

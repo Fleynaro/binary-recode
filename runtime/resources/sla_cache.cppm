@@ -1,3 +1,4 @@
+// Module purpose: This module caches compiled SLEIGH specifications so decoder services can share loaded language resources safely.
 export module recode.runtime.resources.sla_cache;
 
 import std;

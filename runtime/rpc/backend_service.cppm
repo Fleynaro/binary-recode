@@ -1,3 +1,4 @@
+// Module purpose: This module composes RPC endpoint collaborators with project and debugger resources, retaining request serialization and ownership at the backend composition root.
 export module recode.runtime.rpc.backend_service;
 
 import recode.core;

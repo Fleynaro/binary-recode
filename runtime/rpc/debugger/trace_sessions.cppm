@@ -1,3 +1,4 @@
+// Module purpose: This module serves replay-debugger trace-session operations over RPC, mapping trace navigation without mixing it with live process ownership.
 export module recode.runtime.rpc.debugger.trace_sessions;
 
 import recode.core;

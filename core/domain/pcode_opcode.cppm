@@ -1,3 +1,4 @@
+// Module purpose: This module defines the canonical set of p-code operation codes understood by analysis services. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
 export module recode.core.pcode_opcode;
 
 import std;

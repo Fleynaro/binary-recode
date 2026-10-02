@@ -1,3 +1,4 @@
+// Module purpose: This module loads the primary binary and commits initial facts through session callbacks, keeping seed ordering and image initialization out of session orchestration.
 export module recode.runtime.project.loading.primary_binary_loader;
 
 import recode.core;

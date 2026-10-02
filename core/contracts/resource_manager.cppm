@@ -1,3 +1,4 @@
+// Module purpose: This module declares the shared compiled-resource acquisition and lease boundary. It keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without changing the core interface.
 export module recode.core.contracts.resource_manager;
 
 import std;

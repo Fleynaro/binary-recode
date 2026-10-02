@@ -1,3 +1,4 @@
+// Module purpose: This module runs triggered analyzers against revision-stamped snapshots and returns mutation proposals, leaving durable project commits to the serialized project commit lane.
 export module recode.runtime.analysis.scheduler;
 
 import std;

@@ -1,3 +1,4 @@
+// Module purpose: This module defines owning span and log value types shared by runtime telemetry APIs, avoiding vendor-specific SDK types in callers.
 export module recode.runtime.telemetry.types;
 
 import std;

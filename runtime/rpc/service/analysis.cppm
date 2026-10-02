@@ -1,3 +1,4 @@
+// Module purpose: This module maps the analyzer RPC catalog, selected options, and result lifecycle through a narrow callback supplied by the backend composition root.
 export module recode.runtime.rpc.service.analysis;
 
 import analyzer;

@@ -1,3 +1,4 @@
+// Module purpose: This module owns one project's event history, commit lane, projections, lock, and analysis lifecycle so mutations to that project's state remain serialized.
 export module recode.runtime.project.session;
 
 import std;

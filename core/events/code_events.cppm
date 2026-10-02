@@ -1,3 +1,4 @@
+// Module purpose: This module creates typed event drafts for instruction, basic-block, and code changes, preserving facts required to rebuild listing projections.
 export module recode.core.events.code;
 
 import std;

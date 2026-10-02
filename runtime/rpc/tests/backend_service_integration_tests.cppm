@@ -1,3 +1,4 @@
+// Module purpose: This module verifies backend RPC integration across function, listing, type, and search endpoints against canonical project state.
 module;
 
 #include <gtest/gtest.h>

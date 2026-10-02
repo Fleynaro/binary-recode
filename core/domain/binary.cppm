@@ -1,3 +1,4 @@
+// Module purpose: This module defines immutable identity and metadata for a loaded binary image, so project services can refer to the analyzed artifact without owning its loader.
 export module recode.core.binary;
 
 import std;

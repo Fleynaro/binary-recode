@@ -1,3 +1,4 @@
+// Module purpose: This module implements command handlers that translate validated application intent into project-facade calls and user-facing outcomes.
 export module recode.runtime.dispatcher.handlers;
 
 import std;

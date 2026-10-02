@@ -1,3 +1,4 @@
+// Module purpose: This module validates JSON-RPC envelopes and dispatches through the processor shared by stdio and HTTP, preserving one method behavior across transports.
 export module recode.runtime.rpc.server;
 
 import recode.runtime.rpc.json;

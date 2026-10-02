@@ -1,3 +1,4 @@
+// Module purpose: This module defines event drafts, committed envelopes, batches, deterministic fields, and checksums that make project changes durable and replayable.
 export module recode.core.events.event;
 
 import std;

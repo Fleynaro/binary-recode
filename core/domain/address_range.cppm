@@ -1,3 +1,4 @@
+// Module purpose: This module defines half-open address intervals used for bounded image and memory queries. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
 export module recode.core.address_range;
 
 import std;

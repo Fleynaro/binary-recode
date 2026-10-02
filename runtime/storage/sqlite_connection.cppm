@@ -1,3 +1,4 @@
+// Module purpose: This module owns SQLite connections through RAII and converts database failures into runtime errors, centralizing connection lifetime and diagnostics.
 module;
 
 #include <sqlite3.h>

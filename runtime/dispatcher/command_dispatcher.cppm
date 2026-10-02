@@ -1,3 +1,4 @@
+// Module purpose: This module routes application commands to handlers and the project facade, centralizing execution without moving domain behavior into transport code.
 export module recode.runtime.dispatcher.command;
 
 import std;

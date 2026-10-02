@@ -1,3 +1,4 @@
+// Module purpose: This module validates and converts shared RPC parameters so endpoint handlers receive checked inputs and report malformed requests consistently.
 export module recode.runtime.rpc.protocol.parameters;
 
 import recode.runtime.rpc.json;

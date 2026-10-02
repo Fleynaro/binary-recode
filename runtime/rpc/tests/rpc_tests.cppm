@@ -1,3 +1,4 @@
+// Module purpose: This module verifies JSON-RPC parsing, framing, and method-dispatch contracts shared by stdio and HTTP transports.
 module;
 
 #include <gtest/gtest.h>

@@ -1,3 +1,4 @@
+// Module purpose: This module adapts the established legacy analyzer profile to runtime contracts, preserving diagnostics and provider repair while making promotion policy explicit.
 export module recode.runtime.project.analysis.legacy_analysis_adapter;
 
 import analyzer;

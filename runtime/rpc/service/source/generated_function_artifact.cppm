@@ -1,3 +1,4 @@
+// Module purpose: This module defines generated-function artifact values that pair rendered source with address and source associations for navigation.
 export module recode.runtime.rpc.service.source.generated_function_artifact;
 
 import recode.core;

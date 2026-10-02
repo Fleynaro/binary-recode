@@ -1,3 +1,4 @@
+// Module purpose: This module defines debugger snapshots and transient stop/event values as target-independent domain data, keeping Windows APIs and remote debugger protocols out of core.
 export module recode.core.debugger;
 
 import std;
