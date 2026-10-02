@@ -1,4 +1,5 @@
-// Module purpose: This module composes RPC endpoint collaborators with project and debugger resources, retaining request serialization and ownership at the backend composition root.
+﻿// Module Purpose: Routes JSON-RPC requests into project, analysis, debugger, and trace-recording services.
+// It owns transport-to-domain validation and serialization while coordinators and providers own runtime behavior.
 export module recode.runtime.rpc.backend_service;
 
 import recode.core;
@@ -28,6 +29,8 @@ import recode.runtime.rpc.service.source.resolution;
 import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.high_pcode_simplifier;
+import recode.runtime.rpc.trace_recording;
+import recode.service.debugger.win_ttd.recorder;
 import analyzer;
 import std;
 
@@ -38,7 +41,10 @@ namespace legacy = recode::analyzer;
 namespace api = recode::runtime::api;
 namespace project = recode::runtime::project;
 namespace telemetry = recode::runtime::telemetry;
+namespace trace_model = recode::core::trace_recording;
+namespace ttd_recorder = recode::services::debugger::win_ttd::recorder;
 namespace source = recode::runtime::rpc::service::source;
+using recode::runtime::rpc::TraceRecordingCoordinator;
 using recode::runtime::rpc::service::AnalysisRpcService;
 using recode::runtime::rpc::service::FunctionRpcContext;
 using recode::runtime::rpc::service::FunctionRpcService;
@@ -73,10 +79,12 @@ public:
     /// Starts one process-wide runtime core and selects parent-managed or private-worker debugger ownership.
     /// @param debugger_hosting Worker-hosting mode used to create debugger sessions.
     explicit BackendService(DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers)
-        : runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting) {}
+        : runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting),
+          trace_recording_(create_trace_recorder()) {}
 
     /// Closes the active project before the runtime worker pool is destroyed.
     ~BackendService() {
+        trace_recording_.shutdown();
         debug_sessions_.shutdown();
         close_project();
     }
@@ -90,6 +98,11 @@ public:
     /// Stops all core debugger threads while the RPC notification transport is still alive.
     void shutdown_debugger() noexcept {
         debug_sessions_.shutdown();
+    }
+
+    /// Stops an active recorder before telemetry and HTTP transports are shut down.
+    void shutdown_trace_recording() noexcept {
+        trace_recording_.shutdown();
     }
 
     /// Dispatches one validated method under the lock that protects all service state and returns its JSON result.
@@ -114,6 +127,8 @@ public:
                 static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(waited).count()));
             lock_wait_span.result("acquired");
         }
+        if (method.starts_with("traceRecorder/"))
+            return trace_recording_rpc(method, params);
         if (method.starts_with("debug/")) {
             auto result = debug_sessions_.handle(method, params);
             if (method == "debug/launch" || method == "debug/attach") {
@@ -232,6 +247,450 @@ public:
 private:
     /// Maximum number of instruction p-code responses retained in the backend cache.
     static constexpr std::size_t instruction_pcode_cache_limit = 4096U;
+
+    /// Creates the Windows TTD adapter while keeping the backend service dependent on the generic recorder contract.
+    [[nodiscard]] static std::shared_ptr<core::contracts::ITraceRecorder> create_trace_recorder() {
+        auto recorder = ttd_recorder::create_win_ttd_recorder();
+        if (!recorder)
+            throw std::runtime_error(recorder.error().message);
+        return std::move(*recorder);
+    }
+
+    /// Converts a UTF-8 RPC path to the current platform's filesystem representation.
+    [[nodiscard]] static std::filesystem::path trace_path(std::string_view value) {
+        return std::filesystem::u8path(value.begin(), value.end());
+    }
+
+    /// Converts a filesystem path to UTF-8 for stable frontend transport.
+    [[nodiscard]] static std::string path_utf8(const std::filesystem::path& value) {
+        const auto encoded = value.generic_u8string();
+        return {reinterpret_cast<const char*>(encoded.data()), encoded.size()};
+    }
+
+    /// Parses provider-defined setting values as bounded opaque strings.
+    [[nodiscard]] static trace_model::ProviderConfiguration trace_provider_configuration(const JsonValue* value) {
+        trace_model::ProviderConfiguration configuration;
+        if (value == nullptr || value->is_null())
+            return configuration;
+        if (!value->is_object())
+            throw RpcError{-32602, "providerConfiguration must be an object."};
+        for (const auto& [key, setting] : value->object()) {
+            if (key.empty() || key.size() > 64U || !setting.is_string() || setting.string().size() > 32768U)
+                throw RpcError{-32602, "Provider settings must have short keys and string values."};
+            configuration.emplace(key, setting.string());
+        }
+        return configuration;
+    }
+
+    /// Parses a required array of bounded non-empty strings for arguments or module filters.
+    [[nodiscard]] static std::vector<std::string> trace_string_array(const JsonValue& object, std::string_view key,
+                                                                     bool allow_empty_values = true) {
+        const auto* value = object.find(key);
+        if (value == nullptr)
+            return {};
+        if (!value->is_array() || value->array().size() > 512U)
+            throw RpcError{-32602, std::string(key) + " must be an array with at most 512 entries."};
+        std::vector<std::string> result;
+        result.reserve(value->array().size());
+        for (const auto& item : value->array()) {
+            if (!item.is_string() || item.string().size() > 32768U || (!allow_empty_values && item.string().empty()))
+                throw RpcError{-32602, std::string(key) + " contains an invalid string entry."};
+            result.push_back(item.string());
+        }
+        return result;
+    }
+
+    /// Parses an optional JSON integer without accepting fractional or string coercions.
+    [[nodiscard]] static std::optional<std::int64_t> trace_optional_integer(const JsonValue& object,
+                                                                            std::string_view key) {
+        const auto* value = object.find(key);
+        if (value == nullptr || value->is_null())
+            return std::nullopt;
+        if (!value->is_number())
+            throw RpcError{-32602, std::string(key) + " must be an integer."};
+        try {
+            const auto parsed = value->integer();
+            if (const auto* floating = std::get_if<double>(&value->storage());
+                floating != nullptr && std::trunc(*floating) != *floating)
+                throw RpcError{-32602, std::string(key) + " must be an integer."};
+            return parsed;
+        } catch (const RpcError&) {
+            throw;
+        } catch (...) {
+            throw RpcError{-32602, std::string(key) + " is outside the supported integer range."};
+        }
+    }
+
+    /// Parses an optional decimal uint64 field without losing precision in JSON numbers.
+    [[nodiscard]] static std::optional<std::uint64_t> trace_optional_uint64(const JsonValue& object,
+                                                                            std::string_view key) {
+        const auto* value = object.find(key);
+        if (value == nullptr || value->is_null())
+            return std::nullopt;
+        if (!value->is_string() || value->string().empty() || value->string().size() > 20U)
+            throw RpcError{-32602, std::string(key) + " must be a decimal uint64 string."};
+        std::uint64_t parsed{};
+        const auto& text = value->string();
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed, 10);
+        if (error != std::errc{} || end != text.data() + text.size())
+            throw RpcError{-32602, std::string(key) + " must be a decimal uint64 string."};
+        return parsed;
+    }
+
+    /// Converts a JSON recording request into the portable core model after enforcing DTO shape and range constraints.
+    /// @param value Request object decoded from the traceRecorder RPC payload.
+    /// @return A provider-neutral request with validated target, output, limits, and options.
+    /// @throws RpcError When any required field is malformed or outside its supported range.
+    [[nodiscard]] static trace_model::RecordingRequest parse_trace_recording_request(const JsonValue& value) {
+        trace_model::RecordingRequest request;
+        const auto& target = required_object(value, "target");
+        const auto kind = required_string(target, "kind");
+        if (kind == "launch") {
+            trace_model::LaunchTarget launch;
+            launch.executable = trace_path(required_string(target, "executable"));
+            launch.arguments = trace_string_array(target, "arguments");
+            if (const auto* directory = target.find("workingDirectory");
+                directory != nullptr && !directory->is_null()) {
+                if (!directory->is_string())
+                    throw RpcError{-32602, "workingDirectory must be a string."};
+                launch.working_directory = trace_path(directory->string());
+            }
+            if (const auto* inherit = target.find("inheritEnvironment"); inherit != nullptr) {
+                if (!inherit->is_boolean())
+                    throw RpcError{-32602, "inheritEnvironment must be a boolean."};
+                launch.inherit_environment = inherit->boolean();
+            }
+            if (const auto* environment = target.find("environment"); environment != nullptr) {
+                if (!environment->is_object() || environment->object().size() > 256U)
+                    throw RpcError{-32602, "environment must be an object with at most 256 entries."};
+                for (const auto& [key, entry] : environment->object()) {
+                    if (key.empty() || key.find_first_of("=\r\n") != std::string::npos || !entry.is_string() ||
+                        entry.string().size() > 32768U)
+                        throw RpcError{-32602, "environment contains an invalid name or value."};
+                    launch.environment.emplace(key, entry.string());
+                }
+            }
+            request.target = std::move(launch);
+        } else if (kind == "attach") {
+            const auto process_id = trace_optional_integer(target, "processId");
+            if (!process_id || *process_id <= 0 ||
+                static_cast<std::uint64_t>(*process_id) > std::numeric_limits<std::uint32_t>::max())
+                throw RpcError{-32602, "processId must be a positive 32-bit integer."};
+            request.target = trace_model::AttachTarget{static_cast<std::uint32_t>(*process_id)};
+        } else {
+            throw RpcError{-32602, "target.kind must be launch or attach."};
+        }
+
+        request.output_directory = trace_path(required_string(value, "outputDirectory"));
+        request.trace_name = required_string(value, "traceName");
+        const auto naming = required_string(value, "namingStrategy");
+        if (naming == "explicit")
+            request.naming_strategy = trace_model::OutputNamingStrategy::explicit_name;
+        else if (naming == "numeric")
+            request.naming_strategy = trace_model::OutputNamingStrategy::numeric_sequence;
+        else if (naming == "timestamp")
+            request.naming_strategy = trace_model::OutputNamingStrategy::timestamp;
+        else
+            throw RpcError{-32602, "namingStrategy must be explicit, numeric, or timestamp."};
+        // Older Webview clients omit this optional retention preference, so the domain default removes the log.
+        if (const auto* keep_log = value.find("keepDiagnosticLog"); keep_log != nullptr) {
+            if (!keep_log->is_boolean())
+                throw RpcError{-32602, "keepDiagnosticLog must be a boolean."};
+            request.keep_diagnostic_log = keep_log->boolean();
+        }
+        const auto retention = required_string(value, "retentionMode");
+        if (retention == "full")
+            request.retention_mode = trace_model::RetentionMode::full;
+        else if (retention == "rolling")
+            request.retention_mode = trace_model::RetentionMode::rolling;
+        else
+            throw RpcError{-32602, "retentionMode must be full or rolling."};
+        if (const auto duration = trace_optional_integer(value, "maximumDurationMs"); duration) {
+            if (*duration < 0)
+                throw RpcError{-32602, "maximumDurationMs cannot be negative."};
+            if (*duration > 0)
+                request.maximum_duration = std::chrono::milliseconds{*duration};
+        }
+        request.maximum_file_size_bytes = trace_optional_uint64(value, "maximumFileSizeBytes");
+        if (const auto* children = value.find("recordChildren"); children != nullptr) {
+            if (!children->is_boolean())
+                throw RpcError{-32602, "recordChildren must be a boolean."};
+            request.record_children = children->boolean();
+        }
+        request.module_filters = trace_string_array(value, "moduleFilters", false);
+        request.provider_configuration = trace_provider_configuration(value.find("providerConfiguration"));
+        return request;
+    }
+
+    /// Maps portable lifecycle states to stable camel-case JSON values.
+    [[nodiscard]] static std::string_view trace_state_name(trace_model::RecordingState state) noexcept {
+        switch (state) {
+            case trace_model::RecordingState::idle:
+                return "idle";
+            case trace_model::RecordingState::preparing:
+                return "preparing";
+            case trace_model::RecordingState::launching:
+                return "launching";
+            case trace_model::RecordingState::attaching:
+                return "attaching";
+            case trace_model::RecordingState::initializing:
+                return "initializing";
+            case trace_model::RecordingState::recording:
+                return "recording";
+            case trace_model::RecordingState::stopping:
+                return "stopping";
+            case trace_model::RecordingState::finalizing:
+                return "finalizing";
+            case trace_model::RecordingState::completed:
+                return "completed";
+            case trace_model::RecordingState::failed:
+                return "failed";
+            case trace_model::RecordingState::cancelled:
+                return "cancelled";
+        }
+        return "failed";
+    }
+
+    /// Maps portable completion reasons to stable JSON values.
+    [[nodiscard]] static std::string_view trace_completion_reason_name(trace_model::CompletionReason reason) noexcept {
+        switch (reason) {
+            case trace_model::CompletionReason::unspecified:
+                return "unspecified";
+            case trace_model::CompletionReason::manual_stop:
+                return "manualStop";
+            case trace_model::CompletionReason::duration_limit_reached:
+                return "durationLimitReached";
+            case trace_model::CompletionReason::trace_size_limit_reached:
+                return "traceSizeLimitReached";
+            case trace_model::CompletionReason::target_exited:
+                return "targetExited";
+            case trace_model::CompletionReason::recorder_failed:
+                return "recorderFailed";
+            case trace_model::CompletionReason::cancelled:
+                return "cancelled";
+            case trace_model::CompletionReason::backend_shutdown:
+                return "backendShutdown";
+        }
+        return "unspecified";
+    }
+
+    /// Maps provider health to stable, portable frontend status values.
+    [[nodiscard]] static std::string_view trace_health_name(trace_model::ProviderHealth health) noexcept {
+        switch (health) {
+            case trace_model::ProviderHealth::ready:
+                return "ready";
+            case trace_model::ProviderHealth::not_found:
+                return "notFound";
+            case trace_model::ProviderHealth::requires_elevation:
+                return "requiresElevation";
+            case trace_model::ProviderHealth::invalid_configuration:
+                return "invalidConfiguration";
+            case trace_model::ProviderHealth::unsupported:
+                return "unsupported";
+        }
+        return "unsupported";
+    }
+
+    /// Maps one capability support level to its stable frontend representation.
+    [[nodiscard]] static std::string_view
+    trace_capability_support_name(trace_model::CapabilitySupport support) noexcept {
+        switch (support) {
+            case trace_model::CapabilitySupport::native:
+                return "native";
+            case trace_model::CapabilitySupport::emulated:
+                return "emulated";
+            case trace_model::CapabilitySupport::unsupported:
+                return "unsupported";
+        }
+        return "unsupported";
+    }
+
+    /// Maps capability input metadata to a small renderer vocabulary.
+    [[nodiscard]] static std::string_view trace_capability_input_name(trace_model::CapabilityInputKind input) noexcept {
+        switch (input) {
+            case trace_model::CapabilityInputKind::none:
+                return "none";
+            case trace_model::CapabilityInputKind::toggle:
+                return "toggle";
+            case trace_model::CapabilityInputKind::number:
+                return "number";
+            case trace_model::CapabilityInputKind::choice:
+                return "choice";
+            case trace_model::CapabilityInputKind::path:
+                return "path";
+            case trace_model::CapabilityInputKind::token_list:
+                return "tokenList";
+        }
+        return "none";
+    }
+
+    /// Serializes provider identity, health, capabilities, and optional companion output metadata.
+    /// @param provider Provider description returned by the recorder implementation.
+    /// @return Stable camel-case metadata for the Trace Recorder Webview contract.
+    [[nodiscard]] static JsonValue trace_provider_json(const trace_model::ProviderMetadata& provider) {
+        JsonValue::Array capabilities;
+        for (const auto& capability : provider.capabilities) {
+            JsonValue::Array choices;
+            for (const auto& choice : capability.choices)
+                choices.push_back(
+                    object({{"value", choice.value}, {"label", choice.label}, {"description", choice.description}}));
+            auto encoded = object({{"id", capability.id},
+                                   {"group", capability.group},
+                                   {"label", capability.label},
+                                   {"description", capability.description},
+                                   {"support", std::string{trace_capability_support_name(capability.support)}},
+                                   {"inputKind", std::string{trace_capability_input_name(capability.input_kind)}},
+                                   {"advanced", capability.advanced},
+                                   {"choices", JsonValue{std::move(choices)}}});
+            if (capability.minimum)
+                encoded.object().emplace("minimum", *capability.minimum);
+            if (capability.maximum)
+                encoded.object().emplace("maximum", *capability.maximum);
+            capabilities.push_back(std::move(encoded));
+        }
+        auto result = object({{"id", provider.id},
+                              {"label", provider.label},
+                              {"description", provider.description},
+                              {"artifactExtension", provider.artifact_extension},
+                              {"health", std::string{trace_health_name(provider.health)}},
+                              {"healthMessage", provider.health_message},
+                              {"capabilities", JsonValue{std::move(capabilities)}}});
+        // Providers without a sidecar keep the older, smaller DTO and cannot expose a meaningless UI option.
+        if (!provider.diagnostic_log_extension.empty())
+            result.object().emplace("diagnosticLogExtension", provider.diagnostic_log_extension);
+        return result;
+    }
+
+    /// Serializes a generic target without leaking provider command-line details.
+    [[nodiscard]] static JsonValue trace_target_json(const trace_model::RecordingTarget& target) {
+        if (const auto* launch = std::get_if<trace_model::LaunchTarget>(&target)) {
+            JsonValue::Array arguments;
+            for (const auto& argument : launch->arguments)
+                arguments.emplace_back(argument);
+            return object({{"kind", "launch"},
+                           {"executable", path_utf8(launch->executable)},
+                           {"arguments", JsonValue{std::move(arguments)}},
+                           {"workingDirectory", path_utf8(launch->working_directory)}});
+        }
+        return object(
+            {{"kind", "attach"},
+             {"processId", static_cast<std::int64_t>(std::get<trace_model::AttachTarget>(target).process_id)}});
+    }
+
+    /// Serializes live progress and completed results for the recorder editor.
+    [[nodiscard]] static JsonValue trace_snapshot_json(const trace_model::RecordingSnapshot& snapshot) {
+        JsonValue::Array children;
+        for (const auto& child : snapshot.child_traces)
+            children.emplace_back(path_utf8(child));
+        const auto started_at =
+            snapshot.started_at.time_since_epoch().count() == 0
+                ? std::int64_t{}
+                : std::chrono::duration_cast<std::chrono::milliseconds>(snapshot.started_at.time_since_epoch()).count();
+        auto target = trace_target_json(snapshot.target);
+        if (snapshot.target_process_id)
+            target.object().emplace("processId", static_cast<std::int64_t>(*snapshot.target_process_id));
+        return object(
+            {{"sessionId", snapshot.session_id},
+             {"providerId", snapshot.provider_id},
+             {"target", std::move(target)},
+             {"state", std::string{trace_state_name(snapshot.state)}},
+             {"outputTrace", path_utf8(snapshot.output_trace)},
+             {"startedAtUnixMs", started_at},
+             {"elapsedMs", snapshot.elapsed.count()},
+             {"sizeBytes", std::to_string(snapshot.size_bytes)},
+             {"maximumDurationMs",
+              snapshot.maximum_duration ? JsonValue{snapshot.maximum_duration->count()} : JsonValue{}},
+             {"maximumFileSizeBytes", snapshot.maximum_file_size_bytes
+                                          ? JsonValue{std::to_string(*snapshot.maximum_file_size_bytes)}
+                                          : JsonValue{}},
+             {"retentionMode", snapshot.retention_mode == trace_model::RetentionMode::rolling ? "rolling" : "full"},
+             {"completionReason", std::string{trace_completion_reason_name(snapshot.completion_reason)}},
+             {"childTraces", JsonValue{std::move(children)}},
+             {"diagnostic", snapshot.diagnostic}});
+    }
+
+    /// Returns provider RPC results while keeping the backend session coordinator as the lifecycle owner.
+    [[nodiscard]] JsonValue trace_recording_rpc(std::string_view method, const JsonValue& params) {
+        if (method == "traceRecorder/providers") {
+            const auto configuration = trace_provider_configuration(params.find("providerConfiguration"));
+            return object({{"provider", trace_provider_json(trace_recording_.metadata(configuration))}});
+        }
+        if (method == "traceRecorder/targets") {
+            JsonValue::Array targets;
+            if (!project_state_.descriptor.binaryPath.empty())
+                targets.push_back(
+                    object({{"path", project_state_.descriptor.binaryPath},
+                            {"name", std::filesystem::path(project_state_.descriptor.binaryPath).filename().string()},
+                            {"architecture", project_state_.descriptor.architecture},
+                            {"source", "project"}}));
+            const auto output_directory =
+                project_state_.descriptor.rootPath.empty()
+                    ? std::string{}
+                    : path_utf8(trace_path(project_state_.descriptor.rootPath) / "recode" / "traces");
+            return object({{"targets", JsonValue{std::move(targets)}}, {"defaultOutputDirectory", output_directory}});
+        }
+        if (method == "traceRecorder/processes") {
+            const auto processes = trace_recording_.processes();
+            if (!processes)
+                throw RpcError{-32002, processes.error().message};
+            JsonValue::Array values;
+            values.reserve(processes->size());
+            for (const auto& process : *processes)
+                values.push_back(object({{"processId", static_cast<std::int64_t>(process.process_id)},
+                                         {"name", process.name},
+                                         {"executable", path_utf8(process.executable)},
+                                         {"architecture", process.architecture},
+                                         {"elevated", process.elevated ? JsonValue{*process.elevated} : JsonValue{}}}));
+            return object({{"processes", JsonValue{std::move(values)}}});
+        }
+        if (method == "traceRecorder/validate" || method == "traceRecorder/start") {
+            const auto& request_value = required_object(params, "request");
+            auto request = parse_trace_recording_request(request_value);
+            if (method == "traceRecorder/validate") {
+                const auto prepared = trace_recording_.validate(std::move(request));
+                if (!prepared)
+                    throw_trace_recording_error(prepared.error());
+                return object({{"valid", true}, {"outputTrace", path_utf8(prepared->output_trace)}});
+            }
+            core::contracts::OperationContext context;
+            context.operation_id = telemetry::current_operation_id();
+            const auto started = trace_recording_.start(std::move(request), std::move(context));
+            if (!started)
+                throw_trace_recording_error(started.error());
+            return trace_snapshot_json(*started);
+        }
+        if (method == "traceRecorder/stop") {
+            const auto session_id = required_string(params, "sessionId");
+            const auto stopped = trace_recording_.stop(session_id);
+            if (!stopped)
+                throw_trace_recording_error(stopped.error());
+            return trace_snapshot_json(*stopped);
+        }
+        if (method == "traceRecorder/status") {
+            const auto snapshot = trace_recording_.snapshot();
+            if (const auto* session_id = params.find("sessionId");
+                session_id != nullptr && (!session_id->is_string() || (!session_id->string().empty() &&
+                                                                       session_id->string() != snapshot.session_id)))
+                throw RpcError{-32002, "The trace recording session is no longer available."};
+            return trace_snapshot_json(snapshot);
+        }
+        throw RpcError{-32601, "Unknown trace recorder method: " + std::string(method)};
+    }
+
+    /// Maps a portable validation or provider error into a stable JSON-RPC failure response.
+    [[noreturn]] static void throw_trace_recording_error(const core::Error& error) {
+        std::int64_t code = -32000;
+        if (error.code == core::DiagnosticCode::invalid_argument)
+            code = -32602;
+        else if (error.code == core::DiagnosticCode::conflict)
+            code = -32009;
+        else if (error.code == core::DiagnosticCode::unsupported ||
+                 error.code == core::DiagnosticCode::resource_unavailable)
+            code = -32002;
+        throw RpcError{
+            code, error.message,
+            object({{"diagnosticCode", static_cast<std::int64_t>(error.code)}, {"remediation", error.remediation}})};
+    }
 
     /// Converts a required JSON string member to a validated value.
     /// @param object JSON object from which the required field is read.
@@ -2659,6 +3118,8 @@ private:
     std::shared_ptr<project::RuntimeCore> runtime_;
     /// Debugger session registry owned by this backend service.
     DebugSessionRegistry debug_sessions_;
+    /// Coordinator that owns the active or most recent trace-recording session.
+    TraceRecordingCoordinator trace_recording_;
     /// Current project lifecycle and facade state.
     ProjectLifecycleState project_state_;
     /// Canonical function, instruction, symbol, and address indexes for RPC queries.

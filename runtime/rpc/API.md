@@ -152,6 +152,22 @@ The backend adds `image.preferredImageBase` to `workspace/load`; the existing `i
 
 `debug/event` is a stdio notification carrying either a core session event or asynchronous `continue` completion. Notifications include the owning `sessionId`; clients must ignore events for other sessions. HTTP agents use `debug/session/events` to collect those events without adding a second server-push transport.
 
+### Trace Recording
+
+Recording is coordinated by the provider-neutral `TraceRecordingCoordinator`, which owns validation, output-name selection, one active session, duration enforcement, status sampling, and shutdown. `ITraceRecorder` supplies provider metadata, process discovery, validation, asynchronous recording, and a non-destructive stop operation. The Windows implementation translates those requests to TTD.exe; TTD command-line options are not part of the core model. HTTP clients poll `traceRecorder/status` because the listener is request/response only.
+
+| Method | Parameters | Result and behavior |
+|---|---|---|
+| `traceRecorder/providers` | Optional `{ providerConfiguration: Record<string, string> }` | `{ provider }`: provider label, artifact extension, optional `diagnosticLogExtension`, health/diagnostic, and data-driven capabilities. The Windows provider accepts `executablePath`; an empty value uses the system `PATH`. |
+| `traceRecorder/targets` | `{}` | `{ targets, defaultOutputDirectory }`: project executable candidates and the project's `recode/traces` destination when a workspace is open. |
+| `traceRecorder/processes` | `{}` | `{ processes }`: attachable processes with positive PID, name, executable, architecture, and optional elevation state. Non-attachable PID-zero system entries are omitted. |
+| `traceRecorder/validate` | `{ request }` | `{ valid, outputTrace }` or a domain error. Validates target/options/provider health, output directory, safe name, and collision policy without starting a process. |
+| `traceRecorder/start` | `{ request }` | `TraceRecordingSnapshot`: reserves a session and returns its initial lifecycle state. The request carries a launch/attach target, output directory/name/naming strategy, optional `keepDiagnosticLog` (defaults to false), full/rolling retention, optional duration and byte limits, child-process choice, module filters, and opaque provider configuration. |
+| `traceRecorder/stop` | `{ sessionId }` | `TraceRecordingSnapshot`: requests provider stop for that session. It never terminates a target process. |
+| `traceRecorder/status` | Optional `{ sessionId }` | The named or current `TraceRecordingSnapshot`, including state, target, elapsed time, sampled file size, limits, completion reason, child traces, and bounded diagnostics. |
+
+The coordinator enforces `maximumDurationMs` on the backend and reports `durationLimitReached`; this works even if the editor closes. `maximumFileSizeBytes`, rolling mode, children, module filters, and replay CPU/virtual CPU settings are advertised through provider capabilities, with provider-specific values carried only in `providerConfiguration`. Existing trace and advertised diagnostic companion files are never silently replaced: explicit naming fails on collision, while numeric/timestamp strategies choose an unused stem. `keepDiagnosticLog` controls whether a provider-created companion log remains after capture; the Windows TTD provider removes its `.out` sidecar when the option is false. Backend shutdown requests a provider stop and joins the session worker. TTD attach may leave its injected recorder components in the target after tracing stops, as documented by Microsoft; stopping capture does not kill the target.
+
 ### Analysis and Functions
 
 | Method | Parameters | Result and behavior |

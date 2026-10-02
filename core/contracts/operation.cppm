@@ -92,6 +92,11 @@ public:
         future_.wait();
     }
 
+    /// Waits for at most the requested duration and reports whether the result is ready.
+    template <class Rep, class Period> [[nodiscard]] bool wait_for(std::chrono::duration<Rep, Period> timeout) const {
+        return future_.wait_for(timeout) == std::future_status::ready;
+    }
+
     /// Returns the result, propagating the worker's exception if one escaped.
     [[nodiscard]] T get() const {
         return future_.get();

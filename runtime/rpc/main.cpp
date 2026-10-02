@@ -39,6 +39,7 @@ int main() {
         transport.log(error.what());
     }
     http_server.stop();
+    service.shutdown_trace_recording();
     service.shutdown_debugger();
     shutdown();
     return exit_code;
