@@ -54,6 +54,11 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
 - [`debugger/`](debugger/README.md) owns debugger JSON DTO conversion and the
   replay-only trace endpoint group; live session and worker lifecycle remain in
   their existing facades.
+- [`trace_recording.cppm`](trace_recording.cppm) implements the provider-neutral
+  `TraceRecordingCoordinator`. It validates generic requests, reserves unique
+  output paths, owns the active session and duration timer, samples trace size,
+  translates provider events to snapshots, and requests a non-destructive stop
+  during shutdown. TTD command switches remain inside the Windows provider.
 
 - [`json.cppm`](json.cppm) preserves the public JSON value and serializer while
   parsing JSON text through a private nlohmann SAX adapter that rejects
@@ -243,7 +248,7 @@ declared range and storage size pass validation.
 ## Validation
 
 Transport and real-backend integration tests are registered with the runtime test
-target. Run `build.bat rpc` to build the target and execute the test group. The
+target. Run `build.bat rpc` to build the target; add `--test` to execute the test group. The
 suite includes an executable-level case that closes stdin after sending framed
 requests. The full `build.bat all` workflow builds every registered test target
 before CTest, and [`../../scripts/recode_app_smoke.cmake`](../../scripts/recode_app_smoke.cmake)
@@ -253,7 +258,9 @@ to stderr. The real-backend suite requires the checked-in PE fixture and writes
 the fixture to a stable build-local `runtime/rpc/tests/fixtures/` path during
 post-build setup, then writes only to temporary project directories.
 
-Use `build.bat rpc` for the full RPC integration group and `build.bat rpc_debugger`
+Use `build.bat rpc --test --gtest_filter=TraceRecordingCoordinator.*` for the
+focused coordinator lifecycle tests. Use `build.bat rpc --test` for the full RPC
+integration group and `build.bat rpc_debugger`
 to build the worker and run only the concurrent launch/attach debugger
 integration case during focused iteration. The helper is published beside
 `recode-backend.exe`; both executables are needed for live debugging. For manual
