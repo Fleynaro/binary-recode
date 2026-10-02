@@ -30,6 +30,16 @@ The real-backend fixture also covers the extracted function, listing, type, and
 search endpoint groups, including CFG and instruction DTOs, High P-Code and
 decompiler responses, bookmarks and breakpoints, settings normalization, type/file
 mutations, stable global-search paging, function dependencies, and generated-source
-symbol references. Their existing contract assertions remain in
+symbol references. It also inspects the generated `.cpp` and `.h` for the real
+`FUN_140001B00` fixture to ensure an unspecified calling convention is not emitted
+and its direct call to `FUN_140001AF0` remains present. Their existing contract assertions remain in
 [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm)
 so the refactor does not change the GoogleTest target or test invocation.
+
+The Windows runtime-patch fixtures also include
+[`runtime_patch_analyzer_test_dll.cppm`](runtime_patch_analyzer_test_dll.cppm),
+which registers a hook at the analyzer PE's `filler_engine_a` RVA and writes a
+marker into the launched target's working directory.
+`RuntimePatchLaunchInjectsAnalyzerHookAndWritesMarker` exercises
+`debug/launch` with `runtimePatchPath`, checks initializer status `1`, continues
+the analyzer fixture, and verifies the marker contents.

@@ -11,7 +11,8 @@ import recode.core.bytes;
 // and Ghidra/Debug/Debugger-api/src/main/java/ghidra/debug/api/tracemgr/DebuggerCoordinates.java
 // provide the semantic debugger vocabulary.  This module deliberately keeps
 // that vocabulary independent of a particular debugger protocol or operating
-// system so the same contract can be used by local and remote implementations.
+// system so local and remote implementations can share lifecycle, process-output,
+// and execution-state events without exposing native handles or encodings.
 
 export namespace recode::core::debugger {
 
@@ -342,6 +343,8 @@ struct StopReason {
 
 /// Identifies the kind of event retained by the session event queue.
 enum class EventKind : std::uint8_t {
+    /// Reports bytes written to a launched target's standard output or error stream.
+    process_output,
     process_created,
     process_exited,
     thread_created,
@@ -352,6 +355,22 @@ enum class EventKind : std::uint8_t {
     watchpoint_hit,
     exception,
     execution_stopped,
+};
+
+/// Identifies the redirected standard stream that produced one process-output event.
+enum class OutputStream : std::uint8_t {
+    /// Carries bytes written through the debuggee's standard-output handle.
+    stdout_stream,
+    /// Carries bytes written through the debuggee's standard-error handle.
+    stderr_stream,
+};
+
+/// Carries one decoded text chunk from a launched target's redirected standard streams.
+struct ProcessOutputEvent {
+    /// Identifies whether the chunk came from stdout or stderr.
+    OutputStream stream{OutputStream::stdout_stream};
+    /// Stores UTF-8 text with malformed input bytes replaced before RPC serialization.
+    std::string text;
 };
 
 /// Describes a process creation event.
@@ -438,9 +457,9 @@ struct ExecutionStoppedEvent {
     ExecutionState state{ExecutionState::stopped};
 };
 
-using EventPayload = std::variant<std::monostate, ProcessCreatedEvent, ProcessExitedEvent, ThreadCreatedEvent,
-                                  ThreadExitedEvent, ModuleLoadedEvent, ModuleUnloadedEvent, BreakpointHitEvent,
-                                  WatchpointHitEvent, ExceptionEvent, ExecutionStoppedEvent>;
+using EventPayload = std::variant<std::monostate, ProcessOutputEvent, ProcessCreatedEvent, ProcessExitedEvent,
+                                  ThreadCreatedEvent, ThreadExitedEvent, ModuleLoadedEvent, ModuleUnloadedEvent,
+                                  BreakpointHitEvent, WatchpointHitEvent, ExceptionEvent, ExecutionStoppedEvent>;
 
 /// Owns one translated debugger event and its monotonically increasing order.
 struct DebugEvent {

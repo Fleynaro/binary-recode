@@ -35,6 +35,7 @@ set(RECODE_CORE_MODULES
     domain/function_id.cppm
     domain/decompilation.cppm
     domain/debugger.cppm
+    domain/runtime_library.cppm
     domain/replay.cppm
     domain/trace_recording.cppm
     domain/trace_analysis.cppm
@@ -56,6 +57,7 @@ set(RECODE_CORE_MODULES
     contracts/event_bus.cppm
     contracts/resource_manager.cppm
     contracts/debugger.cppm
+    contracts/runtime_library_loader.cppm
     contracts/trace_recorder.cppm
     contracts/trace_analysis.cppm
     events/events.cppm

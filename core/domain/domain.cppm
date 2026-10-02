@@ -35,6 +35,7 @@ export import recode.core.variable;
 export import recode.core.function_id;
 export import recode.core.decompilation;
 export import recode.core.debugger;
+export import recode.core.runtime_library;
 export import recode.core.replay;
 export import recode.core.trace_recording;
 export import recode.core.trace_analysis;

@@ -18,5 +18,6 @@ export import recode.core.contracts.projection;
 export import recode.core.contracts.event_bus;
 export import recode.core.contracts.resource_manager;
 export import recode.core.contracts.debugger;
+export import recode.core.contracts.runtime_library_loader;
 export import recode.core.contracts.trace_recorder;
 export import recode.core.contracts.trace_analysis;

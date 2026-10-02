@@ -1,4 +1,5 @@
-// Module purpose: This module owns RPC-facing live and replay session records and routes operations to their backends, preserving session identity across requests.
+// Module purpose: This module owns RPC-facing live and replay session records and routes operations to their backends,
+// preserving session identity across requests.
 module;
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -232,6 +233,59 @@ inline void require_result(core::Result<void> result) {
         throw_error(result.error());
 }
 
+/// Converts UTF-8 request text to a native filesystem path without using the active ANSI code page.
+[[nodiscard]] inline std::filesystem::path filesystem_path_utf8(std::string_view value) {
+    if (value.empty() || value.find('\0') != std::string_view::npos)
+        throw RpcError{-32602, "libraryPath must be a non-empty path without null characters"};
+    std::u8string utf8;
+    utf8.reserve(value.size());
+    for (const unsigned char byte : value)
+        utf8.push_back(static_cast<char8_t>(byte));
+    return std::filesystem::path{utf8};
+}
+
+/// Reads an optional non-empty patch path from an opt-in launch or attach request.
+[[nodiscard]] inline std::optional<std::filesystem::path> optional_runtime_patch_path(const JsonValue& params) {
+    const auto* value = params.find("runtimePatchPath");
+    if (value == nullptr)
+        return std::nullopt;
+    if (!value->is_string())
+        throw RpcError{-32602, "runtimePatchPath must be a string"};
+    return filesystem_path_utf8(value->string());
+}
+
+/// Serializes one portable runtime-library success into the stable RPC DTO shape.
+[[nodiscard]] inline JsonValue serialize_runtime_library_result(std::string session_id,
+                                                                const core::RuntimeLibraryLoadResult& result) {
+    JsonValue::Object value{
+        {"sessionId", std::move(session_id)},
+        {"processId", result.process_id.value},
+        {"moduleBase", address_string(core::Address{core::AddressSpaceId{"process"}, result.module_base})},
+        {"alreadyLoaded", result.already_loaded},
+        {"initialized", result.initialized}};
+    if (result.initializer_status)
+        value.emplace("initializerStatus", static_cast<std::int64_t>(*result.initializer_status));
+    return JsonValue{std::move(value)};
+}
+
+/// Raises a structured JSON-RPC diagnostic for a portable runtime-library failure.
+[[noreturn]] inline void throw_runtime_library_failure(const core::RuntimeLibraryLoadFailure& failure) {
+    std::int64_t code = -32001;
+    if (failure.code == core::RuntimeLibraryLoadErrorCode::invalid_request)
+        code = -32602;
+    else if (failure.code == core::RuntimeLibraryLoadErrorCode::unsupported ||
+             failure.code == core::RuntimeLibraryLoadErrorCode::architecture_mismatch)
+        code = -32002;
+    else if (failure.code == core::RuntimeLibraryLoadErrorCode::duplicate_conflict)
+        code = -32009;
+    else if (failure.code == core::RuntimeLibraryLoadErrorCode::timed_out)
+        code = -32010;
+    JsonValue::Object data{{"runtimeLibraryFailureCode", static_cast<std::int64_t>(failure.code)}};
+    if (!failure.remediation.empty())
+        data.emplace("remediation", failure.remediation);
+    throw RpcError{code, failure.message, JsonValue{std::move(data)}};
+}
+
 /// Parses a hexadecimal address while preserving the core's named address space.
 /// @param value Address text to parse while preserving the selected address space.
 [[nodiscard]] inline core::Address parse_address(std::string_view value) {
@@ -375,6 +429,8 @@ public:
             return open_trace(params);
         if (method == "debug/session/close")
             return close_session(params);
+        if (method == "debug/session/library/load")
+            return load_runtime_library(params);
         if (method == "debug/session/state")
             return session_state(params);
         if (method == "debug/session/threads")
@@ -523,8 +579,20 @@ private:
         std::atomic_bool continuation_active{};
         /// Indicates that an asynchronous source-line step is active.
         std::atomic_bool line_step_active{};
+        /// Prevents overlapping runtime-library operations and session closure while a load is in progress.
+        std::atomic_bool runtime_library_load_active{};
         /// Worker thread that advances an asynchronous continue operation.
         std::jthread continuation;
+    };
+
+    /// Clears the per-session runtime-load guard when an RPC finishes or throws.
+    struct RuntimeLibraryActivityGuard final {
+        std::atomic_bool& active;
+
+        /// Releases the session operation slot after the loader result is delivered.
+        ~RuntimeLibraryActivityGuard() {
+            active.store(false, std::memory_order_release);
+        }
     };
 
     /// Reports factory availability with actionable optional-dependency information.
@@ -596,11 +664,60 @@ private:
         return JsonValue{std::move(result)};
     }
 
+    /// Loads and initializes a runtime library through the portable live-session contract.
+    [[nodiscard]] JsonValue apply_runtime_library(const std::shared_ptr<SessionRecord>& record,
+                                                  std::filesystem::path library_path,
+                                                  std::optional<std::string> initializer_symbol = std::nullopt) {
+        telemetry::Span span{"debugger.library.load", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "debugger"};
+        if (!record || record->kind != SessionKind::live || !record->live)
+            throw RpcError{-32002, "Runtime libraries can be loaded only into live debugger sessions"};
+        if (record->runtime_library_load_active.exchange(true, std::memory_order_acq_rel))
+            throw RpcError{-32009, "A runtime library operation is already active for this debugger session"};
+        RuntimeLibraryActivityGuard guard{record->runtime_library_load_active};
+        const auto process = debugger_detail::require_result(record->live->process());
+        core::RuntimeLibraryLoadRequest request;
+        request.session_id = record->live->identity();
+        request.process_id = process.id;
+        request.library_path = std::move(library_path);
+        request.initialization = initializer_symbol ? core::RuntimeLibraryInitializationPolicy::exported_symbol
+                                                    : core::RuntimeLibraryInitializationPolicy::automatic;
+        request.initializer_symbol = std::move(initializer_symbol);
+        auto task =
+            record->live->load_runtime_library(std::move(request), debugger_detail::current_operation_context());
+        auto outer = debugger_detail::require_result(task.get());
+        if (!outer) {
+            span.attribute("recode.runtime_library.failure_code", static_cast<std::int64_t>(outer.error().code));
+            span.fail("Runtime library load failed");
+            debugger_detail::throw_runtime_library_failure(outer.error());
+        }
+        span.attribute("recode.debugger.session", record->id);
+        span.attribute("recode.runtime_library.already_loaded", outer->already_loaded);
+        span.attribute("recode.runtime_library.initialized", outer->initialized);
+        span.result("ok");
+        return debugger_detail::serialize_runtime_library_result(record->id, *outer);
+    }
+
+    /// Loads one runtime library into a named stopped live session.
+    [[nodiscard]] JsonValue load_runtime_library(const JsonValue& params) {
+        const auto record = find_session(debugger_detail::required_string(params, "sessionId", 128U));
+        const auto library_path =
+            debugger_detail::filesystem_path_utf8(debugger_detail::required_string(params, "libraryPath", 32'768U));
+        std::optional<std::string> initializer_symbol;
+        if (params.find("initializerSymbol") != nullptr)
+            initializer_symbol = debugger_detail::required_string(params, "initializerSymbol", 512U);
+        const auto worker = copy_worker(record);
+        if (worker)
+            return forward_worker_request("debug/session/library/load", params, record, worker);
+        return apply_runtime_library(record, library_path, std::move(initializer_symbol));
+    }
+
     /// Creates an isolated live session and launches its executable to the first debugger stop.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue launch(const JsonValue& params) {
         telemetry::Span span{"debugger.launch", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "debugger"};
+        const auto runtime_patch_path = debugger_detail::optional_runtime_patch_path(params);
         model::SessionOptions options;
         options.target_description =
             debugger_detail::optional_string(params, "targetDescription", "ReCode live target", 512U);
@@ -632,11 +749,26 @@ private:
             debugger_detail::throw_error(launched.error());
         }
         auto process = std::move(*launched);
+        std::optional<JsonValue> runtime_library;
+        try {
+            if (runtime_patch_path)
+                runtime_library = apply_runtime_library(record, *runtime_patch_path);
+        } catch (...) {
+            static_cast<void>(record->live->set_event_sink({}));
+            if (record->live->state() != model::SessionState::exited)
+                static_cast<void>(record->live->terminate());
+            erase_session(record->id);
+            throw;
+        }
         record->ready.store(true, std::memory_order_release);
         span.attribute("recode.debugger.session", record->id);
         span.result("ok");
-        return object({{"session", debugger_detail::serialize_session(record->id, "live", record->live->state())},
-                       {"process", debugger_detail::serialize_process(process)}});
+        JsonValue::Object result{
+            {"session", debugger_detail::serialize_session(record->id, "live", record->live->state())},
+            {"process", debugger_detail::serialize_process(process)}};
+        if (runtime_library)
+            result.emplace("runtimeLibrary", std::move(*runtime_library));
+        return JsonValue{std::move(result)};
     }
 
     /// Creates an isolated live session and attaches by the opaque operating-system process ID.
@@ -644,6 +776,7 @@ private:
     [[nodiscard]] JsonValue attach(const JsonValue& params) {
         telemetry::Span span{"debugger.attach", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "debugger"};
+        const auto runtime_patch_path = debugger_detail::optional_runtime_patch_path(params);
         model::SessionOptions options;
         options.target_description =
             debugger_detail::optional_string(params, "targetDescription", "ReCode attached target", 512U);
@@ -670,11 +803,25 @@ private:
             debugger_detail::throw_error(attached.error());
         }
         auto process = std::move(*attached);
+        std::optional<JsonValue> runtime_library;
+        try {
+            if (runtime_patch_path)
+                runtime_library = apply_runtime_library(record, *runtime_patch_path);
+        } catch (...) {
+            static_cast<void>(record->live->set_event_sink({}));
+            static_cast<void>(record->live->detach());
+            erase_session(record->id);
+            throw;
+        }
         record->ready.store(true, std::memory_order_release);
         span.attribute("recode.debugger.session", record->id);
         span.result("ok");
-        return object({{"session", debugger_detail::serialize_session(record->id, "live", record->live->state())},
-                       {"process", debugger_detail::serialize_process(process)}});
+        JsonValue::Object result{
+            {"session", debugger_detail::serialize_session(record->id, "live", record->live->state())},
+            {"process", debugger_detail::serialize_process(process)}};
+        if (runtime_library)
+            result.emplace("runtimeLibrary", std::move(*runtime_library));
+        return JsonValue{std::move(result)};
     }
 
     /// Opens one isolated recorded trace through the optional Windows TTD Replay service.
@@ -717,6 +864,8 @@ private:
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue close_session(const JsonValue& params) {
         const auto record = find_session(debugger_detail::required_string(params, "sessionId", 128U));
+        if (record->runtime_library_load_active.load(std::memory_order_acquire))
+            throw RpcError{-32009, "Cannot close a debugger session while a runtime library operation is active"};
         const auto worker = copy_worker(record);
         const auto default_action = record->live || worker ? record->process_owned ? "terminate" : "detach" : "close";
         const auto action = debugger_detail::optional_string(params, "action", default_action, 16U);
@@ -737,10 +886,12 @@ private:
                 throw RpcError{-32602, "Live session close action must be 'detach' or 'terminate'"};
             if (record->continuation_active.load(std::memory_order_acquire))
                 static_cast<void>(record->live->pause(debugger_detail::current_operation_context()).get());
-            if (action == "detach")
-                debugger_detail::require_result(record->live->detach());
-            else
-                debugger_detail::require_result(record->live->terminate());
+            if (record->live->state() != model::SessionState::exited) {
+                if (action == "detach")
+                    debugger_detail::require_result(record->live->detach());
+                else
+                    debugger_detail::require_result(record->live->terminate());
+            }
             static_cast<void>(record->live->set_event_sink({}));
         } else {
             if (action != "close")
@@ -1603,6 +1754,10 @@ private:
                 throw RpcError{-32001, "Debugger worker returned a malformed session identity"};
             record->worker_session_id = child_id->string();
             result.at("session").at("sessionId") = record->id;
+            if (auto* runtime_library = result.find("runtimeLibrary"); runtime_library != nullptr &&
+                                                                       runtime_library->is_object() &&
+                                                                       runtime_library->find("sessionId") != nullptr)
+                runtime_library->at("sessionId") = record->id;
             record->ready.store(true, std::memory_order_release);
             return result;
         } catch (...) {
@@ -1634,6 +1789,8 @@ private:
         if (method == "debug/session/state")
             result.at("session").at("sessionId") = record->id;
         else if (method == "debug/session/continue")
+            result.at("sessionId") = record->id;
+        else if (method == "debug/session/library/load")
             result.at("sessionId") = record->id;
         else if (method == "debug/session/close")
             result.at("sessionId") = record->id;

@@ -17,6 +17,7 @@ if /I "%MODE%"=="trace_recorder" set "SOURCE_DIR=%SCRIPT_DIR%services\trace_reco
 if /I "%MODE%"=="analyzer" set "SOURCE_DIR=%SCRIPT_DIR%services\analyzers"
 if /I "%MODE%"=="core" set "SOURCE_DIR=%SCRIPT_DIR%core"
 if /I "%MODE%"=="runtime" set "SOURCE_DIR=%SCRIPT_DIR%runtime"
+if /I "%MODE%"=="patch" set "SOURCE_DIR=%SCRIPT_DIR%sdk\patch"
 if /I "%MODE%"=="services" set "SOURCE_DIR=%SCRIPT_DIR%services"
 if /I "%MODE%"=="tests" set "SOURCE_DIR=%SCRIPT_DIR%tests"
 if /I "%MODE%"=="bindings" set "SOURCE_DIR=%SCRIPT_DIR%bindings"
@@ -53,7 +54,7 @@ endlocal
 exit /b 0
 
 :usage
- echo Usage: format.bat [all^|hello^|sleigh^|pe^|function_id^|decompiler^|bsim^|debugger^|trace_recorder^|analyzer^|core^|runtime^|services^|tests^|bindings^|rpc]
+ echo Usage: format.bat [all^|hello^|sleigh^|pe^|function_id^|decompiler^|patch^|bsim^|debugger^|trace_recorder^|analyzer^|core^|runtime^|services^|tests^|bindings^|rpc]
 echo.
 echo Default mode: all.
 endlocal

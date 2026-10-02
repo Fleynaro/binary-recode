@@ -87,28 +87,28 @@
 
 | Space | Entry | Name | Namespace | External | No return | Status | Instructions | Body | Signature (return, parameters, ABI) | Structure |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| ram | 5368713216 | filler_engine_a |  | false | false | decoded | 4 | ram:5368713216-5368713231 | C source: void default filler_engine_a(void) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713216 | filler_engine_a |  | false | false | decoded | 4 | ram:5368713216-5368713231 | C source: void filler_engine_a(void) | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713248 | filler_engine_b |  | false | false | decoded | 4 | ram:5368713248-5368713263 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713280 | filler_engine_c |  | false | false | decoded | 4 | ram:5368713280-5368713295 | C source: void default filler_engine_c(void) | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713312 | filler_engine_d |  | false | false | decoded | 4 | ram:5368713312-5368713327 | C source: void default filler_engine_d(void) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713280 | filler_engine_c |  | false | false | decoded | 4 | ram:5368713280-5368713295 | C source: void filler_engine_c(void) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713312 | filler_engine_d |  | false | false | decoded | 4 | ram:5368713312-5368713327 | C source: void filler_engine_d(void) | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713328 | ?add@Calculator@demangle_fixture@@QEAAHHH@Z |  | false | false | decoded | 4 | ram:5368713328-5368713344 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713360 | ?scale@Calculator@demangle_fixture@@SAHH@Z |  | false | false | decoded | 4 | ram:5368713360-5368713375 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713392 | ?combine@overload_fixture@@YAHHH@Z |  | false | false | decoded | 3 | ram:5368713392-5368713397 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713408 | ?combine@overload_fixture@@YAMMM@Z |  | false | false | decoded | 4 | ram:5368713408-5368713424 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713440 | callback_add |  | false | false | decoded | 2 | ram:5368713440-5368713443 | C source: int4 default callback_add(int4 param_1) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713440 | callback_add |  | false | false | decoded | 2 | ram:5368713440-5368713443 | C source: int4 callback_add(int4 param_1) | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713456 | callback_rotate |  | false | false | decoded | 3 | ram:5368713456-5368713461 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713472 | callback_mask |  | false | false | decoded | 4 | ram:5368713472-5368713486 | C source: uint4 default callback_mask(uint4 param_1) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713472 | callback_mask |  | false | false | decoded | 4 | ram:5368713472-5368713486 | C source: uint4 callback_mask(uint4 param_1) | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713504 | overloaded_sum |  | false | false | decoded | 3 | ram:5368713504-5368713509 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713520 | overloaded_sum_float |  | false | false | decoded | 4 | ram:5368713520-5368713540 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713552 | recursive_score |  | false | false | decoded | 15 | ram:5368713552-5368713590 | C source: int4 default recursive_score(int4 param_1) | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368713552 | recursive_score |  | false | false | decoded | 15 | ram:5368713552-5368713590 | C source: int4 recursive_score(int4 param_1) | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713600 | mutual_alpha |  | false | false | decoded | 11 | ram:5368713600-5368713631 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713648 | mutual_beta |  | false | false | decoded | 11 | ram:5368713648-5368713680 | <none> | blocks=3, thunk=<none>, variables=0 |
-| ram | 5368713696 | switch_mode |  | false | false | decoded | 9 | ram:5368713696-5368713776 | C source: undefined8 default switch_mode(undefined4 param_1) | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368713696 | switch_mode |  | false | false | decoded | 9 | ram:5368713696-5368713776 | C source: undefined8 switch_mode(undefined4 param_1) | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713824 | sparse_mode |  | false | false | decoded | 13 | ram:5368713824-5368713862 | <none> | blocks=6, thunk=<none>, variables=0 |
 | ram | 5368713872 | invoke_callback |  | false | false | decoded | 6 | ram:5368713872-5368713892 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713904 | update_entity |  | false | false | decoded | 19 | ram:5368713904-5368713962 | C source: uint8 default update_entity(int8 *param_1) | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713984 | update_entity_pointer |  | false | false | decoded | 6 | ram:5368713984-5368713999 | C source: undefined8 default update_entity_pointer(int8 param_1,int4 param_2) | blocks=3, thunk=<none>, variables=0 |
-| ram | 5368714016 | engine_abort |  | false | false | decoded | 5 | ram:5368714016-5368714036 | C source: void default engine_abort(void) | blocks=2, thunk=<none>, variables=0 |
+| ram | 5368713904 | update_entity |  | false | false | decoded | 19 | ram:5368713904-5368713962 | C source: uint8 update_entity(int8 *param_1) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713984 | update_entity_pointer |  | false | false | decoded | 6 | ram:5368713984-5368713999 | C source: undefined8 update_entity_pointer(int8 param_1,int4 param_2) | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368714016 | engine_abort |  | false | false | decoded | 5 | ram:5368714016-5368714036 | C source: void engine_abort(void) | blocks=2, thunk=<none>, variables=0 |
 | ram | 5368714048 | abort_path_one |  | false | false | decoded | 19 | ram:5368714048-5368714095 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368714096 | abort_path_two |  | false | false | decoded | 18 | ram:5368714096-5368714143 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368714144 | abort_path_three |  | false | false | decoded | 18 | ram:5368714144-5368714191 | <none> | blocks=3, thunk=<none>, variables=0 |
@@ -610,7 +610,7 @@
 
 - Status: `complete`
 - Read revision: 585
-- Signature: `C source: void default filler_engine_a(void)`
+- Signature: `C source: void filler_engine_a(void)`
 - Raw instructions: 4
 - Control-flow chars: 48
 - Switches: 0
@@ -619,7 +619,7 @@
 
 ```c
 
-void default filler_engine_a(void)
+void filler_engine_a(void)
 
 {
   DAT_14000302c = DAT_14000302c + 0x11;
@@ -652,7 +652,7 @@ void default filler_engine_a(void)
 
 - Status: `complete`
 - Read revision: 585
-- Signature: `C source: void default filler_engine_c(void)`
+- Signature: `C source: void filler_engine_c(void)`
 - Raw instructions: 4
 - Control-flow chars: 48
 - Switches: 0
@@ -661,7 +661,7 @@ void default filler_engine_a(void)
 
 ```c
 
-void default filler_engine_c(void)
+void filler_engine_c(void)
 
 {
   DAT_14000302c = DAT_14000302c + 0x33;
@@ -694,7 +694,7 @@ void default filler_engine_c(void)
 
 - Status: `complete`
 - Read revision: 585
-- Signature: `C source: void default filler_engine_d(void)`
+- Signature: `C source: void filler_engine_d(void)`
 - Raw instructions: 4
 - Control-flow chars: 48
 - Switches: 0
@@ -703,7 +703,7 @@ void default filler_engine_c(void)
 
 ```c
 
-void default filler_engine_d(void)
+void filler_engine_d(void)
 
 {
   DAT_14000302c = DAT_14000302c + 0x44;
@@ -736,7 +736,7 @@ void default filler_engine_d(void)
 
 - Status: `complete`
 - Read revision: 585
-- Signature: `C source: int4 default callback_add(int4 param_1)`
+- Signature: `C source: int4 callback_add(int4 param_1)`
 - Raw instructions: 2
 - Control-flow chars: 48
 - Switches: 0
@@ -745,7 +745,7 @@ void default filler_engine_d(void)
 
 ```c
 
-int4 default callback_add(int4 param_1)
+int4 callback_add(int4 param_1)
 
 {
   return param_1 + 0x11;
@@ -777,7 +777,7 @@ int4 default callback_add(int4 param_1)
 
 - Status: `complete`
 - Read revision: 585
-- Signature: `C source: uint4 default callback_mask(uint4 param_1)`
+- Signature: `C source: uint4 callback_mask(uint4 param_1)`
 - Raw instructions: 4
 - Control-flow chars: 48
 - Switches: 0
@@ -786,7 +786,7 @@ int4 default callback_add(int4 param_1)
 
 ```c
 
-uint4 default callback_mask(uint4 param_1)
+uint4 callback_mask(uint4 param_1)
 
 {
   return (param_1 ^ 0xffa5a5a5) & 0xffffff;
@@ -818,7 +818,7 @@ uint4 default callback_mask(uint4 param_1)
 
 - Status: `complete`
 - Read revision: 585
-- Signature: `C source: int4 default recursive_score(int4 param_1)`
+- Signature: `C source: int4 recursive_score(int4 param_1)`
 - Raw instructions: 15
 - Control-flow chars: 169
 - Switches: 0
@@ -827,7 +827,7 @@ uint4 default callback_mask(uint4 param_1)
 
 ```c
 
-int4 default recursive_score(int4 param_1)
+int4 recursive_score(int4 param_1)
 
 {
   int4 iVar1;
@@ -868,7 +868,7 @@ int4 default recursive_score(int4 param_1)
 
 - Status: `complete`
 - Read revision: 585
-- Signature: `C source: undefined8 default switch_mode(undefined4 param_1)`
+- Signature: `C source: undefined8 switch_mode(undefined4 param_1)`
 - Raw instructions: 9
 - Control-flow chars: 499
 - Switches: 0
@@ -877,7 +877,7 @@ int4 default recursive_score(int4 param_1)
 
 ```c
 
-undefined8 default switch_mode(undefined4 param_1)
+undefined8 switch_mode(undefined4 param_1)
 
 {
   switch(param_1) {
@@ -938,7 +938,7 @@ undefined8 default switch_mode(undefined4 param_1)
 
 - Status: `complete`
 - Read revision: 585
-- Signature: `C source: uint8 default update_entity(int8 *param_1)`
+- Signature: `C source: uint8 update_entity(int8 *param_1)`
 - Raw instructions: 19
 - Control-flow chars: 48
 - Switches: 0
@@ -947,7 +947,7 @@ undefined8 default switch_mode(undefined4 param_1)
 
 ```c
 
-uint8 default update_entity(int8 *param_1)
+uint8 update_entity(int8 *param_1)
 
 {
   uint4 uVar1;
@@ -987,7 +987,7 @@ uint8 default update_entity(int8 *param_1)
 
 - Status: `complete`
 - Read revision: 585
-- Signature: `C source: undefined8 default update_entity_pointer(int8 param_1,int4 param_2)`
+- Signature: `C source: undefined8 update_entity_pointer(int8 param_1,int4 param_2)`
 - Raw instructions: 6
 - Control-flow chars: 169
 - Switches: 0
@@ -996,7 +996,7 @@ uint8 default update_entity(int8 *param_1)
 
 ```c
 
-undefined8 default update_entity_pointer(int8 param_1,int4 param_2)
+undefined8 update_entity_pointer(int8 param_1,int4 param_2)
 
 {
   undefined8 xVar1;
@@ -1037,7 +1037,7 @@ undefined8 default update_entity_pointer(int8 param_1,int4 param_2)
 
 - Status: `complete`
 - Read revision: 585
-- Signature: `C source: void default engine_abort(void)`
+- Signature: `C source: void engine_abort(void)`
 - Raw instructions: 5
 - Control-flow chars: 141
 - Switches: 0
@@ -1046,7 +1046,7 @@ undefined8 default update_entity_pointer(int8 param_1,int4 param_2)
 
 ```c
 
-void default engine_abort(void)
+void engine_abort(void)
 
 {
   do {

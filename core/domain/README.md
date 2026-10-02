@@ -23,6 +23,7 @@ This directory contains immutable, serializable vocabulary shared by the C++23 s
   prototypes remain attached to their function unless an explicit signature data
   type is created.
 - Debugger snapshots and transient stop/event values are represented by [`debugger.cppm`](debugger.cppm). They describe target semantics only and contain no DbgEng, Windows, GDB, LLDB, or remote-protocol types.
+- [`runtime_library.cppm`](runtime_library.cppm) describes portable runtime-library initialization policies, target session/process identity, success results, and structured load failures without operating-system handle or loader types.
 - Replay timeline values are represented by [`replay.cppm`](replay.cppm); positions are opaque sequence/step pairs because recorded timelines may contain gaps.
 - Recorder requests/results are represented by [`trace_recording.cppm`](trace_recording.cppm): launch/attach targets, provider health and capabilities, opaque provider settings, generic full/rolling retention and duration/size limits, lifecycle events, completion reasons, and child artifact paths. These values intentionally contain no TTD command-line or operating-system concepts; provider translation is implemented in [`../../services/debugger/win_ttd/recorder/win_ttd.cppm`](../../services/debugger/win_ttd/recorder/win_ttd.cppm).
 - [`address_factory.cppm`](address_factory.cppm) accepts the `space:0xHEX` representation emitted by [`address.cppm`](address.cppm), preserving round-trip parsing for service diagnostics.

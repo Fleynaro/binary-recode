@@ -4,7 +4,7 @@ add_executable(recode_runtime_rpc_tests)
 target_sources(recode_runtime_rpc_tests PRIVATE
     FILE_SET cxx_modules TYPE CXX_MODULES
     BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
-    FILES rpc_tests.cppm backend_service_integration_tests.cppm debugger_pcode_tests.cppm project_endpoint_tests.cppm trace_recording_tests.cppm
+    FILES rpc_tests.cppm backend_service_integration_tests.cppm debugger_pcode_tests.cppm project_endpoint_tests.cppm trace_recording_tests.cppm json_tests.cppm
 )
 target_link_libraries(recode_runtime_rpc_tests PRIVATE ReCode::RuntimeRpc GTest::gtest_main)
 target_compile_features(recode_runtime_rpc_tests PRIVATE cxx_std_23)
@@ -26,13 +26,48 @@ add_custom_command(TARGET recode_runtime_rpc_tests POST_BUILD
     COMMENT "Copying the private debugger worker beside the RPC integration test"
 )
 if(WIN32)
+    add_executable(recode_runtime_patch_debuggee runtime_patch_debuggee.cpp)
+    target_compile_features(recode_runtime_patch_debuggee PRIVATE cxx_std_23)
+    target_compile_definitions(recode_runtime_patch_debuggee PRIVATE UNICODE _UNICODE)
+    target_compile_options(recode_runtime_patch_debuggee PRIVATE /Od /Ob0)
+
+    add_library(recode_runtime_patch_test_dll SHARED)
+    target_sources(recode_runtime_patch_test_dll PRIVATE
+        FILE_SET cxx_modules TYPE CXX_MODULES
+        BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
+        FILES runtime_patch_test_dll.cppm
+    )
+    target_link_libraries(recode_runtime_patch_test_dll PRIVATE ReCode::PatchSDK)
+    target_compile_features(recode_runtime_patch_test_dll PRIVATE cxx_std_23)
+    target_compile_definitions(recode_runtime_patch_test_dll PRIVATE UNICODE _UNICODE)
+
+    add_library(recode_runtime_patch_analyzer_test_dll SHARED)
+    target_sources(recode_runtime_patch_analyzer_test_dll PRIVATE
+        FILE_SET cxx_modules TYPE CXX_MODULES
+        BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
+        FILES runtime_patch_analyzer_test_dll.cppm
+    )
+    target_link_libraries(recode_runtime_patch_analyzer_test_dll PRIVATE ReCode::PatchSDK)
+    target_compile_features(recode_runtime_patch_analyzer_test_dll PRIVATE cxx_std_23)
+    target_compile_definitions(recode_runtime_patch_analyzer_test_dll PRIVATE UNICODE _UNICODE)
+
     add_executable(recode_rpc_attach_debuggee debugger_attach_debuggee.cpp)
     target_compile_features(recode_rpc_attach_debuggee PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_rpc_tests PRIVATE
         RECODE_RUNTIME_RPC_DEBUGGER_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/debugger_debuggee.exe"
         RECODE_RUNTIME_RPC_ATTACH_FIXTURE_PATH="$<TARGET_FILE:recode_rpc_attach_debuggee>"
+        RECODE_RUNTIME_PATCH_DEBUGGEE_PATH="$<TARGET_FILE:recode_runtime_patch_debuggee>"
+        RECODE_RUNTIME_PATCH_DLL_PATH="$<TARGET_FILE:recode_runtime_patch_test_dll>"
+        RECODE_RUNTIME_PATCH_ANALYZER_DLL_PATH="$<TARGET_FILE:recode_runtime_patch_analyzer_test_dll>"
     )
-    add_dependencies(recode_runtime_rpc_tests recode_rpc_attach_debuggee)
+    add_dependencies(recode_runtime_rpc_tests
+        recode_rpc_attach_debuggee
+        recode_runtime_patch_debuggee
+        recode_runtime_patch_test_dll
+        recode_runtime_patch_analyzer_test_dll
+        recode_patch_sdk_tests
+        recode_patch_sdk_runtime_tests
+    )
 endif()
 add_custom_command(TARGET recode_runtime_rpc_tests POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/fixtures"
