@@ -1,0 +1,10 @@
+# Patch SDK Tests
+
+This directory contains Windows SDK unit and runtime-hook integration tests. The unit target covers RVA resolution, typed function/data access, static hook descriptor registration, duplicate target handling, original trampoline lookup, and unresolved targets. The runtime target installs a real MinHook hook, calls its original trampoline, checks idempotent initialization, and verifies that shutdown restores the original target.
+
+- [`CMakeLists.txt`](CMakeLists.txt) registers the SDK GoogleTest targets.
+- [`patch_sdk_tests.cppm`](patch_sdk_tests.cppm) covers address/value APIs and registry validation.
+- [`patch_sdk_runtime_tests.cppm`](patch_sdk_runtime_tests.cppm) covers a real hook/trampoline/unhook cycle.
+- Parent component: [`../README.md`](../README.md).
+- SDK module sources: [`../target_address.cppm`](../target_address.cppm), [`../hook_registration.cppm`](../hook_registration.cppm), [`../hook_registry.cppm`](../hook_registry.cppm), and [`../patch_runtime.cppm`](../patch_runtime.cppm).
+- Root build/test registration: [`../../../CMakeLists.txt`](../../../CMakeLists.txt).

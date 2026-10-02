@@ -14,7 +14,7 @@ Binary ReCode is the autonomous C++23 implementation. Feature code is owned by `
 
 ## Build
 
-Requirements are MSVC with C++23, CMake 3.28+, Ninja, vcpkg, and the packages in [`vcpkg.json`](vcpkg.json): GTest, pugixml, SQLite3, zlib, and `opentelemetry-cpp[otlp-http]`.
+Requirements are MSVC with C++23, CMake 3.28+, Ninja, vcpkg, and the packages in [`vcpkg.json`](vcpkg.json): GTest, pugixml, SQLite3, zlib, `opentelemetry-cpp[otlp-http]`, and Windows-only MinHook for the independent patch SDK.
 
 When configuring through VS Code CMake Tools, select a Visual Studio MSVC x64
 kit rather than an LLVM/Clang kit, then use **CMake: Delete Cache and
@@ -25,6 +25,7 @@ environment automatically.
 ```powershell
 .\build.bat all --test
 .\build.bat core --test
+.\build.bat patch --test
 .\build.bat runtime --test
 .\build.bat services --test
 .\build.bat project --test
@@ -40,6 +41,8 @@ environment automatically.
 ```
 
 Tests are disabled by default. Add `--test` to run the selected registered tests; compile-only builds need no extra option. The focused service modes preserve the existing names (`sleigh`, `pe`, `function_id`, `decompiler`, `bsim`, `hello`, and `analyzer`). Use `--clean` only when the build graph changes. Inspect registered tests with `ctest --test-dir build -N`.
+
+The `patch` mode builds and tests the independent Windows Patch SDK, including a real MinHook/trampoline/unhook cycle. It is built as a sibling target and is not linked into `recode-backend`. Use `format.bat patch` and `tidy.bat patch --check` for its source workflow. Runtime injection and the generated patch-DLL CMake project are covered by the focused `rpc` integration suite.
 
 `ttd_all` is the explicit end-to-end Windows TTD workflow: it provisions local dependencies when needed, records a temporary multi-thread `.run`, and runs the full test suite through the recorder and Replay API. Plain `all` does not launch `ttd.exe` or record a process.
 

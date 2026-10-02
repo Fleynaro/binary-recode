@@ -117,6 +117,15 @@ public:
         return iterator == object().end() ? nullptr : &iterator->second;
     }
 
+    /// Returns an optional mutable object member without changing the object structure.
+    [[nodiscard]] JsonValue* find(std::string_view key) noexcept {
+        if (!is_object())
+            return nullptr;
+        auto& mutable_object = std::get<Object>(storage_);
+        const auto iterator = mutable_object.find(key);
+        return iterator == mutable_object.end() ? nullptr : &iterator->second;
+    }
+
     /// Converts a JSON string and throws when the value has another type.
     [[nodiscard]] const std::string& string() const {
         return std::get<std::string>(storage_);

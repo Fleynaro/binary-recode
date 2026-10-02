@@ -57,6 +57,10 @@ if(RECODE_ENABLE_VTUNE_PROFILING)
 endif()
 
 add_subdirectory(core)
+if(WIN32)
+    # Build the user SDK as an independent Windows target; backend targets do not link it.
+    add_subdirectory(sdk/patch)
+endif()
 add_subdirectory(runtime)
 add_subdirectory(services)
 add_subdirectory(runtime/project)

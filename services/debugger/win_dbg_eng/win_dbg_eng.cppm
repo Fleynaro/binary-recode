@@ -2,6 +2,7 @@ module;
 
 #ifdef _WIN32
 #include <dbgeng.h>
+#include <tlhelp32.h>
 #include <windows.h>
 #endif
 
@@ -171,6 +172,234 @@ public:
 private:
     Interface* pointer_{};
 };
+
+/// Owns a Windows kernel handle used only inside the debugger service boundary.
+class ScopedHandle final {
+public:
+    /// Takes exclusive ownership of the supplied kernel handle.
+    explicit ScopedHandle(HANDLE handle = nullptr) noexcept : handle_(handle) {}
+
+    /// Closes the owned handle once when the scope ends.
+    ~ScopedHandle() {
+        reset();
+    }
+
+    /// Prevents two objects from closing the same native handle.
+    ScopedHandle(const ScopedHandle&) = delete;
+
+    /// Prevents copying native handle ownership.
+    ScopedHandle& operator=(const ScopedHandle&) = delete;
+
+    /// Transfers ownership without closing the handle.
+    ScopedHandle(ScopedHandle&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+
+    /// Closes the current handle and transfers ownership from another object.
+    ScopedHandle& operator=(ScopedHandle&& other) noexcept {
+        if (this != &other) {
+            reset();
+            handle_ = std::exchange(other.handle_, nullptr);
+        }
+        return *this;
+    }
+
+    /// Returns the native handle without transferring ownership.
+    [[nodiscard]] HANDLE get() const noexcept {
+        return handle_;
+    }
+
+    /// Releases ownership and returns the raw handle.
+    [[nodiscard]] HANDLE release() noexcept {
+        return std::exchange(handle_, nullptr);
+    }
+
+    /// Closes the current handle and clears ownership.
+    void reset(HANDLE handle = nullptr) noexcept {
+        if (handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE)
+            static_cast<void>(CloseHandle(handle_));
+        handle_ = handle;
+    }
+
+    /// Reports whether the handle is valid for Windows API calls.
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
+    }
+
+private:
+    HANDLE handle_{};
+};
+
+/// Carries the base and image size of a process module discovered from Toolhelp.
+struct RemoteModule final {
+    std::uintptr_t base{};
+    std::size_t size{};
+};
+
+/// Canonicalizes a Windows path for case-insensitive module identity checks.
+[[nodiscard]] inline std::optional<std::wstring> canonical_path(std::wstring_view path) {
+    if (path.empty() || path.size() >= 32'768U)
+        return std::nullopt;
+    std::wstring source{path};
+    std::wstring result(32'768U, L'\0');
+    const DWORD written = GetFullPathNameW(source.c_str(), static_cast<DWORD>(result.size()), result.data(), nullptr);
+    if (written == 0 || written >= result.size())
+        return std::nullopt;
+    result.resize(written);
+    return result;
+}
+
+/// Compares canonical Windows paths without treating case as significant.
+[[nodiscard]] inline bool same_path(std::wstring_view left, std::wstring_view right) noexcept {
+    return left.size() <= static_cast<std::size_t>((std::numeric_limits<int>::max)()) &&
+           right.size() <= static_cast<std::size_t>((std::numeric_limits<int>::max)()) &&
+           CompareStringOrdinal(left.data(), static_cast<int>(left.size()), right.data(),
+                                static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+/// Finds one target-process module by canonical image path without assuming matching virtual addresses.
+[[nodiscard]] inline std::optional<RemoteModule> find_remote_module(DWORD process_id, std::wstring_view image_path) {
+    const auto wanted = canonical_path(image_path);
+    if (!wanted)
+        return std::nullopt;
+    ScopedHandle snapshot{CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, process_id)};
+    if (!snapshot)
+        return std::nullopt;
+    MODULEENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (!Module32FirstW(snapshot.get(), &entry))
+        return std::nullopt;
+    do {
+        const auto candidate = canonical_path(entry.szExePath);
+        if (candidate && same_path(*candidate, *wanted))
+            return RemoteModule{reinterpret_cast<std::uintptr_t>(entry.modBaseAddr), entry.modBaseSize};
+    } while (Module32NextW(snapshot.get(), &entry));
+    return std::nullopt;
+}
+
+/// Resolves a local Windows function in the matching target-process module using its export RVA.
+[[nodiscard]] inline std::optional<std::uintptr_t> resolve_remote_system_function(DWORD process_id, FARPROC function) {
+    if (function == nullptr)
+        return std::nullopt;
+    HMODULE owner{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(function), &owner))
+        return std::nullopt;
+    std::wstring image_path(32'768U, L'\0');
+    const DWORD image_length = GetModuleFileNameW(owner, image_path.data(), static_cast<DWORD>(image_path.size()));
+    if (image_length == 0 || image_length >= image_path.size())
+        return std::nullopt;
+    image_path.resize(image_length);
+    const auto local_base = reinterpret_cast<std::uintptr_t>(owner);
+    const auto local_address = reinterpret_cast<std::uintptr_t>(function);
+    if (local_address < local_base)
+        return std::nullopt;
+    const auto rva = local_address - local_base;
+    const auto module = find_remote_module(process_id, image_path);
+    if (!module || rva >= module->size || module->base > (std::numeric_limits<std::uintptr_t>::max)() - rva)
+        return std::nullopt;
+    return module->base + rva;
+}
+
+/// Resolves one patch export RVA without running the DLL's DllMain or static initializers in the backend.
+[[nodiscard]] inline std::optional<std::uintptr_t> resolve_library_export_rva(const std::wstring& image_path,
+                                                                              std::string_view symbol) {
+    if (symbol.empty() || symbol.size() > 512U || symbol.find('\0') != std::string_view::npos)
+        return std::nullopt;
+    const std::string symbol_name{symbol};
+    HMODULE image = LoadLibraryExW(image_path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    if (image == nullptr)
+        return std::nullopt;
+    const FARPROC address = GetProcAddress(image, symbol_name.c_str());
+    if (address == nullptr) {
+        static_cast<void>(FreeLibrary(image));
+        return std::nullopt;
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto value = reinterpret_cast<std::uintptr_t>(address);
+    static_cast<void>(FreeLibrary(image));
+    return value >= base ? std::optional<std::uintptr_t>{value - base} : std::nullopt;
+}
+
+/// Detects a loaded module by exact normalized path for idempotent patch requests.
+[[nodiscard]] inline std::optional<RemoteModule> find_loaded_library(DWORD process_id, const std::wstring& image_path) {
+    return find_remote_module(process_id, image_path);
+}
+
+/// Converts a checked numeric process identity to a Win32 process ID.
+[[nodiscard]] inline std::optional<DWORD> parse_process_id(std::string_view value) noexcept {
+    DWORD process_id{};
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), process_id);
+    if (error != std::errc{} || end != value.data() + value.size() || process_id == 0)
+        return std::nullopt;
+    return process_id;
+}
+
+/// Reads the PE machine field without mapping or executing the candidate runtime library.
+[[nodiscard]] inline std::optional<WORD> read_image_machine(const std::wstring& image_path) noexcept {
+    ScopedHandle file{CreateFileW(image_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    if (!file)
+        return std::nullopt;
+    IMAGE_DOS_HEADER dos{};
+    DWORD transferred{};
+    if (!ReadFile(file.get(), &dos, sizeof(dos), &transferred, nullptr) || transferred != sizeof(dos) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < static_cast<LONG>(sizeof(dos)) || dos.e_lfanew > 1'048'576)
+        return std::nullopt;
+    LARGE_INTEGER offset{};
+    offset.QuadPart = dos.e_lfanew;
+    if (!SetFilePointerEx(file.get(), offset, nullptr, FILE_BEGIN))
+        return std::nullopt;
+    DWORD signature{};
+    IMAGE_FILE_HEADER header{};
+    if (!ReadFile(file.get(), &signature, sizeof(signature), &transferred, nullptr) ||
+        transferred != sizeof(signature) || signature != IMAGE_NT_SIGNATURE ||
+        !ReadFile(file.get(), &header, sizeof(header), &transferred, nullptr) || transferred != sizeof(header))
+        return std::nullopt;
+    return header.Machine;
+}
+
+/// Reads the x64 PE entry-point RVA needed to stop a launched target before application code runs.
+[[nodiscard]] inline std::optional<std::uint32_t> read_x64_entrypoint_rva(const std::wstring& image_path) noexcept {
+    ScopedHandle file{CreateFileW(image_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    if (!file)
+        return std::nullopt;
+    IMAGE_DOS_HEADER dos{};
+    DWORD transferred{};
+    if (!ReadFile(file.get(), &dos, sizeof(dos), &transferred, nullptr) || transferred != sizeof(dos) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < static_cast<LONG>(sizeof(dos)) || dos.e_lfanew > 1'048'576)
+        return std::nullopt;
+    LARGE_INTEGER offset{};
+    offset.QuadPart = dos.e_lfanew;
+    if (!SetFilePointerEx(file.get(), offset, nullptr, FILE_BEGIN))
+        return std::nullopt;
+    DWORD signature{};
+    IMAGE_FILE_HEADER header{};
+    IMAGE_OPTIONAL_HEADER64 optional{};
+    if (!ReadFile(file.get(), &signature, sizeof(signature), &transferred, nullptr) ||
+        transferred != sizeof(signature) || signature != IMAGE_NT_SIGNATURE ||
+        !ReadFile(file.get(), &header, sizeof(header), &transferred, nullptr) || transferred != sizeof(header) ||
+        header.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        !ReadFile(file.get(), &optional, sizeof(optional), &transferred, nullptr) || transferred != sizeof(optional) ||
+        optional.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || optional.AddressOfEntryPoint == 0)
+        return std::nullopt;
+    return optional.AddressOfEntryPoint;
+}
+
+/// Reports whether a target process uses the x64 ABI supported by this loader implementation.
+[[nodiscard]] inline bool is_x64_process(HANDLE process) noexcept {
+    USHORT process_machine{};
+    USHORT native_machine{};
+    if (!IsWow64Process2(process, &process_machine, &native_machine))
+        return false;
+    const USHORT effective_machine = process_machine == IMAGE_FILE_MACHINE_UNKNOWN ? native_machine : process_machine;
+    return effective_machine == IMAGE_FILE_MACHINE_AMD64;
+}
+
+/// Returns a structured runtime-library failure that never exposes native handles or binary contents.
+[[nodiscard]] inline core::RuntimeLibraryLoadOutcome library_failure(core::RuntimeLibraryLoadErrorCode code,
+                                                                     std::string message, std::string remediation) {
+    return std::unexpected(core::RuntimeLibraryLoadFailure{code, std::move(message), std::move(remediation)});
+}
 
 /// Retains a callback object for the lifetime of the engine thread.
 class CallbackBase {
@@ -493,8 +722,540 @@ public:
         });
     }
 
+    /// Loads a library into the selected stopped process and waits for its requested initializer to finish.
+    [[nodiscard]] api::Task<core::Result<core::RuntimeLibraryLoadOutcome>>
+    load_runtime_library(core::RuntimeLibraryLoadRequest request, api::OperationContext context) override {
+        using Outcome = core::RuntimeLibraryLoadOutcome;
+        const auto operation_id =
+            context.operation_id.empty() ? telemetry::current_operation_id() : context.operation_id;
+        const auto context_snapshot = telemetry::capture_context(operation_id);
+        auto control = context.operation ? context.operation : std::make_shared<api::OperationControl>();
+        auto promise = std::make_shared<std::promise<core::Result<Outcome>>>();
+        auto future = promise->get_future().share();
+        Command command = [this, request = std::move(request), promise, control, context_snapshot]() mutable {
+            telemetry::ContextScope active_context{context_snapshot};
+            telemetry::Span span{"debugger.library.load", context_snapshot.operation_id(),
+                                 telemetry::SpanKind::internal, "debugger"};
+            if (control->cancellation().stop_requested()) {
+                control->set_status(api::OperationStatus::cancelled);
+                promise->set_value(std::unexpected(core::Error::make(
+                    core::DiagnosticCode::cancelled, "Runtime library load was cancelled before it started")));
+                span.result("cancelled");
+                return;
+            }
+            if (runtime_library_load_) {
+                complete_library_task(promise, control,
+                                      detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                                                              "Another runtime library operation is active",
+                                                              "Wait for the active load to finish before retrying."));
+                span.result("rejected");
+                return;
+            }
+            if (request.session_id != id_) {
+                complete_library_task(
+                    promise, control,
+                    detail::library_failure(core::RuntimeLibraryLoadErrorCode::invalid_request,
+                                            "The runtime library request names a different debugger session",
+                                            "Use the session identity returned by this debugger session."));
+                span.result("invalid_request");
+                return;
+            }
+            if (state() != model::SessionState::stopped) {
+                complete_library_task(
+                    promise, control,
+                    detail::library_failure(core::RuntimeLibraryLoadErrorCode::process_unavailable,
+                                            "The target must be stopped before a runtime library can be loaded",
+                                            "Pause the target and retry the load."));
+                span.result("invalid_state");
+                return;
+            }
+            if (control->cancellation().stop_requested()) {
+                control->set_status(api::OperationStatus::cancelled);
+                promise->set_value(std::unexpected(core::Error::make(
+                    core::DiagnosticCode::cancelled, "Runtime library load was cancelled before it started")));
+                span.result("cancelled");
+                return;
+            }
+            auto started = begin_runtime_library_load(std::move(request), promise, control, context_snapshot);
+            if (!started) {
+                complete_library_task(promise, control,
+                                      detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                                                              started.error().message, started.error().remediation));
+                span.fail("WinDbgEng could not start the runtime library operation");
+                return;
+            }
+            if (control->status() == api::OperationStatus::queued) {
+                control->set_status(api::OperationStatus::running);
+                span.result("waiting_for_loader_events");
+            } else {
+                span.result(control->status() == api::OperationStatus::completed ? "completed" : "failed");
+            }
+        };
+        enqueue(std::move(command), promise, context_snapshot);
+        return api::Task<core::Result<Outcome>>{std::move(future), std::move(control)};
+    }
+
 private:
     using Command = std::function<void()>;
+
+    /// Identifies the remote thread lifecycle callback currently expected by the loader state machine.
+    enum class RuntimeLibraryStage : std::uint8_t { waiting_for_entrypoint, loading, initializing };
+
+    /// Captures a thread callback payload until WaitForEvent returns to the engine thread.
+    enum class ThreadEventKind : std::uint8_t { none, created, exited };
+
+    /// Transfers a remote-thread handle or Win32 failure from the helper thread to the DbgEng owner thread.
+    struct RemoteThreadCreationResult final {
+        std::mutex mutex;
+        std::condition_variable condition;
+        HANDLE thread{};
+        DWORD thread_id{};
+        DWORD error{};
+        bool completed{};
+        bool abandoned{};
+    };
+
+    /// Owns the resources and portable completion state for one in-flight remote load.
+    struct RuntimeLibraryOperation final {
+        core::RuntimeLibraryLoadRequest request;
+        std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>> promise;
+        std::shared_ptr<api::OperationControl> control;
+        telemetry::ContextSnapshot context;
+        RuntimeLibraryStage stage{RuntimeLibraryStage::loading};
+        std::wstring library_path;
+        std::string initializer_symbol;
+#ifdef _WIN32
+        DWORD process_id{};
+        HANDLE process{};
+        HANDLE thread{};
+        DWORD remote_thread_id{};
+        std::uint32_t remote_thread_create_events{};
+        std::uint32_t remote_thread_exit_events{};
+        std::uintptr_t last_thread_event_start{};
+        std::string last_thread_event_id;
+        std::shared_ptr<RemoteThreadCreationResult> remote_thread_creation;
+        void* remote_path{};
+        std::uintptr_t expected_thread_start{};
+#else
+        std::string process_id;
+#endif
+        std::optional<model::BreakpointId> entrypoint_breakpoint_id;
+        std::optional<core::RuntimeLibraryLoadOutcome> deferred_failure;
+        std::uint64_t module_base{};
+        bool already_loaded{};
+        bool caller_completed{};
+    };
+
+    /// Keeps a captured runtime-library result separate from ordinary debugger stop completions.
+    struct RuntimeLibraryCompletion final {
+        std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>> promise;
+        std::shared_ptr<api::OperationControl> control;
+    };
+
+    /// Resolves one immediate runtime-library result and updates its operation status.
+    static void
+    complete_library_task(const std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>>& promise,
+                          const std::shared_ptr<api::OperationControl>& control,
+                          core::RuntimeLibraryLoadOutcome outcome) {
+        const bool succeeded = outcome.has_value();
+        control->set_status(succeeded ? api::OperationStatus::completed : api::OperationStatus::failed);
+        promise->set_value(core::Result<core::RuntimeLibraryLoadOutcome>{std::move(outcome)});
+    }
+
+    /// Releases handles and remote allocations owned by one runtime-library operation.
+    static void release_runtime_library_resources(RuntimeLibraryOperation& operation,
+                                                  bool release_remote_path) noexcept {
+#ifdef _WIN32
+        if (release_remote_path && operation.process != nullptr && operation.remote_path != nullptr)
+            static_cast<void>(VirtualFreeEx(operation.process, operation.remote_path, 0, MEM_RELEASE));
+        operation.remote_path = nullptr;
+        if (operation.remote_thread_creation) {
+            auto creation = operation.remote_thread_creation;
+            {
+                const std::scoped_lock lock{creation->mutex};
+                creation->abandoned = true;
+                if (creation->thread != nullptr) {
+                    static_cast<void>(CloseHandle(creation->thread));
+                    creation->thread = nullptr;
+                }
+            }
+            operation.remote_thread_creation.reset();
+        }
+        if (operation.thread != nullptr) {
+            static_cast<void>(CloseHandle(operation.thread));
+            operation.thread = nullptr;
+            operation.remote_thread_id = 0;
+        }
+        if (operation.process != nullptr) {
+            static_cast<void>(CloseHandle(operation.process));
+            operation.process = nullptr;
+        }
+#else
+        static_cast<void>(operation);
+        static_cast<void>(release_remote_path);
+#endif
+    }
+
+    /// Completes and removes an active loader state after its remote thread reached a safe exit.
+    void finish_runtime_library(core::RuntimeLibraryLoadOutcome outcome, bool release_remote_path = true) {
+        if (!runtime_library_load_)
+            return;
+        auto operation = std::move(*runtime_library_load_);
+        runtime_library_load_.reset();
+        release_runtime_library_resources(operation, release_remote_path);
+        clear_deadline();
+        if (!operation.caller_completed) {
+            telemetry::ContextScope active_context{operation.context};
+            telemetry::Span span{"debugger.library.complete", operation.context.operation_id(),
+                                 telemetry::SpanKind::internal, "debugger"};
+            if (outcome) {
+                span.attribute("recode.runtime_library.already_loaded", outcome->already_loaded);
+                span.attribute("recode.runtime_library.initialized", outcome->initialized);
+                span.result("ok");
+            } else {
+                span.attribute("recode.runtime_library.failure_code", static_cast<std::int64_t>(outcome.error().code));
+                span.fail("Runtime library operation failed");
+            }
+            complete_library_task(operation.promise, operation.control, std::move(outcome));
+        }
+    }
+
+    /// Reports failure but retains an in-flight remote thread until it reaches a safe cleanup event.
+    void abandon_runtime_library(core::RuntimeLibraryLoadOutcome outcome) {
+        if (!runtime_library_load_ || runtime_library_load_->caller_completed)
+            return;
+        auto& operation = *runtime_library_load_;
+        operation.caller_completed = true;
+        operation.control->set_status(api::OperationStatus::failed);
+        operation.promise->set_value(core::Result<core::RuntimeLibraryLoadOutcome>{std::move(outcome)});
+    }
+
+    /// Validates a portable request, detects an existing image, and prepares its first remote operation stage.
+    [[nodiscard]] core::Result<void> begin_runtime_library_load(
+        core::RuntimeLibraryLoadRequest request,
+        const std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>>& promise,
+        const std::shared_ptr<api::OperationControl>& control, telemetry::ContextSnapshot context) {
+#ifndef _WIN32
+        static_cast<void>(request);
+        static_cast<void>(promise);
+        static_cast<void>(control);
+        static_cast<void>(context);
+        return std::unexpected(detail::unsupported_platform());
+#else
+        using Failure = core::RuntimeLibraryLoadFailure;
+        const auto process_id = detail::parse_process_id(request.process_id.value);
+        if (!process_id)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Runtime library loading requires a numeric local process ID"));
+        ULONG current_process{};
+        if (const HRESULT status = system_objects_.get()->GetCurrentProcessSystemId(&current_process); FAILED(status))
+            return std::unexpected(detail::hresult_error("IDebugSystemObjects::GetCurrentProcessSystemId", status));
+        if (*process_id != current_process)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "The requested process is not the process currently selected by this debugger session",
+                "Select the intended process in the session and retry."));
+        if (request.library_path.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Runtime library loading requires a non-empty library path"));
+        const auto canonical = detail::canonical_path(request.library_path.native());
+        if (!canonical)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Runtime library path could not be normalized"));
+        const DWORD attributes = GetFileAttributesW(canonical->c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            const DWORD error = GetLastError();
+            complete_library_task(
+                promise, control,
+                detail::library_failure(core::RuntimeLibraryLoadErrorCode::library_not_found,
+                                        "Runtime library file was not found or is not a file (Win32 error " +
+                                            std::to_string(error) + ")",
+                                        "Build the patch DLL and verify its configured output path."));
+            return {};
+        }
+        if (detail::read_image_machine(*canonical) != IMAGE_FILE_MACHINE_AMD64) {
+            complete_library_task(
+                promise, control,
+                detail::library_failure(core::RuntimeLibraryLoadErrorCode::architecture_mismatch,
+                                        "The runtime library is not a valid x64 PE image",
+                                        "Build the patch DLL for the same x64 architecture as the target."));
+            return {};
+        }
+        detail::ScopedHandle process{OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
+                                                     PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                                                     SYNCHRONIZE,
+                                                 FALSE, *process_id)};
+        if (!process) {
+            const DWORD error = GetLastError();
+            complete_library_task(
+                promise, control,
+                detail::library_failure(core::RuntimeLibraryLoadErrorCode::access_denied,
+                                        "Unable to open the target process for runtime library loading (Win32 error " +
+                                            std::to_string(error) + ")",
+                                        "Run the backend with rights to create threads and write target memory."));
+            return {};
+        }
+        if (!detail::is_x64_process(process.get())) {
+            complete_library_task(
+                promise, control,
+                detail::library_failure(
+                    core::RuntimeLibraryLoadErrorCode::architecture_mismatch,
+                    "The selected target is not an x64 process or its architecture could not be queried",
+                    "Use an x64 target and a backend built for the x64 Windows SDK."));
+            return {};
+        }
+
+        std::string initializer;
+        switch (request.initialization) {
+            case core::RuntimeLibraryInitializationPolicy::automatic:
+                initializer = request.initializer_symbol.value_or("ReCodePatchInitialize");
+                break;
+            case core::RuntimeLibraryInitializationPolicy::exported_symbol:
+                if (!request.initializer_symbol)
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::invalid_argument,
+                                          "An explicit initializer policy requires initializerSymbol"));
+                initializer = *request.initializer_symbol;
+                break;
+            case core::RuntimeLibraryInitializationPolicy::load_only:
+                if (request.initializer_symbol)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "A load-only request cannot include initializerSymbol"));
+                break;
+            default:
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Runtime library initialization policy is not supported"));
+        }
+        if (!initializer.empty() && (initializer.size() > 512U || initializer.find('\0') != std::string::npos))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Runtime library initializer symbol is invalid"));
+
+        RuntimeLibraryOperation operation;
+        operation.request = std::move(request);
+        operation.promise = promise;
+        operation.control = control;
+        operation.context = std::move(context);
+        operation.library_path = *canonical;
+        operation.initializer_symbol = std::move(initializer);
+        operation.process_id = *process_id;
+        operation.process = process.release();
+        if (const auto loaded = detail::find_loaded_library(*process_id, operation.library_path); loaded) {
+            operation.module_base = loaded->base;
+            operation.already_loaded = true;
+        }
+
+        runtime_library_load_.emplace(std::move(operation));
+        if (launch_entrypoint_pending_) {
+            runtime_library_load_->stage = RuntimeLibraryStage::waiting_for_entrypoint;
+            const auto started = start_runtime_entrypoint_wait();
+            if (!started && runtime_library_load_)
+                finish_runtime_library(detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                                                               started.error().message, started.error().remediation));
+            return {};
+        }
+        if (runtime_library_load_->already_loaded) {
+            if (runtime_library_load_->initializer_symbol.empty()) {
+                finish_runtime_library(core::RuntimeLibraryLoadResult{id_, runtime_library_load_->request.process_id,
+                                                                      runtime_library_load_->module_base, true, false,
+                                                                      std::nullopt});
+                return {};
+            }
+            const auto started = start_runtime_initializer();
+            if (!started && runtime_library_load_)
+                finish_runtime_library(detail::library_failure(core::RuntimeLibraryLoadErrorCode::initializer_failed,
+                                                               started.error().message, started.error().remediation));
+            return {};
+        }
+        const auto started = start_runtime_load_thread();
+        if (!started && runtime_library_load_)
+            finish_runtime_library(detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                                                           started.error().message, started.error().remediation));
+        return {};
+#endif
+    }
+
+    /// Runs a launched program to its PE entry point before injecting, after static loader initialization ends.
+    [[nodiscard]] core::Result<void> start_runtime_entrypoint_wait() {
+#ifndef _WIN32
+        return std::unexpected(detail::unsupported_platform());
+#else
+        if (!runtime_library_load_)
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::conflict, "Runtime library operation state is missing"));
+        const auto image_path = detail::canonical_path(launch_program_path_.native());
+        if (!image_path)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Launched executable path could not be normalized"));
+        const auto entrypoint_rva = detail::read_x64_entrypoint_rva(*image_path);
+        const auto image = detail::find_remote_module(runtime_library_load_->process_id, *image_path);
+        if (!entrypoint_rva || !image || image->base > (std::numeric_limits<std::uintptr_t>::max)() - *entrypoint_rva)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Unable to resolve the launched executable's x64 entry point in the target",
+                "Verify that the target image is x64 and that DbgEng has reached its initial system breakpoint."));
+        const auto address = core::Address{process_space_, image->base + *entrypoint_rva};
+        auto breakpoint = add_breakpoint_native(address, model::BreakpointKind::temporary, true);
+        if (!breakpoint)
+            return std::unexpected(breakpoint.error());
+        runtime_library_load_->entrypoint_breakpoint_id = breakpoint->id;
+        return begin_execution(DEBUG_STATUS_GO, model::StopReasonKind::unknown);
+#endif
+    }
+
+    /// Starts a suspended remote LoadLibraryW thread using the matching system-module RVA.
+    [[nodiscard]] core::Result<void> start_runtime_load_thread() {
+#ifndef _WIN32
+        return std::unexpected(detail::unsupported_platform());
+#else
+        if (!runtime_library_load_)
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::conflict, "Runtime library operation state is missing"));
+        auto& operation = *runtime_library_load_;
+        HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+        const FARPROC local_load_library = kernel == nullptr ? nullptr : GetProcAddress(kernel, "LoadLibraryW");
+        const auto remote_load_library =
+            detail::resolve_remote_system_function(operation.process_id, local_load_library);
+        if (!remote_load_library) {
+            finish_runtime_library(detail::library_failure(
+                core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                "Unable to resolve LoadLibraryW in the target using the matching system-module RVA",
+                "Verify that the target has loaded its Windows system libraries and matches the backend "
+                "architecture."));
+            return {};
+        }
+        const auto path_bytes = (operation.library_path.size() + 1U) * sizeof(wchar_t);
+        operation.remote_path =
+            VirtualAllocEx(operation.process, nullptr, path_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (operation.remote_path == nullptr) {
+            const DWORD error = GetLastError();
+            finish_runtime_library(
+                detail::library_failure(core::RuntimeLibraryLoadErrorCode::access_denied,
+                                        "Unable to allocate target memory for the Unicode library path (Win32 error " +
+                                            std::to_string(error) + ")",
+                                        "Verify that the debugger can allocate and write target memory."));
+            return {};
+        }
+        SIZE_T written{};
+        if (!WriteProcessMemory(operation.process, operation.remote_path, operation.library_path.c_str(), path_bytes,
+                                &written) ||
+            written != path_bytes) {
+            const DWORD error = GetLastError();
+            finish_runtime_library(detail::library_failure(
+                core::RuntimeLibraryLoadErrorCode::access_denied,
+                "Unable to write the Unicode library path into the target (Win32 error " + std::to_string(error) + ")",
+                "Verify that the debugger can write target memory and retry."));
+            return {};
+        }
+        operation.stage = RuntimeLibraryStage::loading;
+        return start_runtime_remote_thread(*remote_load_library, operation.remote_path);
+#endif
+    }
+
+    /// Resolves and starts the patch initializer after the target has loaded the library.
+    [[nodiscard]] core::Result<void> start_runtime_initializer() {
+#ifndef _WIN32
+        return std::unexpected(detail::unsupported_platform());
+#else
+        if (!runtime_library_load_)
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::conflict, "Runtime library operation state is missing"));
+        auto& operation = *runtime_library_load_;
+        const auto initializer_rva =
+            detail::resolve_library_export_rva(operation.library_path, operation.initializer_symbol);
+        if (!initializer_rva) {
+            finish_runtime_library(detail::library_failure(
+                core::RuntimeLibraryLoadErrorCode::initializer_missing,
+                "Runtime library does not export the requested initializer '" + operation.initializer_symbol + "'",
+                "Export ReCodePatchInitialize or specify an existing C ABI initializer symbol."));
+            return {};
+        }
+        if (operation.module_base > (std::numeric_limits<std::uint64_t>::max)() - *initializer_rva) {
+            finish_runtime_library(
+                detail::library_failure(core::RuntimeLibraryLoadErrorCode::initializer_missing,
+                                        "The initializer address overflows the target module address range",
+                                        "Rebuild the runtime library with a valid x64 export table."));
+            return {};
+        }
+        operation.stage = RuntimeLibraryStage::initializing;
+        return start_runtime_remote_thread(static_cast<std::uintptr_t>(operation.module_base + *initializer_rva),
+                                           nullptr);
+#endif
+    }
+
+    /// Starts a remote function call and arms DbgEng to process only its expected thread events internally.
+    [[nodiscard]] core::Result<void> start_runtime_remote_thread(std::uintptr_t start, void* parameter) {
+#ifndef _WIN32
+        static_cast<void>(start);
+        static_cast<void>(parameter);
+        return std::unexpected(detail::unsupported_platform());
+#else
+        auto& operation = *runtime_library_load_;
+        HANDLE creator_process{};
+        if (!DuplicateHandle(GetCurrentProcess(), operation.process, GetCurrentProcess(), &creator_process, 0, FALSE,
+                             DUPLICATE_SAME_ACCESS)) {
+            const DWORD error = GetLastError();
+            finish_runtime_library(
+                detail::library_failure(core::RuntimeLibraryLoadErrorCode::access_denied,
+                                        "Unable to retain the target process for remote thread creation (Win32 error " +
+                                            std::to_string(error) + ")",
+                                        "Verify that the debugger can duplicate target process handles and retry."));
+            return {};
+        }
+        auto creation = std::make_shared<RemoteThreadCreationResult>();
+        operation.expected_thread_start = start;
+        const HRESULT status = control_.get()->SetExecutionStatus(DEBUG_STATUS_GO);
+        if (FAILED(status)) {
+            static_cast<void>(CloseHandle(creator_process));
+            finish_runtime_library(
+                detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                                        "DbgEng could not resume the target for runtime library loading",
+                                        "Retry after the target has returned to a stopped debugger state."));
+            return {};
+        }
+        waiting_for_event_ = true;
+        state_.store(model::SessionState::running, std::memory_order_release);
+        operation.remote_thread_creation = creation;
+        try {
+            std::thread creator([creation, creator_process, start, parameter] {
+                DWORD thread_id{};
+                HANDLE thread =
+                    CreateRemoteThread(creator_process, nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(start),
+                                       parameter, 0, &thread_id);
+                const DWORD error = thread == nullptr ? GetLastError() : ERROR_SUCCESS;
+                bool request_debugger_stop = false;
+                {
+                    const std::scoped_lock lock{creation->mutex};
+                    if (creation->abandoned) {
+                        if (thread != nullptr)
+                            static_cast<void>(CloseHandle(thread));
+                    } else {
+                        creation->thread = thread;
+                        creation->thread_id = thread_id;
+                        creation->error = error;
+                        request_debugger_stop = thread == nullptr;
+                    }
+                    creation->completed = true;
+                }
+                // Wake the engine when failure produced no thread-create event for WaitForEvent to consume.
+                if (request_debugger_stop)
+                    static_cast<void>(DebugBreakProcess(creator_process));
+                static_cast<void>(CloseHandle(creator_process));
+                creation->condition.notify_all();
+            });
+            creator.detach();
+        } catch (...) {
+            static_cast<void>(CloseHandle(creator_process));
+            operation.remote_thread_creation.reset();
+            defer_runtime_library_failure_until_stop(
+                detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                                        "Unable to start the remote thread creation helper",
+                                        "Retry the library load after restarting the debugger session."));
+            return {};
+        }
+        arm_deadline();
+        return {};
+#endif
+    }
 
     /// Couples a queued command with a rejection action used during shutdown.
     struct QueuedCommand {
@@ -941,6 +1702,8 @@ private:
         create_options.CreateFlags = DEBUG_PROCESS;
         const auto working_directory =
             request.working_directory.empty() ? std::wstring{} : request.working_directory.native();
+        launch_program_path_ = request.program;
+        launch_entrypoint_pending_ = true;
         const HRESULT result =
             wide_client.get()->CreateProcess2Wide(0, command_line.data(), &create_options, sizeof(create_options),
                                                   working_directory.empty() ? nullptr : working_directory.c_str(),
@@ -993,6 +1756,8 @@ private:
 #else
         if (state() != model::SessionState::stopped)
             return std::unexpected(detail::invalid_state(state(), "execute"));
+        if (status == DEBUG_STATUS_GO && !runtime_library_load_)
+            launch_entrypoint_pending_ = false;
         expected_stop_kind_ = expected;
         const HRESULT result = control_.get()->SetExecutionStatus(status);
         if (FAILED(result))
@@ -1030,11 +1795,20 @@ private:
 #else
         if (state() == model::SessionState::created || state() == model::SessionState::detached)
             return std::unexpected(detail::invalid_state(state(), "detach"));
+        if (runtime_library_load_ && runtime_library_load_->entrypoint_breakpoint_id)
+            static_cast<void>(remove_breakpoint_native(*runtime_library_load_->entrypoint_breakpoint_id));
         const HRESULT result = client_.get()->DetachProcesses();
         if (FAILED(result))
             return std::unexpected(detail::hresult_error("IDebugClient::DetachProcesses", result));
         waiting_for_event_ = false;
         state_.store(model::SessionState::detached, std::memory_order_release);
+        if (runtime_library_load_)
+            finish_runtime_library(
+                detail::library_failure(
+                    core::RuntimeLibraryLoadErrorCode::debugger_detached,
+                    "The debugger detached while runtime library loading was in progress",
+                    "The target was resumed; the in-flight loader thread may finish loading the library."),
+                false);
         return {};
 #endif
     }
@@ -1053,6 +1827,10 @@ private:
             return std::unexpected(detail::hresult_error("IDebugClient::TerminateProcesses", result));
         waiting_for_event_ = false;
         state_.store(model::SessionState::exited, std::memory_order_release);
+        if (runtime_library_load_)
+            finish_runtime_library(detail::library_failure(core::RuntimeLibraryLoadErrorCode::process_terminated,
+                                                           "The target was terminated during runtime library loading",
+                                                           "Launch or attach to a live process and retry."));
         return {};
 #endif
     }
@@ -1082,6 +1860,10 @@ private:
                                                reinterpret_cast<void**>(system_objects_.put()));
         if (FAILED(result))
             return std::unexpected(detail::hresult_error("IDebugClient::QueryInterface(IDebugSystemObjects)", result));
+        result = client_.get()->QueryInterface(__uuidof(IDebugSystemObjects2),
+                                               reinterpret_cast<void**>(system_objects2_.put()));
+        if (FAILED(result))
+            return std::unexpected(detail::hresult_error("IDebugClient::QueryInterface(IDebugSystemObjects2)", result));
         result = control_.get()->AddEngineOptions(DEBUG_ENGOPT_INITIAL_BREAK);
         if (FAILED(result))
             return std::unexpected(detail::hresult_error("IDebugControl::AddEngineOptions", result));
@@ -1171,6 +1953,7 @@ private:
             static_cast<void>(client_.get()->SetOutputCallbacks(nullptr));
         }
         system_objects_.reset();
+        system_objects2_.reset();
         symbols_.reset();
         data_spaces_.reset();
         registers_.reset();
@@ -1195,6 +1978,12 @@ private:
             return;
         if (FAILED(result)) {
             state_.store(model::SessionState::failed, std::memory_order_release);
+            if (runtime_library_load_)
+                finish_runtime_library(
+                    detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                                            "DbgEng stopped servicing the target during runtime library loading",
+                                            "Verify that the target is alive and retry from a fresh stopped session."),
+                    false);
             if (pending_) {
                 auto pending = std::move(*pending_);
                 pending_.reset();
@@ -1214,15 +2003,109 @@ private:
         }
         waiting_for_event_ = false;
 #ifdef _WIN32
+        refresh_event_thread_system_id();
         if (timeout_requested_.exchange(false, std::memory_order_acq_rel)) {
-            state_.store(model::SessionState::stopped, std::memory_order_release);
-            fail_pending_timeout();
-            return;
+            const bool remote_exit_pending = runtime_library_load_ && thread_event_pending_ &&
+                                             thread_event_kind_ == ThreadEventKind::exited &&
+                                             runtime_library_load_->remote_thread_id != 0U &&
+                                             event_thread_system_id_ == runtime_library_load_->remote_thread_id;
+            if (!remote_exit_pending) {
+                state_.store(model::SessionState::stopped, std::memory_order_release);
+                if (runtime_library_load_) {
+                    const auto stage = runtime_library_load_->stage == RuntimeLibraryStage::waiting_for_entrypoint
+                                           ? "the executable entry point"
+                                       : runtime_library_load_->stage == RuntimeLibraryStage::loading
+                                           ? "LoadLibraryW"
+                                           : "the patch initializer";
+                    std::string progress;
+                    if (runtime_library_load_->remote_thread_creation != nullptr) {
+                        const auto creation = runtime_library_load_->remote_thread_creation;
+                        const std::scoped_lock lock{creation->mutex};
+                        progress = creation->completed ? creation->thread != nullptr
+                                                             ? "; remote thread handle was created"
+                                                             : "; remote thread creation failed with Win32 error " +
+                                                                   std::to_string(creation->error)
+                                                       : "; remote thread creation helper is still waiting on Win32";
+                    } else if (runtime_library_load_->thread != nullptr) {
+                        progress = "; remote thread ID is " + std::to_string(runtime_library_load_->remote_thread_id) +
+                                   ", wait state " +
+                                   std::to_string(WaitForSingleObject(runtime_library_load_->thread, 0)) +
+                                   ", thread create/exit callbacks " +
+                                   std::to_string(runtime_library_load_->remote_thread_create_events) + "/" +
+                                   std::to_string(runtime_library_load_->remote_thread_exit_events) +
+                                   ", last event thread ID " + runtime_library_load_->last_thread_event_id +
+                                   ", current debugger thread ID " + current_thread_id_.value;
+                    }
+                    auto failure = detail::library_failure(
+                        core::RuntimeLibraryLoadErrorCode::timed_out,
+                        "Runtime library loading exceeded the debugger operation timeout during " + std::string{stage} +
+                            progress,
+                        "The target is stopped. Continue it to let the in-flight loader thread "
+                        "finish, or terminate the target.");
+                    const bool creation_has_no_thread = [&] {
+                        auto& operation = *runtime_library_load_;
+                        if (operation.remote_thread_creation == nullptr)
+                            return operation.thread == nullptr;
+                        const auto creation = operation.remote_thread_creation;
+                        const std::scoped_lock lock{creation->mutex};
+                        return creation->completed && creation->thread == nullptr && operation.thread == nullptr;
+                    }();
+                    if (runtime_library_load_->stage == RuntimeLibraryStage::waiting_for_entrypoint ||
+                        creation_has_no_thread) {
+                        if (runtime_library_load_->entrypoint_breakpoint_id)
+                            static_cast<void>(
+                                remove_breakpoint_native(*runtime_library_load_->entrypoint_breakpoint_id));
+                        launch_entrypoint_pending_ = false;
+                        finish_runtime_library(std::move(failure));
+                    } else {
+                        // Keep the remote path and thread handles until the target resumes and reports this loader
+                        // thread's exit. Freeing either resource before then would race LoadLibraryW.
+                        abandon_runtime_library(std::move(failure));
+                    }
+                }
+                fail_pending_timeout();
+                return;
+            }
         }
 #endif
         if (pause_requested_hint_.exchange(false, std::memory_order_acq_rel))
             pause_requested_ = true;
         refresh_context_ids();
+        if (process_exited_ && runtime_library_load_) {
+            finish_runtime_library(detail::library_failure(core::RuntimeLibraryLoadErrorCode::process_terminated,
+                                                           "The target process exited during runtime library loading",
+                                                           "Launch or attach to a live process and retry."));
+        }
+        if (runtime_library_load_)
+            static_cast<void>(adopt_remote_thread_creation_result(std::chrono::milliseconds{0}));
+        if (runtime_library_load_ && runtime_library_load_->deferred_failure) {
+            auto failure = std::move(*runtime_library_load_->deferred_failure);
+            state_.store(model::SessionState::stopped, std::memory_order_release);
+            finish_runtime_library(std::move(failure));
+            emit_runtime_library_stop("The target stopped after a runtime library setup failure");
+            return;
+        }
+        if (consume_runtime_library_entrypoint_breakpoint())
+            return;
+        if (consume_runtime_library_thread_event())
+            return;
+        if (runtime_library_load_ && last_stop_reason_.kind != model::StopReasonKind::unknown) {
+            const auto stage =
+                runtime_library_load_->stage == RuntimeLibraryStage::loading ? "LoadLibraryW" : "the patch initializer";
+            const auto code = runtime_library_load_->stage == RuntimeLibraryStage::loading
+                                  ? core::RuntimeLibraryLoadErrorCode::load_failed
+                                  : core::RuntimeLibraryLoadErrorCode::initializer_failed;
+            std::string message = "The target stopped unexpectedly during " + std::string{stage};
+            if (!last_stop_reason_.description.empty())
+                message += ": " + last_stop_reason_.description;
+            if (last_stop_reason_.exception)
+                message += " (exception code " + std::format("0x{:08x}", last_stop_reason_.exception->code) + ")";
+            finish_runtime_library(detail::library_failure(
+                code, std::move(message),
+                "Inspect the target stop and patch initializer, then retry from a valid stopped session."));
+            emit_runtime_library_stop("Runtime library loading stopped after an unexpected target event");
+            return;
+        }
         if (process_created_pending_) {
             auto process = query_current_process();
             if (process)
@@ -1231,7 +2114,7 @@ private:
                                           *process
                                       }});
         }
-        if (thread_event_pending_)
+        if (thread_event_pending_ && thread_event_kind_ == ThreadEventKind::created)
             emit_event(model::DebugEvent{next_event_++, model::EventKind::thread_created, model::ThreadCreatedEvent {
                                              current_process_id_,
                                              model::Thread {
@@ -1242,6 +2125,8 @@ private:
                                                  std::nullopt
                                              }
                                          }});
+        else if (thread_event_pending_ && thread_event_kind_ == ThreadEventKind::exited)
+            emit_thread_exit_event(thread_exit_code_);
         if (process_exited_) {
             state_.store(model::SessionState::exited, std::memory_order_release);
             expected_stop_kind_ = model::StopReasonKind::process_exit;
@@ -1262,7 +2147,11 @@ private:
         temporary_breakpoints_to_remove_.clear();
         temporary_step_out_breakpoint_.reset();
         process_created_pending_ = false;
+        initial_system_breakpoint_seen_ = false;
         thread_event_pending_ = false;
+        thread_event_kind_ = ThreadEventKind::none;
+        thread_event_start_ = 0;
+        thread_exit_code_ = 0;
         process_exited_ = false;
         if (pending_) {
             auto pending = std::move(*pending_);
@@ -1281,6 +2170,232 @@ private:
         dispatch_sink_events();
     }
 
+    /// Consumes thread events while allowing unrelated target threads to run during remote library loading.
+    [[nodiscard]] bool consume_runtime_library_thread_event() {
+        if (!runtime_library_load_ || !thread_event_pending_)
+            return false;
+#ifndef _WIN32
+        return false;
+#else
+        auto& operation = *runtime_library_load_;
+        const auto event_kind = thread_event_kind_;
+        const auto event_start = thread_event_start_;
+        const auto event_exit_code = thread_exit_code_;
+        thread_event_pending_ = false;
+        thread_event_kind_ = ThreadEventKind::none;
+        thread_event_start_ = 0;
+        thread_exit_code_ = 0;
+        operation.last_thread_event_start = event_start;
+        operation.last_thread_event_id = event_thread_system_id_ ? std::to_string(*event_thread_system_id_) : "";
+        if (event_kind == ThreadEventKind::created)
+            ++operation.remote_thread_create_events;
+        else if (event_kind == ThreadEventKind::exited)
+            ++operation.remote_thread_exit_events;
+
+        const bool created_remote_thread = event_thread_system_id_ == operation.remote_thread_id;
+        if (event_kind == ThreadEventKind::created &&
+            (event_start == operation.expected_thread_start || created_remote_thread)) {
+            return resume_runtime_library_after_thread_event();
+        }
+
+        const bool remote_thread_exited = operation.thread != nullptr &&
+                                          event_thread_system_id_ == operation.remote_thread_id;
+        if (event_kind == ThreadEventKind::exited && remote_thread_exited) {
+            // Query the owned OS thread handle; DbgEng may report a different selected thread context here.
+            DWORD observed_exit_code = event_exit_code;
+            if (WaitForSingleObject(operation.thread, 0) == WAIT_OBJECT_0 &&
+                !GetExitCodeThread(operation.thread, &observed_exit_code)) {
+                const DWORD error = GetLastError();
+                finish_runtime_library(detail::library_failure(
+                    core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                    "Unable to read the remote loader thread's result (Win32 error " + std::to_string(error) + ")",
+                    "Verify that the debugger retains access to target threads and retry the load."));
+                emit_runtime_library_stop("The target stopped after a remote loader result could not be read");
+                return true;
+            }
+            state_.store(model::SessionState::stopped, std::memory_order_release);
+            waiting_for_event_ = false;
+            if (operation.thread != nullptr) {
+                static_cast<void>(CloseHandle(operation.thread));
+                operation.thread = nullptr;
+            }
+            if (operation.caller_completed) {
+                finish_runtime_library(
+                    detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                                            "The caller abandoned the runtime library operation",
+                                            "The target remains stopped; inspect it before continuing."));
+                emit_runtime_library_stop("The target stopped after an abandoned runtime library operation");
+                return true;
+            }
+            if (operation.stage == RuntimeLibraryStage::loading) {
+                const auto loaded = detail::find_loaded_library(operation.process_id, operation.library_path);
+                if (!loaded) {
+                    finish_runtime_library(detail::library_failure(
+                        core::RuntimeLibraryLoadErrorCode::load_failed,
+                        "The target loader thread exited without loading the requested library",
+                        "Check the DLL dependencies and target loader diagnostics, then retry."));
+                    emit_runtime_library_stop("The target stopped after a failed runtime library load");
+                    return true;
+                }
+                operation.module_base = loaded->base;
+                if (operation.remote_path != nullptr) {
+                    static_cast<void>(VirtualFreeEx(operation.process, operation.remote_path, 0, MEM_RELEASE));
+                    operation.remote_path = nullptr;
+                }
+                if (operation.initializer_symbol.empty()) {
+                    finish_runtime_library(
+                        core::RuntimeLibraryLoadResult{id_, operation.request.process_id, operation.module_base,
+                                                       operation.already_loaded, false, std::nullopt});
+                    emit_runtime_library_stop("Runtime library loaded; target remains stopped");
+                    return true;
+                }
+                const auto started = start_runtime_initializer();
+                if (!started && runtime_library_load_) {
+                    finish_runtime_library(
+                        detail::library_failure(core::RuntimeLibraryLoadErrorCode::initializer_failed,
+                                                started.error().message, started.error().remediation));
+                }
+                if (!runtime_library_load_)
+                    emit_runtime_library_stop("Runtime library initialization did not complete");
+                return true;
+            }
+
+            if (observed_exit_code == 1U || observed_exit_code == 2U) {
+                finish_runtime_library(core::RuntimeLibraryLoadResult{
+                    id_, operation.request.process_id, operation.module_base, operation.already_loaded, true,
+                    static_cast<std::int32_t>(observed_exit_code)});
+                emit_runtime_library_stop("Runtime library initialized; target remains stopped");
+            } else {
+                finish_runtime_library(detail::library_failure(
+                    core::RuntimeLibraryLoadErrorCode::initializer_failed,
+                    "Runtime library initializer returned failure status " + std::to_string(observed_exit_code),
+                    "Review the patch initializer's status and its target-address/hook diagnostics."));
+                emit_runtime_library_stop("Runtime library initializer failed; target remains stopped");
+            }
+            return true;
+        }
+
+        // Startup and module loading routinely create or retire helper threads. Let those threads run and keep
+        // waiting for the remote loader thread identified by its exact start address and owned OS thread handle.
+        return resume_runtime_library_after_thread_event();
+#endif
+    }
+
+    /// Continues unrelated target thread events while keeping the remote library operation pending.
+    [[nodiscard]] bool resume_runtime_library_after_thread_event() {
+        last_stop_reason_ = model::StopReason{};
+        expected_stop_kind_ = model::StopReasonKind::unknown;
+        const HRESULT status = control_.get()->SetExecutionStatus(DEBUG_STATUS_GO);
+        if (FAILED(status)) {
+            abandon_runtime_library(
+                detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                                        "DbgEng could not resume the target after a thread event",
+                                        "Retry the load after reopening the stopped debugger session."));
+            state_.store(model::SessionState::stopped, std::memory_order_release);
+            return false;
+        }
+        state_.store(model::SessionState::running, std::memory_order_release);
+        waiting_for_event_ = true;
+        static_cast<void>(adopt_remote_thread_creation_result(std::chrono::milliseconds{250}));
+        return true;
+    }
+
+    /// Transfers the helper's completed CreateRemoteThread result to the DbgEng-owned operation state.
+    [[nodiscard]] bool adopt_remote_thread_creation_result(std::chrono::milliseconds wait) {
+        if (!runtime_library_load_ || runtime_library_load_->remote_thread_creation == nullptr)
+            return false;
+        auto& operation = *runtime_library_load_;
+        const auto creation = operation.remote_thread_creation;
+        HANDLE thread{};
+        DWORD thread_id{};
+        DWORD error{};
+        {
+            std::unique_lock lock{creation->mutex};
+            if (!creation->completed && wait > std::chrono::milliseconds::zero())
+                static_cast<void>(
+                    creation->condition.wait_for(lock, wait, [&creation] { return creation->completed; }));
+            if (!creation->completed)
+                return false;
+            thread = creation->thread;
+            thread_id = creation->thread_id;
+            error = creation->error;
+            creation->thread = nullptr;
+        }
+        operation.remote_thread_creation.reset();
+        if (thread != nullptr) {
+            operation.thread = thread;
+            operation.remote_thread_id = thread_id;
+            return true;
+        }
+        operation.deferred_failure.emplace(detail::library_failure(
+            core::RuntimeLibraryLoadErrorCode::access_denied,
+            "CreateRemoteThread failed for target process " + std::to_string(operation.process_id) + " (Win32 error " +
+                std::to_string(error) + ")",
+            "Verify that the debugger has process creation, query, and virtual-memory access rights, then retry."));
+        return false;
+    }
+
+    /// Requests a visible debuggee stop before reporting a remote-call setup failure.
+    void defer_runtime_library_failure_until_stop(core::RuntimeLibraryLoadOutcome failure) {
+        if (!runtime_library_load_)
+            return;
+        runtime_library_load_->deferred_failure.emplace(std::move(failure));
+        static_cast<void>(control_.get()->SetExecutionStatus(DEBUG_STATUS_BREAK));
+        state_.store(model::SessionState::running, std::memory_order_release);
+        waiting_for_event_ = true;
+        arm_deadline();
+    }
+
+    /// Consumes the private entry-point breakpoint used to wait out launch-time Windows loader initialization.
+    [[nodiscard]] bool consume_runtime_library_entrypoint_breakpoint() {
+        if (!runtime_library_load_ || runtime_library_load_->stage != RuntimeLibraryStage::waiting_for_entrypoint ||
+            !runtime_library_load_->entrypoint_breakpoint_id ||
+            last_stop_reason_.breakpoint != runtime_library_load_->entrypoint_breakpoint_id)
+            return false;
+#ifndef _WIN32
+        return false;
+#else
+        auto& operation = *runtime_library_load_;
+        const auto breakpoint_id = *operation.entrypoint_breakpoint_id;
+        operation.entrypoint_breakpoint_id.reset();
+        launch_entrypoint_pending_ = false;
+        static_cast<void>(remove_breakpoint_native(breakpoint_id));
+        last_stop_reason_ = model::StopReason{};
+        expected_stop_kind_ = model::StopReasonKind::unknown;
+        state_.store(model::SessionState::stopped, std::memory_order_release);
+        const auto started = operation.already_loaded ? start_runtime_initializer() : start_runtime_load_thread();
+        if (!started && runtime_library_load_)
+            finish_runtime_library(detail::library_failure(operation.already_loaded
+                                                               ? core::RuntimeLibraryLoadErrorCode::initializer_failed
+                                                               : core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                                                           started.error().message, started.error().remediation));
+        if (!runtime_library_load_)
+            emit_runtime_library_stop("Runtime library setup failed at the executable entry point");
+        return true;
+#endif
+    }
+
+    /// Emits the final stopped notification after an internal loader thread event is consumed.
+    void emit_runtime_library_stop(std::string description) {
+        clear_deadline();
+        const model::StopReason reason{
+            model::StopReasonKind::initial_stop, {}, {}, current_thread_id_, {}, std::move(description)};
+        emit_execution_stopped(reason);
+        if (pending_) {
+            auto pending = std::move(*pending_);
+            pending_.reset();
+            pending.complete(reason);
+        }
+        if (pause_pending_) {
+            auto pause = std::move(*pause_pending_);
+            pause_pending_.reset();
+            pause.complete(reason);
+        }
+        dispatch_sink_events();
+        last_stop_reason_ = model::StopReason{};
+        expected_stop_kind_ = model::StopReasonKind::unknown;
+    }
+
     /// Updates portable process/thread identities after a DbgEng wait returns.
     void refresh_context_ids() {
         ULONG process{};
@@ -1291,12 +2406,43 @@ private:
             current_thread_id_ = model::ThreadId{std::to_string(thread)};
     }
 
+    /// Captures the operating-system thread that generated the last DbgEng event, independently of selection state.
+    void refresh_event_thread_system_id() {
+#ifdef _WIN32
+        event_thread_system_id_.reset();
+        ULONG engine_thread_id{};
+        if (system_objects2_.get()->GetEventThread(&engine_thread_id) != S_OK || engine_thread_id == DEBUG_ANY_ID)
+            return;
+        ULONG thread_count{};
+        if (system_objects_.get()->GetNumberThreads(&thread_count) != S_OK || thread_count == 0U)
+            return;
+        std::vector<ULONG> engine_thread_ids(thread_count);
+        std::vector<ULONG> system_thread_ids(thread_count);
+        if (system_objects_.get()->GetThreadIdsByIndex(0, thread_count, engine_thread_ids.data(),
+                                                       system_thread_ids.data()) != S_OK)
+            return;
+        for (ULONG index = 0; index < thread_count; ++index) {
+            if (engine_thread_ids[index] == engine_thread_id) {
+                event_thread_system_id_ = system_thread_ids[index];
+                return;
+            }
+        }
+#endif
+    }
+
     /// Captures a callback breakpoint without calling application code or waiting from the callback.
     void on_breakpoint(ULONG native_id) {
         const auto code = native_to_breakpoint_.find(native_id);
         if (code != native_to_breakpoint_.end()) {
             auto& value = breakpoints_.at(code->second);
             ++value.hit_count;
+            if (runtime_library_load_ && runtime_library_load_->stage == RuntimeLibraryStage::waiting_for_entrypoint &&
+                runtime_library_load_->entrypoint_breakpoint_id == value.id) {
+                last_stop_reason_ =
+                    model::StopReason{model::StopReasonKind::breakpoint,  value.id, {}, current_thread_id_, {},
+                                      "Runtime patch entry point reached"};
+                return;
+            }
             const bool step_out_return =
                 temporary_step_out_breakpoint_.has_value() && temporary_step_out_breakpoint_.value() == value.id;
             last_stop_reason_ = model::StopReason{
@@ -1329,6 +2475,13 @@ private:
 
     /// Captures an exception record into a portable value before DbgEng may invalidate it.
     void on_exception(const EXCEPTION_RECORD64& record, ULONG first_chance) {
+        if (process_created_pending_ && !initial_system_breakpoint_seen_ && first_chance != 0 &&
+            record.ExceptionCode == EXCEPTION_BREAKPOINT) {
+            initial_system_breakpoint_seen_ = true;
+            last_stop_reason_ = model::StopReason{model::StopReasonKind::initial_stop, {}, {}, current_thread_id_, {},
+                                                  "DbgEng initial system breakpoint"};
+            return;
+        }
         model::DebugException exception{record.ExceptionCode, core::Address{process_space_, record.ExceptionAddress},
                                         first_chance != 0, "DbgEng exception event"};
         if ((first_chance == 0 || options_.stop_on_first_chance_exceptions) &&
@@ -1364,15 +2517,27 @@ private:
     }
 
     /// Captures a thread callback for later enumeration refresh.
-    void on_thread_created() {
+    void on_thread_created(ULONG64 start_offset) {
         thread_event_pending_ = true;
-        if (options_.stop_on_thread_events)
+        thread_event_kind_ = ThreadEventKind::created;
+        thread_event_start_ = static_cast<std::uintptr_t>(start_offset);
+        if (!runtime_library_load_ && options_.stop_on_thread_events)
             last_stop_reason_ = model::StopReason{
                 model::StopReasonKind::thread_event, {}, {}, current_thread_id_, {}, "Thread created"};
     }
 
-    /// Captures a thread exit callback using the last selected thread identity.
+    /// Captures a thread exit callback until WaitForEvent refreshes the event thread identity.
     void on_thread_exited(ULONG code) {
+        thread_event_pending_ = true;
+        thread_event_kind_ = ThreadEventKind::exited;
+        thread_exit_code_ = code;
+        if (!runtime_library_load_ && options_.stop_on_thread_events)
+            last_stop_reason_ =
+                model::StopReason{model::StopReasonKind::thread_event, {}, {}, current_thread_id_, {}, "Thread exited"};
+    }
+
+    /// Emits one captured thread-exit event after the event thread identity has been refreshed.
+    void emit_thread_exit_event(ULONG code) {
         emit_event(model::DebugEvent{next_event_++, model::EventKind::thread_exited, model::ThreadExitedEvent {
                                          current_process_id_,
                                          current_thread_id_,
@@ -1394,7 +2559,7 @@ private:
                                              false
                                          }
                                      }});
-        if (options_.stop_on_shared_library_events)
+        if (!runtime_library_load_ && options_.stop_on_shared_library_events)
             last_stop_reason_ =
                 model::StopReason{model::StopReasonKind::module_event, {}, {}, current_thread_id_, {}, "Module loaded"};
     }
@@ -2205,21 +3370,24 @@ private:
         HRESULT STDMETHODCALLTYPE CreateProcess(ULONG64, ULONG64, ULONG64, ULONG, PCSTR, PCSTR, ULONG, ULONG, ULONG64,
                                                 ULONG64, ULONG64) override {
             owner_->on_process_created();
-            return DEBUG_STATUS_BREAK;
+            return DEBUG_STATUS_NO_CHANGE;
         }
 
         /// Marks thread creation for later enumeration refresh.
-        HRESULT STDMETHODCALLTYPE CreateThread(ULONG64, ULONG64, ULONG64) override {
-            owner_->on_thread_created();
-            return owner_->options_.stop_on_thread_events ? DEBUG_STATUS_BREAK : DEBUG_STATUS_NO_CHANGE;
+        HRESULT STDMETHODCALLTYPE CreateThread(ULONG64, ULONG64, ULONG64 start_offset) override {
+            owner_->on_thread_created(start_offset);
+            return (owner_->runtime_library_load_ || owner_->options_.stop_on_thread_events) ? DEBUG_STATUS_BREAK
+                                                                                             : DEBUG_STATUS_NO_CHANGE;
         }
 
         /// Captures exception code/address before DbgEng invalidates the record.
         HRESULT STDMETHODCALLTYPE Exception(PEXCEPTION_RECORD64 exception, ULONG first_chance) override {
             if (exception != nullptr)
                 owner_->on_exception(*exception, first_chance);
-            return (first_chance == 0 || owner_->options_.stop_on_first_chance_exceptions) ? DEBUG_STATUS_BREAK
-                                                                                           : DEBUG_STATUS_NO_CHANGE;
+            return owner_->initial_system_breakpoint_seen_ || first_chance == 0 ||
+                           owner_->options_.stop_on_first_chance_exceptions
+                       ? DEBUG_STATUS_BREAK
+                       : DEBUG_STATUS_NO_CHANGE;
         }
 
         /// Captures process exit code without querying DbgEng reentrantly.
@@ -2231,7 +3399,8 @@ private:
         /// Captures thread exit code and selected thread identity.
         HRESULT STDMETHODCALLTYPE ExitThread(ULONG exit_code) override {
             owner_->on_thread_exited(exit_code);
-            return owner_->options_.stop_on_thread_events ? DEBUG_STATUS_BREAK : DEBUG_STATUS_NO_CHANGE;
+            return (owner_->runtime_library_load_ || owner_->options_.stop_on_thread_events) ? DEBUG_STATUS_BREAK
+                                                                                             : DEBUG_STATUS_NO_CHANGE;
         }
 
         /// Captures loaded module metadata for the generic event queue.
@@ -2242,7 +3411,9 @@ private:
             static_cast<void>(checksum);
             static_cast<void>(time_date_stamp);
             owner_->on_module_loaded(base_offset, module_size, module_name, image_name);
-            return owner_->options_.stop_on_shared_library_events ? DEBUG_STATUS_BREAK : DEBUG_STATUS_NO_CHANGE;
+            return (owner_->options_.stop_on_shared_library_events && !owner_->runtime_library_load_)
+                       ? DEBUG_STATUS_BREAK
+                       : DEBUG_STATUS_NO_CHANGE;
         }
 
         /// Captures unloaded module identity without symbol queries.
@@ -2447,8 +3618,18 @@ private:
     model::StopReason last_stop_reason_;
     model::SessionState state_before_target_{};
     bool process_created_pending_{};
+    bool initial_system_breakpoint_seen_{};
     bool process_exited_{};
     bool thread_event_pending_{};
+    ThreadEventKind thread_event_kind_{ThreadEventKind::none};
+    std::uintptr_t thread_event_start_{};
+    std::uint32_t thread_exit_code_{};
+#ifdef _WIN32
+    std::optional<DWORD> event_thread_system_id_;
+#endif
+    std::optional<RuntimeLibraryOperation> runtime_library_load_;
+    std::filesystem::path launch_program_path_;
+    bool launch_entrypoint_pending_{};
     std::optional<model::BreakpointId> temporary_step_out_breakpoint_;
     std::vector<model::BreakpointId> temporary_breakpoints_to_remove_;
     std::uint64_t next_event_{1};
@@ -2472,6 +3653,7 @@ private:
     detail::NativePtr<IDebugDataSpaces2> data_spaces_;
     detail::NativePtr<IDebugSymbols> symbols_;
     detail::NativePtr<IDebugSystemObjects> system_objects_;
+    detail::NativePtr<IDebugSystemObjects2> system_objects2_;
     std::unique_ptr<EventCallbacks> event_callbacks_;
     std::unique_ptr<OutputCallbacks> output_callbacks_;
 #endif

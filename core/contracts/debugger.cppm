@@ -6,6 +6,7 @@ import recode.core.replay;
 import recode.core.address;
 import recode.core.bytes;
 import recode.core.contracts.operation;
+import recode.core.contracts.runtime_library_loader;
 import recode.core.diagnostics;
 
 // The contracts contain only portable values. Native DbgEng and TTD interfaces
@@ -72,7 +73,7 @@ public:
 };
 
 /// Adds lifecycle and execution operations that require a live target.
-class ILiveDebugSession : public IBaseDebugSession {
+class ILiveDebugSession : public IBaseDebugSession, public IRuntimeLibraryLoader {
 public:
     /// Releases live-session resources.
     ~ILiveDebugSession() override = default;

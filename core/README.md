@@ -3,8 +3,8 @@
 `core` is the stable vocabulary and contract layer for the autonomous C++23 implementation.
 
 - [`core.cppm`](core.cppm) exports [`domain`](domain/README.md), [`contracts`](contracts/README.md), and [`events`](events/README.md).
-- [`domain`](domain/README.md) contains immutable address-aware values, decoded instructions, p-code, functions, symbols, references, types, artifacts, structured results, and the logical [`OperationId`](domain/identifiers.cppm).
-- [`contracts`](contracts/README.md) contains passive providers, active services, operation/task values, commands, persistence, projections, and bus interfaces; [`OperationContext`](contracts/operation.cppm) carries logical operation identity independently of distributed trace IDs.
+- [`domain`](domain/README.md) contains immutable address-aware values, decoded instructions, p-code, functions, symbols, references, types, artifacts, structured results, runtime-library load values, and the logical [`OperationId`](domain/identifiers.cppm).
+- [`contracts`](contracts/README.md) contains passive providers, active services, operation/task values, commands, persistence, projections, bus interfaces, and the portable live-session runtime-library loader; [`OperationContext`](contracts/operation.cppm) carries logical operation identity independently of distributed trace IDs.
 - [`events`](events/README.md) contains persistent event envelopes and typed draft helpers.
 - Debugger concepts are defined by [`domain/debugger.cppm`](domain/debugger.cppm) and [`contracts/debugger.cppm`](contracts/debugger.cppm); concrete implementations remain under [`../services/debugger`](../services/debugger/README.md).
 

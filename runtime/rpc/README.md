@@ -82,7 +82,10 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
   target memory read-only. Live line stepping accepts the mapped runtime
   instruction addresses for the current generated C line and performs bounded
   Step Over batches until the actual instruction pointer leaves that set, so
-  control flow does not depend on the next displayed source row. Continuation
+  control flow does not depend on the next displayed source row. It also maps
+  direct and launch/attach runtime-library requests through the portable loader
+  contract, returns module/initializer results, and remaps worker-local session
+  identities. Continuation
   runs asynchronously so another RPC request can pause or inspect a session
   while the target executes. Its event queues back HTTP polling through
   `debug/session/events`; the stdio publisher sends `debug/event` notifications.

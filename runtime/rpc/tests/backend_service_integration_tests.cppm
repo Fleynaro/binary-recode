@@ -156,6 +156,83 @@ private:
     std::vector<std::pair<std::string, std::string>> session_ids_;
 };
 
+#if defined(_WIN32)
+/// Owns one Windows kernel handle used by the runtime-patch process synchronization tests.
+class ScopedRuntimePatchHandle final {
+public:
+    /// Takes exclusive ownership of a valid or null Win32 handle.
+    explicit ScopedRuntimePatchHandle(HANDLE handle = nullptr) noexcept : handle_{handle} {}
+
+    /// Closes the owned handle once while leaving the underlying process or named event unchanged.
+    ~ScopedRuntimePatchHandle() {
+        if (handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE)
+            CloseHandle(handle_);
+    }
+
+    /// Prevents accidental duplication of one owned kernel handle.
+    ScopedRuntimePatchHandle(const ScopedRuntimePatchHandle&) = delete;
+
+    /// Prevents assigning over one owned kernel handle.
+    ScopedRuntimePatchHandle& operator=(const ScopedRuntimePatchHandle&) = delete;
+
+    /// Returns the non-owning handle value expected by Win32 wait and process APIs.
+    [[nodiscard]] HANDLE get() const noexcept {
+        return handle_;
+    }
+
+private:
+    HANDLE handle_{};
+};
+
+/// Owns process and initial-thread handles returned by CreateProcessW during attach injection coverage.
+class ScopedRuntimePatchProcess final {
+public:
+    /// Provides stable zero-initialized storage for CreateProcessW output.
+    ScopedRuntimePatchProcess() = default;
+
+    /// Closes the target process and initial-thread handles after assertions and backend cleanup complete.
+    ~ScopedRuntimePatchProcess() {
+        if (information_.hThread != nullptr)
+            CloseHandle(information_.hThread);
+        if (information_.hProcess != nullptr)
+            CloseHandle(information_.hProcess);
+    }
+
+    /// Prevents copying native process ownership into another test helper.
+    ScopedRuntimePatchProcess(const ScopedRuntimePatchProcess&) = delete;
+
+    /// Prevents assigning over handles owned by this process helper.
+    ScopedRuntimePatchProcess& operator=(const ScopedRuntimePatchProcess&) = delete;
+
+    /// Returns writable PROCESS_INFORMATION storage for CreateProcessW.
+    [[nodiscard]] PROCESS_INFORMATION* put() noexcept {
+        return &information_;
+    }
+
+    /// Returns a read-only process snapshot for waits and exit-code assertions.
+    [[nodiscard]] const PROCESS_INFORMATION& get() const noexcept {
+        return information_;
+    }
+
+private:
+    PROCESS_INFORMATION information_{};
+};
+
+/// Polls retained debugger events until the target process reports its actual exit code or the deadline expires.
+[[nodiscard]] std::optional<JsonValue> wait_for_runtime_patch_exit(BackendService& backend, std::string_view session_id,
+                                                                   std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto events = backend.handle("debug/session/events", object({{"sessionId", std::string{session_id}}}));
+        for (const auto& event : events.array())
+            if (event.at("kind").string() == "processExited")
+                return event;
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    return std::nullopt;
+}
+#endif
+
 /// Removes one persisted listing marker when a live mapping integration test exits early.
 class ListingBreakpointCleanup final {
 public:
@@ -3461,6 +3538,215 @@ TEST_F(BackendServiceIntegrationTest, ProductionBackendFramesRequests) {
     std::filesystem::remove(diagnostics_path, error);
     std::filesystem::remove_all(process_root, error);
     ASSERT_FALSE(error) << "Unable to clean production process fixture: " << error.message();
+}
+
+/// Verifies the runtime-patch debuggee returns its untouched baseline value before any library is injected.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchDebuggeeReturnsBaselineValue) {
+#if !defined(_WIN32)
+    GTEST_SKIP() << "The runtime-patch process fixture requires Windows";
+#else
+    const std::filesystem::path executable{RECODE_RUNTIME_PATCH_DEBUGGEE_PATH};
+    ASSERT_TRUE(std::filesystem::is_regular_file(executable)) << executable;
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    ScopedRuntimePatchProcess process;
+    std::wstring command_line = L"\"" + executable.native() + L"\"";
+    std::vector<wchar_t> mutable_command(command_line.begin(), command_line.end());
+    mutable_command.push_back(L'\0');
+    ASSERT_NE(CreateProcessW(executable.c_str(), mutable_command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                             &startup, process.put()),
+              FALSE)
+        << "CreateProcessW failed with Win32 error " << GetLastError();
+    ASSERT_EQ(WaitForSingleObject(process.get().hProcess, 10'000U), WAIT_OBJECT_0);
+
+    DWORD exit_code{};
+    ASSERT_NE(GetExitCodeProcess(process.get().hProcess, &exit_code), FALSE)
+        << "GetExitCodeProcess failed with Win32 error " << GetLastError();
+    EXPECT_EQ(exit_code, 10U);
+#endif
+}
+
+/// Verifies a failed RPC library load returns a structured error and the same session accepts an explicit retry.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchRpcFailureCanBeRetriedWithAnExplicitInitializer) {
+#if !defined(_WIN32)
+    GTEST_SKIP() << "Runtime patch loading requires the Windows DbgEng adapter";
+#else
+    const std::filesystem::path executable{RECODE_RUNTIME_PATCH_DEBUGGEE_PATH};
+    const std::filesystem::path library{RECODE_RUNTIME_PATCH_DLL_PATH};
+    ASSERT_TRUE(std::filesystem::is_regular_file(executable)) << executable;
+    ASSERT_TRUE(std::filesystem::is_regular_file(library)) << library;
+
+    const auto suffix = std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64());
+    const auto ready_name = "Local\\ReCodePatchRetryReady_" + suffix;
+    const auto release_name = "Local\\ReCodePatchRetryRelease_" + suffix;
+    const std::wstring wide_ready_name{ready_name.begin(), ready_name.end()};
+    const std::wstring wide_release_name{release_name.begin(), release_name.end()};
+    ScopedRuntimePatchHandle ready_event{CreateEventW(nullptr, TRUE, FALSE, wide_ready_name.c_str())};
+    ScopedRuntimePatchHandle release_event{CreateEventW(nullptr, TRUE, FALSE, wide_release_name.c_str())};
+    ASSERT_NE(ready_event.get(), nullptr) << "CreateEventW failed with Win32 error " << GetLastError();
+    ASSERT_NE(release_event.get(), nullptr) << "CreateEventW failed with Win32 error " << GetLastError();
+
+    auto& backend = service();
+    DebugSessionCleanup cleanup{backend};
+    const auto launched =
+        backend.handle("debug/launch", object({{"program", executable.string()},
+                                               {"arguments", strings({"--wait", ready_name, release_name})},
+                                               {"operationTimeoutMs", std::int64_t{30'000}}}));
+    const auto session_id = launched.at("session").at("sessionId").string();
+    cleanup.track(session_id);
+    const auto missing = library.parent_path() / "missing-runtime-patch.dll";
+    expect_rpc_error(
+        [&] {
+            return backend.handle("debug/session/library/load",
+                                  object({{"sessionId", session_id}, {"libraryPath", missing.string()}}));
+        },
+        -32001, "Runtime library file was not found");
+
+    // A launch without an injected patch returns at the initial debugger stop, so resume it to reach the fixture
+    // barrier.
+    const auto resumed = backend.handle("debug/session/continue", object({{"sessionId", session_id}}));
+    ASSERT_TRUE(resumed.at("running").boolean());
+
+    ASSERT_EQ(WaitForSingleObject(ready_event.get(), 5'000U), WAIT_OBJECT_0)
+        << "The retry fixture did not reach its release barrier";
+    const auto paused = backend.handle("debug/session/pause", object({{"sessionId", session_id}}));
+    EXPECT_TRUE(paused.is_object());
+    const auto loaded =
+        backend.handle("debug/session/library/load", object({{"sessionId", session_id},
+                                                             {"libraryPath", library.string()},
+                                                             {"initializerSymbol", "ReCodePatchInitialize"}}));
+    EXPECT_EQ(loaded.at("sessionId").string(), session_id);
+    EXPECT_TRUE(loaded.at("initialized").boolean());
+    EXPECT_EQ(loaded.at("initializerStatus").integer(), 1);
+
+    ASSERT_NE(SetEvent(release_event.get()), FALSE) << "SetEvent failed with Win32 error " << GetLastError();
+    const auto continued = backend.handle("debug/session/continue", object({{"sessionId", session_id}}));
+    ASSERT_TRUE(continued.at("running").boolean());
+    const auto exited = wait_for_runtime_patch_exit(backend, session_id, std::chrono::seconds{15});
+    ASSERT_TRUE(exited.has_value()) << "The retried runtime-patch fixture did not report process exit";
+    EXPECT_EQ(exited->at("exitCode").integer(), 42);
+#endif
+}
+
+/// Holds the fixture before its patched call while launch injection initializes, then verifies idempotence and result.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchLoadsBeforeLaunchedTargetCallsPatchedFunction) {
+#if !defined(_WIN32)
+    GTEST_SKIP() << "Runtime patch injection requires the Windows DbgEng adapter";
+#else
+    const std::filesystem::path executable{RECODE_RUNTIME_PATCH_DEBUGGEE_PATH};
+    const std::filesystem::path library{RECODE_RUNTIME_PATCH_DLL_PATH};
+    ASSERT_TRUE(std::filesystem::is_regular_file(executable)) << executable;
+    ASSERT_TRUE(std::filesystem::is_regular_file(library)) << library;
+
+    const auto suffix = std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64());
+    const auto ready_name = "Local\\ReCodePatchLaunchReady_" + suffix;
+    const auto release_name = "Local\\ReCodePatchLaunchRelease_" + suffix;
+    const std::wstring wide_ready_name{ready_name.begin(), ready_name.end()};
+    const std::wstring wide_release_name{release_name.begin(), release_name.end()};
+    ScopedRuntimePatchHandle ready_event{CreateEventW(nullptr, TRUE, FALSE, wide_ready_name.c_str())};
+    ScopedRuntimePatchHandle release_event{CreateEventW(nullptr, TRUE, FALSE, wide_release_name.c_str())};
+    ASSERT_NE(ready_event.get(), nullptr) << "CreateEventW failed with Win32 error " << GetLastError();
+    ASSERT_NE(release_event.get(), nullptr) << "CreateEventW failed with Win32 error " << GetLastError();
+
+    auto& backend = service();
+    DebugSessionCleanup cleanup{backend};
+    const auto launched =
+        backend.handle("debug/launch", object({{"program", executable.string()},
+                                               {"arguments", strings({"--wait", ready_name, release_name})},
+                                               {"runtimePatchPath", library.string()},
+                                               {"operationTimeoutMs", std::int64_t{30'000}}}));
+    ASSERT_EQ(WaitForSingleObject(ready_event.get(), 5'000U), WAIT_OBJECT_0)
+        << "The patched launch fixture did not reach its release barrier";
+    const auto session_id = launched.at("session").at("sessionId").string();
+    cleanup.track(session_id);
+    const auto& load_result = launched.at("runtimeLibrary");
+    EXPECT_EQ(load_result.at("sessionId").string(), session_id);
+    EXPECT_EQ(load_result.at("processId").string(), launched.at("process").at("id").string());
+    EXPECT_FALSE(load_result.at("alreadyLoaded").boolean());
+    EXPECT_TRUE(load_result.at("initialized").boolean());
+    EXPECT_EQ(load_result.at("initializerStatus").integer(), 1);
+    EXPECT_FALSE(load_result.at("moduleBase").string().empty());
+
+    const auto repeated = backend.handle("debug/session/library/load",
+                                         object({{"sessionId", session_id}, {"libraryPath", library.string()}}));
+    EXPECT_EQ(repeated.at("sessionId").string(), session_id);
+    EXPECT_TRUE(repeated.at("alreadyLoaded").boolean());
+    EXPECT_TRUE(repeated.at("initialized").boolean());
+    EXPECT_EQ(repeated.at("initializerStatus").integer(), 2);
+
+    ASSERT_NE(SetEvent(release_event.get()), FALSE) << "SetEvent failed with Win32 error " << GetLastError();
+    const auto continued = backend.handle("debug/session/continue", object({{"sessionId", session_id}}));
+    ASSERT_TRUE(continued.at("running").boolean());
+    const auto exited = wait_for_runtime_patch_exit(backend, session_id, std::chrono::seconds{15});
+    ASSERT_TRUE(exited.has_value()) << "The patched launch fixture did not report process exit";
+    EXPECT_EQ(exited->at("exitCode").integer(), 42);
+#endif
+}
+
+/// Verifies attach injection lets an existing waiter release its loader lock and return through the installed hook.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchLoadsIntoAnAttachedTarget) {
+#if !defined(_WIN32)
+    GTEST_SKIP() << "Runtime patch injection requires the Windows DbgEng adapter";
+#else
+    const std::filesystem::path executable{RECODE_RUNTIME_PATCH_DEBUGGEE_PATH};
+    const std::filesystem::path library{RECODE_RUNTIME_PATCH_DLL_PATH};
+    ASSERT_TRUE(std::filesystem::is_regular_file(executable)) << executable;
+    ASSERT_TRUE(std::filesystem::is_regular_file(library)) << library;
+
+    const auto suffix = std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+    const auto ready_name = L"Local\\ReCodePatchReady_" + suffix;
+    const auto release_name = L"Local\\ReCodePatchRelease_" + suffix;
+    ScopedRuntimePatchHandle ready_event{CreateEventW(nullptr, TRUE, FALSE, ready_name.c_str())};
+    ScopedRuntimePatchHandle release_event{CreateEventW(nullptr, TRUE, FALSE, release_name.c_str())};
+    ASSERT_NE(ready_event.get(), nullptr) << "CreateEventW failed with Win32 error " << GetLastError();
+    ASSERT_NE(release_event.get(), nullptr) << "CreateEventW failed with Win32 error " << GetLastError();
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    ScopedRuntimePatchProcess process;
+    std::wstring command_line =
+        L"\"" + executable.native() + L"\" --wait \"" + ready_name + L"\" \"" + release_name + L"\"";
+    std::vector<wchar_t> mutable_command(command_line.begin(), command_line.end());
+    mutable_command.push_back(L'\0');
+    ASSERT_NE(CreateProcessW(executable.c_str(), mutable_command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                             &startup, process.put()),
+              FALSE)
+        << "CreateProcessW failed with Win32 error " << GetLastError();
+    ASSERT_EQ(WaitForSingleObject(ready_event.get(), 10'000U), WAIT_OBJECT_0)
+        << "The attach fixture did not reach its release barrier";
+
+    auto& backend = service();
+    DebugSessionCleanup cleanup{backend};
+    const auto attached =
+        backend.handle("debug/attach", object({{"processId", std::to_string(process.get().dwProcessId)},
+                                               {"runtimePatchPath", library.string()},
+                                               {"operationTimeoutMs", std::int64_t{30'000}}}));
+    const auto session_id = attached.at("session").at("sessionId").string();
+    cleanup.track(session_id, "detach");
+    const auto& load_result = attached.at("runtimeLibrary");
+    EXPECT_EQ(load_result.at("sessionId").string(), session_id);
+    EXPECT_EQ(load_result.at("processId").string(), std::to_string(process.get().dwProcessId));
+    EXPECT_FALSE(load_result.at("alreadyLoaded").boolean());
+    EXPECT_TRUE(load_result.at("initialized").boolean());
+    EXPECT_EQ(load_result.at("initializerStatus").integer(), 1);
+
+    ASSERT_NE(SetEvent(release_event.get()), FALSE) << "SetEvent failed with Win32 error " << GetLastError();
+    const auto continued = backend.handle("debug/session/continue", object({{"sessionId", session_id}}));
+    ASSERT_TRUE(continued.at("running").boolean());
+    const auto exited = wait_for_runtime_patch_exit(backend, session_id, std::chrono::seconds{15});
+    ASSERT_TRUE(exited.has_value()) << "The patched attach fixture did not report process exit";
+    EXPECT_EQ(exited->at("exitCode").integer(), 42);
+    const auto closed =
+        backend.handle("debug/session/close", object({{"sessionId", session_id}, {"action", "detach"}}));
+    EXPECT_TRUE(closed.at("closed").boolean());
+    ASSERT_EQ(WaitForSingleObject(process.get().hProcess, 5'000U), WAIT_OBJECT_0);
+
+    DWORD exit_code{};
+    ASSERT_NE(GetExitCodeProcess(process.get().hProcess, &exit_code), FALSE)
+        << "GetExitCodeProcess failed with Win32 error " << GetLastError();
+    EXPECT_EQ(exit_code, 42U);
+#endif
 }
 
 /// Verifies process discovery, isolated launch/attach sessions, typed inspection, and asynchronous notifications.
