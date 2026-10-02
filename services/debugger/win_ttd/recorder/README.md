@@ -33,8 +33,11 @@ capture stops; users should not treat stop as a full detach.
 The generic coordinator emulates maximum duration in the backend. TTD-native
 settings remain behind capability metadata: maximum file size, rolling buffer,
 child-process traces, module filters, replay CPU requirements, and virtual CPU
-count. TTD child processes produce separate `.run` artifacts. Ring buffer size
-is validated against Microsoft's documented 1–32,768 MB range. Virtual CPU
+count. TTD child processes produce separate `.run` artifacts. TTD also creates a
+`.out` diagnostic log beside each trace; the Output checkbox controls whether the
+primary log is retained after capture, and an unchecked option removes it after
+TTD has exited. The backend reserves both `.run` and `.out` names so a capture
+never overwrites an existing sidecar. Ring buffer size is validated against Microsoft's documented 1–32,768 MB range. Virtual CPU
 count defaults to TTD's default and is never silently lowered.
 
 ## Tests and Build

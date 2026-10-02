@@ -1,3 +1,5 @@
+// Module Purpose: Verifies provider-neutral trace validation, name reservation, lifecycle, and stop behavior.
+// Controlled recorder doubles isolate coordinator contracts from Windows TTD and process timing.
 module;
 
 #include <gtest/gtest.h>
@@ -48,11 +50,16 @@ public:
         : fail_start_(fail_start), hold_stop_(hold_stop), hold_record_start_(hold_record_start) {}
 
     /// Returns ready portable metadata and capabilities for launch, attach, and duration tests.
-    [[nodiscard]] model::ProviderMetadata metadata(const model::ProviderConfiguration& = {}) const override {
+    /// @param configuration Opaque provider settings, intentionally ignored by this deterministic fixture.
+    /// @return Fixed metadata advertising the `.run` and `.out` collision pair used in coordinator tests.
+    [[nodiscard]] model::ProviderMetadata
+    metadata(const model::ProviderConfiguration& configuration = {}) const override {
+        static_cast<void>(configuration);
         return {.id = "controlled",
                 .label = "Controlled recorder",
                 .description = "A deterministic provider used by coordinator tests.",
                 .artifact_extension = ".run",
+                .diagnostic_log_extension = ".out",
                 .health = model::ProviderHealth::ready,
                 .health_message = "Ready",
                 .capabilities = {{"maximumDuration", "Capture Limits", "Maximum duration",
@@ -321,6 +328,19 @@ TEST(TraceRecordingCoordinator, KeepsManualAndDurationStopRaceIdempotent) {
 TEST(TraceRecordingCoordinator, SkipsExistingNumericTraceNames) {
     TraceTestDirectory output;
     std::ofstream{output.path() / "capture_001.run"} << "existing";
+    auto recorder = std::make_shared<ControlledTraceRecorder>();
+    rpc::TraceRecordingCoordinator coordinator{recorder};
+
+    const auto started = coordinator.start(valid_request(output.path()));
+    ASSERT_TRUE(started);
+    EXPECT_EQ(started->output_trace, output.path() / "capture_002.run");
+}
+
+/// Verifies sidecar-only collisions also reserve the matching trace stem for numeric naming.
+/// The selected `.out` file can be created by TTD even when the UI will remove it after capture.
+TEST(TraceRecordingCoordinator, SkipsNumericNamesWithExistingDiagnosticSidecars) {
+    TraceTestDirectory output;
+    std::ofstream{output.path() / "capture_001.out"} << "existing diagnostic";
     auto recorder = std::make_shared<ControlledTraceRecorder>();
     rpc::TraceRecordingCoordinator coordinator{recorder};
 

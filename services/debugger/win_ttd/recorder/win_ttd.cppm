@@ -1,3 +1,5 @@
+// Module Purpose: Adapts the generic trace-recorder contract to Microsoft TTD.exe on Windows.
+// This module owns native process discovery, safe command construction, capture lifecycle, and TTD diagnostic sidecars.
 module;
 
 #ifdef _WIN32
@@ -25,6 +27,86 @@ namespace model = recode::core::trace_recording;
 namespace telemetry = recode::runtime::telemetry;
 
 namespace detail {
+
+/// Identifies whether an operating-system process can be represented by the positive-PID attach contract.
+/// @param process_id Native process identifier reported by Windows process enumeration.
+/// @return True for attachable positive identifiers; PID zero is the non-attachable System Idle Process.
+[[nodiscard]] inline constexpr bool is_attachable_process_id(std::uint32_t process_id) noexcept {
+    return process_id > 0;
+}
+
+/// Maps the primary trace path to its provider-generated diagnostic log sidecar.
+/// @param trace_path Path ending in the provider's primary trace extension.
+/// @return A sibling path with the TTD diagnostic `.out` extension.
+[[nodiscard]] inline std::filesystem::path diagnostic_log_path(const std::filesystem::path& trace_path) {
+    auto result = trace_path;
+    result.replace_extension(".out");
+    return result;
+}
+
+/// Removes a TTD-created diagnostic sidecar when the request does not ask to retain it.
+/// Capture output is written by TTD itself, so cleanup keeps the generic request policy provider-neutral.
+class DiagnosticLogCleanup final {
+public:
+    /// Binds cleanup to the trace and retention choice for one launched recorder process.
+    /// @param trace_path Primary trace path whose sibling TTD log is managed.
+    /// @param keep_log True preserves the sidecar after recording; false removes it at scope exit.
+    DiagnosticLogCleanup(std::filesystem::path trace_path, bool keep_log)
+        : output_path_(diagnostic_log_path(trace_path)), keep_log_(keep_log) {}
+
+    /// Removes an unrequested sidecar without allowing cleanup failure to escape stack unwinding.
+    ~DiagnosticLogCleanup() noexcept {
+        if (!active_ || keep_log_)
+            return;
+        std::error_code filesystem_error;
+        static_cast<void>(std::filesystem::remove(output_path_, filesystem_error));
+        if (filesystem_error) {
+            try {
+                telemetry::log(telemetry::Severity::warning, "debugger",
+                               "Could not remove an unrequested TTD diagnostic log");
+            } catch (...) {
+                // A best-effort destructor cannot turn telemetry failure into process termination.
+            }
+        }
+    }
+
+    /// Removes the sidecar on a successful capture and reports failures to the coordinator.
+    /// @return Success when retention is enabled or removal completed; otherwise a filesystem diagnostic.
+    [[nodiscard]] core::Result<void> cleanup() {
+        if (!active_)
+            return {};
+        if (keep_log_) {
+            active_ = false;
+            return {};
+        }
+        std::error_code filesystem_error;
+        static_cast<void>(std::filesystem::remove(output_path_, filesystem_error));
+        if (filesystem_error)
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::io_failure,
+                                  "The trace completed, but its disabled TTD diagnostic log could not be removed.",
+                                  "Close applications using the .out file and delete it manually."));
+        active_ = false;
+        return {};
+    }
+
+    /// Prevents two cleanup guards from owning the same file removal responsibility.
+    /// @param other Guard whose path and retention policy must not be copied.
+    DiagnosticLogCleanup(const DiagnosticLogCleanup& other) = delete;
+
+    /// Prevents two cleanup guards from owning the same file removal responsibility.
+    /// @param other Guard whose cleanup state must not be assigned.
+    /// @return No value; assignment is deleted to preserve single ownership.
+    DiagnosticLogCleanup& operator=(const DiagnosticLogCleanup& other) = delete;
+
+private:
+    /// Sibling `.out` path whose lifetime is controlled by the user output option.
+    std::filesystem::path output_path_;
+    /// Retention preference captured before the recorder worker starts.
+    bool keep_log_{};
+    /// Tracks whether this guard still owns cleanup for the output path.
+    bool active_{true};
+};
 
 /// Quotes one argument using the Windows C runtime command-line parsing rules.
 [[nodiscard]] inline std::wstring quote_argument(std::wstring_view value) {
@@ -182,6 +264,7 @@ private:
 class WinTtdRecorder final : public api::ITraceRecorder {
 public:
     /// Creates an idle provider that resolves the selected executable at use time.
+    /// @return A recorder with no active process or owned capture resources.
     WinTtdRecorder() = default;
 
     /// Requests a non-destructive stop and waits for the provider worker to finish.
@@ -199,6 +282,8 @@ public:
     WinTtdRecorder& operator=(const WinTtdRecorder&) = delete;
 
     /// Returns TTD health and declarative settings for the frontend capability renderer.
+    /// @param configuration Opaque provider values such as a custom TTD executable path.
+    /// @return Provider health, replay artifact extension, diagnostic sidecar extension, and capabilities.
     [[nodiscard]] model::ProviderMetadata
     metadata(const model::ProviderConfiguration& configuration = {}) const override {
         model::ProviderMetadata result{
@@ -206,6 +291,7 @@ public:
             .label = "Windows TTD",
             .description = "Record process execution for reverse and forward replay in WinDbg.",
             .artifact_extension = ".run",
+            .diagnostic_log_extension = ".out",
             .health = model::ProviderHealth::unsupported,
             .health_message = "Windows TTD is available only on Windows.",
         };
@@ -229,6 +315,8 @@ public:
     }
 
     /// Validates generic launch/attach, output, limits, and provider-defined settings.
+    /// @param request Candidate recording values after coordinator output-name reservation.
+    /// @return Success when TTD can accept the request, otherwise an actionable validation error.
     [[nodiscard]] core::Result<void> validate(const model::RecordingRequest& request) const override {
 #ifndef _WIN32
         static_cast<void>(request);
@@ -260,6 +348,17 @@ public:
         if (std::filesystem::exists(request.output_trace, filesystem_error))
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::conflict, "The selected output trace already exists."));
+        if (filesystem_error)
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::io_failure, "Could not check the selected trace output path."));
+        // TTD writes `.out` beside `.run` even when ReCode will discard the log afterward.
+        const auto diagnostic_path = detail::diagnostic_log_path(request.output_trace);
+        if (std::filesystem::exists(diagnostic_path, filesystem_error))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "The selected diagnostic output path already exists."));
+        if (filesystem_error)
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::io_failure, "Could not check the diagnostic output path."));
         if (request.maximum_file_size_bytes) {
             constexpr std::uint64_t megabyte = 1024U * 1024U;
             const auto size_mb = *request.maximum_file_size_bytes / megabyte;
@@ -295,20 +394,33 @@ public:
 #endif
     }
 
-    /// Lists processes with best-effort path, architecture, and elevation metadata.
+    /// Lists attachable processes with best-effort path, architecture, and elevation metadata.
+    /// @return Positive-PID process descriptors sorted by executable name and ID, or a Win32 discovery error.
     [[nodiscard]] core::Result<std::vector<model::ProcessDescriptor>> processes() const override {
+        telemetry::Span span{"debugger.trace_recorder.processes", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "debugger"};
 #ifndef _WIN32
+        span.fail("TTD process discovery is unavailable on this platform");
         return std::unexpected(detail::unsupported());
 #else
         detail::ScopedHandle snapshot{CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)};
-        if (!snapshot)
+        if (!snapshot) {
+            span.fail("Windows could not create a process snapshot");
+            telemetry::log(telemetry::Severity::warning, "debugger", "TTD process discovery could not start");
             return std::unexpected(native_error("process discovery", "Could not enumerate Windows processes."));
+        }
         PROCESSENTRY32W entry{};
         entry.dwSize = sizeof(entry);
-        if (!Process32FirstW(snapshot.get(), &entry))
+        if (!Process32FirstW(snapshot.get(), &entry)) {
+            span.fail("Windows returned no process entries");
+            telemetry::log(telemetry::Severity::warning, "debugger", "TTD process discovery returned no entries");
             return std::unexpected(native_error("process discovery", "Could not read the process list."));
+        }
         std::vector<model::ProcessDescriptor> result;
         do {
+            // PID zero is Windows System Idle Process, which cannot be attached to and invalidates the RPC DTO.
+            if (!detail::is_attachable_process_id(entry.th32ProcessID))
+                continue;
             model::ProcessDescriptor process{
                 .process_id = entry.th32ProcessID,
                 .name = detail::utf8(entry.szExeFile),
@@ -359,11 +471,17 @@ public:
                 return left.name < right.name;
             return left.process_id < right.process_id;
         });
+        span.attribute("recode.trace_recorder.process_count", static_cast<std::int64_t>(result.size()));
+        span.result("listed");
         return result;
 #endif
     }
 
     /// Starts the provider worker and reports the real TTD initialization boundary.
+    /// @param request Validated capture target, output policy, retention, and provider settings.
+    /// @param context Operation identity and cancellation context propagated to the worker.
+    /// @param event_sink Receives provider lifecycle transitions; an empty sink is allowed.
+    /// @return A shared asynchronous capture result whose cancellation stops recording without killing the target.
     [[nodiscard]] api::Task<core::Result<model::RecordingResult>>
     record(model::RecordingRequest request, api::OperationContext context, api::RecorderEventSink event_sink) override {
         telemetry::Span span{"debugger.trace_recorder.start", context.operation_id, telemetry::SpanKind::internal,
@@ -417,6 +535,7 @@ public:
             telemetry::ContextScope active_context{captured_context};
             telemetry::Span worker_span{"debugger.trace_recorder.record", captured_context.operation_id(),
                                         telemetry::SpanKind::internal, "debugger"};
+            worker_span.attribute("recode.trace_recorder.keep_diagnostic_log", request.keep_diagnostic_log);
             core::Result<model::RecordingResult> result;
             try {
                 result = run(std::move(request), context, task_cancellation, event_sink);
@@ -485,6 +604,9 @@ public:
     }
 
     /// Builds the exact TTD argument list for deterministic provider translation checks.
+    /// @param request Validated generic capture configuration to translate.
+    /// @param init_event_name Unique local event signaled after TTD initializes recording.
+    /// @return Individual UTF-16 command-line arguments before Windows quoting is applied.
     [[nodiscard]] static std::vector<std::wstring> build_arguments(const model::RecordingRequest& request,
                                                                    std::wstring_view init_event_name) {
         std::vector<std::wstring> arguments{L"-noUI", L"-out", request.output_trace.wstring()};
@@ -577,6 +699,9 @@ public:
     }
 
     /// Resolves a configured executable or a PATH lookup through an injected resolver for focused tests.
+    /// @param configuration Opaque provider settings; a non-empty `executablePath` takes precedence.
+    /// @param search_path Resolver for the default or legacy executable name, injected by tests.
+    /// @return A native executable path or a validation/resource error.
     [[nodiscard]] static core::Result<std::wstring>
     resolve_executable_for(const model::ProviderConfiguration& configuration,
                            const std::function<std::optional<std::wstring>(std::wstring_view)>& search_path) {
@@ -607,6 +732,8 @@ public:
     }
 
     /// Builds a sorted UTF-16 environment block for a launched target.
+    /// @param request Launch target and environment inheritance policy.
+    /// @return A double-null-terminated native block, or an empty vector to inherit the current environment.
     [[nodiscard]] static std::vector<wchar_t> build_environment_block(const model::RecordingRequest& request) {
 #ifdef _WIN32
         const auto* launch = std::get_if<model::LaunchTarget>(&request.target);
@@ -735,6 +862,11 @@ private:
 
 #ifdef _WIN32
     /// Executes one validated TTD request and translates native process state to a generic result.
+    /// @param request Capture target, output path, diagnostic-log retention, and TTD settings.
+    /// @param context Operation context propagated from the recording RPC.
+    /// @param task_cancellation Cancellation signal owned by the provider task.
+    /// @param event_sink Lifecycle callback used to publish initialization and finalization transitions.
+    /// @return Completed trace metadata, or a bounded provider/filesystem diagnostic.
     [[nodiscard]] core::Result<model::RecordingResult> run(model::RecordingRequest request,
                                                            const api::OperationContext& context,
                                                            const api::CancellationToken& task_cancellation,
@@ -813,6 +945,8 @@ private:
         DeleteProcThreadAttributeList(attributes);
         if (!created)
             return std::unexpected(native_error("process launch", "Windows could not start the configured TTD.exe."));
+        // Install cleanup only after process creation so unrelated pre-existing files are never removed.
+        detail::DiagnosticLogCleanup diagnostic_log_cleanup{request.output_trace, request.keep_diagnostic_log};
         detail::ScopedHandle recorder_process{process_info.hProcess};
         detail::ScopedHandle recorder_thread{process_info.hThread};
         write_pipe = detail::ScopedHandle{};
@@ -925,8 +1059,19 @@ private:
             .completion_reason = model::CompletionReason::unspecified,
             .completed = true,
         };
-        if (request.record_children)
+        if (request.record_children) {
             result.child_traces = new_child_traces(request.output_trace, existing_traces);
+            // TTD writes one diagnostic sidecar per child trace, so apply the same retention choice to each child.
+            for (const auto& child_trace : result.child_traces) {
+                detail::DiagnosticLogCleanup child_log_cleanup{child_trace, request.keep_diagnostic_log};
+                const auto cleaned = child_log_cleanup.cleanup();
+                if (!cleaned)
+                    return std::unexpected(cleaned.error());
+            }
+        }
+        const auto cleaned = diagnostic_log_cleanup.cleanup();
+        if (!cleaned)
+            return std::unexpected(cleaned.error());
         return result;
     }
 

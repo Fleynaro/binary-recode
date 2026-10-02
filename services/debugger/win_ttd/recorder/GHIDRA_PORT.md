@@ -38,8 +38,13 @@ CPU support, and virtual CPU count are advertised by the current provider.
 
 The provider does not auto-accept TTD's license and does not terminate the target
 when capture stops. Microsoft documents that an attached target may retain
-injected TTD components after the stop operation. This implementation requires
-Windows and a separately installed TTD.exe. Future providers such as rr or Intel
+injected TTD components after the stop operation. TTD creates its diagnostic
+`.out` log automatically; the generic `keepDiagnosticLog` request controls
+retention, and the Windows adapter removes the generated sidecar when retention
+is disabled because the documented TTD CLI has no switch to suppress log creation.
+Process discovery omits PID zero because Windows reports the System Idle Process
+with an identifier that the attach contract cannot represent. This implementation
+requires Windows and a separately installed TTD.exe. Future providers such as rr or Intel
 PT should implement the same generic contract and advertise their own
 capabilities; no cross-platform provider has been implemented here.
 

@@ -1,3 +1,5 @@
+// Module Purpose: Defines the provider-neutral request, process, capability, and lifecycle values used by trace
+// capture. These types keep operating-system APIs and recorder command-line syntax behind the ITraceRecorder boundary.
 export module recode.core.trace_recording;
 
 import std;
@@ -89,12 +91,21 @@ struct ProviderCapability final {
 
 /// Describes a recorder provider and the generic settings it can accept.
 struct ProviderMetadata final {
+    /// Stable identifier used to select and correlate this recorder provider.
     std::string id;
+    /// Short provider name shown in the Trace Recorder editor.
     std::string label;
+    /// Describes the provider behavior without exposing its command-line syntax.
     std::string description;
+    /// Extension used for the primary replayable artifact.
     std::string artifact_extension;
+    /// Optional companion diagnostic-log extension used for safe output-name reservation.
+    std::string diagnostic_log_extension;
+    /// Current availability category reported by the provider.
     ProviderHealth health{ProviderHealth::unsupported};
+    /// Actionable explanation for the reported provider health.
     std::string health_message;
+    /// Generic and provider-specific controls available to clients.
     std::vector<ProviderCapability> capabilities;
 };
 
@@ -112,16 +123,29 @@ struct ProcessDescriptor final {
 
 /// Describes an accepted recording request before a provider process is started.
 struct RecordingRequest final {
+    /// Process to launch or attach after provider validation succeeds.
     RecordingTarget target;
+    /// Existing directory that receives the trace and optional diagnostic sidecar.
     std::filesystem::path output_directory;
+    /// Safe base name used with the selected naming strategy.
     std::string trace_name;
+    /// Policy for selecting a distinct output name in the destination directory.
     OutputNamingStrategy naming_strategy{OutputNamingStrategy::numeric_sequence};
+    /// Coordinator-reserved path for the primary replayable artifact.
     std::filesystem::path output_trace;
+    /// Whether a provider-generated companion diagnostic log should remain after capture.
+    bool keep_diagnostic_log{};
+    /// Optional coordinator-enforced duration limit.
     std::optional<std::chrono::milliseconds> maximum_duration;
+    /// Optional provider-enforced maximum trace size in bytes.
     std::optional<std::uint64_t> maximum_file_size_bytes;
+    /// Selects full-history or bounded recent-history retention.
     RetentionMode retention_mode{RetentionMode::full};
+    /// Whether supported providers should capture child processes as separate artifacts.
     bool record_children{};
+    /// Provider-neutral module names used by providers that advertise module filtering.
     std::vector<std::string> module_filters;
+    /// Opaque settings passed to the selected provider without core interpreting their keys.
     ProviderConfiguration provider_configuration;
 };
 

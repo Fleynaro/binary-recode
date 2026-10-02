@@ -1,3 +1,5 @@
+// Module Purpose: Routes JSON-RPC requests into project, analysis, debugger, and trace-recording services.
+// It owns transport-to-domain validation and serialization while coordinators and providers own runtime behavior.
 export module recode.runtime.rpc.backend_service;
 
 import recode.core;
@@ -331,6 +333,9 @@ private:
     }
 
     /// Converts a JSON recording request into the portable core model after enforcing DTO shape and range constraints.
+    /// @param value Request object decoded from the traceRecorder RPC payload.
+    /// @return A provider-neutral request with validated target, output, limits, and options.
+    /// @throws RpcError When any required field is malformed or outside its supported range.
     [[nodiscard]] static trace_model::RecordingRequest parse_trace_recording_request(const JsonValue& value) {
         trace_model::RecordingRequest request;
         const auto& target = required_object(value, "target");
@@ -382,6 +387,12 @@ private:
             request.naming_strategy = trace_model::OutputNamingStrategy::timestamp;
         else
             throw RpcError{-32602, "namingStrategy must be explicit, numeric, or timestamp."};
+        // Older Webview clients omit this optional retention preference, so the domain default removes the log.
+        if (const auto* keep_log = value.find("keepDiagnosticLog"); keep_log != nullptr) {
+            if (!keep_log->is_boolean())
+                throw RpcError{-32602, "keepDiagnosticLog must be a boolean."};
+            request.keep_diagnostic_log = keep_log->boolean();
+        }
         const auto retention = required_string(value, "retentionMode");
         if (retention == "full")
             request.retention_mode = trace_model::RetentionMode::full;
@@ -508,7 +519,9 @@ private:
         return "none";
     }
 
-    /// Serializes provider identity, health, and capability-driven setting schemas.
+    /// Serializes provider identity, health, capabilities, and optional companion output metadata.
+    /// @param provider Provider description returned by the recorder implementation.
+    /// @return Stable camel-case metadata for the Trace Recorder Webview contract.
     [[nodiscard]] static JsonValue trace_provider_json(const trace_model::ProviderMetadata& provider) {
         JsonValue::Array capabilities;
         for (const auto& capability : provider.capabilities) {
@@ -530,13 +543,17 @@ private:
                 encoded.object().emplace("maximum", *capability.maximum);
             capabilities.push_back(std::move(encoded));
         }
-        return object({{"id", provider.id},
-                       {"label", provider.label},
-                       {"description", provider.description},
-                       {"artifactExtension", provider.artifact_extension},
-                       {"health", std::string{trace_health_name(provider.health)}},
-                       {"healthMessage", provider.health_message},
-                       {"capabilities", JsonValue{std::move(capabilities)}}});
+        auto result = object({{"id", provider.id},
+                              {"label", provider.label},
+                              {"description", provider.description},
+                              {"artifactExtension", provider.artifact_extension},
+                              {"health", std::string{trace_health_name(provider.health)}},
+                              {"healthMessage", provider.health_message},
+                              {"capabilities", JsonValue{std::move(capabilities)}}});
+        // Providers without a sidecar keep the older, smaller DTO and cannot expose a meaningless UI option.
+        if (!provider.diagnostic_log_extension.empty())
+            result.object().emplace("diagnosticLogExtension", provider.diagnostic_log_extension);
+        return result;
     }
 
     /// Serializes a generic target without leaking provider command-line details.

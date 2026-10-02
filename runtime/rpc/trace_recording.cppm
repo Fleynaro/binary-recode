@@ -1,3 +1,5 @@
+// Module Purpose: Coordinates provider-neutral trace validation, output reservation, session lifecycle, and limits.
+// Provider processes perform capture while this module owns stable RPC-visible state and shutdown cleanup.
 export module recode.runtime.rpc.trace_recording;
 
 import std;
@@ -40,6 +42,9 @@ public:
     }
 
     /// Applies portable validation and asks the provider to validate its translated request.
+    /// @param request Candidate target, destination, retention, and provider options; output_trace is recomputed.
+    /// @return The fully validated request with a collision-free primary artifact path.
+    /// @throws No exception for ordinary validation failures; those are returned as core::Error values.
     [[nodiscard]] core::Result<model::RecordingRequest> validate(model::RecordingRequest request) const {
         if (request.output_directory.empty())
             return std::unexpected(
@@ -68,12 +73,17 @@ public:
                 core::Error::make(core::DiagnosticCode::invalid_argument, "Choose an executable to record."));
 
         const auto provider = recorder_->metadata(request.provider_configuration);
+        // Reject stale or hand-crafted requests that ask to retain a file this provider never creates.
+        if (request.keep_diagnostic_log && provider.diagnostic_log_extension.empty())
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::unsupported,
+                                  "The selected recorder does not provide a companion diagnostic log."));
         if (provider.health != model::ProviderHealth::ready)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      provider.health_message.empty()
                                                          ? "The selected trace recorder is not ready."
                                                          : provider.health_message));
-        const auto output = choose_output_path(request, provider.artifact_extension);
+        const auto output = choose_output_path(request, provider.artifact_extension, provider.diagnostic_log_extension);
         if (!output)
             return std::unexpected(output.error());
         request.output_trace = *output;
@@ -204,7 +214,9 @@ public:
     }
 
 private:
-    /// Holds the output extension stable and refuses paths that the provider could interpret as another artifact.
+    /// Accepts a short alphanumeric extension before it participates in output path construction.
+    /// @param extension Provider-declared extension, including its leading dot.
+    /// @return True when the extension is safe to append or substitute in a file name.
     [[nodiscard]] static bool valid_extension(std::string_view extension) {
         if (extension.size() < 2 || extension.size() > 12 || extension.front() != '.')
             return false;
@@ -234,13 +246,20 @@ private:
         return true;
     }
 
-    /// Chooses an unused provider-compatible output path for the selected naming strategy.
+    /// Chooses a free primary artifact path without overwriting a provider-declared diagnostic companion.
+    /// @param request Validated destination, name, and naming strategy.
+    /// @param extension Provider extension for the replayable artifact.
+    /// @param diagnostic_extension Optional companion-log extension reserved with the artifact.
+    /// @return A path whose primary artifact and companion sidecar are both unused.
+    /// @throws No exception for filesystem or naming conflicts; they are returned as core::Error values.
     [[nodiscard]] static core::Result<std::filesystem::path> choose_output_path(const model::RecordingRequest& request,
-                                                                                std::string_view extension) {
-        if (!valid_extension(extension))
+                                                                                std::string_view extension,
+                                                                                std::string_view diagnostic_extension) {
+        if (!valid_extension(extension) || (!diagnostic_extension.empty() && !valid_extension(diagnostic_extension)) ||
+            diagnostic_extension == extension)
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::unsupported,
-                                  "The selected recorder provider returned an invalid artifact extension."));
+                                  "The selected recorder provider returned invalid output extensions."));
         std::string base_name = request.trace_name;
         if (base_name.size() > extension.size() && base_name.substr(base_name.size() - extension.size()) == extension)
             base_name.resize(base_name.size() - extension.size());
@@ -250,47 +269,63 @@ private:
         const auto make_path = [&](std::string name) {
             return request.output_directory / (name + std::string(extension));
         };
+        const auto path_is_available = [&](const std::filesystem::path& candidate) -> core::Result<bool> {
+            std::error_code filesystem_error;
+            if (std::filesystem::exists(candidate, filesystem_error))
+                return false;
+            if (filesystem_error)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::io_failure, "Could not check whether the trace output name is available."));
+            if (!diagnostic_extension.empty()) {
+                auto diagnostic_path = candidate;
+                diagnostic_path.replace_extension(diagnostic_extension);
+                if (std::filesystem::exists(diagnostic_path, filesystem_error))
+                    return false;
+                if (filesystem_error)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                             "Could not check the diagnostic output path."));
+            }
+            return true;
+        };
         if (request.naming_strategy == model::OutputNamingStrategy::explicit_name) {
             const auto path = make_path(base_name);
-            std::error_code filesystem_error;
-            const bool exists = std::filesystem::exists(path, filesystem_error);
-            if (filesystem_error)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                         "Could not check the selected trace output path."));
-            if (exists)
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::conflict, "The selected output file already exists."));
+            const auto available = path_is_available(path);
+            if (!available)
+                return std::unexpected(available.error());
+            if (!*available)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict, "The selected trace or diagnostic output file already exists."));
             return path;
         }
         if (request.naming_strategy == model::OutputNamingStrategy::timestamp) {
             const auto timestamp = utc_timestamp();
             auto path = make_path(base_name + "_" + timestamp);
-            std::error_code filesystem_error;
-            for (std::uint32_t suffix = 1; std::filesystem::exists(path, filesystem_error); ++suffix) {
-                if (filesystem_error)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                             "Could not check the timestamped trace output path."));
+            for (std::uint32_t suffix = 1; suffix != std::numeric_limits<std::uint32_t>::max(); ++suffix) {
+                const auto available = path_is_available(path);
+                if (!available)
+                    return std::unexpected(available.error());
+                if (*available)
+                    return path;
                 path = make_path(base_name + "_" + timestamp + "_" + sequence(suffix));
             }
-            if (filesystem_error)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                         "Could not check the timestamped trace output path."));
-            return path;
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "No unused timestamped trace output name is available."));
         }
-        std::error_code filesystem_error;
         for (std::uint32_t suffix = 1; suffix != std::numeric_limits<std::uint32_t>::max(); ++suffix) {
             auto path = make_path(base_name + "_" + sequence(suffix));
-            if (!std::filesystem::exists(path, filesystem_error))
+            const auto available = path_is_available(path);
+            if (!available)
+                return std::unexpected(available.error());
+            if (*available)
                 return path;
-            if (filesystem_error)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::io_failure, "Could not check whether the trace output name is available."));
         }
         return std::unexpected(
             core::Error::make(core::DiagnosticCode::conflict, "No unused trace output name is available."));
     }
 
     /// Formats a numeric sequence using at least three digits for predictable sorting.
+    /// @param value One-based numeric suffix selected for a free output path.
+    /// @return A zero-padded decimal suffix with at least three digits.
     [[nodiscard]] static std::string sequence(std::uint32_t value) {
         std::ostringstream text;
         text << std::setw(3) << std::setfill('0') << value;
@@ -298,6 +333,7 @@ private:
     }
 
     /// Formats a filesystem-safe UTC timestamp for generated trace names.
+    /// @return A UTC date and time value with no path-reserved punctuation.
     [[nodiscard]] static std::string utc_timestamp() {
         const auto now = std::chrono::system_clock::now();
         const auto day = std::chrono::floor<std::chrono::days>(now);

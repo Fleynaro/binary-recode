@@ -1,3 +1,5 @@
+// Module Purpose: Verifies TTD command translation, sidecar retention, process inventory, and provider errors.
+// Most tests use portable paths and injected choices so they remain independent of an installed TTD.exe.
 module;
 
 #include <gtest/gtest.h>
@@ -147,6 +149,62 @@ TEST(WinTtdRecorder, PublishesGenericCapabilityMetadata) {
     const auto duration = std::ranges::find(metadata.capabilities, "maximumDuration", &trace::ProviderCapability::id);
     ASSERT_NE(duration, metadata.capabilities.end());
     EXPECT_EQ(duration->support, trace::CapabilitySupport::emulated);
+}
+
+/// Verifies PID zero is excluded because Windows assigns it to the non-attachable System Idle Process.
+/// The exact positive-ID predicate protects the process DTO from a single malformed inventory row.
+TEST(WinTtdRecorder, ExcludesSystemIdleProcessFromAttachCandidates) {
+    EXPECT_FALSE(recorder::detail::is_attachable_process_id(0));
+    EXPECT_TRUE(recorder::detail::is_attachable_process_id(1));
+}
+
+/// Verifies native process discovery returns only positive PIDs on supported Windows hosts.
+/// A complete inventory can be validated without launching TTD because enumeration is read-only.
+TEST(WinTtdRecorder, NativeProcessInventoryContainsOnlyAttachableIds) {
+#ifndef _WIN32
+    GTEST_SKIP() << "Windows process discovery is unavailable on this platform.";
+#else
+    recorder::WinTtdRecorder recorder_instance;
+    const auto processes = recorder_instance.processes();
+    ASSERT_TRUE(processes);
+    ASSERT_FALSE(processes->empty());
+    for (const auto& process : *processes)
+        EXPECT_GT(process.process_id, 0U);
+#endif
+}
+
+/// Verifies an unrequested TTD `.out` sidecar is removed after recorder execution leaves scope.
+/// TTD writes the log itself, so the backend guard must remove it without changing trace creation.
+TEST(WinTtdRecorder, RemovesUnrequestedDiagnosticLog) {
+    const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto directory =
+        std::filesystem::temp_directory_path() / ("recode-ttd-log-cleanup-" + std::to_string(suffix));
+    std::filesystem::create_directories(directory);
+    const auto trace_path = directory / "capture.run";
+    const auto log_path = recorder::detail::diagnostic_log_path(trace_path);
+    std::ofstream{log_path} << "TTD diagnostic";
+    recorder::detail::DiagnosticLogCleanup cleanup{trace_path, false};
+    const auto cleaned = cleanup.cleanup();
+    ASSERT_TRUE(cleaned);
+    EXPECT_FALSE(std::filesystem::exists(log_path));
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+}
+
+/// Verifies an explicitly retained TTD `.out` sidecar remains available beside the replayable trace.
+TEST(WinTtdRecorder, PreservesRequestedDiagnosticLog) {
+    const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto directory = std::filesystem::temp_directory_path() / ("recode-ttd-log-retain-" + std::to_string(suffix));
+    std::filesystem::create_directories(directory);
+    const auto trace_path = directory / "capture.run";
+    const auto log_path = recorder::detail::diagnostic_log_path(trace_path);
+    std::ofstream{log_path} << "TTD diagnostic";
+    recorder::detail::DiagnosticLogCleanup cleanup{trace_path, true};
+    const auto cleaned = cleanup.cleanup();
+    ASSERT_TRUE(cleaned);
+    EXPECT_TRUE(std::filesystem::is_regular_file(log_path));
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
 }
 
 /// Verifies child-trace reporting excludes files that were already in the output catalog before capture.
