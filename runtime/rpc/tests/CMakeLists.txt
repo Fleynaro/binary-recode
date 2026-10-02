@@ -41,6 +41,16 @@ if(WIN32)
     target_compile_features(recode_runtime_patch_test_dll PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_patch_test_dll PRIVATE UNICODE _UNICODE)
 
+    add_library(recode_runtime_patch_analyzer_test_dll SHARED)
+    target_sources(recode_runtime_patch_analyzer_test_dll PRIVATE
+        FILE_SET cxx_modules TYPE CXX_MODULES
+        BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
+        FILES runtime_patch_analyzer_test_dll.cppm
+    )
+    target_link_libraries(recode_runtime_patch_analyzer_test_dll PRIVATE ReCode::PatchSDK)
+    target_compile_features(recode_runtime_patch_analyzer_test_dll PRIVATE cxx_std_23)
+    target_compile_definitions(recode_runtime_patch_analyzer_test_dll PRIVATE UNICODE _UNICODE)
+
     add_executable(recode_rpc_attach_debuggee debugger_attach_debuggee.cpp)
     target_compile_features(recode_rpc_attach_debuggee PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_rpc_tests PRIVATE
@@ -48,11 +58,13 @@ if(WIN32)
         RECODE_RUNTIME_RPC_ATTACH_FIXTURE_PATH="$<TARGET_FILE:recode_rpc_attach_debuggee>"
         RECODE_RUNTIME_PATCH_DEBUGGEE_PATH="$<TARGET_FILE:recode_runtime_patch_debuggee>"
         RECODE_RUNTIME_PATCH_DLL_PATH="$<TARGET_FILE:recode_runtime_patch_test_dll>"
+        RECODE_RUNTIME_PATCH_ANALYZER_DLL_PATH="$<TARGET_FILE:recode_runtime_patch_analyzer_test_dll>"
     )
     add_dependencies(recode_runtime_rpc_tests
         recode_rpc_attach_debuggee
         recode_runtime_patch_debuggee
         recode_runtime_patch_test_dll
+        recode_runtime_patch_analyzer_test_dll
         recode_patch_sdk_tests
         recode_patch_sdk_runtime_tests
     )

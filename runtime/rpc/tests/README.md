@@ -33,3 +33,11 @@ mutations, stable global-search paging, function dependencies, and generated-sou
 symbol references. Their existing contract assertions remain in
 [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm)
 so the refactor does not change the GoogleTest target or test invocation.
+
+The Windows runtime-patch fixtures also include
+[`runtime_patch_analyzer_test_dll.cppm`](runtime_patch_analyzer_test_dll.cppm),
+which registers a hook at the analyzer PE's `filler_engine_a` RVA and writes a
+marker into the launched target's working directory.
+`RuntimePatchLaunchInjectsAnalyzerHookAndWritesMarker` exercises
+`debug/launch` with `runtimePatchPath`, checks initializer status `1`, continues
+the analyzer fixture, and verifies the marker contents.

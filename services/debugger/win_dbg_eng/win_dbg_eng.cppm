@@ -1,3 +1,6 @@
+// Implements the Windows DbgEng adapter for the portable debugger contract. The module owns DbgEng interfaces and
+// callbacks on one engine thread, translates native target events into generic debugger values, and coordinates
+// breakpoint, memory, stepping, and runtime-library operations without leaking Windows types into core contracts.
 module;
 
 #ifdef _WIN32
@@ -828,6 +831,8 @@ private:
         DWORD process_id{};
         HANDLE process{};
         HANDLE thread{};
+        /// Keeps the launched entry-point thread paused until the patch initializer completes.
+        HANDLE suspended_entrypoint_thread{};
         DWORD remote_thread_id{};
         std::uint32_t remote_thread_create_events{};
         std::uint32_t remote_thread_exit_events{};
@@ -862,10 +867,14 @@ private:
         promise->set_value(core::Result<core::RuntimeLibraryLoadOutcome>{std::move(outcome)});
     }
 
-    /// Releases handles and remote allocations owned by one runtime-library operation.
-    static void release_runtime_library_resources(RuntimeLibraryOperation& operation,
-                                                  bool release_remote_path) noexcept {
+    /// Releases operation resources and resumes a held launch thread after the loader has reached a safe boundary.
+    /// @param operation Owns the target process, remote thread, remote path, and optional entry-point thread handles.
+    /// @param release_remote_path Whether the remote path allocation is no longer in use by LoadLibraryW.
+    /// @return The Win32 error from a failed entry-point resume, if a live target thread could not be resumed.
+    [[nodiscard]] static std::optional<DWORD> release_runtime_library_resources(RuntimeLibraryOperation& operation,
+                                                                                bool release_remote_path) noexcept {
 #ifdef _WIN32
+        std::optional<DWORD> entrypoint_resume_error;
         if (release_remote_path && operation.process != nullptr && operation.remote_path != nullptr)
             static_cast<void>(VirtualFreeEx(operation.process, operation.remote_path, 0, MEM_RELEASE));
         operation.remote_path = nullptr;
@@ -886,23 +895,49 @@ private:
             operation.thread = nullptr;
             operation.remote_thread_id = 0;
         }
+        if (operation.suspended_entrypoint_thread != nullptr) {
+            // Resume only the thread that was held at the PE entry point; the remote loader thread has already
+            // completed before normal completion reaches this cleanup path.
+            if (operation.process == nullptr || WaitForSingleObject(operation.process, 0U) != WAIT_OBJECT_0) {
+                if (ResumeThread(operation.suspended_entrypoint_thread) == static_cast<DWORD>(-1))
+                    entrypoint_resume_error = GetLastError();
+            }
+            static_cast<void>(CloseHandle(operation.suspended_entrypoint_thread));
+            operation.suspended_entrypoint_thread = nullptr;
+        }
         if (operation.process != nullptr) {
             static_cast<void>(CloseHandle(operation.process));
             operation.process = nullptr;
         }
+        return entrypoint_resume_error;
 #else
         static_cast<void>(operation);
         static_cast<void>(release_remote_path);
+        return std::nullopt;
 #endif
     }
 
     /// Completes and removes an active loader state after its remote thread reached a safe exit.
+    /// @param outcome Load result or the primary failure that should be reported to the caller.
+    /// @param release_remote_path Whether the remote loader path can be freed after thread completion.
     void finish_runtime_library(core::RuntimeLibraryLoadOutcome outcome, bool release_remote_path = true) {
         if (!runtime_library_load_)
             return;
         auto operation = std::move(*runtime_library_load_);
         runtime_library_load_.reset();
-        release_runtime_library_resources(operation, release_remote_path);
+        const auto entrypoint_resume_error = release_runtime_library_resources(operation, release_remote_path);
+        if (entrypoint_resume_error) {
+            const auto detail_text = "The launched process entry-point thread could not be resumed (Win32 error " +
+                                     std::to_string(*entrypoint_resume_error) + ")";
+            const auto message = outcome ? detail_text : outcome.error().message + "; additionally, " + detail_text;
+            const auto remediation = outcome ? "Verify the debugger can resume target threads; the process may remain "
+                                               "suspended."
+                                             : outcome.error().remediation +
+                                                   " Verify the debugger can resume target threads; the process may "
+                                                   "remain suspended.";
+            outcome =
+                detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable, message, remediation);
+        }
         clear_deadline();
         if (!operation.caller_completed) {
             telemetry::ContextScope active_context{operation.context};
@@ -1148,6 +1183,48 @@ private:
         }
         operation.stage = RuntimeLibraryStage::loading;
         return start_runtime_remote_thread(*remote_load_library, operation.remote_path);
+#endif
+    }
+
+    /// Suspends the thread stopped at the PE entry point so a short-lived program cannot exit during patch setup.
+    /// @return Success after retaining the suspended thread handle, or a diagnostic describing why it could not be
+    /// held.
+    [[nodiscard]] core::Result<void> suspend_runtime_entrypoint_thread() {
+#ifndef _WIN32
+        return std::unexpected(detail::unsupported_platform());
+#else
+        if (!runtime_library_load_ || !event_thread_system_id_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "DbgEng did not identify the thread stopped at the executable entry point",
+                "Retry runtime patch launch after confirming the target reaches its PE entry point."));
+        auto& operation = *runtime_library_load_;
+        detail::ScopedHandle thread{
+            OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, FALSE, *event_thread_system_id_)};
+        if (!thread) {
+            const DWORD error = GetLastError();
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Unable to open the executable entry-point thread for runtime patch setup (Win32 error " +
+                    std::to_string(error) + ")",
+                "Verify the debugger has permission to suspend and resume the launched process thread."));
+        }
+        if (GetProcessIdOfThread(thread.get()) != operation.process_id)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "The stopped entry-point thread belongs to a different process than the runtime patch target",
+                "Retry with the debugger session bound to the launched executable."));
+        if (SuspendThread(thread.get()) == static_cast<DWORD>(-1)) {
+            const DWORD error = GetLastError();
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Unable to hold the executable entry-point thread during runtime patch setup (Win32 error " +
+                    std::to_string(error) + ")",
+                "Verify the debugger has permission to suspend and resume the launched process thread."));
+        }
+        operation.suspended_entrypoint_thread = thread.get();
+        static_cast<void>(thread.release());
+        return {};
 #endif
     }
 
@@ -2198,8 +2275,8 @@ private:
             return resume_runtime_library_after_thread_event();
         }
 
-        const bool remote_thread_exited = operation.thread != nullptr &&
-                                          event_thread_system_id_ == operation.remote_thread_id;
+        const bool remote_thread_exited =
+            operation.thread != nullptr && event_thread_system_id_ == operation.remote_thread_id;
         if (event_kind == ThreadEventKind::exited && remote_thread_exited) {
             // Query the owned OS thread handle; DbgEng may report a different selected thread context here.
             DWORD observed_exit_code = event_exit_code;
@@ -2363,6 +2440,19 @@ private:
         last_stop_reason_ = model::StopReason{};
         expected_stop_kind_ = model::StopReasonKind::unknown;
         state_.store(model::SessionState::stopped, std::memory_order_release);
+        telemetry::ContextScope active_context{operation.context};
+        telemetry::Span span{"debugger.library.entrypoint_hold", operation.context.operation_id(),
+                             telemetry::SpanKind::internal, "debugger"};
+        const auto held = suspend_runtime_entrypoint_thread();
+        if (!held) {
+            span.fail("Could not hold the launched thread while the runtime patch initializes");
+            finish_runtime_library(detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable,
+                                                           held.error().message, held.error().remediation));
+            emit_runtime_library_stop("Runtime library setup failed at the executable entry point");
+            return true;
+        }
+        span.attribute("recode.runtime_library.entrypoint_thread_held", true);
+        span.result("ok");
         const auto started = operation.already_loaded ? start_runtime_initializer() : start_runtime_load_thread();
         if (!started && runtime_library_load_)
             finish_runtime_library(detail::library_failure(operation.already_loaded

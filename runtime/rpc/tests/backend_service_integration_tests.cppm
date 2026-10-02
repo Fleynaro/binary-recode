@@ -1,3 +1,6 @@
+// Exercises the production RPC backend across project lifecycle, generated-source changes, debugger sessions, and
+// runtime-patch injection. The fixture uses stable analyzer/debuggee executables and scoped cleanup so shared backend
+// state, live processes, and generated files cannot make later integration cases order-dependent.
 module;
 
 #include <gtest/gtest.h>
@@ -218,6 +221,40 @@ private:
     PROCESS_INFORMATION information_{};
 };
 
+/// Creates and removes a private target working directory for generated runtime-patch output.
+class ScopedRuntimePatchDirectory final {
+public:
+    /// Creates the supplied directory or throws a diagnostic that identifies the failed fixture setup.
+    /// @param path Unique target working directory owned by this helper until destruction.
+    explicit ScopedRuntimePatchDirectory(std::filesystem::path path) : path_{std::move(path)} {
+        std::error_code error;
+        std::filesystem::create_directories(path_, error);
+        if (error)
+            throw std::runtime_error("Unable to create runtime-patch output directory: " + error.message());
+    }
+
+    /// Removes the private output tree after debugger cleanup while suppressing destructor-time errors.
+    ~ScopedRuntimePatchDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(path_, error);
+    }
+
+    /// Prevents two fixture owners from deleting one another's target output directory.
+    ScopedRuntimePatchDirectory(const ScopedRuntimePatchDirectory&) = delete;
+
+    /// Prevents assigning over the directory owned by this fixture helper.
+    ScopedRuntimePatchDirectory& operator=(const ScopedRuntimePatchDirectory&) = delete;
+
+    /// Returns the created directory used as the target process working directory.
+    [[nodiscard]] const std::filesystem::path& path() const noexcept {
+        return path_;
+    }
+
+private:
+    /// Retains the unique filesystem tree whose lifetime is scoped to one integration test.
+    std::filesystem::path path_;
+};
+
 /// Polls retained debugger events until the target process reports its actual exit code or the deadline expires.
 [[nodiscard]] std::optional<JsonValue> wait_for_runtime_patch_exit(BackendService& backend, std::string_view session_id,
                                                                    std::chrono::milliseconds timeout) {
@@ -230,6 +267,23 @@ private:
         std::this_thread::sleep_for(std::chrono::milliseconds{25});
     }
     return std::nullopt;
+}
+
+/// Waits for the replacement's durable marker without assuming the launched target exits on its own.
+/// @param marker_path The file the runtime-patch hook appends after it begins executing.
+/// @param timeout The maximum time to wait for the hook to create the marker.
+/// @return True once the marker exists as a regular file; false if the deadline expires first.
+[[nodiscard]] bool wait_for_runtime_patch_marker(const std::filesystem::path& marker_path,
+                                                 std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    std::error_code error;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (std::filesystem::is_regular_file(marker_path, error) && !error)
+            return true;
+        error.clear();
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    return std::filesystem::is_regular_file(marker_path, error) && !error;
 }
 #endif
 
@@ -3345,6 +3399,8 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     const auto breakpoint =
         service().handle("listing/breakpoint/set",
                          object({{"entryId", listing_entry_id}, {"address", listing_address}, {"enabled", true}}));
+    // This persisted marker maps into later debuggee launches, so scope its cleanup to prevent order-dependent stops.
+    ListingBreakpointCleanup breakpoint_cleanup{service(), listing_entry_id, listing_address};
     const auto defaults =
         service().handle("search/global", object({{"query", "   "}, {"filter", "all"}, {"requestId", "rpc-empty"}}));
     EXPECT_EQ(defaults.at("requestId").string(), "rpc-empty");
@@ -3656,8 +3712,6 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchLoadsBeforeLaunchedTargetCalls
                                                {"arguments", strings({"--wait", ready_name, release_name})},
                                                {"runtimePatchPath", library.string()},
                                                {"operationTimeoutMs", std::int64_t{30'000}}}));
-    ASSERT_EQ(WaitForSingleObject(ready_event.get(), 5'000U), WAIT_OBJECT_0)
-        << "The patched launch fixture did not reach its release barrier";
     const auto session_id = launched.at("session").at("sessionId").string();
     cleanup.track(session_id);
     const auto& load_result = launched.at("runtimeLibrary");
@@ -3668,6 +3722,7 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchLoadsBeforeLaunchedTargetCalls
     EXPECT_EQ(load_result.at("initializerStatus").integer(), 1);
     EXPECT_FALSE(load_result.at("moduleBase").string().empty());
 
+    // Exercise idempotent initialization while the PE entry-point thread is still held at the launch stop.
     const auto repeated = backend.handle("debug/session/library/load",
                                          object({{"sessionId", session_id}, {"libraryPath", library.string()}}));
     EXPECT_EQ(repeated.at("sessionId").string(), session_id);
@@ -3675,12 +3730,87 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchLoadsBeforeLaunchedTargetCalls
     EXPECT_TRUE(repeated.at("initialized").boolean());
     EXPECT_EQ(repeated.at("initializerStatus").integer(), 2);
 
+    // Runtime-library injection completes at an internal debugger stop; resume the target so its entry point can
+    // reach the fixture barrier before the test inspects the live process.
+    const auto launch_state = backend.handle("debug/session/state", object({{"sessionId", session_id}}));
+    const auto launch_state_name = launch_state.at("session").at("state").string();
+    ASSERT_TRUE(launch_state_name == "stopped" || launch_state_name == "running") << launch_state.stringify();
+    if (launch_state_name == "stopped") {
+        const auto launch_continued = backend.handle("debug/session/continue", object({{"sessionId", session_id}}));
+        ASSERT_TRUE(launch_continued.at("running").boolean());
+    }
+    ASSERT_EQ(WaitForSingleObject(ready_event.get(), 5'000U), WAIT_OBJECT_0)
+        << "The patched launch fixture did not reach its release barrier";
+
     ASSERT_NE(SetEvent(release_event.get()), FALSE) << "SetEvent failed with Win32 error " << GetLastError();
-    const auto continued = backend.handle("debug/session/continue", object({{"sessionId", session_id}}));
-    ASSERT_TRUE(continued.at("running").boolean());
     const auto exited = wait_for_runtime_patch_exit(backend, session_id, std::chrono::seconds{15});
     ASSERT_TRUE(exited.has_value()) << "The patched launch fixture did not report process exit";
     EXPECT_EQ(exited->at("exitCode").integer(), 42);
+#endif
+}
+
+/// Verifies launch-time auto-injection hooks the real analyzer fixture and writes the replacement's marker file.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchLaunchInjectsAnalyzerHookAndWritesMarker) {
+#if !defined(_WIN32)
+    GTEST_SKIP() << "Runtime patch injection requires the Windows DbgEng adapter";
+#else
+    const std::filesystem::path executable{RECODE_RUNTIME_RPC_FIXTURE_PATH};
+    const std::filesystem::path library{RECODE_RUNTIME_PATCH_ANALYZER_DLL_PATH};
+    const auto minhook_runtime = library.parent_path() / "minhook.x64d.dll";
+    ASSERT_TRUE(std::filesystem::is_regular_file(executable)) << executable;
+    ASSERT_TRUE(std::filesystem::is_regular_file(library)) << library;
+    ASSERT_TRUE(std::filesystem::is_regular_file(minhook_runtime)) << minhook_runtime;
+
+    // The PE fixture lives in a dedicated fixtures folder, so stage MinHook beside it for Windows import resolution.
+    std::error_code copy_error;
+    const auto fixture_minhook = executable.parent_path() / minhook_runtime.filename();
+    std::filesystem::copy_file(minhook_runtime, fixture_minhook, std::filesystem::copy_options::overwrite_existing,
+                               copy_error);
+    ASSERT_FALSE(copy_error) << "Unable to stage the patch DLL's MinHook dependency: " << copy_error.message();
+
+    const auto suffix = std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64());
+    ScopedRuntimePatchDirectory output_directory{std::filesystem::temp_directory_path() /
+                                                 ("recode-runtime-patch-analyzer-" + suffix)};
+    auto& backend = service();
+    DebugSessionCleanup cleanup{backend};
+    const auto launched = backend.handle("debug/launch", object({{"program", executable.string()},
+                                                                 {"workingDirectory", output_directory.path().string()},
+                                                                 {"runtimePatchPath", library.string()},
+                                                                 {"operationTimeoutMs", std::int64_t{30'000}}}));
+    const auto session_id = launched.at("session").at("sessionId").string();
+    cleanup.track(session_id);
+    ASSERT_NE(launched.find("runtimeLibrary"), nullptr);
+    const auto& loaded = launched.at("runtimeLibrary");
+    EXPECT_EQ(loaded.at("sessionId").string(), session_id);
+    EXPECT_EQ(loaded.at("processId").string(), launched.at("process").at("id").string());
+    EXPECT_FALSE(loaded.at("alreadyLoaded").boolean());
+    EXPECT_TRUE(loaded.at("initialized").boolean());
+    EXPECT_EQ(loaded.at("initializerStatus").integer(), 1);
+    EXPECT_FALSE(loaded.at("moduleBase").string().empty());
+
+    // Launch injection leaves the debuggee stopped after initialization, so continue only when it has not exited.
+    const auto state = backend.handle("debug/session/state", object({{"sessionId", session_id}}));
+    const auto state_name = state.at("session").at("state").string();
+    ASSERT_TRUE(state_name == "stopped" || state_name == "running" || state_name == "exited") << state.stringify();
+    if (state_name == "stopped") {
+        const auto continued = backend.handle("debug/session/continue", object({{"sessionId", session_id}}));
+        ASSERT_TRUE(continued.at("running").boolean());
+    }
+    const auto marker_path = output_directory.path() / "ReCodeRuntimePatch_filler_engine_a.txt";
+    if (!wait_for_runtime_patch_marker(marker_path, std::chrono::seconds{30})) {
+        // Preserve the final debugger state and queued native events so suite-only launch failures are diagnosable.
+        const auto final_state = backend.handle("debug/session/state", object({{"sessionId", session_id}}));
+        const auto final_events = backend.handle("debug/session/events", object({{"sessionId", session_id}}));
+        ADD_FAILURE() << "The replacement did not create its marker file: " << marker_path
+                      << "; final debugger state: " << final_state.stringify()
+                      << "; retained events: " << final_events.stringify();
+        return;
+    }
+    std::ifstream marker_file(marker_path, std::ios::binary);
+    ASSERT_TRUE(marker_file) << "Unable to open the hook marker file: " << marker_path;
+    std::ostringstream marker_text;
+    marker_text << marker_file.rdbuf();
+    EXPECT_EQ(marker_text.str(), "hello world\r\n");
 #endif
 }
 
