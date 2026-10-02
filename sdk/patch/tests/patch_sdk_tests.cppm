@@ -1,3 +1,7 @@
+/// @file
+/// Verifies public ReCode Patch SDK address resolution, typed access, and registration contracts.
+/// These tests run inside the test executable so their function and global RVAs exercise the same
+/// current-image lookup used by generated patch DLLs without relying on an external debuggee.
 module;
 
 #ifdef _WIN32
@@ -14,6 +18,8 @@ namespace recode::patch::tests {
 namespace {
 
 /// Supplies a stable private replacement function for static descriptor-registration tests.
+/// @param value Input integer whose increment is observable by a resolved function pointer.
+/// @return value plus one, making function-address resolution easy to verify.
 std::int32_t registration_probe(std::int32_t value) {
     return value + 1;
 }
@@ -22,6 +28,9 @@ std::int32_t registration_probe(std::int32_t value) {
 std::int32_t data_probe = 17;
 
 /// Calculates a current-process RVA for a function or object used by deterministic SDK resolution tests.
+/// @tparam Pointer Function or object pointer type accepted by reinterpret_cast.
+/// @param address In-process function or object whose offset from the executable base is needed.
+/// @return The unsigned RVA of address from the current main executable's mapped base.
 template <class Pointer> [[nodiscard]] std::uint64_t executable_rva(Pointer address) {
     const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     const auto value = reinterpret_cast<std::uintptr_t>(address);
@@ -70,10 +79,25 @@ TEST(PatchSdkTargetAddressTests, FunctionHelperPreservesTheGeneratedFunctionPoin
     EXPECT_EQ(resolved(41), 42);
 }
 
+/// Verifies a bare main-image RVA selects the convenience overload and remains callable after ASLR resolution.
+TEST(PatchSdkTargetAddressTests, FunctionHelperResolvesMainExecutableRvaDirectly) {
+    const auto resolved = function<decltype(&registration_probe)>(executable_rva(&registration_probe));
+
+    EXPECT_EQ(resolved(41), 42);
+}
+
 /// Verifies typed data references preserve lvalue identity for writable generated globals.
 TEST(PatchSdkTargetAddressTests, DataHelperReturnsTheTargetGlobalLvalue) {
     const auto target = TargetAddress::main_executable(executable_rva(&data_probe));
     auto& resolved = data<std::int32_t>(target);
+
+    EXPECT_EQ(&resolved, &data_probe);
+    EXPECT_EQ(resolved, 17);
+}
+
+/// Verifies a bare main-image RVA returns the original writable global through the convenience overload.
+TEST(PatchSdkTargetAddressTests, DataHelperResolvesMainExecutableRvaDirectly) {
+    auto& resolved = data<std::int32_t>(executable_rva(&data_probe));
 
     EXPECT_EQ(&resolved, &data_probe);
     EXPECT_EQ(resolved, 17);
