@@ -66,6 +66,312 @@ template <class DataType> [[nodiscard]] DataType& data(std::uint64_t main_execut
     return data<DataType>(TargetAddress::main_executable(main_executable_rva));
 }
 
+/// Holds an unresolved main-image global RVA and exposes its storage only when an operation uses it.
+/// @tparam DataType Object type declared for the generated global, including array types.
+/// The proxy avoids resolving process addresses during DLL static initialization while preserving
+/// ordinary lvalue behavior for generated reads and writes.
+template <class DataType> class DataReference {
+public:
+    /// Creates a lazy reference to an object in the current main executable.
+    /// @param main_executable_rva RVA from the mapped main-image base.
+    explicit constexpr DataReference(std::uint64_t main_executable_rva) noexcept : rva_(main_executable_rva) {}
+
+    /// Resolves the referenced storage for operations that require its lvalue.
+    /// @return Mutable or const storage according to DataType.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    [[nodiscard]] DataType& get() const {
+        return data<DataType>(rva_);
+    }
+
+    /// Converts the proxy to the original object lvalue for reads, indexing, and built-in operators.
+    /// @return The target object as an lvalue reference.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    operator DataType&() const {
+        return get();
+    }
+
+    /// Returns the target object's address so address-taking keeps its original meaning.
+    /// @return Pointer to the referenced object.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    [[nodiscard]] DataType* operator&() const {
+        return &get();
+    }
+
+    /// Assigns a value to writable target storage instead of rebinding the proxy's RVA.
+    /// @param value Value copied into the target object.
+    /// @return This proxy for assignment chaining.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    DataReference& operator=(const DataType& value)
+        requires std::is_assignable_v<DataType&, const DataType&>
+    {
+        get() = value;
+        return *this;
+    }
+
+    /// Copies the other target object's value while retaining this proxy's RVA.
+    /// @param other Proxy whose resolved value is copied to this target.
+    /// @return This proxy for assignment chaining.
+    /// @throws std::runtime_error When either target cannot be resolved.
+    DataReference& operator=(const DataReference& other)
+        requires std::is_assignable_v<DataType&, const DataType&>
+    {
+        get() = other.get();
+        return *this;
+    }
+
+    /// Applies a generated compound addition directly to target storage.
+    /// @param value Right-hand operand accepted by DataType's `+=` operator.
+    /// @return This proxy for chained compound assignments.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    template <class Value>
+        requires requires(DataType& target, Value&& operand) { target += std::forward<Value>(operand); }
+    DataReference& operator+=(Value&& value) {
+        get() += std::forward<Value>(value);
+        return *this;
+    }
+
+    /// Applies a generated compound subtraction directly to target storage.
+    /// @param value Right-hand operand accepted by DataType's `-=` operator.
+    /// @return This proxy for chained compound assignments.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    template <class Value>
+        requires requires(DataType& target, Value&& operand) { target -= std::forward<Value>(operand); }
+    DataReference& operator-=(Value&& value) {
+        get() -= std::forward<Value>(value);
+        return *this;
+    }
+
+    /// Applies a generated compound multiplication directly to target storage.
+    /// @param value Right-hand operand accepted by DataType's `*=` operator.
+    /// @return This proxy for chained compound assignments.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    template <class Value>
+        requires requires(DataType& target, Value&& operand) { target *= std::forward<Value>(operand); }
+    DataReference& operator*=(Value&& value) {
+        get() *= std::forward<Value>(value);
+        return *this;
+    }
+
+    /// Applies a generated compound division directly to target storage.
+    /// @param value Right-hand operand accepted by DataType's `/=` operator.
+    /// @return This proxy for chained compound assignments.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    template <class Value>
+        requires requires(DataType& target, Value&& operand) { target /= std::forward<Value>(operand); }
+    DataReference& operator/=(Value&& value) {
+        get() /= std::forward<Value>(value);
+        return *this;
+    }
+
+    /// Applies a generated compound remainder directly to target storage.
+    /// @param value Right-hand operand accepted by DataType's `%=` operator.
+    /// @return This proxy for chained compound assignments.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    template <class Value>
+        requires requires(DataType& target, Value&& operand) { target %= std::forward<Value>(operand); }
+    DataReference& operator%=(Value&& value) {
+        get() %= std::forward<Value>(value);
+        return *this;
+    }
+
+    /// Applies generated compound bitwise AND directly to target storage.
+    /// @param value Right-hand operand accepted by DataType's `&=` operator.
+    /// @return This proxy for chained compound assignments.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    template <class Value>
+        requires requires(DataType& target, Value&& operand) { target &= std::forward<Value>(operand); }
+    DataReference& operator&=(Value&& value) {
+        get() &= std::forward<Value>(value);
+        return *this;
+    }
+
+    /// Applies generated compound bitwise OR directly to target storage.
+    /// @param value Right-hand operand accepted by DataType's `|=` operator.
+    /// @return This proxy for chained compound assignments.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    template <class Value>
+        requires requires(DataType& target, Value&& operand) { target |= std::forward<Value>(operand); }
+    DataReference& operator|=(Value&& value) {
+        get() |= std::forward<Value>(value);
+        return *this;
+    }
+
+    /// Applies generated compound bitwise XOR directly to target storage.
+    /// @param value Right-hand operand accepted by DataType's `^=` operator.
+    /// @return This proxy for chained compound assignments.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    template <class Value>
+        requires requires(DataType& target, Value&& operand) { target ^= std::forward<Value>(operand); }
+    DataReference& operator^=(Value&& value) {
+        get() ^= std::forward<Value>(value);
+        return *this;
+    }
+
+    /// Applies generated compound left shift directly to target storage.
+    /// @param value Shift count accepted by DataType's `<<=` operator.
+    /// @return This proxy for chained compound assignments.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    template <class Value>
+        requires requires(DataType& target, Value&& operand) { target <<= std::forward<Value>(operand); }
+    DataReference& operator<<=(Value&& value) {
+        get() <<= std::forward<Value>(value);
+        return *this;
+    }
+
+    /// Applies generated compound right shift directly to target storage.
+    /// @param value Shift count accepted by DataType's `>>=` operator.
+    /// @return This proxy for chained compound assignments.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    template <class Value>
+        requires requires(DataType& target, Value&& operand) { target >>= std::forward<Value>(operand); }
+    DataReference& operator>>=(Value&& value) {
+        get() >>= std::forward<Value>(value);
+        return *this;
+    }
+
+    /// Increments writable arithmetic or iterator-like target storage in place.
+    /// @return This proxy after prefix increment.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    DataReference& operator++() {
+        ++get();
+        return *this;
+    }
+
+    /// Increments writable target storage and returns its prior value.
+    /// @return A copy of the target value before increment.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    /// @param unused Required postfix-operator discriminator with no runtime meaning.
+    DataType operator++(int unused)
+        requires std::is_copy_constructible_v<DataType>
+    {
+        static_cast<void>(unused);
+        DataType previous = get();
+        ++get();
+        return previous;
+    }
+
+    /// Decrements writable arithmetic or iterator-like target storage in place.
+    /// @return This proxy after prefix decrement.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    DataReference& operator--() {
+        --get();
+        return *this;
+    }
+
+    /// Decrements writable target storage and returns its prior value.
+    /// @return A copy of the target value before decrement.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    /// @param unused Required postfix-operator discriminator with no runtime meaning.
+    DataType operator--(int unused)
+        requires std::is_copy_constructible_v<DataType>
+    {
+        static_cast<void>(unused);
+        DataType previous = get();
+        --get();
+        return previous;
+    }
+
+    /// Indexes an array, pointer, or indexable object stored at the target RVA.
+    /// @param index Index forwarded to the underlying subscript operation.
+    /// @return The underlying indexed element with its original value category.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    template <class Index>
+        requires requires(DataType& target, Index&& offset) { target[std::forward<Index>(offset)]; }
+    decltype(auto) operator[](Index&& index) const {
+        return get()[std::forward<Index>(index)];
+    }
+
+    /// Dereferences a pointer-valued generated global without copying its pointer value.
+    /// @return The pointed-to object with its original value category.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    decltype(auto) operator*() const
+        requires requires(DataType& target) { *target; }
+    {
+        return *get();
+    }
+
+    /// Provides member access for pointer-valued generated globals.
+    /// @return The target pointer value used by the compiler for member access.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    [[nodiscard]] auto operator->() const
+        requires std::is_pointer_v<DataType>
+    {
+        return get();
+    }
+
+private:
+    /// Stores the target RVA until a read or write resolves it against the live image base.
+    std::uint64_t rva_;
+};
+
+/// Creates a lazy typed proxy for a main-executable global without resolving it during DLL load.
+/// @tparam DataType Object type declared for the generated global.
+/// @param main_executable_rva RVA from the mapped main-image base.
+/// @return A DataReference whose operators access the target global on demand.
+template <class DataType>
+[[nodiscard]] constexpr DataReference<DataType> data_reference(std::uint64_t main_executable_rva) {
+    static_assert(!std::is_function_v<DataType>, "data_reference requires an object type");
+    return DataReference<DataType>{main_executable_rva};
+}
+
+/// Stores a main-image function RVA and adapts each call to the argument list present in edited code.
+/// @tparam FunctionPointer Canonical generated function-pointer type used to retain the return type.
+/// The call operator deliberately does not enforce the stale declaration's parameter count: native x64
+/// code and lifted expressions can expose different prototypes, but each edited expression controls the
+/// ABI argument registers actually supplied at that call site.
+template <class FunctionPointer> class FunctionReference;
+
+/// Implements lazy call-site dispatch for an ordinary generated function-pointer declaration.
+/// @tparam ReturnType Return type recovered for the canonical target declaration.
+/// @tparam DeclaredArguments Canonical parameter types, retained only as type identity for the factory.
+template <class ReturnType, class... DeclaredArguments> class FunctionReference<ReturnType (*)(DeclaredArguments...)> {
+public:
+    /// Names the canonical pointer type accepted by legacy function-pointer expressions.
+    using FunctionPointerType = ReturnType (*)(DeclaredArguments...);
+
+    /// Creates a lazy callable for a function in the current main executable.
+    /// @param main_executable_rva RVA from the mapped main-image base.
+    explicit constexpr FunctionReference(std::uint64_t main_executable_rva) noexcept : rva_(main_executable_rva) {}
+
+    /// Converts to the canonical pointer type for address-taking and explicit callback casts.
+    /// @return A typed pointer to the target function.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    operator FunctionPointerType() const {
+        return reinterpret_cast<FunctionPointerType>(require_target_address(TargetAddress::main_executable(rva_)));
+    }
+
+    /// Invokes the target using the arguments actually present in the edited source expression.
+    /// @tparam Arguments Call-site argument types after normal function-argument decay.
+    /// @param arguments Values forwarded to the target under the x64 platform ABI.
+    /// @return The canonical function return value, or no value for void-returning targets.
+    /// @throws std::runtime_error When the main executable or RVA cannot be resolved.
+    template <class... Arguments> ReturnType operator()(Arguments&&... arguments) const {
+        using CallPointer = ReturnType (*)(std::decay_t<Arguments>...);
+        auto target = reinterpret_cast<CallPointer>(require_target_address(TargetAddress::main_executable(rva_)));
+        // Preserve void calls without forming an invalid return expression.
+        if constexpr (std::is_void_v<ReturnType>) {
+            target(std::forward<Arguments>(arguments)...);
+        } else {
+            return target(std::forward<Arguments>(arguments)...);
+        }
+    }
+
+private:
+    /// Stores the target RVA until a call resolves it against the live image base.
+    std::uint64_t rva_;
+};
+
+/// Creates a lazy callable reference that accepts the argument list used by each generated call site.
+/// @tparam FunctionPointer Canonical generated pointer type whose return type is preserved.
+/// @param main_executable_rva RVA from the mapped main-image base.
+/// @return A FunctionReference that resolves the target when called.
+template <class FunctionPointer>
+[[nodiscard]] constexpr FunctionReference<FunctionPointer> function_reference(std::uint64_t main_executable_rva) {
+    static_assert(std::is_pointer_v<FunctionPointer> && std::is_function_v<std::remove_pointer_t<FunctionPointer>>,
+                  "function_reference requires a pointer-to-function type");
+    return FunctionReference<FunctionPointer>{main_executable_rva};
+}
+
 /// Returns the typed trampoline installed for an explicit hook target.
 /// @tparam FunctionPointer Pointer-to-function type that matches the original generated declaration.
 /// @param target Executable or named-module RVA whose installed trampoline is requested.

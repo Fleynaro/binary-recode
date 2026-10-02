@@ -292,7 +292,7 @@ TEST(DecompilerExamples, X64FastcallUsesR8ForThirdParameter) {
     EXPECT_EQ(result.c_source.find("in_register_00000080"), std::string::npos);
 }
 
-/// Verifies every Windows x64 convention exposed by the editor resolves to a known native model.
+/// Verifies every Windows x64 convention resolves, while an unspecified convention stays out of C++ text.
 TEST(DecompilerExamples, X64WindowsCallingConventionsAreKnown) {
     constexpr std::array<std::string_view, 5> conventions{"default", "__cdecl", "__fastcall", "__stdcall",
                                                           "__thiscall"};
@@ -320,6 +320,9 @@ TEST(DecompilerExamples, X64WindowsCallingConventionsAreKnown) {
 
         ASSERT_FALSE(result.c_source.empty()) << conventions[index];
         EXPECT_EQ(result.c_source.find("WARNING: Unknown calling convention"), std::string::npos) << conventions[index];
+        if (conventions[index] == "default")
+            EXPECT_EQ(result.c_source.find("default convention_target"), std::string::npos)
+                << "the platform's implicit ABI must not be emitted as an invalid C++ token";
     }
 }
 

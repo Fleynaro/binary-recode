@@ -1665,7 +1665,11 @@ private:
         apply_provider_analysis_options();
         apply_provider_volatile_ranges();
         if (defaultfp != nullptr) {
-            defaultfp->setPrintInDecl(true);
+            // The architecture's implicit convention is ABI metadata, not a valid C++ identifier.
+            // Preserve explicitly named models while allowing an empty/default choice to use the host ABI.
+            const bool has_explicit_convention =
+                !description_.calling_convention.empty() && description_.calling_convention != "default";
+            defaultfp->setPrintInDecl(has_explicit_convention);
         }
         const_cast<ghidra::Translate*>(translate)->setDefaultFloatFormats();
         ghidra::DocumentStorage empty;

@@ -1592,6 +1592,52 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
     EXPECT_EQ(mapped_source.find("#include"), std::string::npos) << mapped_source;
 }
 
+/// Verifies the real 1B00 integration function and its generated header omit the unknown ABI marker.
+TEST_F(BackendServiceIntegrationTest, GeneratedRuntimePatchFunctionHasNoDefaultConventionToken) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140001B00");
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto& files = source_tree.at("files").array();
+    const auto source_file = std::ranges::find_if(files, [&](const auto& file) {
+        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+    });
+    const auto header_file = std::ranges::find_if(files, [&](const auto& file) {
+        return file.at("kind").string() == "function-header" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, files.end());
+    ASSERT_NE(header_file, files.end());
+
+    /// Reads one generated artifact so the assertion covers the persisted source consumed by Edit Function.
+    const auto read_artifact = [](const std::string& path) {
+        std::ifstream generated_file(path, std::ios::binary);
+        if (!generated_file)
+            throw std::runtime_error("Unable to read generated runtime-patch artifact: " + path);
+        return std::string{std::istreambuf_iterator<char>(generated_file), std::istreambuf_iterator<char>()};
+    };
+    const auto source = read_artifact(source_file->at("absolutePath").string());
+    const auto header = read_artifact(header_file->at("absolutePath").string());
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    const auto function_name = function.at("name").string();
+    const auto source_signature_position = source.find(function_name + "(");
+    const auto header_signature_position = header.find(function_name + "(");
+    ASSERT_NE(source_signature_position, std::string::npos) << source;
+    ASSERT_NE(header_signature_position, std::string::npos) << header;
+    const auto source_signature_start = source.rfind('\n', source_signature_position);
+    const auto source_signature_end = source.find('\n', source_signature_position);
+    const auto header_signature_start = header.rfind('\n', header_signature_position);
+    const auto header_signature_end = header.find('\n', header_signature_position);
+    const auto source_signature = source.substr(
+        source_signature_start == std::string::npos ? 0U : source_signature_start + 1U,
+        source_signature_end == std::string::npos ? std::string::npos : source_signature_end - source_signature_start);
+    const auto header_signature = header.substr(
+        header_signature_start == std::string::npos ? 0U : header_signature_start + 1U,
+        header_signature_end == std::string::npos ? std::string::npos : header_signature_end - header_signature_start);
+
+    EXPECT_EQ(source_signature.find("default"), std::string::npos) << source_signature;
+    EXPECT_EQ(header_signature.find("default"), std::string::npos) << header_signature;
+    EXPECT_NE(source.find("FUN_140001AF0("), std::string::npos) << source;
+}
+
 /// Verifies global declarations, per-function imports, and rename propagation across every use.
 TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunctions) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

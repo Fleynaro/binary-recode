@@ -24,6 +24,11 @@ std::int32_t registration_probe(std::int32_t value) {
     return value + 1;
 }
 
+/// Returns a stable result from a zero-argument target used to exercise stale declared prototypes.
+std::int32_t zero_argument_probe() {
+    return 73;
+}
+
 /// Supplies an initialized object whose address is resolved through the public typed data helper.
 std::int32_t data_probe = 17;
 
@@ -86,6 +91,13 @@ TEST(PatchSdkTargetAddressTests, FunctionHelperResolvesMainExecutableRvaDirectly
     EXPECT_EQ(resolved(41), 42);
 }
 
+/// Verifies a call-site alias can invoke a target with fewer arguments than its recovered declaration.
+TEST(PatchSdkTargetAddressTests, FunctionReferenceAdaptsToTheArgumentsPresentAtTheCallSite) {
+    const auto resolved = function_reference<decltype(&registration_probe)>(executable_rva(&zero_argument_probe));
+
+    EXPECT_EQ(resolved(), 73);
+}
+
 /// Verifies typed data references preserve lvalue identity for writable generated globals.
 TEST(PatchSdkTargetAddressTests, DataHelperReturnsTheTargetGlobalLvalue) {
     const auto target = TargetAddress::main_executable(executable_rva(&data_probe));
@@ -101,6 +113,29 @@ TEST(PatchSdkTargetAddressTests, DataHelperResolvesMainExecutableRvaDirectly) {
 
     EXPECT_EQ(&resolved, &data_probe);
     EXPECT_EQ(resolved, 17);
+}
+
+/// Verifies lazy global aliases preserve reads, writes, compound operators, and address-taking.
+TEST(PatchSdkTargetAddressTests, DataReferenceForwardsOrdinaryLvalueOperations) {
+    auto resolved = data_reference<std::int32_t>(executable_rva(&data_probe));
+
+    EXPECT_EQ(resolved++, 17);
+    resolved += 3;
+    resolved &= 0x1f;
+    resolved <<= 1;
+    resolved -= 2;
+    resolved /= 2;
+    resolved %= 7;
+    resolved |= 8;
+    resolved ^= 2;
+    resolved *= 2;
+    resolved >>= 1;
+    --resolved;
+
+    EXPECT_EQ(static_cast<std::int32_t&>(resolved), 11);
+    EXPECT_EQ(&resolved, &data_probe);
+    resolved = 17;
+    EXPECT_EQ(data_probe, 17);
 }
 
 /// Verifies named-module resolution uses the loaded module base rather than a preferred image address.
