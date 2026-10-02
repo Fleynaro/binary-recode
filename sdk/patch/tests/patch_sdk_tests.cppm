@@ -167,9 +167,11 @@ TEST(PatchSdkRegistrationTests, DuplicateTargetsAreDetectedBeforeMinHookInstalla
 /// Verifies an original trampoline cannot be requested before a hook target has been installed.
 TEST(PatchSdkRegistrationTests, OriginalHelperReportsAnUnavailableTrampoline) {
     const auto target = TargetAddress::main_executable(0x123U);
+    const auto original_function = original_reference<decltype(&registration_probe)>(target.rva());
 
     EXPECT_EQ(original_trampoline(target), nullptr);
     EXPECT_THROW((static_cast<void>(original<decltype(&registration_probe)>(target))), std::runtime_error);
+    EXPECT_THROW((static_cast<void>(original_function(2))), std::runtime_error);
 }
 
 } // namespace

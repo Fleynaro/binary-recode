@@ -372,6 +372,60 @@ template <class FunctionPointer>
     return FunctionReference<FunctionPointer>{main_executable_rva};
 }
 
+/// Stores a hook RVA and calls its MinHook trampoline only after initialization has installed it.
+/// @tparam FunctionPointer Canonical generated function-pointer type used to retain the return type.
+/// Like FunctionReference, the call operator accepts the argument list present in the edited expression.
+template <class FunctionPointer> class OriginalFunctionReference;
+
+/// Implements lazy, call-site-adapted access to a hook's original implementation.
+/// @tparam ReturnType Return type recovered for the hooked function.
+/// @tparam DeclaredArguments Canonical parameter types retained as type identity for the factory.
+template <class ReturnType, class... DeclaredArguments>
+class OriginalFunctionReference<ReturnType (*)(DeclaredArguments...)> {
+public:
+    /// Creates a reference that stores only the hook's main-executable RVA.
+    /// @param main_executable_rva RVA registered for the replacement hook.
+    explicit constexpr OriginalFunctionReference(std::uint64_t main_executable_rva) noexcept
+        : rva_(main_executable_rva) {}
+
+    /// Invokes the installed trampoline using the arguments present at this call site.
+    /// @tparam Arguments Call-site argument types after normal function-argument decay.
+    /// @param arguments Values forwarded to the original function under the x64 platform ABI.
+    /// @return The original function's recovered return value, or no value for void functions.
+    /// @throws std::runtime_error When the hook has not installed an original trampoline.
+    template <class... Arguments> ReturnType operator()(Arguments&&... arguments) const {
+        const auto target_address = TargetAddress::main_executable(rva_);
+        auto* trampoline = original_trampoline(target_address);
+        // A missing trampoline means initialization has not completed; never fall back to the hooked entry.
+        if (trampoline == nullptr)
+            throw std::runtime_error{"ReCode Patch has no installed original trampoline for the requested target"};
+        using CallPointer = ReturnType (*)(std::decay_t<Arguments>...);
+        auto target = reinterpret_cast<CallPointer>(trampoline);
+        // Preserve void calls without forming an invalid return expression.
+        if constexpr (std::is_void_v<ReturnType>) {
+            target(std::forward<Arguments>(arguments)...);
+        } else {
+            return target(std::forward<Arguments>(arguments)...);
+        }
+    }
+
+private:
+    /// Stores the RVA until a call resolves the installed trampoline.
+    std::uint64_t rva_;
+};
+
+/// Creates a lazy callable reference to the original implementation of a registered main-image hook.
+/// @tparam FunctionPointer Canonical generated pointer type whose return type is preserved.
+/// @param main_executable_rva RVA registered for the replacement hook.
+/// @return An OriginalFunctionReference that resolves the trampoline only when invoked.
+template <class FunctionPointer>
+[[nodiscard]] constexpr OriginalFunctionReference<FunctionPointer>
+original_reference(std::uint64_t main_executable_rva) {
+    static_assert(std::is_pointer_v<FunctionPointer> && std::is_function_v<std::remove_pointer_t<FunctionPointer>>,
+                  "original_reference requires a pointer-to-function type");
+    return OriginalFunctionReference<FunctionPointer>{main_executable_rva};
+}
+
 /// Returns the typed trampoline installed for an explicit hook target.
 /// @tparam FunctionPointer Pointer-to-function type that matches the original generated declaration.
 /// @param target Executable or named-module RVA whose installed trampoline is requested.

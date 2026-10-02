@@ -32,7 +32,7 @@ std::int32_t runtime_hook_target(std::int32_t value) {
 /// Calls the MinHook trampoline and adds a visible patch result to the target's original value.
 std::int32_t runtime_hook_replacement(std::int32_t value) noexcept {
     try {
-        return original<decltype(&runtime_hook_target)>(runtime_hook_target_address())(value) + 32;
+        return original_reference<decltype(&runtime_hook_target)>(runtime_hook_target_address().rva())(value) + 32;
     } catch (...) {
         return -1;
     }
