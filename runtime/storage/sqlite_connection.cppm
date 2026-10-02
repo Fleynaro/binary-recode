@@ -16,6 +16,7 @@ namespace core = recode::core;
 class SqliteConnection final {
 public:
     /// Opens a SQLite database in read/write/create mode.
+    /// @param path Filesystem path of the selected artifact or resource.
     static core::Result<std::shared_ptr<SqliteConnection>> open(const std::filesystem::path& path) {
         sqlite3* handle{};
         const auto result =
@@ -43,12 +44,15 @@ public:
     }
 
     /// Prevents copying a native database handle.
-    SqliteConnection(const SqliteConnection&) = delete;
+    SqliteConnection(const SqliteConnection& /* Source connection whose native handle ownership cannot be copied. */) =
+        delete;
 
     /// Prevents copying a native database handle.
-    SqliteConnection& operator=(const SqliteConnection&) = delete;
+    SqliteConnection& operator=(
+        const SqliteConnection& /* Source connection whose native handle ownership cannot be reassigned. */) = delete;
 
     /// Executes one SQL statement without returning rows.
+    /// @param sql SQL statement to prepare or execute.
     [[nodiscard]] core::Result<void> execute(std::string_view sql) const {
         char* message{};
         const auto result = sqlite3_exec(handle_, std::string(sql).c_str(), nullptr, nullptr, &message);
@@ -61,6 +65,8 @@ public:
     }
 
     /// Executes a parameterized SQL statement with text values.
+    /// @param sql SQL statement to prepare or execute.
+    /// @param values Ordered values supplied to the encoder or query.
     [[nodiscard]] core::Result<void> execute(std::string_view sql, std::span<const std::string> values) const {
         auto prepared = sqlite::SqliteStatement::prepare(handle_, sql);
         if (!prepared)
@@ -94,6 +100,8 @@ public:
     }
 
     /// Returns one unsigned integer column from a parameterized query.
+    /// @param sql SQL statement to prepare or execute.
+    /// @param values Ordered values supplied to the encoder or query.
     [[nodiscard]] core::Result<std::uint64_t> scalar_u64(std::string_view sql,
                                                          std::span<const std::string> values = {}) const {
         auto prepared = sqlite::SqliteStatement::prepare(handle_, sql);
@@ -134,14 +142,17 @@ public:
 
 private:
     /// Stores an already-open native SQLite connection.
+    /// @param handle Native database, process, or socket handle owned by the wrapper.
     explicit SqliteConnection(sqlite3* handle) : handle_(handle) {}
 
     /// Converts the native last-error text into a core error value.
+    /// @param fallback Fallback value used when the preferred value is unavailable.
     [[nodiscard]] core::Result<void> sqlite_error(std::string fallback) const {
         return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                  handle_ ? std::string(sqlite3_errmsg(handle_)) : std::move(fallback)));
     }
 
+    /// SQLite database handle owned by this connection.
     sqlite3* handle_{};
 };
 

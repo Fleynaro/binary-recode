@@ -9,6 +9,7 @@ import recode.core.operand;
 export namespace recode::core::events {
 
 /// Encodes binary instruction data into the delimiter-safe hexadecimal event representation.
+/// @param bytes Bytes to render as hexadecimal text.
 [[nodiscard]] inline std::string encode_hex(const std::vector<std::uint8_t>& bytes) {
     std::string result;
     result.reserve(bytes.size() * 2U);
@@ -22,6 +23,7 @@ export namespace recode::core::events {
 }
 
 /// Encodes operand object facts required for deterministic Function ID hashing.
+/// @param operands Decoded operands to encode with the instruction event.
 [[nodiscard]] inline std::string encode_operands(const std::vector<InstructionOperand>& operands) {
     std::string result;
     for (std::size_t operand_index = 0; operand_index < operands.size(); ++operand_index) {
@@ -48,6 +50,9 @@ export namespace recode::core::events {
 }
 
 /// Creates a compact instruction state event suitable for replay.
+/// @param project Project identity that scopes this operation.
+/// @param instruction Decoded instruction to encode, inspect, or add to the function snapshot.
+/// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft listing_state_changed(const ProjectId& project, const Instruction& instruction,
                                                       const CorrelationId& correlation) {
     return EventDraft{

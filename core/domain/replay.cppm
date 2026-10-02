@@ -10,7 +10,9 @@ export namespace recode::core::replay {
 
 /// Identifies one immutable point in a recorded execution timeline.
 struct Position {
+    /// Monotonic sequence number in the event or replay stream.
     std::uint64_t sequence{};
+    /// Number of replay steps from the beginning of the trace.
     std::uint64_t steps{};
 
     /// Compares positions lexicographically for display and deterministic tests.
@@ -19,7 +21,9 @@ struct Position {
 
 /// Describes the first and last valid points available in a trace.
 struct PositionRange {
+    /// First inclusive replay position in this range.
     Position first;
+    /// Last inclusive replay position in this range.
     Position last;
 
     /// Compares trace lifetimes by their boundary positions.
@@ -31,21 +35,33 @@ enum class StopReason : std::uint8_t { completed, boundary, watchpoint, exceptio
 
 /// Carries replay progress and the resulting cursor position.
 struct StepResult {
+    /// Position in the replay timeline or source document.
     Position position;
+    /// Replay position immediately before this state.
     Position previous_position;
+    /// Reason the operation or state transition occurred.
     StopReason reason{StopReason::unknown};
+    /// Steps executed recorded for this step result.
     std::uint64_t steps_executed{};
+    /// Instructions executed recorded for this step result.
     std::uint64_t instructions_executed{};
 };
 
 /// Summarizes trace-wide metadata without exposing the recorder or replay engine.
 struct TraceInfo {
+    /// Lifetime or scope over which the value remains valid.
     PositionRange lifetime;
+    /// Operating-system process identifier recorded in the trace.
     std::uint32_t process_id{};
+    /// Process environment block address recorded in the trace.
     std::uint64_t peb_address{};
+    /// Number of threads recorded in the trace.
     std::size_t thread_count{};
+    /// Number of modules recorded in the trace.
     std::size_t module_count{};
+    /// Number of exceptions recorded in the trace.
     std::size_t exception_count{};
+    /// Number of keyframes recorded in the trace.
     std::size_t keyframe_count{};
 };
 

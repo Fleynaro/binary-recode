@@ -9,13 +9,17 @@ export namespace recode::core::contracts {
 
 /// Reports identities and committed envelopes from one append operation.
 struct AppendResult {
+    /// Project revision immediately before the append.
     Revision previous_revision;
+    /// Project revision produced by the successful commit.
     Revision committed_revision;
+    /// Committed event batch returned by the append operation.
     events::EventBatch batch;
 };
 
 /// Owns an ordered read stream of committed project events.
 struct EventStream {
+    /// Committed event envelopes carried by this batch.
     std::vector<events::EventEnvelope> events;
 };
 
@@ -26,13 +30,18 @@ public:
     virtual ~IEventStore() = default;
 
     /// Appends uncommitted drafts and assigns event identities/sequences.
+    /// @param project Project identity that scopes this operation.
+    /// @param drafts Event drafts to append and apply in one commit.
     [[nodiscard]] virtual Result<AppendResult> append(const ProjectId& project,
                                                       std::span<const events::EventDraft> drafts) = 0;
 
     /// Reads events from a revision, inclusive.
+    /// @param project Project identity that scopes this operation.
+    /// @param from Address or replay position from which to begin the operation.
     [[nodiscard]] virtual Result<EventStream> read(const ProjectId& project, Revision from) const = 0;
 
     /// Returns the last committed project revision.
+    /// @param project Project identity that scopes this operation.
     [[nodiscard]] virtual Result<Revision> last_revision(const ProjectId& project) const = 0;
 
     /// Flushes durable bytes according to the store policy.

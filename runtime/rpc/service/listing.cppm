@@ -16,26 +16,62 @@ using recode::runtime::rpc::service::ListingRow;
 
 /// Supplies immutable listing snapshots, process-local marker state, and narrow presentation callbacks.
 struct ListingRpcContext final {
+    /// Projected function records owned or indexed by this value.
     const std::vector<core::FunctionSnapshot>& functions;
+    /// Decoded instructions that make up the represented function or range.
     const std::vector<core::Instruction>& instructions;
+    /// Callback that returns symbol snapshots for the active project.
     const std::vector<core::Symbol>& symbols;
+    /// Projected listing rows returned for the requested range.
     const std::vector<ListingRow>& listing_rows;
+    /// Instruction locations indexed for listing lookup.
     const std::vector<std::size_t>& instruction_positions;
+    /// Identity of the binary image loaded into the project.
     const std::string& image_id;
+    /// Version of listing state associated with this snapshot.
     const std::uint64_t& listing_version;
+    /// Callback that returns bookmark markers for the selected address range.
     JsonValue::Array& bookmarks;
+    /// Breakpoint definitions owned by the session.
     JsonValue::Array& breakpoints;
+    /// Callback that returns the frontend listing display settings.
     JsonValue& settings;
+    /// Sequence number used to identify the active marker update.
     std::uint64_t& marker_sequence;
+    /// Timestamp captured when this listing context was created.
     std::uint64_t& service_timestamp;
+    /// Callback that validates an image identity supplied by the client.
     std::function<void(const JsonValue&)> validate_image;
+    /// Callback that parses a client address spelling into the core address type.
     std::function<core::Address(std::string_view)> parse_address;
+    /// Callback that formats a core address for RPC output.
     std::function<std::string(const core::Address&)> address_string;
+    /// Callback that formats a function snapshot as a listing entry.
     std::function<JsonValue(const core::FunctionSnapshot&)> listing_function;
+    /// Callback that builds the listing JSON value for an instruction.
     std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*)> instruction_value;
+    /// Callback that synchronizes a static address with the debugger listing.
     std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> synchronize_listing_address;
 
     /// Binds query/state references and callbacks for one request protected by the backend request lock.
+    /// @param active_functions Projected functions used to build the listing response.
+    /// @param active_instructions Decoded instructions used to build the listing response.
+    /// @param active_symbols Projected symbols used to build the listing response.
+    /// @param active_rows Listing rows captured for the active project revision.
+    /// @param active_instruction_positions Index from instruction addresses to listing positions.
+    /// @param active_image_id Identity of the binary image currently loaded in the project.
+    /// @param active_listing_version Listing version captured for this request.
+    /// @param active_bookmarks Bookmark values captured from the project projection.
+    /// @param active_breakpoints Breakpoint values captured from the debugger session.
+    /// @param active_settings Analyzer settings captured for the active project.
+    /// @param active_marker_sequence Marker sequence that is currently active for the project.
+    /// @param active_service_timestamp Timestamp of the current service snapshot.
+    /// @param image_validator Callback that validates a binary image identity.
+    /// @param address_parser Callback that parses an external program address.
+    /// @param address_formatter Callback that formats an address for the RPC response.
+    /// @param function_formatter Callback that converts a function snapshot to its RPC DTO.
+    /// @param instruction_formatter Callback that converts an instruction to its RPC DTO.
+    /// @param breakpoint_synchronizer Callback that keeps backend breakpoints synchronized with the listing.
     ListingRpcContext(
         const std::vector<core::FunctionSnapshot>& active_functions,
         const std::vector<core::Instruction>& active_instructions, const std::vector<core::Symbol>& active_symbols,
@@ -63,6 +99,7 @@ struct ListingRpcContext final {
 class ListingRpcService final {
 public:
     /// Creates an endpoint service over the active listing snapshot and presentation state.
+    /// @param context RPC context containing the project services needed by this endpoint.
     explicit ListingRpcService(ListingRpcContext context) : context_(std::move(context)) {}
 
     /// Creates normalized settings defaults shared by new projects and the listing settings endpoint.
@@ -85,6 +122,7 @@ public:
     }
 
     /// Returns the address used to order one canonical listing row.
+    /// @param row Database row or projected listing row to decode.
     [[nodiscard]] core::Address listing_row_address(const ListingRow& row) const {
         return recode::runtime::rpc::service::listing_row_address(row, context_.functions, context_.instructions,
                                                                   context_.symbols);
@@ -92,6 +130,7 @@ public:
 
     /// Returns the listing position containing an address, preferring a
     /// selectable instruction when the address is an exact function entry.
+    /// @param address Address whose listing position is requested.
     [[nodiscard]] std::optional<std::size_t> listing_position(const core::Address& address) const {
         for (std::size_t position = 0; position < context_.listing_rows.size(); ++position) {
             const auto& row = context_.listing_rows[position];
@@ -120,6 +159,8 @@ public:
     }
 
     /// Converts one indexed listing row into the complete frontend entry DTO.
+    /// @param row Database row or projected listing row to decode.
+    /// @param position Replay or source position at which the operation begins.
     [[nodiscard]] JsonValue listing_row_value(const ListingRow& row, std::size_t position) const {
         if (row.function_header) {
             if (row.function_index >= context_.functions.size())
@@ -193,6 +234,7 @@ public:
     }
 
     /// Returns the logical listing document backed by real instruction rows.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue listing_info(const JsonValue& params) const {
         context_.validate_image(params);
         return object({{"imageId", context_.image_id},
@@ -204,6 +246,7 @@ public:
     }
 
     /// Returns a bounded logical listing range over canonical instructions.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue listing_range(const JsonValue& params) const {
         context_.validate_image(params);
         const auto* start = params.find("startPosition");
@@ -228,6 +271,7 @@ public:
     }
 
     /// Resolves a real instruction address through the sorted listing index.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue listing_resolve_position(const JsonValue& params) const {
         context_.validate_image(params);
         const auto address = context_.parse_address(required_string(params, "address"));
@@ -249,6 +293,7 @@ public:
 
     /// Returns bounded real control-flow edges derived from decoded instruction
     /// targets and fallthrough metadata.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue listing_edges(const JsonValue& params) const {
         context_.validate_image(params);
         const auto* start = params.find("startPosition");
@@ -329,6 +374,7 @@ public:
     }
 
     /// Creates a validated process-local bookmark for a real listing row.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue bookmark_create(const JsonValue& params) {
         const auto entry = required_string(params, "entryId");
         const auto address = required_string(params, "address");
@@ -350,6 +396,7 @@ public:
     }
 
     /// Updates one bookmark by stable ID.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue bookmark_update(const JsonValue& params) {
         const auto id = required_string(params, "bookmarkId");
         for (auto& bookmark : context_.bookmarks) {
@@ -367,6 +414,7 @@ public:
     }
 
     /// Deletes one bookmark by stable ID.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue bookmark_delete(const JsonValue& params) {
         const auto id = required_string(params, "bookmarkId");
         const auto iterator =
@@ -383,6 +431,7 @@ public:
     }
 
     /// Creates, updates, or removes one validated breakpoint.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue breakpoint_set(const JsonValue& params) {
         const auto entry = required_string(params, "entryId");
         const auto address = required_string(params, "address");
@@ -444,6 +493,7 @@ public:
     }
 
     /// Validates and stores normalized listing settings.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue settings_set(const JsonValue& params) {
         if (!params.is_object())
             throw RpcError{-32602, "Listing settings must be an object"};
@@ -480,9 +530,12 @@ public:
     }
 
 private:
+    /// Project callbacks and listing version used by listing RPC methods.
     ListingRpcContext context_;
 
     /// Validates that the entry ID and address identify the same real instruction row.
+    /// @param entry Function entry address to decode.
+    /// @param address Canonical address text to validate against the entry ID.
     void validate_entry(std::string_view entry, std::string_view address) const {
         const auto parsed = context_.parse_address(address);
         const auto iterator = std::ranges::find_if(context_.instructions, [&](const auto& instruction) {
@@ -494,6 +547,7 @@ private:
     }
 
     /// Returns whether a marker color is part of the frontend contract.
+    /// @param color Color text to validate and normalize.
     [[nodiscard]] static bool valid_color(std::string_view color) {
         return color == "blue" || color == "green" || color == "yellow" || color == "red" || color == "purple";
     }
@@ -522,6 +576,8 @@ private:
     }
 
     /// Reads a required non-empty string from listing parameters.
+    /// @param value JSON value to encode, validate, or store.
+    /// @param key Key identifying the attribute, header, or map entry to access.
     [[nodiscard]] static std::string required_string(const JsonValue& value, std::string_view key) {
         const auto* member = value.find(key);
         if (member == nullptr || !member->is_string() || member->string().empty())

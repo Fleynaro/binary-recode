@@ -9,6 +9,7 @@ export namespace recode::runtime::resources {
 class ResourceLease final {
 public:
     /// Captures a resource identity value without opening mutable handles.
+    /// @param identity Resource identity used to select or validate the required resource.
     explicit ResourceLease(core::ResourceSetIdentity identity) : identity_(std::move(identity)) {}
 
     /// Returns the immutable identity used by the operation.
@@ -17,6 +18,7 @@ public:
     }
 
 private:
+    /// Resource-set identity whose resources remain leased for this value's lifetime.
     core::ResourceSetIdentity identity_;
 };
 

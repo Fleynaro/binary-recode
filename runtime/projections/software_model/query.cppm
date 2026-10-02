@@ -36,12 +36,15 @@ struct QueryContext final {
 class SoftwareModelQuery final {
 public:
     /// Returns the revision represented by the locked model state.
+    /// @param context Read-only project query context for the requested software-model lookup.
     [[nodiscard]] static core::Revision checkpoint(const QueryContext& context) {
         const std::shared_lock lock(context.mutex);
         return context.revision;
     }
 
     /// Returns the most recent event timestamp for one aggregate identity.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param entity_id Stable identity of the project entity to inspect or update.
     [[nodiscard]] static std::optional<std::uint64_t> last_modified_at(const QueryContext& context,
                                                                        std::string_view entity_id) {
         const std::shared_lock lock(context.mutex);
@@ -50,6 +53,8 @@ public:
     }
 
     /// Returns a copy of one instruction at its exact address.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param address Exact address of the instruction to retrieve.
     [[nodiscard]] static std::optional<core::Instruction> instruction_at(const QueryContext& context,
                                                                          core::Address address) {
         const std::shared_lock lock(context.mutex);
@@ -58,6 +63,8 @@ public:
     }
 
     /// Returns a copy of one function at its entry address.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param address Entry address of the function to retrieve.
     [[nodiscard]] static std::optional<core::FunctionSnapshot> function_at(const QueryContext& context,
                                                                            core::Address address) {
         const std::shared_lock lock(context.mutex);
@@ -66,6 +73,8 @@ public:
     }
 
     /// Returns a copy of the function whose body contains the requested address.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param address Address to locate inside a function body.
     [[nodiscard]] static std::optional<core::FunctionSnapshot> function_containing(const QueryContext& context,
                                                                                    core::Address address) {
         const std::shared_lock lock(context.mutex);
@@ -76,6 +85,7 @@ public:
     }
 
     /// Returns all functions in canonical entry-address order.
+    /// @param context Read-only project query context for the requested software-model lookup.
     [[nodiscard]] static std::vector<core::FunctionSnapshot> functions(const QueryContext& context) {
         const std::shared_lock lock(context.mutex);
         std::vector<core::FunctionSnapshot> result;
@@ -86,6 +96,7 @@ public:
     }
 
     /// Returns all instructions in canonical address order.
+    /// @param context Read-only project query context for the requested software-model lookup.
     [[nodiscard]] static std::vector<core::Instruction> instructions(const QueryContext& context) {
         const std::shared_lock lock(context.mutex);
         std::vector<core::Instruction> result;
@@ -96,6 +107,8 @@ public:
     }
 
     /// Copies instructions contained in normalized inclusive address ranges under one shared lock.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param ranges Address ranges that bound the operation.
     [[nodiscard]] static std::vector<core::Instruction> instructions_in(const QueryContext& context,
                                                                         const core::AddressRangeSet& ranges) {
         const std::shared_lock lock(context.mutex);
@@ -112,11 +125,14 @@ public:
     }
 
     /// Returns current data objects; this model has no persisted data-object event family yet.
-    [[nodiscard]] static std::vector<core::DataObject> data_objects(const QueryContext&) {
+    [[nodiscard]] static std::vector<core::DataObject> data_objects(
+        const QueryContext& /* Query context accepted for API consistency; no data-object projection exists yet. */) {
         return {};
     }
 
     /// Returns copies of references originating at one address in durable insertion order.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param address Source address whose outgoing references are requested.
     [[nodiscard]] static std::vector<core::Reference> references_from(const QueryContext& context,
                                                                       core::Address address) {
         const std::shared_lock lock(context.mutex);
@@ -128,6 +144,7 @@ public:
     }
 
     /// Returns symbols in stable entity identity order.
+    /// @param context Read-only project query context for the requested software-model lookup.
     [[nodiscard]] static std::vector<core::Symbol> symbols(const QueryContext& context) {
         const std::shared_lock lock(context.mutex);
         std::vector<core::Symbol> result;
@@ -138,6 +155,7 @@ public:
     }
 
     /// Returns mapped regions in stable entity identity order.
+    /// @param context Read-only project query context for the requested software-model lookup.
     [[nodiscard]] static std::vector<core::MemoryRegion> memory_regions(const QueryContext& context) {
         const std::shared_lock lock(context.mutex);
         std::vector<core::MemoryRegion> result;
@@ -148,6 +166,7 @@ public:
     }
 
     /// Returns data types in stable type identity order.
+    /// @param context Read-only project query context for the requested software-model lookup.
     [[nodiscard]] static std::vector<core::DataTypeDescriptor> data_types(const QueryContext& context) {
         const std::shared_lock lock(context.mutex);
         std::vector<core::DataTypeDescriptor> result;
@@ -158,6 +177,8 @@ public:
     }
 
     /// Returns one data type by stable identity.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] static std::optional<core::DataTypeDescriptor> data_type(const QueryContext& context,
                                                                            std::string_view id) {
         const std::shared_lock lock(context.mutex);
@@ -166,6 +187,7 @@ public:
     }
 
     /// Returns data-type bindings in deterministic path order rather than map identity order.
+    /// @param context Read-only project query context for the requested software-model lookup.
     [[nodiscard]] static std::vector<core::DataTypeFileBinding> data_type_files(const QueryContext& context) {
         const std::shared_lock lock(context.mutex);
         std::vector<core::DataTypeFileBinding> result;

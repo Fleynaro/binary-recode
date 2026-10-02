@@ -12,6 +12,7 @@ namespace core = recode::core;
 class TypeRendering final {
 public:
     /// Maps a canonical data type kind to the stable frontend wire category.
+    /// @param kind Data-type category represented by the wire spelling.
     [[nodiscard]] static std::string wire_kind(core::DataTypeKind kind) {
         switch (kind) {
             case core::DataTypeKind::void_type:
@@ -41,6 +42,7 @@ public:
     }
 
     /// Parses a frontend wire spelling and returns no value for unsupported categories.
+    /// @param value Frontend wire spelling of a data-type category.
     [[nodiscard]] static std::optional<core::DataTypeKind> parse_wire_kind(std::string_view value) {
         static const std::map<std::string_view, core::DataTypeKind> kinds{
             {"primitive", core::DataTypeKind::unsigned_integer},
@@ -66,6 +68,9 @@ public:
     }
 
     /// Finds a whole identifier token so generated-source maps never select a substring of a larger name.
+    /// @param line Source line or log line to process.
+    /// @param token Cancellation token or authentication token associated with the operation.
+    /// @param start The start input used to identify or retrieve the requested value.
     [[nodiscard]] static std::optional<std::size_t> find_identifier(std::string_view line, std::string_view token,
                                                                     std::size_t start = 0U) {
         if (token.empty())

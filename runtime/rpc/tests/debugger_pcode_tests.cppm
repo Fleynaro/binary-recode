@@ -17,6 +17,9 @@ namespace {
 namespace debugger_model = recode::core::debugger;
 
 /// Verifies that an RPC callback fails with the documented code and message fragment.
+/// @param callback Callback invoked when the matching event or result is available.
+/// @param code Error or diagnostic code to include in the response.
+/// @param message_fragment Expected message text used to verify the RPC error response.
 template <typename Callback>
 void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view message_fragment) {
     try {
@@ -63,6 +66,11 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
 
 /// Builds one operation DTO with the exact input/output shape consumed by the graph simplifier.
 /// @param address The operation address retained in bypassed-edge provenance.
+/// @param id Stable identity of the item to look up or change.
+/// @param opcode P-code opcode used to classify the operation.
+/// @param category P-code category assigned to the synthetic operation.
+/// @param inputs Input value identities consumed by the synthetic operation.
+/// @param output Optional source text produced by this operation.
 [[nodiscard]] JsonValue synthetic_high_pcode_operation(std::string id, std::string opcode, std::string category,
                                                        std::vector<std::string> inputs,
                                                        std::optional<std::string> output,
@@ -84,6 +92,8 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
 }
 
 /// Builds a backend-shaped graph from synthetic values and operations without requiring Ghidra analysis.
+/// @param values Ordered values supplied to the encoder or query.
+/// @param operations Ordered P-code operations attached to the decoded instruction.
 [[nodiscard]] JsonValue synthetic_high_pcode_graph(JsonValue::Array values, JsonValue::Array operations) {
     return object({{"functionId", "fn.synthetic"},
                    {"version", std::int64_t{1}},
@@ -95,6 +105,8 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
 }
 
 /// Finds an operation by stable identity in a graph result and fails clearly when it is absent.
+/// @param graph P-code graph whose values and operations are being queried.
+/// @param id Stable identity of the item to look up or change.
 [[nodiscard]] const JsonValue& synthetic_operation_by_id(const JsonValue& graph, std::string_view id) {
     for (const auto& operation : graph.at("operations").array())
         if (operation.at("id").string() == id)
@@ -103,6 +115,8 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
 }
 
 /// Finds an SSA value by stable identity in a graph result and fails clearly when it is absent.
+/// @param graph P-code graph whose values and operations are being queried.
+/// @param id Stable identity of the item to look up or change.
 [[nodiscard]] const JsonValue& synthetic_value_by_id(const JsonValue& graph, std::string_view id) {
     for (const auto& value : graph.at("values").array())
         if (value.at("id").string() == id)
@@ -111,12 +125,16 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
 }
 
 /// Reports whether the simplifier result retains one operation identity without throwing on expected absence.
+/// @param graph P-code graph whose values and operations are being queried.
+/// @param id Stable identity of the item to look up or change.
 [[nodiscard]] bool synthetic_has_operation(const JsonValue& graph, std::string_view id) {
     return std::ranges::any_of(graph.at("operations").array(),
                                [id](const auto& operation) { return operation.at("id").string() == id; });
 }
 
 /// Reports whether the simplifier result retains one SSA value identity without throwing on expected absence.
+/// @param graph P-code graph whose values and operations are being queried.
+/// @param id Stable identity of the item to look up or change.
 [[nodiscard]] bool synthetic_has_value(const JsonValue& graph, std::string_view id) {
     return std::ranges::any_of(graph.at("values").array(),
                                [id](const auto& value) { return value.at("id").string() == id; });

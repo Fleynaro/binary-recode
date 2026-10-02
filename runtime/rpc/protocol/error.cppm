@@ -9,6 +9,9 @@ export namespace recode::runtime::rpc {
 class RpcError final : public std::runtime_error {
 public:
     /// Creates a protocol or domain error while preserving its public wire diagnostics.
+    /// @param code Error or diagnostic code to include in the response.
+    /// @param message Message text to include in the diagnostic or log record.
+    /// @param data Optional JSON error data returned to the RPC caller.
     RpcError(std::int64_t code, std::string message, std::optional<JsonValue> data = std::nullopt)
         : std::runtime_error(message), code_(code), data_(std::move(data)) {}
 
@@ -23,7 +26,9 @@ public:
     }
 
 private:
+    /// JSON-RPC error code returned to the client.
     std::int64_t code_;
+    /// Data object or payload defined by the command.
     std::optional<JsonValue> data_;
 };
 

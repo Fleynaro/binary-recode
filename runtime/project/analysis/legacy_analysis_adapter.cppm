@@ -16,8 +16,11 @@ namespace telemetry = recode::runtime::telemetry;
 /// Carries the legacy analyzer outcomes and optional canonical event drafts back to the session commit lane.
 /// The vectors own their contents; event publication remains the caller's responsibility.
 struct LegacyAnalysisOutput final {
+    /// Analyzer identifiers that completed during this run.
     std::vector<std::string> executed_analyzers;
+    /// Legacy analysis mutations converted into durable events.
     std::vector<core::events::EventDraft> promoted_mutations;
+    /// Unique analyzer count recorded for this legacy analysis output.
     std::size_t unique_analyzer_count{};
 };
 
@@ -167,6 +170,7 @@ public:
 
 private:
     /// Enables the established 34-analyzer profile while disabling machine-specific PDB providers.
+    /// @param context Legacy analysis providers and state captured for this analyzer run.
     static void configure_complete_legacy_profile(legacy::AnalysisContext& context) {
         auto& options = context.options();
         options.aggressive_instruction_finder = true;

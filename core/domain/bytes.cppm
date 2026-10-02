@@ -14,9 +14,11 @@ public:
     Bytes() = default;
 
     /// Copies bytes from a caller-owned range.
+    /// @param bytes Borrowed byte sequence copied into the new immutable value.
     explicit Bytes(std::span<const Byte> bytes) : values_(bytes.begin(), bytes.end()) {}
 
     /// Takes ownership of an existing byte vector.
+    /// @param bytes Byte sequence transferred into the new immutable value.
     explicit Bytes(std::vector<Byte> bytes) : values_(std::move(bytes)) {}
 
     /// Returns the owned bytes.
@@ -43,6 +45,7 @@ public:
     friend bool operator==(const Bytes&, const Bytes&) = default;
 
 private:
+    /// Owned bytes stored in their original sequence order.
     std::vector<Byte> values_;
 };
 
@@ -53,6 +56,7 @@ public:
     BytesView() = default;
 
     /// Views a caller-owned byte range; the range must outlive this object.
+    /// @param bytes Borrowed byte sequence exposed through this read-only view.
     explicit BytesView(std::span<const Byte> bytes) : view_(bytes) {}
 
     /// Returns the underlying read-only span.
@@ -71,6 +75,7 @@ public:
     }
 
 private:
+    /// Non-owning view over byte storage owned by the caller.
     std::span<const Byte> view_;
 };
 

@@ -21,6 +21,7 @@ public:
     [[nodiscard]] virtual const AddressFactory& address_factory() const = 0;
 
     /// Resolves a register by its display/name identity.
+    /// @param name Name to resolve, look up, or assign.
     [[nodiscard]] virtual std::optional<RegisterDescriptor> register_named(std::string_view name) const = 0;
 };
 

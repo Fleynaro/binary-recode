@@ -12,6 +12,7 @@ namespace core = recode::core;
 class DiagnosticsProjection final {
 public:
     /// Appends one diagnostic and removes the oldest entry beyond the bound.
+    /// @param diagnostic Diagnostic value to serialize or return.
     void add(core::Diagnostic diagnostic) {
         diagnostics_.push_back(std::move(diagnostic));
         if (diagnostics_.size() > 1024)
@@ -24,6 +25,7 @@ public:
     }
 
 private:
+    /// Diagnostic values currently published for the project.
     std::vector<core::Diagnostic> diagnostics_;
 };
 

@@ -9,10 +9,15 @@ namespace core = recode::core;
 
 /// Identifies one presentation row by indexes into the current canonical snapshots.
 struct ListingRow final {
+    /// Whether this row is a function header.
     bool function_header{};
+    /// Instruction index recorded for this listing row.
     std::size_t instruction_index{};
+    /// Function index recorded for this listing row.
     std::size_t function_index{};
+    /// Whether this row represents projected data rather than an instruction.
     bool data_row{};
+    /// Symbol index recorded for this listing row.
     std::size_t symbol_index{};
 };
 

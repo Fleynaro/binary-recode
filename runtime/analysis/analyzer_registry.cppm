@@ -11,6 +11,7 @@ namespace core = recode::core;
 class AnalyzerRegistry final {
 public:
     /// Registers one analyzer by stable ID and rejects duplicates.
+    /// @param analyzer Analyzer implementation to register with the runtime.
     [[nodiscard]] core::Result<void> register_analyzer(std::shared_ptr<core::contracts::IAnalyzer> analyzer) {
         if (!analyzer)
             return std::unexpected(
@@ -63,6 +64,7 @@ public:
     }
 
     /// Returns descriptor metadata without transferring analyzer ownership.
+    /// @param stable_id Stable analyzer identifier used for registration and lookup.
     [[nodiscard]] std::optional<core::contracts::AnalyzerDescriptor> descriptor(std::string_view stable_id) const {
         const auto iterator = analyzers_.find(std::string(stable_id));
         return iterator == analyzers_.end() ? std::nullopt : std::optional{iterator->second.descriptor};
@@ -71,10 +73,13 @@ public:
 private:
     /// Stores one analyzer implementation and its immutable scheduler descriptor.
     struct Entry {
+        /// Analyzer implementation registered for scheduled work.
         std::shared_ptr<core::contracts::IAnalyzer> analyzer;
+        /// Analyzer metadata used to select and schedule the implementation.
         core::contracts::AnalyzerDescriptor descriptor;
     };
 
+    /// Registered analyzers indexed by their stable identifiers.
     std::map<std::string, Entry> analyzers_;
 };
 

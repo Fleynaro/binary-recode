@@ -20,14 +20,26 @@ using recode::runtime::rpc::service::source::TypeRendering;
 
 /// Supplies only the project and presentation values required by the type endpoints.
 struct TypeRpcContext final {
+    /// Public API facade through which project operations are invoked.
     std::shared_ptr<api::ProjectFacade> facade;
+    /// Root directory that contains the project files and generated sources.
     std::string project_root;
+    /// Sequence number used to identify the active marker update.
     std::uint64_t& marker_sequence;
+    /// Callback that resolves a data-type identity to its source-language name.
     std::function<std::string(std::string_view)> type_name;
+    /// Callback that returns the revision that last changed a data type.
     std::function<std::uint64_t(std::string_view)> last_modified;
+    /// Callback that returns the current generated-source tree.
     std::function<JsonValue()> source_tree;
 
     /// Captures borrowed presentation state and callbacks for one lock-protected RPC request.
+    /// @param active_facade Project facade that owns the current project operations.
+    /// @param active_project_root Root directory of the currently open project.
+    /// @param active_marker_sequence Marker sequence that is currently active for the project.
+    /// @param type_name_resolver Callback that resolves a data-type identity to its source name.
+    /// @param last_modified_resolver Callback that returns the revision that last changed a data type.
+    /// @param source_tree_provider Provider that returns generated source files for the requested project.
     TypeRpcContext(std::shared_ptr<api::ProjectFacade> active_facade, std::string active_project_root,
                    std::uint64_t& active_marker_sequence,
                    std::function<std::string(std::string_view)> type_name_resolver,
@@ -42,8 +54,11 @@ struct TypeRpcContext final {
 class TypeRpcService final {
 public:
     /// Creates an endpoint service over the project and narrow presentation callbacks for one request.
+    /// @param context RPC context containing the project services needed by this endpoint.
     explicit TypeRpcService(TypeRpcContext context) : context_(std::move(context)) {}
 
+    /// Builds the JSON value that represents a generated data-type file.
+    /// @param file Generated data-type file binding to create, update, or remove.
     [[nodiscard]] JsonValue type_file_value(const core::DataTypeFileBinding& file) const {
         JsonValue::Array ids;
         for (const auto& id : file.type_ids) {
@@ -63,6 +78,7 @@ public:
     }
 
     /// Converts one canonical descriptor into the complete type summary DTO.
+    /// @param type Data type descriptor to validate, persist, or render.
     [[nodiscard]] JsonValue type_summary(const core::DataTypeDescriptor& type) const {
         JsonValue::Array fields;
         for (const auto& field : type.fields)
@@ -101,6 +117,7 @@ public:
     }
 
     /// Converts one canonical descriptor into the editor detail DTO.
+    /// @param type Data type descriptor to validate, persist, or render.
     [[nodiscard]] JsonValue type_detail(const core::DataTypeDescriptor& type) const {
         auto result = type_summary(type).object();
         std::uint64_t computed_size = 0;
@@ -189,6 +206,7 @@ public:
     }
 
     /// Returns one complete immutable type descriptor.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue type_get(const JsonValue& params) const {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -200,6 +218,7 @@ public:
     }
 
     /// Reads an optional optimistic revision from a mutation request.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] static std::optional<core::Revision> expected_revision(const JsonValue& params) {
         const auto* value = params.find("expectedRevision");
         if (value == nullptr)
@@ -210,6 +229,9 @@ public:
     }
 
     /// Returns a required or default string member from an editable descriptor object.
+    /// @param value JSON value to encode, validate, or store.
+    /// @param key Key identifying the attribute, header, or map entry to access.
+    /// @param fallback Fallback value used when the preferred value is unavailable.
     [[nodiscard]] static std::string descriptor_string(const JsonValue& value, std::string_view key,
                                                        std::string fallback = {}) {
         const auto* member = value.find(key);
@@ -221,6 +243,7 @@ public:
     }
 
     /// Validates a generated header path stays inside the backend-owned types tree.
+    /// @param value Generated type-file path to validate and normalize.
     [[nodiscard]] static std::string validated_type_path(std::string value) {
         const std::filesystem::path candidate(value);
         const auto normalized = candidate.lexically_normal().generic_string();
@@ -232,6 +255,8 @@ public:
     }
 
     /// Returns the bit width of an integer-backed type, following typedef chains without looping on cycles.
+    /// @param type_id Stable type identity to resolve.
+    /// @param active_type_ids Data-type identities already visited during recursive width resolution.
     [[nodiscard]] std::optional<std::uint64_t>
     integer_bitfield_type_width(std::string_view type_id, std::set<std::string>& active_type_ids) const {
         if (!context_.facade || !active_type_ids.emplace(type_id).second)
@@ -258,6 +283,8 @@ public:
     }
 
     /// Parses a complete wire descriptor into the canonical immutable type value.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param base Optional base data type used to resolve the referenced type descriptor.
     [[nodiscard]] core::DataTypeDescriptor
     parse_type_descriptor(const JsonValue& params, std::optional<core::DataTypeDescriptor> base = std::nullopt) const {
         const JsonValue* source = params.find("type");
@@ -462,6 +489,9 @@ public:
     }
 
     /// Returns all files and source paths affected by one type revision.
+    /// @param entity_id Stable identity of the project entity to inspect or update.
+    /// @param revision Project revision associated with the requested operation.
+    /// @param affected_type_id Stable identity of the data type affected by the mutation.
     [[nodiscard]] JsonValue type_mutation_result(std::string entity_id, std::uint64_t revision,
                                                  std::string affected_type_id = {}) {
         const auto tree = context_.source_tree();
@@ -546,6 +576,8 @@ public:
     }
 
     /// Moves ordered type members to one file while removing duplicate ownership from previous bindings.
+    /// @param file_id Stable identity of the generated file to update or remove.
+    /// @param type_ids Data-type identities whose generated-file ownership may change.
     [[nodiscard]] std::uint64_t rebind_type_file_members(std::string_view file_id,
                                                          const std::vector<std::string>& type_ids) {
         if (!context_.facade)
@@ -586,6 +618,7 @@ public:
     }
 
     /// Creates a new type and an optional generated-file binding.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue type_create(const JsonValue& params) {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -617,6 +650,7 @@ public:
     }
 
     /// Updates a type and target binding, then removes its emptied previous header.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue type_update(const JsonValue& params) {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -716,6 +750,7 @@ public:
     }
 
     /// Removes one type after rejecting projected dependents.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue type_delete(const JsonValue& params) {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -752,6 +787,7 @@ public:
     }
 
     /// Returns all generated type-file bindings from the canonical projection.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue type_file_list(const JsonValue& params) const {
         JsonValue::Array result;
         if (!context_.facade)
@@ -768,6 +804,7 @@ public:
     }
 
     /// Creates one generated type header binding.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue type_file_create(const JsonValue& params) {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -805,6 +842,7 @@ public:
     }
 
     /// Replaces one generated type-file binding and its ordered members.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue type_file_update(const JsonValue& params) {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -838,6 +876,7 @@ public:
     }
 
     /// Deletes an empty generated type-file binding.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue type_file_delete(const JsonValue& params) {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -884,6 +923,7 @@ public:
     }
 
     /// Computes projected type/function/file impact before an edit is committed.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue type_impact(const JsonValue& params) const {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -931,14 +971,17 @@ public:
     /// Returns recent-first entity matches, including category defaults for an empty query.
 
 private:
+    /// Project and type callbacks used by type-related RPC methods.
     TypeRpcContext context_;
 
     /// Returns the canonical type kind used by the RPC contract.
+    /// @param kind Data-type category to serialize for the RPC response.
     [[nodiscard]] static std::string type_wire_kind(core::DataTypeKind kind) {
         return TypeRendering::wire_kind(kind);
     }
 
     /// Parses the public type kind and reports unsupported values as invalid parameters.
+    /// @param value Public data-type kind spelling to parse.
     [[nodiscard]] static core::DataTypeKind parse_type_kind(std::string_view value) {
         const auto kind = TypeRendering::parse_wire_kind(value);
         if (!kind)
@@ -947,6 +990,8 @@ private:
     }
 
     /// Reads a required non-empty string parameter while preserving the RPC invalid-params code.
+    /// @param value JSON value to encode, validate, or store.
+    /// @param key Key identifying the attribute, header, or map entry to access.
     [[nodiscard]] static std::string required_string(const JsonValue& value, std::string_view key) {
         const auto* member = value.find(key);
         if (member == nullptr || !member->is_string() || member->string().empty())

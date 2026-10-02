@@ -20,22 +20,39 @@ using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
 /// Supplies canonical query values and narrow presentation/debugger callbacks to search endpoints.
 struct SearchRpcContext final {
+    /// Read-only project query used to inspect the current model.
     std::shared_ptr<const core::contracts::IProjectQuery> query;
+    /// Projected function records owned or indexed by this value.
     const std::vector<core::FunctionSnapshot>& functions;
+    /// Identity of the binary image loaded into the project.
     const std::string& image_id;
+    /// Root directory that contains the project files and generated sources.
     std::string project_root;
+    /// The bookmarks associated with this search RPC context.
     JsonValue::Array& bookmarks;
+    /// Breakpoint definitions owned by the session.
     JsonValue::Array& breakpoints;
+    /// Callback that resolves a function identity to its immutable snapshot.
     std::function<const core::FunctionSnapshot&(std::string_view)> find_function;
+    /// Callback that formats a core address for RPC output.
     std::function<std::string(const core::Address&)> address_string;
+    /// Callback that resolves a data-type identity to its source-language name.
     std::function<std::string(std::string_view)> type_name;
+    /// Callback that returns source mappings for a generated function.
     std::function<JsonValue(std::string_view)> source_map;
+    /// Callback that retrieves generated source and mappings for a function.
     std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> generated_function_artifact;
+    /// Callback that builds a source map for the generated function text.
     std::function<JsonValue(const core::FunctionSnapshot&, std::string_view)> generated_function_source_map;
+    /// Callback that reports whether an identity names a generated global symbol.
     std::function<bool(std::string_view)> is_generated_global_symbol;
+    /// Callback that returns the current live debugger sessions as JSON.
     std::function<JsonValue()> live_sessions;
+    /// Callback that returns watchpoints for the requested debugger session.
     std::function<JsonValue(std::string_view)> live_watchpoints;
+    /// Callback that removes a watchpoint from the requested debugger session.
     std::function<void(std::string_view, std::uint64_t)> remove_watchpoint;
+    /// Callback that synchronizes a static address with the debugger listing.
     std::function<void(std::string_view, bool)> synchronize_listing_address;
 };
 
@@ -43,9 +60,11 @@ struct SearchRpcContext final {
 class SearchRpcService final {
 public:
     /// Creates the service for one dispatch while the backend request lock protects borrowed state.
+    /// @param context RPC context containing the project services needed by this endpoint.
     explicit SearchRpcService(SearchRpcContext context) : context_(std::move(context)) {}
 
     /// Searches indexed project and presentation entities with bounded deterministic paging.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue search_global(const JsonValue& params) {
         const auto* query_value = params.find("query");
         if (query_value == nullptr || !query_value->is_string())
@@ -125,9 +144,13 @@ public:
 
         /// Keeps only one bounded, ordered page candidate instead of retaining every matching entity.
         struct SearchCandidate {
+            /// Value produced by the operation.
             JsonValue result;
+            /// Text representing the bucket in this search candidate.
             std::string bucket;
+            /// Text representing the source path in this search candidate.
             std::string source_path;
+            /// Text representing the source kind in this search candidate.
             std::string source_kind;
         };
         const auto candidate_precedes = [](const SearchCandidate& left, const SearchCandidate& right) {
@@ -424,6 +447,7 @@ public:
     }
 
     /// Rejects deletion of immutable native analysis facts.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue search_delete(const JsonValue& params) {
         const auto id = required_string(params, "id");
         const auto kind = required_string(params, "kind");
@@ -462,6 +486,7 @@ public:
     }
 
     /// Returns exact generated source ranges for one stable entity and marks declaration locations.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue symbol_references(const JsonValue& params) const {
         const auto symbol_id = required_string(params, "symbolId");
         if (!context_.query)
@@ -619,6 +644,7 @@ public:
     }
 
     /// Returns direct dependency IDs from native basic-block successors.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue function_dependencies(const JsonValue& params) const {
         const auto& function = context_.find_function(required_string(params, "functionId"));
         JsonValue::Array dependencies;
@@ -629,9 +655,12 @@ public:
     }
 
 private:
+    /// Query callbacks used by function, symbol, and source search methods.
     SearchRpcContext context_;
 
     /// Reads a required non-empty string member and preserves invalid-parameter diagnostics.
+    /// @param value JSON value to encode, validate, or store.
+    /// @param key Key identifying the attribute, header, or map entry to access.
     [[nodiscard]] static std::string required_string(const JsonValue& value, std::string_view key) {
         const auto* member = value.find(key);
         if (member == nullptr || !member->is_string() || member->string().empty())
@@ -640,6 +669,7 @@ private:
     }
 
     /// Lowercases ASCII search text deterministically for stable matching and ordering.
+    /// @param value Search text to normalize to lowercase.
     [[nodiscard]] static std::string lower(std::string value) {
         std::ranges::transform(value, value.begin(),
                                [](unsigned char character) { return static_cast<char>(std::tolower(character)); });

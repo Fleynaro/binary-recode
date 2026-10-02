@@ -11,6 +11,7 @@ namespace core = recode::core;
 class TriggerCoalescer final {
 public:
     /// Adds committed events to the current dirty batch in sequence order.
+    /// @param events Committed event envelopes considered by this operation.
     void add(std::span<const core::events::EventEnvelope> events) {
         for (const auto& event : events) {
             if (seen_.insert(event.event_id).second)
@@ -30,7 +31,9 @@ public:
     }
 
 private:
+    /// Committed event envelopes retained in the coalesced analyzer trigger batch.
     std::vector<core::events::EventEnvelope> events_;
+    /// Identifiers already visited while processing the graph.
     std::set<core::EventId> seen_;
 };
 

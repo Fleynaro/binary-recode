@@ -14,9 +14,11 @@ namespace core = recode::core;
 class SqliteProjectionStore final : public core::contracts::IProjectionStore {
 public:
     /// Creates a store over the project projection path.
+    /// @param path Filesystem path of the selected artifact or resource.
     explicit SqliteProjectionStore(std::filesystem::path path) : path_(std::move(path)) {}
 
     /// Opens the database and initializes the durable projection schema.
+    /// @param project Project identity that scopes this operation.
     [[nodiscard]] core::Result<void> open(const core::ProjectId& project) override {
         auto connection = SqliteConnection::open(path_);
         if (!connection)
@@ -64,6 +66,7 @@ public:
     }
 
     /// Records an applied event identity and advances the durable checkpoint.
+    /// @param event Committed event envelope to encode, apply, or inspect.
     [[nodiscard]] core::Result<void> persist(const core::events::EventEnvelope& event) override {
         if (!connection_ || !project_)
             return std::unexpected(
@@ -232,6 +235,7 @@ public:
     }
 
     /// Reads the durable checkpoint for the opened project.
+    /// @param project Project identity that scopes this operation.
     [[nodiscard]] core::Result<core::Revision> checkpoint(const core::ProjectId& project) const override {
         if (!connection_)
             return core::Revision{0};
@@ -254,8 +258,11 @@ public:
     }
 
 private:
+    /// Filesystem location of the SQLite database backing these projections.
     std::filesystem::path path_;
+    /// SQLite connection used to read and persist the current projection.
     std::shared_ptr<SqliteConnection> connection_;
+    /// Project identity that scopes this value or operation.
     std::optional<core::ProjectId> project_;
 };
 

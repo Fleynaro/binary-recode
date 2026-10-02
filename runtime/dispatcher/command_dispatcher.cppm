@@ -11,9 +11,12 @@ export namespace recode::runtime::dispatcher {
 class CommandDispatcher final {
 public:
     /// Uses the shared worker pool for queued command handling.
+    /// @param workers Shared worker pool used to schedule asynchronous work.
     explicit CommandDispatcher(std::shared_ptr<workers::WorkerPool> workers) : workers_(std::move(workers)) {}
 
     /// Executes inline or returns a task according to command routing metadata.
+    /// @param session Project or debugger session that owns the requested state.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     dispatch(project::ProjectSession& session, const core::contracts::CommandRequest& request) const {
         if (request.mode == core::contracts::ExecutionMode::queued)
@@ -23,6 +26,8 @@ public:
     }
 
     /// Queues one command on the shared runtime pool and preserves its response type.
+    /// @param session Project or debugger session that owns the requested state.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::contracts::Task<core::Result<core::contracts::CommandResponse>>
     dispatch_async(std::shared_ptr<project::ProjectSession> session, core::contracts::CommandRequest request) const {
         auto submitted = workers_->submit(
@@ -39,6 +44,7 @@ public:
     }
 
 private:
+    /// Worker pool used to execute asynchronous project commands.
     std::shared_ptr<workers::WorkerPool> workers_;
 };
 

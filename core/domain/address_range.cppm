@@ -7,10 +7,13 @@ export namespace recode::core {
 
 /// Represents one inclusive range in a single address space.
 struct AddressRange {
+    /// Starting address of the represented range.
     Address start;
+    /// Exclusive ending address of the represented range.
     Address end;
 
     /// Reports whether an address belongs to this inclusive range.
+    /// @param address Address tested for membership in this range.
     [[nodiscard]] bool contains(const Address& address) const noexcept {
         return address.space == start.space && start.offset <= address.offset && address.offset <= end.offset;
     }
@@ -20,6 +23,7 @@ struct AddressRange {
 class AddressRangeSet final {
 public:
     /// Adds a range and merges overlap or adjacency in the same space.
+    /// @param range Address range to inspect or update.
     void add(AddressRange range) {
         if (range.start.space != range.end.space || range.start.offset > range.end.offset)
             return;
@@ -57,6 +61,7 @@ public:
     }
 
     /// Reports whether the set contains an address.
+    /// @param address Address tested for membership in this set.
     [[nodiscard]] bool contains(const Address& address) const noexcept {
         return std::ranges::any_of(ranges_, [&](const AddressRange& range) { return range.contains(address); });
     }
@@ -72,6 +77,7 @@ public:
     }
 
 private:
+    /// Normalized address ranges stored by this set.
     std::vector<AddressRange> ranges_;
 };
 

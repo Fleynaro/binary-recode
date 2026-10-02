@@ -20,75 +20,97 @@ export namespace recode::core::contracts {
 
 /// Requests creation of a project session from one primary artifact.
 struct CreateProject {
+    /// Project identity that scopes this value or operation.
     ProjectId project;
+    /// Filesystem directory that owns this project's durable data.
     std::filesystem::path directory;
+    /// Binary artifact carried by this request or result.
     BinaryArtifact artifact;
 };
 
 /// Requests loading and materialization of the primary binary.
 struct LoadPrimaryBinary {
+    /// Binary artifact carried by this request or result.
     BinaryArtifact artifact;
+    /// Configuration choices that control this operation.
     LoadOptions options;
 };
 
 /// Requests one transient decoder response.
 struct DecodeInstruction {
+    /// Request data supplied to the operation.
     DecodeRequest request;
+    /// Whether the decoded instruction should be stored in the project model.
     bool materialize{};
 };
 
 /// Requests a bounded decoder batch.
 struct DecodeInstructionBatch {
+    /// Request data supplied to the operation.
     DecodeBatchRequest request;
+    /// Whether decoded instructions should be stored in the project model.
     bool materialize{};
 };
 
 /// Requests asynchronous function decompilation.
 struct DecompileFunction {
+    /// Function identity or snapshot to which this value applies.
     FunctionKey function;
 };
 
 /// Requests asynchronous Function ID matching.
 struct IdentifyFunction {
+    /// Function identity or snapshot to which this value applies.
     FunctionKey function;
+    /// Configuration choices that control this operation.
     FunctionIdOptions options;
 };
 
 /// Starts the project analysis scheduler.
 struct StartAnalysis {
+    /// Analysis run identity selected for execution.
     std::optional<AnalysisRunId> run;
 };
 
 /// Requests a source-priority-aware function rename.
 struct RenameFunction {
+    /// Function identity or snapshot to which this value applies.
     FunctionKey function;
+    /// Name used to identify, display, or resolve this value.
     std::string name;
+    /// Source category that owns the function rename.
     std::string source{"user"};
 };
 
 /// Requests a complete signature replacement.
 struct AssignFunctionSignature {
+    /// Function identity or snapshot to which this value applies.
     FunctionKey function;
+    /// Function signature applied to the function.
     FunctionSignature signature;
 };
 
 /// Requests a data object definition.
 struct DefineData {
+    /// Data object or payload defined by the command.
     DataObject data;
 };
 
 /// Requests creation of a function snapshot.
 struct CreateFunction {
+    /// Function identity or snapshot to which this value applies.
     FunctionSnapshot function;
 };
 
 /// Requests insertion of one reference.
 struct AddReference {
+    /// Reference value created or updated by the command.
     Reference reference;
 };
 
 /// Requests a flow override.
 struct SetFlowOverride {
+    /// Flow override applied to the selected instruction.
     FlowOverride override_value;
 };
 
@@ -103,13 +125,21 @@ using CommandPayload =
 
 /// Adds routing and optimistic-concurrency metadata to a command payload.
 struct CommandRequest {
+    /// Stable identity of the command represented by this value.
     CommandId id;
+    /// Project identity that scopes this value or operation.
     ProjectId project;
+    /// Correlation identity used to connect the request and its outcome.
     CorrelationId correlation;
+    /// Identity of the command or event that caused this request.
     std::optional<CausationId> causation;
+    /// Project revision required before the requested state change can commit.
     std::optional<Revision> expected_revision;
+    /// Execution mode selected for the operation.
     ExecutionMode mode{ExecutionMode::inline_mode};
+    /// Scheduling priority assigned to the operation.
     WorkPriority priority{WorkPriority::interactive};
+    /// Serialized event data needed to rebuild projected state.
     CommandPayload payload;
 };
 
@@ -122,11 +152,17 @@ using CommandResult = std::variant<std::monostate, Revision, Instruction, Decode
 
 /// Returns a command result and the events committed while producing it.
 struct CommandResponse {
+    /// Identity of the command that produced this response and its committed events.
     CommandId command;
+    /// Current lifecycle or completion state.
     CommandStatus status{CommandStatus::failed};
+    /// Value produced by the operation.
     std::optional<CommandResult> result;
+    /// Event identities appended while handling the command.
     std::vector<EventId> appended_events;
+    /// Project revision produced by the successful commit.
     std::optional<Revision> committed_revision;
+    /// Warnings and errors produced by this operation.
     std::vector<Diagnostic> diagnostics;
 };
 
@@ -137,6 +173,7 @@ public:
     virtual ~ICommandHandler() = default;
 
     /// Validates and executes one command request.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] virtual Result<CommandResponse> handle(const CommandRequest& request) = 0;
 };
 

@@ -11,9 +11,11 @@ namespace core = recode::core;
 class ResourceManager final : public core::contracts::IResourceManager {
 public:
     /// Constructs a manager from a fixed configured resource identity set.
+    /// @param resources Resource identities required by the project operation.
     explicit ResourceManager(std::vector<core::ResourceIdentity> resources) : resources_(std::move(resources)) {}
 
     /// Verifies that a required resource exists and still matches its recorded size/format identity.
+    /// @param identity Resource identity used to select or validate the required resource.
     [[nodiscard]] core::Result<void> require(const core::ResourceIdentity& identity) const override {
         if (!identity.managed_location)
             return {};
@@ -37,6 +39,7 @@ public:
     }
 
 private:
+    /// Resource identities retained and supplied when project resources are leased.
     std::vector<core::ResourceIdentity> resources_;
 };
 

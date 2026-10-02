@@ -9,6 +9,7 @@ export namespace recode::runtime::resources {
 class SlaCache final {
 public:
     /// Records the SLA resource identity after project validation.
+    /// @param identity Resource identity used to select or validate the required resource.
     void set(core::ResourceIdentity identity) {
         identity_ = std::move(identity);
     }
@@ -19,6 +20,7 @@ public:
     }
 
 private:
+    /// Resource-set identity associated with the cached Sleigh specification.
     std::optional<core::ResourceIdentity> identity_;
 };
 

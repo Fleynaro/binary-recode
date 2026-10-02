@@ -13,10 +13,13 @@ export namespace recode::runtime::project {
 class ProjectManager final {
 public:
     /// Constructs a manager over runtime-owned infrastructure.
+    /// @param workers Shared worker pool used to schedule asynchronous work.
+    /// @param bus Event bus shared by the project sessions.
     ProjectManager(std::shared_ptr<workers::WorkerPool> workers, std::shared_ptr<event_bus::EventBus> bus)
         : workers_(std::move(workers)), bus_(std::move(bus)) {}
 
     /// Opens or returns the existing project identified by `config.id`.
+    /// @param config Durable project configuration used to open the session.
     [[nodiscard]] core::Result<std::shared_ptr<ProjectSession>> open(ProjectConfig config) {
         std::scoped_lock lock(mutex_);
         if (const auto existing = projects_.find(config.id); existing != projects_.end())
@@ -29,6 +32,7 @@ public:
     }
 
     /// Returns one open project session without changing ownership.
+    /// @param id Project identity to look up or update.
     [[nodiscard]] std::shared_ptr<ProjectSession> find(const core::ProjectId& id) const {
         std::scoped_lock lock(mutex_);
         const auto iterator = projects_.find(id);
@@ -36,6 +40,7 @@ public:
     }
 
     /// Closes and removes one project session.
+    /// @param id Project identity to look up or update.
     void close(const core::ProjectId& id) noexcept {
         std::shared_ptr<ProjectSession> session;
         {
@@ -63,9 +68,13 @@ public:
     }
 
 private:
+    /// Worker pool shared by project sessions managed by this instance.
     std::shared_ptr<workers::WorkerPool> workers_;
+    /// Event bus used to publish committed project changes.
     std::shared_ptr<event_bus::EventBus> bus_;
+    /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
+    /// Project sessions currently owned by the runtime.
     std::map<core::ProjectId, std::shared_ptr<ProjectSession>> projects_;
 };
 

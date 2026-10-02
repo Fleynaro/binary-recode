@@ -34,6 +34,7 @@ using NativeSocket = std::uintptr_t;
 constexpr NativeSocket invalid_socket = std::numeric_limits<NativeSocket>::max();
 
 /// Closes one platform socket without throwing during cleanup.
+/// @param socket Accepted socket whose HTTP request is being served.
 void close_socket(NativeSocket socket) noexcept {
     if (socket == invalid_socket)
         return;
@@ -54,6 +55,7 @@ void close_socket(NativeSocket socket) noexcept {
 }
 
 /// Returns true when the listener's readiness wait was interrupted by a signal.
+/// @param error Failure value to format or propagate.
 [[nodiscard]] bool is_interrupted_socket_error(int error) noexcept {
 #if defined(_WIN32)
     return error == WSAEINTR;
@@ -63,12 +65,14 @@ void close_socket(NativeSocket socket) noexcept {
 }
 
 /// Returns a borrowed environment value or an empty string when it is unset.
+/// @param name Name to resolve, look up, or assign.
 [[nodiscard]] std::string environment_value(const char* name) {
     const auto* value = std::getenv(name);
     return value == nullptr ? std::string{} : std::string{value};
 }
 
 /// Converts a filesystem path to UTF-8 for the JSON discovery record.
+/// @param path Filesystem path of the selected artifact or resource.
 [[nodiscard]] std::string path_utf8(const std::filesystem::path& path) {
     const auto encoded = path.u8string();
     return {reinterpret_cast<const char*>(encoded.data()), encoded.size()};
@@ -106,13 +110,18 @@ void close_socket(NativeSocket socket) noexcept {
 
 /// Owns one bounded, single-request HTTP envelope accepted by the local RPC listener.
 struct HttpRequest {
+    /// HTTP or RPC method name selected for dispatch.
     std::string method;
+    /// Target address or value affected by this operation.
     std::string target;
+    /// Normalized HTTP header names and their values.
     std::unordered_map<std::string, std::string> headers;
+    /// Text representing the body in this HTTP request.
     std::string body;
 };
 
 /// Reads one HTTP request and enforces bounded headers and JSON body framing.
+/// @param client RPC client connection that receives the response or notification.
 [[nodiscard]] HttpRequest read_request(NativeSocket client) {
     std::string wire;
     wire.reserve(8192U);
@@ -145,6 +154,8 @@ struct HttpRequest {
 }
 
 /// Sends all bytes of a bounded HTTP response, retrying partial socket writes.
+/// @param socket Accepted socket whose HTTP request is being served.
+/// @param content Response or request bytes to send through the socket.
 void send_all(NativeSocket socket, std::string_view content) {
     std::size_t offset = 0;
     while (offset < content.size()) {
@@ -159,6 +170,11 @@ void send_all(NativeSocket socket, std::string_view content) {
 }
 
 /// Writes one close-delimited HTTP/1.1 response with an exact byte length.
+/// @param socket Accepted socket whose HTTP request is being served.
+/// @param status Operation status to publish to task observers.
+/// @param reason HTTP reason phrase associated with the response status.
+/// @param body HTTP response body to send to the client.
+/// @param content_type MIME content type written in the HTTP response headers.
 void write_response(NativeSocket socket, int status, std::string_view reason, std::string_view body,
                     std::string_view content_type = "application/json; charset=utf-8") {
     std::string response = "HTTP/1.1 " + std::to_string(status) + " " + std::string(reason) + "\r\n";
@@ -186,6 +202,7 @@ export namespace recode::runtime::rpc {
 class HttpServer final {
 public:
     /// Retains the shared JSON-RPC dispatcher without taking ownership of it.
+    /// @param server RPC server instance being configured.
     explicit HttpServer(Server& server) : server_(server) {}
 
     /// Stops the listener and removes only this server's discovery record.
@@ -446,6 +463,7 @@ private:
     }
 
     /// Validates one HTTP client, authenticates RPC access, and dispatches the JSON-RPC body.
+    /// @param client RPC client connection that receives the response or notification.
     void serve_client(NativeSocket client) noexcept {
         try {
             const auto request = read_request(client);
@@ -496,20 +514,34 @@ private:
         }
     }
 
+    /// RPC server that dispatches authenticated HTTP requests.
     Server& server_;
+    /// Directory where this server publishes its instance discovery manifest.
     std::filesystem::path discovery_directory_;
+    /// Path of the discovery manifest created for this server instance.
     std::filesystem::path manifest_path_;
+    /// Host interface used for the HTTP listener binding.
     std::string host_;
+    /// Repository worktree path recorded in the discovery manifest.
     std::string worktree_;
+    /// Unique identity used to distinguish this server from other backend instances.
     std::string instance_id_;
+    /// Bearer token required before the listener dispatches an RPC request.
     std::string auth_token_;
+    /// Loopback TCP port on which the server listens.
     std::uint16_t port_{};
+    /// Bound TCP socket that accepts HTTP client connections.
     NativeSocket listener_{invalid_socket};
+    /// Thread that accepts connections and serves HTTP requests.
     std::thread serving_thread_;
+    /// Whether the server is stopping and rejecting new requests.
     std::atomic_bool stopping_{};
+    /// Whether the server has completed startup.
     bool started_{};
+    /// Whether discovery files receive restricted filesystem permissions.
     bool restrict_discovery_permissions_{};
 #if defined(_WIN32)
+    /// Indicates that Winsock startup succeeded and socket cleanup is required.
     bool sockets_initialized_{};
 #endif
 };

@@ -15,6 +15,7 @@ namespace core = recode::core;
 class AppendOnlyLog final : public core::contracts::IEventStore {
 public:
     /// Opens an existing log or creates its parent directory and empty file.
+    /// @param path Filesystem path of the selected artifact or resource.
     static core::Result<std::shared_ptr<AppendOnlyLog>> open(std::filesystem::path path) {
         auto result = std::shared_ptr<AppendOnlyLog>(new AppendOnlyLog(std::move(path)));
         if (const auto recovered = result->recover(); !recovered)
@@ -23,6 +24,8 @@ public:
     }
 
     /// Appends drafts with consecutive store-assigned identities.
+    /// @param project Project identity that scopes this operation.
+    /// @param drafts Event drafts to append and apply in one commit.
     [[nodiscard]] core::Result<core::contracts::AppendResult>
     append(const core::ProjectId& project, std::span<const core::events::EventDraft> drafts) override {
         std::scoped_lock lock(mutex_);
@@ -81,6 +84,8 @@ public:
     }
 
     /// Returns events at or after a project revision.
+    /// @param project Project identity that scopes this operation.
+    /// @param from Address or replay position from which to begin the operation.
     [[nodiscard]] core::Result<core::contracts::EventStream> read(const core::ProjectId& project,
                                                                   core::Revision from) const override {
         std::scoped_lock lock(mutex_);
@@ -92,6 +97,7 @@ public:
     }
 
     /// Returns the last event sequence for a project.
+    /// @param project Project identity that scopes this operation.
     [[nodiscard]] core::Result<core::Revision> last_revision(const core::ProjectId& project) const override {
         std::scoped_lock lock(mutex_);
         for (auto iterator = records_.rbegin(); iterator != records_.rend(); ++iterator)
@@ -125,6 +131,7 @@ public:
 
 private:
     /// Stores the path while deferring file validation to `recover`.
+    /// @param path Filesystem path of the selected artifact or resource.
     explicit AppendOnlyLog(std::filesystem::path path) : path_(std::move(path)) {}
 
     /// Reads complete frames and truncates only an incomplete final frame.
@@ -180,6 +187,7 @@ private:
     }
 
     /// Truncates an incomplete final frame and retains all preceding events.
+    /// @param offset Offset from the start of the associated address space, buffer, or source text.
     [[nodiscard]] core::Result<void> truncate_tail(std::size_t offset) {
         std::error_code error;
         std::filesystem::resize_file(path_, offset, error);
@@ -190,6 +198,9 @@ private:
     }
 
     /// Writes one framed payload with magic/version/size/checksum metadata.
+    /// @param output Output stream that receives the encoded text.
+    /// @param payload The payload input used to update the associated state.
+    /// @param event_checksum Checksum stored in the framed event record.
     [[nodiscard]] static bool write_frame(std::ofstream& output, std::string_view payload,
                                           std::uint32_t event_checksum) {
         output.write(magic_.data(), static_cast<std::streamsize>(magic_.size()));
@@ -201,18 +212,24 @@ private:
     }
 
     /// Writes a little-endian unsigned 32-bit frame value.
+    /// @param output Output stream that receives the encoded text.
+    /// @param value Unsigned 32-bit frame value to write in little-endian order.
     static void write_u32(std::ofstream& output, std::uint32_t value) {
         for (std::size_t index = 0; index < sizeof(value); ++index)
             output.put(static_cast<char>((value >> (index * 8)) & 0xffU));
     }
 
     /// Writes a little-endian unsigned 64-bit frame value.
+    /// @param output Output stream that receives the encoded text.
+    /// @param value Unsigned 64-bit frame value to write in little-endian order.
     static void write_u64(std::ofstream& output, std::uint64_t value) {
         for (std::size_t index = 0; index < sizeof(value); ++index)
             output.put(static_cast<char>((value >> (index * 8)) & 0xffU));
     }
 
     /// Reads a little-endian unsigned 32-bit value from recovery bytes.
+    /// @param bytes Recovery buffer containing the little-endian integer to read.
+    /// @param offset Offset from the start of the associated address space, buffer, or source text.
     [[nodiscard]] static std::optional<std::uint32_t> read_u32(const std::vector<std::uint8_t>& bytes,
                                                                std::size_t& offset) {
         if (bytes.size() - offset < sizeof(std::uint32_t))
@@ -224,6 +241,8 @@ private:
     }
 
     /// Reads a little-endian unsigned 64-bit value from recovery bytes.
+    /// @param bytes Recovery buffer containing the little-endian integer to read.
+    /// @param offset Offset from the start of the associated address space, buffer, or source text.
     [[nodiscard]] static std::optional<std::uint64_t> read_u64(const std::vector<std::uint8_t>& bytes,
                                                                std::size_t& offset) {
         if (bytes.size() - offset < sizeof(std::uint64_t))
@@ -234,12 +253,19 @@ private:
         return result;
     }
 
+    /// Format signature used to identify the resource contents.
     static constexpr std::string_view magic_ = "NGHEVT01";
+    /// Version of the serialized event or resource format.
     static constexpr std::uint32_t format_version_ = 1;
+    /// Filesystem path used by the operation.
     std::filesystem::path path_;
+    /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
+    /// Decoded records contained in the event log.
     std::vector<core::events::EventEnvelope> records_;
+    /// Sequence number assigned to the next appended event.
     std::uint64_t next_sequence_{1};
+    /// Whether the event log has been closed to further appends.
     bool closed_{};
 };
 

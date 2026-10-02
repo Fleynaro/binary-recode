@@ -14,10 +14,15 @@ namespace workers = recode::runtime::workers;
 
 /// Reports one deterministic scheduler run and all analyzer outcomes.
 struct SchedulerReport {
+    /// Project revision captured for consistent read-only work.
     core::Revision read_revision;
+    /// Analyzer identifiers that completed during this run.
     std::vector<std::string> executed_analyzers;
+    /// Typed mutation proposals produced by the analysis run.
     std::vector<core::contracts::MutationCommand> commands;
+    /// Warnings and errors produced by this operation.
     std::vector<core::Diagnostic> diagnostics;
+    /// Project entities changed by the proposed mutations.
     std::vector<core::EntityId> affected_entities;
 };
 
@@ -25,10 +30,15 @@ struct SchedulerReport {
 class AnalysisScheduler final {
 public:
     /// Constructs a scheduler over a registry and shared worker pool.
+    /// @param registry Analyzer registry that supplies the ordered analysis services.
+    /// @param workers Shared worker pool used to schedule asynchronous work.
     AnalysisScheduler(std::shared_ptr<AnalyzerRegistry> registry, std::shared_ptr<workers::WorkerPool> workers)
         : registry_(std::move(registry)), workers_(std::move(workers)) {}
 
     /// Runs triggered analyzers in prerequisite/priority order with immutable inputs.
+    /// @param snapshot Immutable project snapshot at the revision being analyzed.
+    /// @param events Committed event envelopes considered by this operation.
+    /// @param context Operation context carrying cancellation and logical identity into this work.
     [[nodiscard]] core::Result<SchedulerReport> run(const core::contracts::AnalysisSnapshot& snapshot,
                                                     const core::events::EventBatch& events,
                                                     core::contracts::OperationContext context) {
@@ -77,6 +87,8 @@ public:
 
 private:
     /// Tests event-trigger intersection, with project analyzers running on an empty initial batch.
+    /// @param descriptor Analyzer descriptor used to decide whether its implementation is triggered.
+    /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] static bool triggered(const core::contracts::AnalyzerDescriptor& descriptor,
                                         const core::events::EventBatch& events) {
         if (descriptor.scope == core::contracts::AnalysisScope::project && events.events.empty())
@@ -85,7 +97,9 @@ private:
                                    [&](const auto& event) { return descriptor.triggers.contains(event.event_type); });
     }
 
+    /// Registry that owns registered analyzer or provider entries.
     std::shared_ptr<AnalyzerRegistry> registry_;
+    /// Worker pool used to execute scheduled analyzers.
     std::shared_ptr<workers::WorkerPool> workers_;
 };
 

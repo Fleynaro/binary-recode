@@ -24,27 +24,48 @@ using recode::runtime::rpc::protocol::required_string;
 /// Supplies the project, overlay state, and lock-scoped callbacks needed to apply one source edit.
 /// References and callbacks remain valid only for the synchronous, serialized mutation call.
 struct SourceMutationContext final {
+    /// Public API facade through which project operations are invoked.
     std::shared_ptr<api::ProjectFacade> facade;
+    /// Text representing the project ID in this source mutation context.
     std::string project_id;
+    /// Projected function records owned or indexed by this value.
     std::vector<core::FunctionSnapshot>& functions;
+    /// Name overrides applied to variables in generated function sources.
     std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
+    /// User-selected global names indexed by stable symbol identity.
     std::map<std::string, std::pair<std::string, std::string>>& global_renames;
+    /// User-selected function names indexed by stable function identity.
     std::map<std::string, std::pair<std::string, std::string>>& function_renames;
+    /// Resolved global symbol names indexed by stable symbol identity.
     std::map<std::string, std::string>& global_symbol_names;
+    /// Stable symbol names assigned to function parameters.
     std::map<std::string, std::string>& parameter_symbol_names;
+    /// User-selected source types indexed by stable symbol identity.
     std::map<std::string, std::string>& global_type_overrides;
+    /// Revision from which the generated source was produced.
     std::uint64_t& source_revision;
+    /// Generated-source repository that owns artifact caching and lookup.
     GeneratedSourceRepository& repository;
+    /// Callback that refreshes the project model using the requested preservation option.
     std::function<void(bool)> refresh_model;
+    /// Callback that invalidates cached generated artifacts for a function identity.
     std::function<void(std::string_view)> invalidate_function_source_artifacts;
+    /// Callback that retrieves generated source and mappings for a function.
     std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> generated_function_artifact;
+    /// Callback that resolves the signature used to render a function declaration.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         function_signature_for_source;
+    /// Callback that builds the RPC result for a data-type mutation.
     std::function<JsonValue(std::string, std::uint64_t, std::string)> build_type_mutation_result;
+    /// Callback that returns the supported width of an integer bit-field type.
     std::function<std::optional<std::uint64_t>(std::string_view, std::set<std::string>&)> integer_bitfield_type_width;
+    /// Callback that returns the current generated-source version.
     std::function<std::uint64_t()> source_version;
+    /// Callback that returns the current generated-source tree.
     std::function<JsonValue()> source_tree;
+    /// Callback that builds a stable cache key for a function source artifact.
     std::function<std::string(const core::FunctionSnapshot&)> source_artifact_cache_key;
+    /// Callback that finds an identifier within a bounded source range.
     std::function<std::optional<std::size_t>(std::string_view, std::string_view, std::size_t)> find_identifier;
 };
 

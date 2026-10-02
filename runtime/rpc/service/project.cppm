@@ -14,37 +14,60 @@ using recode::runtime::rpc::RpcError;
 
 /// Owns the stable project-lifecycle fields used by status and workspace DTOs.
 struct ProjectStatusSnapshot final {
+    /// Whether the project is currently open for requests.
     bool open{};
+    /// Whether initial analysis has completed for the project.
     bool analyzed{};
+    /// Identity of the project described by this status snapshot.
     std::string id;
+    /// Name used to identify, display, or resolve this value.
     std::string name;
+    /// Text representing the root path in this project status snapshot.
     std::string root_path;
+    /// Text representing the binary path in this project status snapshot.
     std::string binary_path;
+    /// Processor architecture identifier reported for the primary binary.
     std::string architecture;
+    /// Compiler specification used to interpret calling conventions and storage.
     std::string compiler;
 };
 
 /// Holds one complete workspace response snapshot assembled under the backend request lock.
 struct WorkspaceSnapshot final {
+    /// Project identity that scopes this value or operation.
     ProjectStatusSnapshot project;
+    /// Identity of the binary image loaded into the project.
     std::string image_id;
+    /// Text representing the image name in this workspace snapshot.
     std::string image_name;
+    /// Processor architecture identifier associated with the workspace image.
     std::string architecture;
+    /// Text representing the image base in this workspace snapshot.
     std::string image_base;
+    /// Text representing the preferred image base in this workspace snapshot.
     std::string preferred_image_base;
+    /// Text representing the image end in this workspace snapshot.
     std::string image_end;
+    /// Projected function records owned or indexed by this value.
     JsonValue::Array functions;
 };
 
 /// Provides narrow lifecycle callbacks and current snapshots to project endpoints.
 /// The callbacks borrow BackendService and are valid only for the serialized RPC call.
 struct ProjectRpcContext final {
+    /// Whether the context has an open project session.
     bool project_open{};
+    /// Callback that returns the current project status snapshot.
     std::function<ProjectStatusSnapshot()> current_project;
+    /// Callback that returns the current workspace snapshot.
     std::function<WorkspaceSnapshot()> current_workspace;
+    /// Callback that opens a project from the supplied RPC parameters.
     std::function<void(const JsonValue&)> open_project;
+    /// Callback that closes the active project session.
     std::function<void()> close_project;
+    /// Callback that retrieves and clears the last project-cleanup error.
     std::function<std::string()> take_cleanup_error;
+    /// Callback that returns the current generated-source tree.
     std::function<JsonValue()> source_tree;
 };
 
@@ -52,6 +75,7 @@ struct ProjectRpcContext final {
 class ProjectRpcService final {
 public:
     /// Serializes the current project lifecycle state while preserving the closed-state wire shape.
+    /// @param project Project identity that scopes this operation.
     [[nodiscard]] static JsonValue status(const ProjectStatusSnapshot& project) {
         if (!project.open)
             return object({{"state", "closed"}, {"analysisStatus", "not-analyzed"}});
@@ -67,6 +91,7 @@ public:
     }
 
     /// Returns the image, function, build, and project status fields for one workspace snapshot.
+    /// @param snapshot Immutable project snapshot at the revision being analyzed.
     [[nodiscard]] static JsonValue workspace_load(const WorkspaceSnapshot& snapshot) {
         return object(
             {{"image", object({{"imageId", snapshot.image_id},
@@ -99,6 +124,8 @@ public:
     }
 
     /// Opens the required project descriptor and maps the resulting lifecycle state.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param context RPC context containing the project services needed by this endpoint.
     [[nodiscard]] static JsonValue create(const JsonValue& params, const ProjectRpcContext& context) {
         const auto* descriptor = params.find("project");
         if (descriptor == nullptr || !descriptor->is_object())
@@ -110,6 +137,7 @@ public:
     }
 
     /// Closes the active project, reports cleanup failure, and serializes the closed state.
+    /// @param context RPC context containing the project services needed by this endpoint.
     [[nodiscard]] static JsonValue close(const ProjectRpcContext& context) {
         require_callback(static_cast<bool>(context.close_project), "Project close callback is not configured");
         require_callback(static_cast<bool>(context.take_cleanup_error), "Project cleanup callback is not configured");
@@ -123,6 +151,8 @@ public:
 
 private:
     /// Rejects an incomplete backend adapter before invoking any lifecycle callback.
+    /// @param configured Configured text value to parse into structured settings.
+    /// @param diagnostic Diagnostic value to serialize or return.
     static void require_callback(bool configured, std::string_view diagnostic) {
         if (!configured)
             throw std::logic_error(std::string{diagnostic});

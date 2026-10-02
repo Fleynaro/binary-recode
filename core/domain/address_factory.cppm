@@ -11,10 +11,12 @@ export namespace recode::core {
 class AddressFactory final {
 public:
     /// Constructs a factory from a stable descriptor set.
+    /// @param descriptors Address-space descriptors used to configure the factory.
     explicit AddressFactory(std::vector<AddressSpaceDescriptor> descriptors = {})
         : descriptors_(std::move(descriptors)) {}
 
     /// Finds a descriptor by stable space name.
+    /// @param name Name to resolve, look up, or assign.
     [[nodiscard]] std::optional<AddressSpaceDescriptor> descriptor(std::string_view name) const {
         const auto iterator =
             std::ranges::find_if(descriptors_, [&](const auto& value) { return value.id.name() == name; });
@@ -22,6 +24,7 @@ public:
     }
 
     /// Parses a `space:hex-offset` address representation.
+    /// @param text Text value to parse, encode, or attach to the diagnostic.
     [[nodiscard]] Result<Address> parse(std::string_view text) const {
         const auto separator = text.find(':');
         if (separator == std::string_view::npos || separator == 0 || separator + 1 >= text.size())
@@ -49,6 +52,7 @@ public:
     }
 
 private:
+    /// Address-space descriptors used to validate and construct named addresses.
     std::vector<AddressSpaceDescriptor> descriptors_;
 };
 

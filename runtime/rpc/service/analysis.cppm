@@ -51,6 +51,12 @@ public:
 
 private:
     /// Creates one setting descriptor for the analyzer configuration dialog.
+    /// @param id Stable identity of the item to look up or change.
+    /// @param label Human-readable analyzer setting label.
+    /// @param description Human-readable description associated with the setting or type.
+    /// @param kind Analyzer-setting kind exposed to the client.
+    /// @param default_value Default JSON value assigned to the analyzer setting.
+    /// @param options Options that configure how this operation runs.
     [[nodiscard]] static JsonValue analyzer_setting(std::string id, std::string label, std::string description,
                                                     std::string kind, JsonValue default_value,
                                                     JsonValue::Array options = {}) {
@@ -65,6 +71,12 @@ private:
     }
 
     /// Creates one selectable registered analyzer descriptor and its settings.
+    /// @param id Stable identity of the item to look up or change.
+    /// @param name Name to resolve, look up, or assign.
+    /// @param description Human-readable description associated with the setting or type.
+    /// @param detail Additional diagnostic detail shown with the analyzer definition.
+    /// @param default_enabled Whether the analyzer is enabled in a new project by default.
+    /// @param settings Analyzer settings to serialize or expose to the caller.
     [[nodiscard]] static JsonValue analyzer_definition(std::string id, std::string name, std::string description,
                                                        std::string detail, bool default_enabled,
                                                        JsonValue::Array settings = {}) {
@@ -269,6 +281,7 @@ private:
     }
 
     /// Validates the request and maps selected analyzer settings to native options.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] static legacy::AnalysisOptions selected_analysis_options(const JsonValue& params) {
         const auto* ids = params.find("analyzerIds");
         if (ids == nullptr || !ids->is_array() || ids->array().empty())

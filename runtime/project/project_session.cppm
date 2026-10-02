@@ -36,6 +36,9 @@ class ProjectSession final : public core::contracts::ICommandHandler,
                              public std::enable_shared_from_this<ProjectSession> {
 public:
     /// Opens/recover one project directory and rebuilds its current projection from history.
+    /// @param config Durable project configuration used to open the session.
+    /// @param workers Shared worker pool used to schedule asynchronous work.
+    /// @param bus Event bus shared by the project sessions.
     static core::Result<std::shared_ptr<ProjectSession>>
     open(ProjectConfig config, std::shared_ptr<workers::WorkerPool> workers, std::shared_ptr<event_bus::EventBus> bus) {
         std::error_code error;
@@ -99,6 +102,7 @@ public:
     }
 
     /// Decodes one bounded instruction with the project-owned Sleigh instance.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::DecodedInstruction>
     decode_instruction(const core::contracts::DecodeRequest& request) const {
         std::scoped_lock lock(mutex_);
@@ -109,6 +113,9 @@ public:
     }
 
     /// Returns the processor register name for a project decoder storage range.
+    /// @param space_name Address-space name to register or resolve.
+    /// @param offset Register storage offset within the named address space.
+    /// @param size Register storage width in bytes.
     [[nodiscard]] std::string register_name(std::string_view space_name, std::uint64_t offset,
                                             std::uint32_t size) const {
         std::scoped_lock lock(mutex_);
@@ -118,6 +125,8 @@ public:
     }
 
     /// Commits a complete canonical data-type snapshot through the event log.
+    /// @param type Data type descriptor to validate, persist, or render.
+    /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::Revision> upsert_data_type(core::DataTypeDescriptor type,
                                                                 std::optional<core::Revision> expected = std::nullopt) {
         std::scoped_lock lock(mutex_);
@@ -139,6 +148,9 @@ public:
     }
 
     /// Commits a type snapshot and its generated-file binding in one event batch.
+    /// @param type Data type descriptor to validate, persist, or render.
+    /// @param file Generated data-type file binding to create, update, or remove.
+    /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::Revision>
     upsert_data_type_with_file(core::DataTypeDescriptor type, std::optional<core::DataTypeFileBinding> file,
                                std::optional<core::Revision> expected = std::nullopt) {
@@ -168,6 +180,8 @@ public:
     }
 
     /// Commits an ordered generated type-file binding through the event log.
+    /// @param file Generated data-type file binding to create, update, or remove.
+    /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::Revision>
     upsert_data_type_file(core::DataTypeFileBinding file, std::optional<core::Revision> expected = std::nullopt) {
         std::scoped_lock lock(mutex_);
@@ -183,6 +197,8 @@ public:
     }
 
     /// Commits a canonical data-type removal through the event log.
+    /// @param type_id Stable type identity to resolve.
+    /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::Revision> remove_data_type(std::string type_id,
                                                                 std::optional<core::Revision> expected = std::nullopt) {
         std::scoped_lock lock(mutex_);
@@ -197,6 +213,8 @@ public:
     }
 
     /// Commits a generated type-file removal through the event log.
+    /// @param file_id Stable identity of the generated file to update or remove.
+    /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::Revision>
     remove_data_type_file(std::string file_id, std::optional<core::Revision> expected = std::nullopt) {
         std::scoped_lock lock(mutex_);
@@ -238,11 +256,13 @@ public:
     }
 
     /// Starts analysis with one caller-selected analyzer option profile.
+    /// @param options Options that configure how this operation runs.
     [[nodiscard]] core::Result<AnalysisSummary> analyze(legacy::AnalysisOptions options) {
         return analyze_impl(std::move(options));
     }
 
     /// Runs the project analysis lifecycle and commits the selected analyzer results.
+    /// @param selected_options Optional analysis settings selected by the caller.
     [[nodiscard]] core::Result<AnalysisSummary> analyze_impl(std::optional<legacy::AnalysisOptions> selected_options) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
@@ -264,6 +284,9 @@ public:
     /// `wait_for_capacity` blocks only this caller while a full queue drains.
     /// It returns a task; a missing function snapshot produces a failed task.
     /// The request is queued as one worker operation and may outlive this method call.
+    /// @param function Function identity or snapshot to process.
+    /// @param priority Scheduling priority assigned to the work.
+    /// @param wait_for_capacity Whether submission waits for queue capacity before returning.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
     decompile(core::FunctionKey function,
               core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
@@ -300,6 +323,8 @@ public:
     /// `functions` are submitted in order and `consume_wave` receives each bounded result span with its first index.
     /// It returns an error on submission, worker, or consumer failure after draining the active wave.
     /// The consumer span is valid only for its call, so no project-sized result vector is retained.
+    /// @param functions Function identities or snapshots to decompile as one batch.
+    /// @param consume_wave Callback that consumes one coalesced trigger wave.
     [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionKey> functions,
                                                      const core::contracts::DecompilationBatchConsumer& consume_wave) {
         telemetry::Span span{"project.decompile.batch", telemetry::current_operation_id(),
@@ -387,6 +412,7 @@ public:
     }
 
     /// Executes the command contract through the same project commit lane used by facade calls.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     handle(const core::contracts::CommandRequest& request) override {
         return std::visit([&](const auto& command) { return handle_command(command, request); }, request.payload);
@@ -394,6 +420,12 @@ public:
 
 private:
     /// Constructs a session from already-open infrastructure components.
+    /// @param config Durable project configuration used to open the session.
+    /// @param workers Shared worker pool used to schedule asynchronous work.
+    /// @param bus Event bus shared by the project sessions.
+    /// @param log Append-only event log that persists project changes.
+    /// @param projection_store SQLite projection store used by the project commit coordinator.
+    /// @param projection Projection that receives committed event state.
     ProjectSession(ProjectConfig config, std::shared_ptr<workers::WorkerPool> workers,
                    std::shared_ptr<event_bus::EventBus> bus, std::shared_ptr<event_store::AppendOnlyLog> log,
                    std::shared_ptr<storage::SqliteProjectionStore> projection_store,
@@ -405,6 +437,8 @@ private:
           scheduler_(analyzer_registry_, workers_) {}
 
     /// Appends drafts and applies them through the coordinator while updating lifecycle revision.
+    /// @param drafts Event drafts to append and apply in one commit.
+    /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::contracts::AppendResult> commit(std::span<const core::events::EventDraft> drafts,
                                                                      std::optional<core::Revision> expected) {
         telemetry::Span span{"project.event_commit", telemetry::current_operation_id(), telemetry::SpanKind::internal,
@@ -421,8 +455,12 @@ private:
     }
 
     /// Decodes a bounded entry-point window using the canonical Sleigh service.
-    [[nodiscard]] core::Result<core::contracts::DecodeBatchResult>
-    decode_entry(core::Address entry, const core::CorrelationId&, std::optional<core::Address> upper_bound) const {
+    /// @param entry Function entry address to decode.
+    /// @param upper_bound Optional exclusive address bound for the decode range.
+    [[nodiscard]] core::Result<core::contracts::DecodeBatchResult> decode_entry(
+        core::Address entry,
+        const core::CorrelationId& /* Correlation identity attached to decoded instructions and emitted events. */,
+        std::optional<core::Address> upper_bound) const {
         if (!decoder_)
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::resource_unavailable, "Sleigh decoder is not initialized"));
@@ -467,6 +505,7 @@ private:
     }
 
     /// Returns a completed task containing a deterministic error without exposing a null task.
+    /// @param error Failure value to format or propagate.
     template <class T> [[nodiscard]] core::contracts::Task<T> submit_error(core::Error error) {
         auto submitted = workers_->submit(
             config_.id, core::contracts::WorkPriority::interactive,
@@ -477,9 +516,11 @@ private:
     }
 
     /// Handles one typed command payload and maps the result into a response.
+    /// @param request Typed request containing the caller's inputs for this operation.
     template <class Command>
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
-    handle_command(const Command&, const core::contracts::CommandRequest& request) {
+    handle_command(const Command& /* Command variant rejected when no specialized handler is available. */,
+                   const core::contracts::CommandRequest& request) {
         return core::contracts::CommandResponse{request.id,
                                                 core::contracts::CommandStatus::rejected,
                                                 std::nullopt,
@@ -493,8 +534,10 @@ private:
     }
 
     /// Dispatches the primary-load command through the lifecycle method.
-    [[nodiscard]] core::Result<core::contracts::CommandResponse>
-    handle_command(const core::contracts::LoadPrimaryBinary&, const core::contracts::CommandRequest& request) {
+    /// @param request Typed request containing the caller's inputs for this operation.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse> handle_command(
+        const core::contracts::LoadPrimaryBinary& /* Request to load the project's primary binary artifact. */,
+        const core::contracts::CommandRequest& request) {
         auto loaded = load_primary_binary();
         if (!loaded)
             return std::unexpected(loaded.error());
@@ -507,8 +550,10 @@ private:
     }
 
     /// Dispatches the analysis-start command through the lifecycle method.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
-    handle_command(const core::contracts::StartAnalysis&, const core::contracts::CommandRequest& request) {
+    handle_command(const core::contracts::StartAnalysis& /* Request to start the project's configured analysis run. */,
+                   const core::contracts::CommandRequest& request) {
         auto summary = analyze();
         if (!summary)
             return std::unexpected(summary.error());
@@ -521,6 +566,8 @@ private:
     }
 
     /// Routes a source-priority function rename through a durable function event.
+    /// @param command Typed command variant handled by this overload.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     handle_command(const core::contracts::RenameFunction& command, const core::contracts::CommandRequest& request) {
         auto current = projection_->function_at(command.function.entry);
@@ -542,6 +589,8 @@ private:
     }
 
     /// Persists a user-assigned function signature so subsequent decompilations receive the updated prototype.
+    /// @param command Typed command variant handled by this overload.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     handle_command(const core::contracts::AssignFunctionSignature& command,
                    const core::contracts::CommandRequest& request) {
@@ -565,6 +614,8 @@ private:
     }
 
     /// Routes a user-created function through the same function projection event as analysis output.
+    /// @param command Typed command variant handled by this overload.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     handle_command(const core::contracts::CreateFunction& command, const core::contracts::CommandRequest& request) {
         const auto draft = core::events::function_state_changed(config_.id, command.function, request.correlation,
@@ -581,6 +632,8 @@ private:
     }
 
     /// Runs a selected decompilation synchronously when explicitly requested as an inline command.
+    /// @param command Typed command variant handled by this overload.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     handle_command(const core::contracts::DecompileFunction& command, const core::contracts::CommandRequest& request) {
         auto result = decompile(command.function).get();
@@ -595,8 +648,10 @@ private:
     }
 
     /// Closes a session only after the command has passed through its owning project handler.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
-    handle_command(const core::contracts::CloseProject&, const core::contracts::CommandRequest& request) {
+    handle_command(const core::contracts::CloseProject& /* Request to close this project session. */,
+                   const core::contracts::CommandRequest& request) {
         close();
         return core::contracts::CommandResponse{request.id,
                                                 core::contracts::CommandStatus::completed,
@@ -606,22 +661,39 @@ private:
                                                 {}};
     }
 
+    /// The config associated with this project session.
     ProjectConfig config_;
+    /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
+    /// Mutable project state updated as events are committed.
     ProjectState state_;
+    /// Worker pool that runs analysis and decompilation work for the project.
     std::shared_ptr<workers::WorkerPool> workers_;
+    /// Event bus used to publish committed project changes.
     std::shared_ptr<event_bus::EventBus> bus_;
+    /// Append-only event log that persists committed project changes.
     std::shared_ptr<event_store::AppendOnlyLog> log_;
+    /// SQLite store that persists the current project projections.
     std::shared_ptr<storage::SqliteProjectionStore> projection_store_;
+    /// Software-model projection updated by committed events.
     std::shared_ptr<projections::SoftwareModelProjection> projection_;
+    /// Commit coordinator that serializes event and projection updates.
     projections::ProjectionCoordinator coordinator_;
+    /// Registry used to look up project analyzers.
     std::shared_ptr<recode::runtime::analysis::AnalyzerRegistry> analyzer_registry_;
+    /// Analysis scheduler that runs registered analyzers.
     recode::runtime::analysis::AnalysisScheduler scheduler_;
+    /// PE loader used to materialize the primary binary.
     pe_service::PeLoaderService loader_;
+    /// Binary image associated with the selected process or project.
     std::shared_ptr<pe_service::PeImage> image_;
+    /// P-code decoder used to interpret instruction bytes.
     std::shared_ptr<sleigh_service::SleighService> decoder_;
+    /// Decompiler service used to lift analyzed functions.
     std::shared_ptr<decompiler_service::DecompilerService> decompiler_;
+    /// Architecture resolved for the active project image.
     std::shared_ptr<const core::ArchitectureDescription> architecture_;
+    /// Next operation sequence number allocated by this project session.
     std::uint64_t next_operation_{1};
 };
 

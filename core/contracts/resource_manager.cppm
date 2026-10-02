@@ -13,6 +13,7 @@ public:
     virtual ~IResourceManager() = default;
 
     /// Verifies that an exact resource identity is available.
+    /// @param identity Resource identity used to select or validate the required resource.
     [[nodiscard]] virtual Result<void> require(const ResourceIdentity& identity) const = 0;
 
     /// Returns the deterministic identity of the configured resource set.

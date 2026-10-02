@@ -9,17 +9,29 @@ export namespace recode::core {
 
 /// Stores one canonical p-code operation independent of native engine ownership.
 struct PcodeOp {
+    /// P-code opcode represented by this operation.
     PcodeOpcode opcode{PcodeOpcode::unknown};
+    /// Output value or destination produced by this operation.
     std::optional<StorageLocation> output;
+    /// Input values consumed by the operation.
     std::vector<StorageLocation> inputs;
+    /// Address-space identity used for memory accesses.
     std::optional<AddressSpaceId> memory_space;
+    /// Zero-based position of this operation within its instruction.
     std::size_t sequence_index{};
+    /// Operand from which the value or operation was derived.
     std::optional<std::size_t> source_operand;
 
     /// Constructs an empty canonical operation.
     PcodeOp() = default;
 
     /// Constructs an operation from the canonical strongly typed opcode.
+    /// @param operation_opcode P-code opcode to validate or simplify.
+    /// @param operation_output Output varnode description for the P-code operation.
+    /// @param operation_inputs Input varnode descriptions consumed by the operation.
+    /// @param operation_memory_space Address-space name used by the operation memory access.
+    /// @param operation_sequence_index Sequence index of the P-code operation within its instruction.
+    /// @param operation_source_operand Operand index associated with the P-code operation.
     PcodeOp(PcodeOpcode operation_opcode, std::optional<StorageLocation> operation_output,
             std::vector<StorageLocation> operation_inputs,
             std::optional<AddressSpaceId> operation_memory_space = std::nullopt,
@@ -30,6 +42,12 @@ struct PcodeOp {
           source_operand(operation_source_operand) {}
 
     /// Constructs an operation from the numeric opcode form used by native provider fixtures.
+    /// @param operation_opcode P-code opcode to validate or simplify.
+    /// @param operation_output Output varnode description for the P-code operation.
+    /// @param operation_inputs Input varnode descriptions consumed by the operation.
+    /// @param operation_memory_space Address-space name used by the operation memory access.
+    /// @param operation_sequence_index Sequence index of the P-code operation within its instruction.
+    /// @param operation_source_operand Operand index associated with the P-code operation.
     PcodeOp(std::uint32_t operation_opcode, std::optional<StorageLocation> operation_output,
             std::vector<StorageLocation> operation_inputs,
             std::optional<AddressSpaceId> operation_memory_space = std::nullopt,
@@ -41,7 +59,9 @@ struct PcodeOp {
 
 /// Groups ordered p-code operations belonging to one instruction.
 struct PcodeSequence {
+    /// Address of the machine instruction that produced these p-code operations.
     Address instruction;
+    /// Ordered P-code operations represented by this value.
     std::vector<PcodeOp> operations;
 };
 

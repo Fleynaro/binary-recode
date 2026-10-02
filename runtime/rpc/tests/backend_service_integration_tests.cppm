@@ -23,6 +23,7 @@ namespace {
 namespace debugger_model = recode::core::debugger;
 
 /// Builds a JSON array containing owned strings for RPC request parameters.
+/// @param values Ordered values supplied to the encoder or query.
 [[nodiscard]] JsonValue::Array strings(std::initializer_list<std::string_view> values) {
     JsonValue::Array result;
     result.reserve(values.size());
@@ -32,6 +33,9 @@ namespace debugger_model = recode::core::debugger;
 }
 
 /// Verifies that an RPC callback fails with the documented code and message fragment.
+/// @param callback Callback invoked when the matching event or result is available.
+/// @param code Error or diagnostic code to include in the response.
+/// @param message_fragment Expected message text used to verify the RPC error response.
 template <typename Callback>
 void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view message_fragment) {
     try {
@@ -48,6 +52,8 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
 }
 
 /// Returns the first generated type summary with the requested stable ID.
+/// @param summaries Type summary values searched for the requested identity.
+/// @param id Stable identity of the item to look up or change.
 [[nodiscard]] const JsonValue& find_type_summary(const JsonValue& summaries, std::string_view id) {
     for (const auto& summary : summaries.array())
         if (summary.at("id").string() == id)
@@ -56,6 +62,7 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
 }
 
 /// Returns the first instruction row from a bounded listing page.
+/// @param listing_page Listing page whose first instruction is being inspected.
 [[nodiscard]] const JsonValue& first_instruction(const JsonValue& listing_page) {
     for (const auto& entry : listing_page.at("entries").array())
         if (entry.at("kind").string() == "instruction")
@@ -64,6 +71,8 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
 }
 
 /// Extracts one backend-provided half-open source range from generated text.
+/// @param source Source text to inspect or transform.
+/// @param range Address range to inspect or update.
 [[nodiscard]] std::string source_text_for_range(std::string_view source, const JsonValue& range) {
     std::vector<std::size_t> line_starts{0};
     for (std::size_t offset = 0; offset < source.size(); ++offset)
@@ -84,6 +93,7 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
 }
 
 /// Makes a generated source tree writable before temporary test-project cleanup.
+/// @param root Filesystem root whose permissions or generated files are being updated.
 void make_tree_writable(const std::filesystem::path& root) {
     std::error_code error;
     if (!std::filesystem::exists(root))
@@ -102,6 +112,7 @@ void make_tree_writable(const std::filesystem::path& root) {
 }
 
 /// Parses every Content-Length framed JSON document and rejects truncated or extra bytes.
+/// @param output Rendered output text to write or compare.
 [[nodiscard]] std::vector<JsonValue> parse_framed_output(std::string_view output) {
     std::vector<JsonValue> messages;
     std::size_t cursor = 0;
@@ -124,6 +135,7 @@ void make_tree_writable(const std::filesystem::path& root) {
 }
 
 /// Quotes a filesystem path for the Windows command interpreter used by the process test.
+/// @param path Filesystem path of the selected artifact or resource.
 [[nodiscard]] std::string shell_path(const std::filesystem::path& path) {
     return "\"" + path.string() + "\"";
 }
@@ -132,6 +144,7 @@ void make_tree_writable(const std::filesystem::path& root) {
 class DebugSessionCleanup final {
 public:
     /// Retains the shared backend service until the tracked sessions have been closed.
+    /// @param service Service instance whose lifecycle or state is being observed.
     explicit DebugSessionCleanup(BackendService& service) : service_{service} {}
 
     /// Clears the event publisher and closes or terminates every tracked debugger session.
@@ -147,12 +160,16 @@ public:
     }
 
     /// Adds one session ID and its required lifecycle action after successful session creation.
+    /// @param session_id Debugger session identity to look up or update.
+    /// @param action Cleanup action to run when the debugger session closes.
     void track(std::string session_id, std::string action = "terminate") {
         session_ids_.emplace_back(std::move(session_id), std::move(action));
     }
 
 private:
+    /// Backend service used to close debugger sessions created by test cases.
     BackendService& service_;
+    /// Backend and frontend session identity pairs to close during cleanup.
     std::vector<std::pair<std::string, std::string>> session_ids_;
 };
 
@@ -160,6 +177,9 @@ private:
 class ListingBreakpointCleanup final {
 public:
     /// Retains the service and static breakpoint identity that must be disabled during cleanup.
+    /// @param service Service instance whose lifecycle or state is being observed.
+    /// @param entry_id Stable listing entry identity associated with the breakpoint.
+    /// @param address Target address text used to create and later remove the breakpoint.
     ListingBreakpointCleanup(BackendService& service, std::string entry_id, std::string address)
         : service_{service}, entry_id_{std::move(entry_id)}, address_{std::move(address)} {}
 
@@ -173,8 +193,11 @@ public:
     }
 
 private:
+    /// Backend service used to disable the test breakpoint during cleanup.
     BackendService& service_;
+    /// Text representing the entry ID in this listing breakpoint cleanup.
     std::string entry_id_;
+    /// Program address associated with this value.
     std::string address_;
 };
 
@@ -183,6 +206,7 @@ private:
 class AttachTarget final {
 public:
     /// Creates the requested target without inheriting handles from the test runner.
+    /// @param executable The executable input used by attach target.
     explicit AttachTarget(const std::filesystem::path& executable) {
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
@@ -221,10 +245,14 @@ public:
     }
 
 private:
+    /// Windows process and primary-thread handles retained for attach-target test cleanup.
     PROCESS_INFORMATION process_{};
 };
 
 /// Waits briefly for at least the requested number of asynchronous debugger events.
+/// @param count Atomic count of debugger notifications observed so far.
+/// @param expected Minimum number of notifications required before returning.
+/// @param timeout Maximum time allowed for the operation.
 [[nodiscard]] bool wait_for_debug_notifications(const std::atomic_size_t& count, std::size_t expected,
                                                 std::chrono::milliseconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -238,9 +266,12 @@ private:
 class HttpRpcTestClient final {
 public:
     /// Binds one test client to the shared stdio/HTTP request dispatcher.
+    /// @param server RPC server instance being configured.
     explicit HttpRpcTestClient(Server& server) : server_{server} {}
 
     /// Dispatches one metadata-bearing JSON-RPC request with the production HTTP transport label.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue handle(std::string_view method, const JsonValue& params) {
         auto request_params = params;
         const auto current_id = request_id_.fetch_add(1U, std::memory_order_relaxed) + 1U;
@@ -267,6 +298,7 @@ public:
     }
 
 private:
+    /// HTTP test server that dispatches this client’s JSON-RPC requests.
     Server& server_;
     /// Gives concurrent test requests unique JSON-RPC IDs without coupling their dispatch order.
     std::atomic_uint64_t request_id_{};
@@ -451,6 +483,7 @@ protected:
     }
 
     /// Returns the stable projected function ID for an exact native entry address.
+    /// @param entry Function entry address to decode.
     [[nodiscard]] static std::string function_id_at_entry(std::string_view entry) {
         const auto functions = service().handle("workspace/load", object({})).at("functions").array();
         for (const auto& function : functions)
@@ -468,6 +501,9 @@ protected:
     }
 
     /// Creates a complete structure descriptor used by type mutation tests.
+    /// @param id Stable identity of the item to look up or change.
+    /// @param name Name to resolve, look up, or assign.
+    /// @param file_id Stable identity of the generated file to update or remove.
     [[nodiscard]] static JsonValue structure_descriptor(std::string id, std::string name, std::string file_id) {
         return object({{"id", std::move(id)},
                        {"name", std::move(name)},
@@ -495,6 +531,9 @@ protected:
     }
 
     /// Creates an enum descriptor with signed values and duplicate-safe member IDs.
+    /// @param id Stable identity of the item to look up or change.
+    /// @param name Name to resolve, look up, or assign.
+    /// @param file_id Stable identity of the generated file to update or remove.
     [[nodiscard]] static JsonValue enum_descriptor(std::string id, std::string name, std::string file_id) {
         return object(
             {{"id", std::move(id)},
@@ -512,6 +551,9 @@ protected:
     }
 
     /// Creates a function-signature descriptor with a parameter and calling-convention metadata.
+    /// @param id Stable identity of the item to look up or change.
+    /// @param name Name to resolve, look up, or assign.
+    /// @param file_id Stable identity of the generated file to update or remove.
     [[nodiscard]] static JsonValue signature_descriptor(std::string id, std::string name, std::string file_id) {
         const auto parameter = object({{"id", "parameter.rpc.value"},
                                        {"name", "value"},
@@ -535,15 +577,25 @@ protected:
                        {"functionSignature", signature}});
     }
 
+    /// Backend service shared by integration-test cases in this fixture.
     inline static std::unique_ptr<BackendService> service_;
+    /// Path to the binary fixture used by the integration-test suite.
     inline static std::filesystem::path fixture_path_;
+    /// Temporary project directory currently used by the shared fixture.
     inline static std::filesystem::path project_root_;
+    /// Temporary project directories that fixture cleanup must remove.
     inline static std::vector<std::filesystem::path> project_roots_;
+    /// Authentication token supplied to RPC requests made by this test suite.
     inline static std::string suite_token_;
+    /// Diagnostic captured when shared fixture setup fails.
     inline static std::string setup_error_;
+    /// Diagnostic captured when shared fixture analysis fails.
     inline static std::string analysis_error_;
+    /// Cached JSON result returned by the shared fixture analysis.
     inline static JsonValue analysis_result_;
+    /// Indicates that shared fixture analysis completed successfully.
     inline static bool analyzed_{};
+    /// Number of project reopen operations recorded by the fixture.
     inline static std::uint32_t reopen_count_{};
 };
 

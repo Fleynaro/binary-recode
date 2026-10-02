@@ -10,10 +10,15 @@ using recode::runtime::rpc::JsonValue;
 /// Describes source paths changed or invalidated by one successful canonical or presentation mutation.
 /// `source_version` includes process-local overlays; `revision` is present only when a canonical event revision exists.
 struct ArtifactChangeSet final {
+    /// Project-relative file paths whose generated content changed.
     std::vector<std::string> changed_files;
+    /// Project-relative file paths removed from generated output.
     std::vector<std::string> removed_files;
+    /// Project-relative file paths whose cached content must be discarded.
     std::vector<std::string> invalidated_files;
+    /// Source version recorded for this artifact change set.
     std::uint64_t source_version{};
+    /// Project revision associated with this snapshot.
     std::optional<std::uint64_t> revision;
 
     /// Serializes the existing JSON-RPC source change fields while preserving input path order.

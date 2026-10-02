@@ -13,14 +13,23 @@ namespace core = recode::core;
 /// Supplies canonical values and existing source renderers to the source-map DTO builder.
 /// Spans and callbacks are borrowed for one serialized request and must remain valid until `map` returns.
 struct SourceMappingContext final {
+    /// Root directory that contains the project files and generated sources.
     std::string_view project_root;
+    /// Source version recorded for this source mapping context.
     std::uint64_t source_version{};
+    /// Whether the source-mapping request has an open project session.
     bool project_open{};
+    /// Generated files that contain projected data type declarations.
     std::span<const core::DataTypeFileBinding> data_type_files;
+    /// Projected function records owned or indexed by this value.
     std::span<const core::FunctionSnapshot> functions;
+    /// Callback that resolves a data-type identity to its descriptor.
     std::function<std::optional<core::DataTypeDescriptor>(std::string_view)> find_type;
+    /// Callback that renders the selected type descriptors as a generated file.
     std::function<std::string(const std::vector<core::DataTypeDescriptor>&, std::string_view)> render_type_file;
+    /// Callback that returns generated-source entries for global symbols.
     std::function<JsonValue::Array()> global_entries;
+    /// Callback that builds generated-source entries for a function.
     std::function<JsonValue(const core::FunctionSnapshot&, std::string_view, bool)> function_entries;
 };
 
@@ -241,6 +250,7 @@ public:
 
 private:
     /// Splits generated UTF-8 text into line views copied as strings for stable range calculations.
+    /// @param source Source text to inspect or transform.
     [[nodiscard]] static std::vector<std::string> split_lines(std::string_view source) {
         std::vector<std::string> lines;
         std::size_t cursor = 0U;
@@ -256,6 +266,10 @@ private:
     }
 
     /// Creates the established half-open line/character range DTO for one generated identifier or literal.
+    /// @param start_line One-based starting line of the source range.
+    /// @param start_character Zero-based starting character within the source line.
+    /// @param end_line One-based ending line of the source range.
+    /// @param end_character Zero-based ending character within the source line.
     [[nodiscard]] static JsonValue source_range(std::uint32_t start_line, std::uint32_t start_character,
                                                 std::uint32_t end_line, std::uint32_t end_character) {
         return object({{"startLine", static_cast<std::int64_t>(start_line)},

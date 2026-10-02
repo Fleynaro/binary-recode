@@ -99,7 +99,9 @@ public:
 
         /// Couples one PE export-derived function snapshot with its bounded decode batch.
         struct FunctionSeed {
+            /// Function identity or snapshot to which this value applies.
             core::FunctionSnapshot function;
+            /// The body associated with this function seed.
             core::contracts::DecodeBatchResult body;
         };
         std::vector<FunctionSeed> seeds;

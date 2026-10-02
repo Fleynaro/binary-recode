@@ -291,7 +291,9 @@ public:
     }
 
 private:
+    /// Generated function artifacts cached by their stable cache keys.
     mutable std::map<std::string, GeneratedFunctionArtifact> artifacts_;
+    /// Generated global symbols indexed by their stable identities.
     mutable std::map<std::string, GeneratedGlobalSymbol> generated_global_symbols_;
 };
 

@@ -8,6 +8,9 @@ import recode.core.memory_region;
 export namespace recode::core::events {
 
 /// Creates a loader-owned mapped-memory state event.
+/// @param project Project identity that scopes this operation.
+/// @param region Memory region whose state is being recorded.
+/// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft memory_state_changed(const ProjectId& project, const MemoryRegion& region,
                                                      const CorrelationId& correlation) {
     return EventDraft{project,

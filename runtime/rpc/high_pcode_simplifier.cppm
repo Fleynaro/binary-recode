@@ -18,32 +18,45 @@ namespace {
 
 /// Describes one pure COPY edge that can be removed without changing fan-out or storage meaning.
 struct CopyAliasCandidate final {
+    /// Logical operation identity propagated across runtime boundaries.
     std::string operation_id;
+    /// Instruction address containing the removable COPY operation.
     std::string operation_address;
+    /// Output value identity produced by the COPY operation.
     std::string output_value_id;
+    /// Input value identity that the COPY operation aliases.
     std::string input_value_id;
 };
 
 /// Describes the original nodes and operations represented by one resolved alias path.
 struct ResolvedAlias final {
+    /// Original source value identity reached by following the COPY chain.
     std::string source_value_id;
+    /// Original value identities in the copy chain collapsed into this alias.
     std::vector<std::string> original_value_ids;
+    /// P-code operation identities bypassed while resolving this alias.
     std::vector<std::string> bypassed_operation_ids;
+    /// Instruction addresses containing the bypassed P-code operations.
     std::vector<std::string> bypassed_operation_addresses;
 };
 
 /// Associates each removed temporary value with the stable operation and source that absorb its identity.
 struct AliasIdentity final {
+    /// Temporary value identity being mapped to its surviving operation.
     std::string value_id;
+    /// Logical operation identity propagated across runtime boundaries.
     std::string operation_id;
 };
 
 /// Returns a required string field from a backend-produced JSON object.
+/// @param value JSON value to encode, validate, or store.
+/// @param name Name to resolve, look up, or assign.
 [[nodiscard]] const std::string& string_member(const JsonValue& value, std::string_view name) {
     return value.at(name).string();
 }
 
 /// Returns true when an optional HighVariable or source-symbol field identifies user-visible storage.
+/// @param value JSON value to encode, validate, or store.
 [[nodiscard]] bool has_semantic_identity(const JsonValue& value) {
     for (const std::string_view name : {"highVariable", "symbolId", "symbolName"}) {
         const auto* member = value.find(name);
@@ -54,6 +67,7 @@ struct AliasIdentity final {
 }
 
 /// Rejects operations whose memory, control, call, merge, or type semantics must remain visible.
+/// @param operation JSON operation value to validate and dispatch.
 [[nodiscard]] bool is_semantic_boundary(const JsonValue& operation) {
     const auto& category = string_member(operation, "category");
     if (category == "memory" || category == "call" || category == "branch" || category == "merge" || category == "cast")
@@ -66,11 +80,15 @@ struct AliasIdentity final {
 }
 
 /// Allows transparent copies to feed a return directly while retaining other semantic boundaries.
+/// @param consumer P-code consumer operation that determines whether contraction is safe.
 [[nodiscard]] bool allows_copy_contraction_at_consumer(const JsonValue& consumer) {
     return !is_semantic_boundary(consumer) || string_member(consumer, "opcode") == "RETURN";
 }
 
 /// Resolves one already-vetted alias path iteratively to avoid recursion and repeated graph-wide analysis.
+/// @param value_id P-code value identity to resolve through the alias map.
+/// @param candidates Candidate values to filter or select from.
+/// @param removable Copy-chain aliases eligible for removal after contraction.
 [[nodiscard]] ResolvedAlias resolve_alias(std::string_view value_id,
                                           const std::unordered_map<std::string, CopyAliasCandidate>& candidates,
                                           const std::unordered_set<std::string>& removable) {
@@ -95,6 +113,7 @@ struct AliasIdentity final {
 }
 
 /// Finds all acyclic candidate aliases in linear time and conservatively excludes paths leading into loops.
+/// @param candidates Candidate values to filter or select from.
 [[nodiscard]] std::unordered_set<std::string>
 find_removable_aliases(const std::unordered_map<std::string, CopyAliasCandidate>& candidates) {
     std::unordered_map<std::string, std::uint8_t> state;
@@ -125,6 +144,7 @@ find_removable_aliases(const std::unordered_map<std::string, CopyAliasCandidate>
 }
 
 /// Converts stable string identities to the JSON array representation shared with the frontend.
+/// @param values Ordered values supplied to the encoder or query.
 [[nodiscard]] JsonValue string_array(const std::vector<std::string>& values) {
     JsonValue::Array result;
     result.reserve(values.size());
@@ -134,6 +154,9 @@ find_removable_aliases(const std::unordered_map<std::string, CopyAliasCandidate>
 }
 
 /// Creates node provenance fields without changing the node's stable identity or semantic metadata.
+/// @param node JSON graph node to augment with provenance metadata.
+/// @param operation_ids P-code operation identities attached to the provenance entry.
+/// @param value_ids P-code value identities attached to the provenance entry.
 void attach_node_provenance(JsonValue& node, std::vector<std::string> operation_ids,
                             std::vector<std::string> value_ids) {
     node.object().insert_or_assign("provenance", object({{"originalOperationIds", string_array(operation_ids)},
@@ -141,6 +164,7 @@ void attach_node_provenance(JsonValue& node, std::vector<std::string> operation_
 }
 
 /// Creates edge provenance for one rewritten operation input in original source-to-consumer order.
+/// @param alias Copy-chain alias to add to the simplification candidate set.
 [[nodiscard]] JsonValue input_provenance(const ResolvedAlias& alias) {
     return object({{"sourceValueId", alias.source_value_id},
                    {"originalValueIds", string_array(alias.original_value_ids)},
@@ -199,6 +223,7 @@ void attach_node_provenance(JsonValue& node, std::vector<std::string> operation_
 } // namespace
 
 /// Contracts safe COPY chains, records SSA provenance, and marks verified temporaries for labeled-edge rendering.
+/// @param full_graph Complete P-code graph before the simplification pass.
 JsonValue simplify_high_pcode_graph(const JsonValue& full_graph) {
     if (!full_graph.is_object() || !full_graph.at("operations").is_array() || !full_graph.at("values").is_array())
         throw std::invalid_argument("High P-Code graph must contain operation and value arrays");

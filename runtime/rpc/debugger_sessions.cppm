@@ -42,6 +42,7 @@ namespace debugger_detail {
 class ScopedProcessHandle final {
 public:
     /// Takes exclusive ownership of one native process or snapshot handle.
+    /// @param handle Native database, process, or socket handle owned by the wrapper.
     explicit ScopedProcessHandle(HANDLE handle) noexcept : handle_(handle) {}
 
     /// Closes a valid owned handle exactly once.
@@ -51,10 +52,12 @@ public:
     }
 
     /// Prevents copying native handle ownership.
-    ScopedProcessHandle(const ScopedProcessHandle&) = delete;
+    ScopedProcessHandle(
+        const ScopedProcessHandle& /* Source wrapper whose native handle ownership cannot be copied. */) = delete;
 
     /// Prevents copying native handle ownership.
-    ScopedProcessHandle& operator=(const ScopedProcessHandle&) = delete;
+    ScopedProcessHandle& operator=(
+        const ScopedProcessHandle& /* Source wrapper whose native handle ownership cannot be reassigned. */) = delete;
 
     /// Returns the underlying handle without transferring ownership.
     [[nodiscard]] HANDLE get() const noexcept {
@@ -67,10 +70,12 @@ public:
     }
 
 private:
+    /// Owned Windows handle closed when this scoped wrapper is destroyed.
     HANDLE handle_{};
 };
 
 /// Converts a bounded Windows process image path to UTF-8 for the JSON-RPC contract.
+/// @param image Binary image whose symbols or instructions are being processed.
 [[nodiscard]] inline std::string process_image_utf8(std::wstring_view image) {
     if (image.empty())
         return {};
@@ -176,6 +181,7 @@ using protocol::optional_unsigned_decimal;
 using protocol::required_string;
 
 /// Converts a portable error into a JSON-RPC diagnostic with remediation metadata.
+/// @param error Failure value to format or propagate.
 [[noreturn]] inline void throw_error(const core::Error& error) {
     auto code = -32001;
     switch (error.code) {
@@ -211,6 +217,7 @@ using protocol::required_string;
 }
 
 /// Returns a successful portable result or raises its structured RPC diagnostic.
+/// @param result Result value to inspect or return.
 template <class Value> [[nodiscard]] inline Value require_result(core::Result<Value> result) {
     if (!result)
         throw_error(result.error());
@@ -218,12 +225,14 @@ template <class Value> [[nodiscard]] inline Value require_result(core::Result<Va
 }
 
 /// Requires a successful void operation or raises its structured RPC diagnostic.
+/// @param result Result value to inspect or return.
 inline void require_result(core::Result<void> result) {
     if (!result)
         throw_error(result.error());
 }
 
 /// Parses a hexadecimal address while preserving the core's named address space.
+/// @param value Address text to parse while preserving the selected address space.
 [[nodiscard]] inline core::Address parse_address(std::string_view value) {
     auto digits = value;
     if (digits.starts_with("ram:"))
@@ -240,6 +249,7 @@ inline void require_result(core::Result<void> result) {
 }
 
 /// Parses bounded hexadecimal byte strings without accepting odd nibbles or separators.
+/// @param value Hexadecimal byte text to decode.
 [[nodiscard]] inline std::vector<core::Byte> parse_bytes(std::string_view value) {
     if (value.starts_with("0x") || value.starts_with("0X"))
         value.remove_prefix(2U);
@@ -272,6 +282,7 @@ public:
     using EventPublisher = std::function<void(JsonValue)>;
 
     /// Initializes optional debugger factories while reserving direct live sessions for private workers.
+    /// @param hosting Debugger worker-hosting mode selected for the registry.
     explicit DebugSessionRegistry(DebuggerSessionHosting hosting = DebuggerSessionHosting::managed_workers)
         : hosting_(hosting) {
         auto live = live_service::create_win_dbg_eng();
@@ -297,12 +308,15 @@ public:
     }
 
     /// Installs the callback used for asynchronous stdio notifications and clears it during shutdown.
+    /// @param publisher Event publisher used to notify runtime subscribers after commit.
     void set_event_publisher(EventPublisher publisher) {
         const std::scoped_lock lock(mutex_);
         publisher_ = std::move(publisher);
     }
 
     /// Dispatches a typed debugger RPC method without holding the project-service mutex.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue handle(std::string_view method, const JsonValue& params) {
         if (method.starts_with("debug/session/") && method != "debug/session/close") {
             if (const auto* session_id = params.find("sessionId"); session_id != nullptr && session_id->is_string()) {
@@ -466,28 +480,49 @@ private:
 
     /// Keeps one core handle, its event queue, and breakpoint ownership isolated from other sessions.
     struct SessionRecord final {
+        /// Identity assigned to this debugger session.
         std::string id;
         /// Publishes fully initialized session fields before concurrent readers enumerate or route this record.
         std::atomic_bool ready{};
+        /// Kind discriminator for the represented value.
         SessionKind kind{SessionKind::live};
+        /// Live debugger session owned by this record.
         std::shared_ptr<debugger_contracts::ILiveDebugSession> live;
+        /// Isolated debugger worker that hosts this record's live session.
         std::shared_ptr<DebuggerWorker> worker;
+        /// Worker-local session identity mapped to the parent-visible session ID.
         std::string worker_session_id;
+        /// Maximum duration allowed for an operation routed through this debugger session.
         std::chrono::milliseconds operation_timeout{30'000};
+        /// Captured telemetry context restored by asynchronous work for this session.
         telemetry::ContextSnapshot operation_context;
+        /// Whether session cleanup is allowed to terminate the launched debuggee process.
         bool process_owned{};
+        /// Replay session represented by this record when the session uses a recorded trace.
         std::shared_ptr<debugger_contracts::IReplayDebugSession> trace;
+        /// Protects mutable session state while requests and continuation work run concurrently.
         std::mutex mutex;
+        /// Retained debugger event notifications awaiting delivery to polling clients.
         std::deque<JsonValue> events;
+        /// Engine breakpoints indexed by their session-local identities.
         std::map<std::uint64_t, model::Breakpoint> breakpoints;
+        /// Next session-local identity assigned to an emulated trace breakpoint.
         std::uint64_t next_trace_breakpoint_id{1U};
+        /// Breakpoint addresses grouped by their logical owner names.
         std::map<std::string, std::set<core::Address>> breakpoint_groups;
+        /// Logical breakpoint groups that currently own each address.
         std::map<core::Address, std::set<std::string>> breakpoint_owners;
+        /// Engine watchpoints indexed by their session-local identities.
         std::map<std::uint64_t, model::Watchpoint> watchpoints;
+        /// Client-provided watchpoint labels indexed by watchpoint identity.
         std::map<std::uint64_t, std::string> watchpoint_names;
+        /// Most recent stop reason observed for the session.
         std::optional<model::StopReason> last_stop;
+        /// Indicates that asynchronous continue processing is active.
         std::atomic_bool continuation_active{};
+        /// Indicates that an asynchronous source-line step is active.
         std::atomic_bool line_step_active{};
+        /// Worker thread that advances an asynchronous continue operation.
         std::jthread continuation;
     };
 
@@ -561,6 +596,7 @@ private:
     }
 
     /// Creates an isolated live session and launches its executable to the first debugger stop.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue launch(const JsonValue& params) {
         telemetry::Span span{"debugger.launch", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "debugger"};
@@ -603,6 +639,7 @@ private:
     }
 
     /// Creates an isolated live session and attaches by the opaque operating-system process ID.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue attach(const JsonValue& params) {
         telemetry::Span span{"debugger.attach", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "debugger"};
@@ -640,6 +677,7 @@ private:
     }
 
     /// Opens one isolated recorded trace through the optional Windows TTD Replay service.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue open_trace(const JsonValue& params) {
         telemetry::Span span{"debugger.trace.open", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "debugger"};
@@ -675,6 +713,7 @@ private:
     }
 
     /// Closes one session using the requested live detach/terminate or replay-close policy.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue close_session(const JsonValue& params) {
         const auto record = find_session(debugger_detail::required_string(params, "sessionId", 128U));
         const auto worker = copy_worker(record);
@@ -714,6 +753,7 @@ private:
     }
 
     /// Returns lifecycle state and the current process/thread/instruction snapshots when stopped.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue session_state(const JsonValue& params) {
         const auto record = find_session_from(params);
         JsonValue::Object result{{"session", debugger_detail::serialize_session(
@@ -747,6 +787,7 @@ private:
     }
 
     /// Enumerates threads belonging to the selected process or current trace cursor.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue session_threads(const JsonValue& params) {
         const auto record = find_session_from(params);
         auto threads =
@@ -759,6 +800,7 @@ private:
     }
 
     /// Selects one target thread by its backend-neutral string identity.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue select_thread(const JsonValue& params) {
         const auto record = find_session_from(params);
         const model::ThreadId thread{debugger_detail::required_string(params, "threadId", 256U)};
@@ -768,6 +810,7 @@ private:
     }
 
     /// Enumerates every target register and pairs it with the sampled value when requested.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue session_registers(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto* thread_member = params.find("threadId");
@@ -797,6 +840,7 @@ private:
     }
 
     /// Walks one thread's stack with a caller-specified frame cap.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue session_stack_trace(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto* thread_member = params.find("threadId");
@@ -836,6 +880,7 @@ private:
     }
 
     /// Enumerates readable/writable/executable target memory regions.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue memory_regions(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto regions = debugger_detail::require_result(record->live ? record->live->memory_regions()
@@ -853,6 +898,7 @@ private:
     }
 
     /// Reads at most one MiB of target memory and reports transfer completeness.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue read_memory(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto address = debugger_detail::parse_address(debugger_detail::required_string(params, "address", 32U));
@@ -870,6 +916,7 @@ private:
     }
 
     /// Writes a bounded hexadecimal buffer to live memory and rejects writes to replay-only sessions.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue write_memory(const JsonValue& params) {
         const auto record = find_session_from(params);
         if (!record->live)
@@ -885,6 +932,7 @@ private:
     }
 
     /// Enumerates modules loaded in the current process or recorded trace.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue session_modules(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto modules =
@@ -897,6 +945,7 @@ private:
     }
 
     /// Resolves one target symbol through the current module and symbol service.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue resolve_symbol(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto name = debugger_detail::required_string(params, "name", 4'096U);
@@ -906,6 +955,7 @@ private:
     }
 
     /// Drains retained portable events for HTTP clients that cannot receive stdio notifications.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue session_events(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto maximum = debugger_detail::optional_bounded_integer(params, "maximumEvents", 256U, 1'024U);
@@ -922,6 +972,7 @@ private:
     }
 
     /// Starts a live continue task asynchronously so later pause requests remain dispatchable.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue continue_execution(const JsonValue& params) {
         const auto record = find_session_from(params);
         if (!record->live)
@@ -988,6 +1039,7 @@ private:
     }
 
     /// Interrupts an active live wait and returns the resulting stop reason.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue pause(const JsonValue& params) {
         const auto record = find_session_from(params);
         if (!record->live)
@@ -1001,6 +1053,7 @@ private:
     }
 
     /// Performs one live step or a replay step into, over, or out of the selected recorded thread.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue step(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto action = debugger_detail::optional_string(params, "action", "into", 16U);
@@ -1043,6 +1096,7 @@ private:
     }
 
     /// Steps over a bounded group of instructions while their runtime VAs remain mapped to one C source line.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue step_line(const JsonValue& params) {
         const auto record = find_session_from(params);
         if (!record->live)
@@ -1127,6 +1181,7 @@ private:
     }
 
     /// Lists session-local engine breakpoints together with their independent logical owners.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue session_breakpoints(const JsonValue& params) {
         const auto record = find_session_from(params);
         const std::scoped_lock lock(record->mutex);
@@ -1147,6 +1202,7 @@ private:
     }
 
     /// Replaces one breakpoint owner group and retains failed removals for a safe retry.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue set_breakpoint_group(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto group = debugger_detail::required_string(params, "groupId", 4'096U);
@@ -1206,8 +1262,11 @@ private:
         };
         /// Retains the removed engine record so failed reconfiguration can restore its previous behavior.
         struct ReplacedBreakpoint {
+            /// Address whose engine breakpoint is being temporarily replaced.
             core::Address address;
+            /// Original engine breakpoint state needed to restore the replacement.
             model::Breakpoint previous;
+            /// Logical breakpoint groups that owned the original breakpoint.
             std::set<std::string> owners;
         };
         std::vector<ReplacedBreakpoint> replaced;
@@ -1337,6 +1396,7 @@ private:
     }
 
     /// Enables or disables one active core code breakpoint by its session-local identity.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue enable_breakpoint(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto id = debugger_detail::optional_bounded_integer(params, "breakpointId", 0U,
@@ -1353,6 +1413,7 @@ private:
     }
 
     /// Removes one engine breakpoint and clears only the logical owners that refer to that identity.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue remove_breakpoint(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto id = debugger_detail::optional_bounded_integer(params, "breakpointId", 0U,
@@ -1377,6 +1438,7 @@ private:
     }
 
     /// Lists data watchpoints tracked by the selected live session.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue session_watchpoints(const JsonValue& params) {
         const auto record = find_session_from(params);
         if (!record->live)
@@ -1398,6 +1460,7 @@ private:
     }
 
     /// Adds a live data watchpoint with validated access and bounded byte length.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue add_watchpoint(const JsonValue& params) {
         const auto record = find_session_from(params);
         if (!record->live)
@@ -1437,6 +1500,7 @@ private:
     }
 
     /// Enables or disables a data watchpoint belonging to the selected session.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue enable_watchpoint(const JsonValue& params) {
         const auto record = find_session_from(params);
         if (!record->live)
@@ -1454,6 +1518,7 @@ private:
     }
 
     /// Removes a data watchpoint from the engine and the session-local registry.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue remove_watchpoint(const JsonValue& params) {
         const auto record = find_session_from(params);
         if (!record->live)
@@ -1471,6 +1536,8 @@ private:
     }
 
     /// Increments and retires the logical trace breakpoint at an execution-watchpoint address.
+    /// @param record Session record whose breakpoint hit state is updated.
+    /// @param address Address where the trace breakpoint was hit.
     [[nodiscard]] bool consume_trace_breakpoint_hit(SessionRecord& record, core::Address address) {
         const std::scoped_lock lock(record.mutex);
         const auto breakpoint = std::ranges::find_if(record.breakpoints, [&](const auto& item) {
@@ -1500,6 +1567,10 @@ private:
     }
 
     /// Starts one isolated worker and exposes its core live session through a stable parent-owned session ID.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param operation_timeout_ms Maximum debugger operation duration in milliseconds.
+    /// @param process_owned Whether the worker owns and may terminate the launched process.
     [[nodiscard]] JsonValue launch_in_worker(std::string_view method, const JsonValue& params,
                                              std::uint64_t operation_timeout_ms, bool process_owned) {
         auto record = std::make_shared<SessionRecord>();
@@ -1541,6 +1612,10 @@ private:
     }
 
     /// Rewrites the per-worker session identity in a routed request and its session-bearing result fields.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param record Session record that owns the worker request and pending request table.
+    /// @param worker Debugger worker that receives the forwarded request.
     [[nodiscard]] JsonValue forward_worker_request(std::string_view method, const JsonValue& params,
                                                    const std::shared_ptr<SessionRecord>& record,
                                                    const std::shared_ptr<DebuggerWorker>& worker) {
@@ -1572,6 +1647,9 @@ private:
     }
 
     /// Maps a worker event envelope to its parent session and publishes it through the backend server.
+    /// @param weak_record Weak reference to the telemetry record receiving the attribute.
+    /// @param parent_session_id Parent debugger-session identity attached to the notification.
+    /// @param notification JSON-RPC notification forwarded from the worker.
     void forward_worker_notification(const std::weak_ptr<SessionRecord>& weak_record,
                                      std::string_view parent_session_id, const JsonValue& notification) {
         const auto record = weak_record.lock();
@@ -1605,6 +1683,7 @@ private:
     }
 
     /// Creates and indexes a live core session before installing its event sink.
+    /// @param options Options that configure how this operation runs.
     [[nodiscard]] std::shared_ptr<SessionRecord> create_live_record(model::SessionOptions options) {
         const auto debugger = require_live_debugger();
         auto live = debugger_detail::require_result(debugger->create_session(std::move(options)));
@@ -1683,6 +1762,7 @@ private:
     }
 
     /// Looks up one session while retaining it beyond the registry lock's lifetime.
+    /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] std::shared_ptr<SessionRecord> find_session(std::string id) const {
         const std::scoped_lock lock(mutex_);
         const auto found = sessions_.find(id);
@@ -1694,23 +1774,27 @@ private:
     }
 
     /// Copies a worker reference under the session lock so close can safely retire it during concurrent RPC calls.
+    /// @param record Telemetry or event record to update.
     [[nodiscard]] std::shared_ptr<DebuggerWorker> copy_worker(const std::shared_ptr<SessionRecord>& record) const {
         const std::scoped_lock lock(record->mutex);
         return record->worker;
     }
 
     /// Parses the common session ID parameter and retains the matching session record.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] std::shared_ptr<SessionRecord> find_session_from(const JsonValue& params) const {
         return find_session(debugger_detail::required_string(params, "sessionId", 128U));
     }
 
     /// Removes one session from the registry without invalidating existing in-flight handles.
+    /// @param id Stable identity of the item to look up or change.
     void erase_session(std::string_view id) {
         const std::scoped_lock lock(mutex_);
         sessions_.erase(std::string{id});
     }
 
     /// Allocates an opaque monotonically increasing RPC identity across live and replay sessions.
+    /// @param kind Breakpoint or value kind to create.
     [[nodiscard]] std::string next_session_id(std::string_view kind) {
         return std::string{kind} + "-" + std::to_string(next_id_.fetch_add(1U, std::memory_order_relaxed));
     }
@@ -1740,6 +1824,10 @@ private:
     }
 
     /// Validates and copies a bounded array of string launch arguments.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param key Key identifying the attribute, header, or map entry to access.
+    /// @param maximum_count Maximum number of string elements accepted in the argument array.
+    /// @param maximum_length Maximum number of characters accepted for the string.
     [[nodiscard]] static std::vector<std::string> read_string_array(const JsonValue& params, std::string_view key,
                                                                     std::size_t maximum_count,
                                                                     std::size_t maximum_length) {
@@ -1759,6 +1847,10 @@ private:
     }
 
     /// Validates and copies bounded string-valued environment variables.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param key Key identifying the attribute, header, or map entry to access.
+    /// @param maximum_count Maximum number of entries accepted in the environment map.
+    /// @param maximum_length Maximum number of characters accepted in each environment key or value.
     [[nodiscard]] static std::map<std::string, std::string> read_string_map(const JsonValue& params,
                                                                             std::string_view key,
                                                                             std::size_t maximum_count,
@@ -1778,15 +1870,25 @@ private:
         return result;
     }
 
+    /// Protects the session registry, debugger factories, and event publisher from concurrent access.
     mutable std::mutex mutex_;
+    /// Optional live-debugger service used to create live sessions.
     std::shared_ptr<debugger_contracts::IDebugger> live_debugger_;
+    /// Optional trace-replay service used to create recorded sessions.
     std::shared_ptr<debugger_contracts::IReplayDebugger> trace_debugger_;
+    /// Diagnostic retained when the live-debugger service is unavailable.
     std::optional<core::Error> live_error_;
+    /// Diagnostic retained when the trace-replay service is unavailable.
     std::optional<core::Error> trace_error_;
+    /// Active debugger sessions indexed by their parent-visible session IDs.
     std::map<std::string, std::shared_ptr<SessionRecord>, std::less<>> sessions_;
+    /// Callback that publishes asynchronous debugger event notifications.
     EventPublisher publisher_;
+    /// Sequence value used to allocate the next parent-visible session ID.
     std::atomic<std::uint64_t> next_id_{1U};
+    /// Policy that selects how live debugger sessions are hosted.
     DebuggerSessionHosting hosting_;
+    /// Prevents new sessions while the registry closes its existing sessions.
     bool shutting_down_{};
 };
 

@@ -25,6 +25,7 @@ public:
     AddressSpaceId() = default;
 
     /// Constructs an identifier from a stable space name.
+    /// @param name Name to resolve, look up, or assign.
     AddressSpaceId(std::string name) : name_(std::move(name)) {}
 
     /// Returns the stable space name.
@@ -59,18 +60,27 @@ public:
     friend auto operator<=>(const AddressSpaceId&, const AddressSpaceId&) = default;
 
 private:
+    /// Canonical name used to identify this address space.
     std::string name_;
 };
 
 /// Describes immutable address-space properties needed by providers and serializers.
 struct AddressSpaceDescriptor {
+    /// Stable identity of this address space.
     AddressSpaceId id;
+    /// Kind discriminator for the represented value.
     AddressSpaceKind kind{AddressSpaceKind::other};
+    /// Number of bits used to represent offsets in this address space.
     std::uint32_t address_bits{64};
+    /// Number of bytes represented by one addressable offset unit.
     std::uint32_t addressable_unit_size{1};
+    /// Pointer width used for addresses in this space, in bytes.
     std::uint32_t pointer_size{8};
+    /// Whether values in this address space use big-endian byte order.
     bool big_endian{};
+    /// Whether offsets in this address space are interpreted as signed values.
     bool signed_offsets{};
+    /// Whether this is a physical memory address space.
     bool physical{};
 };
 
@@ -80,6 +90,8 @@ export namespace std {
 
 /// Hashes address-space IDs for provider indexes.
 template <> struct hash<recode::core::AddressSpaceId> {
+    /// Returns a hash value for the supplied strongly typed identifier.
+    /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] std::size_t operator()(const recode::core::AddressSpaceId& id) const noexcept {
         return std::hash<std::string>{}(id.name());
     }

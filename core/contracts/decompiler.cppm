@@ -14,8 +14,11 @@ export namespace recode::core::contracts {
 
 /// Bundles immutable providers for one native decompiler session.
 struct ProviderContext {
+    /// P-code provider used by the decompilation operation.
     std::shared_ptr<const IPCodeDecoder> pcode;
+    /// Read-only provider used to access program memory.
     std::shared_ptr<const IMemoryProvider> memory;
+    /// Project identity that scopes this value or operation.
     std::shared_ptr<const IProjectQuery> project;
     /// Supplies the same immutable architecture snapshot captured by analysis.
     std::shared_ptr<const ArchitectureDescription> architecture;
@@ -23,10 +26,15 @@ struct ProviderContext {
 
 /// Requests decompilation of one revision-stamped function snapshot.
 struct DecompileRequest {
+    /// Function identity or snapshot to which this value applies.
     FunctionSnapshot function;
+    /// Project revision captured for consistent read-only work.
     Revision read_revision;
+    /// Provider set used to resolve decompilation inputs.
     ProviderContext providers;
+    /// Whether the response includes generated C source text.
     bool include_text{true};
+    /// Whether the response includes control-flow details.
     bool include_control_flow{true};
 };
 
@@ -41,9 +49,12 @@ public:
     virtual ~IDecompiler() = default;
 
     /// Queues an expensive decompilation task.
+    /// @param request Typed request containing the caller's inputs for this operation.
+    /// @param context Operation context carrying cancellation and logical identity into this work.
     [[nodiscard]] virtual Task<Result<Decompilation>> decompile(DecompileRequest request, OperationContext context) = 0;
 
     /// Runs one explicitly synchronous test/CLI decompilation.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] virtual Result<Decompilation> decompile_now(const DecompileRequest& request) = 0;
 };
 

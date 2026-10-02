@@ -7,9 +7,13 @@ export namespace recode::runtime::rpc::http {
 /// Contains the validated request line and headers needed by the socket-level body reader.
 /// Header names are lower-case, values have HTTP optional whitespace removed, and the body remains unread.
 struct RequestHead final {
+    /// HTTP or RPC method name selected for dispatch.
     std::string method;
+    /// Target address or value affected by this operation.
     std::string target;
+    /// Normalized HTTP header names and their values.
     std::unordered_map<std::string, std::string> headers;
+    /// Number of bytes in the HTTP request body.
     std::size_t content_length{};
 };
 
@@ -84,12 +88,14 @@ public:
 
 private:
     /// Removes the CR left by `std::getline` when parsing HTTP CRLF-delimited lines.
+    /// @param line Source line or log line to process.
     static void remove_carriage_return(std::string& line) noexcept {
         if (!line.empty() && line.back() == '\r')
             line.pop_back();
     }
 
     /// Removes HTTP optional whitespace from both ends of one field value.
+    /// @param value HTTP field value whose optional whitespace is removed.
     [[nodiscard]] static std::string_view trim_optional_whitespace(std::string_view value) noexcept {
         while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
             value.remove_prefix(1U);
@@ -99,6 +105,7 @@ private:
     }
 
     /// Normalizes an ASCII field name for case-insensitive HTTP header lookup.
+    /// @param value HTTP field name to normalize for case-insensitive lookup.
     [[nodiscard]] static std::string lowercase_ascii(std::string_view value) {
         std::string result(value);
         std::ranges::transform(result, result.begin(),

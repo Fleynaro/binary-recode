@@ -14,8 +14,10 @@ using core::contracts::WorkPriority;
 
 /// Describes bounded shared-pool construction and shutdown behavior.
 struct WorkerPoolConfig {
+    /// Number of worker threads created by the pool.
     std::size_t worker_count{std::max<std::size_t>(
         1, std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() - 1 : 1)};
+    /// Maximum number of pending tasks held by the queue.
     std::size_t queue_capacity{256};
 };
 
@@ -23,6 +25,7 @@ struct WorkerPoolConfig {
 class WorkerPool final {
 public:
     /// Starts the configured worker threads and bounded queue.
+    /// @param config Worker-pool capacity and scheduling configuration.
     explicit WorkerPool(WorkerPoolConfig config = {})
         : capacity_(config.queue_capacity), worker_count_(std::max<std::size_t>(1, config.worker_count)) {
         if (capacity_ == 0)
@@ -38,10 +41,11 @@ public:
     }
 
     /// Prevents copying a thread-owning pool.
-    WorkerPool(const WorkerPool&) = delete;
+    WorkerPool(const WorkerPool& /* Source pool whose worker threads cannot be duplicated. */) = delete;
 
     /// Prevents copying a thread-owning pool.
-    WorkerPool& operator=(const WorkerPool&) = delete;
+    WorkerPool&
+    operator=(const WorkerPool& /* Source pool whose worker-thread ownership cannot be reassigned. */) = delete;
 
     /// Queues a callable with cancellation and captured context; optional capacity waiting is for bounded batches.
     ///
@@ -49,6 +53,11 @@ public:
     /// `wait_for_capacity` is true, only the submitting caller waits for queue space.
     /// It returns a task or a diagnostic if the pool is stopping or a non-blocking queue is full.
     /// Waiting callers are notified when a worker removes an item and do not occupy worker threads.
+    /// @param project Project identity that scopes this operation.
+    /// @param priority Scheduling priority assigned to the work.
+    /// @param callable Work function executed by the selected worker-pool task.
+    /// @param context Captured telemetry context to attach for the duration of this scope.
+    /// @param wait_for_capacity Whether submission waits for queue capacity before returning.
     template <class Callable>
     [[nodiscard]] auto submit(core::ProjectId project, WorkPriority priority, Callable&& callable,
                               telemetry::ContextSnapshot context = telemetry::capture_context(),
@@ -204,16 +213,24 @@ public:
 private:
     /// Represents one queued operation and its deterministic scheduling keys.
     struct WorkItem {
+        /// Project identity that scopes this value or operation.
         core::ProjectId project;
+        /// Scheduling priority assigned to the operation.
         WorkPriority priority;
+        /// Monotonic sequence number in the event or replay stream.
         std::uint64_t sequence;
+        /// Work function invoked by a worker after the item leaves the queue.
         std::function<void(std::size_t)> function;
+        /// Shared state used to cancel the task and observe its status.
         std::shared_ptr<contracts::OperationControl> control;
+        /// Context captured or propagated by this operation.
         telemetry::ContextSnapshot context;
+        /// Time at which this work item entered the queue.
         std::chrono::steady_clock::time_point enqueued_at;
     };
 
     /// Selects work by priority/sequence and executes it until shutdown and queue drain complete.
+    /// @param worker_index Zero-based index of the worker executing this loop.
     void worker_loop(std::size_t worker_index) {
         for (;;) {
             WorkItem item;
@@ -241,15 +258,25 @@ private:
         }
     }
 
+    /// Maximum number of queued operations accepted by the worker pool.
     std::size_t capacity_;
+    /// Number of worker threads owned by this pool.
     std::size_t worker_count_;
+    /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
+    /// Wakes workers when work is queued or shutdown begins.
     std::condition_variable condition_;
+    /// Wakes blocked submitters when queued work releases capacity.
     std::condition_variable capacity_condition_;
+    /// Number of submitters waiting for queue capacity.
     std::size_t capacity_waiters_{};
+    /// Worker threads owned by this pool and responsible for executing queued work.
     std::vector<std::thread> workers_;
+    /// Pending work items waiting for an available worker thread.
     std::vector<WorkItem> queue_;
+    /// Monotonic sequence number in the event or replay stream.
     std::uint64_t sequence_{};
+    /// Whether the pool rejects new tasks and is joining its workers.
     bool stopping_{};
 };
 

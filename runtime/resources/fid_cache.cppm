@@ -9,6 +9,7 @@ export namespace recode::runtime::resources {
 class FidCache final {
 public:
     /// Records the validated packed database identity.
+    /// @param identity Resource identity used to select or validate the required resource.
     void set(core::ResourceIdentity identity) {
         identity_ = std::move(identity);
     }
@@ -19,6 +20,7 @@ public:
     }
 
 private:
+    /// Resource-set identity associated with the cached Function ID database.
     std::optional<core::ResourceIdentity> identity_;
 };
 

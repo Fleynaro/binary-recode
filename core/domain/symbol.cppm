@@ -14,15 +14,25 @@ enum class SymbolKind : std::uint8_t { function, data, label, external, namespac
 
 /// Stores an immutable symbol snapshot with source-priority metadata.
 struct Symbol {
+    /// Stable identity of the project entity.
     EntityId id;
+    /// Program address associated with this value.
     std::optional<Address> address;
+    /// Identity assigned by the external debugger or resource.
     std::string external_identity;
+    /// Name used to identify, display, or resolve this value.
     std::string name;
+    /// Namespace containing the symbol or data type.
     std::string namespace_name;
+    /// Kind discriminator for the represented value.
     SymbolKind kind{SymbolKind::unknown};
+    /// Whether this is the primary symbol for the project entity.
     bool primary{};
+    /// Origin category that identifies how this symbol was created.
     SymbolSource source{SymbolSource::analysis};
+    /// Source priority recorded for this symbol.
     std::int32_t source_priority{};
+    /// Symbol identity replaced by this symbol.
     std::optional<EntityId> supersedes_symbol_id;
 };
 

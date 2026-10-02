@@ -8,6 +8,8 @@ import recode.core.identifiers;
 export namespace recode::core::events {
 
 /// Creates the immutable project creation event.
+/// @param project Project identity that scopes this operation.
+/// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft project_created(const ProjectId& project, const CorrelationId& correlation) {
     return EventDraft{
         project,     "project",    project.value(), "ProjectCreated",  1,
@@ -15,6 +17,9 @@ export namespace recode::core::events {
 }
 
 /// Creates an input-manifest update event with reproducibility metadata.
+/// @param project Project identity that scopes this operation.
+/// @param artifact Binary artifact to load into the project.
+/// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft project_inputs_changed(const ProjectId& project, const BinaryArtifact& artifact,
                                                        const CorrelationId& correlation) {
     return EventDraft{project,

@@ -22,6 +22,7 @@ namespace recode::runtime::tests {
 namespace {
 
 /// Creates a unique temporary project directory for one isolated persistence test.
+/// @param suffix Unique suffix added to the temporary project directory name.
 [[nodiscard]] std::filesystem::path temporary_project_path(std::string_view suffix) {
     const auto path = std::filesystem::temp_directory_path() / ("recode-runtime-" + std::string(suffix));
     std::error_code error;

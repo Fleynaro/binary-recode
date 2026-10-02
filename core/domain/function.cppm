@@ -13,26 +13,42 @@ export namespace recode::core {
 
 /// Identifies a function by project entity and entry address.
 struct FunctionKey {
+    /// Project entity associated with this value.
     EntityId entity;
+    /// Entry address of the function or image.
     Address entry;
     friend bool operator==(const FunctionKey&, const FunctionKey&) = default;
 };
 
 /// Stores the revision-stamped immutable state of one function entity.
 struct FunctionSnapshot {
+    /// Project entity and entry address that identify this function.
     FunctionKey key;
+    /// Name used to identify, display, or resolve this value.
     std::string name;
+    /// Namespace containing the symbol or data type.
     std::string namespace_name;
+    /// Address ranges occupied by the function's instructions.
     AddressRangeSet body;
+    /// Instruction addresses used to delimit the decoded function body.
     std::vector<std::uint64_t> instruction_starts;
+    /// Basic blocks that partition the function body.
     std::vector<BasicBlock> blocks;
+    /// Function entry reached by this thunk.
     std::optional<FunctionKey> thunk_target;
+    /// Whether the function is external to the loaded program image.
     bool external{};
+    /// Whether the function is known not to return to its caller.
     bool no_return{};
+    /// Stack-frame layout used to locate local variables.
     std::optional<VariableStorage> stack_frame;
+    /// Function signature applied to the function.
     std::optional<FunctionSignature> signature;
+    /// Local variables associated with the function snapshot.
     std::vector<VariableDescription> variables;
+    /// Origin label for the function snapshot, such as analysis or user input.
     std::string source;
+    /// Lifecycle status of the analysis run.
     std::string analysis_status;
 };
 

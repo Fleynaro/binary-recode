@@ -9,16 +9,23 @@ export namespace recode::core {
 
 /// Groups one or more physical storage pieces for an ABI value.
 struct VariableStorage {
+    /// Storage pieces assigned to the split value.
     std::vector<StorageLocation> pieces;
 };
 
 /// Describes one source/local/parameter variable without mutable manager state.
 struct VariableDescription {
+    /// Stable identity of the project entity.
     EntityId id;
+    /// Name used to identify, display, or resolve this value.
     std::string name;
+    /// Type descriptor associated with the value.
     DataTypeId type;
+    /// Storage location assigned to the represented variable or value.
     VariableStorage storage;
+    /// Origin label for this variable description.
     std::string source;
+    /// Whether this variable is isolated from other recovered storage.
     bool isolated{};
 };
 

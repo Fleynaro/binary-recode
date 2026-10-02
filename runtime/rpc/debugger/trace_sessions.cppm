@@ -41,6 +41,7 @@ struct TraceSessionContext final {
 class TraceSessionService final {
 public:
     /// Reports whether a method belongs to the replay-only session endpoint group.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
     [[nodiscard]] static bool handles(std::string_view method) noexcept {
         return method == "debug/session/trace/info" || method == "debug/session/trace/position" ||
                method == "debug/session/trace/seek" || method == "debug/session/trace/step" ||
@@ -72,6 +73,7 @@ public:
 
 private:
     /// Requires an available replay handle and returns its serialized trace metadata.
+    /// @param context Replay-session state used by the trace operation.
     [[nodiscard]] static JsonValue trace_info(const TraceSessionContext& context) {
         if (!context.trace)
             throw RpcError{-32002, "Trace metadata is available only for recorded sessions"};
@@ -80,6 +82,7 @@ private:
     }
 
     /// Serializes the opaque cursor location returned by the replay engine.
+    /// @param context Replay-session state used by the trace operation.
     [[nodiscard]] static JsonValue trace_position(const TraceSessionContext& context) {
         if (!context.trace)
             throw RpcError{-32002, "Trace positions are available only for recorded sessions"};
@@ -88,6 +91,8 @@ private:
     }
 
     /// Moves the replay cursor to an explicitly supplied opaque sequence/step pair.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param context Replay-session state used by the trace operation.
     [[nodiscard]] static JsonValue trace_seek(const JsonValue& params, const TraceSessionContext& context) {
         if (!context.trace)
             throw RpcError{-32002, "Trace seeking is available only for recorded sessions"};
@@ -98,6 +103,8 @@ private:
     }
 
     /// Advances or reverses the replay cursor by a bounded number of positions and records the outcome.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param context Replay-session state used by the trace operation.
     [[nodiscard]] static JsonValue trace_step(const JsonValue& params, const TraceSessionContext& context) {
         if (!context.trace)
             throw RpcError{-32002, "Trace stepping is available only for recorded sessions"};
@@ -117,6 +124,8 @@ private:
     }
 
     /// Continues replay until an enabled breakpoint, exception, or trace boundary.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param context Replay-session state used by the trace operation.
     [[nodiscard]] static JsonValue trace_continue(const JsonValue& params, const TraceSessionContext& context) {
         if (!context.trace)
             throw RpcError{-32002, "Trace continuation is available only for recorded sessions"};
@@ -140,6 +149,8 @@ private:
     }
 
     /// Searches one replay trace in either direction for a bounded memory access query.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param context Replay-session state used by the trace operation.
     [[nodiscard]] static JsonValue trace_watchpoint(const JsonValue& params, const TraceSessionContext& context) {
         if (!context.trace)
             throw RpcError{-32002, "Trace watchpoint search is available only for recorded sessions"};

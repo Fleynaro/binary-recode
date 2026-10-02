@@ -14,15 +14,18 @@ public:
     virtual ~IProjection() = default;
 
     /// Applies one event idempotently and advances the checkpoint.
+    /// @param event Committed event envelope to encode, apply, or inspect.
     [[nodiscard]] virtual Result<void> apply(const events::EventEnvelope& event) = 0;
 
     /// Applies a committed batch in global-sequence order.
+    /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] virtual Result<void> apply_batch(std::span<const events::EventEnvelope> events) = 0;
 
     /// Returns the last event sequence applied to the projection.
     [[nodiscard]] virtual Revision checkpoint() const = 0;
 
     /// Rebuilds the projection from an empty state and supplied history.
+    /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] virtual Result<void> rebuild(std::span<const events::EventEnvelope> events) = 0;
 };
 
@@ -33,12 +36,15 @@ public:
     virtual ~IProjectionStore() = default;
 
     /// Opens or initializes the current projection.
+    /// @param project Project identity that scopes this operation.
     [[nodiscard]] virtual Result<void> open(const ProjectId& project) = 0;
 
     /// Persists one applied event and its checkpoint.
+    /// @param event Committed event envelope to encode, apply, or inspect.
     [[nodiscard]] virtual Result<void> persist(const events::EventEnvelope& event) = 0;
 
     /// Returns the durable projection checkpoint.
+    /// @param project Project identity that scopes this operation.
     [[nodiscard]] virtual Result<Revision> checkpoint(const ProjectId& project) const = 0;
 
     /// Flushes current projection writes.

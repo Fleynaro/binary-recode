@@ -16,13 +16,17 @@ public:
     virtual ~IEventBus() = default;
 
     /// Subscribes a callback for one project and returns its handle.
+    /// @param project Project identity that scopes this operation.
+    /// @param callback Callback invoked when the matching event or result is available.
     [[nodiscard]] virtual SubscriptionId subscribe(const ProjectId& project,
                                                    std::function<void(const events::EventEnvelope&)> callback) = 0;
 
     /// Removes a subscription without affecting event history.
+    /// @param subscription Subscription identity to remove from the event bus.
     virtual void unsubscribe(SubscriptionId subscription) = 0;
 
     /// Publishes already-committed events in sequence order.
+    /// @param events Committed event envelopes considered by this operation.
     virtual void publish(std::span<const events::EventEnvelope> events) = 0;
 };
 

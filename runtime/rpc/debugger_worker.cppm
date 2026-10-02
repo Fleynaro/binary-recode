@@ -20,6 +20,7 @@ public:
     using NotificationHandler = std::function<void(const JsonValue&)>;
 
     /// Starts the sibling debugger worker and routes its asynchronous JSON-RPC notifications to the owner.
+    /// @param notification_handler Callback that receives worker notifications.
     explicit DebuggerWorker(NotificationHandler notification_handler)
         : notification_handler_(std::move(notification_handler)) {
 #if defined(_WIN32)
@@ -36,10 +37,11 @@ public:
     }
 
     /// Prevents copying native process and pipe handles.
-    DebuggerWorker(const DebuggerWorker&) = delete;
+    DebuggerWorker(const DebuggerWorker& /* Source worker whose process and pipe handles cannot be copied. */) = delete;
 
     /// Prevents assigning native process and pipe handles.
-    DebuggerWorker& operator=(const DebuggerWorker&) = delete;
+    DebuggerWorker&
+    operator=(const DebuggerWorker& /* Source worker whose process and pipe handles cannot be reassigned. */) = delete;
 
     /// Returns whether the helper executable is present beside the current process image.
     [[nodiscard]] static bool is_available() noexcept {
@@ -55,6 +57,9 @@ public:
     }
 
     /// Sends one request and waits for its matching response while the reader continues forwarding notifications.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param timeout Maximum time allowed for the operation.
     [[nodiscard]] JsonValue request(std::string_view method, const JsonValue& params,
                                     std::chrono::milliseconds timeout = std::chrono::seconds{35}) {
 #if !defined(_WIN32)
@@ -252,6 +257,7 @@ private:
     }
 
     /// Quotes the helper path for CreateProcessW without interpreting shell metacharacters.
+    /// @param value Text value to normalize, encode, or store.
     [[nodiscard]] static std::wstring quote_path(std::wstring value) {
         std::wstring quoted{L"\""};
         std::size_t slashes{};
@@ -273,6 +279,7 @@ private:
     }
 
     /// Returns a bounded Win32 diagnostic for one native worker operation.
+    /// @param operation P-code operation or JSON operation value to inspect.
     [[nodiscard]] static std::system_error win32_error(std::string_view operation) {
         return std::system_error(static_cast<int>(GetLastError()), std::system_category(), std::string{operation});
     }
@@ -283,6 +290,9 @@ private:
     }
 
     /// Writes one JSON-RPC request using the same Content-Length framing as the backend stdio transport.
+    /// @param request_id Pending JSON-RPC request identity to complete with an error.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     void write_request(std::string_view request_id, std::string_view method, const JsonValue& params) {
         auto body = object({{"jsonrpc", "2.0"},
                             {"id", std::string{request_id}},
@@ -303,6 +313,8 @@ private:
     }
 
     /// Reads the exact requested number of bytes from the worker pipe, returning false only on clean EOF.
+    /// @param destination The destination input used to identify or retrieve the requested value.
+    /// @param size Number of bytes to read, write, or validate.
     [[nodiscard]] bool read_exact(char* destination, std::size_t size) {
         std::size_t offset{};
         while (offset < size) {
@@ -395,6 +407,8 @@ private:
     }
 
     /// Completes one timed-out request exceptionally after removing it from the correlation table.
+    /// @param request_id Pending JSON-RPC request identity to complete with an error.
+    /// @param message Message text to include in the diagnostic or log record.
     void fail_pending(std::string_view request_id, std::string message) noexcept {
         std::shared_ptr<std::promise<JsonValue>> promise;
         {
@@ -412,6 +426,7 @@ private:
     }
 
     /// Fails all pending calls once the worker pipe reaches EOF or becomes malformed.
+    /// @param message Message text to include in the diagnostic or log record.
     void fail_all_pending(std::string message) noexcept {
         std::map<std::string, std::shared_ptr<std::promise<JsonValue>>, std::less<>> pending;
         {
@@ -427,17 +442,28 @@ private:
         }
     }
 
+    /// Handle to the spawned debugger worker process on Windows.
     HANDLE process_{};
+    /// Parent-owned pipe handle used to send framed requests to the worker.
     HANDLE stdin_write_{};
+    /// Parent-owned pipe handle used to read framed worker responses.
     HANDLE stdout_read_{};
+    /// Thread that reads worker responses and dispatches notifications.
     std::jthread reader_;
 #endif
+    /// Callback that forwards asynchronous worker notifications to the owner.
     NotificationHandler notification_handler_;
+    /// Sequence value used to assign each outgoing RPC request a unique identity.
     std::atomic<std::uint64_t> next_request_{1U};
+    /// Indicates that graceful worker shutdown has started.
     std::atomic_bool closing_{};
+    /// Indicates that worker process and pipe cleanup has completed.
     std::atomic_bool finalized_{};
+    /// Serializes writes to the worker request pipe.
     std::mutex write_mutex_;
+    /// Protects the table of requests waiting for worker responses.
     std::mutex pending_mutex_;
+    /// Response promises indexed by their worker request identities.
     std::map<std::string, std::shared_ptr<std::promise<JsonValue>>, std::less<>> pending_;
 };
 

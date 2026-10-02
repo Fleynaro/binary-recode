@@ -47,15 +47,25 @@ public:
     [[nodiscard]] std::string trace_id() const;
 
 private:
-    friend ContextSnapshot capture_context(core::OperationId);
-    friend ContextSnapshot extract_context(std::string_view, std::string_view, core::OperationId);
+    /// Captures the active trace context and logical operation identity.
+    friend ContextSnapshot
+        capture_context(core::OperationId /* Logical operation identity to propagate with the trace context. */);
+    /// Extracts W3C trace context and logical operation identity from request metadata.
+    friend ContextSnapshot
+        extract_context(std::string_view /* Traceparent header containing the remote trace and parent span identity. */,
+                        std::string_view /* Tracestate header carrying vendor-specific trace propagation values. */,
+                        core::OperationId /* Logical operation identity associated with the extracted context. */);
     friend class ContextScope;
     friend class Span;
 
     /// Retains a copied OpenTelemetry Context behind an ABI-independent boundary.
+    /// @param context Opaque OpenTelemetry context handle to retain with the snapshot.
+    /// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
     ContextSnapshot(std::shared_ptr<void> context, core::OperationId operation_id);
 
+    /// Context captured or propagated by this operation.
     std::shared_ptr<void> context_;
+    /// Logical operation identity propagated across runtime boundaries.
     core::OperationId operation_id_;
 };
 
@@ -63,24 +73,30 @@ private:
 class ContextScope final {
 public:
     /// Attaches the supplied context to the current thread until this scope is destroyed.
+    /// @param snapshot Immutable project snapshot at the revision being analyzed.
     explicit ContextScope(const ContextSnapshot& snapshot);
 
     /// Detaches the captured context and restores the operation ID that was previously active.
     ~ContextScope();
 
     /// Prevents two scopes from restoring one thread-local context token.
-    ContextScope(const ContextScope&) = delete;
+    ContextScope(const ContextScope& /* Source scope whose context-restoration lifetime cannot be duplicated. */) =
+        delete;
 
     /// Prevents two scopes from restoring one thread-local context token.
-    ContextScope& operator=(const ContextScope&) = delete;
+    ContextScope&
+    operator=(const ContextScope& /* Source scope whose active context ownership cannot be reassigned. */) = delete;
 
     /// Transfers sole ownership of the attached context token.
+    /// @param other Existing object whose state is transferred into the new value.
     ContextScope(ContextScope&& other) noexcept;
 
     /// Prevents reassignment from detaching a live scope out of order.
-    ContextScope& operator=(ContextScope&&) = delete;
+    ContextScope&
+    operator=(ContextScope&& /* Source scope whose context token cannot be reordered by assignment. */) = delete;
 
 private:
+    /// Opaque state retaining the attached context and previous operation ID until scope exit.
     std::shared_ptr<void> state_;
 };
 
@@ -88,6 +104,11 @@ private:
 class Span final {
 public:
     /// Starts a span under the current context or the supplied captured parent.
+    /// @param name Name to resolve, look up, or assign.
+    /// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
+    /// @param kind Telemetry span kind assigned when the span is created.
+    /// @param component Telemetry component name used for filtering and attribution.
+    /// @param parent Captured parent telemetry context for the new span.
     explicit Span(std::string name, core::OperationId operation_id = {}, SpanKind kind = SpanKind::internal,
                   std::string component = {}, const ContextSnapshot* parent = nullptr);
 
@@ -95,52 +116,68 @@ public:
     ~Span();
 
     /// Prevents copied owners from ending one span more than once.
-    Span(const Span&) = delete;
+    Span(const Span& /* Source span whose completion ownership cannot be duplicated. */) = delete;
 
     /// Prevents copied owners from ending one span more than once.
-    Span& operator=(const Span&) = delete;
+    Span& operator=(const Span& /* Source span whose completion ownership cannot be reassigned. */) = delete;
 
     /// Transfers sole span ownership while retaining its active lifetime.
+    /// @param other Existing object whose state is transferred into the new value.
     Span(Span&& other) noexcept;
 
     /// Prevents move assignment from ending an active span out of stack order.
-    Span& operator=(Span&&) = delete;
+    Span& operator=(Span&& /* Source span whose active lifetime cannot be reordered by assignment. */) = delete;
 
     /// Reports whether the OpenTelemetry SDK produced an active span handle.
     [[nodiscard]] bool valid() const noexcept;
 
     /// Sets a string span attribute.
+    /// @param key Key identifying the attribute, header, or map entry to access.
+    /// @param value Text value to attach to this span attribute.
     void attribute(std::string_view key, std::string_view value) noexcept;
 
     /// Keeps string literals on the string overload and maps null pointers to empty strings.
+    /// @param key Key identifying the attribute, header, or map entry to access.
+    /// @param value Text value to attach to this span attribute.
     void attribute(std::string_view key, const char* value) noexcept;
 
     /// Sets a boolean span attribute.
+    /// @param key Key identifying the attribute, header, or map entry to access.
+    /// @param value Boolean value to record or apply.
     void attribute(std::string_view key, bool value) noexcept;
 
     /// Sets an integer span attribute.
+    /// @param key Key identifying the attribute, header, or map entry to access.
+    /// @param value Integer value to attach to this span attribute.
     void attribute(std::string_view key, std::int64_t value) noexcept;
 
     /// Sets a floating-point span attribute.
+    /// @param key Key identifying the attribute, header, or map entry to access.
+    /// @param value Floating-point value to attach to this span attribute.
     void attribute(std::string_view key, double value) noexcept;
 
     /// Adds a low-volume event to the span.
+    /// @param name Name to resolve, look up, or assign.
     void event(std::string_view name) noexcept;
 
     /// Marks a failed operation and attaches its sanitized diagnostic.
+    /// @param message Message text to include in the diagnostic or log record.
     void fail(std::string_view message) noexcept;
 
     /// Records a bounded result category on the span.
+    /// @param outcome Result category recorded when the span completes.
     void result(std::string_view outcome) noexcept;
 
     /// Returns the trace ID associated with this span, or an empty string when invalid.
     [[nodiscard]] std::string trace_id() const;
 
 private:
+    /// Opaque span lifecycle state and active context token held for the span lifetime.
     std::shared_ptr<void> state_;
 };
 
 /// Initializes the process-wide OTLP trace and log providers without making startup depend on export.
+/// @param default_service_name Service name used when no telemetry override is configured.
 void initialize(std::string_view default_service_name) noexcept;
 
 /// Flushes and shuts down configured exporters before process exit.
@@ -150,9 +187,13 @@ void shutdown() noexcept;
 [[nodiscard]] core::OperationId make_operation_id();
 
 /// Captures the current OpenTelemetry context and logical operation identity by value.
+/// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
 [[nodiscard]] ContextSnapshot capture_context(core::OperationId operation_id = {});
 
 /// Extracts a validated W3C trace context and operation ID from RPC metadata.
+/// @param traceparent W3C traceparent header value received with the request.
+/// @param tracestate W3C tracestate header value received with the request.
+/// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
 [[nodiscard]] ContextSnapshot extract_context(std::string_view traceparent, std::string_view tracestate,
                                               core::OperationId operation_id);
 
@@ -160,10 +201,16 @@ void shutdown() noexcept;
 [[nodiscard]] core::OperationId current_operation_id();
 
 /// Emits a structured OTel log record with current operation and span correlation.
+/// @param severity Minimum log severity or severity assigned to this record.
+/// @param component Telemetry component name used for filtering and attribution.
+/// @param message Message text to include in the diagnostic or log record.
+/// @param fields Structured fields to serialize or attach to the record.
 void log(Severity severity, std::string_view component, std::string_view message,
          std::span<const Field> fields = {}) noexcept;
 
 /// Reports whether a component will emit the requested severity without creating a log record.
+/// @param severity Minimum log severity or severity assigned to this record.
+/// @param component Telemetry component name used for filtering and attribution.
 [[nodiscard]] bool enabled(Severity severity, std::string_view component) noexcept;
 
 } // namespace recode::runtime::telemetry
@@ -174,6 +221,7 @@ namespace {
 namespace otel = opentelemetry;
 
 /// Returns the standard OTel string-view adapter for a stable local string buffer.
+/// @param value Stable local text buffer to adapt to the OpenTelemetry string-view type.
 [[nodiscard]] otel::nostd::string_view otel_view(std::string_view value) noexcept {
     return {value.data(), value.size()};
 }
@@ -185,6 +233,7 @@ core::OperationId& active_operation_id() {
 }
 
 /// Converts a fixed-width OTel trace ID into its lowercase W3C representation.
+/// @param trace_id Trace identifier to validate or format as lowercase hexadecimal.
 [[nodiscard]] std::string format_trace_id(const otel::trace::TraceId& trace_id) {
     std::array<char, otel::trace::TraceId::kSize * 2> bytes{};
     trace_id.ToLowerBase16(otel::nostd::span<char, otel::trace::TraceId::kSize * 2>{bytes.data(), bytes.size()});
@@ -192,6 +241,7 @@ core::OperationId& active_operation_id() {
 }
 
 /// Parses a configured log severity and uses INFO for unknown values.
+/// @param value Configured severity name to parse.
 [[nodiscard]] Severity parse_severity(std::string_view value) noexcept {
     if (value == "TRACE")
         return Severity::trace;
@@ -206,14 +256,23 @@ core::OperationId& active_operation_id() {
 
 /// Owns providers, log filtering and the named runtime instrumentation scopes.
 struct State {
+    /// Guards one-time initialization of telemetry providers and log filtering.
     std::once_flag initialize_once;
+    /// Mutex that protects the associated mutable state from concurrent access.
     std::mutex mutex;
+    /// OpenTelemetry SDK provider that creates tracing resources and spans.
     std::shared_ptr<otel::sdk::trace::TracerProvider> tracer_provider;
+    /// OpenTelemetry SDK provider that creates structured loggers.
     std::shared_ptr<otel::sdk::logs::LoggerProvider> logger_provider;
+    /// Tracer used to create spans for runtime operations.
     otel::nostd::shared_ptr<otel::trace::Tracer> tracer;
+    /// Logger used to emit structured runtime records.
     otel::nostd::shared_ptr<otel::logs::Logger> logger;
+    /// Per-component minimum log-severity overrides.
     std::unordered_map<std::string, Severity> component_levels;
+    /// Service identity attached to exported telemetry resources.
     std::string service_name;
+    /// Minimum log severity used when no component-specific override exists.
     Severity global_level{Severity::info};
 };
 
@@ -224,6 +283,8 @@ State& state() {
 }
 
 /// Sets one OpenTelemetry attribute from a strongly typed application field.
+/// @param span Active telemetry span to annotate with this operation's result.
+/// @param field Structured field to attach to the telemetry or event record.
 void set_attribute(otel::trace::Span& span, const Field& field) noexcept {
     const auto key = otel_view(field.key);
     std::visit(
@@ -239,6 +300,8 @@ void set_attribute(otel::trace::Span& span, const Field& field) noexcept {
 }
 
 /// Sets one OpenTelemetry log attribute from a strongly typed application field.
+/// @param record Record whose content or state is inspected or updated.
+/// @param field Structured field to attach to the telemetry or event record.
 void set_attribute(otel::logs::LogRecord& record, const Field& field) noexcept {
     const auto key = otel_view(field.key);
     std::visit(
@@ -254,6 +317,7 @@ void set_attribute(otel::logs::LogRecord& record, const Field& field) noexcept {
 }
 
 /// Returns the configured lower severity bound for one component.
+/// @param component Telemetry component name used for filtering and attribution.
 [[nodiscard]] Severity minimum_severity(std::string_view component) {
     auto& current = state();
     const std::scoped_lock lock(current.mutex);
@@ -263,10 +327,15 @@ void set_attribute(otel::logs::LogRecord& record, const Field& field) noexcept {
 
 /// Retains the OTel parent context token while a span is active.
 struct SpanState {
+    /// Active OpenTelemetry span owned by this instrumentation scope.
     otel::nostd::shared_ptr<otel::trace::Span> span;
+    /// Context token used to restore the span's parent when this scope ends.
     otel::nostd::unique_ptr<otel::context::Token> parent_token;
+    /// Analysis or project scope covered by this value.
     std::unique_ptr<otel::trace::Scope> scope;
+    /// Logical operation identity that was active before this scope.
     core::OperationId previous_operation_id;
+    /// Whether this scope installed a different logical operation ID.
     bool operation_id_changed{};
 
     /// Restores parent context before ending the span and restoring the operation identity.
@@ -283,7 +352,9 @@ struct SpanState {
 
 /// Owns the attached OpenTelemetry context and operation ID restoration token.
 struct ContextState {
+    /// The token associated with this context state.
     otel::nostd::unique_ptr<otel::context::Token> token;
+    /// Logical operation identity that was active before this scope.
     core::OperationId previous_operation_id;
 
     /// Restores the prior operation identity after the OTel context token is detached.
@@ -298,6 +369,8 @@ struct ContextState {
 class MapCarrier final : public otel::context::propagation::TextMapCarrier {
 public:
     /// Initializes the carrier with the inbound W3C fields without retaining caller buffers.
+    /// @param traceparent W3C traceparent header value received with the request.
+    /// @param tracestate W3C tracestate header value received with the request.
     MapCarrier(std::string_view traceparent, std::string_view tracestate) {
         values_.emplace("traceparent", traceparent);
         if (!tracestate.empty())
@@ -305,6 +378,7 @@ public:
     }
 
     /// Returns one case-insensitive W3C header value for the propagator.
+    /// @param key OpenTelemetry attribute key to set on the span or record.
     [[nodiscard]] otel::nostd::string_view Get(otel::nostd::string_view key) const noexcept override {
         const auto found = values_.find(std::string(key.data(), key.size()));
         if (found == values_.end())
@@ -313,6 +387,8 @@ public:
     }
 
     /// Stores one propagated header value without throwing through the OTel interface.
+    /// @param key OpenTelemetry attribute key to set on the span or record.
+    /// @param value Trace-context header value to retain in the carrier.
     void Set(otel::nostd::string_view key, otel::nostd::string_view value) noexcept override {
         try {
             values_.insert_or_assign(std::string(key.data(), key.size()), std::string(value.data(), value.size()));
@@ -321,10 +397,12 @@ public:
     }
 
 private:
+    /// Normalized HTTP header values used to inject or extract trace context.
     std::unordered_map<std::string, std::string> values_;
 };
 
 /// Maps the application severity to the OpenTelemetry Logs API severity enum.
+/// @param severity Minimum log severity or severity assigned to this record.
 [[nodiscard]] otel::logs::Severity to_otel_severity(Severity severity) noexcept {
     switch (severity) {
         case Severity::trace:
@@ -342,6 +420,7 @@ private:
 }
 
 /// Parses component log overrides from the comma-separated component=LEVEL environment value.
+/// @param configured Configured text value to parse into structured settings.
 void parse_component_levels(std::string_view configured) {
     auto& current = state();
     std::size_t start = 0;
@@ -365,6 +444,8 @@ void parse_component_levels(std::string_view configured) {
 }
 
 /// Adds bounded standard resource attributes while preserving explicit SDK identity fields.
+/// @param configured Configured text value to parse into structured settings.
+/// @param attributes Resource attributes to parse from configuration.
 void parse_resource_attributes(std::string_view configured, otel::sdk::resource::ResourceAttributes& attributes) {
     std::size_t start = 0;
     while (start < configured.size()) {
@@ -389,6 +470,7 @@ void parse_resource_attributes(std::string_view configured, otel::sdk::resource:
 ContextSnapshot::ContextSnapshot(std::shared_ptr<void> context, core::OperationId operation_id)
     : context_(std::move(context)), operation_id_(std::move(operation_id)) {}
 
+/// Reports whether the telemetry handle is backed by an active SDK object.
 bool ContextSnapshot::valid() const noexcept {
     if (!context_)
         return false;
@@ -396,10 +478,12 @@ bool ContextSnapshot::valid() const noexcept {
     return otel::trace::GetSpan(context)->GetContext().IsValid();
 }
 
+/// Returns the logical operation identity captured by the active context.
 const core::OperationId& ContextSnapshot::operation_id() const noexcept {
     return operation_id_;
 }
 
+/// Returns the active trace identifier in lowercase hexadecimal.
 std::string ContextSnapshot::trace_id() const {
     if (!valid())
         return {};
@@ -418,6 +502,7 @@ ContextScope::ContextScope(const ContextSnapshot& snapshot) {
     state_ = std::move(scope);
 }
 
+/// Releases resources owned by the runtime operation.
 ContextScope::~ContextScope() {
     state_.reset();
 }
@@ -466,16 +551,21 @@ Span::Span(std::string name, core::OperationId operation_id, SpanKind kind, std:
         attribute("recode.component", component);
 }
 
+/// Releases resources owned by the runtime operation.
 Span::~Span() {
     state_.reset();
 }
 
 Span::Span(Span&& other) noexcept : state_(std::move(other.state_)) {}
 
+/// Reports whether the telemetry handle is backed by an active SDK object.
 bool Span::valid() const noexcept {
     return state_ != nullptr;
 }
 
+/// Sets one bounded attribute on the active telemetry span.
+/// @param key Key identifying the attribute, header, or map entry to access.
+/// @param value Text value to attach to the span attribute.
 void Span::attribute(std::string_view key, std::string_view value) noexcept {
     if (!state_)
         return;
@@ -483,10 +573,16 @@ void Span::attribute(std::string_view key, std::string_view value) noexcept {
     span.SetAttribute(otel_view(key), otel::common::AttributeValue{otel_view(value)});
 }
 
+/// Sets one bounded attribute on the active telemetry span.
+/// @param key Key identifying the attribute, header, or map entry to access.
+/// @param value Text value to attach to the span attribute.
 void Span::attribute(std::string_view key, const char* value) noexcept {
     attribute(key, std::string_view{value == nullptr ? "" : value});
 }
 
+/// Sets one bounded attribute on the active telemetry span.
+/// @param key Key identifying the attribute, header, or map entry to access.
+/// @param value Boolean value to record or apply.
 void Span::attribute(std::string_view key, bool value) noexcept {
     if (!state_)
         return;
@@ -494,6 +590,9 @@ void Span::attribute(std::string_view key, bool value) noexcept {
     span.SetAttribute(otel_view(key), otel::common::AttributeValue{value});
 }
 
+/// Sets one bounded attribute on the active telemetry span.
+/// @param key Key identifying the attribute, header, or map entry to access.
+/// @param value Integer value to attach to the span attribute.
 void Span::attribute(std::string_view key, std::int64_t value) noexcept {
     if (!state_)
         return;
@@ -501,6 +600,9 @@ void Span::attribute(std::string_view key, std::int64_t value) noexcept {
     span.SetAttribute(otel_view(key), otel::common::AttributeValue{value});
 }
 
+/// Sets one bounded attribute on the active telemetry span.
+/// @param key Key identifying the attribute, header, or map entry to access.
+/// @param value Floating-point value to attach to the span attribute.
 void Span::attribute(std::string_view key, double value) noexcept {
     if (!state_)
         return;
@@ -508,12 +610,16 @@ void Span::attribute(std::string_view key, double value) noexcept {
     span.SetAttribute(otel_view(key), otel::common::AttributeValue{value});
 }
 
+/// Adds a named event to the active telemetry span.
+/// @param name Name to resolve, look up, or assign.
 void Span::event(std::string_view name) noexcept {
     if (!state_)
         return;
     static_cast<SpanState*>(state_.get())->span->AddEvent(otel_view(name));
 }
 
+/// Marks the active span as failed with the supplied diagnostic message.
+/// @param message Message text to include in the diagnostic or log record.
 void Span::fail(std::string_view message) noexcept {
     if (!state_)
         return;
@@ -523,18 +629,23 @@ void Span::fail(std::string_view message) noexcept {
     span.AddEvent("exception", {{"exception.message", otel::common::AttributeValue{otel_view(message)}}});
 }
 
+/// Records the bounded outcome category on the active span.
+/// @param outcome Result category recorded when the span completes.
 void Span::result(std::string_view outcome) noexcept {
     attribute("recode.result", outcome);
     if (state_)
         static_cast<SpanState*>(state_.get())->span->SetStatus(otel::trace::StatusCode::kOk);
 }
 
+/// Returns the active trace identifier in lowercase hexadecimal.
 std::string Span::trace_id() const {
     if (!state_)
         return {};
     return format_trace_id(static_cast<SpanState*>(state_.get())->span->GetContext().trace_id());
 }
 
+/// Initializes the OpenTelemetry providers using the configured service identity.
+/// @param default_service_name Service name used when no telemetry override is configured.
 void initialize(std::string_view default_service_name) noexcept {
     auto& current = state();
     try {
@@ -584,6 +695,7 @@ void initialize(std::string_view default_service_name) noexcept {
     }
 }
 
+/// Flushes telemetry providers and releases their runtime resources.
 void shutdown() noexcept {
     auto& current = state();
     try {
@@ -600,6 +712,7 @@ void shutdown() noexcept {
     }
 }
 
+/// Generates a unique logical identity for one runtime operation.
 core::OperationId make_operation_id() {
     static std::atomic_uint64_t sequence{};
     std::array<std::uint32_t, 4> words{};
@@ -620,6 +733,8 @@ core::OperationId make_operation_id() {
     return core::OperationId{value.str()};
 }
 
+/// Captures the active trace context and logical operation identity.
+/// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
 ContextSnapshot capture_context(core::OperationId operation_id) {
     if (operation_id.empty())
         operation_id = active_operation_id();
@@ -627,6 +742,10 @@ ContextSnapshot capture_context(core::OperationId operation_id) {
     return ContextSnapshot{std::move(context), std::move(operation_id)};
 }
 
+/// Extracts W3C trace context and logical operation identity from request metadata.
+/// @param traceparent W3C traceparent header value received with the request.
+/// @param tracestate W3C tracestate header value received with the request.
+/// @param operation_id Logical operation identity used to correlate this work across runtime boundaries.
 ContextSnapshot extract_context(std::string_view traceparent, std::string_view tracestate,
                                 core::OperationId operation_id) {
     if (operation_id.empty() || operation_id.value().size() > 128U ||
@@ -645,10 +764,16 @@ ContextSnapshot extract_context(std::string_view traceparent, std::string_view t
     return ContextSnapshot{std::move(context), std::move(operation_id)};
 }
 
+/// Returns the logical operation identity active on this thread.
 core::OperationId current_operation_id() {
     return active_operation_id();
 }
 
+/// Emits a structured log record when its severity is enabled.
+/// @param severity Minimum log severity or severity assigned to this record.
+/// @param component Telemetry component name used for filtering and attribution.
+/// @param message Message text to include in the diagnostic or log record.
+/// @param fields Structured fields to serialize or attach to the record.
 void log(Severity severity, std::string_view component, std::string_view message,
          std::span<const Field> fields) noexcept {
     auto& current = state();
@@ -682,6 +807,8 @@ void log(Severity severity, std::string_view component, std::string_view message
 }
 
 /// Applies the configured component/global filter without allocating an OTel record.
+/// @param severity Minimum log severity or severity assigned to this record.
+/// @param component Telemetry component name used for filtering and attribution.
 bool enabled(Severity severity, std::string_view component) noexcept {
     try {
         const auto& current = state();

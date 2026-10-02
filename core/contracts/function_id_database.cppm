@@ -16,6 +16,7 @@ public:
     [[nodiscard]] virtual std::string identity() const = 0;
 
     /// Queries candidates for one relation-aware hash family.
+    /// @param hashes Function hashes used to query the similarity database.
     [[nodiscard]] virtual Result<std::vector<FunctionIdCandidate>> query(const FunctionHashFamily& hashes) const = 0;
 };
 

@@ -18,19 +18,24 @@ public:
     using Handler = std::function<JsonValue(std::string_view method, const JsonValue& params)>;
 
     /// Binds one transport and one domain dispatch callback.
+    /// @param transport RPC transport used by the server to receive requests.
+    /// @param handler Handler that receives the selected request.
     Server(Transport& transport, Handler handler) : transport_(transport), handler_(std::move(handler)) {}
 
     /// Returns whether a method mutates backend state and must publish a completion event.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
     [[nodiscard]] static bool is_write_method(std::string_view method) {
         return protocol::is_write_method(method);
     }
 
     /// Returns whether a write also changes generated files and requires source invalidation metadata.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
     [[nodiscard]] static bool is_source_change_method(std::string_view method) {
         return protocol::is_source_change_method(method);
     }
 
     /// Reads and dispatches until clean input EOF under the provided service identity.
+    /// @param service_name OpenTelemetry service name reported by the backend.
     [[nodiscard]] int run(std::string_view service_name = "recode-backend") {
         telemetry::initialize(service_name);
         while (true) {
@@ -53,6 +58,8 @@ public:
     }
 
     /// Processes one parsed request and returns a response without writing to the stdio transport.
+    /// @param request JSON-RPC request parameters to validate and dispatch.
+    /// @param transport_name Name of the RPC transport being processed.
     [[nodiscard]] std::optional<JsonValue> process(const JsonValue& request, std::string_view transport_name) {
         if (!request.is_object())
             return error_response(nullptr, RpcError{-32600, "JSON-RPC request must be an object"});
@@ -228,6 +235,8 @@ public:
     }
 
     /// Publishes a protocol notification after the underlying model is stable.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     void notify(std::string_view method, JsonValue params) {
         transport_.write(object({
             {"jsonrpc", "2.0"},
@@ -237,12 +246,16 @@ public:
     }
 
     /// Registers a hook for successful writes before the request response is returned.
+    /// @param hook Callback invoked after a successful write request.
     void set_write_completed_hook(std::function<void(std::string_view, const JsonValue&)> hook) {
         write_completed_hook_ = std::move(hook);
     }
 
 private:
     /// Publishes a write event without turning a committed mutation into a failed RPC on transport errors.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
+    /// @param result Result value to inspect or return.
+    /// @param metadata Metadata to associate with the generated artifact.
     void publish_write_completed(std::string_view method, const JsonValue& result, const JsonValue& metadata) {
         if (!is_write_method(method))
             return;
@@ -267,6 +280,9 @@ private:
     }
 
     /// Builds one protocol error response while retaining the caller's request ID.
+    /// @param id Stable identity of the item to look up or change.
+    /// @param error Failure value to format or propagate.
+    /// @param metadata Metadata to associate with the generated artifact.
     [[nodiscard]] static JsonValue error_response(const JsonValue* id, const RpcError& error,
                                                   std::optional<JsonValue> metadata = std::nullopt) {
         JsonValue::Object error_object;
@@ -283,8 +299,11 @@ private:
         return JsonValue{std::move(response)};
     }
 
+    /// Framed transport used to read requests and publish responses.
     Transport& transport_;
+    /// Method dispatcher that handles each decoded JSON-RPC request.
     Handler handler_;
+    /// Optional callback invoked after a write request completes successfully.
     std::function<void(std::string_view, const JsonValue&)> write_completed_hook_;
 };
 

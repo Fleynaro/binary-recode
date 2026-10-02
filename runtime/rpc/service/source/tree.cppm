@@ -156,6 +156,8 @@ public:
 
 private:
     /// Appends filesystem-removal results to the source-tree response in reconciliation order.
+    /// @param output JSON array receiving the encoded values.
+    /// @param paths Project-relative generated-source paths to remove.
     static void append_removed(JsonValue::Array& output, const std::vector<std::string>& paths) {
         for (const auto& path : paths)
             output.emplace_back(path);

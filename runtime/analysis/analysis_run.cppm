@@ -7,11 +7,17 @@ export namespace recode::runtime::analysis {
 
 /// Stores durable lifecycle values for one analysis run.
 struct AnalysisRunState {
+    /// Stable identity of this analysis run.
     core::AnalysisRunId id;
+    /// Project identity that scopes this value or operation.
     core::ProjectId project;
+    /// Project revision captured for consistent read-only work.
     core::Revision read_revision;
+    /// Project revision produced by the successful commit.
     core::Revision committed_revision;
+    /// Current lifecycle or completion state.
     std::string status;
+    /// Analyzer identifiers that completed during this run.
     std::vector<std::string> analyzers;
 };
 

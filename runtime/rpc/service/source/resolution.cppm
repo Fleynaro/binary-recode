@@ -15,17 +15,29 @@ namespace core = recode::core;
 /// Supplies canonical query snapshots and generated-source callbacks for cursor and instruction resolution.
 /// Borrowed collections and callbacks remain valid under BackendService's serialized request lock.
 struct SourceResolutionContext final {
+    /// Read-only project query used to inspect the current model.
     std::shared_ptr<const core::contracts::IProjectQuery> query;
+    /// Projected function records owned or indexed by this value.
     const std::vector<core::FunctionSnapshot>& functions;
+    /// Instruction positions indexed by their program addresses.
     const std::map<core::Address, std::size_t>& instruction_index_by_address;
+    /// Mapping from function identities to their listing instruction positions.
     const std::vector<std::vector<std::size_t>>& function_instruction_indices;
+    /// Root directory that contains the project files and generated sources.
     std::string project_root;
+    /// Callback that parses a client address spelling into the core address type.
     std::function<core::Address(std::string_view)> parse_address;
+    /// Callback that formats a core address for RPC output.
     std::function<std::string(const core::Address&)> address_string;
+    /// Callback that retrieves generated source and mappings for a function.
     std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> generated_function_artifact;
+    /// Callback that returns source mappings for a generated function.
     std::function<JsonValue(std::string_view)> source_map;
+    /// Callback that renders the selected type descriptors as a generated file.
     std::function<std::string(const std::vector<core::DataTypeDescriptor>&, std::string_view)> render_type_file;
+    /// Callback that maps a data-type category to its wire spelling.
     std::function<std::string(core::DataTypeKind)> type_wire_kind;
+    /// Callback that resolves the source-language spelling of a data type.
     std::function<std::string(std::string_view)> source_type_spelling;
 };
 
@@ -33,9 +45,11 @@ struct SourceResolutionContext final {
 class SourceResolutionService final {
 public:
     /// Creates a resolver whose borrowed state is protected by the caller's request lock.
+    /// @param context Operation context carrying cancellation and logical identity into this work.
     explicit SourceResolutionService(SourceResolutionContext context) : context_(std::move(context)) {}
 
     /// Resolves one static instruction address through semantic mappings, then debugger-only coverage as a fallback.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue source_resolve_address(const JsonValue& params) const {
         if (!context_.query)
             throw RpcError{-32001, "Open the matching ReCode project before resolving an instruction to source"};
@@ -91,6 +105,7 @@ public:
     }
 
     /// Resolves a cursor to a generated function symbol when possible.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue source_resolve_symbol(const JsonValue& params) const {
         if (!params.find("documentPath") || !params.find("line") || !params.find("character"))
             throw RpcError{-32602, "Source symbol resolution requires documentPath, line, and character"};
@@ -419,9 +434,12 @@ public:
     }
 
 private:
+    /// Address, type, and source-map callbacks used to resolve generated source.
     SourceResolutionContext context_;
 
     /// Reads a required non-empty string member and preserves invalid-parameter diagnostics.
+    /// @param value JSON value to encode, validate, or store.
+    /// @param key Key identifying the attribute, header, or map entry to access.
     [[nodiscard]] static std::string required_string(const JsonValue& value, std::string_view key) {
         const auto* member = value.find(key);
         if (member == nullptr || !member->is_string() || member->string().empty())

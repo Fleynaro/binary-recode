@@ -70,6 +70,7 @@ using recode::runtime::rpc::service::source::TypeRendering;
 class BackendService final {
 public:
     /// Starts one process-wide runtime core and selects parent-managed or private-worker debugger ownership.
+    /// @param debugger_hosting Worker-hosting mode used to create debugger sessions.
     explicit BackendService(DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers)
         : runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting) {}
 
@@ -80,6 +81,7 @@ public:
     }
 
     /// Routes asynchronous core debug events to the shared stdio notification transport.
+    /// @param publisher Event publisher used to notify runtime subscribers after commit.
     void set_debug_event_publisher(DebugSessionRegistry::EventPublisher publisher) {
         debug_sessions_.set_event_publisher(std::move(publisher));
     }
@@ -90,6 +92,8 @@ public:
     }
 
     /// Dispatches one validated method under the lock that protects all service state and returns its JSON result.
+    /// @param method RPC method name or HTTP verb selected for dispatch.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue handle(std::string_view method, const JsonValue& params) {
         std::unique_lock lock{mutex_, std::defer_lock};
         {
@@ -225,9 +229,12 @@ public:
     }
 
 private:
+    /// Maximum number of instruction p-code responses retained in the backend cache.
     static constexpr std::size_t instruction_pcode_cache_limit = 4096U;
 
     /// Converts a required JSON string member to a validated value.
+    /// @param object JSON object from which the required field is read.
+    /// @param key Key identifying the attribute, header, or map entry to access.
     [[nodiscard]] static std::string required_string(const JsonValue& object, std::string_view key) {
         const auto* value = object.find(key);
         if (value == nullptr || !value->is_string() || value->string().empty())
@@ -236,6 +243,8 @@ private:
     }
 
     /// Returns a required object member and rejects non-object parameter bags.
+    /// @param value JSON value to encode, validate, or store.
+    /// @param key Key identifying the attribute, header, or map entry to access.
     [[nodiscard]] static const JsonValue& required_object(const JsonValue& value, std::string_view key) {
         const auto* member = value.find(key);
         if (member == nullptr || !member->is_object())
@@ -244,6 +253,8 @@ private:
     }
 
     /// Converts a user-supplied filesystem path to an absolute normalized wire path.
+    /// @param value User-supplied filesystem path to normalize.
+    /// @param key Key identifying the attribute, header, or map entry to access.
     [[nodiscard]] static std::string absolute_path(std::string value, std::string_view key) {
         std::error_code error;
         const auto normalized = std::filesystem::absolute(std::filesystem::path(std::move(value)), error);
@@ -253,6 +264,7 @@ private:
     }
 
     /// Formats a canonical address string accepted by the TypeScript client.
+    /// @param address Program address to format for the RPC response.
     [[nodiscard]] static std::string address_string(const core::Address& address) {
         std::ostringstream output;
         output << "0x" << std::hex << std::uppercase << address.offset;
@@ -261,6 +273,7 @@ private:
 
     /// Formats a provenance offset using the same canonical wire spelling as
     /// projected instruction addresses.
+    /// @param offset Offset from the start of the associated address space, buffer, or source text.
     [[nodiscard]] static std::string address_string(std::uint64_t offset) {
         std::ostringstream output;
         output << "0x" << std::hex << std::uppercase << offset;
@@ -268,11 +281,14 @@ private:
     }
 
     /// Builds a stable rename identity for one address-backed global variable.
+    /// @param space Address-space name used to construct a generated global-symbol identity.
+    /// @param offset Offset from the start of the associated address space, buffer, or source text.
     [[nodiscard]] static std::string global_symbol_id(std::string_view space, std::uint64_t offset) {
         return "global." + std::string(space) + "." + address_string(offset);
     }
 
     /// Reads the latest durable entity timestamp, using zero for legacy or non-projected entities.
+    /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] std::uint64_t entity_last_modified(std::string_view id) const {
         if (!project_state_.facade)
             return 0;
@@ -282,6 +298,7 @@ private:
     /// Returns the directly called projected functions in deterministic source
     /// order.  Native flow targets are used instead of display names so calls
     /// to renamed functions still include the correct stable header.
+    /// @param function Function identity or snapshot to process.
     [[nodiscard]] std::vector<const core::FunctionSnapshot*>
     called_functions(const core::FunctionSnapshot& function) const {
         const auto function_index = query_state_.function_index_by_entry.find(function.key.entry);
@@ -314,6 +331,7 @@ private:
     }
 
     /// Parses a hexadecimal or decimal frontend address into the RAM space.
+    /// @param value Frontend address text to parse.
     [[nodiscard]] static core::Address parse_address(std::string_view value) {
         auto text = std::string(value);
         const auto separator = text.find(":0x");
@@ -329,6 +347,7 @@ private:
     }
 
     /// Serializes raw bytes as lowercase hexadecimal for instruction DTOs.
+    /// @param bytes Instruction bytes to serialize as hexadecimal text.
     [[nodiscard]] static std::string bytes_string(std::span<const std::uint8_t> bytes) {
         std::string result;
         constexpr std::string_view digits = "0123456789ABCDEF";
@@ -345,6 +364,7 @@ private:
 
     /// Returns the decoded operand text, falling back to the native assembly
     /// string when the decoder has not populated operand records separately.
+    /// @param instruction Decoded instruction to encode, inspect, or add to the function snapshot.
     [[nodiscard]] static std::string instruction_operands(const core::Instruction& instruction) {
         std::string operands;
         for (const auto& operand : instruction.operands) {
@@ -370,6 +390,7 @@ private:
     }
 
     /// Returns the largest inclusive range endpoint in a function body.
+    /// @param function Function identity or snapshot to process.
     [[nodiscard]] static core::Address function_end(const core::FunctionSnapshot& function) {
         if (function.body.ranges().empty())
             return function.key.entry;
@@ -382,6 +403,7 @@ private:
     }
 
     /// Converts one native function snapshot into a frontend summary.
+    /// @param function Function identity or snapshot to process.
     [[nodiscard]] JsonValue function_summary(const core::FunctionSnapshot& function) const {
         return object({
             {"id", function.key.entity.value()},
@@ -444,6 +466,7 @@ private:
     }
 
     /// Converts the canonical core signature into the shared type/function editor payload.
+    /// @param signature Function signature to assign or inspect.
     [[nodiscard]] JsonValue function_prototype_value(const core::FunctionSignature& signature) const {
         JsonValue::Array parameters;
         for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
@@ -484,6 +507,8 @@ private:
     }
 
     /// Produces a stable declaration string for listing metadata from the canonical signature.
+    /// @param name Name to resolve, look up, or assign.
+    /// @param signature Function signature to assign or inspect.
     [[nodiscard]] std::string function_signature_text(std::string_view name,
                                                       const core::FunctionSignature& signature) const {
         std::string text = source_type_spelling_for_id(signature.return_type.value()) + " " + std::string{name} + "(";
@@ -505,6 +530,9 @@ private:
     }
 
     /// Converts one persisted native p-code operation into its interactive listing DTO.
+    /// @param operation P-code operation to inspect or simplify.
+    /// @param address Address spelling to include in the p-code response.
+    /// @param sequence_index Zero-based P-code operation index within its instruction.
     [[nodiscard]] JsonValue pcode_operation(const core::PcodeOp& operation, std::string_view address,
                                             std::size_t sequence_index) const {
         JsonValue::Array varnodes;
@@ -582,6 +610,7 @@ private:
     }
 
     /// Formats a storage location with Ghidra-style register, temporary, constant, and memory symbols.
+    /// @param location Storage location to validate or encode.
     [[nodiscard]] std::string pcode_storage_token(const core::StorageLocation& location) const {
         const auto space = std::string(location.space.name());
         const auto hexadecimal_offset = std::format("0x{:x}", location.offset);
@@ -613,6 +642,7 @@ private:
     }
 
     /// Returns one instruction's stored or lazily decoded p-code from the bounded FIFO project cache.
+    /// @param instruction Decoded instruction to encode, inspect, or add to the function snapshot.
     [[nodiscard]] JsonValue::Array instruction_pcode(const core::Instruction& instruction) const {
         const auto key = address_string(instruction.key.address);
         if (const auto cached = query_state_.instruction_pcode_cache.find(key);
@@ -649,6 +679,8 @@ private:
     }
 
     /// Converts one instruction snapshot into the shared instruction DTO.
+    /// @param instruction Decoded instruction to encode, inspect, or add to the function snapshot.
+    /// @param owner Owner whose lease or resource state is being updated.
     [[nodiscard]] JsonValue instruction_value(const core::Instruction& instruction,
                                               const core::FunctionSnapshot* owner = nullptr) const {
         auto pcode = instruction_pcode(instruction);
@@ -681,6 +713,7 @@ private:
     }
 
     /// Converts one native function into a listing function metadata object.
+    /// @param function Function identity or snapshot to process.
     [[nodiscard]] JsonValue listing_function(const core::FunctionSnapshot& function) const {
         return object({
             {"functionId", function.key.entity.value()},
@@ -847,6 +880,7 @@ private:
     }
 
     /// Removes backend-owned generated files and records cleanup failures for the closing RPC.
+    /// @param root_path Project-relative generated-source root to remove.
     void remove_generated_root(std::string_view root_path) noexcept {
         if (const auto failure = GeneratedSourceRepository::remove_generated_root(root_path))
             project_state_.cleanup_error = *failure;
@@ -890,6 +924,7 @@ private:
     }
 
     /// Opens and loads a descriptor through the native runtime facade.
+    /// @param descriptor Analyzer descriptor used to decide whether its implementation is triggered.
     void open_descriptor(JsonValue descriptor) {
         Descriptor next;
         next.id = required_string(descriptor, "id");
@@ -1254,11 +1289,13 @@ private:
     }
 
     /// Runs the user-selected native analyzer profile and commits its projection.
+    /// @param options Options that configure how this operation runs.
     void run_native_analysis(legacy::AnalysisOptions options) {
         run_native_analysis_impl(std::move(options));
     }
 
     /// Retries native analysis once after a stale revision, preserving the requested profile.
+    /// @param options Options that configure how this operation runs.
     void run_native_analysis_impl(std::optional<legacy::AnalysisOptions> options) {
         if (!project_state_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -1273,12 +1310,14 @@ private:
     }
 
     /// Executes selected native analyzers and returns their lifecycle events.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue analysis_start(const JsonValue& params) {
         return AnalysisRpcService::start(
             params, static_cast<bool>(project_state_.facade), listing_state_.listing_version,
             [this](legacy::AnalysisOptions options) { run_native_analysis(std::move(options)); });
     }
     /// Finds a function by its stable projected ID.
+    /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] const core::FunctionSnapshot& find_function(std::string_view id) const {
         const auto iterator = std::ranges::find(query_state_.functions, id,
                                                 [](const auto& function) { return function.key.entity.value(); });
@@ -1326,6 +1365,7 @@ private:
     }
 
     /// Converts a native instruction to an instruction DTO with an owner.
+    /// @param instruction Decoded instruction to encode, inspect, or add to the function snapshot.
     [[nodiscard]] JsonValue instruction_dto(const core::Instruction& instruction) const {
         const auto* owner = static_cast<const core::FunctionSnapshot*>(nullptr);
         for (const auto& function : query_state_.functions)
@@ -1401,6 +1441,10 @@ private:
     }
 
     /// Installs or removes one persisted static listing breakpoint in every matching live process session.
+    /// @param static_address Static address to synchronize with the debugger listing.
+    /// @param enabled Whether the selected breakpoint or watchpoint should be enabled.
+    /// @param only_session Optional debugger session identity used to restrict synchronization.
+    /// @param one_shot Whether the breakpoint should be removed after its first hit.
     void synchronize_listing_address(std::string_view static_address, bool enabled,
                                      std::optional<std::string_view> only_session = std::nullopt,
                                      bool one_shot = false) noexcept {
@@ -1505,6 +1549,7 @@ private:
     }
 
     /// Replays all persisted listing breakpoints after a matching live session starts.
+    /// @param session_id Debugger session identity to look up or update.
     void sync_listing_breakpoints_for_session(std::string_view session_id) noexcept {
         for (const auto& breakpoint : listing_state_.breakpoints)
             synchronize_listing_address(breakpoint.at("address").string(), true, session_id,
@@ -1613,6 +1658,8 @@ private:
     }
 
     /// Renders all types bound to one readonly header in stable binding order.
+    /// @param types Data type descriptors to validate or render.
+    /// @param relative_path Project-relative path to use for the generated file.
     [[nodiscard]] std::string generated_type_file(const std::vector<core::DataTypeDescriptor>& types,
                                                   std::string_view relative_path) const {
         return source::GeneratedSourceTextBuilder::render_type_file(types, relative_path,
@@ -1620,11 +1667,13 @@ private:
     }
 
     /// Renders all discovered globals and imports the generated headers for their canonical types.
+    /// @param symbols Symbols to resolve, index, or include in the result.
     [[nodiscard]] std::string generated_global_file(const std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
         return source::GeneratedSourceTextBuilder::render_global_file(symbols, generated_source_text_context());
     }
 
     /// Maps the storage width of an untyped global to its generated unsigned primitive type.
+    /// @param size Width of the global value in bytes.
     [[nodiscard]] static std::string primitive_global_type_id(std::uint32_t size) {
         switch (size) {
             case 1:
@@ -1641,6 +1690,7 @@ private:
     }
 
     /// Maps each global name and declared type separately while preserving the global's editable type range.
+    /// @param symbols Symbols to resolve, index, or include in the result.
     [[nodiscard]] JsonValue::Array
     generated_global_source_entries(const std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
         JsonValue::Array entries;
@@ -1745,6 +1795,10 @@ private:
 
     /// Converts a half-open source range into the wire representation shared by
     /// the extension host and WebView.
+    /// @param start_line One-based starting line of the source range.
+    /// @param start_character Zero-based starting character within the source line.
+    /// @param end_line One-based ending line of the source range.
+    /// @param end_character Zero-based ending character within the source line.
     [[nodiscard]] static JsonValue source_range(std::uint32_t start_line, std::uint32_t start_character,
                                                 std::uint32_t end_line, std::uint32_t end_character) {
         return object({{"startLine", static_cast<std::int64_t>(start_line)},
@@ -1754,6 +1808,7 @@ private:
     }
 
     /// Renders editable function and parameter documentation as stable single-line C++ comments.
+    /// @param signature Function signature to assign or inspect.
     [[nodiscard]] static std::string function_comment_text(const core::FunctionSignature& signature) {
         /// Replaces source line breaks so one model comment always occupies one generated line.
         const auto single_line = [](std::string_view value) {
@@ -1773,6 +1828,10 @@ private:
     }
 
     /// Adds exact comment-line source-map targets for function and parameter comment editing.
+    /// @param entries Entries to serialize, compare, or retrieve from the collection.
+    /// @param function Function identity or snapshot to process.
+    /// @param signature Function signature to assign or inspect.
+    /// @param source Source text to inspect or transform.
     void append_function_comment_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
                                          const core::FunctionSignature& signature, std::string_view source) const {
         /// Adds one exact generated comment range with the identity used by source/setComment.
@@ -1809,6 +1868,9 @@ private:
     }
 
     /// Replaces identifier tokens without changing strings or longer names.
+    /// @param source Source text to inspect or transform.
+    /// @param old_name Current name to replace.
+    /// @param new_name Replacement name to assign.
     [[nodiscard]] static std::string replace_identifier(std::string source, std::string_view old_name,
                                                         std::string_view new_name) {
         if (old_name.empty() || old_name == new_name)
@@ -1832,6 +1894,7 @@ private:
     }
 
     /// Returns the canonical-revision cache key; process-local overlays explicitly invalidate their affected artifacts.
+    /// @param function Function identity or snapshot to process.
     [[nodiscard]] std::string source_artifact_cache_key(const core::FunctionSnapshot& function) const {
         const auto revision =
             project_state_.facade ? project_state_.facade->query()->current_revision().value : std::uint64_t{};
@@ -1840,6 +1903,8 @@ private:
 
     /// Finds the closest earlier comparison instruction for a conditional branch at one address.
     /// The lookup borrows query indexes protected by the backend request lock and returns a wire-formatted address.
+    /// @param function Function identity or snapshot to process.
+    /// @param address Address of the instruction whose preceding branch is inspected.
     [[nodiscard]] std::optional<std::string> preceding_branch_condition_address(const core::FunctionSnapshot& function,
                                                                                 std::uint64_t address) const {
         const auto current =
@@ -1868,6 +1933,8 @@ private:
     /// Returns a cached function artifact, obtaining native decompilation only on a cache miss.
     /// Artifact transformation is delegated to `GeneratedFunctionArtifactBuilder`; cache ownership stays here.
     /// @param cache_hit Optionally receives whether this lookup returned an existing artifact.
+    /// @param function Function identity or snapshot to process.
+    /// @param supplied_decompilation Optional precomputed decompilation to reuse for source generation.
     [[nodiscard]] const GeneratedFunctionArtifact&
     generated_function_artifact(const core::FunctionSnapshot& function,
                                 const core::Decompilation* supplied_decompilation = nullptr,
@@ -1981,6 +2048,9 @@ private:
     }
 
     /// Produces the readonly declaration header corresponding to one generated function implementation.
+    /// @param function Function identity or snapshot to process.
+    /// @param source Source text to inspect or transform.
+    /// @param signature Function signature to assign or inspect.
     [[nodiscard]] std::string generated_function_header(const core::FunctionSnapshot& function, std::string_view source,
                                                         const std::optional<core::FunctionSignature>& signature) const {
         return source::GeneratedSourceTextBuilder::render_function_header(function, source, signature,
@@ -1988,6 +2058,9 @@ private:
     }
 
     /// Creates a source-map DTO for a known function document without searching every function path.
+    /// @param function Function identity or snapshot to process.
+    /// @param path Filesystem path of the selected artifact or resource.
+    /// @param include_high_pcode_source_nodes Whether the response includes source-node mappings for high P-code.
     [[nodiscard]] JsonValue generated_function_source_map(const core::FunctionSnapshot& function, std::string_view path,
                                                           bool include_high_pcode_source_nodes = false) const {
         JsonValue::Array entries;
@@ -2026,6 +2099,7 @@ private:
     }
 
     /// Builds one source-map response through the source-mapping service while borrowing canonical project snapshots.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue source_map(const JsonValue& params) const {
         const auto path = required_string(params, "documentPath");
         const auto* include_high_pcode_source_nodes = params.find("includeHighPcodeSourceNodes");
@@ -2082,6 +2156,8 @@ private:
     }
 
     /// Recovers the mutable function signature from generated C when analysis has not projected one yet.
+    /// @param function Function identity or snapshot to process.
+    /// @param source Source text to inspect or transform.
     [[nodiscard]] std::optional<core::FunctionSignature>
     function_signature_for_source(const core::FunctionSnapshot& function, std::string_view source) const {
         if (function.signature)
@@ -2175,6 +2251,10 @@ private:
     }
 
     /// Adds the exact function-name token as a prototype-edit target without claiming adjacent tokens.
+    /// @param entries Entries to serialize, compare, or retrieve from the collection.
+    /// @param function Function identity or snapshot to process.
+    /// @param source Source text to inspect or transform.
+    /// @param search_start Initial replay position for the search.
     void append_function_prototype_name_entry(JsonValue::Array& entries, const core::FunctionSnapshot& function,
                                               std::string_view source, std::size_t search_start = 0U) const {
         const auto name_offset = source.find(function.name, search_start);
@@ -2190,6 +2270,10 @@ private:
     }
 
     /// Adds a fallback prototype target over the declaration after exact parameter/type ranges are recorded.
+    /// @param entries Entries to serialize, compare, or retrieve from the collection.
+    /// @param function Function identity or snapshot to process.
+    /// @param source Source text to inspect or transform.
+    /// @param search_start Initial replay position for the search.
     void append_function_prototype_range_entry(JsonValue::Array& entries, const core::FunctionSnapshot& function,
                                                std::string_view source, std::size_t search_start = 0U) const {
         const auto name_offset = source.find(function.name, search_start);
@@ -2213,6 +2297,8 @@ private:
     }
 
     /// Converts a byte offset in generated ASCII source to a zero-based line/character pair.
+    /// @param source Source text to inspect or transform.
+    /// @param offset Offset from the start of the associated address space, buffer, or source text.
     [[nodiscard]] static std::pair<std::uint32_t, std::uint32_t> source_position(std::string_view source,
                                                                                  std::size_t offset) {
         const auto bounded_offset = std::min(offset, source.size());
@@ -2225,6 +2311,12 @@ private:
     /// Maps generated function return and parameter types, optionally including declaration parameter names.
     /// search_start skips leading implementation includes, while include_parameter_names is used for standalone
     /// headers and function implementations.
+    /// @param entries Entries to serialize, compare, or retrieve from the collection.
+    /// @param function Function identity or snapshot to process.
+    /// @param source Source text to inspect or transform.
+    /// @param signature Function signature to assign or inspect.
+    /// @param search_start Initial replay position for the search.
+    /// @param include_parameter_names Whether parameter names are included in the generated signature type.
     void append_function_signature_type_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
                                                 std::string_view source,
                                                 const std::optional<core::FunctionSignature>& signature,
@@ -2325,6 +2417,8 @@ private:
     }
 
     /// Builds a lock-scoped context and delegates generated-source edits to the mutation coordinator.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param operation P-code operation or JSON operation value to inspect.
     [[nodiscard]] JsonValue source_mutation(const JsonValue& params, std::string_view operation) {
         return source::SourceMutationCoordinator::apply(
             params, operation,
@@ -2366,17 +2460,22 @@ private:
                                       std::size_t start) { return find_identifier(text, identifier, start); }});
     }
     /// Converts a canonical type kind to the frontend wire spelling.
+    /// @param kind Data-type category to serialize for the RPC response.
     [[nodiscard]] static std::string type_wire_kind(core::DataTypeKind kind) {
         return TypeRendering::wire_kind(kind);
     }
 
     /// Finds one complete identifier token without matching a substring inside another identifier.
+    /// @param line Source line or log line to process.
+    /// @param token Cancellation token or authentication token associated with the operation.
+    /// @param start The start input used to identify or retrieve the requested value.
     [[nodiscard]] static std::optional<std::size_t> find_identifier(std::string_view line, std::string_view token,
                                                                     std::size_t start = 0) {
         return TypeRendering::find_identifier(line, token, start);
     }
 
     /// Resolves a stable data-type ID to the unparenthesized spelling emitted in generated source.
+    /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] std::string source_type_spelling_for_id(std::string_view id) const {
         const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
             return project_state_.facade ? project_state_.facade->query()->data_type(type_id) : std::nullopt;
@@ -2396,6 +2495,7 @@ private:
     }
 
     /// Resolves a stable data-type ID to the complete C++ spelling used by DTOs.
+    /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] std::string type_name_for_id(std::string_view id) const {
         const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
             return project_state_.facade ? project_state_.facade->query()->data_type(type_id) : std::nullopt;
@@ -2413,18 +2513,23 @@ private:
     }
 
     /// Shapes source-mutation responses through the type service's shared impact and DTO mapping.
+    /// @param entity_id Stable identity of the project entity to inspect or update.
+    /// @param revision Project revision associated with the requested operation.
+    /// @param affected_type_id Stable identity of the data type affected by the mutation.
     [[nodiscard]] JsonValue type_mutation_result(std::string entity_id, std::uint64_t revision,
                                                  std::string affected_type_id = {}) {
         return type_rpc_service().type_mutation_result(std::move(entity_id), revision, std::move(affected_type_id));
     }
 
     /// Validates an image ID parameter against the loaded image.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     void validate_image(const JsonValue& params) const {
         if (required_string(params, "imageId") != query_state_.image_id)
             throw RpcError{-32602, "Unknown image ID"};
     }
 
     /// Lowercases ASCII search text deterministically.
+    /// @param value ASCII search text to normalize to lowercase.
     [[nodiscard]] static std::string lower(std::string value) {
         std::ranges::transform(value, value.begin(),
                                [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
@@ -2457,67 +2562,111 @@ private:
 
     /// Stores the frontend project identity while the runtime facade owns project resources.
     struct Descriptor final {
+        /// Identity of the project described by this descriptor.
         std::string id;
+        /// Project name shown to clients while this project is open.
         std::string name;
+        /// Absolute or workspace-relative directory containing the project files.
         std::string rootPath;
+        /// Configured path of the primary binary loaded for the project.
         std::string binaryPath;
+        /// Processor architecture identifier reported for the primary binary.
         std::string architecture;
+        /// Compiler specification used to interpret calling conventions and storage.
         std::string compiler;
+        /// Whether initial analysis has completed for the current project revision.
         bool analysisComplete{};
     };
 
     /// Groups project lifecycle values that are replaced or cleared together after open and close transitions.
     struct ProjectLifecycleState final {
+        /// Public API facade through which project operations are invoked.
         std::shared_ptr<api::ProjectFacade> facade;
+        /// Analyzer metadata used to select and schedule the implementation.
         Descriptor descriptor;
+        /// Last cleanup diagnostic retained after a project close failure.
         std::string cleanup_error;
+        /// Whether the current project has completed its initial analysis pass.
         bool analyzed{};
     };
 
     /// Keeps canonical query snapshots and their address indexes coherent under the backend request lock.
     struct QueryIndexState final {
+        /// Projected function records owned or indexed by this value.
         std::vector<core::FunctionSnapshot> functions;
+        /// Decoded instructions that make up the represented function or range.
         std::vector<core::Instruction> instructions;
+        /// Canonical symbol snapshots indexed by name and address for RPC queries.
         std::vector<core::Symbol> symbols;
+        /// Projected listing rows returned for the requested range.
         std::vector<ListingRow> listing_rows;
+        /// Instruction locations indexed for listing lookup.
         std::vector<std::size_t> instruction_positions;
+        /// Map from function entry addresses to their positions in the function vector.
         std::map<core::Address, std::size_t> function_index_by_entry;
+        /// Map from instruction addresses to their positions in the instruction vector.
         std::map<core::Address, std::size_t> instruction_index_by_address;
+        /// Mapping from function identities to their listing instruction positions.
         std::vector<std::vector<std::size_t>> function_instruction_indices;
+        /// Identity of the binary image loaded into the project.
         std::string image_id{"no-image"};
+        /// Preferred image base recorded for this query index state.
         std::uint64_t preferred_image_base{};
+        /// Cached instruction p-code responses indexed by address text.
         mutable std::map<std::string, JsonValue::Array> instruction_pcode_cache;
+        /// Cache-key insertion order used to evict the oldest instruction p-code response.
         mutable std::deque<std::string> instruction_pcode_cache_order;
     };
 
     /// Owns UI-facing listing markers, settings, and stable service timestamps independently of canonical facts.
     struct ListingPresentationState final {
+        /// UI bookmark markers retained independently of canonical project facts.
         JsonValue::Array bookmarks;
+        /// Breakpoint definitions owned by the session.
         JsonValue::Array breakpoints;
+        /// Listing display settings exposed by the frontend.
         JsonValue settings{ListingRpcService::default_settings()};
+        /// Version of listing state associated with this snapshot.
         std::uint64_t listing_version{};
+        /// Sequence number used to identify the active marker update.
         std::uint64_t marker_sequence{};
+        /// Service timestamp recorded for this listing presentation state.
         std::uint64_t service_timestamp{};
     };
 
     /// Owns process-local naming overlays and generated source artifacts layered over canonical project data.
     struct SourcePresentationState final {
+        /// Generated-source repository that owns artifact caching and lookup.
         GeneratedSourceRepository repository;
+        /// User-selected function names indexed by function identity.
         std::map<std::string, std::pair<std::string, std::string>> function_renames;
+        /// Name overrides applied to variables in generated function sources.
         std::map<std::string, std::pair<std::string, std::string>> variable_renames;
+        /// User-selected global names indexed by symbol identity.
         std::map<std::string, std::pair<std::string, std::string>> global_renames;
+        /// User-selected source types indexed by symbol identity.
         std::map<std::string, std::string> global_type_overrides;
+        /// Resolved global names indexed by symbol identity.
         mutable std::map<std::string, std::string> global_symbol_names;
+        /// Stable symbol names assigned to function parameters.
         mutable std::map<std::string, std::string> parameter_symbol_names;
+        /// Revision from which the generated source was produced.
         std::uint64_t source_revision{};
     };
 
+    /// Shared runtime services used by the project session.
     std::shared_ptr<project::RuntimeCore> runtime_;
+    /// Debugger session registry owned by this backend service.
     DebugSessionRegistry debug_sessions_;
+    /// Current project lifecycle and facade state.
     ProjectLifecycleState project_state_;
+    /// Canonical function, instruction, symbol, and address indexes for RPC queries.
     QueryIndexState query_state_;
+    /// Frontend listing markers and display settings.
     ListingPresentationState listing_state_;
+    /// Generated-source repository and process-local naming overlays.
     SourcePresentationState source_state_;
+    /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
 };
 

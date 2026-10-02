@@ -22,6 +22,7 @@ public:
     CancellationToken() : cancelled_(std::make_shared<std::atomic_bool>(false)) {}
 
     /// Constructs a token observing shared cancellation state.
+    /// @param state Shared atomic cancellation flag observed by this token.
     explicit CancellationToken(std::shared_ptr<std::atomic_bool> state) : cancelled_(std::move(state)) {}
 
     /// Reports whether cancellation has been requested.
@@ -30,6 +31,7 @@ public:
     }
 
 private:
+    /// Shared atomic flag set when this token is cancelled.
     std::shared_ptr<std::atomic_bool> cancelled_;
 };
 
@@ -50,6 +52,7 @@ public:
     }
 
     /// Updates the operation status for observers.
+    /// @param value Operation status to publish to task observers.
     void set_status(OperationStatus value) noexcept {
         status_.store(value, std::memory_order_release);
     }
@@ -60,7 +63,9 @@ public:
     }
 
 private:
+    /// Shared atomic cancellation flag updated by this operation control.
     std::shared_ptr<std::atomic_bool> cancelled_;
+    /// Current lifecycle or completion state.
     std::atomic<OperationStatus> status_{OperationStatus::queued};
 };
 
@@ -71,6 +76,8 @@ public:
     Task() = default;
 
     /// Takes ownership of a shared future and its operation state.
+    /// @param future Shared future carrying the task result.
+    /// @param control Shared task state used for cancellation and completion reporting.
     Task(std::shared_future<T> future, std::shared_ptr<OperationControl> control)
         : future_(std::move(future)), control_(std::move(control)) {}
 
@@ -101,15 +108,21 @@ public:
     }
 
 private:
+    /// Shared future containing the task result and allowing multiple waiters.
     std::shared_future<T> future_;
+    /// Shared state used to cancel the task and observe its status.
     std::shared_ptr<OperationControl> control_;
 };
 
 /// Carries project, cancellation, and logical operation identity into a service invocation.
 struct OperationContext {
+    /// Project identity that scopes this value or operation.
     ProjectId project;
+    /// Project revision captured for consistent read-only work.
     Revision read_revision;
+    /// Cooperative cancellation signal observed by the operation.
     CancellationToken cancellation;
+    /// Shared state used to report and cancel the operation.
     std::shared_ptr<OperationControl> operation;
     /// Logical identity for distributed tracing; it is not a trace or JSON-RPC request ID.
     OperationId operation_id;

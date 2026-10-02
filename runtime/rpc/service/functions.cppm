@@ -23,28 +23,50 @@ using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
 /// Snapshot references and mutable state are borrowed from BackendService and require its request lock to remain held
 /// for the lifetime of the per-request service; the project facade keeps shared ownership of the active project.
 struct FunctionRpcContext final {
+    /// Projected function records owned or indexed by this value.
     const std::vector<core::FunctionSnapshot>& functions;
+    /// Decoded instructions that make up the represented function or range.
     const std::vector<core::Instruction>& instructions;
+    /// Instruction positions indexed by their program addresses.
     const std::map<core::Address, std::size_t>& instruction_index_by_address;
+    /// Identity of the binary image loaded into the project.
     const std::string& image_id;
+    /// Version of listing state associated with this snapshot.
     const std::uint64_t& listing_version;
+    /// Public API facade through which project operations are invoked.
     std::shared_ptr<api::ProjectFacade> facade;
+    /// Callback that resolves a function identity to its immutable snapshot.
     std::function<const core::FunctionSnapshot&(std::string_view)> find_function;
+    /// Callback that builds the summary JSON value for a function.
     std::function<JsonValue(const core::FunctionSnapshot&)> function_summary;
+    /// Callback that builds the metadata JSON value for a function.
     std::function<JsonValue(const core::FunctionSnapshot&)> function_metadata;
+    /// Callback that converts an instruction into its RPC data-transfer object.
     std::function<JsonValue(const core::Instruction&)> instruction_dto;
+    /// Callback that parses a client address spelling into the core address type.
     std::function<core::Address(std::string_view)> parse_address;
+    /// Callback that formats a core address for RPC output.
     std::function<std::string(const core::Address&)> address_string;
+    /// Text representing the project ID in this function RPC context.
     const std::string& project_id;
+    /// Name overrides applied to variables in generated function sources.
     std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
+    /// Stable symbol names assigned to function parameters.
     std::map<std::string, std::string>& parameter_symbol_names;
+    /// Revision from which the generated source was produced.
     std::uint64_t& source_revision;
+    /// Callback that returns generated function source and reports whether it was cached.
     std::function<std::string(const core::FunctionSnapshot&, bool&)> generated_source;
+    /// Callback that returns the current generated-source version.
     std::function<std::uint64_t()> source_version;
+    /// Callback that retrieves the generated high-P-code artifact for a function.
     std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> high_pcode_artifact;
+    /// Callback that recovers a function signature for generated source.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         recover_signature;
+    /// Callback that refreshes the project software model after a mutation.
     std::function<void()> refresh_model;
+    /// Callback that builds the RPC result for a data-type mutation.
     std::function<JsonValue(std::string, std::uint64_t, std::string)> type_mutation_result;
 };
 
@@ -52,14 +74,17 @@ struct FunctionRpcContext final {
 class FunctionRpcService final {
 public:
     /// Creates an endpoint service over the active function snapshots and DTO callbacks.
+    /// @param context RPC context containing the project services needed by this endpoint.
     explicit FunctionRpcService(FunctionRpcContext context) : context_(std::move(context)) {}
 
     /// Returns function metadata for one stable function ID.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue function_get(const JsonValue& params) const {
         return context_.function_metadata(context_.find_function(required_string(params, "functionId")));
     }
 
     /// Searches function prototypes and signature types on the backend, returning only a bounded ranked page.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue function_prototype_search(const JsonValue& params) const {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -149,6 +174,7 @@ public:
     }
 
     /// Resolves an address to a containing native function or JSON null.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue function_resolve_address(const JsonValue& params) const {
         if (required_string(params, "imageId") != context_.image_id)
             throw RpcError{-32602, "Unknown image ID"};
@@ -160,6 +186,7 @@ public:
     }
 
     /// Returns a CFG DTO from native basic block ownership and successors.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue cfg_get(const JsonValue& params) const {
         const auto& function = context_.find_function(required_string(params, "functionId"));
         JsonValue::Array blocks;
@@ -224,6 +251,7 @@ public:
     }
 
     /// Returns a bounded instruction address range.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue instructions_get(const JsonValue& params) const {
         if (required_string(params, "imageId") != context_.image_id)
             throw RpcError{-32602, "Unknown image ID"};
@@ -258,11 +286,13 @@ public:
 
     /// Rejects unsupported destructive instruction mutation rather than lying
     /// about the native projection after deleting only a presentation row.
-    [[nodiscard]] JsonValue instruction_delete(const JsonValue&) const {
+    [[nodiscard]] JsonValue instruction_delete(
+        const JsonValue& /* JSON request payload for the unsupported instruction deletion operation. */) const {
         throw RpcError{-32001, "Instruction deletion is not yet supported by the native event model"};
     }
 
     /// Validates and durably replaces an ordinary function prototype through the shared core command.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue function_prototype_set(const JsonValue& params) {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -384,6 +414,7 @@ public:
     }
 
     /// Returns generated C for a function and records lookup duration, source revision, and cache outcome.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue decompiler_get(const JsonValue& params) const {
         telemetry::Span span{"decompiler.artifact.get", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "decompiler"};
@@ -423,6 +454,7 @@ public:
     }
 
     /// Returns the requested Full SSA or backend-simplified graph with bounded mode and result telemetry.
+    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue high_pcode_get(const JsonValue& params) const {
         telemetry::Span span{"high_pcode.graph.get", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "decompiler"};
@@ -498,9 +530,12 @@ public:
     }
 
 private:
+    /// Project callbacks and services used by function-related RPC methods.
     FunctionRpcContext context_;
 
     /// Reads a required non-empty string from function endpoint parameters.
+    /// @param value JSON value to encode, validate, or store.
+    /// @param key Key identifying the attribute, header, or map entry to access.
     [[nodiscard]] static std::string required_string(const JsonValue& value, std::string_view key) {
         const auto* member = value.find(key);
         if (member == nullptr || !member->is_string() || member->string().empty())
@@ -509,6 +544,9 @@ private:
     }
 
     /// Reads an optional string member and preserves the established editable-descriptor diagnostic.
+    /// @param value JSON value to encode, validate, or store.
+    /// @param key Key identifying the attribute, header, or map entry to access.
+    /// @param fallback Fallback value used when the preferred value is unavailable.
     [[nodiscard]] static std::string descriptor_string(const JsonValue& value, std::string_view key,
                                                        std::string fallback = {}) {
         const auto* member = value.find(key);

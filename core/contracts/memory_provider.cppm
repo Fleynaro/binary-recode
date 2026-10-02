@@ -16,9 +16,12 @@ public:
     virtual ~IMemoryProvider() = default;
 
     /// Reads exactly `size` bytes at an address or returns a checked error.
+    /// @param address Starting address of the requested memory read.
+    /// @param size Number of bytes to read.
     [[nodiscard]] virtual Result<Bytes> read(Address address, std::size_t size) const = 0;
 
     /// Finds the region containing an address, if one is mapped.
+    /// @param address Address whose mapped memory region is requested.
     [[nodiscard]] virtual std::optional<MemoryRegion> region_at(Address address) const = 0;
 
     /// Returns immutable mapped-region snapshots.

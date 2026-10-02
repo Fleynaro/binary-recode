@@ -9,6 +9,8 @@ class Authentication final {
 public:
     /// Returns true when the supplied and expected bearer values have identical lengths and bytes.
     /// The loop does not stop at the first differing byte; callers still must keep credentials secret.
+    /// @param supplied Caller-supplied authentication token to compare with the expected token.
+    /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] static bool token_matches(std::string_view supplied, std::string_view expected) noexcept {
         std::size_t difference = supplied.size() ^ expected.size();
         const auto maximum = (std::max)(supplied.size(), expected.size());

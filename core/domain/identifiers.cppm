@@ -12,6 +12,7 @@ public:
     StrongIdentifier() = default;
 
     /// Constructs an identifier from its canonical textual representation.
+    /// @param value Canonical textual representation to store in this identifier.
     explicit StrongIdentifier(std::string value) : value_(std::move(value)) {}
 
     /// Returns the canonical identifier text.
@@ -33,6 +34,7 @@ public:
     friend auto operator<=>(const StrongIdentifier&, const StrongIdentifier&) = default;
 
 private:
+    /// Canonical serialized identifier carried by this strongly typed wrapper.
     std::string value_;
 };
 
@@ -76,6 +78,7 @@ using OperationId = StrongIdentifier<OperationIdTag>;
 
 /// Represents a monotonically increasing position in one project's event log.
 struct Revision {
+    /// Monotonic project revision number represented by this value.
     std::uint64_t value{};
 
     /// Compares revisions by their log position.
@@ -83,6 +86,8 @@ struct Revision {
 };
 
 /// Creates a deterministic identifier suitable for project-local generated entities.
+/// @param prefix Identifier prefix used to generate the strong ID.
+/// @param ordinal Stable ordinal used to construct the generated identifier.
 [[nodiscard]] inline std::string make_identifier(std::string_view prefix, std::uint64_t ordinal) {
     return std::string(prefix) + "-" + std::to_string(ordinal);
 }
@@ -93,6 +98,8 @@ export namespace std {
 
 /// Hashes strong identifiers using their canonical string representation.
 template <class Tag> struct hash<recode::core::StrongIdentifier<Tag>> {
+    /// Returns a hash value for the supplied strongly typed identifier.
+    /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] std::size_t operator()(const recode::core::StrongIdentifier<Tag>& id) const noexcept {
         return std::hash<std::string>{}(id.value());
     }

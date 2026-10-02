@@ -13,6 +13,8 @@ public:
     /// Releases recorder resources.
     virtual ~ITraceRecorder() = default;
     /// Starts, waits for, and reports one recording operation.
+    /// @param request Typed request containing the caller's inputs for this operation.
+    /// @param context Operation context carrying cancellation and logical identity into this work.
     [[nodiscard]] virtual Task<Result<trace_recording::RecordingResult>>
     record(trace_recording::RecordingRequest request, OperationContext context) = 0;
     /// Requests cancellation of the active recording, if supported.

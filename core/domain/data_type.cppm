@@ -113,28 +113,47 @@ struct DataTypeFileBinding {
 
 /// Stores an immutable, serializable data-type graph node.
 struct DataTypeDescriptor {
+    /// Stable identity of this data type.
     std::string id;
+    /// Filesystem path used by the operation.
     std::string path;
+    /// Name used to identify, display, or resolve this value.
     std::string name;
+    /// Kind discriminator for the represented value.
     DataTypeKind kind{DataTypeKind::unknown};
+    /// Size of values of this data type, in bytes.
     std::uint32_t size{};
+    /// Required alignment of values of this data type, in bytes.
     std::uint32_t alignment{};
+    /// Whether scalar values of this type are signed.
     bool signed_value{};
+    /// Data type assigned to each element of the array or collection.
     std::string element_type;
+    /// Number of elements in an array data type.
     std::uint32_t element_count{};
+    /// Ordered fields in the composite type or response.
     std::vector<DataTypeField> fields;
+    /// The enum values associated with this data type descriptor.
     std::vector<DataTypeEnumValue> enum_values;
+    /// Canonical return type, calling convention, and ordered parameters.
     std::optional<DataTypeFunctionSignature> function_signature;
+    /// Optional archive identity from which this data type was imported.
     std::optional<std::string> source_archive;
+    /// Source-language declaration associated with this data type.
     std::string declaration;
+    /// Human-authored comment attached to the function or parameter.
     std::string comment;
+    /// Stable identifier of the generated or stored file.
     std::string file_id;
+    /// Precedence used when resolving competing definitions of this type.
     std::int32_t source_priority{};
+    /// Project revision associated with this snapshot.
     std::uint64_t revision{};
 };
 
 /// Validates type alignment, enum width/range, composite storage, bit ranges, and layout overlap.
 /// Returns an English diagnostic when the proposed descriptor is internally inconsistent.
+/// @param type Data type descriptor to validate, persist, or render.
 [[nodiscard]] inline std::optional<std::string> validate_data_type_layout(const DataTypeDescriptor& type) {
     if (type.alignment != 0 && !std::has_single_bit(type.alignment))
         return "Type alignment must be zero or a power of two";

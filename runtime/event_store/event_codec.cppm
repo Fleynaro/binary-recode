@@ -13,6 +13,7 @@ namespace core = recode::core;
 class EventCodec final {
 public:
     /// Encodes an envelope without relying on C++ object layout.
+    /// @param event Committed event envelope to encode, apply, or inspect.
     [[nodiscard]] static std::string encode(const core::events::EventEnvelope& event) {
         std::string payload;
         append_string(payload, event.event_id.value());
@@ -32,6 +33,7 @@ public:
     }
 
     /// Decodes one complete payload and validates all length boundaries.
+    /// @param payload The payload input used to identify or retrieve the requested value.
     [[nodiscard]] static core::Result<core::events::EventEnvelope> decode(std::string_view payload) {
         Reader reader{payload};
         auto event_id = reader.string();
@@ -74,18 +76,24 @@ public:
 
 private:
     /// Appends a little-endian unsigned 32-bit value.
+    /// @param output Output destination or value produced by the operation.
+    /// @param value Unsigned 32-bit value to append in little-endian order.
     static void append_u32(std::string& output, std::uint32_t value) {
         for (std::size_t index = 0; index < sizeof(value); ++index)
             output.push_back(static_cast<char>((value >> (index * 8)) & 0xffU));
     }
 
     /// Appends a little-endian unsigned 64-bit value.
+    /// @param output Output destination or value produced by the operation.
+    /// @param value Unsigned 64-bit value to append in little-endian order.
     static void append_u64(std::string& output, std::uint64_t value) {
         for (std::size_t index = 0; index < sizeof(value); ++index)
             output.push_back(static_cast<char>((value >> (index * 8)) & 0xffU));
     }
 
     /// Appends a bounded length-prefixed string.
+    /// @param output Output destination or value produced by the operation.
+    /// @param value Text to encode as a length-prefixed event field.
     static void append_string(std::string& output, std::string_view value) {
         append_u64(output, value.size());
         output.append(value);
@@ -95,6 +103,7 @@ private:
     class Reader final {
     public:
         /// Creates a reader over one complete encoded envelope.
+        /// @param value Encoded event envelope to parse.
         explicit Reader(std::string_view value) : value_(value) {}
 
         /// Reads an unsigned 32-bit value.
@@ -138,7 +147,9 @@ private:
             return value_.size() - offset_;
         }
 
+        /// Encoded event envelope being read by this parser.
         std::string_view value_;
+        /// Byte offset within the associated address space or buffer.
         std::size_t offset_{};
     };
 };

@@ -7,12 +7,19 @@ export namespace recode::runtime::project {
 
 /// Stores durable project-open options and the primary input identity.
 struct ProjectConfig {
+    /// Stable identity of the project represented by this value.
     core::ProjectId id;
+    /// Filesystem directory that owns this project's durable data.
     std::filesystem::path directory;
+    /// Binary artifact selected as the project's primary input.
     core::BinaryArtifact primary_artifact;
+    /// Options used to map and materialize the primary binary.
     core::contracts::LoadOptions load_options;
+    /// Filesystem path to the Sleigh language specification.
     std::filesystem::path sleigh_specification;
+    /// Filesystem path to the Function ID database.
     std::filesystem::path function_id_database;
+    /// Whether opening the project restores state after an interrupted session.
     bool auto_recover{true};
     // Promotes the compatibility analyzer context into canonical runtime
     // events for consumers that require durable post-analysis projections.
@@ -21,8 +28,11 @@ struct ProjectConfig {
 
 /// Identifies the project resource set captured by one load operation.
 struct ProjectResources {
+    /// Stable identity used to locate this project's resources and event history.
     core::ResourceSetIdentity identity;
+    /// Processor language identity used to select decoding rules.
     std::string language_id;
+    /// Compiler specification identity used to select ABI rules.
     std::string compiler_spec_id;
 };
 

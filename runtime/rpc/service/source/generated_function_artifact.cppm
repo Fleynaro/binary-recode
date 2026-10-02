@@ -12,16 +12,27 @@ using recode::runtime::rpc::JsonValue;
 /// Stores one immutable generated C artifact and its source/navigation mappings.
 /// It owns serialized DTO snapshots so tree, map, and symbol-resolution calls observe the same publication.
 struct GeneratedFunctionArtifact final {
+    /// Complete generated C source for this function.
     std::string source;
+    /// High-level P-code representation used for debugger inspection.
     std::string high_pcode;
+    /// Function signature applied to the function.
     std::optional<recode::core::FunctionSignature> signature;
+    /// The high p-code operations associated with this generated function artifact.
     JsonValue::Array high_pcode_operations;
+    /// The high p-code values associated with this generated function artifact.
     JsonValue::Array high_pcode_values;
+    /// The high p-code instructions associated with this generated function artifact.
     JsonValue::Array high_pcode_instructions;
+    /// The high p-code source nodes associated with this generated function artifact.
     JsonValue::Array high_pcode_source_nodes;
+    /// The globals associated with this generated function artifact.
     std::vector<GeneratedGlobalSymbol> globals;
+    /// The entries associated with this generated function artifact.
     JsonValue::Array entries;
+    /// The instruction mappings associated with this generated function artifact.
     JsonValue::Array instruction_mappings;
+    /// The instruction coverage mappings associated with this generated function artifact.
     JsonValue::Array instruction_coverage_mappings;
 };
 

@@ -12,6 +12,7 @@ export namespace recode::runtime::project {
 
 /// Configures the process-wide native runtime infrastructure.
 struct RuntimeConfig {
+    /// Shared worker pool used to schedule asynchronous work.
     workers::WorkerPoolConfig worker_pool;
 };
 
@@ -19,6 +20,7 @@ struct RuntimeConfig {
 class RuntimeCore final {
 public:
     /// Starts the runtime infrastructure.
+    /// @param config Runtime service configuration used during initialization.
     explicit RuntimeCore(RuntimeConfig config = {})
         : workers_(std::make_shared<workers::WorkerPool>(config.worker_pool)),
           bus_(std::make_shared<event_bus::EventBus>()), manager_(workers_, bus_) {}
@@ -29,12 +31,14 @@ public:
     }
 
     /// Prevents copying thread-owning runtime state.
-    RuntimeCore(const RuntimeCore&) = delete;
+    RuntimeCore(const RuntimeCore& /* Source runtime core whose worker ownership cannot be duplicated. */) = delete;
 
     /// Prevents copying thread-owning runtime state.
-    RuntimeCore& operator=(const RuntimeCore&) = delete;
+    RuntimeCore&
+    operator=(const RuntimeCore& /* Source runtime core whose worker ownership cannot be reassigned. */) = delete;
 
     /// Opens one project through the shared manager.
+    /// @param config Durable project configuration used to open the session.
     [[nodiscard]] core::Result<std::shared_ptr<ProjectSession>> open(ProjectConfig config) {
         return manager_.open(std::move(config));
     }
@@ -59,9 +63,13 @@ public:
     }
 
 private:
+    /// Worker pool shared by every project opened through this runtime.
     std::shared_ptr<workers::WorkerPool> workers_;
+    /// Event bus used to publish committed project changes.
     std::shared_ptr<event_bus::EventBus> bus_;
+    /// Project manager that opens and closes sessions using the shared worker pool and event bus.
     ProjectManager manager_;
+    /// Whether runtime shutdown has been requested.
     bool shutdown_{};
 };
 

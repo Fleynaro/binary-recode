@@ -15,22 +15,37 @@ namespace core = recode::core;
 /// Supplies project-owned snapshots, overlays, and callbacks for one synchronous artifact build.
 /// All spans and references are borrowed until `GeneratedFunctionArtifactBuilder::build` returns.
 struct GeneratedFunctionArtifactBuildContext final {
+    /// The data types associated with this generated function artifact build context.
     std::span<const core::DataTypeDescriptor> data_types;
+    /// The data objects associated with this generated function artifact build context.
     std::span<const core::DataObject> data_objects;
+    /// Name overrides applied to variables in generated function sources.
     const std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
+    /// User-selected global names indexed by stable symbol identity.
     const std::map<std::string, std::pair<std::string, std::string>>& global_renames;
+    /// User-selected function names indexed by stable function identity.
     const std::map<std::string, std::pair<std::string, std::string>>& function_renames;
+    /// User-selected source types indexed by stable symbol identity.
     const std::map<std::string, std::string>& global_type_overrides;
+    /// Resolved global symbol names indexed by stable symbol identity.
     std::map<std::string, std::string>& global_symbol_names;
+    /// Stable symbol names assigned to function parameters.
     std::map<std::string, std::string>& parameter_symbol_names;
+    /// Callback that resolves the signature used to render a function declaration.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         signature_for_source;
+    /// Callback that resolves a data-type identity to its source-language name.
     std::function<std::string(std::string_view)> type_name;
+    /// Callback that returns functions directly called by the supplied function.
     std::function<std::vector<const core::FunctionSnapshot*>(const core::FunctionSnapshot&)> called_functions;
+    /// Callback that builds a project-relative path for generated function source.
     std::function<std::filesystem::path(const core::FunctionSnapshot&, std::string_view)> function_source_relative_path;
+    /// Callback that returns the generated source filename for a function.
     std::function<std::string(const core::FunctionSnapshot&)> function_source_name;
+    /// Callback that finds the branch-condition address preceding a function instruction.
     std::function<std::optional<std::string>(const core::FunctionSnapshot&, std::uint64_t)>
         preceding_branch_condition_address;
+    /// Callback that appends function declaration entries to the generated source map.
     std::function<void(JsonValue::Array&, const core::FunctionSnapshot&, const std::optional<core::FunctionSignature>&,
                        std::string_view, std::size_t)>
         append_declaration_entries;
@@ -40,6 +55,9 @@ struct GeneratedFunctionArtifactBuildContext final {
 class GeneratedFunctionArtifactBuilder final {
 public:
     /// Builds generated text, P-Code DTOs, source mappings, and symbol entries without owning cache or project state.
+    /// @param function Function identity or snapshot to process.
+    /// @param decompilation Decompilation result used to build the generated function artifact.
+    /// @param context Operation context carrying cancellation and logical identity into this work.
     [[nodiscard]] static GeneratedFunctionArtifact build(const core::FunctionSnapshot& function,
                                                          const core::Decompilation& decompilation,
                                                          const GeneratedFunctionArtifactBuildContext& context) {
@@ -729,17 +747,20 @@ public:
 
 private:
     /// Returns the stable JSON identity for one native SSA Varnode snapshot.
+    /// @param create_index Index assigned to the generated source object.
     [[nodiscard]] static std::string high_pcode_value_id(std::uint32_t create_index) {
         return "vn." + std::to_string(create_index);
     }
 
     /// Returns the stable JSON identity for one native SSA operation snapshot.
+    /// @param sequence Event or operation sequence number used to preserve ordering.
     [[nodiscard]] static std::string high_pcode_operation_id(std::uint64_t sequence) {
         return "op." + std::to_string(sequence);
     }
 
     /// Maps native operation names to the closed category vocabulary used by the
     /// frontend filters and visual styling.
+    /// @param opcode P-code opcode used to classify the operation.
     [[nodiscard]] static std::string high_pcode_operation_category(std::string_view opcode) {
         if (opcode == "MULTIEQUAL")
             return "merge";
@@ -760,6 +781,7 @@ private:
     }
 
     /// Converts a native storage snapshot into a semantic High P-Code value kind.
+    /// @param varnode P-code varnode whose identity or label is being rendered.
     [[nodiscard]] static std::string high_pcode_value_kind(const core::DecompilationVarnodeProvenance& varnode) {
         if (varnode.space == "const")
             return "constant";
@@ -775,6 +797,7 @@ private:
     }
 
     /// Produces a readable SSA value label while retaining storage provenance.
+    /// @param varnode P-code varnode whose identity or label is being rendered.
     [[nodiscard]] static std::string high_pcode_value_label(const core::DecompilationVarnodeProvenance& varnode) {
         if (varnode.space == "const")
             return address_string(varnode.offset);
@@ -808,6 +831,10 @@ private:
     }
 
     /// Creates the protocol range object consumed by generated-source navigation and edit actions.
+    /// @param start_line One-based starting line of the source range.
+    /// @param start_character Zero-based starting character within the source line.
+    /// @param end_line One-based ending line of the source range.
+    /// @param end_character Zero-based ending character within the source line.
     [[nodiscard]] static JsonValue source_range(std::uint32_t start_line, std::uint32_t start_character,
                                                 std::uint32_t end_line, std::uint32_t end_character) {
         return object({{"startLine", static_cast<std::int64_t>(start_line)},
@@ -817,6 +844,7 @@ private:
     }
 
     /// Renders editable function and parameter documentation as stable single-line C++ comments.
+    /// @param signature Function signature to assign or inspect.
     [[nodiscard]] static std::string function_comment_text(const core::FunctionSignature& signature) {
         /// Replaces source line breaks so one model comment always occupies one generated line.
         const auto single_line = [](std::string_view value) {
@@ -836,6 +864,9 @@ private:
     }
 
     /// Replaces identifier tokens without changing strings or longer names.
+    /// @param source Source text to inspect or transform.
+    /// @param old_name Current name to replace.
+    /// @param new_name Replacement name to assign.
     [[nodiscard]] static std::string replace_identifier(std::string source, std::string_view old_name,
                                                         std::string_view new_name) {
         if (old_name.empty() || old_name == new_name)
@@ -859,11 +890,13 @@ private:
     }
 
     /// Formats a canonical address using the stable uppercase hexadecimal source spelling.
+    /// @param address Address to format as stable uppercase hexadecimal source text.
     [[nodiscard]] static std::string address_string(const core::Address& address) {
         return address_string(address.offset);
     }
 
     /// Formats an address offset using the stable uppercase hexadecimal source spelling.
+    /// @param offset Offset from the start of the associated address space, buffer, or source text.
     [[nodiscard]] static std::string address_string(std::uint64_t offset) {
         std::ostringstream output;
         output << "0x" << std::hex << std::uppercase << offset;
@@ -871,11 +904,14 @@ private:
     }
 
     /// Builds a stable rename identity for an address-backed global variable.
+    /// @param space Address-space name used to construct a generated global-symbol identity.
+    /// @param offset Offset from the start of the associated address space, buffer, or source text.
     [[nodiscard]] static std::string global_symbol_id(std::string_view space, std::uint64_t offset) {
         return "global." + std::string(space) + "." + address_string(offset);
     }
 
     /// Maps an untyped global width to its emitted primitive type identity.
+    /// @param size Width of the global value in bytes.
     [[nodiscard]] static std::string primitive_global_type_id(std::uint32_t size) {
         switch (size) {
             case 1:

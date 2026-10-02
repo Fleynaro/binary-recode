@@ -10,6 +10,9 @@ export namespace recode::runtime::event_store {
 namespace core = recode::core;
 
 /// Rebuilds a projection directly from committed event history.
+/// @param store Event store from which the selected project history is read.
+/// @param projection Projection that receives committed event state.
+/// @param project Project identity that scopes this operation.
 [[nodiscard]] inline core::Result<void>
 replay(core::contracts::IEventStore& store, core::contracts::IProjection& projection, const core::ProjectId& project) {
     auto stream = store.read(project, core::Revision{1});

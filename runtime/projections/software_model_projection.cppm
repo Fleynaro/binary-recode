@@ -13,6 +13,7 @@ namespace core = recode::core;
 namespace model_query = recode::runtime::projections::software_model::query;
 
 /// Decodes the hexadecimal byte representation persisted by ListingStateChanged.
+/// @param encoded Encoded event record to validate or append.
 [[nodiscard]] core::Result<std::vector<std::uint8_t>> decode_hex(std::string_view encoded) {
     if (encoded.size() % 2U != 0)
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
@@ -40,6 +41,8 @@ namespace model_query = recode::runtime::projections::software_model::query;
 }
 
 /// Splits a compact decimal field without allocating a second serialization format.
+/// @param value Compact decimal field whose components are being split.
+/// @param separator Delimiter used to split the configured component list.
 [[nodiscard]] std::vector<std::string_view> split_field(std::string_view value, char separator) {
     std::vector<std::string_view> result;
     while (true) {
@@ -52,6 +55,7 @@ namespace model_query = recode::runtime::projections::software_model::query;
 }
 
 /// Decodes operand object facts required by the Function ID hashing projection.
+/// @param encoded Encoded event record to validate or append.
 [[nodiscard]] core::Result<std::vector<core::InstructionOperand>> decode_operands(std::string_view encoded) {
     std::vector<core::InstructionOperand> result;
     if (encoded.empty())
@@ -97,15 +101,18 @@ namespace model_query = recode::runtime::projections::software_model::query;
 class SoftwareModelProjection final : public core::contracts::IProjection, public core::contracts::IProjectQuery {
 public:
     /// Constructs an empty projection for one project identity.
+    /// @param project Project identity that scopes this operation.
     explicit SoftwareModelProjection(core::ProjectId project) : project_(std::move(project)) {}
 
     /// Applies one event idempotently and advances the current revision.
+    /// @param event Committed event envelope to encode, apply, or inspect.
     [[nodiscard]] core::Result<void> apply(const core::events::EventEnvelope& event) override {
         std::scoped_lock lock(mutex_);
         return apply_locked(event);
     }
 
     /// Applies a batch atomically, restoring the prior copy on a validation failure.
+    /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] core::Result<void> apply_batch(std::span<const core::events::EventEnvelope> events) override {
         std::scoped_lock lock(mutex_);
         const auto instructions = instructions_;
@@ -142,6 +149,7 @@ public:
     }
 
     /// Clears all current rows and applies history in sequence order.
+    /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] core::Result<void> rebuild(std::span<const core::events::EventEnvelope> events) override {
         std::scoped_lock lock(mutex_);
         instructions_.clear();
@@ -166,21 +174,25 @@ public:
     }
 
     /// Returns the most recent durable event timestamp for one aggregate identity.
+    /// @param entity_id Stable identity of the project entity to inspect or update.
     [[nodiscard]] std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const override {
         return model_query::SoftwareModelQuery::last_modified_at(query_context(), entity_id);
     }
 
     /// Returns a copy of one exact instruction.
+    /// @param address Exact address of the instruction to retrieve.
     [[nodiscard]] std::optional<core::Instruction> instruction_at(core::Address address) const override {
         return model_query::SoftwareModelQuery::instruction_at(query_context(), address);
     }
 
     /// Returns a copy of one function at its entry.
+    /// @param address Entry address of the function to retrieve.
     [[nodiscard]] std::optional<core::FunctionSnapshot> function_at(core::Address address) const override {
         return model_query::SoftwareModelQuery::function_at(query_context(), address);
     }
 
     /// Returns a copy of the function whose body contains an address.
+    /// @param address Address to locate inside a function body.
     [[nodiscard]] std::optional<core::FunctionSnapshot> function_containing(core::Address address) const override {
         return model_query::SoftwareModelQuery::function_containing(query_context(), address);
     }
@@ -196,6 +208,7 @@ public:
     }
 
     /// Copies only instructions within the requested normalized ranges under one projection lock.
+    /// @param ranges Address ranges that bound the operation.
     [[nodiscard]] std::vector<core::Instruction> instructions_in(const core::AddressRangeSet& ranges) const override {
         return model_query::SoftwareModelQuery::instructions_in(query_context(), ranges);
     }
@@ -206,6 +219,7 @@ public:
     }
 
     /// Returns copies of references from one address.
+    /// @param address Source address whose outgoing references are requested.
     [[nodiscard]] std::vector<core::Reference> references_from(core::Address address) const override {
         return model_query::SoftwareModelQuery::references_from(query_context(), address);
     }
@@ -226,6 +240,7 @@ public:
     }
 
     /// Returns one canonical data type by stable identity.
+    /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] std::optional<core::DataTypeDescriptor> data_type(std::string_view id) const override {
         return model_query::SoftwareModelQuery::data_type(query_context(), id);
     }
@@ -243,6 +258,7 @@ private:
     }
 
     /// Applies one event while the projection mutex is held.
+    /// @param event Committed event envelope to encode, apply, or inspect.
     [[nodiscard]] core::Result<void> apply_locked(const core::events::EventEnvelope& event) {
         if (event.project != project_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -736,17 +752,29 @@ private:
         return {};
     }
 
+    /// Project identity that scopes this value or operation.
     core::ProjectId project_;
+    /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::shared_mutex mutex_;
+    /// Project revision associated with this snapshot.
     core::Revision revision_;
+    /// Event identities already applied, used to keep replay idempotent.
     std::set<core::EventId> applied_events_;
+    /// Decoded instructions that make up the represented function or range.
     std::map<core::Address, core::Instruction> instructions_;
+    /// Projected function records owned or indexed by this value.
     std::map<core::Address, core::FunctionSnapshot> functions_;
+    /// Current memory regions indexed by their stable project entity identities.
     std::map<core::EntityId, core::MemoryRegion> regions_;
+    /// Current symbol snapshots indexed by their stable project entity identities.
     std::map<core::EntityId, core::Symbol> symbols_;
+    /// Current cross-reference edges projected from committed events.
     std::vector<core::Reference> references_;
+    /// Current data-type descriptors indexed by stable type identity.
     std::map<std::string, core::DataTypeDescriptor> types_;
+    /// Generated data-type file bindings indexed by file identity.
     std::map<std::string, core::DataTypeFileBinding> type_files_;
+    /// Revision at which each data type was last modified.
     std::map<std::string, std::uint64_t> last_modified_at_;
 };
 

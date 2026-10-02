@@ -11,11 +11,17 @@ enum class BasicBlockKind : std::uint8_t { normal, entry, exit, thunk, external,
 
 /// Stores one immutable basic/simple block view.
 struct BasicBlock {
+    /// Stable identity of the project entity.
     EntityId id;
+    /// Address ranges covered by the instructions in this block.
     AddressRangeSet ranges;
+    /// Instruction addresses used to delimit the decoded function body.
     std::vector<std::uint64_t> instruction_starts;
+    /// Block identities reached by outgoing control-flow edges.
     std::vector<EntityId> successors;
+    /// Block identities with incoming control-flow edges to this block.
     std::vector<EntityId> predecessors;
+    /// Kind discriminator for the represented value.
     BasicBlockKind kind{BasicBlockKind::normal};
 };
 

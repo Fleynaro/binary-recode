@@ -7,10 +7,15 @@ export namespace recode::core {
 
 /// Preserves integer width and semantic interpretation for decoded operands.
 struct Scalar {
+    /// Unsigned bit pattern of the scalar value before signed interpretation.
     std::uint64_t value{};
+    /// Width of the scalar value, in bits.
     std::uint32_t bit_width{};
+    /// Whether the scalar is interpreted as a signed integer.
     bool signed_value{};
+    /// Whether the scalar represents an address.
     bool address_value{};
+    /// Whether relocation has been applied to the scalar value.
     bool relocated{};
 
     /// Compares scalar value and interpretation metadata.

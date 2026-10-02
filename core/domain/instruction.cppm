@@ -13,23 +13,36 @@ export namespace recode::core {
 
 /// Identifies an instruction entity and its current address.
 struct InstructionKey {
+    /// Project entity associated with this value.
     EntityId entity;
+    /// Program address associated with this value.
     Address address;
     friend bool operator==(const InstructionKey&, const InstructionKey&) = default;
 };
 
 /// Stores a complete immutable decoded instruction snapshot.
 struct Instruction {
+    /// Project entity and address that identify this instruction.
     InstructionKey key;
+    /// Number of bytes occupied by this encoded instruction.
     std::size_t length{};
+    /// Instruction or memory bytes supplied as input.
     Bytes bytes;
+    /// Assembly mnemonic decoded for the instruction.
     std::string mnemonic;
+    /// Formatted assembly text for the instruction.
     std::string assembly;
+    /// Decoded operands belonging to the instruction.
     std::vector<InstructionOperand> operands;
+    /// Bit mask that selects the instruction bits.
     std::vector<std::uint8_t> instruction_mask;
+    /// Processor architecture identifier used to decode this instruction.
     std::string architecture;
+    /// Control-flow result decoded for the instruction.
     FlowInfo flow;
+    /// P-code provider used by the decompilation operation.
     PcodeSequence pcode;
+    /// Source addresses and operations that explain how this value was derived.
     std::string provenance;
 };
 
@@ -39,6 +52,8 @@ struct Instruction {
 /// ingestion. It assigns stable identity, preserves byte/p-code metadata, and
 /// resolves direct constant flow targets against the supplied code space while
 /// retaining indirect storage targets symbolically.
+/// @param source Source instruction whose address and flow facts seed the operation.
+/// @param address Address assigned to the materialized instruction.
 [[nodiscard]] inline Instruction materialize_decoded_instruction(const DecodedInstruction& source, Address address) {
     Instruction result;
     result.key =

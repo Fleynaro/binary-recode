@@ -49,10 +49,12 @@ public:
     }
 
     /// Transfers statement ownership while leaving the borrowed database connection unchanged.
+    /// @param other Existing object whose state is transferred into the new value.
     SqliteStatement(SqliteStatement&& other) noexcept
         : database_(std::exchange(other.database_, nullptr)), statement_(std::exchange(other.statement_, nullptr)) {}
 
     /// Finalizes any currently owned statement before taking ownership from another wrapper.
+    /// @param other Existing object whose state is transferred into the new value.
     SqliteStatement& operator=(SqliteStatement&& other) noexcept {
         if (this == &other)
             return *this;
@@ -64,10 +66,12 @@ public:
     }
 
     /// Prevents copying the unique prepared-statement handle.
-    SqliteStatement(const SqliteStatement&) = delete;
+    SqliteStatement(const SqliteStatement& /* Source statement whose native handle ownership cannot be copied. */) =
+        delete;
 
     /// Prevents copying the unique prepared-statement handle.
-    SqliteStatement& operator=(const SqliteStatement&) = delete;
+    SqliteStatement& operator=(
+        const SqliteStatement& /* Source statement whose native handle ownership cannot be reassigned. */) = delete;
 
     /// Binds a text value at a one-based SQLite parameter index and checks SQLite's return code.
     /// @param index One-based parameter position reported by the SQL statement.
@@ -123,15 +127,21 @@ public:
 
 private:
     /// Stores a prepared statement paired with the borrowed connection needed for diagnostics.
+    /// @param database SQLite or Function ID database used by this operation.
+    /// @param statement Prepared SQLite statement to execute or inspect.
     SqliteStatement(sqlite3* database, sqlite3_stmt* statement) noexcept : database_(database), statement_(statement) {}
 
     /// Converts the active connection's error text into the runtime projection diagnostic category.
+    /// @param database SQLite or Function ID database used by this operation.
+    /// @param fallback Fallback value used when the preferred value is unavailable.
     [[nodiscard]] static core::Error make_error(sqlite3* database, std::string fallback) {
         return core::Error::make(core::DiagnosticCode::projection_failure,
                                  database != nullptr ? std::string{sqlite3_errmsg(database)} : std::move(fallback));
     }
 
+    /// Function ID database used by the matching operation.
     sqlite3* database_{};
+    /// Prepared SQLite statement owned by this wrapper.
     sqlite3_stmt* statement_{};
 };
 

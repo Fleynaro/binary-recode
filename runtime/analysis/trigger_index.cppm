@@ -11,12 +11,14 @@ namespace core = recode::core;
 class TriggerIndex final {
 public:
     /// Adds one descriptor's trigger set to the index.
+    /// @param descriptor Analyzer descriptor used to decide whether its implementation is triggered.
     void add(const core::contracts::AnalyzerDescriptor& descriptor) {
         for (const auto& event_type : descriptor.triggers)
             analyzers_[event_type].insert(descriptor.stable_id);
     }
 
     /// Returns analyzer IDs triggered by any event in the batch.
+    /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] std::set<std::string> triggered(std::span<const core::events::EventEnvelope> events) const {
         std::set<std::string> result;
         for (const auto& event : events) {
@@ -28,6 +30,7 @@ public:
     }
 
 private:
+    /// Analyzer IDs grouped by event type so matching events can select them.
     std::map<std::string, std::set<std::string>> analyzers_;
 };
 

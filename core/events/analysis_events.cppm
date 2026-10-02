@@ -7,6 +7,10 @@ import recode.core.identifiers;
 export namespace recode::core::events {
 
 /// Creates an analysis-run lifecycle event; progress ticks remain transient.
+/// @param project Project identity that scopes this operation.
+/// @param run Analysis run identity selected for execution.
+/// @param status Operation status to publish to task observers.
+/// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft analysis_run_state_changed(const ProjectId& project, const AnalysisRunId& run,
                                                            std::string status, const CorrelationId& correlation) {
     return EventDraft{project,

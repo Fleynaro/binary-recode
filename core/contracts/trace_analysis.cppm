@@ -16,6 +16,8 @@ public:
     virtual ~ITraceAnalyzer() = default;
 
     /// Computes function-entry statistics without mutating an interactive replay session.
+    /// @param request Typed request containing the caller's inputs for this operation.
+    /// @param context Operation context carrying cancellation and logical identity into this work.
     [[nodiscard]] virtual Task<Result<trace_analysis::FunctionCallStatistics>>
     analyze(trace_analysis::TraceAnalysisRequest request, OperationContext context) = 0;
 };

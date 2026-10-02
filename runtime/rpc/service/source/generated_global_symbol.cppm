@@ -7,11 +7,17 @@ export namespace recode::runtime::rpc::service::source {
 /// Holds one global identity, selected name, type, address space, address, and storage size for source artifacts.
 /// The stable identity is independent of its display name and is shared by every referencing function.
 struct GeneratedGlobalSymbol final {
+    /// Stable generated-symbol identity shared by referencing functions.
     std::string id;
+    /// Name used to identify, display, or resolve this value.
     std::string name;
+    /// Text representing the type ID in this generated global symbol.
     std::string type_id;
+    /// Address-space identity that distinguishes this address from offsets in other spaces.
     std::string space;
+    /// Program address associated with this value.
     std::uint64_t address{};
+    /// Size of the represented object in bytes.
     std::uint32_t size{};
 };
 

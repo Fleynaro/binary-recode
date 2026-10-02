@@ -83,6 +83,7 @@ enum class PcodeOpcode : std::uint16_t {
 };
 
 /// Returns the stable textual spelling of an opcode.
+/// @param opcode P-code opcode used to classify the operation.
 [[nodiscard]] inline std::string_view pcode_opcode_name(PcodeOpcode opcode) noexcept {
     static constexpr std::array<std::string_view, 75> names{"UNKNOWN",
                                                             "COPY",

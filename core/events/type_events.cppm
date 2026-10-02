@@ -9,6 +9,7 @@ import recode.core.identifiers;
 export namespace recode::core::events {
 
 /// Converts a canonical kind to the stable event spelling used by RPC/source adapters.
+/// @param kind Data-type category whose stable wire name is requested.
 [[nodiscard]] inline std::string data_type_kind_name(DataTypeKind kind) {
     switch (kind) {
         case DataTypeKind::void_type:
@@ -42,6 +43,7 @@ export namespace recode::core::events {
 }
 
 /// Serializes a complete type graph node into the deterministic event field format.
+/// @param type Data type descriptor to validate, persist, or render.
 [[nodiscard]] inline std::string encode_data_type(const DataTypeDescriptor& type) {
     std::vector<std::pair<std::string, std::string>> fields;
     const auto add = [&fields](std::string key, std::string value) {
@@ -116,6 +118,9 @@ export namespace recode::core::events {
 }
 
 /// Creates a serializable complete data-type descriptor event.
+/// @param project Project identity that scopes this operation.
+/// @param type Data type descriptor to validate, persist, or render.
+/// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft type_state_changed(const ProjectId& project, const DataTypeDescriptor& type,
                                                    const CorrelationId& correlation) {
     return EventDraft{project,
@@ -131,6 +136,9 @@ export namespace recode::core::events {
 }
 
 /// Creates a serializable generated-file binding event for an ordered type header.
+/// @param project Project identity that scopes this operation.
+/// @param file Generated data-type file binding to create, update, or remove.
+/// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft type_file_state_changed(const ProjectId& project, const DataTypeFileBinding& file,
                                                         const CorrelationId& correlation) {
     std::vector<std::pair<std::string, std::string>> fields{{"id", file.id},
@@ -156,6 +164,9 @@ export namespace recode::core::events {
 }
 
 /// Creates a durable type removal event while retaining the stable aggregate identity.
+/// @param project Project identity that scopes this operation.
+/// @param type_id Stable type identity to resolve.
+/// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft type_removed(const ProjectId& project, std::string type_id,
                                              const CorrelationId& correlation) {
     const auto id = type_id;
@@ -172,6 +183,9 @@ export namespace recode::core::events {
 }
 
 /// Creates a durable generated-file removal event.
+/// @param project Project identity that scopes this operation.
+/// @param file_id Stable identity of the generated file to update or remove.
+/// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft type_file_removed(const ProjectId& project, std::string file_id,
                                                   const CorrelationId& correlation) {
     const auto id = file_id;

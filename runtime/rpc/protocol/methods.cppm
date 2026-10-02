@@ -6,8 +6,11 @@ export namespace recode::runtime::rpc::protocol {
 
 /// Describes one directly dispatched RPC method and its post-success side effects.
 struct MethodMetadata final {
+    /// Name used to identify, display, or resolve this value.
     std::string_view name;
+    /// Whether invoking this method changes persisted project state.
     bool writes_state{};
+    /// Whether invoking this method may change generated source files.
     bool changes_generated_source{};
 };
 
@@ -73,6 +76,7 @@ struct MethodMetadata final {
 }
 
 /// Looks up a directly dispatched method; prefix-routed debugger methods are handled separately.
+/// @param name Name to resolve, look up, or assign.
 [[nodiscard]] const MethodMetadata* find_method(std::string_view name) noexcept {
     const auto methods = method_metadata();
     const auto found = std::ranges::find(methods, name, &MethodMetadata::name);
@@ -80,12 +84,14 @@ struct MethodMetadata final {
 }
 
 /// Returns whether a directly dispatched method commits backend state.
+/// @param name Name to resolve, look up, or assign.
 [[nodiscard]] bool is_write_method(std::string_view name) noexcept {
     const auto* metadata = find_method(name);
     return metadata != nullptr && metadata->writes_state;
 }
 
 /// Returns whether a successful write invalidates generated source documents.
+/// @param name Name to resolve, look up, or assign.
 [[nodiscard]] bool is_source_change_method(std::string_view name) noexcept {
     const auto* metadata = find_method(name);
     return metadata != nullptr && metadata->changes_generated_source;

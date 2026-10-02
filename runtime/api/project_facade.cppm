@@ -14,6 +14,8 @@ export namespace recode::runtime::api {
 class ProjectFacade final {
 public:
     /// Opens a project through a caller-owned runtime core.
+    /// @param runtime Runtime core that supplies project services to the facade.
+    /// @param config Durable project configuration used to open the session.
     static core::Result<std::shared_ptr<ProjectFacade>> open(std::shared_ptr<project::RuntimeCore> runtime,
                                                              project::ProjectConfig config) {
         auto session = runtime->open(std::move(config));
@@ -33,6 +35,7 @@ public:
     }
 
     /// Runs analysis using the caller's selected analyzer options.
+    /// @param options Options that configure how this operation runs.
     [[nodiscard]] core::Result<project::AnalysisSummary> analyze(recode::analyzer::AnalysisOptions options) {
         return session_->analyze(std::move(options));
     }
@@ -48,24 +51,33 @@ public:
     }
 
     /// Decodes one bounded instruction through the project-scoped Sleigh service.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::DecodedInstruction>
     decode_instruction(const core::contracts::DecodeRequest& request) const {
         return session_->decode_instruction(request);
     }
 
     /// Returns the processor register name for one storage range using the project's Sleigh decoder.
+    /// @param space_name Address-space name to register or resolve.
+    /// @param offset Register storage offset within the named address space.
+    /// @param size Register storage width in bytes.
     [[nodiscard]] std::string register_name(std::string_view space_name, std::uint64_t offset,
                                             std::uint32_t size) const {
         return session_->register_name(space_name, offset, size);
     }
 
     /// Commits one complete data-type descriptor and returns its revision.
+    /// @param type Data type descriptor to validate, persist, or render.
+    /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::Revision> upsert_data_type(core::DataTypeDescriptor type,
                                                                 std::optional<core::Revision> expected = std::nullopt) {
         return session_->upsert_data_type(std::move(type), expected);
     }
 
     /// Commits a data type and optional generated-file binding as one atomic batch.
+    /// @param type Data type descriptor to validate, persist, or render.
+    /// @param file Generated data-type file binding to create, update, or remove.
+    /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::Revision>
     upsert_data_type_with_file(core::DataTypeDescriptor type, std::optional<core::DataTypeFileBinding> file,
                                std::optional<core::Revision> expected = std::nullopt) {
@@ -73,24 +85,31 @@ public:
     }
 
     /// Commits one ordered generated type-file binding and returns its revision.
+    /// @param file Generated data-type file binding to create, update, or remove.
+    /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::Revision>
     upsert_data_type_file(core::DataTypeFileBinding file, std::optional<core::Revision> expected = std::nullopt) {
         return session_->upsert_data_type_file(std::move(file), expected);
     }
 
     /// Removes one data type after caller-side dependency validation.
+    /// @param type_id Stable type identity to resolve.
+    /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::Revision> remove_data_type(std::string type_id,
                                                                 std::optional<core::Revision> expected = std::nullopt) {
         return session_->remove_data_type(std::move(type_id), expected);
     }
 
     /// Removes one generated type-file binding after caller-side emptiness validation.
+    /// @param file_id Stable identity of the generated file to update or remove.
+    /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::Revision>
     remove_data_type_file(std::string file_id, std::optional<core::Revision> expected = std::nullopt) {
         return session_->remove_data_type_file(std::move(file_id), expected);
     }
 
     /// Queues native decompilation for one current function snapshot.
+    /// @param function Function identity or snapshot to process.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>> decompile(core::FunctionKey function) {
         return session_->decompile(std::move(function));
     }
@@ -99,12 +118,15 @@ public:
     ///
     /// `functions` retain input ordering; the consumer receives a non-retainable span and its first input index.
     /// It returns an error if a function fails or the consumer rejects a completed wave.
+    /// @param functions Function identities or snapshots to decompile as one batch.
+    /// @param consume_wave Callback that consumes one coalesced trigger wave.
     [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionKey> functions,
                                                      const core::contracts::DecompilationBatchConsumer& consume_wave) {
         return session_->decompile_batch(functions, consume_wave);
     }
 
     /// Executes one typed command through the project commit lane.
+    /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     execute(const core::contracts::CommandRequest& request) {
         return session_->handle(request);
@@ -126,10 +148,14 @@ public:
 
 private:
     /// Stores only native facade ownership and the opaque project session.
+    /// @param runtime Runtime core that supplies project services to the facade.
+    /// @param session Project or debugger session that owns the requested state.
     ProjectFacade(std::shared_ptr<project::RuntimeCore> runtime, std::shared_ptr<project::ProjectSession> session)
         : runtime_(std::move(runtime)), session_(std::move(session)) {}
 
+    /// Shared runtime services used by the project session.
     std::shared_ptr<project::RuntimeCore> runtime_;
+    /// Active project session receiving the facade's typed operations.
     std::shared_ptr<project::ProjectSession> session_;
 };
 

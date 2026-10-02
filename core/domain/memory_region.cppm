@@ -8,21 +8,33 @@ export namespace recode::core {
 
 /// Represents effective permissions of a mapped memory region.
 struct MemoryPermissions {
+    /// Whether reads are allowed by these memory permissions.
     bool readable{};
+    /// Whether writes are allowed by these memory permissions.
     bool writable{};
+    /// Whether instruction execution is allowed by these memory permissions.
     bool executable{};
 };
 
 /// Describes one generic mapped region without importing PE-specific section types.
 struct MemoryRegion {
+    /// Stable identity of the project entity.
     EntityId id;
+    /// Address range covered by this value.
     AddressRange range;
+    /// Name used to identify, display, or resolve this value.
     std::string name;
+    /// Memory or process permissions associated with this value.
     MemoryPermissions permissions;
+    /// Whether the region contains initialized image data.
     bool initialized{};
+    /// Normalized HTTP header names and their values.
     bool headers{};
+    /// Whether the region is backed by bytes from the input file.
     bool file_backed{};
+    /// Address range occupied by the loaded artifact.
     std::optional<std::pair<std::uint64_t, std::uint64_t>> artifact_range;
+    /// Source addresses and operations that explain how this value was derived.
     std::string provenance;
 };
 
