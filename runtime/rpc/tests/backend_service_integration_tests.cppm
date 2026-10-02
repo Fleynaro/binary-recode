@@ -269,6 +269,29 @@ private:
     return std::nullopt;
 }
 
+/// Polls the public RPC event queue until it contains the requested debuggee output marker.
+/// @param backend Production backend service that owns the launched live session.
+/// @param session_id Session identity returned by `debug/launch`.
+/// @param stream Expected standard stream name serialized by the event DTO.
+/// @param marker Text emitted by the debuggee that proves its inherited output handle was redirected.
+/// @param timeout Maximum wait before the event is considered missing.
+/// @return The matching process-output event, or empty when the marker did not arrive before the deadline.
+[[nodiscard]] std::optional<JsonValue> wait_for_debuggee_output(BackendService& backend, std::string_view session_id,
+                                                                std::string_view stream, std::string_view marker,
+                                                                std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto events = backend.handle("debug/session/events", object({{"sessionId", std::string{session_id}}}));
+        for (const auto& event : events.array()) {
+            if (event.at("kind").string() == "processOutput" && event.at("stream").string() == stream &&
+                event.at("text").string().find(marker) != std::string::npos)
+                return event;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    return std::nullopt;
+}
+
 /// Waits for the replacement's durable marker without assuming the launched target exits on its own.
 /// @param marker_path The file the runtime-patch hook appends after it begins executing.
 /// @param timeout The maximum time to wait for the hook to create the marker.
@@ -3620,6 +3643,32 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchDebuggeeReturnsBaselineValue) 
     ASSERT_NE(GetExitCodeProcess(process.get().hProcess, &exit_code), FALSE)
         << "GetExitCodeProcess failed with Win32 error " << GetLastError();
     EXPECT_EQ(exit_code, 10U);
+#endif
+}
+
+/// Verifies launched-process stdout reaches clients through the typed debugger RPC event contract.
+TEST_F(BackendServiceIntegrationTest, DebuggerForwardsLaunchedProcessStdoutThroughSessionEvents) {
+#if !defined(_WIN32)
+    GTEST_SKIP() << "Launched-process output capture requires the Windows DbgEng adapter";
+#else
+    const std::filesystem::path executable{RECODE_RUNTIME_RPC_DEBUGGER_FIXTURE_PATH};
+    ASSERT_TRUE(std::filesystem::is_regular_file(executable)) << executable;
+
+    auto& backend = service();
+    DebugSessionCleanup cleanup{backend};
+    const auto launched = backend.handle(
+        "debug/launch", object({{"program", executable.string()}, {"operationTimeoutMs", std::int64_t{10'000}}}));
+    const auto session_id = launched.at("session").at("sessionId").string();
+    cleanup.track(session_id);
+
+    const auto continued = backend.handle("debug/session/continue", object({{"sessionId", session_id}}));
+    ASSERT_TRUE(continued.at("running").boolean()) << continued.stringify();
+    const auto output =
+        wait_for_debuggee_output(backend, session_id, "stdout", "DEBUGGER_READY", std::chrono::seconds{10});
+    ASSERT_TRUE(output.has_value()) << "debugger_debuggee.exe stdout did not arrive in debug/session/events";
+    EXPECT_EQ(output->at("kind").string(), "processOutput");
+    EXPECT_EQ(output->at("stream").string(), "stdout");
+    EXPECT_NE(output->at("text").string().find("DEBUGGER_READY"), std::string::npos);
 #endif
 }
 

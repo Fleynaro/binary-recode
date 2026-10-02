@@ -1,6 +1,6 @@
 // Implements the Windows DbgEng adapter for the portable debugger contract. The module owns DbgEng interfaces and
-// callbacks on one engine thread, translates native target events into generic debugger values, and coordinates
-// breakpoint, memory, stepping, and runtime-library operations without leaking Windows types into core contracts.
+// callbacks on one engine thread, translates native target events and redirected process output into generic values,
+// and coordinates breakpoint, memory, stepping, and runtime-library operations without leaking Windows types.
 module;
 
 #ifdef _WIN32
@@ -61,6 +61,62 @@ namespace detail {
                                  std::to_string(static_cast<unsigned>(state)),
                              "Complete or terminate the current debugger operation before retrying.");
 }
+
+/// Delivers ordered debugger events to both RPC polling clients and an optional live subscriber.
+/// It serializes sequence assignment across DbgEng callbacks and independent stdout/stderr reader threads.
+class EventDelivery final {
+public:
+    /// Assigns one sequence, retains the event in a bounded queue, and returns the owned copy for immediate delivery.
+    /// @param event Event payload whose caller-supplied sequence is replaced by the shared ordering counter.
+    /// @return The sequenced event, also retained for the next polling read.
+    [[nodiscard]] model::DebugEvent record(model::DebugEvent event) {
+        const std::scoped_lock lock(mutex_);
+        event.sequence = next_sequence_++;
+        if (events_.size() == maximum_events_)
+            events_.pop_front();
+        events_.push_back(event);
+        return event;
+    }
+
+    /// Drains retained events while excluding asynchronous process-output readers.
+    /// @return Events in sequence order, leaving the bounded history empty.
+    [[nodiscard]] std::vector<model::DebugEvent> drain() {
+        const std::scoped_lock lock(mutex_);
+        std::vector<model::DebugEvent> result;
+        result.reserve(events_.size());
+        while (!events_.empty()) {
+            result.push_back(std::move(events_.front()));
+            events_.pop_front();
+        }
+        return result;
+    }
+
+    /// Replaces the live subscriber under the same lock used by output-reader callbacks.
+    /// @param sink Callback invoked for newly recorded events after all queue locks are released.
+    void set_sink(api::DebugEventSink sink) {
+        const std::scoped_lock lock(mutex_);
+        sink_ = std::move(sink);
+    }
+
+    /// Copies the current subscriber so user callbacks run without holding event-history state.
+    /// @return A callable snapshot, or an empty callback when no subscriber is installed.
+    [[nodiscard]] api::DebugEventSink sink() const {
+        const std::scoped_lock lock(mutex_);
+        return sink_;
+    }
+
+private:
+    /// Bounds retained events so a client that stops polling cannot grow session memory without limit.
+    static constexpr std::size_t maximum_events_ = 1'024U;
+    /// Protects sequence allocation, retained history, and the live subscriber snapshot.
+    mutable std::mutex mutex_;
+    /// Stores recent events for polling consumers that do not subscribe to live notifications.
+    std::deque<model::DebugEvent> events_;
+    /// Receives events as soon as they have been assigned their cross-thread sequence number.
+    api::DebugEventSink sink_;
+    /// Next event sequence shared by native callbacks and asynchronous pipe readers.
+    std::uint64_t next_sequence_{1U};
+};
 
 #ifdef _WIN32
 inline constexpr std::uint32_t execution_go = DEBUG_STATUS_GO;
@@ -230,6 +286,317 @@ public:
 private:
     HANDLE handle_{};
 };
+
+/// Serializes process-global standard-handle changes made around DbgEng process creation.
+[[nodiscard]] inline std::mutex& process_standard_handle_mutex() noexcept {
+    static std::mutex mutex;
+    return mutex;
+}
+
+/// Temporarily gives DbgEng private child standard handles without inheriting backend RPC pipe handles.
+class ScopedStandardHandleRedirect final {
+public:
+    /// Redirects standard input/output/error while retaining each original handle's inheritance flag.
+    /// @param input Inheritable NUL handle used so the debuggee cannot consume backend RPC input.
+    /// @param output Inheritable pipe write handle for the debuggee's standard output.
+    /// @param error Inheritable pipe write handle for the debuggee's standard error.
+    ScopedStandardHandleRedirect(HANDLE input, HANDLE output, HANDLE error)
+        : process_lock_{process_standard_handle_mutex()},
+          original_{GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE)} {
+        for (const HANDLE handle : original_) {
+            if (handle == nullptr || handle == INVALID_HANDLE_VALUE || contains(handle))
+                continue;
+            DWORD flags{};
+            if (!GetHandleInformation(handle, &flags)) {
+                error_ = GetLastError();
+                restore();
+                return;
+            }
+            inherited_handles_[inherited_count_] = handle;
+            inheritance_flags_[inherited_count_] = flags & HANDLE_FLAG_INHERIT;
+            ++inherited_count_;
+            if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0U)) {
+                error_ = GetLastError();
+                restore();
+                return;
+            }
+        }
+        if (!SetStdHandle(STD_INPUT_HANDLE, input) || !SetStdHandle(STD_OUTPUT_HANDLE, output) ||
+            !SetStdHandle(STD_ERROR_HANDLE, error)) {
+            error_ = GetLastError();
+            restore();
+            return;
+        }
+        redirected_ = true;
+    }
+
+    /// Restores the backend's original standard handles before the next RPC write.
+    ~ScopedStandardHandleRedirect() {
+        restore();
+    }
+
+    /// Reports whether all child handles were installed for the DbgEng process-creation call.
+    /// @return True when all three standard handles were redirected successfully.
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return redirected_;
+    }
+
+    /// Returns the Win32 failure captured while preparing standard handles.
+    /// @return The Win32 error code from the first failed preparation operation.
+    [[nodiscard]] DWORD error() const noexcept {
+        return error_;
+    }
+
+private:
+    /// Checks whether a standard handle's inheritance metadata has already been saved.
+    /// @param handle Handle whose identity is compared against previously saved originals.
+    /// @return True when the handle is already represented in the restoration arrays.
+    [[nodiscard]] bool contains(HANDLE handle) const noexcept {
+        for (std::size_t index = 0U; index < inherited_count_; ++index) {
+            if (inherited_handles_[index] == handle)
+                return true;
+        }
+        return false;
+    }
+
+    /// Restores process handles once, including partially prepared constructor failures.
+    void restore() noexcept {
+        if (restored_)
+            return;
+        static_cast<void>(SetStdHandle(STD_INPUT_HANDLE, original_[0]));
+        static_cast<void>(SetStdHandle(STD_OUTPUT_HANDLE, original_[1]));
+        static_cast<void>(SetStdHandle(STD_ERROR_HANDLE, original_[2]));
+        for (std::size_t index = 0U; index < inherited_count_; ++index)
+            static_cast<void>(
+                SetHandleInformation(inherited_handles_[index], HANDLE_FLAG_INHERIT, inheritance_flags_[index]));
+        restored_ = true;
+    }
+
+    /// Prevents concurrent DbgEng sessions from assigning one launch's pipes to another target.
+    std::unique_lock<std::mutex> process_lock_;
+    /// Original process standard handles restored before the next backend RPC output write.
+    std::array<HANDLE, 3U> original_{};
+    /// Unique original handles whose inherit flags were temporarily cleared.
+    std::array<HANDLE, 3U> inherited_handles_{};
+    /// Original inheritance bits aligned with the saved handle list.
+    std::array<DWORD, 3U> inheritance_flags_{};
+    /// Number of original handle flags saved for restoration.
+    std::size_t inherited_count_{};
+    /// Win32 error captured before restoration can change last-error state.
+    DWORD error_{};
+    /// True only after all three child standard handles were installed.
+    bool redirected_{};
+    /// Guards against restoring handle state more than once.
+    bool restored_{};
+};
+
+/// Owns both ends of one anonymous pipe used for a child standard stream.
+/// The read end is private to the backend; the write end is inherited temporarily by the debuggee.
+struct ProcessOutputPipe final {
+    /// Non-inheritable parent read end consumed by the asynchronous stream reader.
+    ScopedHandle reader;
+    /// Inheritable child write end assigned through the standard-handle table.
+    ScopedHandle writer;
+};
+
+/// Creates an anonymous stream pipe while keeping its read end private to the debugger process.
+/// @param stream Standard stream name used to produce an actionable creation diagnostic.
+/// @return The owned reader and writer handles, or a resource error with a remediation hint.
+[[nodiscard]] inline core::Result<ProcessOutputPipe> create_process_output_pipe(std::string_view stream) {
+    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE reader{};
+    HANDLE writer{};
+    if (!CreatePipe(&reader, &writer, &security, 0U))
+        return std::unexpected(
+            core::Error::make(core::DiagnosticCode::resource_unavailable,
+                              "Unable to create the debuggee " + std::string{stream} + " pipe (Win32 error " +
+                                  std::to_string(GetLastError()) + ")",
+                              "Close other debugger sessions or retry after freeing system resources."));
+    ScopedHandle reader_owner{reader};
+    ScopedHandle writer_owner{writer};
+    if (!SetHandleInformation(reader_owner.get(), HANDLE_FLAG_INHERIT, 0U))
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Unable to protect the debuggee " + std::string{stream} +
+                                                     " pipe reader (Win32 error " + std::to_string(GetLastError()) +
+                                                     ")",
+                                                 "Retry the launch after closing other debugger sessions."));
+    return ProcessOutputPipe{std::move(reader_owner), std::move(writer_owner)};
+}
+
+/// Decodes complete UTF-8 sequences while preserving an incomplete trailing character for the next pipe read.
+/// Invalid byte sequences are replaced so DAP consumers always receive valid UTF-8 text.
+/// @param input Pending bytes not yet emitted to the Debug Console.
+/// @param flush_incomplete True when end-of-stream requires replacing an unfinished multibyte sequence.
+/// @param consumed Receives the byte count that can be erased from the caller's pending buffer.
+/// @return Valid UTF-8 text from the complete prefix, including replacement characters for invalid input.
+[[nodiscard]] inline std::string decode_utf8_prefix(std::string_view input, bool flush_incomplete,
+                                                    std::size_t& consumed) {
+    constexpr std::string_view replacement{"\xef\xbf\xbd"};
+    std::string output;
+    std::size_t index{};
+    while (index < input.size()) {
+        const auto lead = static_cast<unsigned char>(input[index]);
+        if (lead <= 0x7fU) {
+            output.push_back(static_cast<char>(lead));
+            ++index;
+            continue;
+        }
+        const std::size_t length = lead >= 0xc2U && lead <= 0xdfU   ? 2U
+                                   : lead >= 0xe0U && lead <= 0xefU ? 3U
+                                   : lead >= 0xf0U && lead <= 0xf4U ? 4U
+                                                                    : 0U;
+        if (length == 0U) {
+            output.append(replacement);
+            ++index;
+            continue;
+        }
+        if (input.size() - index < length) {
+            if (!flush_incomplete)
+                break;
+            output.append(replacement);
+            ++index;
+            continue;
+        }
+        std::uint32_t code_point = lead & (length == 2U ? 0x1fU : length == 3U ? 0x0fU : 0x07U);
+        bool valid = true;
+        for (std::size_t offset = 1U; offset < length; ++offset) {
+            const auto continuation = static_cast<unsigned char>(input[index + offset]);
+            if ((continuation & 0xc0U) != 0x80U) {
+                valid = false;
+                break;
+            }
+            code_point = (code_point << 6U) | (continuation & 0x3fU);
+        }
+        const bool scalar_value =
+            (length == 2U && code_point >= 0x80U) ||
+            (length == 3U && code_point >= 0x800U && (code_point < 0xd800U || code_point > 0xdfffU)) ||
+            (length == 4U && code_point >= 0x10000U && code_point <= 0x10ffffU);
+        if (!valid || !scalar_value) {
+            output.append(replacement);
+            ++index;
+            continue;
+        }
+        output.append(input.substr(index, length));
+        index += length;
+    }
+    consumed = index;
+    return output;
+}
+
+/// Reads a standard-stream pipe, repairs invalid UTF-8, and publishes chunks without logging target text.
+/// @param pipe Parent read handle whose lifetime ends when the child closes its stream.
+/// @param delivery Shared sequencer and subscriber state that can outlive a detached session.
+/// @param stream Distinguishes stdout from stderr in RPC and DAP events.
+/// @param context Captured operation context propagated to asynchronous lifecycle telemetry.
+inline void read_process_output(ScopedHandle pipe, std::shared_ptr<EventDelivery> delivery, model::OutputStream stream,
+                                telemetry::ContextSnapshot context) {
+    telemetry::ContextScope active_context{context};
+    const std::string_view stream_name =
+        stream == model::OutputStream::stdout_stream ? std::string_view{"stdout"} : std::string_view{"stderr"};
+    telemetry::log(telemetry::Severity::info, "debugger", "Started capturing debuggee standard stream",
+                   std::array{telemetry::Field{"recode.debugger.output_stream", std::string{stream_name}}});
+    std::array<char, 4'096U> buffer{};
+    std::string pending;
+    std::uint64_t byte_count{};
+    DWORD read_error{};
+    try {
+        while (true) {
+            DWORD transferred{};
+            if (!ReadFile(pipe.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &transferred, nullptr)) {
+                read_error = GetLastError();
+                break;
+            }
+            if (transferred == 0U)
+                break;
+            byte_count += transferred;
+            pending.append(buffer.data(), transferred);
+            std::size_t consumed{};
+            auto text = decode_utf8_prefix(pending, false, consumed);
+            pending.erase(0U, consumed);
+            if (text.empty())
+                continue;
+            const auto event = delivery->record(model::DebugEvent{0U, model::EventKind::process_output,
+                                                                  model::ProcessOutputEvent{stream, std::move(text)}});
+            if (const auto sink = delivery->sink(); sink) {
+                try {
+                    sink(event);
+                } catch (...) {
+                    telemetry::log(telemetry::Severity::error, "debugger", "Debuggee output subscriber failed");
+                }
+            }
+        }
+        if (!pending.empty()) {
+            std::size_t consumed{};
+            auto text = decode_utf8_prefix(pending, true, consumed);
+            if (!text.empty()) {
+                const auto event = delivery->record(model::DebugEvent{
+                    0U, model::EventKind::process_output, model::ProcessOutputEvent{stream, std::move(text)}});
+                if (const auto sink = delivery->sink(); sink) {
+                    try {
+                        sink(event);
+                    } catch (...) {
+                        telemetry::log(telemetry::Severity::error, "debugger", "Debuggee output subscriber failed");
+                    }
+                }
+            }
+        }
+    } catch (...) {
+        read_error = ERROR_NOT_ENOUGH_MEMORY;
+    }
+    const bool expected_close = read_error == ERROR_SUCCESS || read_error == ERROR_BROKEN_PIPE;
+    const auto maximum_signed_byte_count = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
+    const auto safe_byte_count = byte_count < maximum_signed_byte_count ? byte_count : maximum_signed_byte_count;
+    const auto bounded_byte_count = static_cast<std::int64_t>(safe_byte_count);
+    telemetry::log(expected_close ? telemetry::Severity::info : telemetry::Severity::warning, "debugger",
+                   expected_close ? "Finished capturing debuggee standard stream"
+                                  : "Debuggee standard stream capture ended unexpectedly",
+                   std::array{telemetry::Field{"recode.debugger.output_stream", std::string{stream_name}},
+                              telemetry::Field{"recode.debugger.output_bytes", bounded_byte_count},
+                              telemetry::Field{"recode.debugger.output_error", static_cast<std::int64_t>(read_error)}});
+}
+
+/// Starts one reader whose shared event channel can outlive a detached target process.
+/// @param pipe Parent read handle transferred to the new thread.
+/// @param delivery Shared sequence/history/sink state for the owning debugger session.
+/// @param stream Standard stream identity attached to each emitted text chunk.
+/// @param context Captured operation context restored on the asynchronous worker thread.
+/// @return Success after the reader starts, or a resource error when thread creation fails.
+/// @throws No exception escapes the detached thread; startup allocation failures become a diagnostic.
+[[nodiscard]] inline core::Result<void> start_process_output_reader(ScopedHandle pipe,
+                                                                    std::shared_ptr<EventDelivery> delivery,
+                                                                    model::OutputStream stream,
+                                                                    telemetry::ContextSnapshot context) {
+    try {
+        std::thread([pipe = std::move(pipe), delivery = std::move(delivery), stream,
+                     context = std::move(context)]() mutable {
+            try {
+                read_process_output(std::move(pipe), std::move(delivery), stream, std::move(context));
+            } catch (...) {
+                // A detached reader must never let telemetry or allocation failures terminate the host process.
+                try {
+                    telemetry::log(telemetry::Severity::error, "debugger",
+                                   "Debuggee output reader exited after an internal failure");
+                } catch (...) {
+                }
+            }
+        }).detach();
+        return {};
+    } catch (const std::exception& error) {
+        const std::string_view stream_name =
+            stream == model::OutputStream::stdout_stream ? std::string_view{"stdout"} : std::string_view{"stderr"};
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::resource_unavailable,
+            "Unable to start debuggee " + std::string{stream_name} + " capture: " + error.what(),
+            "Close other debugger sessions or retry the launch after freeing system thread resources."));
+    } catch (...) {
+        const std::string_view stream_name =
+            stream == model::OutputStream::stdout_stream ? std::string_view{"stdout"} : std::string_view{"stderr"};
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::resource_unavailable,
+            "Unable to start debuggee " + std::string{stream_name} + " capture due to an unknown system error",
+            "Close other debugger sessions or retry the launch after freeing system thread resources."));
+    }
+}
 
 /// Carries the base and image size of a process module discovered from Toolhelp.
 struct RemoteModule final {
@@ -706,21 +1073,14 @@ public:
 
     /// Drains translated events without exposing callback implementation details.
     [[nodiscard]] core::Result<std::vector<model::DebugEvent>> poll_events() override {
-        return invoke_sync<std::vector<model::DebugEvent>>([this] {
-            std::vector<model::DebugEvent> result;
-            result.reserve(events_.size());
-            while (!events_.empty()) {
-                result.push_back(std::move(events_.front()));
-                events_.pop_front();
-            }
-            return core::Result<std::vector<model::DebugEvent>>{std::move(result)};
-        });
+        return invoke_sync<std::vector<model::DebugEvent>>(
+            [this] { return core::Result<std::vector<model::DebugEvent>>{event_delivery_->drain()}; });
     }
 
     /// Installs a callback that receives already-captured generic events.
     [[nodiscard]] core::Result<void> set_event_sink(api::DebugEventSink sink) override {
         return invoke_sync<void>([this, sink = std::move(sink)]() mutable {
-            event_sink_ = std::move(sink);
+            event_delivery_->set_sink(std::move(sink));
             return core::Result<void>{};
         });
     }
@@ -1775,20 +2135,72 @@ private:
             }
             environment = std::move(*block);
         }
+        auto stdout_pipe_result = detail::create_process_output_pipe("stdout");
+        if (!stdout_pipe_result) {
+            state_.store(model::SessionState::failed, std::memory_order_release);
+            return std::unexpected(stdout_pipe_result.error());
+        }
+        auto stderr_pipe_result = detail::create_process_output_pipe("stderr");
+        if (!stderr_pipe_result) {
+            state_.store(model::SessionState::failed, std::memory_order_release);
+            return std::unexpected(stderr_pipe_result.error());
+        }
+        auto stdout_pipe = std::move(*stdout_pipe_result);
+        auto stderr_pipe = std::move(*stderr_pipe_result);
+        SECURITY_ATTRIBUTES null_input_security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        detail::ScopedHandle null_input{CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                                    &null_input_security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                                    nullptr)};
+        if (!null_input) {
+            state_.store(model::SessionState::failed, std::memory_order_release);
+            return std::unexpected(detail::native_error("CreateFileW for debuggee standard input",
+                                                        "Win32 error " + std::to_string(GetLastError())));
+        }
         DEBUG_CREATE_PROCESS_OPTIONS create_options{};
         create_options.CreateFlags = DEBUG_PROCESS;
+        create_options.EngCreateFlags = DEBUG_ECREATE_PROCESS_INHERIT_HANDLES;
         const auto working_directory =
             request.working_directory.empty() ? std::wstring{} : request.working_directory.native();
         launch_program_path_ = request.program;
         launch_entrypoint_pending_ = true;
-        const HRESULT result =
-            wide_client.get()->CreateProcess2Wide(0, command_line.data(), &create_options, sizeof(create_options),
-                                                  working_directory.empty() ? nullptr : working_directory.c_str(),
-                                                  environment ? environment->c_str() : nullptr);
+        HRESULT result{};
+        {
+            detail::ScopedStandardHandleRedirect child_handles{null_input.get(), stdout_pipe.writer.get(),
+                                                               stderr_pipe.writer.get()};
+            if (!child_handles) {
+                state_.store(model::SessionState::failed, std::memory_order_release);
+                return std::unexpected(detail::native_error("redirect debuggee standard streams",
+                                                            "Win32 error " + std::to_string(child_handles.error())));
+            }
+            result =
+                wide_client.get()->CreateProcess2Wide(0, command_line.data(), &create_options, sizeof(create_options),
+                                                      working_directory.empty() ? nullptr : working_directory.c_str(),
+                                                      environment ? environment->c_str() : nullptr);
+        }
         if (FAILED(result)) {
             state_.store(model::SessionState::failed, std::memory_order_release);
             return std::unexpected(detail::hresult_error("IDebugClient::CreateProcess", result));
         }
+        // Release the debugger's copies so the readers see EOF as soon as the target closes each stream.
+        stdout_pipe.writer.reset();
+        stderr_pipe.writer.reset();
+        const auto output_context = telemetry::capture_context();
+        const auto stdout_reader = detail::start_process_output_reader(
+            std::move(stdout_pipe.reader), event_delivery_, model::OutputStream::stdout_stream, output_context);
+        if (!stdout_reader) {
+            static_cast<void>(client_.get()->TerminateProcesses());
+            state_.store(model::SessionState::failed, std::memory_order_release);
+            return std::unexpected(stdout_reader.error());
+        }
+        const auto stderr_reader = detail::start_process_output_reader(
+            std::move(stderr_pipe.reader), event_delivery_, model::OutputStream::stderr_stream, output_context);
+        if (!stderr_reader) {
+            static_cast<void>(client_.get()->TerminateProcesses());
+            state_.store(model::SessionState::failed, std::memory_order_release);
+            return std::unexpected(stderr_reader.error());
+        }
+        telemetry::log(telemetry::Severity::info, "debugger", "Redirected debuggee stdout and stderr",
+                       std::array{telemetry::Field{"recode.debugger.output_capture", std::string{"enabled"}}});
         waiting_for_event_ = true;
         return {};
 #endif
@@ -2186,13 +2598,12 @@ private:
         if (process_created_pending_) {
             auto process = query_current_process();
             if (process)
-                emit_event(
-                    model::DebugEvent{next_event_++, model::EventKind::process_created, model::ProcessCreatedEvent {
-                                          *process
-                                      }});
+                emit_event(model::DebugEvent{0U, model::EventKind::process_created, model::ProcessCreatedEvent {
+                                                 *process
+                                             }});
         }
         if (thread_event_pending_ && thread_event_kind_ == ThreadEventKind::created)
-            emit_event(model::DebugEvent{next_event_++, model::EventKind::thread_created, model::ThreadCreatedEvent {
+            emit_event(model::DebugEvent{0U, model::EventKind::thread_created, model::ThreadCreatedEvent {
                                              current_process_id_,
                                              model::Thread {
                                                  current_thread_id_,
@@ -2542,7 +2953,7 @@ private:
                 current_thread_id_,
                 {},
                 step_out_return ? "Step-out return address reached" : "Code breakpoint hit"};
-            emit_event(model::DebugEvent{next_event_++, model::EventKind::breakpoint_hit, model::BreakpointHitEvent {
+            emit_event(model::DebugEvent{0U, model::EventKind::breakpoint_hit, model::BreakpointHitEvent {
                                              value,
                                              current_thread_id_
                                          }});
@@ -2556,7 +2967,7 @@ private:
             ++value.hit_count;
             last_stop_reason_ = model::StopReason{
                 model::StopReasonKind::watchpoint, {}, value.id, current_thread_id_, {}, "Data breakpoint hit"};
-            emit_event(model::DebugEvent{next_event_++, model::EventKind::watchpoint_hit, model::WatchpointHitEvent {
+            emit_event(model::DebugEvent{0U, model::EventKind::watchpoint_hit, model::WatchpointHitEvent {
                                              value,
                                              current_thread_id_
                                          }});
@@ -2583,7 +2994,7 @@ private:
                  !(pause_requested_ || pause_requested_hint_.load(std::memory_order_acquire)))
             last_stop_reason_ = model::StopReason{
                 model::StopReasonKind::exception, {}, {}, current_thread_id_, exception, "Target exception"};
-        emit_event(model::DebugEvent{next_event_++, model::EventKind::exception, model::ExceptionEvent {
+        emit_event(model::DebugEvent{0U, model::EventKind::exception, model::ExceptionEvent {
                                          current_process_id_,
                                          current_thread_id_,
                                          exception
@@ -2600,7 +3011,7 @@ private:
         process_exited_ = true;
         last_stop_reason_ = model::StopReason{
             model::StopReasonKind::process_exit, {}, {}, current_thread_id_, {}, "Target process exited"};
-        emit_event(model::DebugEvent{next_event_++, model::EventKind::process_exited, model::ProcessExitedEvent {
+        emit_event(model::DebugEvent{0U, model::EventKind::process_exited, model::ProcessExitedEvent {
                                          current_process_id_,
                                          static_cast<std::int64_t>(code)
                                      }});
@@ -2628,7 +3039,7 @@ private:
 
     /// Emits one captured thread-exit event after the event thread identity has been refreshed.
     void emit_thread_exit_event(ULONG code) {
-        emit_event(model::DebugEvent{next_event_++, model::EventKind::thread_exited, model::ThreadExitedEvent {
+        emit_event(model::DebugEvent{0U, model::EventKind::thread_exited, model::ThreadExitedEvent {
                                          current_process_id_,
                                          current_thread_id_,
                                          static_cast<std::int64_t>(code)
@@ -2639,7 +3050,7 @@ private:
     void on_module_loaded(ULONG64 base, ULONG size, PCSTR name, PCSTR image) {
         const std::string module_name = name != nullptr ? name : "";
         const std::string module_path = image != nullptr ? image : module_name;
-        emit_event(model::DebugEvent{next_event_++, model::EventKind::module_loaded, model::ModuleLoadedEvent {
+        emit_event(model::DebugEvent{0U, model::EventKind::module_loaded, model::ModuleLoadedEvent {
                                          current_process_id_,
                                          model::Module {
                                              module_name,
@@ -2657,24 +3068,27 @@ private:
     /// Captures a module unload callback as an immutable generic event.
     void on_module_unloaded(ULONG64 base, PCSTR name) {
         emit_event(
-            model::DebugEvent{next_event_++, model::EventKind::module_unloaded,
+            model::DebugEvent{0U, model::EventKind::module_unloaded,
                               model::ModuleUnloadedEvent{current_process_id_, core::Address{process_space_, base},
                                                          name != nullptr ? name : ""}});
     }
 
     /// Appends an event and defers sink delivery until after native callback return.
     void emit_event(model::DebugEvent event) {
+        event = event_delivery_->record(std::move(event));
         sink_events_.push_back(event);
-        events_.push_back(std::move(event));
     }
 
     /// Delivers captured events after WaitForEvent has returned to the engine loop.
     void dispatch_sink_events() {
-        while (!sink_events_.empty() && event_sink_) {
+        while (!sink_events_.empty()) {
             auto event = std::move(sink_events_.front());
             sink_events_.pop_front();
+            const auto sink = event_delivery_->sink();
+            if (!sink)
+                continue;
             try {
-                event_sink_(event);
+                sink(event);
             } catch (...) {
                 // A user sink must never unwind into DbgEng or terminate the engine thread.
             }
@@ -2684,7 +3098,7 @@ private:
     /// Emits the final stop event after WaitForEvent returns, preserving callback-before-stop ordering.
     void emit_execution_stopped(const model::StopReason& reason) {
         emit_event(
-            model::DebugEvent{next_event_++, model::EventKind::execution_stopped, model::ExecutionStoppedEvent {
+            model::DebugEvent{0U, model::EventKind::execution_stopped, model::ExecutionStoppedEvent {
                                   reason,
                                   process_exited_ ? model::ExecutionState::exited : model::ExecutionState::stopped
                               }});
@@ -3521,12 +3935,11 @@ private:
         HRESULT STDMETHODCALLTYPE SystemError(ULONG error, ULONG level) override {
             model::DebugException exception{error, core::Address{owner_->process_space_, 0}, false,
                                             "DbgEng system error"};
-            owner_->emit_event(
-                model::DebugEvent{owner_->next_event_++, model::EventKind::exception, model::ExceptionEvent {
-                                      owner_->current_process_id_,
-                                      owner_->current_thread_id_,
-                                      exception
-                                  }});
+            owner_->emit_event(model::DebugEvent{0U, model::EventKind::exception, model::ExceptionEvent {
+                                                     owner_->current_process_id_,
+                                                     owner_->current_thread_id_,
+                                                     exception
+                                                 }});
             static_cast<void>(level);
             return DEBUG_STATUS_BREAK;
         }
@@ -3696,9 +4109,8 @@ private:
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_condition_;
     std::deque<QueuedCommand> commands_;
-    std::deque<model::DebugEvent> events_;
     std::deque<model::DebugEvent> sink_events_;
-    api::DebugEventSink event_sink_;
+    std::shared_ptr<detail::EventDelivery> event_delivery_{std::make_shared<detail::EventDelivery>()};
     std::optional<PendingWait> pending_;
     std::optional<PendingWait> pause_pending_;
     bool waiting_for_event_{};
@@ -3722,7 +4134,6 @@ private:
     bool launch_entrypoint_pending_{};
     std::optional<model::BreakpointId> temporary_step_out_breakpoint_;
     std::vector<model::BreakpointId> temporary_breakpoints_to_remove_;
-    std::uint64_t next_event_{1};
     std::uint64_t next_breakpoint_id_{1};
     std::uint64_t next_watchpoint_id_{1};
     model::ProcessId current_process_id_;

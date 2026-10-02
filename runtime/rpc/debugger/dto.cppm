@@ -139,6 +139,8 @@ namespace replay = recode::core::replay;
 /// Returns the stable frontend spelling for a queued debugger event category.
 [[nodiscard]] std::string_view event_kind_name(model::EventKind kind) {
     switch (kind) {
+        case model::EventKind::process_output:
+            return "processOutput";
         case model::EventKind::process_created:
             return "processCreated";
         case model::EventKind::process_exited:
@@ -314,7 +316,11 @@ namespace replay = recode::core::replay;
     std::visit(
         [&value](const auto& payload) {
             using Payload = std::remove_cvref_t<decltype(payload)>;
-            if constexpr (std::is_same_v<Payload, model::ProcessCreatedEvent>) {
+            if constexpr (std::is_same_v<Payload, model::ProcessOutputEvent>) {
+                // Preserve stream identity so DAP can route target output to stdout or stderr categories.
+                value.emplace("stream", payload.stream == model::OutputStream::stdout_stream ? "stdout" : "stderr");
+                value.emplace("text", payload.text);
+            } else if constexpr (std::is_same_v<Payload, model::ProcessCreatedEvent>) {
                 value.emplace("process", serialize_process(payload.process));
             } else if constexpr (std::is_same_v<Payload, model::ProcessExitedEvent>) {
                 value.emplace("processId", payload.process.value);
