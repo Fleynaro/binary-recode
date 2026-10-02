@@ -4,8 +4,11 @@ This package contains values and collaborators shared by generated-source
 production and source-map consumers. `GeneratedSourceRepository` owns the
 process-local function-artifact cache, its derived global-symbol snapshot,
 stable function-path rules, temporary-file publication, permission restoration,
-and generated-root cleanup. `GeneratedSourceTextBuilder` owns type and global
-header rendering, and `GeneratedFunctionArtifactBuilder` turns a completed
+and generated-root cleanup. `GeneratedSourceTextBuilder` owns type, global, and
+function-header rendering. Function headers omit the decompiler's `default`
+label when it represents an unknown calling convention, keeping declarations
+valid C++ while the native ABI model remains responsible for call behavior.
+`GeneratedFunctionArtifactBuilder` turns a completed
 decompilation into generated source and mapping values. `SourceMappingService`
 owns source-map DTO assembly, `SourceResolutionService` owns editor cursor and
 instruction-address resolution, and `GeneratedSourceTreeService` owns staged

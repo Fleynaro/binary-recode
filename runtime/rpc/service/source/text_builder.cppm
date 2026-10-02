@@ -1,3 +1,7 @@
+// @file
+// Builds canonical C++ text views for generated types, globals, and function declarations. The builder borrows
+// project-owned descriptors and spelling callbacks for each request, while keeping output suitable for consumers
+// such as editable runtime patches that include read-only generated function headers.
 export module recode.runtime.rpc.service.source.text_builder;
 
 import recode.core;
@@ -413,7 +417,8 @@ public:
         return {include_paths.begin(), include_paths.end()};
     }
 
-    /// Produces the readonly declaration header corresponding to one generated function implementation.
+    /// Produces a compilable readonly declaration header corresponding to one generated function implementation.
+    /// Unknown decompiler conventions are omitted because the `default` label is metadata, not a C++ ABI keyword.
     [[nodiscard]] static std::string render_function_header(const core::FunctionSnapshot& function,
                                                             std::string_view source,
                                                             const std::optional<core::FunctionSignature>& signature,
@@ -436,9 +441,11 @@ public:
                     declaration.erase(declaration.begin());
                 while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.back())))
                     declaration.pop_back();
-                if (!declaration.empty())
+                if (!declaration.empty()) {
+                    declaration = omit_unknown_calling_convention(std::move(declaration));
                     return header + (signature ? function_comment_text(*signature) : std::string{}) + declaration +
                            ";\n";
+                }
                 if (line_start == std::string::npos)
                     break;
                 line_end = line_start;
@@ -449,6 +456,18 @@ public:
     }
 
 private:
+    /// Removes the decompiler's `default` label from a function declarator before it becomes C++ header text.
+    /// @param declaration One trimmed function declaration copied from canonical decompiler output.
+    /// @return The same declaration with an unknown calling-convention marker omitted.
+    /// @post Explicit named conventions and every other declaration token remain unchanged.
+    [[nodiscard]] static std::string omit_unknown_calling_convention(std::string declaration) {
+        // Decompiler metadata spells an unknown model as `default`; C++ has no such calling-convention keyword.
+        const auto marker = declaration.find(" default ");
+        if (marker != std::string::npos)
+            declaration.replace(marker, std::string_view{" default "}.size(), " ");
+        return declaration;
+    }
+
     /// Renders function and parameter documentation as stable single-line generated comments.
     [[nodiscard]] static std::string function_comment_text(const core::FunctionSignature& signature) {
         /// Replaces source line breaks so one model comment always occupies one generated line.

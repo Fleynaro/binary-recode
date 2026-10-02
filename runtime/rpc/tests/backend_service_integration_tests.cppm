@@ -2594,8 +2594,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTyp
               "type.uint64");
 }
 
-/// Verifies root-relative function includes resolve by stable generated source paths.
-TEST_F(BackendServiceIntegrationTest, GeneratedFunctionIncludesUseRootRelativePaths) {
+/// Verifies real caller/callee artifacts keep root-relative includes and emit a compilable unknown-convention header.
+TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknownCallingConvention) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
     const auto function = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
@@ -2614,6 +2614,21 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionIncludesUseRootRelativePa
     EXPECT_NE(source.find("#include \"functions/FUN_1400011B0/FUN_1400011B0.h\""), std::string::npos) << source;
     EXPECT_NE(source.find("#include \"functions/FUN_140001180/FUN_140001180.h\""), std::string::npos) << source;
     EXPECT_EQ(source.find("../"), std::string::npos) << source;
+
+    const auto callee = std::ranges::find_if(snapshot.at("functions").array(), [](const auto& candidate) {
+        return candidate.at("entry").string() == "0x140001180";
+    });
+    ASSERT_NE(callee, snapshot.at("functions").array().end()) << "generated callee 0x140001180 is not projected";
+    const auto callee_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-header" &&
+               candidate.at("entityId").string() == callee->at("id").string();
+    });
+    ASSERT_NE(callee_header, source_tree.at("files").array().end()) << "generated callee header is missing";
+    std::ifstream header_file(callee_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(header_file) << "Unable to read generated callee header";
+    const std::string header((std::istreambuf_iterator<char>(header_file)), std::istreambuf_iterator<char>());
+    EXPECT_NE(header.find("int4 FUN_140001180(int4 param_1);"), std::string::npos) << header;
+    EXPECT_EQ(header.find(" default "), std::string::npos) << header;
 }
 
 /// Verifies generated type and function headers share the recode-root include namespace.
