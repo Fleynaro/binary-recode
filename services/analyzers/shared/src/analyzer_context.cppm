@@ -1313,6 +1313,29 @@ public:
         return true;
     }
 
+    /// Stores the resolved compiler call-fixup behavior consumed by flow and no-return analysis.
+    /// @param entry Entry address of the function whose call-fixup was resolved.
+    /// @param fixup_name Compiler-spec payload name; empty names are rejected because they cannot identify a payload.
+    /// @param falls_through True when the payload resumes caller flow after replacing the call.
+    /// @return True when the stored identity or fall-through behavior changed.
+    /// @sideeffects Emits `function_changed` so downstream analyzers can observe updated call semantics.
+    /// @invariant A function without a resolved fixup has no call-fixup metadata; this operation requires an existing
+    /// function and a non-empty payload name.
+    [[nodiscard]] bool set_function_call_fixup(Address entry, std::string fixup_name, bool falls_through) {
+        auto function = functions_.find(entry);
+        if (function == functions_.end() || fixup_name.empty()) {
+            return false;
+        }
+        if (function->second.call_fixup_name == fixup_name &&
+            function->second.call_fixup_fallthrough == falls_through) {
+            return false;
+        }
+        function->second.call_fixup_name = std::move(fixup_name);
+        function->second.call_fixup_fallthrough = falls_through;
+        emit(EventKind::function_changed, entry);
+        return true;
+    }
+
     /// Sets the thunk property and emits the corresponding change.
     [[nodiscard]] bool set_function_thunk(Address entry, bool thunk) {
         auto function = functions_.find(entry);

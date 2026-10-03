@@ -1,3 +1,5 @@
+// Implements the supported Microsoft decorated-name subset and applies recovered facts through the analyzer context.
+
 export module analyzer_demangler_microsoft;
 
 import analyzer;
@@ -5,8 +7,8 @@ import std;
 
 // Original sources:
 // Ghidra/Features/MicrosoftDemangler/src/main/java/ghidra/app/util/demangler/microsoft/MicrosoftDemangler.java
-// Ghidra/Features/MicrosoftDemangler/src/main/java/ghidra/app/util/demangler/microsoft/MicrosoftDemangledFunction.java
 // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AbstractDemanglerAnalyzer.java
+// The complete grammar is supplied by Ghidra's mdemangler Java package.
 
 /// Describes a parsed Microsoft decorated symbol and its recoverable function contract.
 export struct MicrosoftDemangledSymbol {
@@ -26,7 +28,7 @@ export struct MicrosoftDemangledSymbol {
 /// Implements the Microsoft decorated-name grammar used by the analyzer and direct clients.
 export class MicrosoftDemangler final {
 public:
-    /// Parses a decorated name, including nested scopes, templates, pointers, references, and functions.
+    /// Parses supported scopes, function types, data names, constructors, and destructors.
     [[nodiscard]] MicrosoftDemangledSymbol demangle(std::string_view name) const;
 };
 
@@ -240,46 +242,87 @@ namespace {
     return result;
 }
 
-/// Parses a decorated function encoding following the terminating name `@@`.
-void parse_function_encoding(std::string_view encoded, MicrosoftDemangledSymbol& result, std::string_view class_name) {
+/// Parses a supported function encoding and rejects unknown or truncated productions.
+/// @param encoded Function type data following the decorated name terminator.
+/// @param result Parsed symbol facts to update only after recognizing the encoding.
+/// @param class_name Owning class name used for an implicit member receiver.
+/// @param constructor_or_destructor True when the encoding omits a return type.
+/// @return True when the supported function production consumes the complete input.
+[[nodiscard]] bool parse_function_encoding(std::string_view encoded, MicrosoftDemangledSymbol& result,
+                                           std::string_view class_name, bool constructor_or_destructor) {
     if (encoded.size() < 3U) {
-        return;
+        return false;
     }
     std::size_t cursor = 0;
     const char family = encoded[cursor++];
-    char convention = '\0';
+    char convention = 0;
     if (family == 'Y' || family == 'S') {
-        convention = cursor < encoded.size() ? encoded[cursor++] : '\0';
+        convention = cursor < encoded.size() ? encoded[cursor++] : 0;
     } else if (family == 'Q' || family == 'R' || family == 'U' || family == 'V' || family == 'I') {
-        convention = cursor < encoded.size() ? encoded[cursor] : '\0';
+        convention = cursor < encoded.size() ? encoded[cursor] : 0;
         cursor = std::min(encoded.size(), cursor + 3U);
-        result.non_static_member = family != 'S';
+        result.non_static_member = true;
     } else {
-        return;
+        return false;
     }
+
     std::vector<std::string> previous;
     result.calling_convention = calling_convention(convention);
-    result.return_type = parse_type(encoded, cursor, previous);
-    while (cursor < encoded.size() && encoded[cursor] != 'Z') {
-        if (encoded[cursor] == '@') {
-            ++cursor;
-            continue;
+    if (result.calling_convention == "unknown") {
+        return false;
+    }
+    if (constructor_or_destructor) {
+        if (cursor >= encoded.size() || encoded[cursor] != '@') {
+            return false;
         }
-        const auto type = parse_type(encoded, cursor, previous);
-        if (type == "void" && cursor + 1U < encoded.size() && encoded[cursor] == '@' && encoded[cursor + 1U] == 'Z') {
+        ++cursor;
+    } else {
+        result.return_type = parse_type(encoded, cursor, previous);
+        if (result.return_type == "unknown") {
+            return false;
+        }
+    }
+
+    bool saw_terminator = false;
+    while (cursor < encoded.size()) {
+        if (encoded[cursor] == 'Z') {
+            ++cursor;
+            saw_terminator = true;
             break;
         }
+        if (encoded[cursor] == '@') {
+            if (cursor + 1U < encoded.size() && encoded[cursor + 1U] == 'Z') {
+                ++cursor;
+                continue;
+            }
+            return false;
+        }
+        const auto type = parse_type(encoded, cursor, previous);
+        if (type == "unknown") {
+            return false;
+        }
+        if (type == "void") {
+            if (cursor < encoded.size() && encoded[cursor] == 'Z') {
+                continue;
+            }
+            return false;
+        }
         result.parameter_types.push_back(type);
+    }
+
+    if (!saw_terminator || cursor != encoded.size()) {
+        return false;
     }
     if (result.non_static_member) {
         result.parameter_types.insert(result.parameter_types.begin(), std::string(class_name) + " *");
     }
     result.function = true;
+    return true;
 }
 
 } // namespace
 
-/// Parses Microsoft scopes, special members, template components, and broad function type grammar.
+/// Parses the supported subset of Microsoft decorated names into native symbol facts.
 MicrosoftDemangledSymbol MicrosoftDemangler::demangle(std::string_view name) const {
     MicrosoftDemangledSymbol result;
     result.mangled = std::string(name);
@@ -315,32 +358,49 @@ MicrosoftDemangledSymbol MicrosoftDemangler::demangle(std::string_view name) con
         }
         start = separator + 1U;
     }
-    std::string special_name;
-    if (name.starts_with("??0") && !components.empty()) {
-        special_name = components.front();
-        components.front() = special_name;
-    } else if (name.starts_with("??1") && !components.empty()) {
-        special_name = "~" + components.front();
-        components.front() = special_name;
-    } else if (name.starts_with("??_7") && !components.empty()) {
-        special_name = "`vftable'";
-        components.front() = special_name;
-    }
-    std::reverse(components.begin(), components.end());
-    result.short_name = components.empty() ? std::string{} : components.back();
-    if (components.size() > 1U) {
-        for (std::size_t index = 0; index + 1U < components.size(); ++index) {
+    const bool constructor = name.starts_with("??0") && !components.empty();
+    const bool destructor = name.starts_with("??1") && !components.empty();
+    const bool virtual_table = name.starts_with("??_7") && !components.empty();
+    const bool has_no_return_type = constructor || destructor;
+    if (has_no_return_type || virtual_table) {
+        const std::string owner_name = components.front();
+        components.erase(components.begin());
+        std::reverse(components.begin(), components.end());
+        result.class_name = owner_name;
+        result.short_name = destructor ? "~" + owner_name : (virtual_table ? "vftable" : owner_name);
+        for (const auto& component : components) {
             if (!result.namespace_name.empty()) {
                 result.namespace_name += "::";
             }
-            result.namespace_name += components[index];
+            result.namespace_name += component;
         }
+        if (!result.namespace_name.empty()) {
+            result.namespace_name += "::";
+        }
+        result.namespace_name += owner_name;
+        if (has_no_return_type) {
+            result.return_type = "void";
+        }
+    } else {
+        std::reverse(components.begin(), components.end());
+        result.short_name = components.empty() ? std::string{} : components.back();
+        if (components.size() > 1U) {
+            for (std::size_t index = 0; index + 1U < components.size(); ++index) {
+                if (!result.namespace_name.empty()) {
+                    result.namespace_name += "::";
+                }
+                result.namespace_name += components[index];
+            }
+        }
+        result.class_name = components.size() > 1U ? components[components.size() - 2U] : std::string{};
     }
     result.qualified_name =
         result.namespace_name.empty() ? result.short_name : result.namespace_name + "::" + result.short_name;
-    result.class_name = components.size() > 1U ? components[components.size() - 2U] : std::string{};
-    parse_function_encoding(name.substr(name_end + 2U), result, result.class_name);
-    result.valid = true;
+    const auto encoding = name.substr(name_end + 2U);
+    const bool parsed_function = parse_function_encoding(encoding, result, result.class_name, has_no_return_type);
+    const bool data_encoding = !encoding.empty() && encoding.front() >= '0' && encoding.front() <= '4';
+    const bool unsupported_special_name = name.starts_with("??") && !constructor && !destructor && !virtual_table;
+    result.valid = (parsed_function && !unsupported_special_name) || data_encoding || virtual_table;
     return result;
 }
 
@@ -366,18 +426,18 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
         if (!parsed.valid || parsed.short_name.empty()) {
             return;
         }
-        const auto display_name = context.options().demangler_apply_namespaces ? parsed.short_name : parsed.short_name;
-        static_cast<void>(
-            context.add_symbol(SymbolRecord{address.value_or(0), std::string(mangled), display_name,
-                                            parsed.namespace_name, "demangler_microsoft", external, true}));
+        const std::string namespace_name =
+            context.options().demangler_apply_namespaces ? parsed.namespace_name : std::string{};
+        static_cast<void>(context.add_symbol(SymbolRecord{address.value_or(0), std::string(mangled), parsed.short_name,
+                                                          namespace_name, "demangler_microsoft", external, true}));
         if (external) {
-            static_cast<void>(context.set_external_demangled_name(address.value_or(0), display_name));
+            static_cast<void>(context.set_external_demangled_name(address.value_or(0), parsed.short_name));
             return;
         }
         if (!address || !context.function_at(*address)) {
             return;
         }
-        static_cast<void>(context.set_function_name(*address, display_name));
+        static_cast<void>(context.set_function_name(*address, parsed.short_name));
         if (!context.options().demangler_apply_function_signatures || !parsed.function) {
             return;
         }

@@ -278,11 +278,17 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
         if (!is_call_reference(reference.kind) || !reference.fallthrough) {
             continue;
         }
+        // Ghidra skips heuristic no-return evidence when the target's resolved call-fixup explicitly falls through.
+        const auto* target_function = context.function_at(reference.target);
+        if (target_function && target_function->call_fixup_name && target_function->call_fixup_fallthrough) {
+            continue;
+        }
         const auto caller = context.function_containing(reference.source);
         bool indicator = false;
         bool boundary = false;
         Address cursor = *reference.fallthrough;
-        for (std::size_t step = 0; step < 256; ++step) {
+        std::set<Address> visited_fallthrough_addresses;
+        while (visited_fallthrough_addresses.insert(cursor).second) {
             const auto following = context.function_containing(cursor);
             if (following && (!caller || following->entry != caller->entry)) {
                 boundary = true;
@@ -301,13 +307,13 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
                 indicator = true;
                 break;
             }
-            const auto next = instruction->second.instruction.flow.has_fallthrough
-                                  ? cursor + instruction->second.instruction.length
-                                  : std::numeric_limits<Address>::max();
-            if (next == std::numeric_limits<Address>::max()) {
+            // Ghidra follows the listing's fall-through chain until a real boundary; checked addition also prevents
+            // malformed provider addresses from wrapping into an unrelated earlier code range.
+            if (!instruction->second.instruction.flow.has_fallthrough ||
+                instruction->second.instruction.length > std::numeric_limits<Address>::max() - cursor) {
                 break;
             }
-            cursor = next;
+            cursor += instruction->second.instruction.length;
         }
         if (indicator || boundary) {
             evidence[reference.target].insert(reference.source);
@@ -331,6 +337,10 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
     // targetOnlyCallsNoReturn() rule).
     for (std::size_t pass = 0; pass < context.functions().size(); ++pass) {
         for (const auto& [entry, function] : context.functions()) {
+            // A fall-through call-fixup is explicit returning-flow evidence and must not be replaced by propagation.
+            if (function.call_fixup_name && function.call_fixup_fallthrough) {
+                continue;
+            }
             bool has_call = false;
             bool has_return = false;
             bool all_calls_no_return = true;

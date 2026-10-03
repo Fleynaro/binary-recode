@@ -7,12 +7,18 @@
 
 The port preserves analyzer identity, default enablement, priority `301`, target name fallback
 (`name`, `_name`, `__name`), `libID_conflict_` removal, no-return handling, call-reference repair,
-body rebuild, cancellation, and duplicate state behavior. It uses `SymbolRecord` only as an explicit
-record of the selected fixup mapping.
+body rebuild, cancellation, and duplicate state behavior. A matched rule is stored on the native
+function as its fixup name plus the supplied fall-through property, while `SymbolRecord` retains the
+selected mapping as observable evidence. The discovered no-return analyzer consumes that property to
+avoid overriding an explicitly returning call-fixup.
 
-The native `AnalysisContext::Function` currently has no call-fixup field and no compiler-spec
-`PcodeInjectLibrary` accessor. The decompiler subsystem does expose structured injection providers,
-but no public bridge supplies the active PE compiler-spec target map to an analyzer. Consequently the
-module accepts rules from that missing adapter and never invents a compiler-spec mapping. Until that
-bridge exists, the selected fixup is recorded as `kind=call_fixup`; actual function call-fixup
-assignment and injected p-code remain pending rather than being falsely simulated.
+**Partial:** rules still arrive through the public `CallFixupRule` adapter boundary; the active
+compiler-spec target map is not resolved here. The PE compiler-spec provider must supply a
+fall-through value equivalent to `InjectPayload.isFallThru()`. Native call-fixup assignment into the
+decompiler prototype and actual injected p-code execution are separate pending work; this analyzer
+records metadata and repairs flow but does not claim to install payload semantics itself.
+
+The shared function metadata and change event are declared in
+[`../shared/src/analyzer_types.cppm`](../shared/src/analyzer_types.cppm) and
+[`../shared/src/analyzer_context.cppm`](../shared/src/analyzer_context.cppm). The consumer regression is in
+[`../non_returning_functions/tests/non_returning_functions_tests.cppm`](../non_returning_functions/tests/non_returning_functions_tests.cppm).

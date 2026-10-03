@@ -8,9 +8,13 @@ import std;
 
 /// Describes a compiler-spec call-fixup target mapping supplied by a native compiler-spec adapter.
 export struct CallFixupRule {
+    /// Local function or import target name matched by the supplied compiler-spec rule.
     std::string target_name;
+    /// Compiler-spec call-fixup payload applied to matching calls.
     std::string fixup_name;
+    /// Whether the payload terminates control flow and therefore implies no-return behavior.
     bool no_return{};
+    /// Whether injected p-code permits flow to continue at the original caller fall-through address.
     bool fallthrough{true};
 };
 
@@ -97,6 +101,7 @@ void CallFixupInstallerAnalyzer::analyze(AnalysisContext& context, std::span<con
         }
         static_cast<void>(
             context.add_symbol(SymbolRecord{entry, function.name, rule->fixup_name, {}, "call_fixup", false, true}));
+        static_cast<void>(context.set_function_call_fixup(entry, rule->fixup_name, rule->fallthrough));
         if (rule->no_return) {
             static_cast<void>(context.set_function_no_return(entry, true));
         }

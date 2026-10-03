@@ -47,5 +47,8 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
 [`tests/condense_filler_bytes_tests.cppm`](tests/condense_filler_bytes_tests.cppm)
 uses the real fixture and hardcodes the `0x1400002B9`/one-byte result from
 [`tests/data/test_condense_filler_bytes.md`](tests/data/test_condense_filler_bytes.md).
-It never reads the Markdown file at runtime. PyGhidra fixture scripts must be
-launched via [`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat).
+It verifies Auto selection, matching explicit-byte selection, a two-byte minimum
+against a one-byte run, preservation of preexisting data at the boundary, and
+idempotent reruns. It never reads the Markdown file at runtime. PyGhidra fixture
+scripts must be launched via
+[`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat).

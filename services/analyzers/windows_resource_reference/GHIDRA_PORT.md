@@ -1,17 +1,32 @@
 # Ghidra Port Evidence
 
-- Analyzer: [`Ghidra/Features/MicrosoftCodeAnalyzer/src/main/java/ghidra/app/plugin/prototype/MicrosoftCodeAnalyzerPlugin/WindowsResourceReferenceAnalyzer.java`](../../../../Ghidra/Features/MicrosoftCodeAnalyzer/src/main/java/ghidra/app/plugin/prototype/MicrosoftCodeAnalyzerPlugin/WindowsResourceReferenceAnalyzer.java).
-- Helper script: [`Ghidra/Features/Decompiler/ghidra_scripts/WindowsResourceReference.java`](../../../../Ghidra/Features/Decompiler/ghidra_scripts/WindowsResourceReference.java).
+Original source paths below are relative to `GHIDRA_SOURCE_DIR`.
+
+- Analyzer: `Ghidra/Features/MicrosoftCodeAnalyzer/src/main/java/ghidra/app/plugin/prototype/MicrosoftCodeAnalyzerPlugin/WindowsResourceReferenceAnalyzer.java`.
+- Helper script: `Ghidra/Features/Decompiler/ghidra_scripts/WindowsResourceReference.java`.
 - Native source: [`src/windows_resource_reference.cppm`](src/windows_resource_reference.cppm).
 - Native tests: [`tests/windows_resource_reference_tests.cppm`](tests/windows_resource_reference_tests.cppm).
+- Native build/test registration: [`CMakeLists.txt`](CMakeLists.txt).
+- Ghidra-derived PE fixture and oracle: [`tests/data/README.md`](tests/data/README.md), [`tests/data/test_windows_resource_reference.md`](tests/data/test_windows_resource_reference.md).
 
-The port retains the analyzer name, one-time/data-type priority `900`, PE-only provider boundary,
-the original Windows lookup API families including string, accelerator, bitmap, icon, dialog, menu,
-cursor, image, MUI, wave, and type-library calls, resource type IDs, string-table `(id - 1) / 16 + 1` selection,
-UTF-16 string-table entry offsets, DATA reference creation, duplicate handling, and optional
-analysis bookmarks.
+**Status: partial.** The port retains the analyzer name, one-time/data-type priority `900`, and
+PE-only provider boundary. Its routine table now mirrors the original script's supported API names,
+resource families, and zero-based resource-argument indexes, including string, accelerator, bitmap,
+icon, dialog, menu, cursor, image, MUI, wave, and type-library calls. String-table block selection
+uses `id / 16 + 1` and its zero-based entry uses `id % 16`, matching the PE table layout and fixture.
 
-The Java helper follows arbitrary interprocedural definitions through a decompiler HighFunction and
-tracks a persistent `WindowsResourceChecked` property map. The native public API provides neither a
-Decompiler nor a property-map store. The port instead consumes existing direct references and
-constant facts and intentionally does not pretend to recover values that are not already public.
+**Corrected behavior:** string references now target the table entry addresses observed in Ghidra's
+defined `Data` walk. The native regression test asserts the exact Ghidra call-to-entry pairs
+`0x14000102C -> 0x1400051DA` and `0x14000104A -> 0x140005212`; it also injects an unrelated valid
+resource-ID fact to ensure it cannot override a call's argument.
+
+**Known limitations:** the Java helper decompiles caller functions, follows constant definitions and
+selected expressions/interprocedural parameters through `HighFunction`, resolves merged definitions,
+and records a persistent `WindowsResourceChecked` property map. The native public API does not expose
+that decompiler data-flow or property-map contract. The current native path reads only a direct
+immediate move into one of the first four Windows x64 argument registers and stops at calls and
+control-flow boundaries. Computed values, propagated/interprocedural parameters, stack arguments,
+non-x64 PE calling conventions, locale-selection parity, and persistent checked-address scheduling
+remain unsupported. The analyzer skips those cases instead of treating unrelated constants as IDs.
+Optional analysis bookmarks are retained; exact loader symbol naming and the original persistent
+scheduling behavior still require parity work.

@@ -1,3 +1,5 @@
+// Defines the shared analyzer events, options, and program-state records exchanged across native analyzer modules.
+
 export module analyzer_types;
 
 import std;
@@ -165,6 +167,10 @@ struct Function {
     bool signature_committed{};
     bool parameter_id_complete{};
     bool switch_recovered{};
+    /// Compiler-spec call-fixup name attached to this function, when one was resolved.
+    std::optional<std::string> call_fixup_name;
+    /// Whether the attached call-fixup's p-code continues at the caller's fall-through address.
+    bool call_fixup_fallthrough{};
 };
 
 /// Represents one explicitly defined data object in program memory.
@@ -347,9 +353,12 @@ struct AnalysisOptions {
     std::uint32_t filler_minimum_length{1};
     std::uint8_t filler_byte{0};
     bool filler_auto_detect{true};
-    std::uint32_t address_table_minimum_entries{2};
+    /// Zero selects the image-size-derived candidate threshold used by Ghidra.
+    std::uint32_t address_table_minimum_entries{};
     std::uint32_t address_table_alignment{4};
     std::uint32_t address_table_pointer_alignment{1};
+    /// Compiler data-organization shift for 32-bit address-table values, matching Ghidra's pointer shift.
+    std::uint32_t address_table_pointer_shift{};
     std::uint64_t address_table_minimum_pointer_address{0x1024};
     std::uint32_t address_table_maximum_distance{0xffffff};
     bool address_table_auto_label{};
