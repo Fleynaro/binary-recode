@@ -1,3 +1,5 @@
+// Module purpose: This module verifies provider-boundary and end-to-end decompiler behavior, including direct
+// hand-authored Low P-Code that reaches native analysis without invoking Sleigh.
 module;
 
 #include <gtest/gtest.h>
@@ -21,6 +23,114 @@ namespace recode::decompiler::tests {
 
 using namespace recode::decompiler::test_support;
 namespace report = recode::decompiler::report;
+namespace low_pcode = recode::core::low_pcode;
+
+/// Verifies that typed parameters and a mixed arithmetic Low P-Code stream pass directly to native analysis.
+/// The provider supplies COPY, arithmetic, comparison, extension, and return operations as one source record,
+/// while the metadata binds its inputs and result to named C types and ABI register locations. Reaching complete
+/// raw, high-level, control-flow, and C artifacts demonstrates that the frontend consumes P-Code without Sleigh.
+TEST(DecompilerLowPcode, DecompilesArithmeticOperationsDirectly) {
+    constexpr std::uint64_t entry = 0x4000;
+    std::vector<PcodeOperation> operations{
+        low_pcode::COPY(low_pcode::unique(0x00, 8), low_pcode::reg(0x08, 8)),
+        low_pcode::INT_ADD(low_pcode::unique(0x08, 8), low_pcode::unique(0x00, 8), low_pcode::reg(0x10, 8)),
+        low_pcode::INT_MULT(low_pcode::unique(0x10, 8), low_pcode::unique(0x08, 8), low_pcode::constant(3, 8)),
+        low_pcode::INT_XOR(low_pcode::unique(0x18, 8), low_pcode::unique(0x10, 8), low_pcode::constant(0x55, 8)),
+        low_pcode::INT_AND(low_pcode::unique(0x20, 8), low_pcode::unique(0x18, 8), low_pcode::constant(0xffff, 8)),
+        low_pcode::INT_OR(low_pcode::unique(0x28, 8), low_pcode::unique(0x20, 8), low_pcode::constant(0x10000, 8)),
+        low_pcode::INT_LEFT(low_pcode::unique(0x30, 8), low_pcode::unique(0x28, 8), low_pcode::constant(1, 8)),
+        low_pcode::INT_RIGHT(low_pcode::unique(0x38, 8), low_pcode::unique(0x30, 8), low_pcode::constant(1, 8)),
+        low_pcode::INT_SUB(low_pcode::unique(0x40, 8), low_pcode::unique(0x38, 8), low_pcode::constant(2, 8)),
+        low_pcode::INT_EQUAL(low_pcode::unique(0x48, 1), low_pcode::unique(0x40, 8), low_pcode::constant(0, 8)),
+        low_pcode::BOOL_NEGATE(low_pcode::unique(0x49, 1), low_pcode::unique(0x48, 1)),
+        low_pcode::INT_ZEXT(low_pcode::unique(0x50, 8), low_pcode::unique(0x49, 1)),
+        low_pcode::INT_ADD(low_pcode::unique(0x58, 8), low_pcode::unique(0x40, 8), low_pcode::unique(0x50, 8)),
+        low_pcode::COPY(low_pcode::reg(0x00, 8), low_pcode::unique(0x58, 8)),
+        low_pcode::RETURN(low_pcode::constant(0, 8)),
+    };
+    auto provider = std::make_shared<ScriptedPcodeProvider>(std::vector<Instruction>{
+        Instruction{entry, 1, "LOW_PCODE", "15 directly supplied operations", std::move(operations)}});
+    ProviderContext providers;
+    providers.pcode = std::move(provider);
+    providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0});
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .type(integer_type("uint64_t", 8, false))
+            .prototype(entry, make_prototype("__cdecl", "uint64_t", storage("register", 0, 8),
+                                             {parameter("value", "uint64_t", storage("register", 8, 8)),
+                                              parameter("bias", "uint64_t", storage("register", 0x10, 8))}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(test_architecture(), providers);
+    const DecompilationResult result = decompiler.decompile(FunctionDescription{"pcode_arithmetic", entry, entry + 1});
+
+    expect_complete_analysis(result);
+    ASSERT_EQ(result.raw_instructions.size(), 1U);
+    EXPECT_EQ(result.raw_instructions.front().pcode.size(), 15U);
+    EXPECT_NE(std::ranges::find(result.raw_instructions.front().pcode, PcodeOpcode::int_add, &PcodeOperation::opcode),
+              result.raw_instructions.front().pcode.end());
+    EXPECT_NE(std::ranges::find(result.raw_instructions.front().pcode, PcodeOpcode::int_mult, &PcodeOperation::opcode),
+              result.raw_instructions.front().pcode.end());
+    EXPECT_NE(std::ranges::find(result.raw_instructions.front().pcode, PcodeOpcode::int_xor, &PcodeOperation::opcode),
+              result.raw_instructions.front().pcode.end());
+    EXPECT_NE(std::ranges::find(result.raw_instructions.front().pcode, PcodeOpcode::int_equal, &PcodeOperation::opcode),
+              result.raw_instructions.front().pcode.end());
+    EXPECT_NE(result.c_source.find("pcode_arithmetic"), std::string::npos);
+    EXPECT_NE(result.c_source.find("return"), std::string::npos);
+    report::verify_function_report("DirectLowPcodeArithmeticEndToEnd",
+                                   "Hand-authored Low P-Code arithmetic passed directly to native analysis.",
+                                   "Direct P-Code provider; Sleigh was bypassed", entry, {}, providers, result, true);
+}
+
+/// Verifies that typed pointer parameters and canonical memory-space operands survive direct Low P-Code emission.
+/// The provider uses LOAD, INT_ADD, STORE, a second LOAD, COPY, and RETURN with no Sleigh decoder; retaining both
+/// memory operations in the raw record and producing a C function checks the side-effecting native analysis path.
+TEST(DecompilerLowPcode, DecompilesLoadAndStoreDirectly) {
+    constexpr std::uint64_t entry = 0x4100;
+    std::vector<PcodeOperation> operations{
+        low_pcode::LOAD(low_pcode::unique(0x00, 8), low_pcode::reg(0x08, 8), "ram"),
+        low_pcode::INT_ADD(low_pcode::unique(0x08, 8), low_pcode::unique(0x00, 8), low_pcode::reg(0x10, 8)),
+        low_pcode::STORE(low_pcode::reg(0x08, 8), low_pcode::unique(0x08, 8), "ram"),
+        low_pcode::LOAD(low_pcode::unique(0x10, 8), low_pcode::reg(0x08, 8), "ram"),
+        low_pcode::COPY(low_pcode::reg(0x00, 8), low_pcode::unique(0x10, 8)),
+        low_pcode::RETURN(low_pcode::constant(0, 8)),
+    };
+    auto provider = std::make_shared<ScriptedPcodeProvider>(std::vector<Instruction>{
+        Instruction{entry, 1, "LOW_PCODE", "LOAD / INT_ADD / STORE / LOAD / COPY / RETURN", std::move(operations)}});
+    ProviderContext providers;
+    providers.pcode = std::move(provider);
+    providers.memory = std::make_shared<SparseMemory>(entry, std::vector<std::uint8_t>{0});
+    TypeDescription uint64_pointer;
+    uint64_pointer.name = "uint64_t *";
+    uint64_pointer.size = 8;
+    uint64_pointer.kind = TypeKind::pointer;
+    uint64_pointer.element_type = "uint64_t";
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .type(integer_type("uint64_t", 8, false))
+            .type(std::move(uint64_pointer))
+            .prototype(entry, make_prototype("__cdecl", "uint64_t", storage("register", 0, 8),
+                                             {parameter("output", "uint64_t *", storage("register", 8, 8)),
+                                              parameter("value", "uint64_t", storage("register", 0x10, 8))}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(test_architecture(), providers);
+    const DecompilationResult result = decompiler.decompile(FunctionDescription{"pcode_memory", entry, entry + 1});
+
+    expect_complete_analysis(result);
+    ASSERT_EQ(result.raw_instructions.size(), 1U);
+    ASSERT_EQ(result.raw_instructions.front().pcode.size(), 6U);
+    EXPECT_EQ(std::ranges::count(result.raw_instructions.front().pcode, PcodeOpcode::load, &PcodeOperation::opcode), 2);
+    EXPECT_EQ(std::ranges::count(result.raw_instructions.front().pcode, PcodeOpcode::store, &PcodeOperation::opcode),
+              1);
+    EXPECT_NE(result.c_source.find("pcode_memory"), std::string::npos);
+    EXPECT_NE(result.c_source.find("return"), std::string::npos);
+    report::verify_function_report("DirectLowPcodeLoadStoreEndToEnd",
+                                   "Hand-authored Low P-Code memory operations passed directly to native analysis.",
+                                   "Direct P-Code provider; Sleigh was bypassed", entry, {}, providers, result, true);
+}
 
 /// Verifies the entire provider contract and the native engine's raw-flow path.
 TEST(DecompilerFrontend, MaterializesProviderPcodeAndFlow) {

@@ -15,6 +15,7 @@ set(RECODE_CORE_MODULES
     domain/scalar.cppm
     domain/pcode_opcode.cppm
     domain/pcode.cppm
+    domain/low_pcode.cppm
     domain/operand.cppm
     domain/flow.cppm
     domain/instruction.cppm

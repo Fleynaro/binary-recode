@@ -1,4 +1,5 @@
-// Module purpose: This is the public aggregate import for immutable core values, allowing services and runtime code to share canonical analysis concepts without importing implementations.
+// Module purpose: This is the public aggregate import for immutable core values, allowing services and runtime code to
+// share canonical analysis concepts without importing implementations.
 export module recode.core.domain;
 
 export import recode.core.identifiers;
@@ -15,6 +16,7 @@ export import recode.core.register_descriptor;
 export import recode.core.scalar;
 export import recode.core.pcode_opcode;
 export import recode.core.pcode;
+export import recode.core.low_pcode;
 export import recode.core.operand;
 export import recode.core.flow;
 export import recode.core.instruction;

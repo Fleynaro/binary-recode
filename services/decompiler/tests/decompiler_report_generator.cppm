@@ -1,4 +1,7 @@
-﻿module;
+﻿// Module purpose: This module renders deterministic Markdown evidence for provider and machine-code decompiler
+// integration cases. It preserves source input, ABI metadata, low and high P-Code, control flow, native provenance, and
+// emitted C so behavioral changes remain reviewable through checked-in goldens.
+module;
 
 #include <gtest/gtest.h>
 
@@ -9,14 +12,23 @@ import std;
 
 namespace recode::decompiler::report {
 
-/// Owns the complete deterministic evidence captured for one real-function fixture.
+/// Owns the complete deterministic evidence captured for one decompiler integration fixture.
 struct FunctionReport {
+    /// Stable test case name used for generated and checked-in report filenames.
     std::string test_name;
+    /// Human-readable description of the behavior covered by the fixture.
     std::string description;
+    /// Processor context or direct-provider mode supplied to the decompiler.
     std::string decoder_context;
+    /// Rendered ABI and type metadata installed before native analysis.
     std::string injected_inputs;
+    /// Numeric entry used to anchor the native function and its source input.
     std::uint64_t entry{};
+    /// Complete bounded input image for machine-byte fixtures; empty for direct P-Code cases.
     std::vector<std::uint8_t> bytes;
+    /// Distinguishes hand-authored Low P-Code input from machine bytes decoded by Sleigh.
+    bool direct_low_pcode{};
+    /// Complete native result, including normalized output and optional provenance snapshots.
     DecompilationResult result;
 };
 
@@ -533,14 +545,49 @@ static void write_assembly_listing(std::ostream& output, const std::vector<Instr
     output << '\n';
 }
 
+/// Writes each supplied provider operation in a compact destination/opcode/inputs form.
+/// @param output Markdown stream receiving the direct operation listing.
+/// @param instructions Provider instruction records that carry the hand-authored P-Code.
+static void write_direct_low_pcode_listing(std::ostream& output, const std::vector<Instruction>& instructions) {
+    output << "### Direct Low P-Code listing\n\n"
+           << "Each record below is submitted as canonical domain P-Code; no processor decoder translates it.\n\n";
+    for (const Instruction& instruction : instructions) {
+        output << "#### Source address `" << address_text(instruction.address) << "`\n\n```text\n";
+        for (const PcodeOperation& operation : instruction.pcode) {
+            if (operation.output)
+                output << storage_text(*operation.output) << " = ";
+            output << recode::core::pcode_opcode_name(operation.opcode);
+            if (operation.memory_space)
+                output << '<' << operation.memory_space->name() << '>';
+            output << '(';
+            for (std::size_t index = 0; index < operation.inputs.size(); ++index) {
+                if (index != 0)
+                    output << ", ";
+                output << storage_text(operation.inputs[index]);
+            }
+            output << ")\n";
+        }
+        output << "```\n\n";
+    }
+}
+
 /// Writes the Mermaid control-flow diagram and the complete per-block successor table.
+/// @param output Markdown stream receiving the graph and successor table.
+/// @param instructions Ordered decoder/provider records used to construct basic blocks.
+/// @param native_control_flow Native engine control-flow listing captured for the function.
+/// @param direct_low_pcode Whether the records came directly from a P-Code provider rather than Sleigh.
 static void write_cfg(std::ostream& output, const std::vector<Instruction>& instructions,
-                      const std::string& native_control_flow) {
+                      const std::string& native_control_flow, bool direct_low_pcode) {
     const auto blocks = build_cfg(instructions);
     output
         << "### Control-flow graph\n\n"
-        << "The diagram groups the SLEIGH instruction stream into basic blocks and uses decoded direct branch targets. "
-           "Calls remain instruction-level facts; unresolved indirect branches are called out in the block table.\n\n"
+        << (direct_low_pcode
+                ? "The diagram groups direct Low P-Code source records into basic blocks and uses supplied flow facts. "
+                  "Calls remain instruction-level facts; unresolved indirect branches are called out in the block "
+                  "table.\n\n"
+                : "The diagram groups the SLEIGH instruction stream into basic blocks and uses decoded direct branch "
+                  "targets. Calls remain instruction-level facts; unresolved indirect branches are called out in the "
+                  "block table.\n\n")
         << "```mermaid\nflowchart TD\n";
     for (const auto& block : blocks) {
         const auto& first = instructions[block.first_instruction];
@@ -826,28 +873,45 @@ static void write_signature_summary(std::ostream& output, const DecompilationRes
     return result;
 }
 
-/// Generates the full human-readable Markdown report for exactly one real-function fixture.
+/// Generates the full human-readable Markdown report for exactly one decompiler integration fixture.
+/// @param report Input facts and native results to render into deterministic Markdown.
 [[nodiscard]] static std::string generate_report(const FunctionReport& report) {
     std::ostringstream output;
-    output << "# Real-Binary Decompiler Function Report\n\n"
-           << "> Complete machine-code fixtures passed through the compiled x86-64 SLEIGH language and native "
-              "decompiler. This report preserves the decoder input, low P-Code, control-flow structure, analyzed SSA "
-              "graph, injected ABI/type inputs, and emitted C for human inspection.\n\n"
-           << "- **Function case:** `" << markdown_cell(report.test_name) << "`\n"
-           << "- **Input format:** bounded function bytes; mapped SLEIGH read-ahead padding is excluded\n"
-           << "- **Normalization:** UTF-8 text, LF line endings, trailing line whitespace removed\n"
-           << "- **Native addresses:** process-owned object offsets are canonicalized; input bytes, decoded addresses, "
-              "and low P-Code values remain exact\n"
-           << "- **Native High P-Code and data-flow text:** dump rows are sorted for stable comparison; the structured "
-              "graph and operation inventory retain their native sequence IDs\n"
-           << "- **Graphs:** Mermaid flowcharts are embedded in this Markdown document\n\n";
+    output
+        << (report.direct_low_pcode ? "# Direct Low P-Code Decompiler Report\n\n"
+                                    : "# Real-Binary Decompiler Function Report\n\n")
+        << (report.direct_low_pcode
+                ? "> Hand-authored Low P-Code records bypass processor decoding and run through the native decompiler. "
+                  "This report preserves the operation input, control-flow structure, analyzed SSA graph, injected "
+                  "ABI/type inputs, and emitted C for human inspection.\n\n"
+                : "> Complete machine-code fixtures passed through the compiled x86-64 SLEIGH language and native "
+                  "decompiler. This report preserves the decoder input, low P-Code, control-flow structure, analyzed "
+                  "SSA "
+                  "graph, injected ABI/type inputs, and emitted C for human inspection.\n\n")
+        << "- **Function case:** `" << markdown_cell(report.test_name) << "`\n"
+        << (report.direct_low_pcode
+                ? "- **Input format:** direct Low P-Code provider records; Sleigh is bypassed\n"
+                : "- **Input format:** bounded function bytes; mapped SLEIGH read-ahead padding is excluded\n")
+        << "- **Normalization:** UTF-8 text, LF line endings, trailing line whitespace removed\n"
+        << (report.direct_low_pcode
+                ? "- **Native addresses:** process-owned object offsets are canonicalized; provider source addresses "
+                  "and Low P-Code values remain exact\n"
+                : "- **Native addresses:** process-owned object offsets are canonicalized; input bytes, decoded "
+                  "addresses, "
+                  "and low P-Code values remain exact\n")
+        << "- **Native High P-Code and data-flow text:** dump rows are sorted for stable comparison; the structured "
+           "graph and operation inventory retain their native sequence IDs\n"
+        << "- **Graphs:** Mermaid flowcharts are embedded in this Markdown document\n\n";
     const auto& result = report.result;
     const std::uint64_t instruction_count = result.raw_instructions.size();
     std::uint64_t low_pcode_count{};
     for (const auto& instruction : result.raw_instructions)
         low_pcode_count += instruction.pcode.size();
     const auto cfg = build_cfg(result.raw_instructions);
-    const std::uint64_t end_address = report.entry + report.bytes.size();
+    const std::uint64_t end_address =
+        report.direct_low_pcode && !result.raw_instructions.empty()
+            ? result.raw_instructions.back().address + result.raw_instructions.back().length
+            : report.entry + report.bytes.size();
 
     output << "## " << report.test_name << "\n\n"
            << "> " << report.description << "\n\n"
@@ -857,31 +921,48 @@ static void write_signature_summary(std::ostream& output, const DecompilationRes
            << "| Entry | `" << address_text(report.entry) << "` |\n"
            << "| Function interval (end exclusive) | `[" << address_text(report.entry) << ", "
            << address_text(end_address) << ")` |\n"
-           << "| Input size | " << report.bytes.size() << " bytes |\n"
-           << "| Decoded instructions | " << instruction_count << " |\n"
-           << "| SLEIGH P-Code operations | " << low_pcode_count << " |\n"
+           << (report.direct_low_pcode ? "| Input size | " + std::to_string(low_pcode_count) + " P-Code operations |\n"
+                                       : "| Input size | " + std::to_string(report.bytes.size()) + " bytes |\n")
+           << (report.direct_low_pcode ? "| Provider source records | " : "| Decoded instructions | ")
+           << instruction_count << " |\n"
+           << (report.direct_low_pcode ? "| Direct Low P-Code operations | " : "| SLEIGH P-Code operations | ")
+           << low_pcode_count << " |\n"
            << "| Native SSA operations / Varnodes | " << result.pcode_provenance.size() << " / "
            << result.varnode_provenance.size() << " |\n"
            << "| CFG blocks | " << cfg.size() << " |\n"
-           << "| Decoder context | " << markdown_cell(report.decoder_context) << " |\n"
+           << (report.direct_low_pcode ? "| Input context | " : "| Decoder context | ")
+           << markdown_cell(report.decoder_context) << " |\n"
            << "| C output size | " << result.c_source.size() << " characters |\n\n"
-           << "### INPUT\n\n"
-           << "#### Decoder and bounded function image\n\n"
-           << "- **Processor language:** `x86-64.sla`\n"
-           << "- **SLEIGH context:** " << markdown_cell(report.decoder_context) << "\n"
-           << "- **Code entry:** `" << address_text(report.entry) << "`\n"
-           << "- **Mapped input bytes:** " << report.bytes.size() << " (the function's bounded range)\n\n";
-    write_hex_input(output, report);
-    write_assembly_listing(output, result.raw_instructions);
+           << "### INPUT\n\n";
+    if (report.direct_low_pcode) {
+        output << "#### Provider-supplied operation program\n\n"
+               << "- **Input provider:** direct `PcodeProvider`; no SLEIGH language or machine bytes are involved\n"
+               << "- **Function entry:** `" << address_text(report.entry) << "`\n"
+               << "- **Function interval (end exclusive):** `[" << address_text(report.entry) << ", "
+               << address_text(end_address) << ")`\n"
+               << "- **Provider context:** " << markdown_cell(report.decoder_context) << "\n\n";
+        write_direct_low_pcode_listing(output, result.raw_instructions);
+    } else {
+        output << "#### Decoder and bounded function image\n\n"
+               << "- **Processor language:** `x86-64.sla`\n"
+               << "- **SLEIGH context:** " << markdown_cell(report.decoder_context) << "\n"
+               << "- **Code entry:** `" << address_text(report.entry) << "`\n"
+               << "- **Mapped input bytes:** " << report.bytes.size() << " (the function's bounded range)\n\n";
+        write_hex_input(output, report);
+        write_assembly_listing(output, result.raw_instructions);
+    }
     output << report.injected_inputs;
 
-    output << "## Low P-Code (SLEIGH output)\n\n"
-           << "This is the complete low-level P-Code materialized from the supplied instruction bytes before native "
-              "high-level analysis.\n\n";
+    output << (report.direct_low_pcode ? "## Low P-Code (direct provider input)\n\n"
+                                       : "## Low P-Code (SLEIGH output)\n\n")
+           << (report.direct_low_pcode ? "This is the canonical provider input before native high-level analysis.\n\n"
+                                       : "This is the complete low-level P-Code materialized from the supplied "
+                                         "instruction bytes before native "
+                                         "high-level analysis.\n\n");
     write_code_block(output, "text", result.raw_pcode);
 
     output << "## Control-Flow Graph\n\n";
-    write_cfg(output, result.raw_instructions, result.control_flow);
+    write_cfg(output, result.raw_instructions, result.control_flow, report.direct_low_pcode);
 
     output << "## High P-Code (native SSA analysis)\n\n"
            << "The SSA graph below uses the structured operation and Varnode provenance captured from the native "
@@ -954,10 +1035,19 @@ static void write_signature_summary(std::ostream& output, const DecompilationRes
     return {};
 }
 
-/// Generates, persists, and golden-compares the complete report for the calling real-function test.
+/// Generates, persists, and golden-compares the complete report for one decompiler integration case.
+/// @param test_name Stable report filename stem and visible case name.
+/// @param description Human-readable behavior covered by the integration case.
+/// @param decoder_context Processor context or direct-provider description for the input.
+/// @param entry Numeric function entry shared by its input and metadata providers.
+/// @param bytes Complete bounded machine-code input; pass an empty span for direct Low P-Code.
+/// @param providers Metadata context used to render supplied types and prototype details.
+/// @param result Native decompilation result whose complete artifacts are included in the report.
+/// @param direct_low_pcode Selects a direct-provider input listing and avoids claiming the input came from Sleigh.
 export void verify_function_report(std::string test_name, std::string description, std::string decoder_context,
                                    std::uint64_t entry, std::span<const std::uint8_t> bytes,
-                                   const ProviderContext& providers, const DecompilationResult& result) {
+                                   const ProviderContext& providers, const DecompilationResult& result,
+                                   bool direct_low_pcode = false) {
     FunctionReport report;
     report.test_name = std::move(test_name);
     report.description = std::move(description);
@@ -965,6 +1055,7 @@ export void verify_function_report(std::string test_name, std::string descriptio
     report.injected_inputs = describe_injected_inputs(providers, entry);
     report.entry = entry;
     report.bytes.assign(bytes.begin(), bytes.end());
+    report.direct_low_pcode = direct_low_pcode;
     report.result = result;
 
     const auto generated_path = std::filesystem::path(RECODE_DECOMPILER_REPORT_PATH) / (report.test_name + ".md");
