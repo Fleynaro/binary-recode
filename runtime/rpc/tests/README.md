@@ -43,3 +43,9 @@ marker into the launched target's working directory.
 `RuntimePatchLaunchInjectsAnalyzerHookAndWritesMarker` exercises
 `debug/launch` with `runtimePatchPath`, checks initializer status `1`, continues
 the analyzer fixture, and verifies the marker contents.
+
+The runtime-patch debuggee and injected test DLL are built with PDBs only for
+their fixture targets. `RuntimePatchPdbDebuggingCrossesTheInjectedModuleBoundary`
+resolves a DLL source breakpoint, verifies the DLL and executable coexist in
+the native stack, reads arguments and locals, steps into the original EXE
+function, expands a nested PDB value, and evaluates a frame expression.

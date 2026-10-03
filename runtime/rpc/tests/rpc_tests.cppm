@@ -1,4 +1,5 @@
-// Module purpose: This module verifies JSON-RPC parsing, framing, and method-dispatch contracts shared by stdio and HTTP transports.
+// Module purpose: This module verifies JSON-RPC parsing, framing, and method-dispatch contracts shared by stdio and
+// HTTP transports.
 module;
 
 #include <gtest/gtest.h>
@@ -113,6 +114,13 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"source/setSymbolType"},
         std::string_view{"source/tree"},
         std::string_view{"symbol/references"},
+        std::string_view{"traceRecorder/processes"},
+        std::string_view{"traceRecorder/providers"},
+        std::string_view{"traceRecorder/start"},
+        std::string_view{"traceRecorder/status"},
+        std::string_view{"traceRecorder/stop"},
+        std::string_view{"traceRecorder/targets"},
+        std::string_view{"traceRecorder/validate"},
         std::string_view{"type/create"},
         std::string_view{"type/delete"},
         std::string_view{"type/file/create"},

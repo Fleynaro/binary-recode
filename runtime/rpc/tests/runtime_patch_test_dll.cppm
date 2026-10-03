@@ -9,7 +9,18 @@ import std;
 
 namespace {
 
-using RuntimePatchTargetFunction = int (*)();
+using RuntimePatchTargetFunction = int (*)(int);
+
+/// Caches MinHook's original trampoline once registration succeeds so replacement stepping reaches the EXE directly.
+RuntimePatchTargetFunction original_target_function{};
+
+/// Preserves both operands in the replacement PDB for inspection at native source breakpoints.
+struct RuntimePatchResult final {
+    /// Value returned by the executable function through its MinHook trampoline.
+    int original_value;
+    /// Patch-owned adjustment applied to the original result.
+    int patch_bias;
+};
 
 /// Resolves the fixture export into the target executable's current RVA after LoadLibraryW returns.
 [[nodiscard]] recode::patch::TargetAddress fixture_target_address() noexcept {
@@ -23,9 +34,14 @@ using RuntimePatchTargetFunction = int (*)();
 }
 
 /// Replaces the fixture target with its original result plus 32 and contains trampoline lookup failures.
-int runtime_patch_replacement() noexcept {
+int runtime_patch_replacement(int seed) noexcept {
     try {
-        return recode::patch::original<RuntimePatchTargetFunction>(fixture_target_address())() + 32;
+        volatile int patch_bias = 32;
+        if (original_target_function == nullptr)
+            return -1;
+        const int original_value = original_target_function(seed);
+        const RuntimePatchResult result{original_value, patch_bias};
+        return result.original_value + result.patch_bias;
     } catch (...) {
         return -1;
     }
@@ -36,9 +52,12 @@ int runtime_patch_replacement() noexcept {
 /// Registers one executable hook after DLL initialization has left the Windows loader lock.
 extern "C" __declspec(dllexport) std::int32_t ReCodePatchInitialize() noexcept {
     try {
-        static const recode::patch::HookRegistration registration{fixture_target_address(), &runtime_patch_replacement};
+        const auto target_address = fixture_target_address();
+        static const recode::patch::HookRegistration registration{target_address, &runtime_patch_replacement};
         static_cast<void>(registration);
-        return static_cast<std::int32_t>(recode::patch::initialize_registered_hooks());
+        const auto status = recode::patch::initialize_registered_hooks();
+        original_target_function = recode::patch::original<RuntimePatchTargetFunction>(target_address);
+        return static_cast<std::int32_t>(status);
     } catch (...) {
         return static_cast<std::int32_t>(recode::patch::PatchInitializationStatus::internal_failure);
     }

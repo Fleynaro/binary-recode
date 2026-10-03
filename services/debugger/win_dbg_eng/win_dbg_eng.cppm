@@ -4,7 +4,11 @@
 module;
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <dbgeng.h>
+#include <dbghelp.h>
 #include <tlhelp32.h>
 #include <windows.h>
 #endif
@@ -14,6 +18,7 @@ export module recode.service.debugger.win_dbg_eng;
 import std;
 import recode.core;
 import recode.runtime.telemetry;
+import recode.service.debugger.win_dbg_eng.pdb_symbols;
 
 // Implementation references:
 // * Ghidra/Debug/Debugger-agent-dbgeng/src/main/py/src/ghidradbg/util.py
@@ -907,12 +912,52 @@ public:
             std::move(context));
     }
 
+    /// Requests one PDB source-line step while retaining the engine's prior code interpretation level.
+    /// @param step_into Whether DbgEng enters called source functions during this step.
+    /// @param context Operation context carrying cancellation and logical identity into this work.
+    [[nodiscard]] api::Task<core::Result<model::StopReason>> step_source_line(bool step_into,
+                                                                              api::OperationContext context) override {
+        return enqueue_wait<model::StopReason>(
+            [this, step_into] { return begin_source_line_step(step_into); },
+            [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
+            std::move(context));
+    }
+
     /// Implements step-out with a temporary return-address breakpoint because DbgEng has no generic step-out status.
     [[nodiscard]] api::Task<core::Result<model::StopReason>> step_out(api::OperationContext context) override {
         return enqueue_wait<model::StopReason>(
             [this] { return begin_step_out(); },
             [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
             std::move(context));
+    }
+
+    /// Reads scoped native PDB variables or one expression's direct children on the DbgEng engine thread.
+    /// @param thread Thread whose stack contains the requested frame.
+    /// @param frame_level Zero-based frame depth returned by stack_trace for that thread.
+    /// @param scope Selects locals, arguments, or direct children of an expression.
+    /// @param expression Parent expression required when scope selects children.
+    [[nodiscard]] core::Result<std::vector<model::NativeVariable>>
+    native_frame_variables(model::ThreadId thread, std::uint32_t frame_level, model::NativeVariableScope scope,
+                           std::optional<std::string> expression) const override {
+        auto* self = const_cast<WinDbgEngSession*>(this);
+        return invoke_sync<std::vector<model::NativeVariable>>(
+            [self, thread = std::move(thread), frame_level, scope, expression = std::move(expression)] {
+                return self->native_frame_variables_native(thread, frame_level, scope, expression);
+            });
+    }
+
+    /// Evaluates a C++ expression with DbgEng in the selected frame's PDB scope.
+    /// @param thread Thread whose stack contains the requested frame.
+    /// @param frame_level Zero-based frame depth returned by stack_trace for that thread.
+    /// @param expression C++ expression to evaluate.
+    [[nodiscard]] core::Result<model::NativeVariable>
+    evaluate_native_expression(model::ThreadId thread, std::uint32_t frame_level,
+                               std::string_view expression) const override {
+        const std::string requested{expression};
+        auto* self = const_cast<WinDbgEngSession*>(this);
+        return invoke_sync<model::NativeVariable>([self, thread = std::move(thread), frame_level, requested] {
+            return self->evaluate_native_expression_native(thread, frame_level, requested);
+        });
     }
 
     /// Detaches synchronously through the engine thread and resumes the target as required by DbgEng.
@@ -1022,6 +1067,20 @@ public:
         auto* self = const_cast<WinDbgEngSession*>(this);
         return invoke_sync<std::vector<model::StackFrame>>(
             [self, thread, maximum_frames] { return self->stack_trace_native(thread, maximum_frames); });
+    }
+
+    /// Resolves native source locations through DbgEng's loaded CodeView/PDB line tables.
+    /// @param path Source path supplied by the DAP source identity.
+    /// @param line One-based line number from the native source file.
+    /// @param module_base Optional runtime base used to disambiguate duplicate source paths.
+    [[nodiscard]] core::Result<std::vector<model::NativeSourceAddress>>
+    resolve_native_source_line(std::string_view path, std::uint32_t line,
+                               std::optional<core::Address> module_base) const override {
+        const std::string source_path{path};
+        auto* self = const_cast<WinDbgEngSession*>(this);
+        return invoke_sync<std::vector<model::NativeSourceAddress>>([self, source_path, line, module_base] {
+            return self->resolve_native_source_line_native(source_path, line, module_base);
+        });
     }
 
     /// Enumerates loaded modules and their base/size metadata.
@@ -2178,6 +2237,7 @@ private:
                                                       environment ? environment->c_str() : nullptr);
         }
         if (FAILED(result)) {
+            restore_code_level_after_step();
             state_.store(model::SessionState::failed, std::memory_order_release);
             return std::unexpected(detail::hresult_error("IDebugClient::CreateProcess", result));
         }
@@ -2342,9 +2402,17 @@ private:
             client_.get()->QueryInterface(__uuidof(IDebugDataSpaces2), reinterpret_cast<void**>(data_spaces_.put()));
         if (FAILED(result))
             return std::unexpected(detail::hresult_error("IDebugClient::QueryInterface(IDebugDataSpaces2)", result));
-        result = client_.get()->QueryInterface(__uuidof(IDebugSymbols), reinterpret_cast<void**>(symbols_.put()));
+        result = client_.get()->QueryInterface(__uuidof(IDebugSymbols3), reinterpret_cast<void**>(symbols_.put()));
         if (FAILED(result))
-            return std::unexpected(detail::hresult_error("IDebugClient::QueryInterface(IDebugSymbols)", result));
+            return std::unexpected(detail::hresult_error("IDebugClient::QueryInterface(IDebugSymbols3)", result));
+        pdb_symbols_.bind(symbols_.get(), process_space_);
+        ULONG symbol_options{};
+        result = symbols_.get()->GetSymbolOptions(&symbol_options);
+        if (FAILED(result))
+            return std::unexpected(detail::hresult_error("IDebugSymbols3::GetSymbolOptions", result));
+        result = symbols_.get()->SetSymbolOptions(symbol_options | SYMOPT_LOAD_LINES | SYMOPT_UNDNAME);
+        if (FAILED(result))
+            return std::unexpected(detail::hresult_error("IDebugSymbols3::SetSymbolOptions", result));
         result = client_.get()->QueryInterface(__uuidof(IDebugSystemObjects),
                                                reinterpret_cast<void**>(system_objects_.put()));
         if (FAILED(result))
@@ -2443,6 +2511,7 @@ private:
         }
         system_objects_.reset();
         system_objects2_.reset();
+        pdb_symbols_.bind(nullptr, process_space_);
         symbols_.reset();
         data_spaces_.reset();
         registers_.reset();
@@ -2491,6 +2560,7 @@ private:
             return;
         }
         waiting_for_event_ = false;
+        restore_code_level_after_step();
 #ifdef _WIN32
         refresh_event_thread_system_id();
         if (timeout_requested_.exchange(false, std::memory_order_acq_rel)) {
@@ -3553,6 +3623,82 @@ private:
         return result;
     }
 
+    /// Delegates module identity lookup to the PDB reader while keeping the session's symbol pointer borrowed.
+    /// @param offset Runtime address whose owning module is requested.
+    /// @return Module metadata when the address belongs to a currently loaded module.
+    [[nodiscard]] std::optional<model::Module> module_at_native(ULONG64 offset) {
+        return pdb_symbols_.module_at(offset);
+    }
+
+    /// Resolves every runtime address associated with a native source line and optional module identity.
+    /// @param path UTF-8 PDB source path requested by the DAP client.
+    /// @param line One-based source line number.
+    /// @param module_base Optional runtime module base used to disambiguate identical source files.
+    /// @return Matching source entries, with an empty vector when symbols are absent or the line has no code.
+    [[nodiscard]] core::Result<std::vector<model::NativeSourceAddress>>
+    resolve_native_source_line_native(const std::string& path, std::uint32_t line,
+                                      std::optional<core::Address> module_base) {
+        return pdb_symbols_.resolve_source_line(path, line, module_base);
+    }
+
+    /// Returns locals, arguments, or direct children from one native frame's current PDB scope.
+    /// @param thread Thread identity that owns the requested stack frame.
+    /// @param frame_level Zero-based frame depth returned by DbgEng.
+    /// @param scope Selects local symbols, argument symbols, or child symbols.
+    /// @param expression Parent expression required for child enumeration.
+    /// @return Bounded portable variable records without retaining a native symbol-group handle.
+    [[nodiscard]] core::Result<std::vector<model::NativeVariable>>
+    native_frame_variables_native(const model::ThreadId& thread, std::uint32_t frame_level,
+                                  model::NativeVariableScope scope, const std::optional<std::string>& expression) {
+        auto selected = select_thread_native(thread);
+        if (!selected)
+            return std::unexpected(selected.error());
+        return pdb_symbols_.frame_variables(frame_level, scope, expression);
+    }
+
+    /// Evaluates one C++ expression in the selected native frame using a short-lived DbgEng symbol group.
+    /// @param thread Thread identity that owns the requested stack frame.
+    /// @param frame_level Zero-based frame depth returned by DbgEng.
+    /// @param expression C++ expression to evaluate in the selected scope.
+    /// @return The expression's type, display value, expandable child count, and optional storage address.
+    [[nodiscard]] core::Result<model::NativeVariable> evaluate_native_expression_native(const model::ThreadId& thread,
+                                                                                        std::uint32_t frame_level,
+                                                                                        const std::string& expression) {
+        auto selected = select_thread_native(thread);
+        if (!selected)
+            return std::unexpected(selected.error());
+        return pdb_symbols_.evaluate_expression(frame_level, expression);
+    }
+
+    /// Sets source interpretation for one step and restores it immediately if DbgEng rejects execution.
+    /// @param step_into Whether DbgEng enters a called source function.
+    /// @return Execution start result; the old code level is retained until the next DbgEng stop.
+    [[nodiscard]] core::Result<void> begin_source_line_step(bool step_into) {
+        ULONG previous{};
+        HRESULT status = control_.get()->GetCodeLevel(&previous);
+        if (FAILED(status))
+            return std::unexpected(detail::hresult_error("IDebugControl::GetCodeLevel", status));
+        status = control_.get()->SetCodeLevel(DEBUG_LEVEL_SOURCE);
+        if (FAILED(status))
+            return std::unexpected(detail::hresult_error("IDebugControl::SetCodeLevel", status));
+        const ULONG execution = step_into ? DEBUG_STATUS_STEP_INTO : DEBUG_STATUS_STEP_OVER;
+        auto started = begin_execution(execution, model::StopReasonKind::step_complete);
+        if (!started) {
+            static_cast<void>(control_.get()->SetCodeLevel(previous));
+            return started;
+        }
+        previous_code_level_ = previous;
+        return {};
+    }
+
+    /// Restores DbgEng's previous instruction/source interpretation after a source-level step stops.
+    void restore_code_level_after_step() noexcept {
+        if (!previous_code_level_)
+            return;
+        static_cast<void>(control_.get()->SetCodeLevel(*previous_code_level_));
+        previous_code_level_.reset();
+    }
+
     /// Walks native stack frames and resolves symbols by offset where available.
     [[nodiscard]] core::Result<std::vector<model::StackFrame>> stack_trace_native(std::optional<model::ThreadId> thread,
                                                                                   std::size_t maximum_frames) {
@@ -3571,18 +3717,32 @@ private:
         result.reserve(filled);
         for (ULONG index = 0; index < filled; ++index) {
             auto& frame = native_frames[index];
-            char name[256]{};
+            std::array<wchar_t, 2'048U> wide_name{};
             ULONG name_size{};
             ULONG64 displacement{};
             const HRESULT symbol_status =
-                symbols_.get()->GetNameByOffset(frame.InstructionOffset, name, sizeof(name), &name_size, &displacement);
-            result.push_back(model::StackFrame{index,
-                                               core::Address{process_space_, frame.InstructionOffset},
-                                               core::Address{process_space_, frame.StackOffset},
-                                               core::Address{process_space_, frame.FrameOffset},
-                                               SUCCEEDED(symbol_status) ? std::string{name} : std::string{},
-                                               {},
-                                               {}});
+                symbols_.get()->GetNameByOffsetWide(frame.InstructionOffset, wide_name.data(),
+                                                    static_cast<ULONG>(wide_name.size()), &name_size, &displacement);
+            model::StackFrame portable_frame{index,
+                                             core::Address{process_space_, frame.InstructionOffset},
+                                             core::Address{process_space_, frame.StackOffset},
+                                             core::Address{process_space_, frame.FrameOffset},
+                                             SUCCEEDED(symbol_status)
+                                                 ? detail::wide_to_utf8(wide_name.data()).value_or(std::string{})
+                                                 : std::string{},
+                                             {},
+                                             {}};
+            if (auto module = module_at_native(frame.InstructionOffset)) {
+                portable_frame.module = module->name;
+                portable_frame.module_base = module->base;
+                portable_frame.module_path = module->path;
+            }
+            if (auto source = pdb_symbols_.source_at(frame.InstructionOffset)) {
+                portable_frame.native_source = std::move(*source);
+                portable_frame.source =
+                    portable_frame.native_source->path + ":" + std::to_string(portable_frame.native_source->line);
+            }
+            result.push_back(std::move(portable_frame));
         }
         return result;
     }
@@ -3636,7 +3796,8 @@ private:
                 module_path = *executable_path_utf8;
             result.push_back(model::Module{module_name[0] != '\0' ? module_name : image, std::move(module_path),
                                            core::Address{process_space_, base}, parameters.Size,
-                                           parameters.Flags != 0});
+                                           parameters.SymbolType != DEBUG_SYMTYPE_NONE &&
+                                               parameters.SymbolType != DEBUG_SYMTYPE_DEFERRED});
         }
         return result;
     }
@@ -4051,6 +4212,30 @@ private:
         return std::unexpected(detail::unsupported_platform());
     }
 
+    /// Reports that native source lookup is unavailable without the Windows DbgEng provider.
+    [[nodiscard]] core::Result<std::vector<model::NativeSourceAddress>>
+    resolve_native_source_line_native(const std::string&, std::uint32_t, std::optional<core::Address>) {
+        return std::unexpected(detail::unsupported_platform());
+    }
+
+    /// Reports that native frame variables are unavailable without Windows PDB scope services.
+    [[nodiscard]] core::Result<std::vector<model::NativeVariable>>
+    native_frame_variables_native(const model::ThreadId&, std::uint32_t, model::NativeVariableScope,
+                                  const std::optional<std::string>&) {
+        return std::unexpected(detail::unsupported_platform());
+    }
+
+    /// Reports that native expression evaluation is unavailable without Windows PDB scope services.
+    [[nodiscard]] core::Result<model::NativeVariable>
+    evaluate_native_expression_native(const model::ThreadId&, std::uint32_t, const std::string&) {
+        return std::unexpected(detail::unsupported_platform());
+    }
+
+    /// Reports that native source stepping is unavailable without the Windows DbgEng provider.
+    [[nodiscard]] core::Result<void> begin_source_line_step(bool) {
+        return std::unexpected(detail::unsupported_platform());
+    }
+
     /// Reports that module enumeration is unavailable on non-Windows builds.
     [[nodiscard]] core::Result<std::vector<model::Module>> modules_native() {
         return std::unexpected(detail::unsupported_platform());
@@ -4148,11 +4333,15 @@ private:
 
 #ifdef _WIN32
     bool com_initialized_{};
+    /// Previous DbgEng code level restored after one source-line stepping operation.
+    std::optional<ULONG> previous_code_level_;
+    /// Resolves source, module, and frame values through the session-owned symbol interface on this engine thread.
+    PdbSymbolReader pdb_symbols_;
     detail::NativePtr<IDebugClient> client_;
     detail::NativePtr<IDebugControl2> control_;
     detail::NativePtr<IDebugRegisters> registers_;
     detail::NativePtr<IDebugDataSpaces2> data_spaces_;
-    detail::NativePtr<IDebugSymbols> symbols_;
+    detail::NativePtr<IDebugSymbols3> symbols_;
     detail::NativePtr<IDebugSystemObjects> system_objects_;
     detail::NativePtr<IDebugSystemObjects2> system_objects2_;
     std::unique_ptr<EventCallbacks> event_callbacks_;

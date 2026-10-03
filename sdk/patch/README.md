@@ -15,6 +15,7 @@ The ReCode Patch SDK is a small C++23 runtime for user-authored Windows patch DL
 - [`tests/`](tests/README.md) contains SDK unit tests and the runtime injection fixture support.
 - [`CMakeLists.txt`](CMakeLists.txt) builds the SDK independently and discovers MinHook through vcpkg.
 - [`runtime_patch_project.cmake.in`](runtime_patch_project.cmake.in) is copied as `recode/build/CMakeLists.txt` by the VS Code Edit Function command.
+- Generated runtime-patch projects compile replacement sources with MSVC PDB line data and write `ReCodePatch.pdb` beside the injected DLL, allowing the live DbgEng adapter to resolve source breakpoints and frame symbols.
 
 ## Hook registration
 

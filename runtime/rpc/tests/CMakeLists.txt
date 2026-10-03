@@ -29,7 +29,9 @@ if(WIN32)
     add_executable(recode_runtime_patch_debuggee runtime_patch_debuggee.cpp)
     target_compile_features(recode_runtime_patch_debuggee PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_patch_debuggee PRIVATE UNICODE _UNICODE)
-    target_compile_options(recode_runtime_patch_debuggee PRIVATE /Od /Ob0)
+    # PDB-backed source stepping and variable inspection are required by the runtime-patch debug integration fixture.
+    target_compile_options(recode_runtime_patch_debuggee PRIVATE /Zi /Od /Ob0 /Oy-)
+    target_link_options(recode_runtime_patch_debuggee PRIVATE /DEBUG:FULL)
 
     add_library(recode_runtime_patch_test_dll SHARED)
     target_sources(recode_runtime_patch_test_dll PRIVATE
@@ -40,6 +42,9 @@ if(WIN32)
     target_link_libraries(recode_runtime_patch_test_dll PRIVATE ReCode::PatchSDK)
     target_compile_features(recode_runtime_patch_test_dll PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_patch_test_dll PRIVATE UNICODE _UNICODE)
+    # Keep symbols scoped to this debug fixture so unrelated project targets retain their normal configuration.
+    target_compile_options(recode_runtime_patch_test_dll PRIVATE /Zi /Od /Ob0 /Oy-)
+    target_link_options(recode_runtime_patch_test_dll PRIVATE /DEBUG:FULL)
 
     add_library(recode_runtime_patch_analyzer_test_dll SHARED)
     target_sources(recode_runtime_patch_analyzer_test_dll PRIVATE
@@ -58,6 +63,8 @@ if(WIN32)
         RECODE_RUNTIME_RPC_ATTACH_FIXTURE_PATH="$<TARGET_FILE:recode_rpc_attach_debuggee>"
         RECODE_RUNTIME_PATCH_DEBUGGEE_PATH="$<TARGET_FILE:recode_runtime_patch_debuggee>"
         RECODE_RUNTIME_PATCH_DLL_PATH="$<TARGET_FILE:recode_runtime_patch_test_dll>"
+        RECODE_RUNTIME_PATCH_DEBUGGEE_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/runtime_patch_debuggee.cpp"
+        RECODE_RUNTIME_PATCH_DLL_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/runtime_patch_test_dll.cppm"
         RECODE_RUNTIME_PATCH_ANALYZER_DLL_PATH="$<TARGET_FILE:recode_runtime_patch_analyzer_test_dll>"
     )
     add_dependencies(recode_runtime_rpc_tests

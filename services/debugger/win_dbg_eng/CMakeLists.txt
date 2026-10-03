@@ -1,6 +1,8 @@
 add_library(recode_win_dbg_eng STATIC)
 target_sources(recode_win_dbg_eng PUBLIC
-    FILE_SET cxx_modules TYPE CXX_MODULES FILES win_dbg_eng.cppm
+    FILE_SET cxx_modules TYPE CXX_MODULES FILES
+        pdb_symbols.cppm
+        win_dbg_eng.cppm
 )
 add_library(ReCode::WinDbgEng ALIAS recode_win_dbg_eng)
 target_link_libraries(recode_win_dbg_eng PUBLIC ReCode::Core ReCode::Std ReCode::RuntimeTelemetry)

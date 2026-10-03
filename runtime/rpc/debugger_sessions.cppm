@@ -441,6 +441,12 @@ public:
             return session_registers(params);
         if (method == "debug/session/stackTrace")
             return session_stack_trace(params);
+        if (method == "debug/session/source/resolve")
+            return resolve_native_source_line(params);
+        if (method == "debug/session/frame/variables")
+            return native_frame_variables(params);
+        if (method == "debug/session/frame/evaluate")
+            return evaluate_native_expression(params);
         if (method == "debug/session/memory/regions")
             return memory_regions(params);
         if (method == "debug/session/memory/read")
@@ -1016,6 +1022,17 @@ private:
                                        {"function", frame.function},
                                        {"module", frame.module},
                                        {"source", frame.source}};
+                if (frame.native_source) {
+                    item.emplace("nativeSource",
+                                 object({{"provider", "pdb"},
+                                         {"path", frame.native_source->path},
+                                         {"line", static_cast<std::int64_t>(frame.native_source->line)},
+                                         {"column", static_cast<std::int64_t>(frame.native_source->column)}}));
+                }
+                if (frame.module_base)
+                    item.emplace("moduleBase", debugger_detail::address_string(*frame.module_base));
+                if (frame.module_path)
+                    item.emplace("modulePath", *frame.module_path);
                 if (frame.stack_pointer)
                     item.emplace("stackPointer", debugger_detail::address_string(*frame.stack_pointer));
                 if (frame.frame_pointer)
@@ -1027,6 +1044,117 @@ private:
             return JsonValue{std::move(result)};
         } catch (...) {
             span.fail("Debugger stack snapshot failed");
+            throw;
+        }
+    }
+
+    /// Resolves all PDB instruction addresses for one source path and line.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    [[nodiscard]] JsonValue resolve_native_source_line(const JsonValue& params) {
+        const auto record = find_session_from(params);
+        if (!record->live)
+            throw RpcError{-32002, "Native PDB source lookup requires a live debugger session"};
+        const auto path = debugger_detail::required_string(params, "path", 32'768U);
+        const auto line = debugger_detail::optional_bounded_integer(params, "line", 0U, 10'000'000U);
+        if (line == 0U)
+            throw RpcError{-32602, "line must be a one-based positive integer"};
+        std::optional<core::Address> module_base;
+        if (const auto* member = params.find("moduleBase"); member != nullptr && !member->is_null())
+            module_base = debugger_detail::parse_address(debugger_detail::required_string(params, "moduleBase", 32U));
+        telemetry::Span span{"debugger.native_source.resolve", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "debugger"};
+        span.attribute("recode.debugger.source.line", static_cast<std::int64_t>(line));
+        const auto addresses = debugger_detail::require_result(
+            record->live->resolve_native_source_line(path, static_cast<std::uint32_t>(line), module_base));
+        JsonValue::Array result;
+        result.reserve(addresses.size());
+        for (const auto& entry : addresses)
+            result.push_back(object({{"instruction", debugger_detail::address_string(entry.instruction)},
+                                     {"moduleBase", debugger_detail::address_string(entry.module_base)},
+                                     {"modulePath", entry.module_path}}));
+        span.attribute("recode.debugger.source.address_count", static_cast<std::int64_t>(result.size()));
+        span.result("ok");
+        return JsonValue{std::move(result)};
+    }
+
+    /// Reads scoped native PDB values from the selected thread and stack frame.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    [[nodiscard]] JsonValue native_frame_variables(const JsonValue& params) {
+        const auto record = find_session_from(params);
+        if (!record->live)
+            throw RpcError{-32002, "Native PDB variables require a live debugger session"};
+        const auto thread = model::ThreadId{debugger_detail::required_string(params, "threadId", 256U)};
+        const auto frame_level = debugger_detail::optional_bounded_integer(params, "frameLevel", 0U, 1'024U);
+        const auto scope_name = debugger_detail::optional_string(params, "scope", "locals", 16U);
+        std::optional<model::NativeVariableScope> scope;
+        if (scope_name == "locals")
+            scope = model::NativeVariableScope::locals;
+        else if (scope_name == "arguments")
+            scope = model::NativeVariableScope::arguments;
+        else if (scope_name == "children")
+            scope = model::NativeVariableScope::children;
+        if (!scope)
+            throw RpcError{-32602, "scope must be 'locals', 'arguments', or 'children'"};
+        std::optional<std::string> expression;
+        if (const auto* member = params.find("expression"); member != nullptr && !member->is_null())
+            expression = debugger_detail::required_string(params, "expression", 8'192U);
+        if (*scope == model::NativeVariableScope::children && !expression)
+            throw RpcError{-32602, "expression is required when scope is 'children'"};
+        telemetry::Span span{"debugger.native_frame.variables", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "debugger"};
+        span.attribute("recode.debugger.frame_level", static_cast<std::int64_t>(frame_level));
+        span.attribute("recode.debugger.variable_scope", scope_name);
+        try {
+            const auto variables = debugger_detail::require_result(record->live->native_frame_variables(
+                thread, static_cast<std::uint32_t>(frame_level), *scope, expression));
+            JsonValue::Array result;
+            result.reserve(variables.size());
+            for (const auto& variable : variables) {
+                JsonValue::Object item{{"name", variable.name},
+                                       {"type", variable.type},
+                                       {"value", variable.value},
+                                       {"expression", variable.expression},
+                                       {"childCount", static_cast<std::int64_t>(variable.child_count)}};
+                if (variable.address)
+                    item.emplace("address", debugger_detail::address_string(*variable.address));
+                result.emplace_back(std::move(item));
+            }
+            span.attribute("recode.debugger.variable_count", static_cast<std::int64_t>(result.size()));
+            span.result("ok");
+            return JsonValue{std::move(result)};
+        } catch (...) {
+            span.fail("Native frame variables could not be read");
+            throw;
+        }
+    }
+
+    /// Evaluates a C++ expression using the selected frame's native PDB scope.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    [[nodiscard]] JsonValue evaluate_native_expression(const JsonValue& params) {
+        const auto record = find_session_from(params);
+        if (!record->live)
+            throw RpcError{-32002, "Native PDB expression evaluation requires a live debugger session"};
+        const auto thread = model::ThreadId{debugger_detail::required_string(params, "threadId", 256U)};
+        const auto frame_level = debugger_detail::optional_bounded_integer(params, "frameLevel", 0U, 1'024U);
+        const auto expression = debugger_detail::required_string(params, "expression", 8'192U);
+        telemetry::Span span{"debugger.native_expression.evaluate", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "debugger"};
+        span.attribute("recode.debugger.frame_level", static_cast<std::int64_t>(frame_level));
+        span.attribute("recode.debugger.expression_length", static_cast<std::int64_t>(expression.size()));
+        try {
+            const auto variable = debugger_detail::require_result(
+                record->live->evaluate_native_expression(thread, static_cast<std::uint32_t>(frame_level), expression));
+            JsonValue::Object result{{"name", variable.name},
+                                     {"type", variable.type},
+                                     {"value", variable.value},
+                                     {"expression", variable.expression},
+                                     {"childCount", static_cast<std::int64_t>(variable.child_count)}};
+            if (variable.address)
+                result.emplace("address", debugger_detail::address_string(*variable.address));
+            span.result("ok");
+            return JsonValue{std::move(result)};
+        } catch (...) {
+            span.fail("Native expression evaluation failed");
             throw;
         }
     }
@@ -1209,14 +1337,19 @@ private:
     [[nodiscard]] JsonValue step(const JsonValue& params) {
         const auto record = find_session_from(params);
         const auto action = debugger_detail::optional_string(params, "action", "into", 16U);
+        const bool source_level = debugger_detail::optional_boolean(params, "sourceLevel", false);
         telemetry::Span span{"debugger.step", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "debugger"};
         span.attribute("recode.debugger.step.action", action);
+        span.attribute("recode.debugger.step.source_level", source_level);
         if (record->live) {
-            auto task = action == "into"   ? record->live->step_into(debugger_detail::current_operation_context())
-                        : action == "over" ? record->live->step_over(debugger_detail::current_operation_context())
-                        : action == "out"  ? record->live->step_out(debugger_detail::current_operation_context())
-                                           : debugger_contracts::Task<core::Result<model::StopReason>>{};
+            const auto context = debugger_detail::current_operation_context();
+            auto task = action == "into" && source_level   ? record->live->step_source_line(true, context)
+                        : action == "over" && source_level ? record->live->step_source_line(false, context)
+                        : action == "into"                 ? record->live->step_into(context)
+                        : action == "over"                 ? record->live->step_over(context)
+                        : action == "out" ? record->live->step_out(context)
+                                          : debugger_contracts::Task<core::Result<model::StopReason>>{};
             if (!task.valid())
                 throw RpcError{-32602, "Live step action must be 'into', 'over', or 'out'"};
             const auto stopped = debugger_detail::require_result(task.get());

@@ -199,6 +199,69 @@ struct Module {
     friend bool operator==(const Module&, const Module&) = default;
 };
 
+/// Identifies the native PDB provider that supplied a source location.
+enum class NativeSourceProvider : std::uint8_t {
+    /// Microsoft DbgEng resolved the location through loaded CodeView/PDB line tables.
+    pdb
+};
+
+/// Associates a native instruction location with its PDB source file and one-based coordinates.
+struct NativeSourceLocation {
+    /// Provider that resolved the native source location.
+    NativeSourceProvider provider{NativeSourceProvider::pdb};
+    /// Source file path reported by DbgEng and the loaded PDB.
+    std::string path;
+    /// One-based source line reported by CodeView symbols.
+    std::uint32_t line{};
+    /// One-based source column, or zero when PDB data omits it.
+    std::uint32_t column{};
+
+    /// Compares source locations by provider, path, and coordinates.
+    friend bool operator==(const NativeSourceLocation&, const NativeSourceLocation&) = default;
+};
+
+/// Identifies one runtime instruction and the module identity that owns it.
+struct NativeSourceAddress {
+    /// Runtime instruction selected by DbgEng for the requested source line.
+    Address instruction;
+    /// Runtime base address of the owning module, used to distinguish duplicate source paths.
+    Address module_base;
+    /// Loaded module path associated with the instruction.
+    std::string module_path;
+
+    /// Compares source addresses by instruction and module identity.
+    friend bool operator==(const NativeSourceAddress&, const NativeSourceAddress&) = default;
+};
+
+/// Selects native PDB symbols or children of an evaluated native expression.
+enum class NativeVariableScope : std::uint8_t {
+    /// Locals visible at the selected machine instruction and frame.
+    locals,
+    /// Parameters visible at the selected function entry and frame.
+    arguments,
+    /// Direct children of an expression expanded in the selected frame.
+    children
+};
+
+/// Carries one PDB-backed local, argument, or child value without exposing DbgEng handles.
+struct NativeVariable {
+    /// Display name of the local, argument, or child member.
+    std::string name;
+    /// PDB type name, or an empty string when no type information is available.
+    std::string type;
+    /// DbgEng-rendered current value, which may explain an unavailable optimized-out value.
+    std::string value;
+    /// Expression accepted by DbgEng to reevaluate or expand this value in its owning frame.
+    std::string expression;
+    /// Number of expandable direct children exposed by the PDB symbol group.
+    std::uint32_t child_count{};
+    /// Runtime storage address when DbgEng reports an addressable symbol.
+    std::optional<Address> address;
+
+    /// Compares native variables by their complete value state.
+    friend bool operator==(const NativeVariable&, const NativeVariable&) = default;
+};
+
 /// Describes one readable/writable/executable target memory region.
 struct MemoryRegion {
     /// Starting address of the represented range.
@@ -254,6 +317,12 @@ struct StackFrame {
     std::string module;
     /// Source location associated with this stack frame.
     std::string source;
+    /// PDB source location resolved for this frame's actual instruction pointer.
+    std::optional<NativeSourceLocation> native_source;
+    /// Runtime module base that owns this frame, kept explicit for source identity.
+    std::optional<Address> module_base;
+    /// Loaded module path that owns this frame, when DbgEng can resolve it.
+    std::optional<std::string> module_path;
 
     /// Compares stack-frame snapshots by their complete value state.
     friend bool operator==(const StackFrame&, const StackFrame&) = default;
