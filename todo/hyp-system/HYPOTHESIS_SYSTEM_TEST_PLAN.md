@@ -1,0 +1,1202 @@
+# Hypothesis System Backend Test Plan
+
+**Status:** Test design; no hypothesis implementation or new executable tests are claimed.
+
+**Date:** 2026-10-03.
+
+**Framework:** GoogleTest, C++23 modules, existing repository build wrappers.
+
+**Primary contract:** Independently reviewed, complete Markdown golden reports with executable semantic validation and Mermaid visualizations.
+
+**Architecture authority:** [Hypothesis System Integration Plan](HYPOTHESIS_SYSTEM_INTEGRATION_PLAN.md). [IDEA.md](IDEA.md) explains the original motivation; where it is less precise, use the integration plan's corrected ownership, scope, memory, support and durability contracts.
+
+## 1. Objective and acceptance standard
+
+The suite must make wrong knowledge visible. A test must distinguish a justified conclusion, a conditional or approximate conclusion, a competing interpretation, and the absence of enough evidence. A plausible-looking structure or graph is insufficient.
+
+The implementation agent **must implement these tests by generating readable English `.md` reports and comparing their complete canonical text with checked-in baselines, rather than writing numerous `EXPECT_*` statements for individual nodes and fields**. Each isolated semantic scenario gets its own report. Mutation scenarios contain named BEFORE, AFTER and DELTA sections. Reports are both an executable regression contract and a visual explanation of the hypothesis system.
+
+Use the actual pattern in [decompiler integration tests](../../services/decompiler/tests/decompiler_integration_tests.cppm), [report generator](../../services/decompiler/tests/decompiler_report_generator.cppm), [report CMake registration](../../services/decompiler/tests/CMakeLists.txt), and the [direct memory example golden](../../services/decompiler/tests/reports/decompiler_examples/DirectLowPcodeLoadStoreEndToEnd.md). The existing `verify_function_report` writes the generated artifact and compares the entire string against its golden; it also uses setup assertions. Extend/reuse the relevant deterministic reporting utilities while giving hypothesis-specific sections their owning modules. Do not make portable core tests import runtime or the native decompiler merely to print a report.
+
+Completion requires all of the following:
+
+1. Every architecture contract in section 4 has concrete test IDs, an owner and an implementation phase.
+2. The isolated examples in section 5 run production graph export and the semantic analyzers being tested, starting with explicitly seeded function hypotheses and hand-authored low p-code.
+3. Every test has explicit allowed results and forbidden conclusions. Unknown evidence is tested positively as an expected result.
+4. Reports show CFG, DFG, hypothesis/support provenance, SameType routes/components, conditions and selected alternatives where applicable. Empty results are shown explicitly.
+5. Every lifecycle test checks current and retained historical snapshots, and replay where the action is durable.
+6. Mutation/property tests demonstrate that the suite catches representative implementation mistakes; a newly generated golden alone is never proof of correctness.
+7. Focused tests, report infrastructure tests, appropriate static validation and a final full test pass succeed. Deferred phase capabilities remain visibly pending rather than silently skipped.
+
+This plan covers backend semantics, persistence, scheduling, resolution, query and RPC data contracts. Frontend rendering is outside implementation scope here; backend reports must contain enough information for later interactive visualization. Full discovery over PE binaries is a separate, small integration layer, not a prerequisite for the isolated suite.
+
+## 2. Harness and Markdown contract
+
+### 2.1 Isolation boundaries
+
+Create a test-only `HypothesisScenario` adapter around the real implementation APIs when those APIs exist. This name and the helper names below are proposed harness names, not current production classes.
+
+| Layer | Real code under test | Permitted fixture substitution |
+|---|---|---|
+| Portable contracts | Canonical keys/codecs, graph payload validation, typed references | Fixed byte vectors, constructed payloads, injected collision hasher |
+| Local semantics | Native decompiler SSA/High CFG export, memory/condition/SameType/field/tag analyzers | Scripted low p-code provider; retained synthetic resource; manually seeded FunctionHypothesis and declared test evidence |
+| Incremental semantics | Real registry, indexes, support closure, resolver, read-set validation | Controlled scheduler/clock, explicit completion/cancellation hooks |
+| History/project | Real event codecs, log, SQLite projection, retained blobs and project commands | Temporary project; injectable I/O failure points; no external service |
+| Backend RPC | Real dispatch/serialization and selected adapters | In-process transport or loopback fixture; seeded project |
+| Discovery seam | Real adapter before lossy legacy carving | Tiny deterministic candidate proposals; one separate existing binary smoke fixture |
+
+Mocking the function-discovery result is authorized and desirable. Mocking the DFG/CFG, SameType output, StructField output, resolver or invalidation algorithm in their own integration tests is prohibited. Manually asserted type equality is valid for **component/index/lifecycle** tests, but cannot substitute for a **SameType inference** test. Reports mark every supplied proposition as `seed`, every production conclusion as `derived`, and every assumption with its origin.
+
+Default fixture setup:
+
+- Retain a small synthetic resource interpretation with declared code/data spaces, byte order, pointer width and ABI interpretation. Placeholder backing bytes permit provider loading; they are not executed or decoded.
+- Publish a FunctionHypothesis with explicit entry, half-open body ranges and one root activation. No broad `services/analyzers` discovery pipeline is run.
+- Feed [low p-code domain operations](../../core/domain/low_pcode.cppm) through a deterministic provider, as [ScriptedPcodeProvider](../../services/decompiler/tests/decompiler_test_support.cppm) already does.
+- Produce decoded CFG plus a matching High CFG/DFG export bundle. Capture raw ABI evidence before optimization. Publish exact graph hypotheses with real mandatory references and supports.
+- Run only the relevant production semantic analyzers/materializers, publish their proposals through the commit lane, settle bounded work, and pin the resulting snapshot for report queries.
+- Omit source prototypes and predeclared structures unless the case explicitly tests seed assumptions. Width alone does not establish signedness, pointer type, member name or a complete layout.
+
+### 2.2 Required report sections
+
+Each report follows the same navigable template. Omit a section only by printing `Not applicable: <reason>`; an empty graph/table says `None`.
+
+1. **Scenario and contract:** stable case ID, English rationale, architecture clauses, expected conclusions and forbidden conclusions.
+2. **Inputs:** exact low p-code by source address and sequence, fixture resource/ABI/space/width/endian settings, seeded hypotheses/supports/assumptions, rule/configuration versions and query budgets.
+3. **Snapshot ledger:** named steps, logical command IDs, history heads, committed/published state and canonical snapshot/resolution identities. No wall-clock timestamps or random UUIDs in golden text.
+4. **Decoded CFG and matching High CFG:** separate Mermaid diagrams; block/edge tables, true/false/unresolved/exceptional edges, exact predecessor references, reachability, decoded-to-high mapping with explicit unknown/multiple mappings.
+5. **DFG:** operation and value nodes, edge-role diagrams, complete edge tables including operand ordinal, output definition, repeated operands, phi predecessor, width/space/constant, memory-effect links and ABI endpoints. Original and simplified views remain distinct.
+6. **Memory observations:** effective address expression, access width/range, base value, displacement/index/residual, read/write role, memory version, alias classification, reaching effects and provenance.
+7. **Conditions and occurrences:** Boolean DAG/atom table, guard precision/reasons, exact observation identity, context/call binding, phi route and feasibility. Print `unknown` and `necessary_overapproximation` explicitly.
+8. **Hypotheses and support graph:** immutable ID/payload/subject/scope, mandatory owner/reference, each sufficient recipe with named premises, activation/withdrawal tags, evidence/rule/read-set, validity and why. Use explicit recipe nodes so AND versus OR is visible.
+9. **SameType:** atomic relations, pointer/pointee/qualified type level, unconditional components as sorted member sets, contextual routes and accumulated guards/proofs. Component display labels are disposable. Object/value identity is separate.
+10. **Recovered fields/layouts/prototypes/tags:** all alternatives, width/type precision, direct/derived and may/definite status, nominated aggregate root, constituents and completeness/read-set dependencies.
+11. **Resolution and selected outputs:** chosen hypotheses AND chosen recipe IDs, requirements, preferences/assessment rationale, holes/conflicts, selected compatibility queries, generated declarations/C where relevant.
+12. **Query transcript:** forward/reverse traversals, fields-for-endpoint, explain pages, tag locations, cursors, byte/item budgets and completeness from public query APIs.
+13. **BEFORE / AFTER / DELTA:** for each action; added/withdrawn activations, newly applicable/stale/orphaned IDs, removed/remaining recipes, changed relation sets, component splits/merges, scheduled partitions, selected changes and retained payloads. Unchanged IDs are stated explicitly.
+14. **Invariant/oracle results:** machine-computed checks, tested domains/counts, violations and independent expected comparison, not a handwritten `PASS` paragraph.
+
+Use a shared legend: solid dependency edges are recipe premises, thick/labelled edges are mandatory references, dashed edges are semantic relations or context links; every edge also carries its textual role. Do not rely on color alone. Show origins such as `F_X -> HighCFG_X -> DFG_X -> access_X -> recipe_field -> field -> aggregate -> resolution`. Access records and recipes need not become top-level hypotheses merely because they appear in the diagram.
+
+### 2.3 Golden integrity and deterministic rendering
+
+Goldens live under the **owning test directory's `reports/`**, one file per case/parameter variant. Generated files live under the configured build's `test-reports/hypothesis/<owner>/<case>.md`. Use CMake compile definitions for roots, following the existing pattern; do not add environment variables just to locate reports. Never write actual output over the baseline during a normal run.
+
+Canonicalize UTF-8, LF, trailing whitespace and repository-relative paths. Sort truly unordered candidate/support sets by canonical ID; preserve operation order, phi input ordinals, ABI pieces, event causality and repeated edges. Print exact semantic IDs/digests; readable aliases (`F_X`, `DFG_X:v3`) supplement rather than replace them. Exclude memory addresses of C++ objects, process IDs, machine paths, volatile telemetry IDs, timing and nondeterministic thread schedules. Do not strip graph identity, errors, precision or provenance to stabilize a golden.
+
+For deterministic equality tests, compare full IDs/payload digests from independently constructed runs before rendering. For explicitly unordered scheduling traces, report normalized final semantics and causal milestones, not an invented total execution order. Failure artifacts include the generated report, a unified text diff, and the first differing semantic table/step. Keep Mermaid slices small through per-function/per-step diagrams; complete tables remain authoritative. Never truncate small semantic fixtures. Large cases report explicit truncation plus independently validated complete counts/digests.
+
+A missing baseline, report-write failure, invariant violation, missing mandatory section or renderer exception fails the test. Allow a few `ASSERT_*` checks for fixture initialization and safe access, one aggregate invariant assertion and one complete report comparison. Do not hide exceptions in a success-shaped report. Baseline updates require inspecting the generated-versus-fixed diff and documenting the intended semantic change.
+
+### 2.4 Reports must test semantics, not only formatting
+
+Use a compact independent reference evaluator on small finite fixtures for support eligibility, scoped type reachability, must/may tag joins, coherent selection and mutation sequences. It must not call the corresponding production algorithm or reuse its caches. Render reference-versus-actual membership/outcomes into the report and fail once on any mismatch. Hand-reviewed exact tables are sufficient for deterministic tiny examples; randomized cases use the independent oracle.
+
+Run a generic invariant checker over the complete real snapshot/graph, render every result, and fail on any violation even if a baseline accidentally contains the same defect. Required invariants include:
+
+- Valid exact owners/references; recipe AND/OR sufficiency and no ungrounded proof cycles.
+- One SSA definition per value; correct edge kind/ordinal; reciprocal adjacency uses the same edge identity; phi incoming edge belongs to the matching High CFG and block.
+- Selection closure under chosen compatible recipes; no hard-pin resurrection; scoped support never promoted unconditionally without an explicit rule.
+- Stable hypothesis IDs/payloads across selection/component changes; graph-local nodes never accepted under a different graph ID.
+- Index/query result parity with a bounded brute-force reference scan, including reverse references and negative/enumeration dependencies.
+- No exposed half-invalidated snapshot; no unrecoverable retained references; retired support tags cannot reactivate through retry.
+
+Report infrastructure has its own tiny independent goldens: empty graph, repeated edge, AND/OR recipe, graph-local ID collision, unknown condition, quote/pipe/HTML-sensitive labels, invalid UTF-8 diagnostics policy, multiline error, failed renderer and multi-step delta. Test Mermaid/Markdown escaping and that changing one operand, owner, precision or activation causes the complete report comparison to fail. A report generator that omits a failed subsystem must not make its tests pass.
+
+## 3. Low p-code fixture notation and execution rules
+
+All listings below describe concrete provider inputs using the existing API. They are **design snippets**, not compiled code or a proposed parser. The implementation agent translates them into documented C++23 test helpers and individual test cases.
+
+```cpp
+import std;
+import recode.core.low_pcode;
+import recode.core.pcode_opcode;
+namespace lp = recode::core::low_pcode;
+using recode::core::PcodeOpcode;
+
+// Proposed fixture aliases: every width is in bytes.
+// U(offset, width) = lp::unique(offset, width)
+// R(offset, width) = lp::reg(offset, width)
+// C(bits, width)   = lp::constant(bits, width)
+// A(address)      = lp::varnode("ram", address, 8)
+// I(address, {operations...}) = a length-1 DecodedInstruction record,
+// with sequence_index assigned in original operation order and explicit
+// DecodedFlowInfo matching its terminator, plus function/resource ownership.
+```
+
+Default fixture registers are `RAX=R(0,8)`, `RCX/p=R(8,8)`, `RDX/q=R(0x10,8)`, `RBX=R(0x18,8)`, `RSP=R(0x20,8)`, `R8=R(0x80,8)`, `R9=R(0x88,8)`. These offsets match the existing test architecture, not an arbitrary Windows register numbering convention. Narrow aliases use the same byte offset and declared width. Extend the test architecture with actual XMM and alias storage as required. For interprocedural ABI tests explicitly supply a Windows x64 convention interpretation; do not silently treat the existing `__cdecl` test default as independently proved ABI knowledge.
+
+Each `I` record occupies `[address,address+1)`; normal fallthrough reaches the next consecutive record. Every address reached by the engine has a supplied record. A direct `BRANCH`/`CBRANCH`/`CALL` target uses `A(address)` in code space. `C` is not an absolute branch destination: constant-space branch operands have an intra-instruction relative meaning. Raw CALL has a target operand and no output; argument/return registers and pre-optimization observations drive endpoint binding. Use `lp::operation(PcodeOpcode::call, std::nullopt, {A(target)})` and `call_ind` for missing convenience wrappers. RETURN's raw `C(0,8)` is its return-target operand; materialize the returned scalar in RAX beforehand.
+
+LOAD/STORE use the canonical memory-space field: `lp::LOAD(dst,address,"ram")` and `lp::STORE(address,value,"ram")`. Do not insert a legacy space-selector input. Synthetic source records need no Sleigh or machine instruction bytes.
+
+**PHI rule:** ordinary low p-code fixtures assign the same storage on different CFG paths; the real native SSA analysis creates MULTIEQUAL. Do not inject a fabricated phi into raw machine p-code to bypass SSA. To exercise rare high-only operations or corrupt metadata, use a separate graph-contract test with an explicitly marked constructed/export-mutated payload; this is not an inference integration test.
+
+Native optimization may fold COPYs, constants or loads. Reports keep exact raw input, checked raw-to-high provenance and the actual High CFG/DFG. Specify semantic routes, widths and required observations; do not demand one surviving high node per raw operation. If information required for sound hypotheses is lost, export/capture it before optimization or report unknown. Supplying a known layout solely to force the desired answer invalidates the field-recovery test.
+
+Fixture subjects `T_X`, `T_Y`, etc. are fixed nominated recovery subjects for pointee interpretations. A manual binding/equality is explicitly declared test evidence. A raw offset access can propose a width-known, type-unknown field candidate on a nominated subject, but cannot assert a particular C type or a complete object extent without additional evidence. Queries over conditional fields retain their exact scope.
+
+## 4. Architecture-to-test coverage map
+
+The following matrix covers every integration-plan section. Case prefixes map to the detailed categories in section 6; fixture IDs map to section 5. No phase may mark its contracts complete with only a general end-to-end smoke test.
+
+| Integration-plan contract | Case families / fixture anchors | Owning layer | Earliest gate |
+|---|---|---|---|
+| §§1–2 verified seams, selected API assumptions and snapshots | MIG, API, LIFE; F00/F18 | Project, RPC | Phase 0 baseline, phases 3–4 cut |
+| §3 immutability, five connection kinds, OR-of-AND, assessment/state axes | ID, SUP, LIFE, RES; F01/F06 | Core/runtime | Phase 2 |
+| §4 stable subjects/keys, graph refs, collisions, remapping | ID, IR, EDIT; F01/F04/F18 | Core/decompiler/project | Phases 1, 5 |
+| §5 compact registry, typed stores, deltas, read leases | STORE, PROP, PERF; F06/F19 | Runtime | Phase 2, measured phase 11 |
+| §6 withdrawal, exact owner, retention, atomic closure | SUP, LIFE, HIST; F06/F19 | Runtime/replay | Phases 2, 5 |
+| §7 logical layers and cache versus semantic knowledge | IR, TAG, HIST, STORE | All owning layers | Phases 2, 5, 8 |
+| §8 candidate functions, discovery loss point and migration | CAND, MIG, API; F18 | Project/analyzer seam/RPC | Phases 3–4 |
+| §9 graph bundle/opcodes/provenance/ABI/guards/phi/memory | IR, CFG, MEM, ABI; F00–F04/F08/F15–F17/F20–F22 | Core/decompiler/semantics | Phases 5–6 |
+| §10 context, target alternatives, recursion/tail calls | CALL, ABI, CFG; F10/F11/F14/F23–F25 | Semantics/runtime | Phase 6 |
+| §11 MemoryExpr, access versus field, stable subjects, nesting | MEM, FIELD; F01–F03/F07/F08/F12/F16/F22/F26 | Semantics | Phases 5, 7 |
+| §12 SameType, compatible scope/level, splitting and aggregates | TYPE, FIELD, LAYOUT; F04–F07/F09/F12/F26 | Semantics/runtime | Phase 7, variants phase 9 |
+| §13 tags, directional transfer, promotion and indexes | TAG, HIST; F04/F08/F13/F14/F19 | Semantics/replay | Phase 8 |
+| §14 scheduling/read sets/replacement/fixed points/context telemetry | INC, TELE, PROP; F05/F06/F19/F25 | Runtime/semantics | Phases 2, 7–8 |
+| §15 hot/lazy/reverse/partition/query indexes | INDEX, API, PERF; F05/F06/F14 | Runtime/RPC | Each index's introducing phase |
+| §16 events/blobs/batches/SQLite/migration/cache identity | HIST, MIG, EDIT; F06/F18/F19 | Runtime/project/replay | Phases 1, 3, 5 |
+| §17 coherent recipe-aware resolution and holes | RES, LAYOUT, CAND; F09/F18 | Runtime/project | Phase 2 before read switch |
+| §18 durable edits, exact parameter owner and source remap | EDIT, ABI, HIST; F09/F18/F26 | Project/RPC | Phases 3–5, 7 |
+| §19 observed withdrawal, causal branch merge and payload transfer | BRANCH, HIST; F06/F09/F18 | Runtime/replay | Phase 10 |
+| §20 RPC identities/pages/context/source/diagnostics | API; F05/F11/F18/F26 | Backend RPC | Phases 4–8 |
+| §21 scale/limits/checkpoints/cold graphs/threading | PERF, STORE, PROP | Runtime | Phase 11; limits from first use |
+| §22 staged authority/rollback/legacy compatibility | MIG, API, HIST | Project/replay | Per-kind cuts |
+| §23 every hypothesis kind, retention/granularity | ID, SUP, DECL, RES; F27/F28 | Core/runtime/semantics | Corresponding kind's phase |
+| §24 portable types, strong refs, owning spans | ID, STORE, IR | Core/runtime | Phases 1–2, 5 |
+| §25 validation checklist | All families, report infrastructure | All owning layers | Every phase |
+| §26 dangerous assumptions and deferred decisions | Counterexamples, mutation checks, phase ledger | All owning layers | Before relevant durable/API contract |
+| §27 acceptance A–J | F18; F05; F11; F04; F07; F13/F14; F09; F06; INC-01; HIST-02 | Cross-layer isolated scenarios | Phase corresponding to behavior |
+
+## 5. Isolated low p-code scenario catalogue
+
+Each fixture is deliberately small. Every numbered variant below becomes a separate GoogleTest case and report, using its own stable name. Lifecycle and infrastructure cases reuse these inputs instead of duplicating large p-code programs.
+
+### F00 — Minimal body, unreachable code and malformed input controls
+
+```cpp
+I(0x1000, {lp::COPY(R(0,8), C(7,8)), lp::RETURN(C(0,8))});
+```
+
+Expected: one reachable decoded block, return value 7, exact function/high-CFG/DFG ownership, no field/type equality/tag/parameter inference from a bare constant. The selected resolution and exact graph references are reportable without a prototype.
+
+Variants: empty body rejects cleanly; body ends before the record; decode requested at a missing address; zero-length record; zero-width varnode; wrong opcode arity; unknown memory space; branch outside body; overlapping provider records; nonterminal fallthrough with no next record. Report precise errors and **no partially published graph**. An unreachable second record performing a LOAD is retained as supplied input but does not support a reachable field. A decoded unreachable block is not silently treated as an executable high block.
+
+### F01 — Scalar field observation, address/value separation and support deduplication
+
+```cpp
+I(0x1100, {
+    lp::COPY(U(0,8), R(8,8)),
+    lp::INT_ADD(U(8,8), U(0,8), C(0x20,8)),
+    lp::LOAD(U(0x10,4), U(8,8), "ram"),
+    lp::INT_ZEXT(R(0,8), U(0x10,4)),
+    lp::RETURN(C(0,8))
+});
+```
+
+Nominate `T_X` for p's pointee interpretation. Expected memory observation is `(base=p, displacement=+0x20, indices=[], width=4, space=ram)`. The LOAD address and loaded scalar are different values; neither field type nor tag flows merely from the address to the contents. In the positive case, enable the production member-proposal rule for this nominated recovery interpretation: it must derive `H20(T_X,+0x20,width=4,type=unknown,guard=True/exact)` as a candidate. Omitting H20 is a failure of that case, not an acceptable unknown result. A separate no-subject/no-member-premise control expects only an access observation. The candidate must retain its uncertainty; no forced `uint32_t`, name `health`, pointer, object alias or complete size. If unsigned-use evidence is deliberately added, a separate candidate/recipe records that evidence.
+
+Variants: run twice with unchanged inputs (same hypothesis/support IDs, no extra activation or score); add a second independent source access supporting the same **lifted stable subject/payload/scope** (one field, two recipes); use another unbound subject (two unrelated fields); return only the computed address (address-taking observation, no invented LOAD); rename the member separately (field/type IDs unchanged); withdraw one versus both supports. If optimized copies disappear, their checked provenance remains available.
+
+### F02 — Canonical affine expressions, signed offsets and wraparound
+
+```cpp
+I(0x1200, {
+    lp::INT_ADD(U(0,8), R(8,8), C(0x10,8)),
+    lp::INT_ADD(U(8,8), U(0,8), C(0x10,8)),
+    lp::INT_ADD(U(0x10,8), C(0x20,8), R(8,8)),
+    lp::LOAD(U(0x18,4), U(8,8), "ram"),
+    lp::STORE(U(0x10,8), U(0x18,4), "ram"),
+    lp::INT_SUB(U(0x20,8), R(8,8), C(8,8)),
+    lp::LOAD(U(0x28,4), U(0x20,8), "ram"),
+    lp::INT_ADD(R(0,4), U(0x18,4), U(0x28,4)),
+    lp::RETURN(C(0,8))
+});
+```
+
+Expected: first read and write share normalized `p+0x20`, with separate access direction/width/effects and source sites. Last read is `p-8`, not an unsigned enormous field offset. No object-start adjustment or packing is invented. Variants: equivalent affine term ordering; 32-bit pointer arithmetic; sign versus zero extension of a 32-bit index; `p+0xfffffffffffffff8`; displacement addition outside signed affine representability; pointer bit-vector wraparound; nonlinear `p+(i*j)` retains a residual; address-space word size other than one. Report exact original modular arithmetic when affine normalization cannot preserve it.
+
+### F03 — Array member versus scalar field, multiple index terms
+
+```cpp
+I(0x1300, {
+    lp::INT_MULT(U(0,8), R(0x10,8), C(4,8)),
+    lp::INT_ADD(U(8,8), R(8,8), U(0,8)),
+    lp::INT_ADD(U(0x10,8), U(8,8), C(0x20,8)),
+    lp::LOAD(R(0,4), U(0x10,8), "ram"),
+    lp::RETURN(C(0,8))
+});
+```
+
+Expected MemoryExpr `p+0x20+i*4`; a 4-byte element access. No unconditional scalar field at every sampled index, no known array length and no claim p/q are equal types because both appear in the address. Permitted candidates include array-member/array/pointer-arithmetic interpretations with explicit evidence and unknown extent.
+
+Variants: displacement zero; index zero supplied as actual constant versus unknown input; scale zero/one/negative; `p+i*16+j*4+0x40` using R8 for j; same index twice (combine coefficients only under equal-width valid arithmetic); out-of-bounds unknown; vector element width 16 with stride 4; pointer-width mismatch. Report why each interpretation is proposed or withheld.
+
+### F04 — Diamond produces real MULTIEQUAL and route-dependent fields
+
+```cpp
+I(0x1400, {lp::INT_EQUAL(U(0,1), R(0x80,4), C(1,4)),
+           lp::CBRANCH(A(0x1403), U(0,1))});
+I(0x1401, {lp::COPY(R(0x18,8), R(0x10,8)), lp::BRANCH(A(0x1404))});
+I(0x1402, {lp::RETURN(C(0,8))}); // Unreachable input control.
+I(0x1403, {lp::COPY(R(0x18,8), R(8,8))});
+I(0x1404, {lp::INT_ADD(U(8,8), R(0x18,8), C(0x20,8)),
+           lp::LOAD(R(0,4), U(8,8), "ram"), lp::RETURN(C(0,8))});
+```
+
+Expected reachable routes: false `1400->1401->1404`, true `1400->1403->1404`; no route through 1402. SSA merges RBX's p/q definitions. Report the actual High CFG predecessor edge for each MULTIEQUAL input; never infer it from drawing order. The +0x20 access has origin p under `tag==1` and q under `tag!=1`. With distinct nominated pointee subjects, fields remain scoped to their origin routes; no unconditional SameType(p,q).
+
+Variants: equal type but distinct objects proved independently (type merge permitted, alias still unknown); only p carries Ammo (conditional/may result after phi); both feasible inputs carry Ammo (definite on their covered routes); infeasible path removed by a real constant condition; swapped provider enumeration order; two identical operands with distinct predecessor edges; malformed/missing predecessor mapping in a graph-contract test; withdrawal of one origin proof without modifying immutable topology. If the native optimizer changes the diamond, report the matching exported graph and route correspondence instead of manufacturing a phi.
+
+### F05 — Fields collected across three functions through supported SameType
+
+```cpp
+I(0x1500, {lp::INT_ADD(U(0,8), R(8,8), C(0x20,8)),
+           lp::LOAD(R(0,4), U(0,8), "ram"), lp::RETURN(C(0,8))}); // X
+I(0x1600, {lp::INT_ADD(U(0,8), R(8,8), C(0x30,8)),
+           lp::STORE(U(0,8), R(0x10,4), "ram"), lp::RETURN(C(0,8))}); // Y
+I(0x1700, {lp::INT_ADD(U(0,8), R(8,8), C(0x40,8)),
+           lp::LOAD(R(0,8), U(0,8), "ram"), lp::RETURN(C(0,8))}); // Z
+```
+
+Seed exact **pointee-level** equality evidence `T_X=T_Y` and `T_Y=T_Z`, with independent root proofs. These are component/aggregation tests, not inference proof. Initially `fields(X endpoint)` returns offsets +0x20/4, +0x30/4, +0x40/8 with joining relation IDs, unknown types and stable source subjects. A nominated-root aggregate cites fields, relation recipes and field/relation enumeration fingerprints. It is partial unless a separately declared completeness contract is justified; accesses do not prove the binary's complete structure.
+
+Variants: omit both equalities (X query sees X only); one equality (X/Y only); use call/type evidence derived by F10 rather than manually seeded equality (inference integration); withdraw bridge Y=Z (components {X,Y} and {Z}); add alternate X=Z proof (no split); zero fields in one member; huge but bounded component; add new field without removing old ones; query by ABI endpoint before any Parameter/PrototypeHypothesis. Show structural padding only as rendering, never newly inferred semantic fields.
+
+### F06 — Withdrawal cascade with independent field support
+
+Use F05 plus an independent W function:
+
+```cpp
+I(0x1800, {lp::INT_ADD(U(0,8), R(8,8), C(0x20,8)),
+           lp::LOAD(R(0,4), U(0,8), "ram"), lp::RETURN(C(0,8))}); // W
+```
+
+Lift X and W accesses onto fixed abstract subject `T_ROOT` using separately supported bindings. Equal field `H20` has recipes `dX` and `dW`; neither its unconditional scope nor subject has an exact mandatory reference to X's DFG. X's DFG always has mandatory owner F_X and matching High CFG.
+
+Execute: BEFORE; withdraw one F_X discovery activation while another exists; withdraw the last F_X activation; AFTER closure; withdraw dW's last activation; reactivate with a **new** tag; evict/reload old graph pages; reopen historical BEFORE. Expected: X's graphs become inapplicable despite an extra graph-export recipe; H20 survives via W, then becomes stale only after all sufficient recipes are lost. Exact-node tags on X become orphaned/inapplicable. Current aggregates depending on lost relation/field recipes are re-evaluated. Required owner cannot be replaced by W. Historical X graph bytes/IDs remain retained. A hard pin on F_X never restores applicability. Every step includes reverse-index closure and before/after deltas.
+
+### F07 — Nested pointer fields versus embedded/interior member
+
+```cpp
+I(0x1900, {
+    lp::INT_ADD(U(0,8), R(8,8), C(0x20,8)),
+    lp::LOAD(U(8,8), U(0,8), "ram"),
+    lp::INT_ADD(U(0x10,8), U(8,8), C(8,8)),
+    lp::LOAD(R(0,8), U(0x10,8), "ram"), lp::RETURN(C(0,8))
+});
+```
+
+Expected: TypeA +0x20 has a pointer interpretation justified by pointer-width LOAD output used as an address; TypeB +0x8 is a second field candidate on the loaded pointer's pointee subject. A nested bridge references the exact first loaded value and effects. No A +0x28 flattening, no SameType(A,B) and no pointer-pointee conflation. Loaded +0x8 value stays type-unknown unless further use proves an interpretation; a handle alternative is retained when not ruled out.
+
+Embedded variant replaces `LOAD(U(8,8),U(0,8),"ram")` with `COPY(U(8,8),U(0,8))`. Its final effective address is p+0x28; with explicit layout/binding evidence it may propose an embedded member at +0x20, not a pointer field. Variants: transparent copy of loaded pointer; pointer-width truncation; unknown aliasing write before second load; recursive A.next pointer whose pointee subject is A; two pointer levels; removing the bridge only invalidates dependent nested interpretations.
+
+### F08 — Definite memory transfer and barriers
+
+```cpp
+I(0x1a00, {
+    lp::INT_ADD(U(0,8), R(8,8), C(0x20,8)),
+    lp::STORE(U(0,8), R(0x10,4), "ram"),
+    lp::LOAD(R(0,4), U(0,8), "ram"), lp::RETURN(C(0,8))
+});
+```
+
+Tag the stored RDX value Ammo. Expected definite transfer to returned loaded value only with the must-alias, matching-range, reaching-write and no-clobber proof; show the actual effect version. Native forwarding may remove a LOAD, so the report includes original observations and the checked replacement route.
+
+Variants insert a STORE through unbound R8 (may alias -> may/unknown); proved disjoint range (transfer survives); same address overwrite with untagged value (old tag does not reach); 2-byte overwrite inside the 4-byte region (no definite whole-value Ammo); 8-byte STORE/4-byte LOAD and opposite sizes (range-specific rule only); volatile region; atomic/unknown-effect metadata; unknown external CALL; unsupported CALLOTHER/INDIRECT; different address spaces; LOAD before STORE; diamond with tagged write on one route only. Equal offsets and SameType do not prove must-alias.
+
+### F09 — Overlapping field candidates and additive user override
+
+```cpp
+I(0x1b00, {
+    lp::INT_ADD(U(0,8), R(8,8), C(0x20,8)),
+    lp::INT_ADD(U(8,8), R(8,8), C(0x24,8)),
+    lp::LOAD(U(0x10,4), U(0,8), "ram"),
+    lp::LOAD(U(0x18,4), U(8,8), "ram"),
+    lp::INT_ADD(R(0,4), U(0x10,4), U(0x18,4)), lp::RETURN(C(0,8))
+});
+```
+
+Supply explicit automatic uint32 interpretation evidence to form A20/A24 and S_auto; record that evidence rather than guessing from widths. User command atomically adds U20:uint64, S_user preserving all other compatible fields, and a preference. AFTER selects S_user; A20/A24/S_auto remain supported alternatives. Header/type queries share the exact resolution. Removing the preference preserves U20; withdrawing user support is a different action. A failed/cancelled precommit override exposes none of its three records.
+
+Variants: a single raw 8-byte read at +0x20 (does not refute two subfields); incompatible Weapon*/Vehicle* candidates without guards (no inferred C union); explicit supported union candidate (overlap allowed under declared consumer capability); impossible alignment/extent; invalid negative member location; conflicting hard pins (local hole, unrelated functions usable); alternative aggregate with another sufficient recipe; field rename independent of type/layout ID.
+
+### F10 — Direct call binding without a source prototype
+
+```cpp
+I(0x1c00, {
+    lp::COPY(R(0x18,8), R(8,8)), // Save caller p across a call.
+    lp::operation(PcodeOpcode::call, std::nullopt, {A(0x1d00)}),
+    lp::RETURN(C(0,8))
+});
+I(0x1d00, {lp::INT_ADD(U(0,8), R(8,8), C(0x20,8)),
+           lp::LOAD(R(0,4), U(0,8), "ram"), lp::RETURN(C(0,8))});
+```
+
+Seed function candidates, a call-target assertion and ABI/convention evidence; seed **no** ParameterHypothesis, PrototypeHypothesis, known structure or SameType. Expected raw argument endpoint/binding caller RCX -> callee entry RCX and matched return RAX -> caller call result. The positive inference variant supplies independent evidence that the bound endpoint preserves the nominated pointee interpretation without a reinterpretation/conversion. Configure the corresponding production equality rule: it **must derive** exact SameType for these two interpreted subjects under this call scope, with that binding/type-preservation premise in its recipe. No directly seeded SameType is permitted in this case. Its negative sibling supplies only ABI bit/storage binding, without type-preservation evidence: compatibility/unknown is expected and exact SameType is forbidden. Neither variant permits unconditional equality of every caller input or a general same-object conclusion from SameType. `fields(caller endpoint, call context)` in the positive variant must find +0x20 through this route before prototype inference.
+
+Variants: missing ABI evidence; missing target; known candidate with unloaded DFG; multiple same-entry target candidates; raw RCX usage optimized away by an assumed zero-argument prototype; late derived prototype produces a new DFG version; function with unused endpoint; no-return target; two returns with different values. A prototype must not validate itself solely through a graph built from that prototype.
+
+### F11 — Sequential caller discriminator, two contexts and mutation
+
+```cpp
+I(0x1e00, {lp::COPY(R(0x18,8), R(8,8)),
+           lp::INT_ADD(U(0,8), R(0x18,8), C(4,8)),
+           lp::LOAD(U(8,4), U(0,8), "ram"),
+           lp::INT_EQUAL(U(0x10,1), U(8,4), C(1,4)),
+           lp::CBRANCH(A(0x1e02), U(0x10,1))});
+I(0x1e01, {lp::BRANCH(A(0x1e03))});
+I(0x1e02, {lp::COPY(R(8,8), R(0x18,8)),
+           lp::operation(PcodeOpcode::call, std::nullopt, {A(0x1f00)})});
+I(0x1e03, {lp::INT_ADD(U(0x28,8), R(0x18,8), C(4,8)),
+           lp::LOAD(U(0x18,4), U(0x28,8), "ram"),
+           lp::INT_EQUAL(U(0x20,1), U(0x18,4), C(2,4)),
+           lp::CBRANCH(A(0x1e05), U(0x20,1))});
+I(0x1e04, {lp::RETURN(C(0,8))});
+I(0x1e05, {lp::COPY(R(8,8), R(0x18,8)),
+           lp::operation(PcodeOpcode::call, std::nullopt, {A(0x1f00)}),
+           lp::RETURN(C(0,8))});
+I(0x1f00, {lp::INT_ADD(U(0,8), R(8,8), C(0x20,8)),
+           lp::LOAD(R(0,4), U(0,8), "ram"), lp::RETURN(C(0,8))});
+```
+
+Expected C1/C2 bind the same static callee endpoint under distinct occurrences/contexts. With a supported no-write-to-discriminator effect summary, same-bound-observation guards can be related precisely. With unknown effects the two loads have different memory versions; the first Foo call may change the second test. Record entry reachability guard separately from a claim about a later callee load. Never place one global `under_condition` on Foo's static node.
+
+Foo's common +0x20 access is observed in both contexts; this alone does not distinguish variants. Variants: Foo writes +4 before its field load; intervening external call may clobber; Foo provably writes a disjoint field; two different objects with identical tag values; caller argument rebound to another object; discriminator width/signedness changes; withdraw only C1's target/binding (C2 evidence survives). BEFORE/AFTER display exactly which inherited predicates become stale or approximate, while raw call-entry context remains explainable.
+
+### F12 — Positive discriminated variants and negative counterexamples
+
+```cpp
+I(0x2000, {lp::INT_ADD(U(0,8), R(8,8), C(4,8)),
+           lp::LOAD(R(0x18,4), U(0,8), "ram"),
+           lp::INT_EQUAL(U(0x10,1), R(0x18,4), C(1,4)),
+           lp::CBRANCH(A(0x2003), U(0x10,1))});
+I(0x2001, {lp::INT_EQUAL(U(0x18,1), R(0x18,4), C(2,4)),
+           lp::CBRANCH(A(0x2004), U(0x18,1))});
+I(0x2002, {lp::COPY(R(0,8), C(0,8)), lp::RETURN(C(0,8))});
+I(0x2003, {lp::INT_ADD(U(0x20,8), R(8,8), C(0x20,8)),
+           lp::LOAD(R(0,8), U(0x20,8), "ram"), lp::RETURN(C(0,8))});
+I(0x2004, {lp::INT_ADD(U(0x28,8), R(8,8), C(0x30,8)),
+           lp::LOAD(R(0,8), U(0x28,8), "ram"), lp::RETURN(C(0,8))});
+```
+
+Expected common +4 discriminator observation and conditional +0x20 versus +0x30 fields. Both tests use the same loaded value/memory version; implemented equality logic can prove tag==1/tag==2 disjoint. A conditional TypeAggregate variant may be proposed with explicit partial coverage: other tag values still reach default. Returning an 8-byte load does not prove its pointer type.
+
+Variants: identical offset with different independently justified pointee types; overlapping guards `tag!=0` and `tag==1` (not disjoint); two unrelated discriminators; reloaded tag after STORE; unknown/widened conditions; same common field accessed in both branches (no spurious distinction); 1/2/3 multiway dispatch; default fields; bitmask discriminator. Conditional structures are not evidence of class inheritance. Report exact supported capabilities and explicit unknown/deferred interpretation when a guard solver does not support an expression.
+
+### F13 — Ammo through copy and quantity arithmetic; stopping rules
+
+```cpp
+I(0x2100, {lp::COPY(U(0,4), R(0x10,4)),
+           lp::INT_ADD(U(8,4), U(0,4), C(10,4)),
+           lp::INT_EQUAL(U(0x10,1), U(8,4), C(0,4)),
+           lp::INT_AND(U(0x18,4), U(8,4), C(0xff,4)),
+           lp::INT_ADD(R(0,4), U(8,4), U(0x18,4)), lp::RETURN(C(0,8))});
+```
+
+Seed Ammo on the exact incoming quantity value. Under declared versioned rules, COPY and ADD-constant retain Ammo; comparison result is Boolean, mask result is not automatically Ammo, and addition with another semantically unknown quantity is not automatically definite Ammo. Preserve width/wraparound semantics and rule assumptions. If the unused comparison is optimized away, its raw observation stays visible; do not fabricate a surviving high association.
+
+Variants: subtraction; add two Ammo quantities under an explicit compatible-units rule; Ammo+Health (no automatic preservation); multiply scale/unit conversion; zero/sign extension and truncation; overflow policy; reverse traversal doesn't create reverse tag inference; address tagged as object versus memory contents; conflicting tags coexist with assessments rather than overwrite. Remove last seed, add independent second seed, rerun materializer and change rule version. Counts/events must not grow for equal reruns.
+
+### F14 — Two callers share a callee but cannot share return occurrences
+
+```cpp
+I(0x2200, {lp::COPY(R(8,4), R(0x10,4)),
+           lp::operation(PcodeOpcode::call, std::nullopt, {A(0x2400)}),
+           lp::RETURN(C(0,8))}); // Caller A: input is tagged Ammo.
+I(0x2300, {lp::COPY(R(8,4), R(0x10,4)),
+           lp::operation(PcodeOpcode::call, std::nullopt, {A(0x2400)}),
+           lp::RETURN(C(0,8))}); // Caller B: input is untagged.
+I(0x2400, {lp::INT_ADD(R(0,4), R(8,4), C(1,4)), lp::RETURN(C(0,8))});
+```
+
+Expected Ammo enters the callee occurrence K_A and returns to A only. Callee static value can have a contextual tag in K_A; it has no global definite Ammo annotation infecting K_B. Forward/reverse explain routes match the same callsite/target activation. Variants: same caller with two callsites; alternative indirect targets; callee chooses between two arguments; nested calls beyond depth budget (explicit may/merged context); graph unloaded then reloaded; withdraw call target/ABI link; tail call F24; recursive F25. Publish a derived occurrence before a durable rename/pin refers to it, then delete hot materialization and replay.
+
+### F15 — Loop-carried SSA, guard widening and seed withdrawal
+
+```cpp
+I(0x2500, {lp::COPY(R(0x18,4), C(0,4)), lp::BRANCH(A(0x2502))});
+I(0x2501, {lp::INT_ADD(R(0x18,4), R(0x18,4), C(1,4))});
+I(0x2502, {lp::INT_LESS(U(0,1), R(0x18,4), R(0x10,4)),
+           lp::CBRANCH(A(0x2501), U(0,1))});
+I(0x2503, {lp::COPY(R(0,4), R(0x18,4)), lp::RETURN(C(0,8))});
+```
+
+Expected backedge, loop-carried phi with entry/backedge mapping, finite bounded condition/type/tag summaries. Actual zero iterations remain feasible; no unconditional body field/tag merely because the loop body exists. Variants add a field load on the backedge, a tagged external initial quantity, second independent seed, last-seed withdrawal, nested loops, irreducible F20 and budget exhaustion. No circular support recipe or endless event-emitting fixed point. A widened True is labelled approximate, never exact unconditional proof.
+
+### F16 — Bit slices, endian-sensitive ranges and partial writes
+
+```cpp
+I(0x2600, {lp::INT_ADD(U(0,8), R(8,8), C(0x20,8)),
+           lp::LOAD(U(8,4), U(0,8), "ram"),
+           lp::INT_RIGHT(U(0x10,4), U(8,4), C(4,4)),
+           lp::INT_AND(R(0,4), U(0x10,4), C(7,4)), lp::RETURN(C(0,8))});
+```
+
+Expected 4-byte storage unit, extraction of value bits [4,7), explicit bitfield candidate only under the configured extraction rule, uncertain signedness/name and no separate byte-sized LOAD. Run little/big endian variants and report value-bit versus physical storage-byte mapping.
+
+Variants: sign shift, crossing byte boundary, overlapping disjoint bitfield candidates, unaligned LOAD, byte STORE into storage unit, vector 16-byte LOAD spanning candidate members, `SUBPIECE`/`PIECE` with ordered byte offsets. Lossy slices do not preserve exact type equality or whole-value Ammo. Unknown bitfield representation is visible to the resolver/header exporter.
+
+### F17 — Equal storage spelling does not mean equal value or graph
+
+```cpp
+I(0x2700, {lp::COPY(R(0x18,8), R(8,8)),
+           lp::INT_ADD(R(8,8), R(8,8), C(8,8)),
+           lp::INT_ADD(U(0,8), R(0x18,8), C(0x20,8)),
+           lp::INT_ADD(U(8,8), R(8,8), C(0x20,8)),
+           lp::LOAD(U(0x10,4), U(0,8), "ram"),
+           lp::LOAD(U(0x18,4), U(8,8), "ram"),
+           lp::INT_ADD(R(0,4), U(0x10,4), U(0x18,4)), lp::RETURN(C(0,8))});
+```
+
+Expected distinct SSA generations of RCX; accesses normalize relative to original p at +0x20 and +0x28 when valid. Same register name alone is no proof of same value, same object start or pointee equality for interior pointers. Repeat in another DFG whose local node/unique offsets coincide: NodeRefs differ. Variants overlap AL/EAX/RAX aliases and concatenate pieces; exact bit ranges prevent whole-register conflation. Report the real normalized type interpretation, not a global type assigned to `register:8`.
+
+### F18 — Two function candidates at one entry, multiple graph versions
+
+Candidate F1 uses F01's body at 0x2800; F2 has a different body interpretation:
+
+```cpp
+I(0x2800, {lp::INT_ADD(U(0,8), R(8,8), C(0x30,8)),
+           lp::LOAD(R(0,8), U(0,8), "ram"), lp::RETURN(C(0,8))});
+I(0x2801, {lp::COPY(R(0,8), C(9,8)), lp::RETURN(C(0,8))});
+```
+
+Declare candidate-specific provider/resource decode interpretations and half-open body payloads: F1 [2800,2801), F2 [2800,2802). The differing interpretation must be included in identity; do not feed contradictory records through one address-keyed provider and pretend they coexist. The extra unreachable F2 record is supplied input, not guaranteed executable body evidence.
+
+Expected function subject has F1/F2, exact owned graphs D1/D2, separate candidate artifact URIs and source maps. Explicit decompile(F2) uses F2 even when F1 is selected. Selecting F2 does not retract F1/D1; last F1 support withdrawal does. Variants: equal body with independent discovery support (dedup); overlapping ranges at different entries; shared-tail policy; same owner with two tool/prototype/config-derived graph versions; stale explicit candidate ID must fail rather than resolve by entry; body/name/assessment edits have distinct identity behavior. Close/reopen and both dependency directions preserve all candidates.
+
+### F19 — Self-loop and externally grounded semantic fixed points
+
+```cpp
+I(0x2900, {lp::COPY(R(0x18,4), R(0x10,4)), lp::BRANCH(A(0x2901))});
+I(0x2901, {lp::INT_ADD(R(0x18,4), R(0x18,4), C(1,4)),
+           lp::INT_NOTEQUAL(U(0,1), R(0x80,4), C(0,4)),
+           lp::CBRANCH(A(0x2901), U(0,1))});
+I(0x2902, {lp::COPY(R(0,4), R(0x18,4)), lp::RETURN(C(0,8))});
+```
+
+Expected cyclic IR is valid; semantic tag materialization has a finite externally grounded summary. Withdraw the input Ammo seed: loop-derived Ammo disappears instead of supporting itself. Independent second seed keeps its covered occurrences. Separately attempt direct, two-node and staged-batch **proof** cycles: commit rejects them without publishing partial state; a supported semantic SameType cycle is legal. Changed analyzer version alone does not delete old supported graph interpretations.
+
+### F20 — Irreducible CFG and bounded OR-of-AND conditions
+
+```cpp
+I(0x2a00, {lp::CBRANCH(A(0x2a02), R(0x80,1))});
+I(0x2a01, {lp::CBRANCH(A(0x2a03), R(0x88,1))});
+I(0x2a02, {lp::CBRANCH(A(0x2a01), R(0x10,1))});
+I(0x2a03, {lp::INT_ADD(U(0,8), R(8,8), C(0x20,8)),
+           lp::LOAD(R(0,4), U(0,8), "ram"), lp::RETURN(C(0,8))});
+```
+
+Expected two-entry cycle through 2a01/2a02, conditional routes to 2a03 and bounded fixed point. Retain conditions as Boolean formulas, never flatten into a set of mandatory atoms. Add a generated acyclic two-path `(A AND B) OR (C AND D)` sibling fixture with explicit CBRANCH records and show its exact formula. Variants exceed disjunct/DAG budgets at N-1/N/N+1, test unknown exceptional/unresolved outgoing edges, and contrast proven False with unknown reachability. All approximations report reasons and prohibit exact variant inference.
+
+### F21 — Opcode inventory and conservative opaque operations
+
+```cpp
+I(0x2b00, {lp::COPY(U(0,4), R(0x10,4)),
+           lp::INT_ZEXT(U(8,8), U(0,4)),
+           lp::INT_SEXT(U(0x10,8), U(0,4)),
+           lp::PIECE(U(0x18,8), R(0x80,4), U(0,4)),
+           lp::SUBPIECE(R(0,4), U(0x18,8), C(4,4)), lp::RETURN(C(0,8))});
+```
+
+Expected signed/unsigned extension, ordered concatenation and high-byte extraction remain semantically distinct. Parameterize every supported PcodeOpcode with legal widths/operands, observable output or side effect, and a precise expected normalized classification. Include comparison signedness, arithmetic/overflow, shifts, float conversion, Boolean ops and constants of nonstandard widths. Each row has its own compact report or explicitly named subcase with exact input, output and edge roles.
+
+High-only CAST/PTRADD/PTRSUB/MULTIEQUAL/INDIRECT metadata is tested through native-generated output or separately constructed graph-validator payloads, clearly labelled. Unknown numeric opcode, unsupported userop and CALLOTHER retain original operands and conservative effects or reject at the boundary; neither acts like COPY. Tests must not rely on an unused operation surviving optimization. Exact bytes for wide constants belong in graph-contract payloads if the current low-pcode immediate API cannot express them.
+
+### F22 — Stack/global/other-space accesses are not receiver fields
+
+```cpp
+I(0x2c00, {lp::INT_SUB(U(0,8), R(0x20,8), C(0x20,8)),
+           lp::STORE(U(0,8), R(0x10,4), "ram"),
+           lp::LOAD(U(8,4), U(0,8), "ram"),
+           lp::LOAD(U(0x10,4), C(0x9000,8), "ram"),
+           lp::INT_ADD(R(0,4), U(8,4), U(0x10,4)), lp::RETURN(C(0,8))});
+```
+
+Expected stack-slot and absolute-global observations, not invented members of RCX's pointee type. With stack convention/global mapping evidence, source storage interpretations are derived explicitly. Alternate mapping/mode/resource creates different scope/identity. Variants data space named `data`, code `program`, register space `registers`, 32-bit pointer architecture, big endian, non-byte-addressable space and unknown stack delta. No names `ram`, `register`, x86 register names or 8-byte width are silently hardcoded by production inference.
+
+### F23 — Indirect call target alternatives and target-set growth
+
+```cpp
+I(0x2d00, {lp::operation(PcodeOpcode::call_ind, std::nullopt, {R(0x18,8)}),
+           lp::RETURN(C(0,8))});
+I(0x2e00, {lp::INT_ADD(R(0,4), R(8,4), C(1,4)), lp::RETURN(C(0,8))});
+I(0x2f00, {lp::INT_MULT(R(0,4), R(8,4), C(2,4)), lp::RETURN(C(0,8))});
+```
+
+Seed two independently supported target hypotheses, with explicit ABI/effect assumptions. Expected separate links/context/return alternatives; no unconditional definite transfer requiring all targets when only one preserves the meaning. Unknown remainder of target set stays conservative. Add a third target without retracting old ones: target enumeration dependency invalidates an old complete summary. Variants withdraw one target, identical target support dedup, unresolved external target, no-return versus returning target, conflicting conventions and invalid stale target candidate.
+
+### F24 — Tail call does not invent a local normal return
+
+```cpp
+I(0x3000, {lp::BRANCH(A(0x3100))}); // Outside caller body: explicit tail-target evidence.
+I(0x3100, {lp::INT_ADD(R(0,4), R(8,4), C(1,4)), lp::RETURN(C(0,8))});
+```
+
+Normal branch-outside-body validation rejects or reports unresolved flow without explicit tail interpretation. With a supported tail-call hypothesis/convention summary, expected outgoing endpoint binding and caller return summary through the callee; do not fabricate an in-body CALL/RETURN pair. If MVP lacks exact tail handling, report supported opaque/may flow and pending precision. Variants indirect tail branch, changed stack convention, no-return tail target and target withdrawal.
+
+### F25 — Recursion, mutually recursive SCC and termination
+
+```cpp
+I(0x3200, {lp::INT_EQUAL(U(0,1), R(8,4), C(0,4)),
+           lp::CBRANCH(A(0x3202), U(0,1))});
+I(0x3201, {lp::INT_SUB(R(8,4), R(8,4), C(1,4)),
+           lp::operation(PcodeOpcode::call, std::nullopt, {A(0x3200)}),
+           lp::RETURN(C(0,8))});
+I(0x3202, {lp::COPY(R(0,4), C(0,4)), lp::RETURN(C(0,8))});
+```
+
+Expected finite SCC summary/context widening; no recursive graph embedding or self-support. Quantity tag policies may relate recursive argument occurrences; the constant base return is not automatically that quantity. Variants mutual recursion using a second function, unknown external call inside SCC, changing one member's effects/target set, cancellation, no semantic-change rerun and last seed removal. Bounded implementation reports context loss explicitly rather than falsely exact matched calls at arbitrary depth.
+
+### F26 — Type level, qualifiers, compatibility and parameter ownership
+
+```cpp
+I(0x3300, {lp::COPY(U(0,8), R(8,8)),
+           lp::INT_ADD(U(8,8), U(0,8), C(8,8)),
+           lp::LOAD(R(0,8), U(8,8), "ram"), lp::RETURN(C(0,8))});
+```
+
+Attach declared interpretations A*, const A*, void*, B*, and A** as alternatives to the relevant endpoints/occurrences. COPY bit identity alone is not a universal exact-type theorem; the configured inference rule must identify the intended interpretation and scope. Pointee equality A=A may coexist with unequal pointer qualifiers; A* never collapses with A, A** or subtype B solely through conversion. Interior p+8 requires its own interpretation.
+
+Create ParameterHypothesis P1 owned by F1 and P2 owned by same-entry F2. Storage equality never makes owners interchangeable. Parameter order, split storage pieces, name/type alternatives, bundle versus separate NameHypothesis and membership assessment are reported. Removing F1 support invalidates P1/prototypes requiring it but not P2; manual support cannot rescue P1's mandatory owner. Query fields from the raw endpoint before and after naming it as P1: the underlying stable subject and field candidates remain coherent.
+
+### F27 — Global and enum declarations retain uncertainty
+
+```cpp
+I(0x3400, {lp::LOAD(U(0,4), C(0x9000,8), "ram"),
+           lp::INT_EQUAL(U(8,1), U(0,4), C(2,4)),
+           lp::INT_ZEXT(R(0,4), U(8,1)), lp::RETURN(C(0,8))});
+```
+
+Seed alternative global type/name and enum/member hypotheses. Literal 2/comparison alone does not prove an enum. Explicit enum evidence yields candidates without deleting integer alternatives. Global aliases, overlapping mapped storage, independent name edits, resource withdrawal, selected declaration/header parity and replay use the common lifecycle. If represented by Name/TypeAggregate rather than dedicated kinds, validate the same contract without requiring ontology expansion.
+
+### F28 — OO evidence must be separate from conditional layouts
+
+```cpp
+I(0x3500, {lp::LOAD(U(0,8), R(8,8), "ram"),
+           lp::INT_ADD(U(8,8), U(0,8), C(0x10,8)),
+           lp::LOAD(U(0x10,8), U(8,8), "ram"),
+           lp::operation(PcodeOpcode::call_ind, std::nullopt, {U(0x10,8)}),
+           lp::RETURN(C(0,8))});
+```
+
+Expected pointer-load/dispatch observations and uncertain targets; this pattern alone is not proof of a C++ class/vtable/inheritance. In a later OO extension, supply independent table mapping/receiver adjustment/layout evidence and derive Class/Inheritance candidates with exact supports. Variants p+8 receiver adjustment, multiple base alternatives, conflicting base offsets, cyclic inheritance rejection, support withdrawal and unsupported header representation. The required MVP negative case forbids inheritance inferred merely from F12's differing conditional field sets. Positive OO-extension cases remain registered in the phase ledger as pending until the deferred capability exists.
+
+## 6. Required test cases by category
+
+Stable IDs below identify contracts, not source filenames. Suggested GoogleTest names follow `Hypothesis<Type>.<DescriptiveName>`. The implementation ledger records the eventual exact GoogleTest name, fixture/variant, source, golden path, phase and status for **every row and every section-5 variant**. A row containing a parameter matrix expands into independently named cases/reports. A registered case cannot quietly disappear because a GoogleTest filter matched zero tests.
+
+### 6.1 ID — Canonical identities, immutability and portable codecs
+
+Owner: portable [domain tests](../../core/tests/domain_tests.cppm) and [event codec tests](../../core/tests/event_codec_tests.cppm). These cases use canonical vectors or F01/F18 payloads; they do not need native decoding.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| ID-01 | Freeze canonical vectors for every §23 kind, SubjectRef, resource, support, condition and context | Exact canonical bytes, schema tags, 128-bit IDs and 256-bit digests; round-trip equality, no process-local slots. |
+| ID-02 | Same payload, shuffled unordered evidence; different publication timestamp/run UUID | Hypothesis unchanged; equal recipe unchanged; independent evidence has another recipe; runtime metadata never changes semantic identity. |
+| ID-03 | Swap phi operands or ABI storage pieces; swap SameType left/right | Ordered encodings differ where meaningful; SameType canonical unordered pair is identical; role labels remain exact. |
+| ID-04 | Null/unknown/zero, signed widths, spaces, Unicode name bytes and boundary integers | Values stay distinguishable according to frozen schema; text normalization policy explicit; overflow/malformed encodings fail clearly. |
+| ID-05 | Force equal truncated digest for unequal canonical payloads | Fail closed with collision diagnostic; no overwrite, random suffix, false dedup or partial batch. |
+| ID-06 | Selection, score/name support or component representative changes on F05/F18 | Stable subjects and immutable body/field/graph payload IDs unchanged; new meaning-bearing candidates receive new IDs. |
+| ID-07 | Change graph build/config/prototype/effect inputs and source mapping | New graph/NodeRefs when semantic export changes; exact unchanged export stable; stale node cannot resolve into the new graph. |
+| ID-08 | Recursive type subject references, parameter exact-owner alternatives F26 | Finite deterministic keys; no recursive layout hashing; different owners cannot collapse despite equal storage. |
+| ID-09 | Unsupported schema/minimum reader, corrupted lengths, unknown kind and trailing bytes | Documented reject/preserve policy, bounded decoder diagnostics, no current-format reinterpretation. |
+| ID-10 | Restart, fresh replay, imported branch and rebuilt intern pools | Same stable IDs, scope/content references and canonical bytes; pool slot assignments may differ without semantic change. |
+
+### 6.2 SUP — Support logic, required references and proof safety
+
+Owner: runtime registry tests; use F06 and small explicitly seeded propositions A/B/C/H. Report recipe nodes, not a flattened parent list.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| SUP-01 | H has `(A AND B) OR C`; withdraw A, then C, then restore A only | H survives via C, becomes stale, remains stale until B also valid; chosen valid recipe reported at every step. |
+| SUP-02 | Allocate H without a visible sufficient support; activate empty-parent root | Row alone ineligible; supported only after a valid visible root activation/resource; retry not new evidence. |
+| SUP-03 | DFG has two export recipes but loses exact F_X owner or High CFG | DFG inapplicable regardless of recipe count; F_W cannot substitute ownership. |
+| SUP-04 | Abstract H20 has independent X/W recipes; exact-node tag refers to DFG_X | H20 survives X loss via W; exact-node tag becomes orphaned; anchor versus mandatory NodeRef is visible. |
+| SUP-05 | Conditional C1 evidence offered for unconditional H; equal C1/C2 payloads | Reject insufficient scope or publish scoped claims; no accidental OR weakening through dedup; explicit coverage rule required. |
+| SUP-06 | Self, two-node, existing-plus-new and multi-record staged proof cycle | Atomic rejection with cycle path; publication order does not legitimize cyclic proof; externally grounded summaries allowed. |
+| SUP-07 | Semantic equality cycle and cyclic CFG with independent roots | Allowed; relation/IR cycle does not become proof cycle; deleting last semantic seed kills derived cyclic reachability. |
+| SUP-08 | Withdraw same observed tag twice; retry withdrawn activation; explicit fresh activation | Idempotent withdrawal/retry; old event never revives; new causal activation can restore applicability. |
+| SUP-09 | Invalid role, missing premise/required target or scope mismatch in proposal | Whole invalid batch rejected or explicitly diagnosed according to command atomicity; no orphan current child. |
+| SUP-10 | Forward owners versus premises; reverse required users versus dependent recipes | Correct separate tables and public query results; relation endpoints do not automatically become causal premises. |
+
+### 6.3 IR — Native graph bundle, metadata and provenance
+
+Owner: decompiler semantic export tests and portable graph validation. Use F00/F01/F04/F15–F22.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| IR-01 | F01 export and encode/decode/reload | Exact owner, matching High CFG, schema, assumptions, graph digest; operation/value and adjacency round-trip equal. |
+| IR-02 | Repeated input value in ADD/PIECE or phi | Two distinct operand-use edges, exact ordinal and predecessor; no dedup by source/target pair. |
+| IR-03 | Every supported opcode with legal widths and observable uses (F21) | Original opcode, normalization, input/output roles, signedness/bit range and opaque effects preserved. |
+| IR-04 | Entry/constants/unknown values, alias generations F17 | At most one definition, explicit no-definition kind, distinct SSA versions and storage bit ranges. |
+| IR-05 | F04/F15 decoded CFG differs from transformed High CFG | Phi refers to matching High CFG; mappings are exact/multiple/unknown; raw block IDs never substituted. |
+| IR-06 | Same address has multiple raw/high operations, merged or synthetic operations | Sequence and graph version distinguish nodes; provenance supports many-to-many/unknown origins, not invented unique address. |
+| IR-07 | Serialize large/nonstandard-width constants and non-default spaces | Full bits and declared width survive; no 64-bit truncation or implicit ram/register fallback. |
+| IR-08 | Simplified copy-chain view versus exact native graph | Render/query mapping to exact nodes; semantic outputs unchanged; simplifier never becomes semantic input silently. |
+| IR-09 | Corrupt edge IDs/offsets/counts, phi predecessor, SSA definition or bundle fingerprint | Validator rejects with localized diagnostic; reads stay bounded, malformed graph never published. |
+| IR-10 | Optimizer removes register/LOAD/COPY under seed assumptions | Retained raw ABI/effect observation or explicit unknown; no proof of absence or self-validating prototype. |
+
+### 6.4 CFG — Conditions, precision and route feasibility
+
+Owner: condition/CFG analyzers; F04/F11/F12/F15/F20. Report typed atoms and exact observation/memory-version binding.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| CFG-01 | Straight line, diamond and early return | True/false edge polarity correct; joins OR routes, dominator guard necessary; unreachable access supplies no reachable field. |
+| CFG-02 | `(A AND B) OR (C AND D)` and Boolean normalization | Parentheses/DAG semantics preserved; commutative canonicalization without flattening alternative routes into conjunction. |
+| CFG-03 | Compare equality/inequality, signed/unsigned ordering and typed widths | Correct atoms and supported contradiction proofs; unsupported comparisons remain unknown with reasons. |
+| CFG-04 | True, False, absent unknown and widened True | Four distinguishable results; unknown/widened True never proves unconditional field, disjointness or must-flow. |
+| CFG-05 | Same numeric tag compared on same versus different memory versions/objects | Disjointness only where actual binding/version proof permits; equal text/offset insufficient. |
+| CFG-06 | F04 phi branch, F15 loop and F20 irreducible routes | Exact incoming-edge association, finite guards, explicit precision degradation and feasible zero-iteration path. |
+| CFG-07 | Disjunct/DAG/context budget N-1/N/N+1 and cancelled computation | Exact below supported budget; bounded partial/approximate result beyond; stable diagnostics, no unbounded path enumeration. |
+| CFG-08 | Incomplete indirect/exceptional edge and condition cache invalidation | Unknown reachability retained; affected cache changes on graph/effect/budget input, no stale exact guard. |
+
+### 6.5 MEM — MemoryExpr and conservative memory effects
+
+Owner: memory analyzers/effect overlay; F02/F03/F07/F08/F16/F22.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| MEM-01 | Equivalent affine add/term orders and repeated terms | Equal canonical expression only under sound equal-width bit-vector arithmetic; exact original access sites retained. |
+| MEM-02 | Negative displacement, address wrap, index extension and nonlinear residual | Signed/modular semantics preserved; unsupported affine form remains residual/unknown, no fabricated offset. |
+| MEM-03 | Same address read/write at 1/2/4/8/16-byte widths | Expression shared; access ranges/directions differ; width is not part of address identity or proof of C type. |
+| MEM-04 | F08 must-alias STORE then LOAD | Definite value/tag flow only with reaching-write, range/order and no-clobber evidence. |
+| MEM-05 | Unknown alias, known disjoint, overwrite, LOAD-before-STORE | May/unknown, preserved definite route, replaced route, no backward temporal transfer respectively. |
+| MEM-06 | Partial overlap, path-merged writes, endian bit ranges | Range-specific may/must; whole-value claims only with full covered compatible reaching bytes/routes. |
+| MEM-07 | External call, unsupported userop, INDIRECT, volatile/atomic metadata | Conservative effect barrier; no transparent copy or stale discriminator equality. |
+| MEM-08 | Stack/global/other-space accesses and SameType-only relation | Correct storage observation; no receiver field or must-alias inferred solely from equal type/offset. |
+
+### 6.6 TYPE — SameType inference, reversibility and scoped traversal
+
+Owner: SameType analyzer plus runtime component/query tests. Keep inference tests and manually seeded relation/index tests distinctly named.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| TYPE-01 | F10 real endpoint-binding inference with no seeded equality/prototype; positive type-preservation premise versus ABI-only negative control | Positive must derive exact scoped SameType and expose +0x20 through it; negative must not derive equality from bit/storage binding alone. |
+| TYPE-02 | F26 COPY with no type evidence versus declared equal interpretation | Bit copy alone does not force every exact type; positive derivation names rule, interpretation, evidence and scope. |
+| TYPE-03 | F05 A=B, B=C; reverse query and shuffled relation insertion | Symmetric relation identity, conditional transitivity under compatible scope/level; member sets independent of insertion order. |
+| TYPE-04 | Different objects of same proved type | Component shares fields/types; no same-address/value/alias conclusion; memory effects stay separate. |
+| TYPE-05 | Same numeric value, equal offsets, matching register names | No automatic type/object merge; stable subject/SSA/graph scope distinguish cases. |
+| TYPE-06 | Pointer/pointee/A**/qualifiers/subtype/void* compatibility F26 | No cross-level transitivity; weaker compatibility not exact equality; qualified interpretation policy explicit. |
+| TYPE-07 | A=B under g1, B=C under g2 | A→C route has g1 AND g2; incompatible guards unreachable; unknown compatibility gives may, never unconditional component. |
+| TYPE-08 | Two proofs of A→C with alternative guards | OR of proof routes with exact recipe/guard provenance; weakening only through explicit justified rule. |
+| TYPE-09 | F04 distinct phi origins and F11 two callee contexts | No global p/q union or callee condition overwrite; query returns per-origin occurrence/context associations. |
+| TYPE-10 | Remove bridge B=C; alternate path A=C present/absent | Split only without surviving route; affected component rebuilt; unrelated component untouched. |
+| TYPE-11 | Component representative changes, compaction, reactivation | Stable subjects/field/relation IDs unchanged; disposable labels may change; restored relations reproduce membership. |
+| TYPE-12 | Same-type group of N members, duplicate evidence and giant split budget | Sparse proof spanning set instead of N² relations; no score inflation; staged budget outcome with atomic view. |
+
+### 6.7 FIELD — StructField creation, support lifting and nested bridges
+
+Owner: field interpretation analyzers; F01–F09/F16/F22.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| FIELD-01 | F01 nominated subject plus raw +0x20 read | Width-known/type-unknown candidate with real access recipe; unknown remains visible; numeric displacement alone proves no structure/type/name. |
+| FIELD-02 | Multiple sites with equal subject/payload/scope versus unbound subjects | One field with separate sufficient recipes versus separate fields; no source-site count inflation. |
+| FIELD-03 | Lift Y/W observations to fixed nominated T using alternate equality proofs | Identity anchored to T, proof routes in recipes; removing one route preserves independently supported field. |
+| FIELD-04 | Equal offset/width but distinct type/bit range/scope | Separate immutable alternatives; no dedup by offset alone and no accidental unconditional field. |
+| FIELD-05 | Array expressions F03 and stack/global F22 | Array/storage alternatives or unknown; no arbitrary scalar receiver field at sampled offsets. |
+| FIELD-06 | F07 pointer load bridge versus address-only embedded access | Separate subjects/type levels; no pointer-indirection flattening; embedded interpretation needs declared evidence. |
+| FIELD-07 | Recursive pointer, pointer-width mismatch, handle and clobbered route | Finite stable subjects, supported alternative interpretations; failed bridge does not delete raw observations. |
+| FIELD-08 | F16 bitfield/vector/unaligned access | Correct storage/bit evidence, overlapping candidates; vector span does not force a single vector member. |
+| FIELD-09 | F11/F12 caller/local guards and mutation | Complete supported guard/context retained; unknown memory effect forbids stale discriminated interpretation. |
+| FIELD-10 | SameType split, field rename and last source support withdrawal | Field subject/payload identity stable; contextual query membership changes; exact invalid recipes disappear with correct delta. |
+
+### 6.8 LAYOUT — Aggregates, variants and selected declaration validation
+
+Owner: StructRecovery/variant analyzers and resolver; F05/F09/F12/F27/F28.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| LAYOUT-01 | F05 three-function field collection | Aggregate is a hypothesis on fixed root; exact fields/proofs/read-set, unknown types/extent and partial status preserved. |
+| LAYOUT-02 | Equal aggregate payload via independent relation recipes | One aggregate ID, multiple sufficient recipes; losing one proof may retain it; no component ID in key. |
+| LAYOUT-03 | Add a field while all previous fields remain supported | A completeness/currentness claim is stale via enumeration fingerprint; new aggregate ID; separately partial old candidate may remain valid. |
+| LAYOUT-04 | Conflicting widths/types, vector span and explicit union | Alternatives retained; no implicit union; explicit supported overlap allowed only for capable consumer representation. |
+| LAYOUT-05 | Positive F12 discriminator and default route | Conditional variants with provable disjointness and partial tag coverage; common fields distinguished from variant-only evidence. |
+| LAYOUT-06 | Unknown/overlapping/different-object/mutated guards | No proven discriminated union/inheritance; keep conditional/may alternatives and explanation. |
+| LAYOUT-07 | Extent/alignment/negative offset/bitfield representation errors | Candidate diagnostics and coherent selected hole/alternative; no invalid DataTypeDescriptor or silently padded illegal layout. |
+| LAYOUT-08 | Deterministic selected C/header, recursive references and field order | Same resolution as type query; padding only presentation; unsupported type renders explicit unknown/diagnostic rather than guessed source type. |
+
+### 6.9 CALL — Interprocedural contexts, targets and lazy graphs
+
+Owner: interprocedural graph/summary analyzers; F10/F11/F14/F23–F25.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| CALL-01 | F10 argument/return traversal forward and backward | Exact callsite/target/endpoint mapping, matched context and independent per-function graphs; no prototype prerequisite. |
+| CALL-02 | F14 callers A/B or two callsites in one caller | Tagged A cannot return into B; static callee endpoint has separate occurrences. |
+| CALL-03 | F23 target alternatives, unknown remainder and target growth | Separate scoped flow; must-properties require all feasible alternatives; negative/enumeration dependency invalidates old complete summary. |
+| CALL-04 | F11 inherited guard before/after known/unknown mutation | Exact object binding and effects determine predicate validity; entry-context retained separately. |
+| CALL-05 | Missing/unloaded callee graph, external unresolved target | Endpoint is loadable or explicitly unresolved; no silent empty/no-effect/no-argument result. |
+| CALL-06 | F24 tail and no-return interpretations | Supported tail summary or explicit conservative unresolved result; no fabricated normal-return path. |
+| CALL-07 | F25 recursion/mutual recursion, depth 0/1/N and budgets | Bounded finite summary, explicit widening precision; no cross-return contamination or graph recursion blowup. |
+| CALL-08 | Target/ABI/effect/owner withdrawal and graph replacement | Only affected link/summary/context invalidated; stale link cannot resolve by entry; independent links survive. |
+
+### 6.10 ABI — Machine evidence, inferred parameters and prototype assumptions
+
+Owner: endpoint capture/prototype inference plus portable parameter tests; F10/F14/F22/F26.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| ABI-01 | RCX/RDX/R8/R9 positional raw inputs, unused registers | Endpoint evidence before prototype; register observation alone is not a named/known parameter. |
+| ABI-02 | Windows x64 mixed float/integer positions, XMM returns and varargs duplication | Exact convention candidate, position-aware mapping; no extra independent parameter from mirrored floating evidence. |
+| ABI-03 | Shadow space, fifth stack argument, entry-SP-relative offsets and SP adjustment | Correct endpoint offsets under supplied convention/stack evidence; ambiguous delta stays unknown. |
+| ABI-04 | Hidden return pointer, split storage/bit ranges and endian joins | Ordered pieces and ownership exact; hidden ABI role not mistaken for ordinary receiver/source parameter. |
+| ABI-05 | Competing convention/no-return/variadic interpretations | Alternative prototype/endpoint hypotheses; incompatible assumptions produce resolver diagnostics, not blended signature. |
+| ABI-06 | Seed P0 suppresses raw input; infer P1 then build DFG1 | Raw evidence preserved/unknown; P1 has independent proof, DFG1 cites P1; no P0 self-validation cycle. |
+| ABI-07 | F26 exact parameter owner and name/type alternatives | P1 invalid with F1; P2 unaffected; separate NameHypothesis does not replace body; membership assessment distinct from selected preference. |
+| ABI-08 | Fields query from endpoint, ParameterHypothesis and prototype view | Same underlying scoped recovery subject; no prototype prerequisite or whole-binary scan; stale owner request fails explicitly. |
+
+### 6.11 TAG — Semantic rules, must/may, seed lifetime and promotion
+
+Owner: tag materializer/index; F04/F08/F13–F15/F19.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| TAG-01 | F13 COPY/ADD constant with explicit quantity rule | Definite quantity on justified routes; rule/build/width/overflow assumptions recorded. |
+| TAG-02 | Comparison/mask/cast/truncation/unit conversion/mixed-tag arithmetic | Stop/weaken/change under explicit rules; no indiscriminate propagation or SameType inference. |
+| TAG-03 | F04 phi with one/all/no feasible tagged origins | May versus definite under route coverage; infeasible origins excluded using real proof. |
+| TAG-04 | F08 STORE/LOAD and alias/range/barrier variants | Definite only with full memory proof; tag on address/object distinct from tag on contents. |
+| TAG-05 | F14 matched call/return and F23 alternative targets | Scoped occurrences; no B contamination or definite result from one possible target alone. |
+| TAG-06 | F19 last seed removed, second seed survives, cyclic region | No self-sustaining derived tags; surviving external seed's covered outputs retained. |
+| TAG-07 | Display-only materialization, then durable edit/pin of derived target | Display adds no path-per-event explosion; promotion retains exact hypothesis/support/blob closure before reference. |
+| TAG-08 | Evict materializer, unavailable old rule and orphaned seed graph | Promoted result/history recoverable; unpromoted regeneration only with exact available inputs/rule; orphan intent preserved, no guessed remap. |
+| TAG-09 | Tag search direct/derived/current/stale, partial cold partitions | Snapshot/precision/completeness and lazy explain explicit; sparse postings, repeat query/rerun no semantic-event growth. |
+
+### 6.12 LIFE — Selection, withdrawal, exclusion, history and retention
+
+Owner: runtime/project/replay; F06/F18/F19. These are separate operations, not interchangeable names for deletion.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| LIFE-01 | Select F2 instead of F1 | F1/owned graphs still supported/queryable; selected aliases/caches/resolution switch atomically. |
+| LIFE-02 | Publish another tool/body candidate without replacement | Old supported candidate remains; version change alone causes no support cascade. |
+| LIFE-03 | Withdraw one versus last function support F06 | Exact graph required-reference closure; independently supported abstract fields survive as specified. |
+| LIFE-04 | Exclude/pin/unpin unsupported versus supported candidate | Knowledge retained; pin never resurrects missing owner; explicit coherent hole if infeasible. |
+| LIFE-05 | Lose required field/relation versus only one aggregate recipe | Exact membership requirement enforced; alternate valid recipe retained; new reduced aggregate has new ID. |
+| LIFE-06 | Large cascade paused/cancelled at staging hook | Readers see old consistent head with catching-up status; no new parent withdrawal paired with current old descendants. |
+| LIFE-07 | Reactivation new tag versus retransmit old tag | New support may restore same semantic IDs; replayed withdrawn tag does not restore. |
+| LIFE-08 | Evict hot graph/index/source pages with active leases | Semantics unchanged; readers safe; retained authoritative payload untouched; reload exact IDs. |
+| LIFE-09 | BEFORE historical snapshot after withdrawal/eviction/reopen | Exact old graph/NodeRefs/support/selection accessible from retained bytes, no current decompiler substitution. |
+| LIFE-10 | Annotation target disappears or ambiguous remap | User intent preserved as orphaned; propagation/selection not current; explicit checked remap required. |
+
+### 6.13 INC — Read sets, replacement publications and scheduling
+
+Owner: real coordinator/scheduler publication seam; controlled workers and deterministic barriers, no timing sleeps. F05/F06/F19/F23/F25 provide semantic inputs.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| INC-01 | New H40 added to known T while H20/H30 remain live | Field-partition subscription fires; old complete-layout recipe stale; new aggregate contains all fields; unrelated subjects not scheduled. |
+| INC-02 | New SameType/target/body candidate affects an enumeration or inferred absence | Relevant content fingerprint changes; selection/complete summary reruns even with all old positive parents valid. |
+| INC-03 | Two workers read same relevant partition; one changes it before other commits | Stale proposal rejected/retried for that work; no outdated complete result published. |
+| INC-04 | Unrelated project partition changes while worker computes | Relevant read-set valid; commit accepted without global-revision retry. |
+| INC-05 | Completed producer run outputs {A,B}, next outputs {A,C} | Retire only old producer/scope activation for B; C added, equal A not duplicated; user/other-producer support for B survives. |
+| INC-06 | Cancel/fail/budget-incomplete replacement at several work stages | Prior completed publication set retained; read-set staleness still explicit; partial append never claims completed scope. |
+| INC-07 | Producer scope changes, empty completed output, concurrent producers | Explicit scope boundaries; empty completed set legitimately retires that scope; no cross-scope/user deletion. |
+| INC-08 | No-op rerun/duplicate WorkKey and feedback fixed point | Work coalesced, finite convergence, no new durable semantic events/assessments from equal inputs. |
+| INC-09 | Backpressure/cancellation and dependency prerequisite failure | Bounded queue, clear outcome/remediation, no orphan jobs/half-publications; active context propagated. |
+| INC-10 | Replay committed analysis outputs with analyzer spy that fails if invoked | Replay reconstructs deterministic materializations only; no fresh analysis/decompiler calls or new events. |
+
+### 6.14 RES — Coherent resolution, assessment and preference semantics
+
+Owner: runtime resolver; small reference solver exhaustive on finite fixtures, F05/F09/F18/F26.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| RES-01 | Highest-scored candidates mutually incompatible | Coherent admissible subset, not independent max(score); required references and selected assumptions satisfied. |
+| RES-02 | H has recipe using incompatible F2 and independent recipe compatible with F1 | Resolver chooses compatible sufficient recipe; H can survive through latter, cannot cite incompatible recipe silently. |
+| RES-03 | Competing overlapping bodies with declared shared-tail/overlap policy | Policy-specific legal result, stable tie-break and explanation; no universal overlap ban. |
+| RES-04 | Conflicting hard pins in one type/function component | Explicit local hole/conflict; unrelated components/query navigation remain usable. |
+| RES-05 | Soft preference, exclusion, unscored/correlated evidence, contradictory assessments | Belief/ranking/support/preference axes separate; repeat correlated observation not probability inflation; selected not confidence=1. |
+| RES-06 | Same inputs repeated; unrelated global event or component-label change | Same resolution ID/content/read-set; no event per query; own output excluded from dependency fingerprint. |
+| RES-07 | Select P1 while graph assumed incompatible P0 | Old DFG remains supported alternative; selected decompile requests compatible graph/rebuild or explicit unavailable result. |
+| RES-08 | Change policy/version or candidate set/required recipe | New resolution where meaning/read-set changes; selected C/header/query references consistent; partial hole explicit. |
+
+### 6.15 STORE — Handles, compact storage, leases and concurrency safety
+
+Owner: runtime store tests; F06 and constructed small registry. No raw use-after-free test should deliberately dereference freed memory; use validated APIs plus available memory instrumentation.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| STORE-01 | Reuse slot after generation change, replace store epoch | Stale handle rejected; stable ID lookup still correct; no handle serialized as semantic ID. |
+| STORE-02 | Compact while old SnapshotLease/ArtifactLease pins pages | Old readers see their immutable mapping; new readers new epoch; no page reuse under lease. |
+| STORE-03 | Release leases, evict and reload | Physical caches reclaimed when permitted; retained payload/IDs/current eligibility unchanged. |
+| STORE-04 | Writer applies staged cascade while readers pin snapshots | Each read wholly old or new; no mixed support/component/selection; deterministic barrier trace. |
+| STORE-05 | Branch overlays and multiple active snapshots share one immutable H | No mutable branch/selected flags on shared row; isolated activation/applicability state. |
+| STORE-06 | Append deltas/compaction and bidirectional CSR reference scan | Correct forward/reverse edges/counts through compaction; no rebuild/copy of every map for each append. |
+| STORE-07 | Lease pressure/backpressure/expired page cursor | Explicit bounded resource behavior and refresh error; no unbounded pinned-history memory growth. |
+
+### 6.16 INDEX — Complete query coverage and cache parity
+
+Owner: runtime typed query/index tests. Parameterize every §15 index against an independent bounded scan of the same small fixture ledger.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| INDEX-01 | Kind/subject/address/body candidates and owned children F18 | All matching alternatives, proper resource/space/owner scope; selected view remains singular independently. |
+| INDEX-02 | Mandatory users, recipe premises/dependents and producer sets F06 | Both directions exact including alternate recipes and disappeared output; no flattened universal parent list. |
+| INDEX-03 | NodeRef fields/tags/source-address postings F01/F14/F17 | Graph version scoped, original provenance retained; sparse empty case works without per-node allocations. |
+| INDEX-04 | Scoped SameType/field query before/after split/addition | Correct sorted fields/routes/precision/read fingerprint; stale component cache detected, no prototype prerequisite. |
+| INDEX-05 | Hot/cold/lazy/rebuilt index parity including SQLite rebuild | Identical semantic membership/order/cursors within same snapshot; cold missing data not disguised as complete empty result. |
+| INDEX-06 | Paginate 0/1/N limit, byte cap, snapshot change and deleted target | No duplicate/omitted results; deterministic cursor validation, explicit expiry/completeness and empty-page semantics. |
+
+### 6.17 HIST — Log, retained blobs, transactions and replay
+
+Owner: [runtime tests](../../runtime/tests/runtime_tests.cppm), [replay tests](../../tests/replay/replay_tests.cppm), project persistence tests. Use F06/F09/F18/F19; parameterize fault boundaries in section 8.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| HIST-01 | Same durable scenario via live apply, fresh replay, valid checkpoint+suffix, SQLite rebuild | Exact hypotheses/recipes/activation/applicability/resolution/query output and blob digests equal; no analyzer execution during replay. |
+| HIST-02 | Inject crash/failure around every blob/log/SQLite/epoch/notification boundary | Before commit none of batch visible; after durable commit whole recorded outcome recoverable; no impossible partial override/selection. |
+| HIST-03 | Missing/corrupt retained committed graph/resource/condition blob | Explicit integrity failure with affected stable reference; no current-tool regeneration or silently repaired meaning. |
+| HIST-04 | Partial tail, corrupt complete frame/count/digest and legacy singleton records | Uncommitted tail handled by declared policy; committed corruption error; legacy bytes decoded without reinterpretation. |
+| HIST-05 | Lost ACK/projection-behind; retry same versus new command ID | Same ID returns recorded action/outcome, no duplicate activation; committed history never claimed rolled back after SQLite failure. |
+| HIST-06 | Cancellation before and after durable boundary | Discard precommit staging; complete/recover postcommit outcome; no cancellation hiding a durable committed batch. |
+| HIST-07 | Invalid checkpoint head/schema/reducer/materializer/blob coverage | Checkpoint rejected with reason; correct replay fallback or integrity error; no skipped events. |
+| HIST-08 | Historical stale graph reopened after hot/cache deletion and unavailable current tool | Exact retained payload readable; history unaffected by current runtime configuration or decompiler availability. |
+| HIST-09 | Promotion of lazy tag/resolution referenced by durable user command | Required closure in same/prior committed batch; replay after materializer removal preserves the reference. |
+| HIST-10 | Prepared orphan blob, active leases and retained branch/user roots | Only unreferenced prepared/cache copies collectible; MVP never physically removes retained authoritative payload. |
+
+### 6.18 EDIT — Durable additive user operations and source remapping
+
+Owner: [project tests](../../runtime/project/tests/project_tests.cppm) and backend source mutation/RPC tests; F09/F18/F26.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| EDIT-01 | F09 field+compatible aggregate+preference override | Atomic new candidates/resolution; original automatic fields/support untouched; coherent generated header/type API. |
+| EDIT-02 | Function/field/parameter name or type edit, then analyzer rerun/reopen | Durable user support retained; body/type unaffected where separate NameHypothesis; new meaning-bearing candidate only where appropriate. |
+| EDIT-03 | Remove preference versus exclude versus withdraw user support | Different candidate/support/selected deltas, no destructive conflation. |
+| EDIT-04 | Stale source node/line/snapshot; same address now another candidate | Reject or offer checked remap; never edit replacement by entry/local ID alone. |
+| EDIT-05 | Remap exact/ambiguous/unmapped/optimized-away source target | Explicit mapping and retained old intent; ambiguous requires selection, no guessed current annotation. |
+| EDIT-06 | Unsupported arbitrary C text edit versus valid semantic command | Overlay retained as uninterpreted text or documented reject; no binary-semantic proof invented. |
+| EDIT-07 | Durable edit of lazy derived field/tag/resolution | Promotion/closure verified before event reference; crash cannot expose only preference or dangling derived target. |
+| EDIT-08 | Expected relevant read-set changes versus unrelated change | Stale relevant edit rejected; unrelated revision may succeed under declared contract; command idempotency preserved. |
+
+### 6.19 CAND — Candidate preservation and selected compatibility
+
+Owner: candidate discovery seam/project/decompile tests; F18.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| CAND-01 | Two same-entry/overlapping discovery proposals before legacy carving | Both candidate bodies preserved with source provenance; post-loss map wrapper cannot claim completeness. |
+| CAND-02 | Equal candidate by two independent discovery producers | One immutable F, two recipes; withdrawing one leaves other valid. |
+| CAND-03 | Explicit F2 decompile while F1 selected | Exact F2 provider/assumptions/artifact identity; no cache/source-map overwrite of F1. |
+| CAND-04 | Switch selected F, then withdraw old owner, replay and reopen | Selection versus lifecycle separation; candidate/selected APIs agree with each snapshot. |
+| CAND-05 | Stale entity mapping, missing explicit ID or wrong resource space | Explicit diagnostic, no silent address fallback; interval lookup retains all scoped alternatives. |
+| CAND-06 | Multiple graph/config/prototype versions for one F | Exact version alternatives, correct compatible selected graph and source-map request; graph IDs never alias. |
+
+### 6.20 API — Backend RPC and visualization data contracts
+
+Owner: [backend RPC integration tests](../../runtime/rpc/tests/backend_service_integration_tests.cppm). Names in integration-plan §20 are proposed; tests bind to actual documented API when implemented and update [API.md](../../runtime/rpc/API.md).
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| API-01 | Candidate/get/owner/premise/dependent/explain queries | Stable ID/kind/subject/owner/snapshot, support/selection axes and bounded explanation; no dense handles or bare condition pool IDs. |
+| API-02 | Same-entry select and candidate-specific versus friendly source URI | Distinct exact artifacts; selected alias, map and snapshot switch together; alternatives accessible. |
+| API-03 | Follow call argument/return link F14 with chosen context | Exact callee graph/node/context, matched return; unresolved/loadable endpoint explicit. |
+| API-04 | Fields-for-raw-endpoint and tag locations before prototype | Actual sorted fields/routes/guards, direct/derived/precision/completeness; no prerequisite error solely for absent prototype. |
+| API-05 | Graph/explain byte/item/depth limit, cold partition and empty result | Explicit partial/completeness/cursor; real encoded byte cap; no full-project graph response or silent truncation. |
+| API-06 | Stale/expired/foreign snapshot/cursor, graph-local node collision F17 | Typed clear error/refresh guidance; never combine epochs or substitute graph by address. |
+| API-07 | Committed-projection-behind, idempotent retry and conflict hole | Correct commit/publication state/resolution/diagnostics; client can distinguish recorded action from uncommitted failure. |
+| API-08 | Existing selected query/source/type/header payloads across authority cut | Backward-compatible selected semantics or deliberate documented version change; exact candidate/resolution metadata available. |
+
+### 6.21 MIG — Deterministic migration and one write authority
+
+Owner: project/replay tests. Use tiny legacy event sequences plus F18; no broad analyzer run needed except an explicit seam smoke test.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| MIG-01 | Legacy F revision 1 -> revision 2 -> rename -> type edit | Import one current interpretation per live entity at cut; previous revisions historical, not all simultaneous alternatives. |
+| MIG-02 | Repeat import, change iteration order, interrupt/resume | Deterministic manifest/IDs/mapping and atomic authority exposure; no duplicate candidates or half-migrated kind. |
+| MIG-03 | Kind in shadow, then switched, while other kind remains legacy | Explicit per-kind authority; shadow data removable before cut; selected tables downstream after cut. |
+| MIG-04 | Every legacy command/analyzer/RPC writer after cut | Translates into one hypothesis commit lane; forbidden independent canonical overwrite detected by spy/authority guard. |
+| MIG-05 | Existing live process-local edit versus an already lost historic edit | Translate identifiable live edit once; record inability to recover previously lost data without inventing it. |
+| MIG-06 | Old reader opens new schema; supported rollback adapter | Fail clearly if incapable, never write mixed history; rollback preserves new durable bytes and user knowledge. |
+| MIG-07 | Original selected/decompiler integration fixtures in shadow/cut modes | Baseline compatibility maintained or exact intentional changes reviewed; no blanket golden regeneration. |
+
+### 6.22 BRANCH — Causal histories, observed withdrawal and merge
+
+Owner: runtime/replay, phase 10; F06/F09/F18. File-system worktree creation is not a branch-semantics test. Use in-process causal heads and explicit payload exchange.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| BRANCH-01 | A withdraws inherited tag t1; B merely retains t1 | Merge t1 inactive; retained inherited support is not a fresh activation. |
+| BRANCH-02 | A withdraws t1; B independently adds t2 | One H, t1 inactive/t2 active, applicability via t2; a branch not seeing withdrawal unchanged. |
+| BRANCH-03 | Concurrent equal H/recipe actions; import same EventId twice | Semantic dedup, independent evidence preserved, event import idempotent; correlation groups retained. |
+| BRANCH-04 | Competing concurrent hard pins/name/layouts | Both intents/candidates retained; explicit component conflict; no timestamp/append-order winner. |
+| BRANCH-05 | Later action supersedes named observed conflicting preferences | Conflict resolved causally, losing candidates still queryable; unobserved concurrent intent not silently removed. |
+| BRANCH-06 | Concurrent completed producer outputs/withdrawals | Only observed activations retired; merge does not delete unseen branch outputs; subsequent merged-scope replacement explicit. |
+| BRANCH-07 | Valid topological replay order permutations and multi-parent merge | Equal scoped support/resolution/conflicts independent of unrelated append order, clocks and node scheduling. |
+| BRANCH-08 | Missing transferred blob/incompatible resource-key namespace/revert | Transfer/verify closure before merge commit or reject; explicit namespace mapping; revert adds operations, no history edits. |
+
+### 6.23 DECL — Remaining recovered declarations and common lifecycle
+
+Owner: portable declaration contracts/semantic adapters; F27/F28.
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| DECL-01 | Global/name/type alternatives, overlapping mappings and enum evidence F27 | Common ID/support/assessment/selection/replay machinery; ordinary literal alone no enum proof. |
+| DECL-02 | Variant field sets and pointer dispatch F12/F28 without OO evidence | No inheritance/class proof solely from branch layouts or indirect-load pattern. |
+| DECL-03 | Later Class/Inheritance positive evidence, conflicts and withdrawal F28 | Exact subjects/base offsets/evidence; coherent partial selection, no cyclic/unsupported layout rendering; pending until extension exists. |
+| DECL-04 | Every §23 kind subjected to common ID/support/required-ref/edit/retention matrix | No independent semantic island or special-case deletion bypass; deterministic local IR/pools not millions of heavyweight hypotheses. |
+
+### 6.24 TELE — Structured telemetry and context propagation
+
+Owner: runtime/semantic integration tests using a recording exporter instead of a real Collector. Follow [telemetry API](../../runtime/telemetry.cppm) and [observability contract](../../docs/OBSERVABILITY.md).
+
+| ID | Input/action | Expected report contract |
+|---|---|---|
+| TELE-01 | Export/analyze/publish/resolve/query meaningful boundaries | Required spans and bounded producer/kind/stage/count/result attributes; report semantic span topology, excluding generated trace IDs/timing. |
+| TELE-02 | Queued work, retries, RPC and cancellation | Active trace/operation context propagated; correct parent/link relationships and failure categories. |
+| TELE-03 | Malformed input, support cascade, blob corruption/projection-behind | Sanitized structured diagnostics and outcome; failed RPC trace/operation correlations available without payload logging. |
+| TELE-04 | 100K-node work or large cascade | Aggregate/stage telemetry, no per-item hot-loop span/log explosion; no raw binary, payload, tokens, user text secrets or indexed high-cardinality labels. |
+
+### 6.25 PROP — Deterministic property, model and metamorphic tests
+
+Owner: existing owning GoogleTest targets. Use fixed recorded seeds and finite generated inputs; no new external property-test dependency is required. A failure shrinks to a small reproducible fixture/report and records the generator/schema seed, not just `random test failed`.
+
+| ID | Generated action | Independent expected relation |
+|---|---|---|
+| PROP-01 | Small acyclic support recipes with random activate/withdraw/new-tag actions | Reference least supported closure equals production at every step, including required refs and scope. |
+| PROP-02 | Scoped equality graphs; add/remove bridges and alternate proofs | BFS reference routes/member sets with guard conjunction/alternative OR equal actual; context-insensitive cache excludes conditional relations. |
+| PROP-03 | Small legal CFG/register programs with diamonds/loops | All finite bounded concrete paths versus must/may summaries; approximations sound, phi edge mapping exact. |
+| PROP-04 | Affine expression reassociation/copy insertion and legal term permutations | Equal expressions/recovery outputs when transformation preserves widths/modular semantics; sign/truncation counterexamples remain different. |
+| PROP-05 | Live/fresh/suffix/rebuild and valid branch replay permutations | Same semantic report projection, IDs/support/selected choices; event causality not erased by sorting. |
+| PROP-06 | Small incompatible candidate sets with explicit policy | Brute-force admissible-set oracle checks closure/constraints/holes; MVP need not maximize global objective unless policy promises it. |
+| PROP-07 | Evict/reload/compact/change worker order without semantic input change | Results identical, handles obey lifetime, no duplicate durable output; added independent support preserves eligibility. |
+| PROP-08 | Rename display labels or use another graph with same local IDs | Semantic outputs invariant to display name but scoped to exact graph; changing owner/guard/width changes relevant identity/result. |
+
+### 6.26 PERF — Scale, operational limits and measured process costs
+
+Owner: opt-in GoogleTest stress/benchmark-labelled targets with separate live measurement artifacts. Deterministic correctness summaries still compare to Markdown goldens. **Do not compare wall time/RSS byte-for-byte with a golden**: measure them, evaluate configured gates and write a companion Markdown/CSV artifact. Establish hardware/build/cache baselines before making provisional numbers hard CI failures.
+
+| ID | Dataset/work | Gate or required evidence |
+|---|---|---|
+| PERF-01 | H=1M, D=1.5M, P=4M, R≈0.5M with realistic keys/strings/support multiplicity | Full hot registry/index/allocator subtotal against provisional 250 MB; subsystem allocations plus total RSS/working set and disk reported. |
+| PERF-02 | Claim-ID/address index construction at 1M | Provisional <10 s baseline-class gate; exact deterministic result digest; include full-key/load-factor/capacity cost. |
+| PERF-03 | 10K affected recipes with small local components | Provisional warm p95 <100 ms; unaffected partitions/work untouched; atomic published closure. |
+| PERF-04 | Giant SameType bridge split, many alternate routes and pinned reader | Size-sensitive latency/memory and bounded staging; no promised constant-time split or mixed state. |
+| PERF-05 | 100K-node graph with declared edge/provenance/effect counts | Provisional persist/reload <2 s; slice ≤10K nodes/20K edges p95 <100 ms and actual encoded response ≤8 MiB unless approved configuration differs. |
+| PERF-06 | Fields query component 10K members/1K fields; explain/tag pages | Provisional warm p95 <50 ms; bounded public queries, no full-binary scan; cardinality/index/cache statistics. |
+| PERF-07 | Checkpoint +100K-event suffix, cold replay and SQLite rebuild | Provisional open <10 s baseline; full cold replay/blob validation/rebuild separately measured, progress and lazy graph loads recorded. |
+| PERF-08 | No-op reruns, batched 1M appends, 10M-shaped partially resident registry | No semantic event inflation or full-map copy per item; hot/cold residency, transactions, total disk and load counts. |
+| PERF-09 | Many snapshots/branches, cold graphs and backpressured workers | Peak memory and pin pressure bounded under declared policy; sparse overlays and stage telemetry, no unbounded queue/history-page retention. |
+
+Record compiler/toolchain/build mode, declared hardware class, seed/distribution/cardinalities, warm/cold state, sample count, p50/p95/p99, maximum, allocation/capacity/RSS, disk and timeouts. Use finite command/CTest timeouts. Normal fast suite retains small correctness companions; large stress runs happen at scale milestones and final scale acceptance, not on every edit.
+
+## 7. Worked report contract: function-support withdrawal
+
+This is a **design illustration of required report content**, not generated native output or a checked-in golden. The implemented report adds actual stable IDs, all operation/edge tables and actual native topology. Readable aliases below are labels only. Use F05/F06 programs and these declared supports:
+
+- F_X has root activation `t_X`; HighCFG_X/DFG_X require F_X. DFG_X also requires its exact High CFG.
+- F_W independently supports the lifted unconditional H20 on fixed abstract T_ROOT. The W-to-T_ROOT binding has independent valid support and does not require F_X or DFG_X.
+- H20's sufficient recipes are dX(access_X) OR dW(access_W). Its payload has no mandatory X NodeRef/guard. An exact-node Ammo seed on DFG_X does require that graph.
+- Root-to-Y equality R_RY has one recipe consuming DFG_X/DFG_Y and the exact binding evidence. Y-to-Z equality R_YZ is independently supported. These are same **pointee type** relations, not same-object assertions.
+- H30 on T_Y and H40 on T_Z retain their independent local source supports.
+- S_full proposes the nominated-root partial layout containing H20/H30/H40. Its only sufficient recipe uses R_RY and R_YZ as joining proofs, plus field/relation enumeration fingerprints. Completeness is not asserted merely from these accesses.
+
+### 7.1 Input CFG/DFG visual slices
+
+For X the decoded input has one block and a return. The matching High CFG is drawn separately even if it also has one block:
+
+```mermaid
+flowchart LR
+    DX["Decoded X: +0x20 read; return"] --> EX["Decoded exit"]
+    HX["Matching High CFG X block"] --> EH["High exit"]
+```
+
+Its semantic DFG slice distinguishes address and loaded content:
+
+```mermaid
+flowchart LR
+    P["X entry p: pointer interpretation"] -->|"input 0"| ADD{"INT_ADD"}
+    C["constant +0x20, width 8"] -->|"input 1"| ADD
+    ADD -->|"definition"| ADDRESS["effective address p+0x20"]
+    ADDRESS -->|"LOAD address input"| LOAD{"LOAD ram, width 4"}
+    LOAD -->|"definition"| VALUE["loaded scalar, type unknown"]
+    VALUE --> RET["return endpoint / observed use"]
+```
+
+The report also shows any optimized forwarding/copy removal and raw-to-high map; this illustrative slice does not require a synthetic COPY or RETURN node to survive optimization. The actual extension/return width from F05 is preserved in its exact edge table.
+
+### 7.2 BEFORE hypothesis/support graph
+
+```mermaid
+flowchart TD
+    FX["F_X: supported"] ==>|"required owner"| GX["HighCFG_X: applicable"]
+    FX ==>|"required owner"| DX["DFG_X: applicable"]
+    GX ==>|"required High CFG"| DX
+    FW["F_W: supported"] ==>|"required owner"| DW["DFG_W: applicable"]
+    DX --> PX["dX: X access and binding"]
+    DW --> PW["dW: W access and independent binding"]
+    PX --> H20["H20 on T_ROOT: width 4, unknown type"]
+    PW --> H20
+    DX --> PR["dRY: exact X/Y binding evidence"]
+    DY["DFG_Y: applicable"] --> PR
+    PR --> RRY["R_RY: T_ROOT = T_Y, pointee level"]
+    RRY --> PS["dS: AND of fields, joining proofs and read set"]
+    RYZ["R_YZ: independently supported"] --> PS
+    H20 --> PS
+    H30["H30 on T_Y"] --> PS
+    H40["H40 on T_Z"] --> PS
+    PS --> SF["S_full: partial aggregate on T_ROOT"]
+    DX ==>|"required exact graph target"| TAG["Ammo user seed on X value"]
+```
+
+Before query `fields(T_ROOT)` gives `{H20,H30,H40}` with relation proof routes; unconditional type component is `{T_ROOT,T_Y,T_Z}`. It says nothing about object aliasing. The report lists dX/dW separately rather than presenting both as universally required parents of H20.
+
+### 7.3 Action and AFTER
+
+Command `withdraw_X` withdraws the observed last activation t_X and commits support closure atomically. It does not delete F_X or its historical graph bytes.
+
+```mermaid
+flowchart TD
+    FX["F_X: last activation withdrawn"] ==>|"required owner unavailable"| DX["DFG_X / HighCFG_X: inapplicable"]
+    DX --> PX["dX: invalid"]
+    DX --> PR["dRY: invalid"]
+    PR --> RRY["R_RY: stale"]
+    DW["DFG_W: still applicable"] --> PW["dW: valid"]
+    PW --> H20["H20: still supported"]
+    RRY --> PS["dS: invalid"]
+    PS --> SF["S_full: stale current recipe"]
+    H20 --> PN["new completed partial recovery recipe"]
+    PN --> SP["S_partial: H20 only, new ID"]
+    DX ==>|"required NodeRef unavailable"| TAG["Ammo intent retained; current target orphaned"]
+    DX -.-> HIST["Exact historical graph payload retained"]
+```
+
+During staging, a reader still sees the entire BEFORE state/head with catching-up status. On publication it sees the entire AFTER closure. S_partial may be produced in a later completed analysis batch; between those batches current resolution reports a hole/stale aggregate rather than treating S_full as current. The report must show the real publication steps instead of pretending inference happened inside withdrawal replay.
+
+### 7.4 Required DELTA tables and queries
+
+| Object/recipe | BEFORE | AFTER withdrawal publication | AFTER completed targeted recovery |
+|---|---|---|---|
+| F_X / HighCFG_X / DFG_X | Supported/applicable | F_X unsupported; exact children inapplicable | Unchanged inapplicable; historical payload retained |
+| dX / dW | Both valid | dX invalid; dW valid | Unchanged |
+| H20 ID and payload | Supported via dX OR dW | Same ID/payload, supported via dW | Same |
+| R_RY / R_YZ | Both supported | R_RY stale; R_YZ supported | Unchanged |
+| Components | {T_ROOT,T_Y,T_Z} | {T_ROOT}; {T_Y,T_Z} | Unchanged |
+| H30 / H40 local hypotheses | Supported | Still supported; no root joining route | Still supported outside root query |
+| S_full | Applicable via dS | Sole recipe invalid; historical candidate retained | Still stale |
+| S_partial | Absent | Not yet produced | New immutable H20-only partial aggregate |
+| Exact-node Ammo seed | Applicable user target | Intent retained, orphaned; derived X associations inapplicable | No automatic remap |
+| Selected root layout | S_full if policy allows unknown types | Explicit local hole until valid alternative/recovery | S_partial under declared policy |
+| `fields(T_ROOT)` | H20/H30/H40 | H20 only, matching closure | H20 only |
+| `fields(T_Y)` | H20/H30/H40 via joining routes | H30/H40 | H30/H40 |
+| Historical BEFORE query | Original complete BEFORE view | Same exact BEFORE view | Same exact BEFORE view |
+
+Follow-up separate cases withdraw dW: H20 then becomes stale and S_partial loses its constituent. A fresh t_X2 activation can restore F_X/its exact graphs and relation recipes when all inputs remain valid; restored selection/aggregate scheduling is recorded separately. Retransmitting t_X cannot do this. A pin never does it. Rebuild SQLite/fresh replay must reproduce the **recorded batches**, not secretly execute recovery analysis to create unrecorded S_partial.
+
+## 8. Fault-injection and mutation matrix
+
+### 8.1 Durable commit fault points
+
+HIST-02 expands into a parameterized GoogleTest matrix. Use deterministic injected I/O failures and, for actual process-crash recovery, a bounded child-process fixture with a named fault point. Reports include the durable file/event ledger, reopened current/historical semantics, client outcome and retry outcome. Avoid wall-clock races/sleep-based crash timing.
+
+| Fault point | Recovery/result required |
+|---|---|
+| Validation or projection staging | No durable action; original head unchanged; exact rejection reason. |
+| Blob temp creation/write/digest verification | No committed event naming incomplete blob; cleanup/orphan policy explicit. |
+| Blob flush/rename, before event batch | No action visible; any durable prepared orphan is eligible only under reference-root checks. |
+| Event header, middle event, last event before terminal marker | Incomplete batch tail unexposed; old head, no partial user override. |
+| Terminal marker/count/digest torn or inconsistent | Incomplete tail versus committed corruption distinguished; no permissive partial replay. |
+| Complete marker written, commit flush in progress/fails, ACK absent | Durability may be outcome-unknown: recovery accepts a fully persisted valid committed batch or none; never a subset. Simulate both persisted and lost unsynced bytes. Retry consults recorded command identity. |
+| Durable commit flush succeeded; SQLite transaction not started | Committed but projection behind; retain actual old read head until catch-up, then whole new batch. |
+| SQLite apply/checkpoint update or commit fails | Durable history preserved; retry/catch-up/rebuild yields exact recorded batch; never report durable rollback. |
+| In-memory epoch publication interrupted | Queries see only consistent epochs; reopened state reconstructed from committed history. |
+| Notification/event-bus delivery fails | Commit retained; notification retriable by stable committed IDs; no duplicate hypotheses/action. |
+| Client receives no ACK after successful publication | Same command retry returns recorded outcome; no new assertion tag. |
+| Committed retained blob missing or checksum corrupt | Integrity error, not recomputation with today's tools or partial successful open. |
+
+Bounded child fixtures cover true process termination; injectable failures cover precise semantic transitions cheaply. Windows flush/rename behavior must match the implementation's declared filesystem durability contract. If an OS/storage guarantee cannot be simulated or tested, document that residual limitation rather than claiming power-loss proof.
+
+### 8.2 Representative mistakes that tests must detect
+
+Use test-scoped fault adapters or an isolated mutation-testing build; do not leave mutations in production code or update a golden to accept one. Each mutation is expected to fail an owning report/invariant/oracle check.
+
+| Deliberate defect | Minimum detecting cases |
+|---|---|
+| Flatten alternate recipes into universal AND, or treat recipe premises as OR | SUP-01, F06, PROP-01 |
+| Ignore mandatory function/graph owner | SUP-03, LIFE-03, ABI-07 |
+| Merge by field offset or mutable component label | ID-06, FIELD-02/04, TYPE-10/11 |
+| Ignore type level/scope or treat compatibility as equality | TYPE-06/07/09, F26 |
+| Swap phi inputs/predecessor mapping or dedup repeated operands | IR-02/05/09, CFG-06, F04 |
+| Replace unknown/overapproximate guards with exact True | CFG-04/07, LAYOUT-06 |
+| Match returns only by callee node | CALL-02, TAG-05, F14 |
+| Treat equal memory expressions as a reaching write despite clobber | MEM-05/06/07, TAG-04, F08 |
+| Carry stale discriminator predicate after mutation | CFG-05, CALL-04, FIELD-09, F11 |
+| Keep cyclic tags alive after deleting final external seed | TAG-06, SUP-07, F19 |
+| Track only positive parents or retire outputs on cancelled run | INC-01/02/06, LAYOUT-03, F23 |
+| Select independent maxima without compatible recipe closure | RES-01/02/04, F09/F18 |
+| Retry creates another action; SQLite failure erases durable commit | HIST-02/05, API-07 |
+| Replay calls current analyzers or deletes authoritative stale blobs | INC-10, HIST-01/03/08 |
+| Import every legacy revision as a candidate; permit dual writer | MIG-01/04 |
+| Concurrent withdrawal loses to inherited activation or timestamp pin | BRANCH-01/04/07 |
+| Friendly address source/cache key overwrites another candidate | CAND-03, API-02/06, F18 |
+| Renderer omits one hypothesis/edge/error/precision column | Report infrastructure checks plus corresponding complete golden/oracle |
+
+## 9. Implementation ownership, sequence and validation workflow
+
+### 9.1 Keep tests with the contract they own
+
+Use current test roots and verified repository source paths:
+
+- **Core:** [domain](../../core/tests/domain_tests.cppm), [event codecs](../../core/tests/event_codec_tests.cppm), [low p-code](../../core/domain/low_pcode.cppm), [PcodeOp](../../core/domain/pcode.cppm), [DecodedInstruction](../../core/domain/decoded_instruction.cppm), [Decompilation](../../core/domain/decompilation.cppm). Own portable key/reference/codec/graph validation vectors.
+- **Decompiler:** [tests](../../services/decompiler/tests/README.md), [integration cases](../../services/decompiler/tests/decompiler_integration_tests.cppm), [support](../../services/decompiler/tests/decompiler_test_support.cppm), [report generator](../../services/decompiler/tests/decompiler_report_generator.cppm). Own real raw-to-native graph bundle/provenance/ABI export cases.
+- **Runtime:** [tests](../../runtime/tests/runtime_tests.cppm), [analysis scheduler](../../runtime/analysis/analysis_scheduler.cppm), [analysis coordinator](../../runtime/project/analysis/analysis_coordinator.cppm), [projection coordinator](../../runtime/projections/projection_coordinator.cppm), [log](../../runtime/event_store/append_only_log.cppm), [SQLite](../../runtime/storage/sqlite_projection_store.cppm). Own lifecycle/store/resolver/scheduling/history publication.
+- **Project/replay:** [project tests](../../runtime/project/tests/project_tests.cppm), [replay tests](../../tests/replay/replay_tests.cppm), [ProjectSession](../../runtime/project/project_session.cppm). Own authority migration, user edits, retained project reopen and causal histories.
+- **RPC:** [integration tests](../../runtime/rpc/tests/backend_service_integration_tests.cppm), [RPC rules](../../runtime/rpc/AGENTS.md), [API reference](../../runtime/rpc/API.md), [source mutation seam](../../runtime/rpc/service/source/mutations.cppm). Own serialized backend visualization/edit contracts.
+- **Semantic analyzers:** place new tests beside the eventual memory/SameType/field/aggregate/tag modules. Concrete module paths are not yet fixed by the architecture proposal. Production services remain responsible for inference; runtime is responsible for committed lifecycle and read views. Reuse fixture data/report utilities without coupling unrelated production modules.
+- **Existing full integration:** [reporting](../../tests/integration/README.md) and [end-to-end tests](../../tests/integration/end_to_end_tests.cppm). Keep a small candidate-preservation/write-authority smoke test, plus existing PE pipeline regressions. These do not replace isolated examples.
+
+New C++ test/support directories require English README files with source/build/test/navigation links. New/modified modules, every helper/type/field/test and non-obvious branch need meaningful documentation per [AGENTS.md](../../AGENTS.md). A new Ghidra feature port requires module-local GHIDRA_PORT evidence; simply writing this test plan does not port a feature.
+
+### 9.2 Implementation stages and exit gates
+
+| Order | Deliverable | Mandatory exit evidence |
+|---|---|---|
+| T0: oracle and report skeleton | Ledger, fixture/provider adapter, pure report sections/escaping, reference models, invariant checker and reviewed tiny goldens | Renderer/invariant mutation checks fail as expected; no golden autoblessing; IDs/paths/navigation deterministic. |
+| T1: identities/durable seam | ID/SUP/HIST foundations and F00/F18 payload vectors | Canonical vectors, collision rejection, owner/AND/OR safety, atomic commit fault matrix before new durable schema is accepted. |
+| T2: registry/resolver/shadow | STORE/INDEX/RES/LIFE on tiny seeded projects | Correct closure, partial conflicts, leases, replay parity; resolver coherent before selected reads switch. |
+| T3: migration/candidates/edits | MIG/CAND/EDIT/API selected seam and F18/F09 | One write authority, current-state import, durable additive edits, candidate-specific artifacts and reopen. |
+| T4: native graph/memory/conditions | F00–F04/F08/F15–F22; IR/MEM/CFG/raw ABI | Actual native SSA/High CFG/phi export, explicit unknowns, no simplifier semantic loss, range/clobber correctness. |
+| T5: calls and type reconstruction | F05–F07/F10–F12/F23–F26; TYPE/FIELD/LAYOUT/CALL/ABI | No prototype prerequisite, real SameType inference plus reversible components, contextual fields and targeted invalidation. |
+| T6: tags and iterative semantics | F13–F15/F19; TAG/INC/PROP/TELE | Matched returns, must/may memory/phi, last-seed removal, completed publication replacement and promotion. |
+| T7: variants/declarations/branches | F12/F27/F28; DECL/BRANCH | Scoped variant evidence, remaining authority cuts and causal merge; positive OO extension separately pending if deferred. |
+| T8: scale/regression | PERF and full legacy/isolated/replay/RPC corpus | Measured budgets approved/met or revised with evidence; no missing ledger rows or unreported validation failures. |
+
+The implementation agent creates a ledger in the eventual owning test module with columns `case ID`, `variant`, `GoogleTest name`, `fixture`, `architecture clause`, `source`, `golden`, `phase`, `status`, `reason if pending`. Keep unchecked pending capabilities explicit. Do not make unsupported required behavior pass by generating an empty golden. An allowed conservative unknown passes only the contract that explicitly permits it; it cannot count as completing a later exact-inference capability.
+
+### 9.3 Verified commands for this checkout
+
+This checkout has root [build.bat](../../build.bat), [format.bat](../../format.bat) and [tidy.bat](../../tidy.bat), with `core`, `runtime`, `project`, `decompiler`, `rpc`, `replay`, `integration` and relevant service modes. There is no `NEW/` directory here; older `NEW\\...` examples in repository rules must be mapped to these actual wrappers. The current `all` mode requires `--test` to run tests. Use CMake/Ninja/MSVC/vcpkg and the preserved build tree; no ad hoc direct compiler workflow.
+
+Focused future implementation commands (run only modes owning changed code, and wire new targets into the appropriate wrapper):
+
+```text
+build.bat core --test --gtest_filter=HypothesisIdentity.*
+build.bat runtime --test --gtest_filter=HypothesisSupport.*:HypothesisLifecycle.*
+build.bat decompiler --test --gtest_filter=HypothesisGraph.*:HypothesisCfg.*
+build.bat project --test --gtest_filter=HypothesisMigration.*:HypothesisUserEdits.*
+build.bat rpc --test --gtest_filter=HypothesisRpc.*
+build.bat replay --test --gtest_filter=HypothesisReplay.*
+ctest --test-dir build -N
+format.bat <owning-module-selector>
+tidy.bat <owning-module-selector> --check
+build.bat all --test
+```
+
+GoogleTest names above are proposed target names, not claims that they exist today. Verify the selected executable actually registered and ran them; some selected executables may match zero cases. Configure new target graph once through the wrapper as required, then iterate focused builds without ordinary clean rebuilds. Register finite CTest/process timeouts suitable for native analysis, persistence child crashes and scale tests. Preserve generated failed reports for inspection. Run narrow checks during editing, affected-family checks after semantic changes, and the full build/test integration pass at completion. Formatting/tidy are for source changes; do not invoke clang-tidy fix mode.
+
+For each implementation task record exact commands, counts, durations, failures, wait/setup time and intentionally skipped checks in its `tasks/` report. Review golden diffs before updates; note why changed semantics are correct. Final source diff review includes comments, English content, documentation/port/API updates, hardcoded paths/variables, secrets and accidental generated artifacts. Any PyGhidra diagnostic, if later needed for a separate comparison, must use the repository wrapper; this suite's ordinary low-pcode fixtures need none.
+
+### 9.4 Final deliverables to require from the implementation agent
+
+1. Documented fixture/report/reference-oracle modules integrated with existing GoogleTest/CTest targets.
+2. A complete case/variant ledger and per-phase pending-capability list.
+3. Individually reviewed Markdown goldens for every implemented semantic/lifecycle case, with full graph/proof tables and BEFORE/AFTER deltas.
+4. Deterministic property/replay/fault/mutation coverage, with minimized failure artifacts and no hidden expected failures.
+5. Separate measured performance/telemetry artifacts and declared provisional-gate decisions.
+6. Focused and final validation evidence; updated owning README/port/API documents where implementation changes require them.
+
+The intended result is a backend suite that can explain **which low p-code evidence produced each hypothesis, which scoped route made it applicable, which alternative was selected, and exactly what changed when evidence was added or withdrawn**. Every attractive visualization is backed by an executable semantic contract; every expected unknown or unresolved alternative is just as visible as a successful inference.
