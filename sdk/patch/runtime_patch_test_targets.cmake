@@ -28,13 +28,22 @@ if(RECODE_BUILD_RUNTIME_PATCH_TESTS)
     )
     target_compile_features(ReCodePatchSnapshotTests PRIVATE cxx_std_23)
     target_compile_definitions(ReCodePatchSnapshotTests PRIVATE UNICODE _UNICODE)
+    # The shared workflow preset uses Release for vcpkg compatibility, so opt this isolated executable into
+    # unoptimized MSVC source/debug information without changing the injected DLL or normal user targets.
+    target_compile_options(ReCodePatchSnapshotTests PRIVATE /Zi /Od /Ob0 /Oy-)
+    target_link_options(ReCodePatchSnapshotTests PRIVATE /DEBUG:FULL)
     set_target_properties(ReCodePatchSnapshotTests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${RECODE_ROOT}/build/bin/tests"
+        PDB_OUTPUT_DIRECTORY "${RECODE_ROOT}/build/bin/tests"
+        COMPILE_PDB_OUTPUT_DIRECTORY "${RECODE_ROOT}/build/bin/tests"
+        COMPILE_PDB_NAME "ReCodePatchSnapshotTests-compile"
     )
     foreach(configuration Debug Release RelWithDebInfo MinSizeRel)
         string(TOUPPER "${configuration}" configuration_upper)
         set_target_properties(ReCodePatchSnapshotTests PROPERTIES
             "RUNTIME_OUTPUT_DIRECTORY_${configuration_upper}" "${RECODE_ROOT}/build/bin/tests"
+            "PDB_OUTPUT_DIRECTORY_${configuration_upper}" "${RECODE_ROOT}/build/bin/tests"
+            "COMPILE_PDB_OUTPUT_DIRECTORY_${configuration_upper}" "${RECODE_ROOT}/build/bin/tests"
         )
     endforeach()
     add_test(NAME ReCodePatchSnapshotTests COMMAND ReCodePatchSnapshotTests)

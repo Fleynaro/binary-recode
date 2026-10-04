@@ -15,7 +15,7 @@ The ReCode Patch SDK is a small C++23 runtime for user-authored Windows patch DL
 - [`tests/`](tests/README.md) contains SDK unit tests and the runtime injection fixture support.
 - [`CMakeLists.txt`](CMakeLists.txt) builds the SDK independently and discovers MinHook through vcpkg.
 - [`runtime_patch_project.cmake.in`](runtime_patch_project.cmake.in) is copied as `recode/build/CMakeLists.txt` by the VS Code Edit Function command.
-- [`runtime_patch_test_targets.cmake`](runtime_patch_test_targets.cmake) adds an opt-in standalone GoogleTest executable that compiles editable functions without linking the DLL entry point.
+- [`runtime_patch_test_targets.cmake`](runtime_patch_test_targets.cmake) adds an opt-in standalone GoogleTest executable that compiles editable functions without linking the DLL entry point; its Release-profile executable keeps MSVC source symbols and adjacent PDBs for `cppvsdbg` source breakpoints.
 - [`VERSION`](VERSION) identifies the managed SDK baseline used to upgrade generated projects safely.
 - Generated runtime-patch projects compile replacement sources with MSVC PDB line data and write `ReCodePatch.pdb` beside the injected DLL, allowing the live DbgEng adapter to resolve source breakpoints and frame symbols.
 
@@ -44,7 +44,7 @@ The artifact is written to `recode/build/bin/ReCodePatch.dll`; CMake state remai
 
 ## Snapshot test build
 
-The generated project offers a separate `recode-runtime-patch-tests` workflow. It enables the `snapshot-tests` vcpkg feature (GoogleTest and `nlohmann-json`), builds only `ReCodePatchSnapshotTests`, and runs its registered CTest entry. The ordinary DLL preset does not enable that feature, so snapshot-test dependencies do not enter the injected DLL workflow. The shared [runtime_patch_test_targets.cmake](runtime_patch_test_targets.cmake) intentionally excludes `patch_entry.cpp` from the standalone test executable.
+The generated project offers a separate `recode-runtime-patch-tests` workflow. It enables the `snapshot-tests` vcpkg feature (GoogleTest and `nlohmann-json`), builds only `ReCodePatchSnapshotTests`, and runs its registered CTest entry. The ordinary DLL preset does not enable that feature, so snapshot-test dependencies do not enter the injected DLL workflow. The shared [runtime_patch_test_targets.cmake](runtime_patch_test_targets.cmake) intentionally excludes `patch_entry.cpp` from the standalone test executable. Although the test preset uses the Release configuration to reuse its existing vcpkg setup, the executable itself is compiled without optimization with MSVC debug information and linked with a full PDB placed beside the executable; its compiler PDB is colocated there as well. This lets VS Code's `cppvsdbg` bind source breakpoints in generated `.cppm` tests without changing DLL build settings.
 
 ## Limitations
 
