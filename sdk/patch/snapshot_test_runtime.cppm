@@ -40,6 +40,22 @@ using Json = nlohmann::json;
     return converted;
 }
 
+/// Normalizes a persisted or generated module identity without loading or resolving that image.
+/// @param module UTF-8 module basename or diagnostic path from snapshot metadata.
+/// @return Lower-case UTF-8 basename used only for snapshot identity comparison.
+/// @throws std::runtime_error When the supplied identity has no basename.
+[[nodiscard]] inline std::string normalize_snapshot_module_name(std::string_view module) {
+    std::string name{module};
+    std::ranges::replace(name, '\\', '/');
+    if (const auto separator = name.find_last_of('/'); separator != std::string::npos)
+        name.erase(0U, separator + 1U);
+    if (name.empty())
+        throw std::runtime_error{"Snapshot module identity is empty."};
+    std::ranges::transform(name, name.begin(),
+                           [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    return name;
+}
+
 /// Resolves the stable basename represented by an SDK target without retaining a process address.
 [[nodiscard]] inline std::string module_name(TargetAddress target) {
     if (target.kind() == TargetAddressKind::named_module)
@@ -98,14 +114,15 @@ class SnapshotTestRuntime final : public SnapshotTestContext {
 public:
     /// Loads one schema-v1 snapshot and validates its compiled target identity before memory allocation.
     /// @param snapshot_file JSON file containing exactly one invocation record.
-    /// @param target Stable module-relative target identity compiled into the test adapter.
+    /// @param target_identity Stable snapshot identity metadata; it never resolves a process or executable address.
     /// @param prototype_fingerprint Normalized source prototype expected by the adapter.
     /// @return An owned test runtime ready for one call to run.
     /// @throws std::runtime_error When the file, schema, target, ABI, or object graph is invalid.
-    [[nodiscard]] static std::unique_ptr<SnapshotTestRuntime>
-    open(const std::filesystem::path& snapshot_file, TargetAddress target, std::string_view prototype_fingerprint) {
+    [[nodiscard]] static std::unique_ptr<SnapshotTestRuntime> open(const std::filesystem::path& snapshot_file,
+                                                                   SnapshotFunctionIdentity target_identity,
+                                                                   std::string_view prototype_fingerprint) {
         return std::unique_ptr<SnapshotTestRuntime>{
-            new SnapshotTestRuntime{snapshot_file, target, prototype_fingerprint}};
+            new SnapshotTestRuntime{snapshot_file, std::move(target_identity), prototype_fingerprint}};
     }
 
     /// Releases every RAII-owned allocation after the test scope and generated function have returned.
@@ -232,12 +249,12 @@ private:
 
     /// Parses, validates, allocates, and initializes input memory for one invocation.
     /// @param snapshot_file JSON input retained only for concise diagnostics.
-    /// @param target Stable generated function identity.
+    /// @param target_identity Stable snapshot identity metadata, never a call target.
     /// @param prototype_fingerprint Expected source prototype identity.
-    explicit SnapshotTestRuntime(const std::filesystem::path& snapshot_file, TargetAddress target,
+    explicit SnapshotTestRuntime(const std::filesystem::path& snapshot_file, SnapshotFunctionIdentity target_identity,
                                  std::string_view prototype_fingerprint)
         : snapshot_file_(snapshot_file), snapshot_(read_snapshot(snapshot_file)) {
-        validate_header(target, prototype_fingerprint);
+        validate_header(target_identity, prototype_fingerprint);
         allocate_objects();
         // Pointer paths must resolve into the allocated graph before ordinary entry bytes are restored.
         apply_pointer_edges();
@@ -267,10 +284,11 @@ private:
     }
 
     /// Validates schema, hermetic completion, identity, prototype, and supported Windows x64 ABI.
-    /// @param target Stable target compiled into the generated test adapter.
+    /// @param target_identity Stable snapshot identity metadata compiled into the generated test adapter.
     /// @param prototype_fingerprint Normalized prototype expected by editable source.
     /// @throws std::runtime_error When the snapshot is stale, unsupported, or not hermetic.
-    void validate_header(TargetAddress target, std::string_view prototype_fingerprint) const {
+    void validate_header(const SnapshotFunctionIdentity& target_identity,
+                         std::string_view prototype_fingerprint) const {
         if (snapshot_runtime_detail::unsigned_field(snapshot_.at("schemaVersion"), "major") != 1U)
             throw std::runtime_error{"Snapshot schema major version is unsupported; regenerate function tests."};
         const auto& invocation = snapshot_.at("invocation");
@@ -278,7 +296,9 @@ private:
             !snapshot_.at("diagnostics").empty())
             throw std::runtime_error{
                 "Snapshot is non-hermetic or unsupported; resolve its diagnostics and regenerate."};
-        if (!identity_matches(snapshot_.at("targetFunction"), target))
+        const auto& target = snapshot_.at("targetFunction");
+        if (!module_matches(target.at("module"), target_identity.module) ||
+            snapshot_runtime_detail::unsigned_field(target, "relativeEntry") != target_identity.relative_entry)
             throw std::runtime_error{"Snapshot target module or RVA no longer matches the edited function."};
         const auto& abi = snapshot_.at("abi");
         const auto actual_prototype = abi.at("prototypeFingerprint").get<std::string>();
@@ -318,13 +338,8 @@ private:
     /// @return True when names match after case-insensitive basename normalization.
     [[nodiscard]] static bool module_matches(const snapshot_runtime_detail::Json& json_module,
                                              std::string_view normalized_module) {
-        std::string module = json_module.get<std::string>();
-        std::ranges::replace(module, '\\', '/');
-        if (const auto separator = module.find_last_of('/'); separator != std::string::npos)
-            module.erase(0U, separator + 1U);
-        std::ranges::transform(module, module.begin(),
-                               [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
-        return module == normalized_module;
+        return snapshot_runtime_detail::normalize_snapshot_module_name(json_module.get<std::string>()) ==
+               snapshot_runtime_detail::normalize_snapshot_module_name(normalized_module);
     }
 
     /// Allocates unique objects with bounded sizes and poisons bytes before explicit inputs are written.
@@ -544,13 +559,7 @@ private:
     /// @param module JSON string containing a module basename or path.
     /// @return Lower-case UTF-8 module basename.
     [[nodiscard]] static std::string module_name_from_json(const snapshot_runtime_detail::Json& module) {
-        std::string name = module.get<std::string>();
-        std::ranges::replace(name, '\\', '/');
-        if (const auto separator = name.find_last_of('/'); separator != std::string::npos)
-            name.erase(0U, separator + 1U);
-        std::ranges::transform(name, name.begin(),
-                               [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
-        return name;
+        return snapshot_runtime_detail::normalize_snapshot_module_name(module.get<std::string>());
     }
 
     /// Applies relative field, array, and pointer steps with overflow and arena-bound checks.
@@ -790,12 +799,13 @@ export namespace recode::patch::test {
 /// Discovers and runs every JSON snapshot in deterministic filename order against one compiled function.
 /// @tparam Function Edited function with a fixed, non-variadic free-function prototype.
 /// @param snapshot_directory Directory containing one schema-v1 JSON document per observed invocation.
-/// @param target Stable target RVA used to validate the function identity in every snapshot.
+/// @param target_identity Stable module basename and image-relative RVA used only to validate snapshot ownership.
 /// @param prototype_fingerprint Backend-generated ABI token compiled into this test adapter.
 /// @return Number of invocation snapshots successfully executed and compared.
 /// @throws std::runtime_error When the directory is unavailable, empty, or contains an invalid/failing snapshot.
 template <auto Function>
-[[nodiscard]] std::size_t run_all_snapshots(const std::filesystem::path& snapshot_directory, TargetAddress target,
+[[nodiscard]] std::size_t run_all_snapshots(const std::filesystem::path& snapshot_directory,
+                                            SnapshotFunctionIdentity target_identity,
                                             std::string_view prototype_fingerprint) {
     std::error_code error;
     const auto root_status = std::filesystem::symlink_status(snapshot_directory, error);
@@ -825,7 +835,7 @@ template <auto Function>
     if (snapshots.empty())
         throw std::runtime_error{"No JSON snapshots were found; record a TTD invocation before running tests."};
     for (const auto& path : snapshots)
-        SnapshotTestRuntime::open(path, target, prototype_fingerprint)->run(Function);
+        SnapshotTestRuntime::open(path, target_identity, prototype_fingerprint)->run(Function);
     return snapshots.size();
 }
 

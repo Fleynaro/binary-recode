@@ -306,6 +306,8 @@ struct ReplayRun {
     std::uint64_t next_invocation_id{};
     /// TTD cursor used only by the progress callback to interrupt an outstanding replay on cancellation.
     TTD::Replay::ICursorView* cursor{};
+    /// Separate cursor used to query process-wide snapshot memory without changing ordered replay state.
+    TTD::Replay::ICursorView* memory_cursor{};
     /// Service-owned cancellation token shared with the returned task handle.
     api::CancellationToken task_cancellation;
     /// Caller-owned cancellation token propagated through the request context.
@@ -416,30 +418,54 @@ resolve_snapshot_range_offset(const SnapshotMemoryRangePlan& range, std::span<co
     return path;
 }
 
-/// Reads a native-width pointer at one trace address through the callback-local thread view.
-/// @param thread_view Immutable TTD callback view for the current invocation boundary.
+/// Reads memory at the current ordered callback boundary through a process-wide cursor.
+/// TTD's callback thread view is intentionally thread-local and can omit committed writes from other threads; snapshot
+/// proof instead needs a coherent process view while the ordered replay cursor continues driving call events.
+struct SnapshotCallbackMemoryView {
+    /// Independent cursor repositioned to the callback boundary before its first process-wide read.
+    TTD::Replay::ICursorView& cursor;
+    /// Immutable callback view that supplies the trace thread and exact boundary position.
+    const TTD::Replay::IThreadView& thread_view;
+    /// Prevents repeated repositioning while one callback reads several related bytes and pointer fields.
+    mutable bool positioned{};
+
+    /// Reads the requested bytes using TTD's conservative cross-thread memory policy at the callback position.
+    /// @param address Absolute address in the traced process at the current callback boundary.
+    /// @param buffer Caller-owned destination span whose size bounds the memory read.
+    /// @return TTD's memory result, including the number of readable bytes.
+    [[nodiscard]] TTD::Replay::MemoryBuffer query_buffer(std::uint64_t address, TTD::BufferView buffer) const noexcept {
+        if (!positioned) {
+            cursor.SetPositionOnThread(thread_view.GetThreadInfo().UniqueId, thread_view.GetPosition());
+            positioned = true;
+        }
+        return cursor.QueryMemoryBuffer(static_cast<TTD::GuestAddress>(address), buffer,
+                                        TTD::Replay::QueryMemoryPolicy::GloballyConservative);
+    }
+};
+
+/// Reads a native-width pointer at one trace address through the callback's process-wide memory view.
+/// @param memory_view Independent TTD cursor positioned at the current invocation boundary.
 /// @param address Address of a pointer field in the original trace process.
 /// @return Observed pointer value, or no value when the address overflows or is not fully readable.
-[[nodiscard]] inline std::optional<std::uint64_t> read_trace_pointer(const TTD::Replay::IThreadView& thread_view,
+[[nodiscard]] inline std::optional<std::uint64_t> read_trace_pointer(const SnapshotCallbackMemoryView& memory_view,
                                                                      std::uint64_t address) {
     if (address > std::numeric_limits<std::uint64_t>::max() - sizeof(std::uint64_t))
         return std::nullopt;
     std::uint64_t value{};
-    const auto read = thread_view.QueryMemoryBuffer(static_cast<TTD::GuestAddress>(address),
-                                                    TTD::BufferView{std::addressof(value), sizeof(value)});
+    const auto read = memory_view.query_buffer(address, TTD::BufferView{std::addressof(value), sizeof(value)});
     if (read.Memory.Size != sizeof(value))
         return std::nullopt;
     return value;
 }
 
 /// Resolves a path's entry or completion address by following only captured pointer fields.
-/// @param thread_view Immutable TTD callback view at the requested observation boundary.
+/// @param memory_view Independent TTD cursor positioned at the requested observation boundary.
 /// @param root_address Trace address resolved from an ABI pointer or loaded module base plus RVA.
 /// @param pointer_path Ordered pointer-field byte offsets from the root object.
 /// @param terminal_offset Byte displacement inside the last object.
 /// @return Normalized trace address, or no value for null, unreadable, or overflowing pointer paths.
 [[nodiscard]] inline std::optional<std::uint64_t>
-resolve_trace_memory_address(const TTD::Replay::IThreadView& thread_view, std::uint64_t root_address,
+resolve_trace_memory_address(const SnapshotCallbackMemoryView& memory_view, std::uint64_t root_address,
                              std::span<const std::uint64_t> pointer_path, std::uint64_t terminal_offset) {
     auto current = root_address;
     if (current == 0U)
@@ -447,7 +473,7 @@ resolve_trace_memory_address(const TTD::Replay::IThreadView& thread_view, std::u
     for (const auto field_offset : pointer_path) {
         if (field_offset > std::numeric_limits<std::uint64_t>::max() - current)
             return std::nullopt;
-        const auto pointer = read_trace_pointer(thread_view, current + field_offset);
+        const auto pointer = read_trace_pointer(memory_view, current + field_offset);
         if (!pointer || *pointer == 0U)
             return std::nullopt;
         current = *pointer;
@@ -457,11 +483,21 @@ resolve_trace_memory_address(const TTD::Replay::IThreadView& thread_view, std::u
     return current + terminal_offset;
 }
 
-/// Creates one portable invocation from the analyzed prototype and call-boundary register state.
+/// Creates one portable invocation from the analyzed prototype, callback registers, and process-wide memory view.
+/// @param target Stable target metadata selected by the snapshot request.
+/// @param plan Proven Windows x64 scalar ABI and bounded memory-access plan.
+/// @param thread_view Callback-local register, thread, and position state at function entry.
+/// @param memory_view Independent cursor used for complete process-wide memory reads at the same boundary.
+/// @param invocation_index Stable ordinal assigned to this target entry.
+/// @param trace_identity Path-free trace provenance identifier.
+/// @param module_base Loaded image base used to resolve global roots during replay.
+/// @param pointer_root_addresses Receives original argument pointer values for later memory-boundary validation.
+/// @param trace_object_addresses Receives stable-object-to-trace-address mappings for later pointer-path resolution.
+/// @return Portable entry snapshot with captured scalar arguments and proven input memory.
 [[nodiscard]] inline core::FunctionTestSnapshot
 make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target, const ScalarAbiPlan& plan,
-                         const TTD::Replay::IThreadView& thread_view, std::uint64_t invocation_index,
-                         std::string trace_identity, std::uint64_t module_base,
+                         const TTD::Replay::IThreadView& thread_view, const SnapshotCallbackMemoryView& memory_view,
+                         std::uint64_t invocation_index, std::string trace_identity, std::uint64_t module_base,
                          std::vector<std::uint64_t>& pointer_root_addresses,
                          std::map<std::uint64_t, std::uint64_t>& trace_object_addresses) {
     const auto register_context = static_cast<CROSS_PLATFORM_CONTEXT>(thread_view.GetCrossPlatformContext());
@@ -640,7 +676,7 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
                 unsupported("A pointer field address overflows its trace or arena object.");
                 return std::optional<std::uint64_t>{};
             }
-            const auto pointer = read_trace_pointer(thread_view, current_address + field_offset);
+            const auto pointer = read_trace_pointer(memory_view, current_address + field_offset);
             if (!pointer) {
                 unsupported("TTD could not read a complete pointer field while rebuilding the observed object graph.");
                 return std::optional<std::uint64_t>{};
@@ -846,14 +882,13 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
                 continue;
             }
             const auto address =
-                resolve_trace_memory_address(thread_view, pointer_root_addresses[ordinal], range.pointer_path, *offset);
+                resolve_trace_memory_address(memory_view, pointer_root_addresses[ordinal], range.pointer_path, *offset);
             if (!address) {
                 unsupported("A required argument-relative input path is null or unreadable at function entry.");
                 continue;
             }
             std::vector<std::uint8_t> bytes(range.size);
-            const auto read = thread_view.QueryMemoryBuffer(static_cast<TTD::GuestAddress>(*address),
-                                                            TTD::BufferView{bytes.data(), bytes.size()});
+            const auto read = memory_view.query_buffer(*address, TTD::BufferView{bytes.data(), bytes.size()});
             if (read.Memory.Size != bytes.size()) {
                 unsupported("TTD could not read every byte in a pointer-derived function-entry input range.");
                 continue;
@@ -876,16 +911,18 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
                 continue;
             }
             const auto address =
-                resolve_trace_memory_address(thread_view, global_addresses[index], range.pointer_path, *offset);
+                resolve_trace_memory_address(memory_view, global_addresses[index], range.pointer_path, *offset);
             if (!address) {
                 unsupported("A required module-global input path is null or unreadable at function entry.");
                 continue;
             }
             std::vector<std::uint8_t> bytes(range.size);
-            const auto read = thread_view.QueryMemoryBuffer(static_cast<TTD::GuestAddress>(*address),
-                                                            TTD::BufferView{bytes.data(), bytes.size()});
+            const auto read = memory_view.query_buffer(*address, TTD::BufferView{bytes.data(), bytes.size()});
             if (read.Memory.Size != bytes.size()) {
-                unsupported("TTD could not read every byte in a direct module-global entry input range.");
+                unsupported("TTD could not read every byte in a direct module-global entry input range at RVA " +
+                            std::to_string(global.relative_address) + " plus offset " + std::to_string(*offset) +
+                            ": expected " + std::to_string(bytes.size()) + " bytes and received " +
+                            std::to_string(read.Memory.Size) + ".");
                 continue;
             }
             snapshot.inputs.push_back(core::SnapshotMemoryValue{

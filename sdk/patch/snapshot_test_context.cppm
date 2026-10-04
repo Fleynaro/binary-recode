@@ -8,6 +8,15 @@ import std;
 
 export namespace recode::patch {
 
+/// Identifies the observed function represented by one snapshot directory without naming a loaded process address.
+/// The value is validation metadata only; generated tests invoke their compiled editable-function pointer directly.
+struct SnapshotFunctionIdentity final {
+    /// Original image module basename recorded in the trace, used only to reject snapshots from another target.
+    std::string module;
+    /// Stable image-relative function entry used only to reject stale snapshots; this is not a callable address.
+    std::uint64_t relative_entry{};
+};
+
 /// Carries one compile-time call-site argument to a type-erased mock boundary.
 struct SnapshotDispatchArgument {
     /// Copyable original argument used by custom test dispatchers.

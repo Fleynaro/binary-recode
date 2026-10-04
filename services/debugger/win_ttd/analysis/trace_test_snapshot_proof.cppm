@@ -642,6 +642,8 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
         case int_sborrow:
         case int_two_comp:
         case int_negate:
+            // x86 parity-flag lowering uses POPCOUNT as a pure side calculation with no memory or control-flow effects.
+        case popcount:
         case int_xor:
         case int_and:
         case int_or:
@@ -677,6 +679,65 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
         default:
             return false;
     }
+}
+
+/// Converts native Sleigh memory forms into the explicit operations consumed by snapshot memory proof.
+/// @param source_instructions Ordered function instructions copied from the analyzed project.
+/// @param pointer_width Target pointer width used to materialize absolute image addresses as p-code constants.
+/// @return Owned instructions with direct RAM copies expressed as LOAD/STORE and x64 return-stack reads elided.
+[[nodiscard]] inline std::vector<core::Instruction>
+normalize_snapshot_proof_instructions(std::span<const core::Instruction> source_instructions,
+                                      std::uint8_t pointer_width) {
+    std::vector<core::Instruction> normalized;
+    normalized.reserve(source_instructions.size());
+    const auto address_size = static_cast<std::uint32_t>(pointer_width / 8U);
+    for (const auto& source_instruction : source_instructions) {
+        auto instruction = source_instruction;
+        std::vector<core::PcodeOp> operations;
+        operations.reserve(source_instruction.pcode.operations.size());
+        for (auto operation : source_instruction.pcode.operations) {
+            const bool memory_operation =
+                operation.opcode == core::PcodeOpcode::load || operation.opcode == core::PcodeOpcode::store;
+            const auto normalized_input_count = operation.opcode == core::PcodeOpcode::load ? 1U : 2U;
+            if (memory_operation && operation.inputs.size() > normalized_input_count && operation.memory_space &&
+                operation.inputs.front().space.name() == "const") {
+                // Raw SLEIGH p-code has one extra constant selector; already-normalized proof fixtures do not.
+                operation.inputs.erase(operation.inputs.begin());
+            }
+
+            if (instruction.flow.kind == core::FlowKind::return_op && pointer_width == 64U &&
+                operation.opcode == core::PcodeOpcode::load && operation.memory_space &&
+                operation.memory_space->name() == "ram" && operation.inputs.size() == 1U &&
+                operation.inputs.front().space.name() == "register" && operation.inputs.front().offset == 0x20U &&
+                operation.inputs.front().size == address_size) {
+                // Windows x64 RET reads only the caller's return address from RSP; it is ABI control state, not a
+                // target-owned memory effect that an isolated function snapshot should capture or compare.
+                continue;
+            }
+
+            if (operation.opcode == core::PcodeOpcode::copy && operation.inputs.size() == 1U && operation.output) {
+                const auto& input = operation.inputs.front();
+                const bool reads_direct_ram = input.space.name() == "ram" && operation.output->space.name() != "ram";
+                const bool writes_direct_ram = operation.output->space.name() == "ram" && input.space.name() != "ram";
+                if (reads_direct_ram) {
+                    // Sleigh represents an absolute global read as a COPY from a RAM varnode instead of LOAD.
+                    operation.opcode = core::PcodeOpcode::load;
+                    operation.inputs = {core::StorageLocation{"const", input.offset, address_size}};
+                    operation.memory_space = core::AddressSpaceId{"ram"};
+                } else if (writes_direct_ram) {
+                    // The matching absolute global write is a RAM output varnode and must enter the memory proof.
+                    operation.opcode = core::PcodeOpcode::store;
+                    operation.inputs = {core::StorageLocation{"const", operation.output->offset, address_size}, input};
+                    operation.output.reset();
+                    operation.memory_space = core::AddressSpaceId{"ram"};
+                }
+            }
+            operations.push_back(std::move(operation));
+        }
+        instruction.pcode.operations = std::move(operations);
+        normalized.push_back(std::move(instruction));
+    }
+    return normalized;
 }
 
 /// Builds the supported scalar call-site ABI from analyzed callee metadata rather than guessed register widths.
@@ -774,9 +835,15 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
     return plan;
 }
 
-/// Builds the supported ABI plan or an actionable diagnostic without making assumptions from storage width alone.
+/// Builds the supported ABI plan after canonicalizing native p-code memory encodings.
+/// @param source_target Analyzed function, ABI descriptors, and its ordered native instruction/p-code body.
+/// @param module_size Loaded image size used to bound every module-global access.
+/// @return Supported scalar ABI and memory proof plan, or a diagnostic that identifies unsupported behavior.
 [[nodiscard]] inline std::expected<ScalarAbiPlan, core::SnapshotDiagnostic>
-validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& target, std::uint64_t module_size) {
+validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_target, std::uint64_t module_size) {
+    auto target = source_target;
+    target.instructions =
+        normalize_snapshot_proof_instructions(source_target.instructions, source_target.pointer_width);
     const auto unsupported = [](std::string message) {
         return std::unexpected(diagnostic(core::SnapshotDiagnosticCode::unsupported_abi, std::move(message),
                                           "Use a returning Windows x64 function with at most four integer, "
@@ -885,6 +952,16 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& target, std:
         return unsupported("The target entry cannot be normalized to the analyzed image base.");
     const auto preferred_image_base = target.function.key.entry.offset - target.identity.relative_entry;
     for (const auto& instruction : target.instructions) {
+        const bool unnormalized_direct_ram_copy =
+            std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                return operation.opcode == core::PcodeOpcode::copy &&
+                       ((operation.output && operation.output->space.name() == "ram") ||
+                        std::ranges::any_of(operation.inputs, [](const core::StorageLocation& input) {
+                            return input.space.name() == "ram";
+                        }));
+            });
+        if (unnormalized_direct_ram_copy)
+            return unsupported("A direct RAM p-code copy could not be normalized into a bounded memory access.");
         if (instruction.pcode.operations.empty() ||
             std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
                 return operation.opcode != core::PcodeOpcode::load && operation.opcode != core::PcodeOpcode::store &&

@@ -65,12 +65,12 @@ void mark_invocation_unsupported(ActiveInvocation& invocation, core::SnapshotDia
 /// @param invocation Active snapshot whose callback-only object map preserves original trace allocation identity.
 /// @param target Loaded module metadata for resolving image-relative global roots.
 /// @param path Stable root and traversal describing one captured memory value.
-/// @param thread_view Callback-local TTD memory view at the current target boundary.
+/// @param memory_view Independent process-wide memory cursor positioned at the current target boundary.
 /// @return Original trace address for this validation pass, or no value for unsupported/unreadable paths.
 [[nodiscard]] std::optional<std::uint64_t> resolve_snapshot_trace_path(const ActiveInvocation& invocation,
                                                                        const TargetRuntime& target,
                                                                        const core::SnapshotMemoryPath& path,
-                                                                       const TTD::Replay::IThreadView& thread_view) {
+                                                                       const SnapshotCallbackMemoryView& memory_view) {
     std::uint64_t root_address{};
     switch (path.root.kind) {
         case core::SnapshotRootKind::module_global:
@@ -123,23 +123,23 @@ void mark_invocation_unsupported(ActiveInvocation& invocation, core::SnapshotDia
         pointer_path.push_back(static_cast<std::uint64_t>(step.displacement));
         ++step_index;
     }
-    return resolve_trace_memory_address(thread_view, root_address, pointer_path, path.byte_offset);
+    return resolve_trace_memory_address(memory_view, root_address, pointer_path, path.byte_offset);
 }
 
 /// Rejects mock effects when the target later observes unmodeled bytes before returning.
 /// @param invocation Active portable snapshot containing completed mock calls, object identities, and outputs.
 /// @param target Loaded target metadata used to resolve module-relative roots.
-/// @param thread_view Callback-local memory state at the target's normal return boundary.
+/// @param memory_view Process-wide memory view at the target's normal return boundary.
 /// @return No value; an unverifiable or inconsistent effect marks the invocation non-hermetic.
 void validate_mock_effects_at_target_exit(ActiveInvocation& invocation, const TargetRuntime& target,
-                                          const TTD::Replay::IThreadView& thread_view) {
+                                          const SnapshotCallbackMemoryView& memory_view) {
     for (std::size_t call_index = 0U; call_index < invocation.snapshot.mock_calls.size(); ++call_index) {
         const auto& call = invocation.snapshot.mock_calls[call_index];
         for (const auto& effect : call.effects) {
             if (effect.path.root.kind != core::SnapshotRootKind::module_global &&
                 effect.path.root.kind != core::SnapshotRootKind::mock_argument)
                 continue;
-            const auto address = resolve_snapshot_trace_path(invocation, target, effect.path, thread_view);
+            const auto address = resolve_snapshot_trace_path(invocation, target, effect.path, memory_view);
             if (!address) {
                 mark_invocation_unsupported(
                     invocation, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
@@ -157,8 +157,8 @@ void validate_mock_effects_at_target_exit(ActiveInvocation& invocation, const Ta
                 return;
             }
             std::vector<std::uint8_t> final_bytes(effect.bytes.size());
-            const auto read = thread_view.QueryMemoryBuffer(static_cast<TTD::GuestAddress>(*address),
-                                                            TTD::BufferView{final_bytes.data(), final_bytes.size()});
+            const auto read =
+                memory_view.query_buffer(*address, TTD::BufferView{final_bytes.data(), final_bytes.size()});
             if (read.Memory.Size != final_bytes.size()) {
                 mark_invocation_unsupported(
                     invocation,
@@ -173,7 +173,7 @@ void validate_mock_effects_at_target_exit(ActiveInvocation& invocation, const Ta
             for (std::size_t byte_index = 0U; byte_index < effect.bytes.size(); ++byte_index) {
                 const auto byte_address = *address + byte_index;
                 const auto covers_address = [&](const core::SnapshotMemoryValue& value) {
-                    const auto value_address = resolve_snapshot_trace_path(invocation, target, value.path, thread_view);
+                    const auto value_address = resolve_snapshot_trace_path(invocation, target, value.path, memory_view);
                     return value_address && byte_address >= *value_address &&
                            byte_address - *value_address < value.bytes.size();
                 };
@@ -205,18 +205,18 @@ void validate_mock_effects_at_target_exit(ActiveInvocation& invocation, const Ta
 /// Rejects entry-memory inputs that changed without a target output or explicit mock effect.
 /// @param invocation Active portable snapshot containing entry input bytes, outputs, mock effects, and trace roots.
 /// @param target Loaded target metadata used when an input path begins at a module-relative global.
-/// @param thread_view Callback-local memory state at the target's normal return boundary.
+/// @param memory_view Process-wide memory view at the target's normal return boundary.
 /// @return No value; an unmodeled write to captured input memory marks the invocation non-hermetic.
 void validate_input_memory_stability_at_target_exit(ActiveInvocation& invocation, const TargetRuntime& target,
-                                                    const TTD::Replay::IThreadView& thread_view) {
+                                                    const SnapshotCallbackMemoryView& memory_view) {
     const auto modeled_write_covers = [&](const std::vector<core::SnapshotMemoryValue>& values, std::uint64_t address) {
         return std::ranges::any_of(values, [&](const core::SnapshotMemoryValue& value) {
-            const auto value_address = resolve_snapshot_trace_path(invocation, target, value.path, thread_view);
+            const auto value_address = resolve_snapshot_trace_path(invocation, target, value.path, memory_view);
             return value_address && address >= *value_address && address - *value_address < value.bytes.size();
         });
     };
     for (const auto& input : invocation.snapshot.inputs) {
-        const auto address = resolve_snapshot_trace_path(invocation, target, input.path, thread_view);
+        const auto address = resolve_snapshot_trace_path(invocation, target, input.path, memory_view);
         if (!address || input.bytes.size() > std::numeric_limits<std::uint64_t>::max() - *address) {
             mark_invocation_unsupported(
                 invocation,
@@ -227,8 +227,7 @@ void validate_input_memory_stability_at_target_exit(ActiveInvocation& invocation
             return;
         }
         std::vector<std::uint8_t> final_bytes(input.bytes.size());
-        const auto read = thread_view.QueryMemoryBuffer(static_cast<TTD::GuestAddress>(*address),
-                                                        TTD::BufferView{final_bytes.data(), final_bytes.size()});
+        const auto read = memory_view.query_buffer(*address, TTD::BufferView{final_bytes.data(), final_bytes.size()});
         if (read.Memory.Size != final_bytes.size()) {
             mark_invocation_unsupported(
                 invocation, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
@@ -297,8 +296,9 @@ normalize_observed_pointer(const ActiveInvocation& invocation, std::uint64_t add
 /// @param thread_identity TTD's stable identity for the callback thread.
 /// @param active_index Matching target interval within that thread's nested frame stack.
 /// @param thread_view Callback-scoped register and position state at the target return.
+/// @param memory_view Independent process-wide memory cursor at the target return boundary.
 void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::size_t active_index,
-                         const TTD::Replay::IThreadView& thread_view) {
+                         const TTD::Replay::IThreadView& thread_view, const SnapshotCallbackMemoryView& memory_view) {
     const auto thread = run.active_by_thread.find(thread_identity);
     if (thread == run.active_by_thread.end())
         return;
@@ -385,7 +385,7 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
                                        "Use a nonnegative bounded index into the captured argument object."));
                 continue;
             }
-            const auto address = resolve_trace_memory_address(thread_view, active.pointer_root_addresses[argument],
+            const auto address = resolve_trace_memory_address(memory_view, active.pointer_root_addresses[argument],
                                                               range.pointer_path, *offset);
             if (!address) {
                 mark_invocation_unsupported(
@@ -395,8 +395,7 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
                 continue;
             }
             std::vector<std::uint8_t> bytes(range.size);
-            const auto read = thread_view.QueryMemoryBuffer(static_cast<TTD::GuestAddress>(*address),
-                                                            TTD::BufferView{bytes.data(), bytes.size()});
+            const auto read = memory_view.query_buffer(*address, TTD::BufferView{bytes.data(), bytes.size()});
             if (read.Memory.Size != bytes.size()) {
                 mark_invocation_unsupported(
                     active, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
@@ -432,7 +431,7 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
                                "Use a nonnegative bounded index into the captured global object."));
                 continue;
             }
-            const auto address = resolve_trace_memory_address(thread_view, root_address, range.pointer_path, *offset);
+            const auto address = resolve_trace_memory_address(memory_view, root_address, range.pointer_path, *offset);
             if (!address) {
                 mark_invocation_unsupported(
                     active, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
@@ -441,8 +440,7 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
                 continue;
             }
             std::vector<std::uint8_t> bytes(range.size);
-            const auto read = thread_view.QueryMemoryBuffer(static_cast<TTD::GuestAddress>(*address),
-                                                            TTD::BufferView{bytes.data(), bytes.size()});
+            const auto read = memory_view.query_buffer(*address, TTD::BufferView{bytes.data(), bytes.size()});
             if (read.Memory.Size != bytes.size()) {
                 mark_invocation_unsupported(
                     active, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
@@ -460,8 +458,8 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
         }
     }
     // A second actor may change a global after a mocked call; do not emit the stale boundary value as a valid snapshot.
-    validate_mock_effects_at_target_exit(active, target, thread_view);
-    validate_input_memory_stability_at_target_exit(active, target, thread_view);
+    validate_mock_effects_at_target_exit(active, target, memory_view);
+    validate_input_memory_stability_at_target_exit(active, target, memory_view);
     if (active.snapshot.hermetic) {
         ObservedInvocationMemory observation{
             .target_runtime_index = target_runtime_index,
@@ -564,22 +562,23 @@ bool __fastcall concurrent_memory_write_callback(std::uintptr_t context,
         const auto write_size = static_cast<std::uint64_t>(result.Size);
         if (write_size == 0U)
             return false;
-        for (const auto& [owner_thread, stack] : run.audit_active_by_thread) {
-            if (owner_thread == writer_thread)
+        const auto& position = thread_view->GetPosition();
+        const core::SnapshotPosition write_position{static_cast<std::uint64_t>(position.Sequence),
+                                                    static_cast<std::uint64_t>(position.Steps)};
+        for (auto& observation : run.observed_invocations) {
+            // Compare scheduler positions rather than relying on per-thread call stacks: a target can remain active
+            // while another thread writes during a blocking helper, even when TTD omits a matching callback boundary.
+            if (writer_thread == observation.thread_identity || write_position <= observation.entry_position ||
+                write_position > observation.completion_position)
                 continue;
-            for (const auto& active : stack) {
-                if (!active.observation_index)
-                    continue;
-                auto& observation = run.observed_invocations[*active.observation_index];
-                if (observation.concurrent_mutation)
-                    continue;
-                const bool overlaps = std::ranges::any_of(observation.ranges, [&](const TraceMemoryRange& range) {
-                    return write_address < range.address ? range.address - write_address < write_size
-                                                         : write_address - range.address < range.size;
-                });
-                if (overlaps)
-                    observation.concurrent_mutation = true;
-            }
+            if (observation.concurrent_mutation)
+                continue;
+            const bool overlaps = std::ranges::any_of(observation.ranges, [&](const TraceMemoryRange& range) {
+                return write_address < range.address ? range.address - write_address < write_size
+                                                     : write_address - range.address < range.size;
+            });
+            if (overlaps)
+                observation.concurrent_mutation = true;
         }
         return false;
     } catch (...) {
@@ -751,8 +750,9 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
 /// @param thread_identity TTD's stable identity for the callback thread.
 /// @param return_address Address reported by the TTD return event.
 /// @param thread_view Callback-scoped return register state for the finished callee.
+/// @param memory_view Independent process-wide memory cursor at the callee return boundary.
 void finish_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_t return_address,
-                      const TTD::Replay::IThreadView& thread_view) {
+                      const TTD::Replay::IThreadView& thread_view, const SnapshotCallbackMemoryView& memory_view) {
     const auto thread = run.mock_calls_by_thread.find(thread_identity);
     if (thread == run.mock_calls_by_thread.end() || thread->second.empty() ||
         thread->second.back().return_address != return_address)
@@ -831,8 +831,7 @@ void finish_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64
                 return;
             }
             std::vector<std::uint8_t> bytes(range.size);
-            const auto read = thread_view.QueryMemoryBuffer(static_cast<TTD::GuestAddress>(address + *offset),
-                                                            TTD::BufferView{bytes.data(), bytes.size()});
+            const auto read = memory_view.query_buffer(address + *offset, TTD::BufferView{bytes.data(), bytes.size()});
             if (read.Memory.Size != bytes.size()) {
                 mark_invocation_unsupported(
                     *owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
@@ -870,7 +869,7 @@ void finish_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64
                                        "Use a nonnegative bounded index into the modeled global object."));
                 return;
             }
-            const auto address = resolve_trace_memory_address(thread_view, root_address, range.pointer_path, *offset);
+            const auto address = resolve_trace_memory_address(memory_view, root_address, range.pointer_path, *offset);
             if (!address) {
                 mark_invocation_unsupported(
                     *owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
@@ -879,8 +878,7 @@ void finish_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64
                 return;
             }
             std::vector<std::uint8_t> bytes(range.size);
-            const auto read = thread_view.QueryMemoryBuffer(static_cast<TTD::GuestAddress>(*address),
-                                                            TTD::BufferView{bytes.data(), bytes.size()});
+            const auto read = memory_view.query_buffer(*address, TTD::BufferView{bytes.data(), bytes.size()});
             if (read.Memory.Size != bytes.size()) {
                 mark_invocation_unsupported(
                     *owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
@@ -900,7 +898,7 @@ void finish_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64
     owner->snapshot.mock_calls.push_back(std::move(frame.call));
 }
 
-/// Observes call and return boundaries using only the thread-local callback view, never the mutable cursor.
+/// Observes call and return boundaries, keeping registers callback-local and querying memory on an isolated cursor.
 void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress guest_instruction_address,
                                      TTD::GuestAddress guest_fallthrough_instruction_address,
                                      TTD::Replay::IThreadView const* thread_view) noexcept {
@@ -908,6 +906,11 @@ void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress g
         auto& run = *reinterpret_cast<ReplayRun*>(context);
         if (thread_view == nullptr)
             return;
+        if (run.memory_cursor == nullptr)
+            throw std::runtime_error("The process-wide TTD snapshot memory cursor is unavailable.");
+        // Reposition only the dedicated memory cursor; mutating the cursor driving ReplayForward would invalidate
+        // scheduler order and callback state.
+        SnapshotCallbackMemoryView memory_view{*run.memory_cursor, *thread_view};
         const auto thread_identity = static_cast<std::uint32_t>(thread_view->GetThreadInfo().UniqueId);
         const auto address = static_cast<std::uint64_t>(guest_instruction_address);
         if (guest_fallthrough_instruction_address != TTD::GuestAddress::Null) {
@@ -951,10 +954,10 @@ void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress g
             }
             std::vector<std::uint64_t> pointer_root_addresses;
             std::map<std::uint64_t, std::uint64_t> trace_object_addresses;
-            auto snapshot =
-                make_invocation_snapshot(run.request->targets[target.request_index], *target.abi_plan, *thread_view,
-                                         target.next_invocation_index++, trace_identity(run.request->trace_path),
-                                         target.module_base, pointer_root_addresses, trace_object_addresses);
+            auto snapshot = make_invocation_snapshot(run.request->targets[target.request_index], *target.abi_plan,
+                                                     *thread_view, memory_view, target.next_invocation_index++,
+                                                     trace_identity(run.request->trace_path), target.module_base,
+                                                     pointer_root_addresses, trace_object_addresses);
             auto& active = run.active_by_thread[thread_identity];
             const auto return_address = static_cast<std::uint64_t>(guest_fallthrough_instruction_address);
             if (return_address == 0U) {
@@ -978,11 +981,11 @@ void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress g
         if (active_thread != run.active_by_thread.end())
             for (std::size_t index = active_thread->second.size(); index > 0U; --index)
                 if (active_thread->second[index - 1U].return_address == address) {
-                    complete_invocation(run, thread_identity, index - 1U, *thread_view);
+                    complete_invocation(run, thread_identity, index - 1U, *thread_view, memory_view);
                     break;
                 }
         // A tested target called by another target closes both nested records at the same caller fallthrough.
-        finish_mock_call(run, thread_identity, address, *thread_view);
+        finish_mock_call(run, thread_identity, address, *thread_view, memory_view);
     } catch (...) {
         reinterpret_cast<ReplayRun*>(context)->callback_failed.store(true, std::memory_order_release);
     }
@@ -1161,10 +1164,17 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
         return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "The TTD engine did not provide a replay cursor.",
                                                  "Reinstall the Replay API package and runtime DLLs."));
+    TTD::Replay::UniqueCursor memory_cursor{engine->NewCursor()};
+    if (!memory_cursor)
+        return std::unexpected(
+            core::Error::make(core::DiagnosticCode::resource_unavailable,
+                              "The TTD engine did not provide the independent process-wide snapshot memory cursor.",
+                              "Reinstall the Replay API package and runtime DLLs, then retry snapshot extraction."));
     if (auto resolved = resolve_targets(run, *engine); !resolved)
         return std::unexpected(resolved.error());
     run.audit_next_invocation_indices.resize(run.targets.size());
     run.cursor = cursor.get();
+    run.memory_cursor = memory_cursor.get();
     cursor->SetReplayFlags(TTD::Replay::ReplayFlags::ReplayAllSegmentsWithoutFiltering |
                            TTD::Replay::ReplayFlags::ReplaySegmentsSequentially);
     cursor->SetReplayProgressCallback(progress_callback, reinterpret_cast<std::uintptr_t>(&run));
@@ -1172,6 +1182,9 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
     cursor->SetPosition(TTD::Replay::Position::Min);
     const auto started = std::chrono::steady_clock::now();
     const auto replay_result = cursor->ReplayForward();
+    // The mutation-audit pass uses its own callbacks and does not need snapshot reads. Clear the pointer before it
+    // starts so a future callback wiring change cannot accidentally query stale first-pass memory state.
+    run.memory_cursor = nullptr;
     if (task_cancellation.stop_requested() || operation_cancellation.stop_requested() ||
         run.cancellation_observed.load(std::memory_order_acquire))
         return std::unexpected(

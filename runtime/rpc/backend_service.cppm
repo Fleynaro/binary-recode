@@ -1,4 +1,4 @@
-﻿// Module Purpose: Routes JSON-RPC requests into project, analysis, debugger, and trace-recording services.
+// Module Purpose: Routes JSON-RPC requests into project, analysis, debugger, and trace-recording services.
 // It owns transport-to-domain validation and serialization while coordinators and providers own runtime behavior.
 export module recode.runtime.rpc.backend_service;
 
@@ -405,11 +405,20 @@ private:
         const auto canonical_tests = std::filesystem::canonical(test_root, error);
         if (error || !path_is_within(canonical_generated, canonical_tests))
             throw RpcError{-32602, "The generated function test folder resolves outside the ReCode source tree."};
-        if (!function.signature)
+        const auto resolved_signature = effective_function_signature(function);
+        if (!resolved_signature)
             throw RpcError{-32602,
                            "The function has no analyzed prototype. Refresh its signature before creating tests."};
-        auto signature = *function.signature;
+        auto signature = *resolved_signature;
         const auto prototype = prototype_fingerprint(signature);
+        // A decompiler-recovered prototype omits ABI annotations; the PE x64 default supplies the verified Windows
+        // register convention needed by the trace extractor without changing the user prototype fingerprint.
+        if (!function.signature && signature.calling_convention.name.empty() &&
+            project_state_.descriptor.architecture == "x86-64")
+            signature.calling_convention = core::CallingConvention{"windows-x64", {}};
+        // The extractor owns the resolved ABI on its target value instead of reading project metadata later.
+        auto snapshot_function = function;
+        snapshot_function.signature = signature;
         // Resolve one ABI type and its immediate pointee so the TTD service can accept only explicitly bounded
         // pointer-to-scalar access; nested pointers and aggregates remain visible as unsupported types.
         const auto type_for = [&](std::string type_id) {
@@ -484,6 +493,10 @@ private:
         const auto canonical_snapshots = std::filesystem::canonical(snapshot_directory, error);
         if (error || !path_is_within(canonical_tests, canonical_snapshots))
             throw RpcError{-32602, "The snapshot output directory resolves outside its generated test folder."};
+        // Snapshot ABI validation consumes the PE loader stable Sleigh language ID, not its display label.
+        const auto snapshot_architecture = project_state_.descriptor.architecture == "x86-64"
+                                               ? std::string{"x86:LE:64:default"}
+                                               : project_state_.descriptor.architecture;
         const auto pointer_width = static_cast<std::uint8_t>(
             project_state_.descriptor.architecture.find("64") != std::string::npos ? 64U : 32U);
         // The SDK accepts a normalized ABI name; preserve the analyzed spelling separately in the prototype hash.
@@ -520,10 +533,10 @@ private:
             });
         }
         return core::contracts::TraceTestSnapshotTarget{
-            .function = function,
+            .function = std::move(snapshot_function),
             .identity =
                 core::SnapshotFunctionIdentity{module, function.key.entry.offset - query_state_.preferred_image_base},
-            .architecture = project_state_.descriptor.architecture,
+            .architecture = snapshot_architecture,
             .pointer_width = pointer_width,
             .byte_order = core::SnapshotByteOrder::little_endian,
             .calling_convention = snapshot_calling_convention,
@@ -1314,12 +1327,7 @@ private:
     /// @return JSON metadata whose parameter names include active process-local rename overlays.
     [[nodiscard]] JsonValue function_metadata(const core::FunctionSnapshot& function) const {
         auto result = function_summary(function).object();
-        auto signature = function.signature;
-        if (!signature && project_state_.facade) {
-            const auto decompiled = project_state_.facade->decompile(function.key).get();
-            if (decompiled && !decompiled->c_source.empty())
-                signature = function_signature_for_source(function, decompiled->c_source);
-        }
+        auto signature = effective_function_signature(function);
         // Keep metadata reads consistent with source and source-map views for process-local parameter renames.
         if (signature)
             for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
@@ -3150,6 +3158,20 @@ private:
             cursor = segment_end + 1U;
         }
         return signature;
+    }
+
+    /// Resolves the same analyzed-or-decompiled prototype for metadata and trace snapshot extraction.
+    /// @param function Canonical analyzed function whose ABI is required by a consumer.
+    /// @return Stored signature, recovered signature from decompiler C, or no value when neither is available.
+    /// @throws Exceptions propagated by the project's decompiler future when source recovery fails unexpectedly.
+    [[nodiscard]] std::optional<core::FunctionSignature>
+    effective_function_signature(const core::FunctionSnapshot& function) const {
+        if (function.signature || !project_state_.facade)
+            return function.signature;
+        const auto decompiled = project_state_.facade->decompile(function.key).get();
+        if (!decompiled || decompiled->c_source.empty())
+            return std::nullopt;
+        return function_signature_for_source(function, decompiled->c_source);
     }
 
     /// Adds the exact function-name token as a prototype-edit target without claiming adjacent tokens.

@@ -609,10 +609,13 @@ make_global_target(const std::filesystem::path& executable, const std::filesyste
         .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
     };
 
-    const core::StorageLocation global_address{"const", global_relative_address, 8U};
+    const core::StorageLocation global_storage{"ram", global_relative_address, 4U};
     const core::StorageLocation initial_value{"unique", 0x1200U, 4U};
     const core::StorageLocation incremented_value{"unique", 0x1204U, 4U};
+    const core::StorageLocation parity_count{"unique", 0x120cU, 1U};
     const core::StorageLocation final_value{"unique", 0x1208U, 4U};
+    const core::StorageLocation stack_pointer{"register", 0x20U, 8U};
+    const core::StorageLocation return_address{"register", 0x288U, 8U};
     core::Instruction instruction;
     instruction.key = {core::EntityId{"snapshot-global-increment-body"}, entry};
     instruction.length = 1U;
@@ -620,13 +623,23 @@ make_global_target(const std::filesystem::path& executable, const std::filesyste
     instruction.provenance = "sleigh-fixture-contract";
     instruction.pcode.instruction = entry;
     instruction.pcode.operations = {
-        core::PcodeOp{core::PcodeOpcode::load, initial_value, {global_address}, core::AddressSpaceId{"ram"}},
+        // Real x64 Sleigh output represents an absolute global read as COPY from a RAM varnode.
+        core::PcodeOp{core::PcodeOpcode::copy, initial_value, {global_storage}},
         core::PcodeOp{
             core::PcodeOpcode::int_add, incremented_value, {initial_value, core::StorageLocation{"const", 1U, 4U}}},
+        // The real x64 trace emits this pure parity-flag helper; it must not make an otherwise replayable target fail.
+        core::PcodeOp{core::PcodeOpcode::popcount, parity_count, {incremented_value}},
+        // A direct RAM output varnode is the corresponding absolute global write.
+        core::PcodeOp{core::PcodeOpcode::copy, global_storage, {incremented_value}},
+        core::PcodeOp{core::PcodeOpcode::copy, final_value, {global_storage}},
+        // The raw address-space selector and stack return load model SLEIGH's RET mechanics, not target state.
+        core::PcodeOp{core::PcodeOpcode::load,
+                      return_address,
+                      {core::StorageLocation{"const", 0U, 8U}, stack_pointer},
+                      core::AddressSpaceId{"ram"}},
         core::PcodeOp{
-            core::PcodeOpcode::store, std::nullopt, {global_address, incremented_value}, core::AddressSpaceId{"ram"}},
-        core::PcodeOp{core::PcodeOpcode::load, final_value, {global_address}, core::AddressSpaceId{"ram"}},
-        core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}},
+            core::PcodeOpcode::int_add, stack_pointer, {stack_pointer, core::StorageLocation{"const", 8U, 8U}}},
+        core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {return_address}},
     };
     instruction.flow.kind = core::FlowKind::return_op;
     instruction.flow.terminal = true;
@@ -1330,15 +1343,15 @@ TEST(WinTtdFunctionTestSnapshot, CapturesPureScalarAndReportsUnsupportedTargetIn
     EXPECT_EQ(indexed_snapshot.at("expectedOutputs")[0].at("bytes")[0], 13U);
     EXPECT_EQ(indexed_snapshot.at("expectedReturn").at("bytes")[0], 13U);
 
-    // The helper's immediate mock view conflicts with the function's observed global at exit, so no false-positive test
-    // is emitted.
+    // The helper waits while a second trace thread mutates the observed global, so the interval audit must reject the
+    // otherwise readable snapshot instead of recording a false-positive standalone invocation.
     const auto& concurrent_result = result->targets[13];
     EXPECT_EQ(concurrent_result.status, core::contracts::TraceTestSnapshotTargetStatus::unsupported);
     EXPECT_EQ(concurrent_result.invocations_scanned, 1U);
     EXPECT_EQ(concurrent_result.snapshots_created, 0U);
     EXPECT_TRUE(std::ranges::any_of(concurrent_result.diagnostics, [](const auto& item) {
         return item.code == core::SnapshotDiagnosticCode::non_hermetic_state &&
-               item.message.find("changed after its mock boundary") != std::string::npos;
+               item.message.find("Another trace thread wrote memory reachable") != std::string::npos;
     }));
     std::filesystem::remove_all(output_root, ignored);
 #endif

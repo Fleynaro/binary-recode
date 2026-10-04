@@ -180,6 +180,12 @@ void rewrite_snapshot_fixture(const std::filesystem::path& path,
     return name;
 }
 
+/// Builds snapshot-only identity metadata for fixtures stored under the current test executable's module name.
+/// @return Module basename and stable relative entry compared with fixture JSON without resolving an image address.
+[[nodiscard]] SnapshotFunctionIdentity snapshot_target_identity() {
+    return SnapshotFunctionIdentity{test_executable_module_name(), snapshot_target_rva};
+}
+
 /// Owns a valid one-invocation JSON file for the duration of a runtime integration test.
 class SnapshotFixtureFile final {
 public:
@@ -720,8 +726,7 @@ TEST(PatchSdkSnapshotRoutingTests, OriginalTrampolineAndDirectTargetAccessAreRej
 /// Verifies a complete mock, isolated global, pointer input, return, and output flow succeeds.
 TEST(PatchSdkSnapshotRuntimeTests, ReplaysRecordedInputsAndComparesEditedOutput) {
     SnapshotFixtureFile fixture;
-    auto runtime =
-        SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva), "prototype-v1");
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
 
     EXPECT_EQ(runtime->run(&snapshot_good_function), 47);
 }
@@ -741,8 +746,7 @@ TEST(PatchSdkSnapshotRuntimeTests, ReplaysRepeatedMockCallsInRecordedOrder) {
         document["expectedOutputs"].at(0)["bytes"] = {48U, 0U, 0U, 0U};
         document["expectedReturn"]["bytes"] = {48U, 0U, 0U, 0U};
     });
-    auto runtime =
-        SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva), "prototype-v1");
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
 
     EXPECT_EQ(runtime->run(&snapshot_repeated_mock_function), 48);
 }
@@ -750,8 +754,7 @@ TEST(PatchSdkSnapshotRuntimeTests, ReplaysRepeatedMockCallsInRecordedOrder) {
 /// Verifies a locally correct boundary value cannot hide an expected external call the edited function omitted.
 TEST(PatchSdkSnapshotRuntimeTests, RejectsMissingRecordedMockCall) {
     SnapshotFixtureFile fixture;
-    auto runtime =
-        SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva), "prototype-v1");
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
 
     try {
         static_cast<void>(runtime->run(&snapshot_missing_mock_function));
@@ -764,8 +767,7 @@ TEST(PatchSdkSnapshotRuntimeTests, RejectsMissingRecordedMockCall) {
 /// Verifies an edited function cannot consume more external calls than the invocation recorded.
 TEST(PatchSdkSnapshotRuntimeTests, RejectsUnexpectedExtraMockCall) {
     SnapshotFixtureFile fixture;
-    auto runtime =
-        SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva), "prototype-v1");
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
 
     try {
         static_cast<void>(runtime->run(&snapshot_repeated_mock_function));
@@ -785,8 +787,7 @@ TEST(PatchSdkSnapshotRuntimeTests, RejectsChangedMockCallOrder) {
         second_call["callee"]["relativeEntry"] = 0x789U;
         document["mockCalls"].push_back(std::move(second_call));
     });
-    auto runtime =
-        SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva), "prototype-v1");
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
 
     try {
         static_cast<void>(runtime->run(&snapshot_repeated_mock_function));
@@ -803,8 +804,7 @@ TEST(PatchSdkSnapshotRuntimeTests, RejectsUnsupportedSchemaVersion) {
                              [](nlohmann::ordered_json& document) { document["schemaVersion"]["major"] = 2U; });
 
     try {
-        static_cast<void>(SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva),
-                                                    "prototype-v1"));
+        static_cast<void>(SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1"));
         FAIL() << "An unsupported snapshot schema unexpectedly opened.";
     } catch (const std::runtime_error& error) {
         EXPECT_NE(std::string_view{error.what()}.find("regenerate function tests"), std::string_view::npos);
@@ -816,8 +816,8 @@ TEST(PatchSdkSnapshotRuntimeTests, RejectsStalePrototypeFingerprint) {
     SnapshotFixtureFile fixture;
 
     try {
-        static_cast<void>(SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva),
-                                                    "changed-prototype-v2"));
+        static_cast<void>(
+            SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "changed-prototype-v2"));
         FAIL() << "A snapshot for an earlier function prototype unexpectedly opened.";
     } catch (const std::runtime_error& error) {
         EXPECT_NE(std::string_view{error.what()}.find("Snapshot prototype is stale"), std::string_view::npos);
@@ -831,8 +831,7 @@ TEST(PatchSdkSnapshotRuntimeTests, RejectsUnsupportedCallingConvention) {
         fixture.path(), [](nlohmann::ordered_json& document) { document["abi"]["callingConvention"] = "sysv-x64"; });
 
     try {
-        static_cast<void>(SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva),
-                                                    "prototype-v1"));
+        static_cast<void>(SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1"));
         FAIL() << "An unsupported function calling convention unexpectedly opened.";
     } catch (const std::runtime_error& error) {
         EXPECT_NE(std::string_view{error.what()}.find("ABI is unsupported"), std::string_view::npos);
@@ -842,8 +841,7 @@ TEST(PatchSdkSnapshotRuntimeTests, RejectsUnsupportedCallingConvention) {
 /// Verifies nested input and output paths resolve only after pointer edges fix the isolated object graph.
 TEST(PatchSdkSnapshotRuntimeTests, FixesNestedObjectPointerBeforeApplyingInputs) {
     NestedSnapshotFixtureFile fixture;
-    auto runtime = SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva),
-                                             "nested-prototype");
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "nested-prototype");
 
     EXPECT_EQ(runtime->run(&snapshot_nested_sdk_function), 6);
 }
@@ -851,8 +849,7 @@ TEST(PatchSdkSnapshotRuntimeTests, FixesNestedObjectPointerBeforeApplyingInputs)
 /// Verifies pointer returns compare by stable arena object identity instead of raw process address.
 TEST(PatchSdkSnapshotRuntimeTests, ComparesNormalizedPointerReturn) {
     PointerReturnSnapshotFixtureFile fixture;
-    auto runtime = SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva),
-                                             "pointer-return-prototype");
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "pointer-return-prototype");
 
     auto* returned = runtime->run(&snapshot_pointer_return_sdk_function);
     ASSERT_NE(returned, nullptr);
@@ -862,17 +859,41 @@ TEST(PatchSdkSnapshotRuntimeTests, ComparesNormalizedPointerReturn) {
 /// Verifies exact floating-point argument reconstruction and return comparison in the generated SDK runner.
 TEST(PatchSdkSnapshotRuntimeTests, ReconstructsAndComparesFloatingPointValues) {
     FloatingPointSnapshotFixtureFile fixture;
-    auto runtime = SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva),
-                                             "floating-prototype");
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "floating-prototype");
 
     EXPECT_EQ(runtime->run(&snapshot_float_sdk_function), 4.0);
+}
+
+/// Runs the compiled editable function when the original target module is absent from this standalone test process.
+TEST(PatchSdkSnapshotRuntimeTests, ValidatesSnapshotIdentityWithoutLoadingOriginalModule) {
+    FloatingPointSnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        document["targetFunction"]["module"] = "target-not-loaded.exe";
+    });
+    auto runtime = SnapshotTestRuntime::open(
+        fixture.path(), SnapshotFunctionIdentity{"target-not-loaded.exe", snapshot_target_rva}, "floating-prototype");
+
+    EXPECT_EQ(runtime->run(&snapshot_float_sdk_function), 4.0);
+}
+
+/// Rejects a stale image-relative identity before allocating inputs or calling the compiled editable function.
+TEST(PatchSdkSnapshotRuntimeTests, RejectsStaleSnapshotFunctionIdentity) {
+    FloatingPointSnapshotFixtureFile fixture;
+    auto identity = snapshot_target_identity();
+    ++identity.relative_entry;
+
+    try {
+        static_cast<void>(SnapshotTestRuntime::open(fixture.path(), std::move(identity), "floating-prototype"));
+        FAIL() << "A snapshot for a different function RVA unexpectedly opened.";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string_view{error.what()}.find("target module or RVA"), std::string_view::npos);
+    }
 }
 
 /// Verifies a wrong edited result is reported and remains wrong instead of being overwritten by oracle bytes.
 TEST(PatchSdkSnapshotRuntimeTests, IncorrectEditedLogicFailsWithoutOracleRepair) {
     SnapshotFixtureFile fixture;
-    auto runtime =
-        SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva), "prototype-v1");
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
     last_bad_snapshot_result = 0;
 
     EXPECT_THROW((static_cast<void>(runtime->run(&snapshot_bad_function))), std::runtime_error);
@@ -882,8 +903,7 @@ TEST(PatchSdkSnapshotRuntimeTests, IncorrectEditedLogicFailsWithoutOracleRepair)
 /// Verifies final memory comparison reports a wrong field without repairing it from the expected output bytes.
 TEST(PatchSdkSnapshotRuntimeTests, IncorrectMemoryOutputFailsWithoutOracleRepair) {
     SnapshotFixtureFile fixture;
-    auto runtime =
-        SnapshotTestRuntime::open(fixture.path(), TargetAddress::main_executable(snapshot_target_rva), "prototype-v1");
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
     last_bad_snapshot_output = 0;
 
     try {
@@ -900,7 +920,7 @@ TEST(PatchSdkSnapshotRuntimeTests, GeneratedRunnerDiscoversInvocationFiles) {
     SnapshotFixtureDirectory fixture;
 
     EXPECT_EQ(recode::patch::test::run_all_snapshots<&snapshot_good_function>(
-                  fixture.path(), TargetAddress::main_executable(snapshot_target_rva), "prototype-v1"),
+                  fixture.path(), snapshot_target_identity(), "prototype-v1"),
               1U);
 }
 
@@ -915,7 +935,7 @@ TEST(PatchSdkSnapshotRuntimeTests, GeneratedRunnerRejectsJsonSymbolicLinks) {
         GTEST_SKIP() << "The current Windows account cannot create symbolic links.";
 
     EXPECT_THROW((static_cast<void>(recode::patch::test::run_all_snapshots<&snapshot_good_function>(
-                     fixture.path(), TargetAddress::main_executable(snapshot_target_rva), "prototype-v1"))),
+                     fixture.path(), snapshot_target_identity(), "prototype-v1"))),
                  std::runtime_error);
 }
 
