@@ -990,6 +990,113 @@ TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataRetainsUndefinedEigh
     EXPECT_EQ(unknown_type.at("size").integer(), 8);
 }
 
+/// Replays the opt-in analyzer trace through the production RPC so unresolved pointer-shaped fields still produce
+/// portable snapshots when x64 p-code proves their object boundary and return alias.
+TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesUnknownPointerObjectFields) {
+#if !defined(RECODE_HAS_TTD_REPLAY)
+    GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
+#else
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
+    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
+        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes FUN_1400018B0";
+
+    const auto trace_source = std::filesystem::path{recorded_trace_value};
+    ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
+    const auto function_id = function_id_at_entry("0x1400018B0");
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_TRUE(function.is_object()) << function.stringify();
+    ASSERT_NE(function.find("name"), nullptr) << function.stringify();
+    ASSERT_TRUE(function.at("name").is_string()) << function.stringify();
+    ASSERT_EQ(function.at("name").string(), "FUN_1400018B0");
+    ASSERT_NE(function.find("prototype"), nullptr) << function.stringify();
+    const auto& prototype = function.at("prototype");
+    ASSERT_TRUE(prototype.is_object()) << function.stringify();
+    ASSERT_NE(prototype.find("callingConvention"), nullptr) << function.stringify();
+    ASSERT_TRUE(prototype.at("callingConvention").is_string()) << function.stringify();
+    EXPECT_EQ(prototype.at("callingConvention").string(), "unknown");
+    ASSERT_NE(prototype.find("parameters"), nullptr) << function.stringify();
+    ASSERT_TRUE(prototype.at("parameters").is_array()) << function.stringify();
+    ASSERT_EQ(prototype.at("parameters").array().size(), 3U);
+    ASSERT_TRUE(prototype.at("parameters").array()[0].is_object()) << function.stringify();
+    ASSERT_NE(prototype.at("parameters").array()[0].find("typeId"), nullptr) << function.stringify();
+    ASSERT_TRUE(prototype.at("parameters").array()[0].at("typeId").is_string()) << function.stringify();
+    EXPECT_EQ(prototype.at("parameters").array()[0].at("typeId").string(), "type.undefined8");
+
+    // The snapshot RPC only accepts traces inside the active project, so isolate a copy in the suite-owned tree.
+    const auto trace_directory = project_root_ / "recode" / "traces";
+    std::error_code error;
+    std::filesystem::create_directories(trace_directory, error);
+    ASSERT_FALSE(error) << error.message();
+    const auto project_trace = trace_directory / "test_analyzers_integration.run";
+    std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
+    ASSERT_FALSE(error) << error.message();
+
+    // A generated editable test folder makes this function eligible for the same RPC path used by the extension.
+    const auto function_test_directory = project_root_ / "recode" / "functions" / "FUN_1400018B0" / "build" / "tests";
+    std::filesystem::create_directories(function_test_directory, error);
+    ASSERT_FALSE(error) << error.message();
+
+    JsonValue result;
+    try {
+        result = service().handle("traceTestSnapshot/create",
+                                  object({{"tracePath", project_trace.string()}, {"functionId", function_id}}));
+    } catch (const std::exception& error_exception) {
+        // Turn backend exception paths into an operation-specific assertion instead of an unlocated test exception.
+        FAIL() << "traceTestSnapshot/create threw: " << error_exception.what();
+    }
+    ASSERT_TRUE(result.is_object()) << result.stringify();
+    ASSERT_NE(result.find("targets"), nullptr) << result.stringify();
+    ASSERT_TRUE(result.at("targets").is_array()) << result.stringify();
+    ASSERT_EQ(result.at("targets").array().size(), 1U);
+    const auto& target = result.at("targets").array().front();
+    ASSERT_TRUE(target.is_object()) << result.stringify();
+    ASSERT_NE(target.find("status"), nullptr) << target.stringify();
+    ASSERT_TRUE(target.at("status").is_string()) << target.stringify();
+    ASSERT_NE(target.find("diagnostics"), nullptr) << target.stringify();
+    ASSERT_TRUE(target.at("diagnostics").is_array()) << target.stringify();
+    EXPECT_EQ(target.at("status").string(), "created") << target.at("diagnostics").stringify();
+    ASSERT_TRUE(target.at("invocationsScanned").is_number()) << target.stringify();
+    ASSERT_GT(target.at("invocationsScanned").integer(), 0);
+    ASSERT_TRUE(target.at("snapshotsCreated").is_number()) << target.stringify();
+    ASSERT_EQ(target.at("snapshotsCreated").integer(), target.at("invocationsScanned").integer());
+    ASSERT_TRUE(target.at("snapshotFiles").is_array()) << target.stringify();
+    ASSERT_EQ(target.at("snapshotFiles").array().size(),
+              static_cast<std::size_t>(target.at("snapshotsCreated").integer()));
+
+    const auto snapshot_directory = function_test_directory / "snapshots";
+    auto snapshot_path = std::filesystem::path{target.at("snapshotFiles").array().front().string()};
+    if (!snapshot_path.is_absolute())
+        snapshot_path = snapshot_directory / snapshot_path;
+    std::ifstream snapshot_stream{snapshot_path, std::ios::binary};
+    ASSERT_TRUE(snapshot_stream.good()) << snapshot_path.string();
+    const std::string snapshot_text{std::istreambuf_iterator<char>{snapshot_stream}, std::istreambuf_iterator<char>{}};
+    const auto snapshot = JsonValue::parse(snapshot_text);
+    ASSERT_TRUE(snapshot.is_object()) << snapshot.stringify();
+    ASSERT_TRUE(snapshot.at("arguments").is_array()) << snapshot.stringify();
+    ASSERT_EQ(snapshot.at("arguments").array().size(), 3U);
+    ASSERT_TRUE(snapshot.at("arguments").array()[0].is_object()) << snapshot.stringify();
+    ASSERT_TRUE(snapshot.at("arguments").array()[0].at("kind").is_string()) << snapshot.stringify();
+    EXPECT_EQ(snapshot.at("arguments").array()[0].at("kind").string(), "object_pointer");
+    ASSERT_TRUE(snapshot.at("expectedReturn").is_object());
+    ASSERT_TRUE(snapshot.at("expectedReturn").at("kind").is_string()) << snapshot.stringify();
+    EXPECT_EQ(snapshot.at("expectedReturn").at("kind").string(), "object_pointer");
+    ASSERT_TRUE(snapshot.at("expectedReturn").at("object").is_object()) << snapshot.stringify();
+    ASSERT_TRUE(snapshot.at("expectedReturn").at("object").at("objectId").is_number()) << snapshot.stringify();
+    ASSERT_TRUE(snapshot.at("arguments").array()[0].at("object").is_object()) << snapshot.stringify();
+    ASSERT_TRUE(snapshot.at("arguments").array()[0].at("object").at("objectId").is_number()) << snapshot.stringify();
+    EXPECT_EQ(snapshot.at("expectedReturn").at("object").at("objectId").integer(),
+              snapshot.at("arguments").array()[0].at("object").at("objectId").integer());
+    ASSERT_TRUE(snapshot.at("expectedOutputs").is_array()) << snapshot.stringify();
+    // The root pointer and adjacent 32-bit write coalesce at offset zero; the last qword stays at 0x10.
+    ASSERT_EQ(snapshot.at("expectedOutputs").array().size(), 2U);
+    EXPECT_EQ(snapshot.at("expectedOutputs").array()[0].at("path").at("byteOffset").integer(), 0);
+    EXPECT_EQ(snapshot.at("expectedOutputs").array()[0].at("bytes").array().size(), 12U);
+    EXPECT_EQ(snapshot.at("expectedOutputs").array()[1].at("path").at("byteOffset").integer(), 16);
+    EXPECT_EQ(snapshot.at("expectedOutputs").array()[1].at("bytes").array().size(), 8U);
+#endif
+}
+
 /// Verifies a conditional branch produces distinct CFG blocks, edges, and instruction ownership over RPC.
 TEST_F(BackendServiceIntegrationTest, CfgQuerySplitsConditionalBranchAndMapsOwnedInstructions) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

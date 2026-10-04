@@ -144,10 +144,10 @@ struct ScalarAbiPlan {
     std::vector<bool> parameter_floating_point;
     /// Nonzero entries identify immediate scalar pointee widths for supported pointer arguments.
     std::vector<std::uint32_t> pointer_pointee_sizes;
-    /// Marks integer parameters promoted to object roots only after fixed-offset p-code proves address use.
+    /// Marks scalar parameters promoted to object roots only after fixed-offset p-code proves address use.
     std::vector<bool> opaque_pointer_root_arguments;
-    /// Counts positional integer parameters whose address-like use was proven by fixed-offset p-code.
-    std::uint32_t inferred_integer_pointer_root_count{};
+    /// Counts positional scalar values promoted to object roots after fixed-offset p-code proves address use.
+    std::uint32_t inferred_pcode_pointer_root_count{};
     /// Canonical pointee type identities paired with pointer arguments.
     std::vector<std::string> pointer_pointee_fingerprints;
     /// Minimum allocation alignments for pointee objects, bounded by analyzed type metadata.
@@ -170,6 +170,8 @@ struct ScalarAbiPlan {
     bool returns_void{};
     /// Whether the analyzed return type is a normalized pointer into the captured object graph.
     bool returns_pointer{};
+    /// Whether p-code proves an unresolved eight-byte return aliases a modeled pointer root.
+    bool inferred_opaque_pointer_return{};
     /// Whether a non-void scalar return is captured from XMM0 instead of RAX.
     bool returns_float{};
     /// Return type ID retained in the portable expected return value when non-void.

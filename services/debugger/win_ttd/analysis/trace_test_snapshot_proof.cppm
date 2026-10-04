@@ -217,7 +217,8 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
     for (std::size_t argument = 0U; argument < target.parameter_types.size(); ++argument) {
         const auto& type = target.parameter_types[argument];
         if (type.size != sizeof(std::uint64_t) ||
-            (type.kind != core::DataTypeKind::signed_integer && type.kind != core::DataTypeKind::unsigned_integer) ||
+            (type.kind != core::DataTypeKind::signed_integer && type.kind != core::DataTypeKind::unsigned_integer &&
+             type.kind != core::DataTypeKind::unknown) ||
             argument >= target.function.signature->parameters.size())
             continue;
         const auto& parameter = target.function.signature->parameters[argument];
@@ -228,9 +229,10 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
         const PcodeStorageKey key{storage.space.name(), storage.offset, storage.size};
         if (!fixed_offset_address_values.contains(key))
             continue;
-        // Integer width is insufficient by itself: the p-code address flow must prove this value reaches memory.
+        // Width and unknown type metadata cannot establish pointer identity; only fixed-offset p-code address flow
+        // promotes these bits into a captured object root.
         plan.opaque_pointer_root_arguments[argument] = true;
-        ++plan.inferred_integer_pointer_root_count;
+        ++plan.inferred_pcode_pointer_root_count;
         origins.emplace(key, PointerOrigin{.argument_index = argument});
     }
 
@@ -344,8 +346,8 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                                                 (origin->argument_index < plan.opaque_pointer_root_arguments.size() &&
                                                  plan.opaque_pointer_root_arguments[origin->argument_index]))));
                 if (!supported_memory_root || width == 0U || width > 8U)
-                    return unsupported("A load or store is not rooted in a supported scalar function-pointer "
-                                       "argument or direct module-global address.");
+                    return unsupported("A load or store is not rooted in a resolved pointer, a p-code-proven "
+                                       "positional address value, or a direct module-global address.");
                 if (origin->offset > maximum_object_extent || width > maximum_object_extent - origin->offset)
                     return unsupported("A pointer access exceeds the bounded 64 KiB per-object snapshot extent.");
                 if (origin->module_global && (origin->global_relative_address >= module_size ||
@@ -645,6 +647,19 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
         }
         plan.global_memory.push_back(std::move(global));
     }
+    // An unresolved return is portable only when the final RAX value still carries a proven captured-object origin.
+    // This handles pointer-shaped decompiler output whose data-type table retained only the eight-byte base type.
+    if (!plan.returns_void && !plan.returns_pointer && target.return_type.kind == core::DataTypeKind::unknown &&
+        target.return_type.size == sizeof(std::uint64_t) && target.function.signature->return_storage.size() == 1U) {
+        const auto& return_storage = target.function.signature->return_storage.front();
+        if (return_storage.space.name() == "register" && return_storage.offset == 0U &&
+            return_storage.size == sizeof(std::uint64_t) && pointer_origin_for(origins, return_storage)) {
+            plan.returns_pointer = true;
+            plan.return_pointee_size = 0U;
+            plan.inferred_opaque_pointer_return = true;
+        }
+    }
+
     for (std::size_t call = 0U; call < mock_effect_bytes.size(); ++call)
         for (const auto& [argument, routes] : mock_effect_bytes[call]) {
             std::vector<SnapshotMemoryRangePlan> ranges;
@@ -915,17 +930,19 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
         return unsupported("Only little-endian Windows x64 targets are supported by this extractor.");
     if (signature.variadic || signature.this_call || signature.no_return || target.function.no_return)
         return unsupported("Variadic, implicit-this, and non-returning prototypes are outside the supported ABI.");
-    if (signature.calling_convention.name != "__fastcall" && signature.calling_convention.name != "windows-x64" &&
-        signature.calling_convention.name != "win64")
+    const bool unresolved_default_windows_x64_convention =
+        signature.calling_convention.name.empty() || signature.calling_convention.name == "unknown";
+    if (!unresolved_default_windows_x64_convention && signature.calling_convention.name != "__fastcall" &&
+        signature.calling_convention.name != "windows-x64" && signature.calling_convention.name != "win64")
         return unsupported("The function calling convention is not the verified Windows x64 register convention.");
     if (signature.parameters.size() > 4U || target.parameter_types.size() != signature.parameters.size())
         return unsupported("The prototype requires stack arguments or has unresolved parameter types.");
 
     static constexpr std::array<std::uint64_t, 4> argument_register_offsets{8U, 16U, 128U, 136U};
     static constexpr std::array<std::uint64_t, 4> floating_register_offsets{0x1200U, 0x1210U, 0x1220U, 0x1230U};
-    const bool default_windows_x64_convention = signature.calling_convention.name == "__fastcall" ||
-                                                signature.calling_convention.name == "windows-x64" ||
-                                                signature.calling_convention.name == "win64";
+    const bool default_windows_x64_convention =
+        unresolved_default_windows_x64_convention || signature.calling_convention.name == "__fastcall" ||
+        signature.calling_convention.name == "windows-x64" || signature.calling_convention.name == "win64";
     ScalarAbiPlan plan;
     for (std::size_t ordinal = 0; ordinal < signature.parameters.size(); ++ordinal) {
         auto& parameter = signature.parameters[ordinal];
@@ -942,34 +959,36 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
             type.pointee_kind != core::DataTypeKind::void_type && type.pointee_kind != core::DataTypeKind::unknown &&
             type.pointee_kind != core::DataTypeKind::function_definition && type.pointee_size > 0U &&
             type.pointee_size <= 64U * 1024U && !type.pointee_fingerprint.empty();
+        const bool opaque_address_candidate =
+            type.kind == core::DataTypeKind::unknown && type.size == sizeof(std::uint64_t);
         const auto register_size = scalar_pointer ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : type.size;
         const auto expected_register_offset =
             floating_scalar ? floating_register_offsets[ordinal] : argument_register_offsets[ordinal];
         // Decompiler-recovered C declarations carry type and width but no explicit storage. A recognized x64
         // convention supplies the missing positional register fact; any present analyzer storage remains binding.
-        if (parameter.storage.empty() && default_windows_x64_convention && !parameter.indirect &&
-            (scalar || floating_scalar || scalar_pointer) && register_size > 0U && register_size <= 8U) {
+        if (parameter.storage.empty() && default_windows_x64_convention &&
+            (!parameter.indirect || opaque_address_candidate) && (scalar || floating_scalar || scalar_pointer) &&
+            register_size > 0U && register_size <= 8U) {
             parameter.storage.emplace_back("register", expected_register_offset, register_size);
             ++plan.inferred_parameter_storage_count;
         }
         if (parameter.type.empty() || (!scalar && !floating_scalar && !scalar_pointer) || register_size == 0U ||
-            register_size > 8U || parameter.indirect || parameter.storage.size() != 1U ||
+            register_size > 8U || (parameter.indirect && !opaque_address_candidate) || parameter.storage.size() != 1U ||
             parameter.storage.front().space.name() != "register" ||
             parameter.storage.front().offset != expected_register_offset ||
             parameter.storage.front().size != register_size) {
             auto rejected_parameter = diagnostic(
                 core::SnapshotDiagnosticCode::unsupported_abi,
-                "A parameter is not a positional Windows x64 integer/XMM scalar or a pointer to a resolved object "
-                "type.",
-                "Use positional scalar values or pointers to resolved objects; unresolved values cannot be used as "
-                "memory roots.");
+                "A parameter is not a positional Windows x64 scalar or pointer to a resolved object type.",
+                "Use positional scalar values or resolved pointers; an unresolved eight-byte indirect parameter must "
+                "be proven as a fixed-offset memory root by its p-code body.");
             rejected_parameter.parameter_ordinal = static_cast<std::uint32_t>(ordinal);
             rejected_parameter.parameter_type_kind = type.kind;
             rejected_parameter.parameter_width = type.size;
             return std::unexpected(std::move(rejected_parameter));
         }
-        // Unknown one-to-eight-byte values preserve ABI bits as scalars; the pointer-origin proof deliberately does
-        // not promote them into object roots, so any later dereference remains unsupported.
+        // Unknown one-to-eight-byte values preserve ABI bits until p-code proves that an eight-byte value is a memory
+        // base; merely having pointer-sized storage never creates an object root.
         plan.parameter_fingerprints.push_back(parameter.type.value());
         plan.parameter_sizes.push_back(register_size);
         plan.parameter_floating_point.push_back(floating_scalar);
@@ -994,7 +1013,11 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
             return unsupported("The void return descriptor conflicts with analyzed return storage.");
         plan.returns_void = true;
     } else {
-        const bool integer_return = target.return_type.kind == core::DataTypeKind::boolean ||
+        const bool unresolved_scalar_return = target.return_type.kind == core::DataTypeKind::unknown &&
+                                              target.return_type.size > 0U &&
+                                              target.return_type.size <= sizeof(std::uint64_t);
+        const bool integer_return = unresolved_scalar_return ||
+                                    target.return_type.kind == core::DataTypeKind::boolean ||
                                     target.return_type.kind == core::DataTypeKind::signed_integer ||
                                     target.return_type.kind == core::DataTypeKind::unsigned_integer ||
                                     target.return_type.kind == core::DataTypeKind::enumeration;
@@ -1109,6 +1132,21 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
     if (has_memory_access) {
         if (const auto memory_plan = analyze_pointer_memory_accesses(target, plan, module_size); !memory_plan)
             return std::unexpected(memory_plan.error());
+    }
+    // Indirect markers cannot seed roots on their own; defer acceptance until the memory proof has classified each
+    // unknown eight-byte positional value from the target body's actual fixed-offset address flow.
+    for (std::size_t ordinal = 0U; ordinal < signature.parameters.size(); ++ordinal) {
+        if (!signature.parameters[ordinal].indirect || plan.opaque_pointer_root_arguments[ordinal])
+            continue;
+        auto rejected_parameter = diagnostic(
+            core::SnapshotDiagnosticCode::unsupported_abi,
+            "An unresolved indirectly passed parameter is not proven as an object root by fixed-offset memory p-code.",
+            "Use a trace invocation whose body accesses the parameter through bounded constant field offsets, or "
+            "assign a resolved pointer type.");
+        rejected_parameter.parameter_ordinal = static_cast<std::uint32_t>(ordinal);
+        rejected_parameter.parameter_type_kind = target.parameter_types[ordinal].kind;
+        rejected_parameter.parameter_width = target.parameter_types[ordinal].size;
+        return std::unexpected(std::move(rejected_parameter));
     }
     return plan;
 }

@@ -1114,9 +1114,8 @@ make_unsupported_target(const std::filesystem::path& executable, const std::file
     };
 }
 
-/// Replays the recovered `add` ABI without storage annotations, writes its global result, and rejects an unresolved
-/// pointer root. This proves that width plus the recognized x64 positional convention is sufficient for opaque scalar
-/// capture without weakening object-pointer provenance.
+/// Replays recovered scalar and pointer ABIs, verifies p-code-proven opaque roots, and rejects indirect unknown values
+/// whose bodies never establish a bounded object identity.
 TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTargetInOnePass) {
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
@@ -1550,13 +1549,14 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
                item.message.find("Another trace thread wrote memory reachable") != std::string::npos;
     }));
 
-    // Unknown-type values remain opaque scalars; changing a pointer root to `undefined8` must not make a dereference
-    // appear hermetic when the proof no longer has a resolved object identity.
+    // The eight-byte type remains unresolved, but fixed-offset loads and stores prove that this positional value is an
+    // object address; the isolated snapshot must preserve its object identity instead of serializing the trace VA.
     auto unresolved_pointer = make_pointer_target(executable, output_root / "snapshot_unknown_pointer", pointer_rva);
     unresolved_pointer.function.signature->parameters[0].type = core::DataTypeId{"undefined8"};
+    unresolved_pointer.function.signature->parameters[0].indirect = true;
     unresolved_pointer.parameter_types[0] =
         core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unknown, 8U, false};
-    unresolved_pointer.prototype_fingerprint = "snapshot_increment(undefined8)->u32-v1";
+    unresolved_pointer.prototype_fingerprint = "snapshot_increment(undefined8-indirect)->u32-v1";
     core::contracts::TraceTestSnapshotRequest unresolved_pointer_request;
     unresolved_pointer_request.trace_path = trace;
     unresolved_pointer_request.targets.push_back(std::move(unresolved_pointer));
@@ -1568,14 +1568,44 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
                                                .get();
     ASSERT_TRUE(unresolved_pointer_result) << unresolved_pointer_result.error().message;
     ASSERT_EQ(unresolved_pointer_result->targets.size(), 1U);
-    EXPECT_EQ(unresolved_pointer_result->targets[0].status,
-              core::contracts::TraceTestSnapshotTargetStatus::unsupported);
-    EXPECT_EQ(unresolved_pointer_result->targets[0].snapshots_created, 0U);
-    EXPECT_TRUE(std::ranges::any_of(unresolved_pointer_result->targets[0].diagnostics, [](const auto& item) {
+    ASSERT_EQ(unresolved_pointer_result->targets[0].status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (unresolved_pointer_result->targets[0].diagnostics.empty()
+                ? "No target diagnostics were provided."
+                : unresolved_pointer_result->targets[0].diagnostics.front().message);
+    ASSERT_EQ(unresolved_pointer_result->targets[0].snapshots_created, 1U);
+    ASSERT_EQ(unresolved_pointer_result->targets[0].snapshot_files.size(), 1U);
+    std::ifstream unresolved_pointer_stream{output_root / "snapshot_unknown_pointer" /
+                                                unresolved_pointer_result->targets[0].snapshot_files.front(),
+                                            std::ios::binary};
+    ASSERT_TRUE(unresolved_pointer_stream.good());
+    const auto unresolved_pointer_snapshot = nlohmann::json::parse(
+        std::string{std::istreambuf_iterator<char>{unresolved_pointer_stream}, std::istreambuf_iterator<char>{}});
+    EXPECT_EQ(unresolved_pointer_snapshot.at("arguments")[0].at("kind"), "object_pointer");
+    EXPECT_FALSE(unresolved_pointer_snapshot.at("expectedOutputs").empty());
+
+    // Pointer-sized unknown data with an indirect-parameter marker stays unsupported unless the body proves memory
+    // use, preventing a raw address from escaping into a purportedly portable scalar snapshot.
+    auto unproven_indirect_value =
+        make_scalar_target(executable, output_root / "snapshot_unproven_indirect_value", scalar_rva, add_output_rva);
+    unproven_indirect_value.function.signature->parameters[0].indirect = true;
+    core::contracts::TraceTestSnapshotRequest unproven_indirect_request;
+    unproven_indirect_request.trace_path = trace;
+    unproven_indirect_request.targets.push_back(std::move(unproven_indirect_value));
+    core::contracts::OperationContext unproven_indirect_context;
+    unproven_indirect_context.operation_id = core::OperationId{"snapshot-unproven-indirect-rejection"};
+    const auto unproven_indirect_result =
+        (*service)
+            ->create_function_test_snapshots(std::move(unproven_indirect_request), std::move(unproven_indirect_context))
+            .get();
+    ASSERT_TRUE(unproven_indirect_result) << unproven_indirect_result.error().message;
+    ASSERT_EQ(unproven_indirect_result->targets.size(), 1U);
+    EXPECT_EQ(unproven_indirect_result->targets[0].status, core::contracts::TraceTestSnapshotTargetStatus::unsupported);
+    EXPECT_EQ(unproven_indirect_result->targets[0].snapshots_created, 0U);
+    EXPECT_TRUE(std::ranges::any_of(unproven_indirect_result->targets[0].diagnostics, [](const auto& item) {
         return item.code == core::SnapshotDiagnosticCode::unsupported_abi &&
-               item.message.find("not rooted in a supported scalar function-pointer argument") != std::string::npos;
+               item.message.find("not proven as an object root") != std::string::npos;
     }));
-    EXPECT_FALSE(std::filesystem::exists(output_root / "snapshot_unknown_pointer"));
+    EXPECT_FALSE(std::filesystem::exists(output_root / "snapshot_unproven_indirect_value"));
     std::filesystem::remove_all(output_root, ignored);
 #endif
 }

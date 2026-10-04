@@ -411,9 +411,10 @@ private:
                            "The function has no analyzed prototype. Refresh its signature before creating tests."};
         auto signature = *resolved_signature;
         const auto prototype = prototype_fingerprint(signature);
-        // A decompiler-recovered prototype omits ABI annotations; the PE x64 default supplies the verified Windows
-        // register convention needed by the trace extractor without changing the user prototype fingerprint.
-        if (!function.signature && signature.calling_convention.name.empty() &&
+        // The decompiler may retain a prototype while leaving its calling convention explicitly unknown. For this
+        // Windows PE backend, that missing ABI fact has the same verified x64 default as an absent signature and must
+        // not prevent the extractor from deriving positional register storage.
+        if ((signature.calling_convention.name.empty() || signature.calling_convention.name == "unknown") &&
             project_state_.descriptor.architecture == "x86-64")
             signature.calling_convention = core::CallingConvention{"windows-x64", {}};
         // The extractor owns the resolved ABI on its target value instead of reading project metadata later.

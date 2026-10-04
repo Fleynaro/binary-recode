@@ -1195,20 +1195,24 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
         if (plan) {
             target.abi_plan = std::move(*plan);
             if (target.abi_plan->inferred_parameter_storage_count > 0U || target.abi_plan->inferred_return_storage ||
-                target.abi_plan->inferred_integer_pointer_root_count > 0U) {
-                // This bounded debug record shows both inferred ABI locations and p-code-proven integer address roots
+                target.abi_plan->inferred_pcode_pointer_root_count > 0U ||
+                target.abi_plan->inferred_opaque_pointer_return) {
+                // This bounded debug record shows inferred ABI locations and p-code-proven address roots/returns
                 // without exporting target identity, source text, or invocation argument values.
                 recode::runtime::telemetry::log(
                     recode::runtime::telemetry::Severity::debug, "trace_test_snapshot",
-                    "Inferred positional Windows x64 storage for a recovered function signature",
-                    std::array{recode::runtime::telemetry::Field{
-                                   "recode.trace_test_snapshot.inferred_parameter_storage_count",
-                                   static_cast<std::int64_t>(target.abi_plan->inferred_parameter_storage_count)},
-                               recode::runtime::telemetry::Field{"recode.trace_test_snapshot.inferred_return_storage",
-                                                                 target.abi_plan->inferred_return_storage},
-                               recode::runtime::telemetry::Field{
-                                   "recode.trace_test_snapshot.inferred_integer_pointer_root_count",
-                                   static_cast<std::int64_t>(target.abi_plan->inferred_integer_pointer_root_count)}});
+                    "Inferred Windows x64 snapshot ABI facts for a recovered function signature",
+                    std::array{
+                        recode::runtime::telemetry::Field{
+                            "recode.trace_test_snapshot.inferred_parameter_storage_count",
+                            static_cast<std::int64_t>(target.abi_plan->inferred_parameter_storage_count)},
+                        recode::runtime::telemetry::Field{"recode.trace_test_snapshot.inferred_return_storage",
+                                                          target.abi_plan->inferred_return_storage},
+                        recode::runtime::telemetry::Field{
+                            "recode.trace_test_snapshot.inferred_pcode_pointer_root_count",
+                            static_cast<std::int64_t>(target.abi_plan->inferred_pcode_pointer_root_count)},
+                        recode::runtime::telemetry::Field{"recode.trace_test_snapshot.inferred_opaque_pointer_return",
+                                                          target.abi_plan->inferred_opaque_pointer_return}});
             }
         } else {
             target.unsupported_reason = std::move(plan.error());
