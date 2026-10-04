@@ -21,11 +21,18 @@ it has no arbitrary instruction-count cutoff and guards repeated addresses. A
 resolved function call-fixup that explicitly falls through suppresses heuristic
 no-return classification for that target. Call references to confirmed
 no-return functions receive a `CALL_RETURN` override and caller-body repair.
+The discovered phase also checks incoming call references and applies Ghidra's
+same-function guard to post-call data references classified from P-code `LOAD`
+and `STORE` operations; unknown access direction does not count as read/write evidence.
+Its target-only propagation walks reachable native simple blocks, so unreachable
+return instructions do not mask a path that ends at a known no-return target.
 
 Golden evidence: [`../non_returning_functions_known/tests/data/`](../non_returning_functions_known/tests/data/)
 and [`../non_returning_functions_discovered/tests/data/`](../non_returning_functions_discovered/tests/data/).
-Focused regressions also synthesize a post-call indicator after 300 instructions
-and combine real fixture evidence with a fall-through call-fixup rule; see
+Focused regressions also synthesize an indicator after 300 instructions, compare
+same-function versus unrelated-function data references, test reachable versus
+unreachable returns in target-only traversal, and combine real fixture evidence
+with a fall-through call-fixup rule; see
 [`tests/non_returning_functions_tests.cppm`](tests/non_returning_functions_tests.cppm).
 See [`GHIDRA_PORT.md`](GHIDRA_PORT.md) for original-source references and the
 remaining parity limits.

@@ -31,6 +31,23 @@ public:
                                                                        std::uint32_t pointer_size = 8U,
                                                                        std::uint32_t pointer_shift = 0U);
 
+    /// Applies Ghidra's acceptance criteria to a byte index following a small pointer table.
+    /// @param values Consecutive index bytes read until the first invalid value or memory boundary.
+    /// @param entry_count Number of pointer entries available to the index.
+    /// @return True when the run has enough in-range values and is not a zero-filled region.
+    [[nodiscard]] static bool is_valid_secondary_index(std::span<const std::uint8_t> values, std::size_t entry_count);
+
+    /// Finds the first pointer entry whose leading or fourth byte overlaps a Ghidra-style UTF-16 string.
+    /// @param memory_bytes Raw bytes beginning at the table address, including bounded read-ahead from its memory
+    /// block.
+    /// @param table_body_size Number of bytes covered by the primary table and recognized index bytes.
+    /// @param entry_count Number of decoded primary entries represented by the table body.
+    /// @param pointer_size Encoded pointer width in bytes; expected to be four or eight for PE images.
+    /// @return The first entry index Ghidra's checkTable() would trim at, or no value when none overlaps.
+    [[nodiscard]] static std::optional<std::size_t>
+    first_possible_unicode_string_entry(std::span<const std::uint8_t> memory_bytes, std::size_t table_body_size,
+                                        std::size_t entry_count, std::uint32_t pointer_size);
+
     /// Finds candidate pointer runs and materializes validated table records.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
 };
@@ -50,6 +67,21 @@ struct IncomingReferenceIndex {
     std::unordered_set<Address> shared_function_destinations;
 };
 
+/// Holds the optional byte index associated with one primary address table.
+struct SecondaryIndex {
+    /// Address of the byte array after the primary pointer cells, or absent when no index was recognized.
+    std::optional<Address> address;
+    /// Case ordinals read from the array while every byte remains within the primary entry range.
+    std::vector<std::uint8_t> values;
+};
+
+/// Reports whether a native data record is only an undefined listing placeholder.
+/// @param data Existing code-unit model at the address being tested.
+/// @return True for Ghidra's replaceable undefined data families.
+[[nodiscard]] bool is_undefined_data(const DataObject& data) noexcept {
+    return data.type == "undefined" || data.type.starts_with("undefined");
+}
+
 /// Reads one little-endian PE pointer from a mapped address.
 [[nodiscard]] std::optional<std::uint64_t> read_pointer(const AnalysisContext& context, Address address,
                                                         std::uint32_t size) {
@@ -64,7 +96,7 @@ struct IncomingReferenceIndex {
     return value;
 }
 
-/// Reports whether an address is inside an existing instruction or non-pointer data object.
+/// Reports whether an address is inside an existing instruction or non-pointer, defined data object.
 [[nodiscard]] bool conflicts_with_listing(const AnalysisContext& context, Address address, bool allow_data_pointer) {
     for (const auto& [start, record] : context.instructions()) {
         if (address >= start && address < start + record.instruction.length) {
@@ -75,7 +107,26 @@ struct IncomingReferenceIndex {
         if (address < start || address >= start + data.size) {
             continue;
         }
-        if (!allow_data_pointer || data.type != "pointer") {
+        if ((!allow_data_pointer || data.type != "pointer") && !is_undefined_data(data)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Reports whether an address is already owned by a validated table or its retained byte index.
+/// @param context Analysis state containing previously accepted address tables.
+/// @param address Candidate source address being checked.
+/// @return True when the address lies in an existing table's primary entries or secondary index.
+[[nodiscard]] bool belongs_to_existing_table(const AnalysisContext& context, Address address) {
+    for (const auto& table : context.address_tables()) {
+        if (address < table.address || table.entry_size == 0U ||
+            table.targets.size() > std::numeric_limits<std::uint64_t>::max() / table.entry_size) {
+            continue;
+        }
+        const auto primary_size = static_cast<std::uint64_t>(table.targets.size()) * table.entry_size;
+        const auto total_size = primary_size + table.secondary_index_values.size();
+        if (address - table.address < total_size) {
             return true;
         }
     }
@@ -175,6 +226,11 @@ struct IncomingReferenceIndex {
     Address cursor = start;
     std::optional<Address> previous;
     while (!cancellation.is_cancelled()) {
+        // Reanalysis events include the pointer data just created by this pass. Treat those
+        // bytes as owned table storage instead of rediscovering shifted overlapping runs.
+        if (cursor != start && belongs_to_existing_table(context, cursor)) {
+            break;
+        }
         const auto offset = cursor - region.start;
         if (offset > region.size || pointer_size > region.size - offset) {
             break;
@@ -213,7 +269,98 @@ struct IncomingReferenceIndex {
         }
         cursor += pointer_size;
     }
+
+    // AddressTable.getEntry() trims a completed run at the first reference or
+    // symbol after its start. The byte-offset division also rejects a boundary
+    // that lands inside a pointer cell instead of rounding it up.
+    if (!targets.empty()) {
+        const auto candidate_bytes = static_cast<std::uint64_t>(targets.size()) * pointer_size;
+        const auto candidate_end = start <= std::numeric_limits<Address>::max() - candidate_bytes
+                                       ? std::optional<Address>{start + candidate_bytes}
+                                       : std::nullopt;
+        std::optional<Address> first_boundary;
+        const auto consider_boundary = [&](Address boundary) {
+            if (boundary > start && (!candidate_end || boundary < *candidate_end) &&
+                (!first_boundary || boundary < *first_boundary)) {
+                first_boundary = boundary;
+            }
+        };
+        if (candidate_end) {
+            for (const auto& reference : context.references()) {
+                consider_boundary(reference.target);
+            }
+            for (const auto& symbol : context.symbols()) {
+                consider_boundary(symbol.address);
+            }
+            for (const auto& symbol : context.external_symbols()) {
+                consider_boundary(symbol.iat_address);
+            }
+            for (const auto& symbol : context.image().exported_symbols()) {
+                consider_boundary(symbol.address_va);
+            }
+        }
+        if (first_boundary) {
+            const auto retained_count = static_cast<std::size_t>((*first_boundary - start) / pointer_size);
+            targets.resize(std::min(targets.size(), retained_count));
+        }
+    }
     return targets;
+}
+
+/// Scans the bytes after a short address table using Ghidra's secondary switch-index rules.
+/// @param context Analysis state that provides mapped bytes for the table region.
+/// @param start Address of the first pointer cell in the candidate table.
+/// @param region Mapped region containing the primary table and possible index bytes.
+/// @param pointer_size Width of each primary table entry in bytes.
+/// @param targets Validated primary targets used to bound index values and the scan extent.
+/// @param cancellation Token that stops the scan when the analysis request is cancelled.
+/// @return The index start and values when accepted, or an empty result when no index is present.
+[[nodiscard]] SecondaryIndex read_secondary_index(const AnalysisContext& context, Address start,
+                                                  const pe::MemoryRegion& region, std::uint32_t pointer_size,
+                                                  std::span<const Address> targets, CancellationToken& cancellation) {
+    SecondaryIndex result;
+    if (pointer_size == 0U || targets.empty() || targets.size() >= 128U ||
+        targets.size() > std::numeric_limits<std::uint64_t>::max() / pointer_size) {
+        return result;
+    }
+    const auto table_size = static_cast<std::uint64_t>(targets.size()) * pointer_size;
+    if (start > std::numeric_limits<Address>::max() - table_size) {
+        return result;
+    }
+    const Address index_address = start + table_size;
+    if (index_address < region.start || index_address - region.start >= region.size) {
+        return result;
+    }
+
+    // Java bounds the scan by the nearest table target, or the remaining memory block when targets precede it.
+    std::uint64_t maximum_index_size = 100'000U;
+    const std::uint64_t remaining_region_size = region.size - (index_address - region.start);
+    for (const Address target : targets) {
+        const std::uint64_t distance = target >= index_address
+                                           ? target - index_address
+                                           : (remaining_region_size == 0U ? 0U : remaining_region_size - 1U);
+        maximum_index_size = std::min(maximum_index_size, distance);
+    }
+    if (maximum_index_size == 0U) {
+        return result;
+    }
+
+    result.values.reserve(std::min<std::uint64_t>(maximum_index_size, targets.size() * 2U));
+    for (std::uint64_t offset = 0; offset < maximum_index_size; ++offset) {
+        if (cancellation.is_cancelled()) {
+            return {};
+        }
+        const auto raw = context.image().read_byte(index_address + offset);
+        if (!raw || static_cast<std::size_t>(*raw) >= targets.size()) {
+            break;
+        }
+        result.values.push_back(*raw);
+    }
+    if (!CreateAddressTablesAnalyzer::is_valid_secondary_index(result.values, targets.size())) {
+        return {};
+    }
+    result.address = index_address;
+    return result;
 }
 
 } // namespace
@@ -256,13 +403,87 @@ std::optional<Address> CreateAddressTablesAnalyzer::resolve_pointer_target(const
     return std::nullopt;
 }
 
+bool CreateAddressTablesAnalyzer::is_valid_secondary_index(std::span<const std::uint8_t> values,
+                                                           std::size_t entry_count) {
+    if (entry_count == 0U || entry_count >= 128U || values.size() < entry_count) {
+        return false;
+    }
+    const auto zero_count = static_cast<std::size_t>(std::count(values.begin(), values.end(), std::uint8_t{0}));
+    return zero_count < values.size() && zero_count < 100U &&
+           std::all_of(values.begin(), values.end(), [&](std::uint8_t value) { return value < entry_count; });
+}
+
+std::optional<std::size_t>
+CreateAddressTablesAnalyzer::first_possible_unicode_string_entry(std::span<const std::uint8_t> memory_bytes,
+                                                                 std::size_t table_body_size, std::size_t entry_count,
+                                                                 std::uint32_t pointer_size) {
+    if (entry_count == 0U || pointer_size < 4U || table_body_size == 0U || memory_bytes.empty()) {
+        return std::nullopt;
+    }
+    const std::size_t scan_size = std::min(table_body_size, memory_bytes.size());
+    const std::size_t maximum_characters = table_body_size / 2U;
+    std::vector<std::pair<std::size_t, std::size_t>> string_ranges;
+    for (std::size_t start = 0U; start + 1U < scan_size;) {
+        std::size_t characters = 0U;
+        for (; characters < maximum_characters; ++characters) {
+            const std::size_t byte_offset = start + characters * 2U;
+            if (byte_offset + 1U >= memory_bytes.size()) {
+                break;
+            }
+            const auto character = static_cast<std::uint16_t>(memory_bytes[byte_offset]) |
+                                   static_cast<std::uint16_t>(memory_bytes[byte_offset + 1U] << 8U);
+            if (character == 0U) {
+                ++characters;
+                break;
+            }
+            if (character != 0x09U && character != 0x0aU && character != 0x0dU &&
+                (character < 0x20U || character >= 0x7fU)) {
+                break;
+            }
+        }
+        if (characters > 4U) {
+            // AddressTableAnalyzer.findPossibleStrings includes one byte beyond its computed UTF-16 span.
+            const std::size_t inclusive_length = std::min(memory_bytes.size() - start, characters * 2U + 1U);
+            string_ranges.emplace_back(start, start + inclusive_length - 1U);
+            // The Java address iterator resumes at start + numBytes, so keep that endpoint eligible.
+            start += characters * 2U;
+            continue;
+        }
+        ++start;
+    }
+
+    const auto overlaps = [&string_ranges](std::size_t offset) {
+        return std::any_of(string_ranges.begin(), string_ranges.end(),
+                           [offset](const auto& range) { return offset >= range.first && offset <= range.second; });
+    };
+    for (std::size_t index = 0U; index < entry_count; ++index) {
+        if (index > std::numeric_limits<std::size_t>::max() / pointer_size) {
+            return std::nullopt;
+        }
+        const std::size_t entry_start = index * pointer_size;
+        if (entry_start >= table_body_size) {
+            return std::nullopt;
+        }
+        // checkTable() uses the first and fourth bytes of each four-byte address cell as string sentinels.
+        if (overlaps(entry_start) || (entry_start <= table_body_size - 1U && 3U <= table_body_size - 1U - entry_start &&
+                                      overlaps(entry_start + 3U))) {
+            return index;
+        }
+    }
+    return std::nullopt;
+}
+
 /// Returns the Create Address Tables priority and memory/data-event contract.
 AnalyzerDescriptor CreateAddressTablesAnalyzer::descriptor() const {
     return {"Create Address Tables", 899, {EventKind::memory_added, EventKind::data_added, EventKind::code_added}, {}};
 }
 
 /// Finds pointer runs, records tables, adds bookmarks/labels, and disassembles all-code tables.
-void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+/// @param context Analysis state containing mapped PE memory and listing mutations.
+/// @param events Memory/code/data changes whose affected addresses bound this analyzer invocation; an empty span
+/// requests a complete scan for direct analyzer callers.
+/// @param cancellation Token used to stop memory traversal and table materialization promptly.
+void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                           CancellationToken& cancellation) {
     // Ported from Ghidra:
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/AddressTableAnalyzer.java
@@ -309,6 +530,33 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
         }
     };
     refresh_reference_index();
+    // Ghidra's ByteAnalyzer receives an AddressSet and scans only that set. Scheduler events retain discrete seeds;
+    // only a memory-block start represents the full block in this native event model.
+    std::set<std::pair<Address, Address>> scan_ranges;
+    if (events.empty()) {
+        for (const auto& region : context.image().memory_regions()) {
+            if (region.size >= pointer_size) {
+                scan_ranges.emplace(region.start, region.start + region.size - pointer_size);
+            }
+        }
+    } else {
+        for (const auto& event : events) {
+            if (event.kind != EventKind::memory_added && event.kind != EventKind::data_added &&
+                event.kind != EventKind::code_added) {
+                continue;
+            }
+            for (const Address address : event.addresses) {
+                const auto region = context.image().find_memory_region(address);
+                if (!region || !region->initialized || region->size < pointer_size ||
+                    address - region->start > region->size - pointer_size) {
+                    continue;
+                }
+                const Address region_end = region->start + region->size - pointer_size;
+                const bool complete_block = event.kind == EventKind::memory_added && address == region->start;
+                scan_ranges.emplace(address, complete_block ? region_end : address);
+            }
+        }
+    }
     for (const auto& region : context.image().memory_regions()) {
         if (cancellation.is_cancelled()) {
             return;
@@ -317,58 +565,122 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
             region.size < pointer_size) {
             continue;
         }
-        const Address end = region.start + region.size - pointer_size;
-        for (Address start = region.start; start <= end; ++start) {
-            if (cancellation.is_cancelled()) {
-                return;
-            }
-            if (start % table_alignment != 0U || conflicts_with_listing(context, start, true)) {
+        for (const auto& [scan_start, scan_end] : scan_ranges) {
+            if (scan_start < region.start || scan_start - region.start >= region.size || scan_end < scan_start ||
+                scan_end - region.start > region.size - pointer_size) {
                 continue;
             }
-            const auto targets = read_table(context, start, region, pointer_size, context.options(), relocation_backed,
-                                            incoming_references, cancellation);
-            if (targets.size() < minimum_entries) {
-                continue;
-            }
-            if (!context.add_address_table(
-                    AddressTableRecord{start, pointer_size, targets, false, relocation_backed, false})) {
-                continue;
-            }
-            if (context.options().create_analysis_bookmarks) {
-                static_cast<void>(context.add_bookmark(
-                    Bookmark{start, "Address Table", "Address table[" + std::to_string(targets.size()) + "] created"}));
-            }
-            if (context.options().address_table_auto_label) {
-                const std::string prefix = "AddrTable" + address_suffix(start);
-                static_cast<void>(
-                    context.add_symbol(SymbolRecord{start, {}, prefix, {}, "address_table", false, true}));
-                for (std::size_t index = 0; index < targets.size(); ++index) {
-                    static_cast<void>(context.add_symbol(SymbolRecord{targets[index],
-                                                                      {},
-                                                                      prefix + "Element" + std::to_string(index),
-                                                                      {},
-                                                                      "address_table_element",
-                                                                      false,
-                                                                      true}));
+            for (Address start = scan_start; start <= scan_end; ++start) {
+                if (cancellation.is_cancelled()) {
+                    return;
                 }
-            }
-            const bool all_code = std::all_of(targets.begin(), targets.end(),
-                                              [&](Address target) { return is_valid_code_target(context, target); });
-            if (all_code) {
-                for (const Address target : targets) {
-                    if (cancellation.is_cancelled()) {
-                        return;
-                    }
-                    if (!context.instructions().contains(target)) {
-                        static_cast<void>(context.disassemble_flow(target));
+                if (start % table_alignment != 0U || conflicts_with_listing(context, start, true)) {
+                    continue;
+                }
+                const bool has_existing_table_bookmark =
+                    std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
+                        return bookmark.address == start && bookmark.category == "Address Table";
+                    });
+                // The Ghidra analysis bookmark also acts as a durable duplicate-detection marker after reload.
+                if (belongs_to_existing_table(context, start) || has_existing_table_bookmark) {
+                    continue;
+                }
+                auto targets = read_table(context, start, region, pointer_size, context.options(), relocation_backed,
+                                          incoming_references, cancellation);
+                if (targets.size() < minimum_entries) {
+                    continue;
+                }
+                auto secondary_index =
+                    read_secondary_index(context, start, region, pointer_size, targets, cancellation);
+                if (cancellation.is_cancelled()) {
+                    return;
+                }
+                const auto primary_size = static_cast<std::uint64_t>(targets.size()) * pointer_size;
+                const auto candidate_size = primary_size + secondary_index.values.size();
+                const auto read_ahead_size = candidate_size <= std::numeric_limits<std::uint64_t>::max() / 2U
+                                                 ? candidate_size * 2U
+                                                 : std::numeric_limits<std::uint64_t>::max();
+                const auto region_remaining = region.size - (start - region.start);
+                const auto available_size = std::min(read_ahead_size, region_remaining);
+                if (const auto table_bytes = context.image().read_memory(start, available_size)) {
+                    const auto unicode_entry = first_possible_unicode_string_entry(
+                        *table_bytes, static_cast<std::size_t>(candidate_size), targets.size(), pointer_size);
+                    if (unicode_entry) {
+                        targets.resize(*unicode_entry);
+                        secondary_index = {};
+                        if (targets.size() < minimum_entries) {
+                            continue;
+                        }
                     }
                 }
-                refresh_reference_index();
+                const std::size_t secondary_index_size = secondary_index.values.size();
+                AddressTableRecord table{start, pointer_size, targets, false, relocation_backed, false};
+                table.secondary_index_address = secondary_index.address;
+                table.secondary_index_values = std::move(secondary_index.values);
+                if (!context.add_address_table(std::move(table))) {
+                    continue;
+                }
+                if (context.options().address_table_create_bookmarks && context.options().create_analysis_bookmarks) {
+                    static_cast<void>(context.add_bookmark(Bookmark{
+                        start, "Address Table", "Address table[" + std::to_string(targets.size()) + "] created"}));
+                }
+                if (context.options().address_table_auto_label) {
+                    const std::string prefix = "AddrTable" + address_suffix(start);
+                    // Ghidra only creates a table/index label when no real name exists, or refreshes its own generated
+                    // prefix; keeping that rule here prevents analysis labels from taking over meaningful names.
+                    const auto add_table_label = [&](Address address, std::string name, std::string kind,
+                                                     std::string_view replaceable_prefix) {
+                        const auto primary = std::find_if(
+                            context.symbols().begin(), context.symbols().end(),
+                            [&](const SymbolRecord& symbol) { return symbol.address == address && symbol.primary; });
+                        const bool no_primary = primary == context.symbols().end();
+                        const bool default_primary = !no_primary && primary->source == SymbolSource::default_source;
+                        const bool replace_table_label = !no_primary && primary->source == SymbolSource::analysis &&
+                                                         primary->demangled_name.starts_with(replaceable_prefix);
+                        if (no_primary || default_primary || replace_table_label) {
+                            static_cast<void>(context.add_symbol(SymbolRecord{address,
+                                                                              {},
+                                                                              std::move(name),
+                                                                              {},
+                                                                              std::move(kind),
+                                                                              false,
+                                                                              true,
+                                                                              SymbolSource::analysis}));
+                        }
+                    };
+                    add_table_label(start, prefix, "address_table", "AddrTable");
+                    if (secondary_index.address) {
+                        add_table_label(*secondary_index.address,
+                                        "IndexToAddrTable" + address_suffix(*secondary_index.address),
+                                        "address_table_index", "Index");
+                    }
+                    // AddressTable.setLabels() deliberately leaves element labels disabled in the original port.
+                }
+                const bool all_code = std::all_of(targets.begin(), targets.end(), [&](Address target) {
+                    return is_valid_code_target(context, target);
+                });
+                if (all_code) {
+                    for (const Address target : targets) {
+                        if (cancellation.is_cancelled()) {
+                            return;
+                        }
+                        if (!context.instructions().contains(target)) {
+                            static_cast<void>(context.disassemble_flow(target));
+                        }
+                    }
+                    refresh_reference_index();
+                }
+                if (start > std::numeric_limits<Address>::max() - pointer_size) {
+                    break;
+                }
+                const auto consumed_bytes = static_cast<std::uint64_t>(targets.size()) * pointer_size +
+                                            (secondary_index.address ? secondary_index_size : 0U);
+                if (consumed_bytes == 0U || consumed_bytes - 1U > std::numeric_limits<Address>::max() - start) {
+                    break;
+                }
+                // Ghidra resumes after the whole table and any recognized byte index, not at the next pointer cell.
+                start += consumed_bytes - 1U;
             }
-            if (start > std::numeric_limits<Address>::max() - pointer_size) {
-                break;
-            }
-            start += pointer_size - 1U;
         }
     }
 }

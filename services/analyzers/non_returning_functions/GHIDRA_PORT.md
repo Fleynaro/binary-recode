@@ -40,9 +40,19 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
 - **Complete:** post-call fall-through traversal has no arbitrary 256-instruction cap. It follows defined sequential
   instructions until it reaches a same-function modeled code/data/control-flow boundary, and a visited-address set
   prevents malformed cyclic instruction records from looping forever.
+- **Complete within the shared reference model:** incoming call references into post-call instructions count as
+  suspicious, as do data references when the call has no function owner or the source is earlier in the same calling
+  function. P-code `LOAD` and `STORE` relations now retain separate read and write access, duplicate evidence merges to
+  read/write, and data relations with unknown access are not used as Java read/write indicators. Data references from
+  an unrelated function are ignored, matching `hasInconsistentRefsTo()`'s guard.
+- **Partial parity:** `targetOnlyCallsNoReturn()` now walks reachable `Function.simple_blocks` from the candidate entry,
+  so a disconnected return instruction no longer suppresses no-return inference. Call and jump edges are evaluated
+  against the shared function/external no-return state; the Java `CodeBlock.getFlowType()` details are not all modeled.
 - Focused regression coverage is in [`tests/non_returning_functions_tests.cppm`](tests/non_returning_functions_tests.cppm).
   It checks a real discovered-no-return fixture, a call-fixup rule overriding otherwise sufficient fixture evidence,
-  and a synthetic `INT3` after 300 one-byte instructions. The reference PE fixtures and their Ghidra reports live in
+  a synthetic `INT3` after 300 one-byte instructions, read/write/unspecified access behavior for an unowned call with a
+  post-call data relation, and rejection of an unrelated-function write reference. A direct simple-block regression
+  verifies that an unreachable `RET` is ignored and becomes disqualifying when connected. The reference PE fixtures and their Ghidra reports live in
   [`../non_returning_functions_known/tests/data/`](../non_returning_functions_known/tests/data/) and
   [`../non_returning_functions_discovered/tests/data/`](../non_returning_functions_discovered/tests/data/).
 
@@ -52,11 +62,11 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   compiler-spec payload or derive `InjectPayload.isFallThru()` from compiler-spec XML itself. A caller must provide
   that value accurately. The native decompiler prototype also does not yet receive this analyzer metadata or execute
   a call-fixup payload as part of the listing model.
-- **Partial:** the discovered analyzer currently recognizes textual `INT3`, `UD2`, and `debugbreak` indicators and
-  coarse missing-code, data, and function-boundary conditions. Ghidra also checks finer listing code units,
-  inconsistent reference classes, same-function data references, processor-specific behavior, and flow collections.
-  The native analyzer does not yet preserve all those Java-side distinctions, and `targetOnlyCallsNoReturn()` uses
-  the native function instruction set rather than Ghidra `SimpleBlockModel` traversal.
+- **Partial:** the discovered analyzer currently recognizes textual `INT3`, `UD2`, and `debugbreak` indicators,
+  coarse missing-code/data/function boundaries, incoming calls, and P-code-backed read/write data references.
+  Data references whose producer supplies no access classification are intentionally ignored for this indicator.
+  Processor-specific flow collections and finer listing code-unit distinctions remain pending. The native graph walk uses its computed simple blocks but
+  does not reproduce every `SimpleBlockModel` flow classification or destination iterator edge case.
 - **Behavioral difference:** `UD2` and `debugbreak` text are accepted by the native helper across its currently
   modeled processors, while the inspected Java indicator path has explicit x86 `INT3` handling and additional
   architecture-independent listing/reference indicators. Exact architecture-aware parity remains pending.
@@ -72,5 +82,6 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
 - C++ formatting and static analysis use the repository wrappers documented in
   [`../../../AGENTS.md`](../../../AGENTS.md); the normal focused build is also described in
   [`../../../README.md`](../../../README.md).
-- Remaining follow-up includes compiler-spec-derived fixup metadata, full Ghidra indicator/reference rules,
-  architecture-specific behavior, exact `SimpleBlockModel` traversal, and comparison against paired Java results.
+- Remaining follow-up includes compiler-spec-derived fixup metadata,
+  architecture-specific listing indicators, full `SimpleBlockModel` flow/destination parity, and comparison against
+  paired Java results.

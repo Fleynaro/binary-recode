@@ -3,28 +3,83 @@
 Original source paths below are relative to `GHIDRA_SOURCE_DIR`.
 
 - Analyzer base: `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AbstractDemanglerAnalyzer.java`.
+- Microsoft output defaults: `Ghidra/Features/MicrosoftDemangler/src/main/java/ghidra/app/util/demangler/microsoft/MicrosoftDemanglerOptions.java`.
 - Microsoft parser package: `Ghidra/Features/MicrosoftDemangler/src/main/java/ghidra/app/util/demangler/microsoft/`.
+- Anonymous namespace canonicalization: `Ghidra/Features/MicrosoftDmang/src/main/java/mdemangler/MDMangUtils.java#createStandardAnonymousNamespaceNode()`.
+- Operator-name grammar: `Ghidra/Features/MicrosoftDmang/src/main/java/mdemangler/naming/MDSpecialName.java`.
+- Upstream operator vectors: `Ghidra/Features/MicrosoftDmang/src/test/java/mdemangler/MDMangBaseTest.java`,
+  including `??HFoo@@QAE?AV0@H@Z` and `??HFoo@@QAE?AV0@V0@@Z`.
+- Upstream nested-template argument back-reference vector:
+  `Ghidra/Features/MicrosoftDmang/src/test/java/mdemangler/MDMangExtraTest.java#testDemangleNameWithComplexTagInTemplateArgumentsWithBackRef`.
+- Upstream anonymous-vftable owner-backreference vector:
+  `Ghidra/Features/MicrosoftDemangler/src/test/java/ghidra/app/util/demangler/microsoft/MicrosoftDemanglerExtraTest.java#testVxTableAnonymousNsInOwnerAndBackref`.
+- Public demangle-type contract: `Ghidra/Features/MicrosoftDemangler/src/main/java/ghidra/app/util/demangler/microsoft/MicrosoftDemangler.java#demangleType()`;
+  its simple UDT vector is in `Ghidra/Features/MicrosoftDemangler/src/test/java/ghidra/app/util/demangler/microsoft/MicrosoftDemanglerTest.java#testSimpleDemangleType()`.
 - Native implementation: [`src/demangler_microsoft.cppm`](src/demangler_microsoft.cppm).
 - Native tests: [`tests/demangler_microsoft_tests.cppm`](tests/demangler_microsoft_tests.cppm).
 - Fixture evidence: [`tests/data/test_demangler_microsoft.md`](tests/data/test_demangler_microsoft.md).
 
 The port status is partial. The native parser handles a narrow grammar subset: ordinary scopes,
-selected primitive and pointer types, repeated type back-references, global/static/member function
-encodings, constructors/destructors, and simple data/vftable names. It rejects truncated function
-encodings and unsupported special operator names instead of assigning a plausible but incorrect
-leaf name. This does not provide full Ghidra compatibility.
+single-primitive template arguments in scopes and tagged data types, selected primitive and pointer types,
+complex-parameter back-references, global/static/member function encodings, constructors/destructors,
+simple data/vftable names, and selected overloaded operators. Function parameter back-references now follow
+`MDArgumentsList`: primitive return/parameter types and nested pointer bases do not occupy slots, while a
+completed complex parameter does. For non-static members it
+consumes the this-pointer's `MDCVMod` prefixes and CV code before parsing `MDCallingConvention`;
+the x64 fixture therefore uses the encoded `__cdecl` convention, while Ghidra's x86
+`?InvokeHelperV@COleDispatchDriver@@QAEXJGGPAXPBEPAD@Z` vector resolves as `__thiscall`, `void`,
+and an `unsigned short` parameter. All 26 convention codes now follow Ghidra's mapping, including
+exported pairs and blank-convention pairs. It recognizes the standard legacy operator codes, the
+compound-assignment `_0` through `_6` codes, and `operator new[]`/`operator delete[]`; member
+operators support the common class-name back-reference used by the upstream plus-operator vectors.
+Cast operators and ABI-internal special names remain rejected instead of receiving a plausible but
+incorrect leaf name. This does not
+provide full Ghidra compatibility.
+
+Vftable results accept the two imported suffix values `6B@` and `6B012@01@@`; missing, unrelated, or merely
+well-terminated but unsupported suffixes are rejected. The native result retains only the qualified owner and
+`vftable` leaf. It does not model the full `MDVxTable` CV modifier and nested-owner metadata object.
 
 The original MicrosoftDemangler delegates parsing to the mdemangler Java package and applies
 context-sensitive options such as architecture size, function interpretation, remaining-character
-validation, anonymous-namespace spelling, and UDT argument tags. The native module does not yet port
-that grammar, its output objects, type-demangling API, or those options. Templates and operators
-remain unsupported or partial. The current direct tests cover global/member/static functions,
-implicit receivers, one pointer back-reference, constructors, simple data and vftable names, and
-truncated/unsupported inputs; they are a regression suite for the subset, not a Java parity corpus.
+validation, anonymous-namespace spelling, and UDT argument tags. The native parser exposes the two
+Microsoft output choices: encoded `_anon_XXXXXXXX` namespaces default to enabled, and UDT argument
+tags default to disabled. It also defaults to rejecting trailing bytes after a supported function's
+terminator and exposes the Ghidra-compatible permissive setting; this option does not broaden the
+grammar or affect the dedicated vftable/type paths. Tests cover both output values on upstream vectors
+and strict/permissive function parsing. The native `demangle_type()` entry point handles the
+simple `.?AU`/`.?AV`/`.?AT`/`.?AW4` tagged-name form and matches the cited `struct name1::name0` Java
+vector. It does not yet port the full type grammar, type objects, or architecture-size interpretation.
+Templates and operators
+remain partial. Function-name template components currently handle primitive arguments, while tagged data/function
+types additionally parse recursive class/struct/union/enum arguments when each nested type uses the supported grammar.
+The upstream nested-type vector `?Ti@@3V?$Tc@V?$Tb@H@@@@A` and complex-argument back-reference vector
+`?Ti@@3V?$Tc@V?$Tb@H@@0@@A` now render as `class Tc<class Tb<int> >` and
+`class Tc<class Tb<int>, class Tb<int> >`; an out-of-range reference is rejected. This still does not add
+non-type template arguments, namespaced template arguments, or complete template-name backreferences. Pointer/type
+qualifier rendering still supports only the common subset exercised by imported vectors. Parsed data types are exposed on the native
+symbol result, but the analyzer does not commit data types to the shared listing.
+The current direct tests cover global/member/static functions, implicit receivers, all convention
+codes, parameter back-references, Ghidra's `?Ti@@3V?$Tc@H@@A` and
+`??$name0@D@name1@@YAIPAD0PBD1PBUname2@@@Z` vectors, the cited Java member-function vector,
+upstream overloaded-operator vectors, constructors, simple data and vftable names,
+the nested-template and repeated complex template-argument back-reference Java vectors,
+Ghidra's encoded and generic anonymous-namespace spellings, UDT argument-tag settings, and vftable
+owner back-references, and truncated/unsupported inputs;
+they are a regression suite for the subset, not a complete Java parity corpus.
 
-The analyzer preserves identity, priority 897, and external-symbol updates. The native context has
-no namespace tree, so the parser retains the qualified namespace in SymbolRecord::namespace_name
-only when demangler_apply_namespaces is enabled while the displayed function name remains the leaf.
-Recoverable local function signatures use the current fixed-width register-storage adapter, which
-is not equivalent to Ghidra's architecture-specific parameter storage. General symbol-table
-iteration and source-type/skip filtering remain pending.
+The analyzer preserves identity, priority 897, and external-symbol updates. It now processes both the
+known native listing-symbol collection and PE exports, deduplicating repeated address/name pairs; for
+an executable decorated function with valid bytes and no function object, it disassembles reachable
+code and creates the function, matching the base analyzer's default `doDisassembly` behavior.
+The native context has no namespace tree, so the parser retains the qualified namespace in
+`SymbolRecord::namespace_name` only when `demangler_apply_namespaces` is enabled while the displayed
+function name remains the leaf. The shared model now retains Ghidra-compatible default/analysis/AI/imported/
+user-defined source ranks for symbols and signatures. The Microsoft analyzer skips default-source and
+non-global local symbols, requires an external library name, and preserves imported/user signatures on
+non-thunk functions. Name and primary-symbol setters reject lower-priority replacements. Full symbol-table
+iteration ranges and alternate-symbol relationships remain outside the current model. Recoverable local
+function signatures use the current fixed-width register-storage adapter, which is not equivalent to
+Ghidra's architecture-specific parameter storage. Parsed
+global/static data types with known PE scalar or pointer widths now create a `DataObject`; aggregate and
+user-defined layouts remain unapplied because the shared context has no datatype manager/layout service.

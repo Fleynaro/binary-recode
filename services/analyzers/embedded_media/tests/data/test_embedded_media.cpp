@@ -4,7 +4,7 @@
 // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/EmbeddedMediaAnalyzer.java
 // (added(), addByteSearchPattern(), and the Create Analysis Bookmarks option).
 // The analyzer scans loaded initialized memory for the exact signatures of GIF,
-// PNG, JPEG, WAVE, MIDI, and AU and applies a matching DataType. These
+// PNG, JPEG, WAVE, MIDI, AU, and AIFF and applies a matching DataType. These
 // arrays are real minimal media containers, not marker-only byte strings, so a
 // successful CreateDataCmd is an observable contract of the fixture.
 //
@@ -36,6 +36,14 @@ extern "C" __declspec(allocate(".rdata$media")) const unsigned char embedded_png
     0,    0,    1,    0,    0,    0,    1,    8,    4,    0,    0,    0,    0xb5, 0x1c, 0x0c, 2,    0,
     0,    0,    0x0b, 'I',  'D',  'A',  'T',  0x78, 0xda, 0x63, 0x64, 0xf8, 0x0f, 0,    1,    5,    1,
     1,    0x27, 0x18, 0xe3, 0x66, 0,    0,    0,    0,    'I',  'E',  'N',  'D',  0xae, 0x42, 0x60, 0x82};
+
+// A valid PNG signature followed by an IEND chunk with a bad CRC must be rejected by PngResource.
+extern "C" __declspec(allocate(".rdata$media")) const unsigned char embedded_png_bad_crc[] = {
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0, 0, 0, 0};
+
+// A recognized PNG signature and chunk type with no CRC bytes must fail the original bounded chunk read.
+extern "C" __declspec(allocate(".rdata$media")) const unsigned char embedded_png_truncated[] = {
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0, 'I', 'E', 'N', 'D'};
 
 // A valid 1x1 grayscale JPEG/JFIF stream with quantization, Huffman, scan, and
 // EOI segments. JPEGDataType parses the complete stream, not just its magic.
@@ -121,14 +129,50 @@ extern "C" __declspec(allocate(".rdata$media")) const unsigned char embedded_wav
 extern "C" __declspec(allocate(".rdata$media")) const unsigned char embedded_midi[] = {
     'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 0, 0, 1, 0, 0x60, 'M', 'T', 'r', 'k', 0, 0, 0, 4, 0, 0xff, 0x2f, 0};
 
+// Two declared tracks with an unrelated bounded chunk between them verify that
+// the original datatype scans chunks until it has consumed the header's count.
+extern "C" __declspec(allocate(".rdata$media")) const unsigned char embedded_midi_with_gap[] = {
+    'M',  'T', 'h', 'd', 0,   0,   0, 6, 0, 1, 0,    2,    0,   0x60, 'M', 'T', 'r', 'k', 0, 0, 0, 4,    0,    0xff,
+    0x2f, 0,   'J', 'U', 'N', 'K', 0, 0, 0, 2, 0xaa, 0xbb, 'M', 'T',  'r', 'k', 0,   0,   0, 4, 0, 0xff, 0x2f, 0};
+
+// Ghidra's original 18-byte MIDI signature requires the first track at offset
+// fourteen, so this otherwise bounded file must not be claimed as embedded MIDI.
+extern "C" __declspec(allocate(".rdata$media")) const unsigned char embedded_midi_prefix_gap[] = {
+    'M', 'T', 'h', 'd', 0,    0,    0,   6,   0,   1,   0, 1, 0, 0x60, 'J', 'U',  'N',  'K',
+    0,   0,   0,   2,   0xaa, 0xbb, 'M', 'T', 'r', 'k', 0, 0, 0, 4,    0,   0xff, 0x2f, 0};
+
 // Sun/NeXT AU header with no sample payload.
 extern "C" __declspec(allocate(".rdata$media")) const unsigned char embedded_au[] = {
     '.', 's', 'n', 'd', 0, 0, 0, 0x18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0};
+
+// Ghidra reads AIFFDataType's FORM length through the PE program's little-endian MemBuffer.
+extern "C" __declspec(allocate(".rdata$media"))
+const unsigned char embedded_aiff[] = {'F', 'O', 'R', 'M', 0x0c, 0, 0, 0, 'A', 'I', 'F', 'F', 0, 0, 0, 0, 0, 0, 0, 0};
+
+// The analyzer registers AIFC as a second pattern for the same AIFF dynamic datatype.
+extern "C" __declspec(allocate(".rdata$media"))
+const unsigned char embedded_aifc[] = {'F', 'O', 'R', 'M', 0x0c, 0, 0, 0, 'A', 'I', 'F', 'C', 0, 0, 0, 0, 0, 0, 0, 0};
+
+// A conventional big-endian FORM size is a negative case because Ghidra's
+// AIFF datatype reads the field using the little-endian PE program language.
+extern "C" __declspec(allocate(".rdata$media")) const unsigned char embedded_aiff_big_endian[] = {
+    'F', 'O', 'R', 'M', 0, 0, 0, 0x0c, 'A', 'I', 'F', 'F', 0, 0, 0, 0, 0, 0, 0, 0};
+
+// The declared second track is absent; MIDIDataType cannot consume the header's full track count.
+extern "C" __declspec(allocate(".rdata$media")) const unsigned char embedded_midi_truncated[] = {
+    'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 1, 0, 2, 0, 0x60, 'M', 'T', 'r', 'k', 0, 0, 0, 4, 0, 0xff, 0x2f, 0};
+
+// The little-endian FORM length extends beyond the mapped fixture payload and must not be applied.
+extern "C" __declspec(allocate(".rdata$media")) const unsigned char embedded_aiff_truncated[] = {
+    'F', 'O', 'R', 'M', 0, 0, 1, 0, 'A', 'I', 'F', 'F', 0, 0, 0, 0, 0, 0, 0, 0};
 
 extern "C" volatile unsigned int embedded_media_sink = 0;
 
 // Reads every payload so the linker keeps the real media bytes in the PE.
 extern "C" __declspec(noinline) void fixture_entry() {
-    embedded_media_sink = embedded_gif[0] + embedded_gif87[0] + embedded_png[1] + embedded_jpeg[1] + embedded_wave[0] +
-                          embedded_midi[0] + embedded_au[0];
+    embedded_media_sink = embedded_gif[0] + embedded_gif87[0] + embedded_png[1] + embedded_png_bad_crc[1] +
+                          embedded_png_truncated[1] + embedded_jpeg[1] + embedded_wave[0] + embedded_midi[0] +
+                          embedded_midi_with_gap[0] + embedded_midi_prefix_gap[0] + embedded_au[0] + embedded_aiff[0] +
+                          embedded_aifc[0] + embedded_aiff_big_endian[0] + embedded_midi_truncated[0] +
+                          embedded_aiff_truncated[0];
 }

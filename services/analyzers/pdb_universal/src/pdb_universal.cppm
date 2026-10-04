@@ -1004,7 +1004,8 @@ void apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& 
         const std::string type = symbol.kind == "procedure" ? "function" : symbol.kind;
         static_cast<void>(context.add_pdb_symbol(
             PdbSymbolRecord{*address, symbol.name, {}, type, symbol.size, symbol.function, false}));
-        static_cast<void>(context.add_symbol(SymbolRecord{*address, {}, symbol.name, {}, type, false, true}));
+        static_cast<void>(
+            context.add_symbol(SymbolRecord{*address, {}, symbol.name, {}, type, false, true, SymbolSource::imported}));
         if (!symbol.function) {
             if (symbol.size != 0U)
                 static_cast<void>(context.add_data(DataObject{*address, symbol.size, type}));
@@ -1027,8 +1028,8 @@ void apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& 
                 convention = signature->first.substr(separator + 1U);
             const auto return_type =
                 separator == std::string::npos ? signature->first : signature->first.substr(0, separator);
-            static_cast<void>(
-                context.set_function_signature(*address, convention, return_type, std::move(parameters), false, true));
+            static_cast<void>(context.set_function_signature(*address, convention, return_type, std::move(parameters),
+                                                             false, true, SymbolSource::imported));
         }
     }
     if (context.options().create_analysis_bookmarks)

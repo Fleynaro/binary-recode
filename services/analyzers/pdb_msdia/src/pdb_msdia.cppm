@@ -316,8 +316,8 @@ void PdbMsdiaAnalyzer::analyze(AnalysisContext& context, std::span<const Analysi
         const std::string kind = symbol.function ? "function" : "data";
         static_cast<void>(context.add_pdb_symbol(
             PdbSymbolRecord{symbol.virtual_address, symbol.name, {}, kind, symbol.length, symbol.function, false}));
-        static_cast<void>(
-            context.add_symbol(SymbolRecord{symbol.virtual_address, {}, symbol.name, {}, kind, false, true}));
+        static_cast<void>(context.add_symbol(
+            SymbolRecord{symbol.virtual_address, {}, symbol.name, {}, kind, false, true, SymbolSource::imported}));
         if (symbol.function) {
             if (!context.instructions().contains(symbol.virtual_address))
                 static_cast<void>(context.disassemble_flow(symbol.virtual_address));

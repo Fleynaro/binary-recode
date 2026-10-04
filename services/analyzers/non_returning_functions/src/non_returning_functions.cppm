@@ -1,3 +1,7 @@
+// Module purpose: Resolves configured no-return names, infers no-return behavior from call-site evidence, and repairs
+// affected call flows. The module owns its detection rules while sharing symbols, call-fixup metadata, instructions,
+// references, functions, and body mutations through AnalysisContext.
+
 export module analyzer_non_returning_functions;
 
 import analyzer;
@@ -18,6 +22,12 @@ class NonReturningFunctionsAnalyzer final : public Analyzer {
 public:
     /// Returns the FindNoReturnFunctionsAnalyzer-compatible contract.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
+
+    /// Evaluates whether every reachable path is explained by a known no-return call.
+    /// @param context Analysis state containing the function's instruction and reference records.
+    /// @param function Candidate function whose `simple_blocks` define the reachable code-block graph.
+    /// @return True when traversal reaches a known no-return destination and no reachable returning exit.
+    [[nodiscard]] static bool target_only_calls_no_return(const AnalysisContext& context, const Function& function);
 
     /// Applies known-name and repeated post-call evidence rules.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
@@ -40,6 +50,38 @@ namespace {
                    [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
     return text.find("int3") != std::string::npos || text.find("ud2") != std::string::npos ||
            text.find("debugbreak") != std::string::npos;
+}
+
+/// Reports Java's inconsistent read/write or call references into a post-call instruction address.
+/// @param context Analysis state containing reference and current function ownership.
+/// @param address Fall-through instruction address whose incoming references are being checked.
+/// @param calling_function Entry of the function containing the original call, or absent for an unowned call.
+/// @return True for any call reference, or a qualifying data reference from the same preceding function.
+[[nodiscard]] bool has_inconsistent_references_to(const AnalysisContext& context, Address address,
+                                                  std::optional<Address> calling_function) {
+    for (const auto& reference : context.references()) {
+        if (reference.target != address) {
+            continue;
+        }
+        if (is_call_reference(reference.kind)) {
+            return true;
+        }
+        if (reference.kind != ReferenceKind::data || reference.access == ReferenceAccess::unspecified) {
+            continue;
+        }
+        if (!calling_function) {
+            // Without an owning function, Ghidra treats any read/write reference to the following code as suspicious.
+            return true;
+        }
+        if (reference.source >= address) {
+            continue;
+        }
+        const auto* source_function = context.function_containing(reference.source);
+        if (source_function != nullptr && source_function->entry == *calling_function) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Loads the architecture-specific no-return database used by Ghidra's
@@ -228,6 +270,108 @@ AnalyzerDescriptor NonReturningFunctionsAnalyzer::descriptor() const {
             {}};
 }
 
+/// Applies Ghidra's reachable SimpleBlockModel traversal to the candidate's outgoing call and jump edges.
+bool NonReturningFunctionsAnalyzer::target_only_calls_no_return(const AnalysisContext& context,
+                                                                const Function& function) {
+    if (function.simple_blocks.empty()) {
+        return false;
+    }
+
+    std::map<Address, const BasicBlock*> block_by_instruction;
+    for (const auto& block : function.simple_blocks) {
+        for (const Address address : block.instructions) {
+            block_by_instruction.emplace(address, &block);
+        }
+    }
+    if (!block_by_instruction.contains(function.entry)) {
+        return false;
+    }
+
+    std::deque<Address> pending{function.entry};
+    std::set<Address> visited_blocks;
+    bool hit_no_return = false;
+    while (!pending.empty()) {
+        const Address block_address = pending.front();
+        pending.pop_front();
+        const auto block_it = block_by_instruction.find(block_address);
+        if (block_it == block_by_instruction.end() || !visited_blocks.insert(block_it->second->start).second) {
+            continue;
+        }
+        const BasicBlock& block = *block_it->second;
+        if (block.instructions.empty()) {
+            return false;
+        }
+        const Address last = block.instructions.back();
+        const auto instruction = context.instructions().find(last);
+        if (instruction == context.instructions().end()) {
+            return false;
+        }
+        if (instruction->second.instruction.flow.kind == sleigh_runtime::FlowKind::return_op) {
+            return false;
+        }
+
+        bool has_no_return_destination = false;
+        std::set<Address> nontraversable_targets;
+        for (const std::size_t reference_index : instruction->second.reference_indices) {
+            if (reference_index >= context.references().size()) {
+                continue;
+            }
+            const auto& reference = context.references()[reference_index];
+            const bool call = is_call_reference(reference.kind);
+            const bool jump = reference.kind == ReferenceKind::conditional_jump ||
+                              reference.kind == ReferenceKind::unconditional_jump ||
+                              reference.kind == ReferenceKind::computed_jump;
+            if (!call && !jump) {
+                continue;
+            }
+
+            const auto* target_function = context.function_at(reference.target);
+            const bool has_fallthrough_fixup =
+                target_function && target_function->call_fixup_name && target_function->call_fixup_fallthrough;
+            const bool target_function_does_not_return =
+                target_function && target_function->no_return && !has_fallthrough_fixup;
+            const bool target_external_does_not_return =
+                std::any_of(context.external_symbols().begin(), context.external_symbols().end(),
+                            [&](const ExternalSymbol& symbol) {
+                                return symbol.iat_address == reference.target && symbol.no_return;
+                            });
+            if (target_function_does_not_return || target_external_does_not_return) {
+                hit_no_return = true;
+                has_no_return_destination = true;
+                nontraversable_targets.insert(reference.target);
+                continue;
+            }
+
+            // SimpleBlockModel stops at call targets and indirect flows while retaining ordinary direct jumps.
+            if (call || reference.kind == ReferenceKind::computed_jump) {
+                nontraversable_targets.insert(reference.target);
+                continue;
+            }
+            if (instruction->second.instruction.flow.terminal && target_function != nullptr &&
+                target_function->entry != function.entry) {
+                return false;
+            }
+            if (block_by_instruction.contains(reference.target)) {
+                pending.push_back(reference.target);
+            }
+        }
+
+        bool has_reachable_successor = false;
+        for (const Address successor : block.successors) {
+            if (nontraversable_targets.contains(successor) || !block_by_instruction.contains(successor)) {
+                continue;
+            }
+            pending.push_back(successor);
+            has_reachable_successor = true;
+        }
+        if (!has_no_return_destination && !has_reachable_successor) {
+            // A returning call, unresolved jump, or ordinary block end leaves a path without no-return evidence.
+            return false;
+        }
+    }
+    return hit_no_return;
+}
+
 /// Applies known-name and repeated INT3/UD2 evidence to call targets.
 void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
                                             CancellationToken& cancellation) {
@@ -287,6 +431,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
         bool indicator = false;
         bool boundary = false;
         Address cursor = *reference.fallthrough;
+        const std::optional<Address> caller_entry = caller ? std::optional<Address>{caller->entry} : std::nullopt;
         std::set<Address> visited_fallthrough_addresses;
         while (visited_fallthrough_addresses.insert(cursor).second) {
             const auto following = context.function_containing(cursor);
@@ -301,6 +446,10 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
             const auto instruction = context.instructions().find(cursor);
             if (instruction == context.instructions().end()) {
                 boundary = true;
+                break;
+            }
+            if (has_inconsistent_references_to(context, cursor, caller_entry)) {
+                indicator = true;
                 break;
             }
             if (is_non_return_indicator(instruction->second)) {
@@ -341,34 +490,7 @@ void NonReturningFunctionsAnalyzer::analyze(AnalysisContext& context, std::span<
             if (function.call_fixup_name && function.call_fixup_fallthrough) {
                 continue;
             }
-            bool has_call = false;
-            bool has_return = false;
-            bool all_calls_no_return = true;
-            for (const Address address : function.instruction_starts) {
-                const auto instruction = context.instructions().find(address);
-                if (instruction == context.instructions().end())
-                    continue;
-                if (instruction->second.instruction.flow.kind == sleigh_runtime::FlowKind::return_op)
-                    has_return = true;
-                for (const auto reference_index : instruction->second.reference_indices) {
-                    const auto& reference = context.references()[reference_index];
-                    // The original targetOnlyCallsNoReturn rule reasons about calls.
-                    // A jump to a no-return function is control flow, but it is not a
-                    // call and must not make the containing function appear non-returning.
-                    if (!is_call_reference(reference.kind))
-                        continue;
-                    has_call = true;
-                    const auto target_function = context.function_at(reference.target);
-                    const auto external = std::find_if(
-                        context.external_symbols().begin(), context.external_symbols().end(),
-                        [&](const ExternalSymbol& symbol) { return symbol.iat_address == reference.target; });
-                    if ((!target_function || !target_function->no_return) &&
-                        (external == context.external_symbols().end() || !external->no_return)) {
-                        all_calls_no_return = false;
-                    }
-                }
-            }
-            if (has_call && !has_return && all_calls_no_return) {
+            if (target_only_calls_no_return(context, function)) {
                 static_cast<void>(context.set_function_no_return(entry, true));
                 repair_callers(context, entry);
             }

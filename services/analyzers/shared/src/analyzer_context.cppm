@@ -24,6 +24,20 @@ class AutoAnalysisManager;
 /// independent from the Java database layer.
 export class GHIDRA_ANALYZER_MODULE_EXPORT AnalysisContext final {
 private:
+    /// Combines access evidence when independent decoders identify the same memory relation.
+    /// @param left Access classification already stored on the relation.
+    /// @param right New access classification supplied by the current producer.
+    /// @return The least restrictive union, preserving a known read or write direction.
+    [[nodiscard]] static ReferenceAccess merge_reference_access(ReferenceAccess left, ReferenceAccess right) {
+        if (left == ReferenceAccess::unspecified) {
+            return right;
+        }
+        if (right == ReferenceAccess::unspecified || left == right || left == ReferenceAccess::read_write) {
+            return left;
+        }
+        return ReferenceAccess::read_write;
+    }
+
     /// Adds a displacement to an address without allowing wraparound.
     [[nodiscard]] static std::optional<Address> checked_add(Address address, std::uint64_t displacement) {
         if (displacement > std::numeric_limits<Address>::max() - address) {
@@ -38,6 +52,13 @@ private:
             return std::nullopt;
         }
         return checked_add(address, static_cast<std::uint64_t>(length - 1));
+    }
+
+    /// Identifies listing placeholders that AddressTable.makeTable is allowed to replace with pointer units.
+    /// @param type Stored native type spelling for one data object.
+    /// @return True when the object models Ghidra undefined data and carries no user-defined interpretation.
+    [[nodiscard]] static bool is_undefined_data_type(std::string_view type) noexcept {
+        return type == "undefined" || type.starts_with("undefined");
     }
 
     /// Finds an existing instruction code unit containing an address in
@@ -938,14 +959,21 @@ public:
         // Ghidra's ReferenceManager keeps a stronger code or symbol reference
         // from being shadowed by a speculative operand result for the same source.
         if (reference.analysis_source) {
-            const bool stronger_exists =
-                std::any_of(references_.begin(), references_.end(), [&](const Reference& existing) {
-                    return !existing.analysis_source && existing.source == reference.source &&
-                           existing.target == reference.target &&
-                           (existing.operand_index == reference.operand_index ||
-                            (!existing.operand_index && !reference.operand_index));
-                });
-            if (stronger_exists) {
+            const auto stronger = std::find_if(references_.begin(), references_.end(), [&](const Reference& existing) {
+                return !existing.analysis_source && existing.source == reference.source &&
+                       existing.target == reference.target &&
+                       (existing.operand_index == reference.operand_index ||
+                        (!existing.operand_index && !reference.operand_index));
+            });
+            if (stronger != references_.end()) {
+                // Keep the stronger disassembler/user relation, but retain access-direction evidence that its producer
+                // did not expose.
+                const auto merged_access = merge_reference_access(stronger->access, reference.access);
+                if (merged_access != stronger->access) {
+                    stronger->access = merged_access;
+                    emit(EventKind::reference_added, stronger->source);
+                    return true;
+                }
                 return false;
             }
         }
@@ -955,6 +983,13 @@ public:
                    existing.stack_offset == reference.stack_offset;
         });
         if (duplicate != references_.end()) {
+            const auto merged_access = merge_reference_access(duplicate->access, reference.access);
+            if (merged_access != duplicate->access) {
+                // A repeated p-code pass can refine the direction of an operand-only reference without duplicating it.
+                duplicate->access = merged_access;
+                emit(EventKind::reference_added, duplicate->source);
+                return true;
+            }
             return false;
         }
         const Address source = reference.source;
@@ -1035,19 +1070,45 @@ public:
         return true;
     }
 
-    /// Adds one symbol while preserving one primary symbol per address.
+    /// Adds one symbol while preserving source priority and at most one primary symbol per address.
+    /// @param symbol Symbol name, namespace, kind, primary intent, and provenance to retain.
+    /// @return True when a new symbol record is stored; false for a duplicate identity.
     [[nodiscard]] bool add_symbol(SymbolRecord symbol) {
         const auto duplicate = std::find_if(symbols_.begin(), symbols_.end(), [&](const SymbolRecord& existing) {
             return existing.address == symbol.address && existing.demangled_name == symbol.demangled_name &&
                    existing.kind == symbol.kind;
         });
         if (duplicate != symbols_.end()) {
-            return false;
+            if (symbol_source_priority(symbol.source) <= symbol_source_priority(duplicate->source)) {
+                return false;
+            }
+            // A later reliable import can strengthen an existing record without creating a duplicate label.
+            duplicate->source = symbol.source;
+            if (symbol.primary) {
+                for (auto& existing : symbols_) {
+                    if (existing.address == symbol.address && existing.primary &&
+                        symbol_source_priority(existing.source) <= symbol_source_priority(symbol.source)) {
+                        existing.primary = false;
+                    }
+                }
+                duplicate->primary = true;
+            }
+            emit(EventKind::symbol_added, duplicate->address);
+            return true;
         }
         if (symbol.primary) {
-            for (auto& existing : symbols_) {
-                if (existing.address == symbol.address && existing.primary) {
-                    existing.primary = false;
+            const auto current_primary = std::find_if(symbols_.begin(), symbols_.end(), [&](const SymbolRecord& item) {
+                return item.address == symbol.address && item.primary;
+            });
+            if (current_primary != symbols_.end() &&
+                symbol_source_priority(symbol.source) < symbol_source_priority(current_primary->source)) {
+                // Ghidra source priority keeps imported or user names primary over later analysis labels.
+                symbol.primary = false;
+            } else {
+                for (auto& existing : symbols_) {
+                    if (existing.address == symbol.address && existing.primary) {
+                        existing.primary = false;
+                    }
                 }
             }
         }
@@ -1068,14 +1129,37 @@ public:
         if (byte_size > std::numeric_limits<std::uint32_t>::max()) {
             return false;
         }
+        // Secondary indexes are switch metadata, so retain them only when the original byte-array contract is intact.
+        if (table.secondary_index_address.has_value() != !table.secondary_index_values.empty()) {
+            return false;
+        }
+        if (table.secondary_index_address) {
+            const auto expected_index_address = checked_add(table.address, byte_size);
+            const auto index_size = table.secondary_index_values.size();
+            const auto zero_count = static_cast<std::size_t>(
+                std::count(table.secondary_index_values.begin(), table.secondary_index_values.end(), std::uint8_t{0}));
+            if (!expected_index_address || *table.secondary_index_address != *expected_index_address ||
+                table.targets.size() >= 128U || index_size < table.targets.size() || zero_count >= index_size ||
+                zero_count >= 100U ||
+                !std::all_of(
+                    table.secondary_index_values.begin(), table.secondary_index_values.end(),
+                    [&](std::uint8_t value) { return value < table.targets.size(); }) ||
+                !image_.find_memory_region(*table.secondary_index_address, index_size)) {
+                return false;
+            }
+        }
         const auto duplicate = std::find_if(address_tables_.begin(), address_tables_.end(),
                                             [&](const auto& existing) { return existing.address == table.address; });
         if (duplicate != address_tables_.end()) {
             return false;
         }
-        // AddressTable.makeTable creates one pointer code unit per entry. Do
-        // a complete collision preflight first so a later bad cell cannot
-        // leave a partially materialized table in the listing.
+        // AddressTable.makeTable clears conflicting undefined code units, but
+        // it must preserve any defined data or instructions that overlap the
+        // candidate. Preflight the entire table before replacing placeholders.
+        const auto table_end = checked_add(table.address, byte_size - 1U);
+        if (!table_end) {
+            return false;
+        }
         for (std::size_t index = 0; index < table.targets.size(); ++index) {
             const auto offset = static_cast<std::uint64_t>(index) * table.entry_size;
             const auto cell = checked_add(table.address, offset);
@@ -1094,16 +1178,74 @@ public:
             for (const auto& [data_address, data] : data_) {
                 const auto data_end = checked_add(data_address, data.size - 1U);
                 if (data_end && cell_end && !(*cell_end < data_address || *cell > *data_end) &&
-                    !(data_address == *cell && data.size == table.entry_size && data.type == "pointer")) {
+                    !(data_address == *cell && data.size == table.entry_size && data.type == "pointer") &&
+                    !is_undefined_data_type(data.type)) {
                     return false;
                 }
             }
         }
+
+        // DataObject can represent a larger undefined code unit, including an
+        // undefined pointer array. Split any unaffected prefix or suffix so
+        // pointer creation replaces only the bytes owned by the table.
+        std::vector<DataObject> preserved_undefined;
+        std::vector<Address> removed_undefined;
+        for (const auto& [data_address, data] : data_) {
+            if (!is_undefined_data_type(data.type)) {
+                continue;
+            }
+            const auto data_end = checked_add(data_address, data.size - 1U);
+            if (!data_end || *data_end < table.address || data_address > *table_end) {
+                continue;
+            }
+            removed_undefined.push_back(data_address);
+            if (data_address < table.address) {
+                DataObject prefix = data;
+                prefix.size = static_cast<std::uint32_t>(table.address - data_address);
+                prefix.type = "undefined";
+                prefix.value.clear();
+                prefix.referenced_address.reset();
+                preserved_undefined.push_back(std::move(prefix));
+            }
+            if (*data_end > *table_end) {
+                DataObject suffix = data;
+                suffix.address = *table_end + 1U;
+                suffix.size = static_cast<std::uint32_t>(*data_end - *table_end);
+                suffix.type = "undefined";
+                suffix.value.clear();
+                suffix.referenced_address.reset();
+                preserved_undefined.push_back(std::move(suffix));
+            }
+        }
+        for (const Address address : removed_undefined) {
+            data_.erase(address);
+            emit(EventKind::data_added, address, true);
+        }
+        for (auto& data : preserved_undefined) {
+            const Address address = data.address;
+            data_.emplace(address, std::move(data));
+            emit(EventKind::data_added, address);
+        }
+
         for (std::size_t index = 0; index < table.targets.size(); ++index) {
             const auto cell = checked_add(table.address, static_cast<std::uint64_t>(index) * table.entry_size);
-            if (!cell || !add_data(DataObject{*cell, table.entry_size, "pointer"})) {
+            if (!cell) {
                 return false;
             }
+            const Address target = table.targets[index];
+            if (auto existing = data_.find(*cell); existing != data_.end()) {
+                // AddressTable.makeTable accepts an already-defined pointer unit, but still binds its resolved value.
+                existing->second.referenced_address = target;
+            } else {
+                DataObject pointer{*cell, table.entry_size, "pointer"};
+                pointer.referenced_address = target;
+                if (!add_data(std::move(pointer))) {
+                    return false;
+                }
+            }
+            // Pointer data creates the same cell-to-target data edge in Ghidra's ReferenceManager.
+            static_cast<void>(add_reference(
+                Reference{*cell, target, ReferenceKind::data, std::nullopt, std::nullopt, FlowOverride::none, false}));
         }
         address_tables_.push_back(std::move(table));
         emit(EventKind::address_table_added, address_tables_.back().address);
@@ -1174,17 +1316,26 @@ public:
         return true;
     }
 
-    /// Updates a function signature only when the recovered contract changes.
+    /// Updates a function signature only when the recovered contract changes and its source has sufficient priority.
+    /// @param entry Entry address of the function whose signature is updated.
+    /// @param calling_convention ABI calling-convention name to retain.
+    /// @param return_type Rendered return type retained with the signature.
+    /// @param parameters Ordered parameter types and storage descriptions.
+    /// @param variadic Whether the signature accepts additional arguments.
+    /// @param committed Whether the signature is committed rather than speculative.
+    /// @param source Provenance whose priority is compared with the stored signature.
+    /// @return True when signature facts or their source priority change.
     [[nodiscard]] bool set_function_signature(Address entry, std::string calling_convention, std::string return_type,
                                               std::vector<FunctionParameter> parameters, bool variadic,
-                                              bool committed = true) {
+                                              bool committed = true, SymbolSource source = SymbolSource::analysis) {
         auto function = functions_.find(entry);
-        if (function == functions_.end()) {
+        if (function == functions_.end() ||
+            symbol_source_priority(source) < symbol_source_priority(function->second.signature_source)) {
             return false;
         }
         if (function->second.calling_convention == calling_convention && function->second.return_type == return_type &&
             function->second.parameters == parameters && function->second.variadic == variadic &&
-            function->second.signature_committed == committed) {
+            function->second.signature_committed == committed && function->second.signature_source == source) {
             return false;
         }
         function->second.calling_convention = std::move(calling_convention);
@@ -1192,17 +1343,26 @@ public:
         function->second.parameters = std::move(parameters);
         function->second.variadic = variadic;
         function->second.signature_committed = committed;
+        function->second.signature_source = source;
         emit(EventKind::function_changed, entry);
         return true;
     }
 
-    /// Changes the primary function name while retaining its recovered body.
-    [[nodiscard]] bool set_function_name(Address entry, std::string name) {
+    /// Changes the primary function name while retaining its body and respecting stronger source metadata.
+    /// @param entry Entry address of the function to rename.
+    /// @param name New nonempty primary name to apply.
+    /// @param source Provenance whose priority is compared with the existing name.
+    /// @return True when the name or its source priority changes.
+    [[nodiscard]] bool set_function_name(Address entry, std::string name,
+                                         SymbolSource source = SymbolSource::analysis) {
         auto function = functions_.find(entry);
-        if (function == functions_.end() || function->second.name == name || name.empty()) {
+        if (function == functions_.end() || name.empty() ||
+            symbol_source_priority(source) < symbol_source_priority(function->second.name_source) ||
+            (function->second.name == name && function->second.name_source == source)) {
             return false;
         }
         function->second.name = std::move(name);
+        function->second.name_source = source;
         emit(EventKind::function_changed, entry);
         return true;
     }

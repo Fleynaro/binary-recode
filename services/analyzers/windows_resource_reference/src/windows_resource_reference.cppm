@@ -85,7 +85,7 @@ struct ResourceRoutine {
     return found == routines.end() ? std::nullopt : std::optional{found->second};
 }
 
-/// Normalizes a Windows x64 argument-register spelling to its parent and full-value status.
+/// Normalizes a Windows x64 general-purpose register spelling to its parent and full-value status.
 [[nodiscard]] std::optional<std::pair<std::string_view, bool>> x64_register_parent(std::string_view text) {
     std::string value{text};
     std::transform(value.begin(), value.end(), value.begin(),
@@ -99,31 +99,49 @@ struct ResourceRoutine {
     if (value.starts_with("%")) {
         value.erase(value.begin());
     }
-    static constexpr std::array<std::pair<std::string_view, std::array<std::string_view, 5>>, 4> aliases{{
+    static constexpr std::array<std::pair<std::string_view, std::array<std::string_view, 5>>, 16> aliases{{
+        {"rax", {"rax", "eax", "ax", "al", "ah"}},
+        {"rbx", {"rbx", "ebx", "bx", "bl", "bh"}},
         {"rcx", {"rcx", "ecx", "cx", "cl", "ch"}},
         {"rdx", {"rdx", "edx", "dx", "dl", "dh"}},
+        {"rsi", {"rsi", "esi", "si", "sil", ""}},
+        {"rdi", {"rdi", "edi", "di", "dil", ""}},
+        {"rbp", {"rbp", "ebp", "bp", "bpl", ""}},
+        {"rsp", {"rsp", "esp", "sp", "spl", ""}},
         {"r8", {"r8", "r8d", "r8w", "r8b", ""}},
         {"r9", {"r9", "r9d", "r9w", "r9b", ""}},
+        {"r10", {"r10", "r10d", "r10w", "r10b", ""}},
+        {"r11", {"r11", "r11d", "r11w", "r11b", ""}},
+        {"r12", {"r12", "r12d", "r12w", "r12b", ""}},
+        {"r13", {"r13", "r13d", "r13w", "r13b", ""}},
+        {"r14", {"r14", "r14d", "r14w", "r14b", ""}},
+        {"r15", {"r15", "r15d", "r15w", "r15b", ""}},
     }};
     for (const auto& [parent, names] : aliases) {
-        if (std::find(names.begin(), names.end(), value) != names.end()) {
-            const bool full_value = value == parent || value == "ecx" || value == "edx" ||
-                                    (parent == "r8" && value == "r8d") || (parent == "r9" && value == "r9d");
+        const auto alias = std::find(names.begin(), names.end(), value);
+        if (alias != names.end()) {
+            // Full-width or 32-bit writes define the complete 64-bit value; subword aliases leave unknown bits.
+            const bool full_value = alias == names.begin() || alias == names.begin() + 1;
             return std::pair{parent, full_value};
         }
     }
     return std::nullopt;
 }
 
-/// Resolves one direct constant from the Windows x64 register used for an API argument.
-[[nodiscard]] std::optional<std::uint64_t> x64_call_argument(const AnalysisContext& context, Address source,
-                                                             std::size_t argument_index) {
-    static constexpr std::array<std::string_view, 4> argument_registers{"rcx", "rdx", "r8", "r9"};
-    if (argument_index >= argument_registers.size()) {
+/// Resolves one register value from a bounded, straight-line x64 definition chain.
+/// @param context Analysis state containing decoded instructions and their printed operands.
+/// @param before Address of the call or definition before which the register value is requested.
+/// @param target_register Canonical x64 general-purpose register whose value is required.
+/// @param depth Number of register-to-register definitions followed so far.
+/// @return A known immediate-derived value, or no value at a clobber, join, unsupported operation, or bound.
+[[nodiscard]] std::optional<std::uint64_t> x64_register_value_before(const AnalysisContext& context, Address before,
+                                                                     std::string_view target_register,
+                                                                     std::size_t depth = 0U) {
+    if (depth >= 8U) {
         return std::nullopt;
     }
     const auto& instructions = context.instructions();
-    auto instruction = instructions.lower_bound(source);
+    auto instruction = instructions.lower_bound(before);
     std::size_t visited = 0;
     while (instruction != instructions.begin() && visited++ < 256U) {
         --instruction;
@@ -142,22 +160,63 @@ struct ResourceRoutine {
             continue;
         }
         const auto destination = x64_register_parent(decoded.operands.front().text);
-        if (!destination || destination->first != argument_registers[argument_index]) {
+        if (!destination || destination->first != target_register) {
             continue;
         }
         const auto mnemonic = lower_copy(decoded.mnemonic);
         if (mnemonic == "cmp" || mnemonic == "test") {
             continue;
         }
-        if (mnemonic.starts_with("mov") && destination->second && decoded.operands.size() > 1U &&
-            decoded.operands[1].kind == sleigh_runtime::OperandKind::immediate && decoded.operands[1].value) {
-            return decoded.operands[1].value;
+        if (!destination->second || decoded.operands.size() < 2U) {
+            return std::nullopt;
         }
-        // A narrower register write or computed value may leave unrelated high bits
-        // in the ABI register, so it cannot safely name a numeric PE resource.
+        const auto& source_operand = decoded.operands[1];
+        if (mnemonic.starts_with("mov")) {
+            if (source_operand.kind == sleigh_runtime::OperandKind::immediate && source_operand.value) {
+                return source_operand.value;
+            }
+            const auto source_register = x64_register_parent(source_operand.text);
+            if (source_register && source_register->second) {
+                // Follow only full-width or zero-extending 32-bit copies; partial source writes leave unknown bits.
+                return x64_register_value_before(context, decoded.address, source_register->first, depth + 1U);
+            }
+            return std::nullopt;
+        }
+        if (mnemonic == "xor") {
+            const auto source_register = x64_register_parent(source_operand.text);
+            if (source_register && source_register->first == target_register && source_register->second) {
+                return 0U;
+            }
+        }
+        if ((mnemonic == "add" || mnemonic == "sub") && source_operand.kind == sleigh_runtime::OperandKind::immediate &&
+            source_operand.value) {
+            const auto previous = x64_register_value_before(context, decoded.address, target_register, depth + 1U);
+            if (!previous) {
+                return std::nullopt;
+            }
+            // x86 arithmetic wraps at the destination width; 32-bit writes then zero-extend into the x64 register.
+            const std::uint64_t value =
+                mnemonic == "add" ? *previous + *source_operand.value : *previous - *source_operand.value;
+            return destination->second ? value & 0xffff'ffffULL : value;
+        }
+        // Memory loads and other computed definitions remain unknown until a sound transfer is added.
         return std::nullopt;
     }
     return std::nullopt;
+}
+
+/// Resolves a Windows x64 API argument from its ABI register and nearby definitions.
+/// @param context Analysis state containing decoded instructions before the call.
+/// @param source Address of the API call instruction.
+/// @param argument_index Zero-based Windows x64 integer/pointer argument position.
+/// @return A known argument value, or no value for unsupported positions or ambiguous definitions.
+[[nodiscard]] std::optional<std::uint64_t> x64_call_argument(const AnalysisContext& context, Address source,
+                                                             std::size_t argument_index) {
+    static constexpr std::array<std::string_view, 4> argument_registers{"rcx", "rdx", "r8", "r9"};
+    if (argument_index >= argument_registers.size()) {
+        return std::nullopt;
+    }
+    return x64_register_value_before(context, source, argument_registers[argument_index]);
 }
 
 /// Resolves a resource argument only when the current PE ABI value is directly known.

@@ -6,7 +6,7 @@
 
 - **Input:** `test_create_address_tables.exe`
 - **Enabled boolean analyzers:** `Create Address Tables`
-- **Fixture table range:** `0x0000000140002038` through `0x0000000140002057` (the exported sentinel begins immediately afterward).
+- **Fixture pointer table range:** `0x0000000140002038` through `0x0000000140002057`.
 
 ## Before target analysis
 
@@ -26,7 +26,8 @@
 
 - **Facts before analysis in fixture range:** `0`
 - **Facts after analysis in fixture range:** `4`
-- Pointer metadata outside the exported table range is intentionally excluded from this report.
+- **Ghidra secondary index:** `0x0000000140002058` with values `0, 1, 2, 3`.
+- Pointer metadata outside the exported pointer-table range is intentionally excluded from this report.
 
 ## Delta
 

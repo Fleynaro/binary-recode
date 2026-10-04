@@ -1,3 +1,6 @@
+// Module purpose: Checks Ghidra-inspired filler selection, minimum-run, conflict, idempotence, and exact fixture-range
+// behavior through the public analyzer contract.
+
 module;
 
 #include <gtest/gtest.h>
@@ -10,6 +13,14 @@ import std;
 
 namespace recode::analyzer::tests {
 namespace {
+
+/// Verifies Auto mode uses the most frequent sample when functions have distinct boundary filler values.
+TEST(CondenseFillerBytesRulesTest, SelectsTheMajorityAcrossDistinctFillerSamples) {
+    const std::array<std::uint8_t, 7> samples{0x90U, 0xCCU, 0x90U, 0x00U, 0xCCU, 0x90U, 0x90U};
+
+    EXPECT_EQ(CondenseFillerBytesAnalyzer::most_frequent_filler(samples), std::optional<std::uint8_t>{0x90U});
+    EXPECT_FALSE(CondenseFillerBytesAnalyzer::most_frequent_filler({}).has_value());
+}
 
 /// Materializes executable fixture code without making an analyzer responsible for PE/Sleigh setup.
 void materialize_executable(AnalysisContext& context) {

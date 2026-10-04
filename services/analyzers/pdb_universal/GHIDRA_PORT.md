@@ -35,6 +35,12 @@ The current model also has no PDB-loaded property or source/line table API.
 Those records are parsed only where they can be represented faithfully and are
 documented as pending rather than discarded as if parity existed.
 
+PDB-created local symbols and recovered signatures carry imported source priority
+in the shared native model, so later analysis names or signatures cannot silently
+replace them. This mirrors Ghidra's `SourceType.IMPORTED` precedence; original
+database persistence, source-line records, and every PDB markup family remain
+outside the current port.
+
 ## Original References
 
 - [`PdbUniversalAnalyzer.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/plugin/core/analysis/PdbUniversalAnalyzer.java)

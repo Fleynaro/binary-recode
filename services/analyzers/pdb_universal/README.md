@@ -6,6 +6,10 @@ stream, TPI type records, DBI module streams, and CodeView procedure, data,
 public, and COFF-group records. It does not shell out to `llvm-pdbutil`, DIA,
 or a fake function-name list.
 
+PDB-derived symbols and function signatures enter the shared model with
+`imported` source priority, preserving debug metadata when later analyzer
+passes propose names or prototypes.
+
 ## Navigation
 
 - [`src/pdb_universal.cppm`](src/pdb_universal.cppm) contains the declaration and implementation.

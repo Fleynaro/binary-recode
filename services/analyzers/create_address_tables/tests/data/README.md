@@ -2,13 +2,13 @@
 Create Address Tables
 
 ## Purpose
-Exercise recognition of a contiguous valid pointer run, pointer-data creation, and the Address Table bookmark.
+Exercise recognition of a contiguous valid pointer run, its following switch-index bytes, pointer-data creation, and the Address Table bookmark.
 
 ## Original Ghidra Implementation
 `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/AddressTableAnalyzer.java` with entry validation in `AddressTable.java`.
 
 ## Test Scenario
-The `.rdata` fixture table contains relocatable function pointers followed by a non-pointer sentinel and exported boundary symbols. The script snapshots facts only inside that exact table range and reports target-created pointer data/bookmarks.
+The `.rdata` fixture contains relocatable function pointers, a four-byte switch index, and a terminating byte sentinel in that order, with exported boundary symbols. The script snapshots facts only inside the pointer-table range and reports target-created pointer data/bookmarks.
 
 ## Why This C++ Code Was Chosen
 Exported no-inline targets and an exported const pointer array produce real relocations and undefined imported data without predefining the table in Ghidra. Exported boundaries let extraction exclude unrelated loader/linker pointers.
@@ -33,7 +33,7 @@ Minimum-size, relocation, alignment, and memory heuristics remain controlled by 
 
 ## Navigation
 
-- [`test_create_address_tables.cpp`](test_create_address_tables.cpp) defines an aligned relocatable pointer run and a terminating sentinel.
+- [`test_create_address_tables.cpp`](test_create_address_tables.cpp) defines an aligned relocatable pointer run, a secondary byte index, and a terminating sentinel.
 - [`build.bat`](build.bat) builds the deterministic CRT-free MSVC x64 PE.
 - [`run_ghidra.py`](run_ghidra.py) opens the saved executable with `project.openProgram(...)`, resolves the exported table boundaries, runs only the target analyzer, and extracts confined before/after bookmarks/pointer data.
 - `test_create_address_tables.exe` and `test_create_address_tables.md` are generated artifacts when MSVC and PyGhidra are available.
@@ -41,7 +41,7 @@ Minimum-size, relocation, alignment, and memory heuristics remain controlled by 
 
 ## Fixture Design
 
-The source uses exported no-inline functions as pointer targets and places an exported const pointer array in `.rdata`. The following non-pointer value makes the expected table boundary observable. The construction mirrors the undefined pointer-run cases in [`Ghidra/Features/Base/src/test/java/ghidra/app/plugin/core/disassembler/AddressTableAnalyzerTest.java`](../../../../../Ghidra/Features/Base/src/test/java/ghidra/app/plugin/core/disassembler/AddressTableAnalyzerTest.java).
+The source uses exported no-inline functions as pointer targets and places an exported const pointer array in `.rdata`. A byte index array follows it, and a one-byte sentinel outside the index range makes the index boundary observable without linker alignment padding. The construction mirrors the undefined pointer-run cases in [`Ghidra/Features/Base/src/test/java/ghidra/app/plugin/core/disassembler/AddressTableAnalyzerTest.java`](../../../../../Ghidra/Features/Base/src/test/java/ghidra/app/plugin/core/disassembler/AddressTableAnalyzerTest.java).
 
 ## Ghidra Java Contract
 

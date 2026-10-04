@@ -78,6 +78,50 @@ enum class ReferenceKind : std::uint8_t {
     external,
 };
 
+/// Distinguishes the memory access modes exposed by Ghidra's ReferenceType predicates.
+enum class ReferenceAccess : std::uint8_t {
+    /// The producer did not preserve the access direction for this relation.
+    unspecified,
+    /// The source reads the referenced memory location.
+    read,
+    /// The source writes the referenced memory location.
+    write,
+    /// The source both reads and writes the referenced memory location.
+    read_write,
+};
+
+/// Preserves Ghidra's source-priority ordering for symbols and function signatures.
+enum class SymbolSource : std::uint8_t {
+    /// Dynamically produced/default metadata, which the demangler analyzer skips.
+    default_source,
+    /// Metadata created by an analyzer or equivalent automated analysis pass.
+    analysis,
+    /// Metadata assisted by an AI workflow, at the same precedence as analyzer output.
+    ai,
+    /// Metadata imported from a trusted external database or binary symbol table.
+    imported,
+    /// Metadata explicitly supplied or protected by a user action.
+    user_defined,
+};
+
+/// Returns the Ghidra-compatible priority rank for one source category.
+/// @param source Source category whose relative precedence is requested.
+/// @return A stable rank where higher values have stronger precedence.
+[[nodiscard]] constexpr std::uint8_t symbol_source_priority(SymbolSource source) noexcept {
+    switch (source) {
+        case SymbolSource::default_source:
+            return 1U;
+        case SymbolSource::analysis:
+        case SymbolSource::ai:
+            return 2U;
+        case SymbolSource::imported:
+            return 3U;
+        case SymbolSource::user_defined:
+            return 4U;
+    }
+    return 0U;
+}
+
 /// Describes an explicit flow override applied to an instruction reference.
 enum class FlowOverride : std::uint8_t {
     none,
@@ -96,6 +140,8 @@ struct Reference {
     std::optional<std::int64_t> stack_offset;
     std::optional<ReferenceKind> flow_original_kind;
     std::optional<Address> flow_original_fallthrough;
+    /// Read/write direction when the relation represents a memory access; flow edges use `unspecified`.
+    ReferenceAccess access{ReferenceAccess::unspecified};
 };
 
 /// Owns one decoded instruction and the references originating from it.
@@ -171,6 +217,10 @@ struct Function {
     std::optional<std::string> call_fixup_name;
     /// Whether the attached call-fixup's p-code continues at the caller's fall-through address.
     bool call_fixup_fallthrough{};
+    /// Source priority of the primary function name used to protect stronger names from analyzers.
+    SymbolSource name_source{SymbolSource::default_source};
+    /// Source priority of the current calling convention, return type, and parameter list.
+    SymbolSource signature_source{SymbolSource::default_source};
 };
 
 /// Represents one explicitly defined data object in program memory.
@@ -183,6 +233,8 @@ struct DataObject {
     bool alignment{};
     bool string_data{};
     std::uint32_t character_width{1};
+    /// Resolved address carried by a pointer code unit, when the listing model has one.
+    std::optional<Address> referenced_address;
 };
 
 /// Represents one PE import without treating the external namespace as local code.
@@ -219,6 +271,8 @@ struct SymbolRecord {
     std::string kind;
     bool external{};
     bool primary{};
+    /// Provenance controls whether this symbol is eligible for demangling and can replace a primary symbol.
+    SymbolSource source{SymbolSource::analysis};
 };
 
 /// Describes one datatype archive selected by Apply Data Archives.
@@ -234,12 +288,22 @@ struct DataArchiveRecord {
 
 /// Stores a validated address table and the pointers it contributed.
 struct AddressTableRecord {
+    /// Address of the first pointer entry in the primary table.
     Address address{};
+    /// Encoded width of each primary table pointer.
     std::uint32_t entry_size{};
+    /// Absolute targets decoded from the primary table in entry order.
     std::vector<Address> targets;
+    /// True when the primary entries are relative displacements instead of absolute pointers.
     bool relative{};
+    /// True when relocation records were used to validate primary entries.
     bool relocation_backed{};
+    /// True when the primary table was split from a longer candidate run.
     bool split{};
+    /// Address of a detected byte index array immediately following the primary pointers, when present.
+    std::optional<Address> secondary_index_address;
+    /// Byte values mapping switch case ordinals to positions in `targets`, when a secondary index is present.
+    std::vector<std::uint8_t> secondary_index_values;
 };
 
 /// Stores the semantic result of a discovered embedded media object.
@@ -361,6 +425,8 @@ struct AnalysisOptions {
     std::uint32_t address_table_pointer_shift{};
     std::uint64_t address_table_minimum_pointer_address{0x1024};
     std::uint32_t address_table_maximum_distance{0xffffff};
+    /// Creates one analysis bookmark per accepted table, matching AddressTableAnalyzer's default-on option.
+    bool address_table_create_bookmarks{true};
     bool address_table_auto_label{};
     bool address_table_relocation_guide{true};
     bool address_table_allow_offcuts{};
@@ -374,6 +440,12 @@ struct AnalysisOptions {
     bool apply_source_language_archives{true};
     bool demangler_apply_function_signatures{true};
     bool demangler_apply_namespaces{true};
+    /// Rejects Microsoft decorated functions with trailing bytes, matching Ghidra's default demangler option.
+    bool demangler_error_on_remaining_chars{true};
+    /// Selects Ghidra's encoded `_anon_XXXXXXXX` namespace spelling for Microsoft demangled output.
+    bool demangler_use_encoded_anonymous_namespace{true};
+    /// Retains UDT tags in Microsoft template and function-argument spellings when enabled.
+    bool demangler_apply_udt_argument_type_tag{};
 };
 
 /// Identifies the state immediately preceding a Function Start Search match.

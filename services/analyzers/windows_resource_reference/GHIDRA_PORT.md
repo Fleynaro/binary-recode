@@ -18,14 +18,18 @@ uses `id / 16 + 1` and its zero-based entry uses `id % 16`, matching the PE tabl
 **Corrected behavior:** string references now target the table entry addresses observed in Ghidra's
 defined `Data` walk. The native regression test asserts the exact Ghidra call-to-entry pairs
 `0x14000102C -> 0x1400051DA` and `0x14000104A -> 0x140005212`; it also injects an unrelated valid
-resource-ID fact to ensure it cannot override a call's argument.
+resource-ID fact to ensure it cannot override a call's argument. A second test
+follows a 32-bit register copy from EAX into the API's EDX argument and rejects
+the same chain when a conditional branch separates the source definition from
+the copy.
 
 **Known limitations:** the Java helper decompiles caller functions, follows constant definitions and
 selected expressions/interprocedural parameters through `HighFunction`, resolves merged definitions,
 and records a persistent `WindowsResourceChecked` property map. The native public API does not expose
-that decompiler data-flow or property-map contract. The current native path reads only a direct
-immediate move into one of the first four Windows x64 argument registers and stops at calls and
-control-flow boundaries. Computed values, propagated/interprocedural parameters, stack arguments,
+that decompiler data-flow or property-map contract. The current native path follows bounded
+straight-line chains of immediate moves, full-width/zero-extending register copies, and immediate
+`add`/`sub` operations into the first four Windows x64 argument registers; it stops at calls and
+control-flow boundaries. Other arithmetic and computed values, propagated/interprocedural parameters, stack arguments,
 non-x64 PE calling conventions, locale-selection parity, and persistent checked-address scheduling
 remain unsupported. The analyzer skips those cases instead of treating unrelated constants as IDs.
 Optional analysis bookmarks are retained; exact loader symbol naming and the original persistent

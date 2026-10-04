@@ -1,3 +1,6 @@
+// Module purpose: Creates direct operand and p-code memory references from decoded instructions. The module owns
+// address-resolution policy and event refresh scope, while AnalysisContext owns listing state and reference insertion.
+
 export module analyzer_reference;
 
 import analyzer;
@@ -10,7 +13,10 @@ public:
     /// Returns the OperandReferenceAnalyzer-compatible contract.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
-    /// Creates direct data references from LOAD and STORE semantics.
+    /// Creates memory references for changed code and refreshes dependencies when constants or external symbols change.
+    /// @param context Listing state, PE mappings, propagated constants, and reference insertion API.
+    /// @param events Scheduler events bounding code scans or invalidating dependent references.
+    /// @param cancellation Token that stops processing before another instruction is visited.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
 };
 } // namespace recode::analyzer
@@ -124,6 +130,61 @@ namespace {
     return operand_address(context, value);
 }
 
+/// Classifies p-code varnodes that carry a concrete target in program memory.
+/// @param location P-code storage location to inspect.
+/// @param target Absolute mapped destination represented by the operand reference.
+/// @return True for a non-constant, non-register varnode at the same program-memory address.
+[[nodiscard]] bool is_target_memory_location(const sleigh_runtime::Varnode& location, Address target) {
+    const std::string_view space = location.space.name();
+    return location.offset == target && space != "const" && space != "register" && space != "unique";
+}
+
+/// Derives a read/write classification from p-code memory operations and memory-space varnodes.
+/// @param instruction Decoded instruction whose p-code references the operand.
+/// @param operand_index Operand number used by the listing reference.
+/// @param target Absolute mapped address resolved from that operand.
+/// @return Read, write, or both when p-code exposes direction; otherwise unspecified.
+[[nodiscard]] ReferenceAccess access_for_operand(const InstructionRecord& instruction, std::size_t operand_index,
+                                                 Address target) {
+    ReferenceAccess access = ReferenceAccess::unspecified;
+    for (const auto& operation : instruction.instruction.pcode) {
+        ReferenceAccess current = ReferenceAccess::unspecified;
+        if (operation.opcode == sleigh_runtime::PcodeOpcode::load ||
+            operation.opcode == sleigh_runtime::PcodeOpcode::store) {
+            const std::size_t source_operand =
+                operation.source_operand.value_or(operation.opcode == sleigh_runtime::PcodeOpcode::load ? 1U : 0U);
+            if (source_operand != operand_index) {
+                continue;
+            }
+            current =
+                operation.opcode == sleigh_runtime::PcodeOpcode::load ? ReferenceAccess::read : ReferenceAccess::write;
+        } else {
+            // Sleigh can lower a direct-memory move to COPY with a RAM varnode; its input/output role carries the
+            // same read/write fact as LOAD/STORE and is more reliable than guessing from the printed mnemonic.
+            const bool reads_target =
+                std::any_of(operation.inputs.begin(), operation.inputs.end(),
+                            [&](const auto& input) { return is_target_memory_location(input, target); });
+            const bool writes_target = operation.output && is_target_memory_location(*operation.output, target);
+            if (reads_target && writes_target) {
+                current = ReferenceAccess::read_write;
+            } else if (reads_target) {
+                current = ReferenceAccess::read;
+            } else if (writes_target) {
+                current = ReferenceAccess::write;
+            }
+        }
+        if (current == ReferenceAccess::unspecified) {
+            continue;
+        }
+        if (access == ReferenceAccess::unspecified || access == current) {
+            access = current;
+        } else {
+            access = ReferenceAccess::read_write;
+        }
+    }
+    return access;
+}
+
 } // namespace
 
 /// Returns the Reference analyzer priority and code-event contract.
@@ -134,8 +195,11 @@ AnalyzerDescriptor ReferenceAnalyzer::descriptor() const {
             {"Constant Propagation"}};
 }
 
-/// Materializes direct memory references represented by decoded p-code.
-void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+/// Materializes direct memory references represented by typed operands and decoded p-code.
+/// @param context Listing state, PE mappings, propagated constants, and reference insertion API.
+/// @param events Exact code additions or dependency changes that determine which instructions must be revisited.
+/// @param cancellation Token that stops the traversal before the next instruction is processed.
+void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                 CancellationToken& cancellation) {
     // Ported from Ghidra:
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/OperandReferenceAnalyzer.java
@@ -143,7 +207,26 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     if (!context.options().reference) {
         return;
     }
+    const auto is_in_event_scope = [&](Address address) {
+        if (events.empty()) {
+            return true;
+        }
+        for (const auto& event : events) {
+            if (event.kind == EventKind::constant_added || event.kind == EventKind::external_added) {
+                // A changed fact can affect later consumers; refresh broadly until reverse dependencies are modeled.
+                return true;
+            }
+            if (event.kind == EventKind::code_added &&
+                std::find(event.addresses.begin(), event.addresses.end(), address) != event.addresses.end()) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (const auto& [address, record] : context.instructions()) {
+        if (!is_in_event_scope(address)) {
+            continue;
+        }
         if (cancellation.is_cancelled()) {
             return;
         }
@@ -163,9 +246,15 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                     if (external && call_flow) {
                         fallthrough = address + record.instruction.length;
                     }
-                    static_cast<void>(context.add_reference(Reference{
-                        address, *target, external && call_flow ? ReferenceKind::external : ReferenceKind::data,
-                        operand_index, fallthrough, FlowOverride::none, true}));
+                    Reference reference{address,
+                                        *target,
+                                        external && call_flow ? ReferenceKind::external : ReferenceKind::data,
+                                        operand_index,
+                                        fallthrough,
+                                        FlowOverride::none,
+                                        true};
+                    reference.access = access_for_operand(record, operand_index, *target);
+                    static_cast<void>(context.add_reference(std::move(reference)));
                 }
             }
         }
@@ -190,9 +279,13 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
             if (external && call_flow) {
                 fallthrough = address + record.instruction.length;
             }
-            static_cast<void>(context.add_reference(
-                Reference{address, *target, external && call_flow ? ReferenceKind::external : ReferenceKind::data,
-                          operand_index, fallthrough, FlowOverride::none, true}));
+            Reference reference{
+                address,       *target,     external && call_flow ? ReferenceKind::external : ReferenceKind::data,
+                operand_index, fallthrough, FlowOverride::none,
+                true};
+            reference.access =
+                operation.opcode == sleigh_runtime::PcodeOpcode::load ? ReferenceAccess::read : ReferenceAccess::write;
+            static_cast<void>(context.add_reference(std::move(reference)));
         }
     }
 }

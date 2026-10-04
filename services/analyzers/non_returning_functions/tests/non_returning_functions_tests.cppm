@@ -1,3 +1,6 @@
+// Module purpose: Verifies known and discovered no-return decisions, call-fixup precedence, scan depth, and Java-style
+// post-call reference evidence through the analyzer and shared listing models.
+
 module;
 
 #include <gtest/gtest.h>
@@ -156,6 +159,160 @@ TEST(AnalyzerPipelineTest, DiscoversNoReturnFromIndicatorBeyondFormerScanLimit) 
     EXPECT_TRUE(context.function_at(target)->no_return);
     ASSERT_EQ(context.references().size(), 1U);
     EXPECT_EQ(context.references().front().flow_override, FlowOverride::call_return);
+}
+
+/// Verifies an incoming data reference to post-call code is Java-compatible evidence when the call has no owner.
+TEST(AnalyzerPipelineTest, DiscoversNoReturnFromDataReferenceAfterUnownedCall) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    constexpr Address target = 0x140010000;
+    constexpr Address call = 0x140010100;
+    constexpr Address fallthrough = call + 5;
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "data_reference_target"));
+    auto call_instruction = synthetic_instruction(call, sleigh_runtime::FlowKind::call, target, true, false);
+    call_instruction.length = 5;
+    ASSERT_TRUE(context.define_instruction(std::move(call_instruction)));
+    ASSERT_TRUE(context.add_reference(Reference{call, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                fallthrough, FlowOverride::none, false}));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(fallthrough, sleigh_runtime::FlowKind::none, std::nullopt, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(fallthrough + 1, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    Reference incoming_read{call + 0x100,       fallthrough, ReferenceKind::data, std::nullopt, std::nullopt,
+                            FlowOverride::none, false};
+    incoming_read.access = ReferenceAccess::read;
+    ASSERT_TRUE(context.add_reference(std::move(incoming_read)));
+
+    context.options().known_non_returning_functions = false;
+    context.options().discovered_non_returning_functions = true;
+    context.options().non_return_threshold = 1;
+    NonReturningFunctionsAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    // The incoming data reference is the Java indicator; the ordinary following return prevents boundary heuristics.
+    ASSERT_NE(context.function_at(target), nullptr);
+    EXPECT_TRUE(context.function_at(target)->no_return);
+    const auto call_reference = std::find_if(context.references().begin(), context.references().end(),
+                                             [&](const Reference& reference) { return reference.source == call; });
+    ASSERT_NE(call_reference, context.references().end());
+    EXPECT_EQ(call_reference->flow_override, FlowOverride::call_return);
+}
+
+/// Verifies only Java-compatible read/write references qualify as inconsistent references into post-call code.
+TEST(AnalyzerPipelineTest, DistinguishesReadWriteAndUnspecifiedPostCallReferences) {
+    for (const ReferenceAccess access : {ReferenceAccess::read, ReferenceAccess::write, ReferenceAccess::unspecified}) {
+        auto context = load_fixture("non_returning_functions_discovered");
+        constexpr Address target = 0x140010000;
+        constexpr Address call = 0x140010100;
+        constexpr Address fallthrough = call + 5U;
+
+        ASSERT_TRUE(context.define_instruction(
+            synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+        ASSERT_TRUE(context.create_function(target, "access_target"));
+        auto call_instruction = synthetic_instruction(call, sleigh_runtime::FlowKind::call, target, true, false);
+        call_instruction.length = 5U;
+        ASSERT_TRUE(context.define_instruction(std::move(call_instruction)));
+        ASSERT_TRUE(context.add_reference(Reference{call, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                    fallthrough, FlowOverride::none, false}));
+        ASSERT_TRUE(context.define_instruction(
+            synthetic_instruction(fallthrough, sleigh_runtime::FlowKind::none, std::nullopt, true, false)));
+        ASSERT_TRUE(context.define_instruction(
+            synthetic_instruction(fallthrough + 1U, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+
+        Reference incoming{call + 0x100U,      fallthrough, ReferenceKind::data, std::nullopt, std::nullopt,
+                           FlowOverride::none, false};
+        incoming.access = access;
+        ASSERT_TRUE(context.add_reference(std::move(incoming)));
+        context.options().known_non_returning_functions = false;
+        context.options().discovered_non_returning_functions = true;
+        context.options().non_return_threshold = 1U;
+        NonReturningFunctionsAnalyzer analyzer;
+        CancellationToken cancellation;
+        analyzer.analyze(context, {}, cancellation);
+
+        const auto* function = context.function_at(target);
+        ASSERT_NE(function, nullptr);
+        EXPECT_EQ(function->no_return, access != ReferenceAccess::unspecified);
+    }
+}
+
+/// Verifies an unrelated function's data reference does not trigger the same-function consistency heuristic.
+TEST(AnalyzerPipelineTest, IgnoresUnrelatedDataReferenceAfterOwnedCall) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    constexpr Address target = 0x140010000;
+    constexpr Address call = 0x140010100;
+    constexpr Address fallthrough = call + 5;
+    constexpr Address unrelated_source = call - 0x10;
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(unrelated_source, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "unrelated_reference_target"));
+    ASSERT_TRUE(context.create_function(unrelated_source, "other_function"));
+    auto call_instruction = synthetic_instruction(call, sleigh_runtime::FlowKind::call, target, true, false);
+    call_instruction.length = 5;
+    ASSERT_TRUE(context.define_instruction(std::move(call_instruction)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(fallthrough, sleigh_runtime::FlowKind::none, std::nullopt, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(fallthrough + 1, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(call, "caller_function"));
+    ASSERT_TRUE(context.add_reference(Reference{call, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                fallthrough, FlowOverride::none, false}));
+    Reference unrelated_write{unrelated_source,   fallthrough, ReferenceKind::data, std::nullopt, std::nullopt,
+                              FlowOverride::none, false};
+    unrelated_write.access = ReferenceAccess::write;
+    ASSERT_TRUE(context.add_reference(std::move(unrelated_write)));
+
+    context.options().known_non_returning_functions = false;
+    context.options().discovered_non_returning_functions = true;
+    context.options().non_return_threshold = 1;
+    NonReturningFunctionsAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    // The only read/write reference belongs to another function, so this returning target remains untouched.
+    ASSERT_NE(context.function_at(target), nullptr);
+    EXPECT_FALSE(context.function_at(target)->no_return);
+    const auto call_reference = std::find_if(context.references().begin(), context.references().end(),
+                                             [&](const Reference& reference) { return reference.source == call; });
+    ASSERT_NE(call_reference, context.references().end());
+    EXPECT_EQ(call_reference->flow_override, FlowOverride::none);
+}
+
+/// Verifies target-only inference walks reachable simple blocks and ignores an unreachable return instruction.
+TEST(AnalyzerPipelineTest, TargetOnlyNoReturnUsesReachableSimpleBlocks) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    constexpr Address candidate_entry = 0x140010100;
+    constexpr Address no_return_target = 0x140010080;
+    constexpr Address unreachable_return = 0x140010120;
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(no_return_target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(no_return_target, "known_no_return_target"));
+    ASSERT_TRUE(context.set_function_no_return(no_return_target, true));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(candidate_entry, sleigh_runtime::FlowKind::call, no_return_target, true, false)));
+    ASSERT_TRUE(context.add_reference(Reference{candidate_entry, no_return_target, ReferenceKind::unconditional_call,
+                                                std::nullopt, candidate_entry + 1U, FlowOverride::none, false}));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(unreachable_return, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+
+    Function candidate;
+    candidate.entry = candidate_entry;
+    candidate.simple_blocks.push_back(BasicBlock{candidate_entry, candidate_entry, {candidate_entry}, {}, {}});
+    candidate.simple_blocks.push_back(BasicBlock{unreachable_return, unreachable_return, {unreachable_return}, {}, {}});
+
+    // Ghidra's SimpleBlockModel never reaches the disconnected return block, so the known no-return call is enough.
+    EXPECT_TRUE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(context, candidate));
+
+    // Making the same return block reachable changes the result because one real path now returns.
+    candidate.simple_blocks.front().successors.push_back(unreachable_return);
+    EXPECT_FALSE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(context, candidate));
 }
 
 /// Verifies fall-through call-fixup metadata takes precedence over otherwise sufficient no-return evidence.
