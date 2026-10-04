@@ -15,21 +15,25 @@ struct SnapshotNestedState {
 extern "C" unsigned int snapshot_external_scale(unsigned int value) noexcept;
 /// Links the separately compiled process fixture's exported global into this optimized target translation unit.
 extern "C" unsigned int g_snapshot_global_value;
+/// Links the `add` target's dedicated global output so its store is independent of other snapshot scenarios.
+extern "C" unsigned int g_snapshot_add_output;
 /// Links the observed pointer mutation helper compiled in the process fixture.
 extern "C" void snapshot_external_mutate(unsigned int* value) noexcept;
 /// Links the blocked helper that permits a distinct trace thread to mutate a watched global root.
 extern "C" void snapshot_concurrent_wait() noexcept;
 
-/// Computes a stable value while ignoring an opaque first register argument, matching the unresolved `undefined8`
-/// parameter shape that generated function snapshots must preserve.
+/// Computes a stable value while ignoring an opaque first register argument and storing the sum in a module global,
+/// matching the decompiler-recovered `add` implementation whose signature has no explicit ABI storage annotations.
 /// @param opaque First eight-byte value passed in RCX and intentionally unused by the target body.
 /// @param left First arithmetic value passed in RDX.
 /// @param right Second arithmetic value passed in R8.
-/// @return The exact result captured from the target's EAX/RAX return register.
+/// @return The sum captured from EAX/RAX; the same value is recorded as the module-global output.
 extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
 snapshot_add(unsigned long long opaque, unsigned int left, unsigned int right) noexcept {
     static_cast<void>(opaque);
-    return left + right;
+    const auto sum = left + right;
+    g_snapshot_add_output = sum;
+    return sum;
 }
 
 /// Computes a deterministic double result through the Windows x64 positional XMM argument and return registers.

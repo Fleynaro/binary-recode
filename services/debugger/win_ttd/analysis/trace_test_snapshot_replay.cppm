@@ -1003,6 +1003,10 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
 }
 
 /// Resolves each target module by basename and registers its loaded RVA entry and decoded return PCs.
+/// @param run Replay request whose target identities and ABI proofs are being initialized.
+/// @param engine Active TTD view used to resolve loaded module ranges and image-relative entries.
+/// @return Success after every target has a stable runtime identity; individual unsupported ABIs remain per-target
+/// diagnostics.
 [[nodiscard]] core::Result<void> resolve_targets(ReplayRun& run, TTD::Replay::IReplayEngineView& engine) {
     std::unordered_map<std::string, std::vector<std::pair<std::uint64_t, std::uint64_t>>> modules;
     for (std::size_t index = 0; index < engine.GetModuleCount(); ++index) {
@@ -1037,10 +1041,23 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
         target.module_size = module->second.front().second;
         target.absolute_entry = target.module_base + request_target.identity.relative_entry;
         auto plan = validate_scalar_abi(request_target, target.module_size);
-        if (plan)
+        if (plan) {
             target.abi_plan = std::move(*plan);
-        else
+            if (target.abi_plan->inferred_parameter_storage_count > 0U || target.abi_plan->inferred_return_storage) {
+                // This bounded debug record shows when a recovered prototype relied on default x64 locations without
+                // exporting target identity, source text, or any invocation argument values.
+                recode::runtime::telemetry::log(
+                    recode::runtime::telemetry::Severity::debug, "trace_test_snapshot",
+                    "Inferred positional Windows x64 storage for a recovered function signature",
+                    std::array{recode::runtime::telemetry::Field{
+                                   "recode.trace_test_snapshot.inferred_parameter_storage_count",
+                                   static_cast<std::int64_t>(target.abi_plan->inferred_parameter_storage_count)},
+                               recode::runtime::telemetry::Field{"recode.trace_test_snapshot.inferred_return_storage",
+                                                                 target.abi_plan->inferred_return_storage}});
+            }
+        } else {
             target.unsupported_reason = std::move(plan.error());
+        }
         for (const auto& callee : request_target.call_targets) {
             if (module_identity(callee.identity.module) != module_identity(request_target.identity.module) ||
                 callee.identity.relative_entry >= target.module_size ||

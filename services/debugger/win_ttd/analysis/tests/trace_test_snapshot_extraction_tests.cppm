@@ -39,14 +39,15 @@ namespace {
 #endif
 }
 
-/// Builds one analyzed pure scalar target with an opaque first Windows x64 register value followed by two integers.
+/// Builds the decompiler-recovered `add` shape with an opaque first argument and no explicit ABI storage metadata.
 /// @param executable Fixture PE image used to derive the stable module identity.
 /// @param output_directory Isolated destination for this target's invocation snapshots.
 /// @param relative_entry Image-relative RVA of the exported scalar target.
-/// @return A three-argument Windows x64 target whose first unknown value is captured as raw scalar bits.
+/// @param global_relative_address Image-relative address written with the computed sum before the function returns.
+/// @return A three-argument Windows x64 target whose positional registers are inferred from the default convention.
 [[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
 make_scalar_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
-                   std::uint64_t relative_entry) {
+                   std::uint64_t relative_entry, std::uint64_t global_relative_address) {
     namespace core = recode::core;
     const core::Address entry{core::AddressSpaceId{"ram"}, relative_entry};
     core::FunctionSnapshot function;
@@ -55,23 +56,15 @@ make_scalar_target(const std::filesystem::path& executable, const std::filesyste
     function.signature = core::FunctionSignature{
         .parameters =
             {
-                core::FunctionParameter{.name = "opaque",
-                                        .type = core::DataTypeId{"undefined8"},
-                                        .storage = {core::StorageLocation{"register", 8U, 8U}},
-                                        .ordinal = 0U},
-                core::FunctionParameter{.name = "left",
-                                        .type = core::DataTypeId{"u32"},
-                                        .storage = {core::StorageLocation{"register", 16U, 4U}},
-                                        .ordinal = 1U},
-                core::FunctionParameter{.name = "right",
-                                        .type = core::DataTypeId{"u32"},
-                                        .storage = {core::StorageLocation{"register", 128U, 4U}},
-                                        .ordinal = 2U},
+                core::FunctionParameter{.name = "opaque", .type = core::DataTypeId{"undefined8"}, .ordinal = 0U},
+                core::FunctionParameter{.name = "left", .type = core::DataTypeId{"u32"}, .ordinal = 1U},
+                core::FunctionParameter{.name = "right", .type = core::DataTypeId{"u32"}, .ordinal = 2U},
             },
         .return_type = core::DataTypeId{"u32"},
-        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
-        .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+        .calling_convention = core::CallingConvention{"windows-x64", {}},
     };
+    const core::StorageLocation sum_value{"unique", 0x2000U, 4U};
+    const core::StorageLocation global_value{"ram", global_relative_address, 4U};
     core::Instruction instruction;
     instruction.key = {core::EntityId{"snapshot-add-return"}, entry};
     instruction.length = 1U;
@@ -80,8 +73,10 @@ make_scalar_target(const std::filesystem::path& executable, const std::filesyste
     instruction.pcode.instruction = entry;
     instruction.pcode.operations = {
         core::PcodeOp{core::PcodeOpcode::int_add,
-                      core::StorageLocation{"unique", 0x2000U, 4U},
+                      sum_value,
                       {core::StorageLocation{"register", 16U, 4U}, core::StorageLocation{"register", 128U, 4U}}},
+        // Sleigh encodes the target's direct module-global assignment as a RAM COPY output before normalization.
+        core::PcodeOp{core::PcodeOpcode::copy, global_value, {sum_value}},
         core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}},
     };
     instruction.flow.kind = core::FlowKind::return_op;
@@ -1003,9 +998,10 @@ make_unsupported_target(const std::filesystem::path& executable, const std::file
     };
 }
 
-/// Verifies scalar and recursive invocations, pointer graphs, mock effects, and explicit unsupported results from one
-/// trace.
-TEST(WinTtdFunctionTestSnapshot, CapturesPureScalarAndReportsUnsupportedTargetInOnePass) {
+/// Replays the recovered `add` ABI without storage annotations, writes its global result, and rejects an unresolved
+/// pointer root. This proves that width plus the recognized x64 positional convention is sufficient for opaque scalar
+/// capture without weakening object-pointer provenance.
+TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTargetInOnePass) {
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
@@ -1031,6 +1027,7 @@ TEST(WinTtdFunctionTestSnapshot, CapturesPureScalarAndReportsUnsupportedTargetIn
     const auto global_rva = snapshot_fixture_rva(executable, "snapshot_global_increment");
     const auto concurrent_global_rva = snapshot_fixture_rva(executable, "snapshot_observe_concurrent_global");
     const auto global_value_rva = snapshot_fixture_rva(executable, "g_snapshot_global_value");
+    const auto add_output_rva = snapshot_fixture_rva(executable, "g_snapshot_add_output");
     const auto concurrent_helper_rva = snapshot_fixture_rva(executable, "snapshot_concurrent_wait");
     const auto effect_target_rva = snapshot_fixture_rva(executable, "snapshot_observe_external_effect");
     const auto effect_callee_rva = snapshot_fixture_rva(executable, "snapshot_external_mutate");
@@ -1048,6 +1045,7 @@ TEST(WinTtdFunctionTestSnapshot, CapturesPureScalarAndReportsUnsupportedTargetIn
     ASSERT_NE(global_rva, 0U);
     ASSERT_NE(concurrent_global_rva, 0U);
     ASSERT_NE(global_value_rva, 0U);
+    ASSERT_NE(add_output_rva, 0U);
     ASSERT_NE(concurrent_helper_rva, 0U);
     ASSERT_NE(effect_target_rva, 0U);
     ASSERT_NE(effect_callee_rva, 0U);
@@ -1056,7 +1054,9 @@ TEST(WinTtdFunctionTestSnapshot, CapturesPureScalarAndReportsUnsupportedTargetIn
     const auto output_root = std::filesystem::temp_directory_path() / ("recode-snapshot-test-" + unique_suffix);
     std::error_code ignored;
     std::filesystem::remove_all(output_root, ignored);
-    auto scalar = make_scalar_target(executable, output_root / "snapshot_add", scalar_rva);
+    auto scalar = make_scalar_target(executable, output_root / "snapshot_add", scalar_rva, add_output_rva);
+    EXPECT_TRUE(scalar.function.signature->parameters[0].storage.empty());
+    EXPECT_TRUE(scalar.function.signature->return_storage.empty());
     auto floating = make_float_target(executable, output_root / "snapshot_add_float", float_rva);
     auto indexed = make_indexed_target(executable, output_root / "snapshot_indexed_increment", indexed_rva);
     auto recursive = make_recursive_scalar_target(executable, output_root / "snapshot_recursive_sum", recursive_rva);
@@ -1117,6 +1117,8 @@ TEST(WinTtdFunctionTestSnapshot, CapturesPureScalarAndReportsUnsupportedTargetIn
     EXPECT_EQ(snapshot.at("arguments")[2].at("bytes")[0], 9U);
     ASSERT_TRUE(snapshot.at("expectedReturn").is_object());
     EXPECT_EQ(snapshot.at("expectedReturn").at("bytes")[0], 15U);
+    ASSERT_EQ(snapshot.at("expectedOutputs").size(), 1U);
+    EXPECT_EQ(snapshot.at("expectedOutputs")[0].at("bytes")[0], 15U);
 
     const auto& recursive_result = result->targets[1];
     ASSERT_EQ(recursive_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)

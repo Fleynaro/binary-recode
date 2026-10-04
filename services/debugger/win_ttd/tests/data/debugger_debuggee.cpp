@@ -61,6 +61,8 @@ volatile std::uint32_t g_snapshot_pointer_sink{};
 volatile std::uint32_t g_snapshot_write_first_sink{};
 // Holds the stable module-global value read and updated by the snapshot global target.
 extern "C" __declspec(dllexport) unsigned int g_snapshot_global_value = 100U;
+// Holds only the sum written by the opaque-argument snapshot_add integration target.
+extern "C" __declspec(dllexport) unsigned int g_snapshot_add_output = 0U;
 // Keeps the direct-global target return observable in the recorded fixture.
 volatile std::uint32_t g_snapshot_global_sink{};
 // Keeps the caller-observed mock-effect target result observable in the recorded fixture.
@@ -72,11 +74,12 @@ volatile std::uintptr_t g_snapshot_pointer_return_sink{};
 /// Keeps the rejected cross-thread-mutation fixture result observable in the recorded trace.
 volatile std::uint32_t g_snapshot_concurrent_sink{};
 
-/// Links the optimized noinline target whose first ABI value is opaque and unused by its arithmetic body.
+/// Links the optimized target whose first ABI value is opaque, whose sum is written to a module global, and whose
+/// recovered signature has no explicit register-storage annotations.
 /// @param opaque Eight-byte first value passed in RCX; its bits are recorded but not consumed.
 /// @param left First sum input passed in RDX.
 /// @param right Second sum input passed in R8.
-/// @return The sum of the two arithmetic inputs, captured from EAX.
+/// @return The sum of the two arithmetic inputs, captured from EAX after a module-global output store.
 extern "C" unsigned int snapshot_add(unsigned long long opaque, unsigned int left, unsigned int right) noexcept;
 /// Links the recursive scalar target from the separately compiled snapshot fixture.
 extern "C" unsigned int snapshot_recursive_sum(unsigned int value) noexcept;

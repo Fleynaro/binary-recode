@@ -136,6 +136,10 @@ struct ScalarAbiPlan {
     std::vector<std::string> parameter_fingerprints;
     /// Resolved scalar widths retained for register capture and return decoding.
     std::vector<std::uint32_t> parameter_sizes;
+    /// Number of positional parameter locations inferred because a default Windows x64 signature omitted storage.
+    std::uint32_t inferred_parameter_storage_count{};
+    /// Whether the return register was inferred from the default Windows x64 convention.
+    bool inferred_return_storage{};
     /// Marks positional XMM-register values whose canonical bytes encode IEEE floating-point data.
     std::vector<bool> parameter_floating_point;
     /// Nonzero entries identify immediate scalar pointee widths for supported pointer arguments.

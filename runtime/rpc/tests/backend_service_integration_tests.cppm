@@ -967,7 +967,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     expect_rpc_error([&] { return service().handle("instruction/delete", object({})); }, -32001, "not yet supported");
 }
 
-/// Verifies runtime RPC preserves the unknown eight-byte first argument on the analyzer fixture's `add` function.
+/// Verifies runtime RPC preserves the unknown eight-byte first argument even though its recovered prototype has no
+/// explicit register-storage metadata for the Windows x64 snapshot proof to consume.
 TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataRetainsUndefinedEightAbiWidth) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_at_entry("0x140001070");
@@ -978,8 +979,11 @@ TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataRetainsUndefinedEigh
     EXPECT_EQ(parameters[0].at("displayType").string(), "undefined8");
     EXPECT_EQ(parameters[0].at("typeId").string(), "type.undefined8");
     EXPECT_EQ(parameters[0].at("ordinal").integer(), 0);
+    EXPECT_EQ(parameters[0].find("storage"), nullptr);
     EXPECT_EQ(parameters[1].at("displayType").string(), "int4");
     EXPECT_EQ(parameters[2].at("displayType").string(), "int4");
+    EXPECT_EQ(parameters[1].find("storage"), nullptr);
+    EXPECT_EQ(parameters[2].find("storage"), nullptr);
 
     const auto unknown_type = find_type_summary(service().handle("types/get", object({})), "type.undefined8");
     EXPECT_EQ(unknown_type.at("kind").string(), "unknown");

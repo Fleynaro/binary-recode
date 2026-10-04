@@ -854,7 +854,7 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
     };
     if (!target.function.signature)
         return unsupported("The target function has no analyzed prototype.");
-    const auto& signature = *target.function.signature;
+    auto& signature = *target.function.signature;
     if (target.pointer_width != 64U || target.byte_order != core::SnapshotByteOrder::little_endian ||
         target.architecture.find("x86:LE:64") == std::string::npos)
         return unsupported("Only little-endian Windows x64 targets are supported by this extractor.");
@@ -868,9 +868,12 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
 
     static constexpr std::array<std::uint64_t, 4> argument_register_offsets{8U, 16U, 128U, 136U};
     static constexpr std::array<std::uint64_t, 4> floating_register_offsets{0x1200U, 0x1210U, 0x1220U, 0x1230U};
+    const bool default_windows_x64_convention = signature.calling_convention.name == "__fastcall" ||
+                                                signature.calling_convention.name == "windows-x64" ||
+                                                signature.calling_convention.name == "win64";
     ScalarAbiPlan plan;
     for (std::size_t ordinal = 0; ordinal < signature.parameters.size(); ++ordinal) {
-        const auto& parameter = signature.parameters[ordinal];
+        auto& parameter = signature.parameters[ordinal];
         const auto& type = target.parameter_types[ordinal];
         // Undefined types are accepted only as bounded positional bits; the later pointer proof remains fail closed.
         const bool scalar =
@@ -887,6 +890,13 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
         const auto register_size = scalar_pointer ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : type.size;
         const auto expected_register_offset =
             floating_scalar ? floating_register_offsets[ordinal] : argument_register_offsets[ordinal];
+        // Decompiler-recovered C declarations carry type and width but no explicit storage. A recognized x64
+        // convention supplies the missing positional register fact; any present analyzer storage remains binding.
+        if (parameter.storage.empty() && default_windows_x64_convention && !parameter.indirect &&
+            (scalar || floating_scalar || scalar_pointer) && register_size > 0U && register_size <= 8U) {
+            parameter.storage.emplace_back("register", expected_register_offset, register_size);
+            ++plan.inferred_parameter_storage_count;
+        }
         if (parameter.type.empty() || (!scalar && !floating_scalar && !scalar_pointer) || register_size == 0U ||
             register_size > 8U || parameter.indirect || parameter.storage.size() != 1U ||
             parameter.storage.front().space.name() != "register" ||
@@ -945,6 +955,13 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
         const auto return_size =
             pointer_return ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : target.return_type.size;
         const auto return_register_offset = floating_return ? 0x1200U : 0U;
+        // A recovered scalar prototype has no return-storage annotation either; on Windows x64, the verified
+        // return register is RAX for integer/pointer values and XMM0 for binary32/binary64 values.
+        if (signature.return_storage.empty() && default_windows_x64_convention &&
+            (integer_return || floating_return || pointer_return) && return_size > 0U && return_size <= 8U) {
+            signature.return_storage.emplace_back("register", return_register_offset, return_size);
+            plan.inferred_return_storage = true;
+        }
         if (signature.return_type.empty() || (!integer_return && !floating_return && !pointer_return) ||
             return_size == 0U || return_size > 8U || signature.return_storage.size() != 1U ||
             signature.return_storage.front().space.name() != "register" ||
