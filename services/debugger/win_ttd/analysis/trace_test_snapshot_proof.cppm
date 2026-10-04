@@ -113,28 +113,6 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
     std::vector<std::map<std::uint32_t, RoutedByteState>> mock_effect_bytes(plan.mock_calls.size());
     std::vector<std::map<std::uint64_t, RoutedByteState>> mock_global_effect_bytes(plan.mock_calls.size());
     std::map<PcodeStorageKey, SnapshotDynamicOffsetPlan> scalar_index_origins;
-    for (std::size_t argument = 0U; argument < plan.parameter_sizes.size(); ++argument) {
-        if (plan.pointer_pointee_sizes[argument] != 0U || plan.parameter_floating_point[argument])
-            continue;
-        const auto& type = target.parameter_types[argument];
-        if (type.kind != core::DataTypeKind::signed_integer && type.kind != core::DataTypeKind::unsigned_integer &&
-            type.kind != core::DataTypeKind::enumeration)
-            continue;
-        const auto& storage = target.function.signature->parameters[argument].storage.front();
-        if (storage.space.name() != "register")
-            continue;
-        const SnapshotDynamicOffsetPlan expression{.parameter_index = argument,
-                                                   .scale = 1U,
-                                                   .displacement = 0,
-                                                   .parameter_size = plan.parameter_sizes[argument],
-                                                   .signed_parameter = type.kind == core::DataTypeKind::signed_integer};
-        scalar_index_origins.emplace(PcodeStorageKey{storage.space.name(), storage.offset, storage.size}, expression);
-        // Sleigh may widen a 32-bit ABI value before scaling it into an address; retain both exact input views.
-        if (storage.size < sizeof(std::uint64_t))
-            scalar_index_origins.emplace(PcodeStorageKey{storage.space.name(), storage.offset,
-                                                         static_cast<std::uint32_t>(sizeof(std::uint64_t))},
-                                         expression);
-    }
     const auto scalar_index_for =
         [&](const core::StorageLocation& storage) -> std::optional<SnapshotDynamicOffsetPlan> {
         const auto found = scalar_index_origins.find({storage.space.name(), storage.offset, storage.size});
@@ -174,38 +152,110 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
     // A 64-bit memory read is a pointer edge only when its result reaches another effective address; this keeps
     // ordinary integer fields from being mistaken for process pointers and makes nested object closure explicit.
     std::set<PcodeStorageKey> address_values;
+    std::set<PcodeStorageKey> fixed_offset_address_values;
     for (const auto* instruction : ordered_instructions)
         for (const auto& operation : instruction->pcode.operations)
             if ((operation.opcode == core::PcodeOpcode::load || operation.opcode == core::PcodeOpcode::store) &&
-                !operation.inputs.empty())
+                !operation.inputs.empty()) {
                 address_values.emplace(operation.inputs.front().space.name(), operation.inputs.front().offset,
                                        operation.inputs.front().size);
+                fixed_offset_address_values.emplace(operation.inputs.front().space.name(),
+                                                    operation.inputs.front().offset, operation.inputs.front().size);
+            }
     bool address_flow_changed = true;
     while (address_flow_changed) {
         address_flow_changed = false;
         for (const auto* instruction : ordered_instructions) {
             for (const auto& operation : instruction->pcode.operations) {
-                if (!operation.output || operation.inputs.empty() ||
-                    !address_values.contains(
-                        {operation.output->space.name(), operation.output->offset, operation.output->size}))
+                if (!operation.output || operation.inputs.empty())
                     continue;
-                if (operation.opcode == core::PcodeOpcode::copy || operation.opcode == core::PcodeOpcode::cast ||
-                    operation.opcode == core::PcodeOpcode::int_zext ||
-                    operation.opcode == core::PcodeOpcode::int_sext) {
-                    address_flow_changed |= address_values
-                                                .emplace(operation.inputs.front().space.name(),
-                                                         operation.inputs.front().offset, operation.inputs.front().size)
-                                                .second;
-                } else if ((operation.opcode == core::PcodeOpcode::int_add ||
-                            operation.opcode == core::PcodeOpcode::int_sub) &&
-                           operation.inputs.size() == 2U) {
+                const PcodeStorageKey output_key{operation.output->space.name(), operation.output->offset,
+                                                 operation.output->size};
+                const bool output_is_address = address_values.contains(output_key);
+                const bool output_is_fixed_offset_address = fixed_offset_address_values.contains(output_key);
+                if (!output_is_address && !output_is_fixed_offset_address)
+                    continue;
+                const bool unary_address_copy =
+                    operation.opcode == core::PcodeOpcode::copy || operation.opcode == core::PcodeOpcode::cast ||
+                    operation.opcode == core::PcodeOpcode::int_zext || operation.opcode == core::PcodeOpcode::int_sext;
+                if (unary_address_copy) {
+                    const auto& input = operation.inputs.front();
+                    const PcodeStorageKey input_key{input.space.name(), input.offset, input.size};
+                    if (output_is_address)
+                        address_flow_changed |= address_values.emplace(input_key).second;
+                    if (output_is_fixed_offset_address)
+                        address_flow_changed |= fixed_offset_address_values.emplace(input_key).second;
+                    continue;
+                }
+                if ((operation.opcode != core::PcodeOpcode::int_add &&
+                     operation.opcode != core::PcodeOpcode::int_sub) ||
+                    operation.inputs.size() != 2U)
+                    continue;
+                if (output_is_address) {
                     for (const auto& input : operation.inputs)
                         if (input.space.name() != "const")
                             address_flow_changed |=
                                 address_values.emplace(input.space.name(), input.offset, input.size).second;
                 }
+                if (output_is_fixed_offset_address) {
+                    const auto& left = operation.inputs[0];
+                    const auto& right = operation.inputs[1];
+                    // Dynamic sums retain typed pointer provenance; only a constant displacement can introduce an
+                    // otherwise scalar integer parameter as a new stable object root.
+                    if (right.space.name() == "const" && left.space.name() != "const")
+                        address_flow_changed |=
+                            fixed_offset_address_values.emplace(left.space.name(), left.offset, left.size).second;
+                    else if (operation.opcode == core::PcodeOpcode::int_add && left.space.name() == "const" &&
+                             right.space.name() != "const")
+                        address_flow_changed |=
+                            fixed_offset_address_values.emplace(right.space.name(), right.offset, right.size).second;
+                }
             }
         }
+    }
+
+    for (std::size_t argument = 0U; argument < target.parameter_types.size(); ++argument) {
+        const auto& type = target.parameter_types[argument];
+        if (type.size != sizeof(std::uint64_t) ||
+            (type.kind != core::DataTypeKind::signed_integer && type.kind != core::DataTypeKind::unsigned_integer) ||
+            argument >= target.function.signature->parameters.size())
+            continue;
+        const auto& parameter = target.function.signature->parameters[argument];
+        if (parameter.storage.size() != 1U || parameter.storage.front().space.name() != "register" ||
+            parameter.storage.front().size != sizeof(std::uint64_t))
+            continue;
+        const auto& storage = parameter.storage.front();
+        const PcodeStorageKey key{storage.space.name(), storage.offset, storage.size};
+        if (!fixed_offset_address_values.contains(key))
+            continue;
+        // Integer width is insufficient by itself: the p-code address flow must prove this value reaches memory.
+        plan.opaque_pointer_root_arguments[argument] = true;
+        ++plan.inferred_integer_pointer_root_count;
+        origins.emplace(key, PointerOrigin{.argument_index = argument});
+    }
+
+    for (std::size_t argument = 0U; argument < plan.parameter_sizes.size(); ++argument) {
+        if (plan.pointer_pointee_sizes[argument] != 0U || plan.opaque_pointer_root_arguments[argument] ||
+            plan.parameter_floating_point[argument])
+            continue;
+        const auto& type = target.parameter_types[argument];
+        if (type.kind != core::DataTypeKind::signed_integer && type.kind != core::DataTypeKind::unsigned_integer &&
+            type.kind != core::DataTypeKind::enumeration)
+            continue;
+        const auto& storage = target.function.signature->parameters[argument].storage.front();
+        if (storage.space.name() != "register")
+            continue;
+        const SnapshotDynamicOffsetPlan expression{.parameter_index = argument,
+                                                   .scale = 1U,
+                                                   .displacement = 0,
+                                                   .parameter_size = plan.parameter_sizes[argument],
+                                                   .signed_parameter = type.kind == core::DataTypeKind::signed_integer};
+        scalar_index_origins.emplace(PcodeStorageKey{storage.space.name(), storage.offset, storage.size}, expression);
+        // Sleigh may widen a 32-bit ABI value before scaling it into an address; retain both exact input views.
+        if (storage.size < sizeof(std::uint64_t))
+            scalar_index_origins.emplace(PcodeStorageKey{storage.space.name(), storage.offset,
+                                                         static_cast<std::uint32_t>(sizeof(std::uint64_t))},
+                                         expression);
     }
 
     const auto pointer_edge_ranges = [](const PathByteState& bytes, const SnapshotPointerRoute& route) {
@@ -286,9 +336,14 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 const auto origin = origin_for(operation.inputs.front());
                 const auto width =
                     is_load ? (operation.output ? operation.output->size : 0U) : operation.inputs.back().size;
-                if (!origin || width == 0U || width > 8U ||
-                    (!origin->module_global && (origin->argument_index >= plan.pointer_pointee_sizes.size() ||
-                                                plan.pointer_pointee_sizes[origin->argument_index] == 0U)))
+                // Typed pointers, proven integer roots, and bounded globals share the memory-width validation below.
+                const bool supported_memory_root =
+                    origin &&
+                    (origin->module_global || (origin->argument_index < plan.pointer_pointee_sizes.size() &&
+                                               (plan.pointer_pointee_sizes[origin->argument_index] != 0U ||
+                                                (origin->argument_index < plan.opaque_pointer_root_arguments.size() &&
+                                                 plan.opaque_pointer_root_arguments[origin->argument_index]))));
+                if (!supported_memory_root || width == 0U || width > 8U)
                     return unsupported("A load or store is not rooted in a supported scalar function-pointer "
                                        "argument or direct module-global address.");
                 if (origin->offset > maximum_object_extent || width > maximum_object_extent - origin->offset)
@@ -928,6 +983,7 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
     plan.input_memory_ranges.resize(signature.parameters.size());
     plan.output_memory_ranges.resize(signature.parameters.size());
     plan.pointer_object_sizes.resize(signature.parameters.size());
+    plan.opaque_pointer_root_arguments.assign(signature.parameters.size(), false);
     plan.nested_pointer_objects.resize(signature.parameters.size());
     plan.pointer_edges_by_argument.resize(signature.parameters.size());
     for (std::size_t ordinal = 0U; ordinal < plan.pointer_pointee_sizes.size(); ++ordinal)

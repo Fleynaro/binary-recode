@@ -63,6 +63,16 @@ std::int32_t* snapshot_pointer_return_sdk_function(std::int32_t* value) {
     return value;
 }
 
+/// Decrements a field through address bits so the snapshot runner must substitute its isolated arena pointer.
+/// @param address_bits Eight-byte integer argument whose p-code-proven address value names the arena root.
+/// @param decrement Number subtracted from the 32-bit field at byte offset 24.
+/// @return No value; correctness is determined by the root-relative expected output bytes.
+void snapshot_opaque_integer_pointer_sdk_function(std::int64_t address_bits, std::uint32_t decrement) {
+    const auto address = static_cast<std::uintptr_t>(address_bits) + 24U;
+    auto* field = reinterpret_cast<std::uint32_t*>(address);
+    *field -= decrement;
+}
+
 /// Computes one binary64 test result so SDK invocation verifies exact floating-point argument and return bytes.
 /// @param left First recorded binary64 input materialized from its canonical little-endian bytes.
 /// @param right Second recorded binary64 input materialized from its canonical little-endian bytes.
@@ -854,6 +864,38 @@ TEST(PatchSdkSnapshotRuntimeTests, ComparesNormalizedPointerReturn) {
     auto* returned = runtime->run(&snapshot_pointer_return_sdk_function);
     ASSERT_NE(returned, nullptr);
     EXPECT_EQ(*returned, 12);
+}
+
+/// Replays an integer-typed address argument through an arena object only when the snapshot carries pointer identity.
+TEST(PatchSdkSnapshotRuntimeTests, ReplaysPcodeProvenIntegerAddressThroughArena) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        using Json = nlohmann::ordered_json;
+        const Json argument_root{{"kind", "function_argument"}, {"argumentIndex", 0U},  {"module", ""},
+                                 {"relativeAddress", 0U},       {"threadLocalKey", ""}, {"callOrdinal", 0U},
+                                 {"callArgumentIndex", 0U}};
+        const Json argument_path{{"root", argument_root}, {"steps", Json::array()}, {"byteOffset", 24U}};
+        document["arguments"] = Json::array(
+            {Json{{"kind", "object_pointer"},
+                  {"typeFingerprint", "int8"},
+                  {"bytes", Json::array()},
+                  {"object", Json{{"objectId", 1U}, {"offset", 0U}}}},
+             Json{{"kind", "scalar"}, {"typeFingerprint", "uint4"}, {"bytes", {8U, 0U, 0U, 0U}}, {"object", nullptr}}});
+        document["objects"] = Json::array({Json{
+            {"objectId", 1U},
+            {"byteSize", 28U},
+            {"alignment", 1U},
+            {"aliases", Json::array({Json{{"root", argument_root}, {"steps", Json::array()}, {"byteOffset", 0U}}})}}});
+        document["pointerEdges"] = Json::array();
+        document["inputs"] = Json::array({Json{{"path", argument_path}, {"bytes", {51U, 0U, 0U, 0U}}}});
+        document["mockCalls"] = Json::array();
+        document["expectedReturn"] = nullptr;
+        document["expectedOutputs"] = Json::array({Json{{"path", argument_path}, {"bytes", {43U, 0U, 0U, 0U}}}});
+        document["abi"]["prototypeFingerprint"] = "opaque-integer-pointer-v1";
+    });
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "opaque-integer-pointer-v1");
+
+    EXPECT_NO_THROW(runtime->run(&snapshot_opaque_integer_pointer_sdk_function));
 }
 
 /// Verifies exact floating-point argument reconstruction and return comparison in the generated SDK runner.

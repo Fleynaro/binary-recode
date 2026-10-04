@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -22,6 +23,14 @@
 struct SnapshotNestedState {
     /// Pointer consumed by the isolated nested-memory fixture target.
     unsigned int* value;
+};
+
+/// Holds the scalar field reached at a stable positive displacement by the integer-address target.
+struct SnapshotIntegerAddressState {
+    /// Padding whose byte count is the fixed p-code displacement from the integer argument.
+    std::byte prefix[0x18]{};
+    /// Entry and final values observed by the isolated memory snapshot.
+    std::uint32_t value{};
 };
 
 // Used by debugger integration tests to verify reading and writing process memory.
@@ -47,6 +56,10 @@ HANDLE g_snapshot_concurrent_written_event{};
 
 // Keeps the scalar snapshot fixture call observable without changing debugger-test state.
 volatile std::uint32_t g_snapshot_sink{};
+/// Keeps the integer-address mutation visible after its normalized snapshot boundary.
+volatile std::uint32_t g_snapshot_opaque_pointer_sink{};
+/// Keeps the indirect callback result visible in the recorded TTD run.
+volatile std::uint32_t g_snapshot_callback_sink{};
 // Keeps the recursive target's result visible in the real TTD fixture.
 volatile std::uint32_t g_snapshot_recursive_sink{};
 // Keeps the XMM-register snapshot result observable in the real TTD fixture.
@@ -81,6 +94,10 @@ volatile std::uint32_t g_snapshot_concurrent_sink{};
 /// @param right Second sum input passed in R8.
 /// @return The sum of the two arithmetic inputs, captured from EAX after a module-global output store.
 extern "C" unsigned int snapshot_add(unsigned long long opaque, unsigned int left, unsigned int right) noexcept;
+/// Links the target that uses an eight-byte integer as a fixed-offset memory address.
+extern "C" void snapshot_offset_subtract(unsigned long long address_bits, unsigned int decrement) noexcept;
+/// Links the scalar callback body reached through an indirect function-pointer call.
+extern "C" unsigned int snapshot_callback_mask(unsigned int value) noexcept;
 /// Links the recursive scalar target from the separately compiled snapshot fixture.
 extern "C" unsigned int snapshot_recursive_sum(unsigned int value) noexcept;
 /// Links the XMM-register fixture used to validate binary64 argument and return capture.
@@ -219,6 +236,13 @@ extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) 
     debugger_test_entry();
     // Exercises a deterministic leaf function with an unused eight-byte first argument and a two-value sum.
     g_snapshot_sink = snapshot_add(0xA1B2C3D4E5F60708ULL, 6U, 9U);
+    SnapshotIntegerAddressState integer_address_state{{}, 51U};
+    snapshot_offset_subtract(reinterpret_cast<std::uintptr_t>(&integer_address_state), 8U);
+    g_snapshot_opaque_pointer_sink = integer_address_state.value;
+    using SnapshotMaskCallback = unsigned int (*)(unsigned int) noexcept;
+    // Volatile storage preserves an indirect call so this fixture exercises callback-entry capture explicitly.
+    SnapshotMaskCallback volatile mask_callback = &snapshot_callback_mask;
+    g_snapshot_callback_sink = mask_callback(0x12345678U);
     g_snapshot_recursive_sink = snapshot_recursive_sum(3U);
     g_snapshot_float_sink = snapshot_add_float(2.0, 1.0);
     unsigned int snapshot_indexed_values[4]{6U, 9U, 12U, 15U};

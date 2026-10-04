@@ -103,6 +103,122 @@ make_scalar_target(const std::filesystem::path& executable, const std::filesyste
     };
 }
 
+/// Builds the `int8` plus `int4` signature whose first argument becomes an object root only through fixed-offset
+/// p-code.
+/// @param executable Fixture PE image used to derive the stable module identity.
+/// @param output_directory Isolated destination for this target's invocation snapshots.
+/// @param relative_entry Image-relative RVA of the exported integer-address target.
+/// @return A returning Windows x64 void target that reads and writes one 32-bit field at root offset 24.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_opaque_integer_address_target(const std::filesystem::path& executable,
+                                   const std::filesystem::path& output_directory, std::uint64_t relative_entry) {
+    namespace core = recode::core;
+    const core::Address entry{core::AddressSpaceId{"ram"}, relative_entry};
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-offset-subtract"}, entry};
+    function.name = "snapshot_offset_subtract";
+    function.signature = core::FunctionSignature{
+        .parameters =
+            {
+                core::FunctionParameter{.name = "address_bits", .type = core::DataTypeId{"int8"}, .ordinal = 0U},
+                core::FunctionParameter{.name = "decrement", .type = core::DataTypeId{"uint4"}, .ordinal = 1U},
+            },
+        .return_type = core::DataTypeId{"void"},
+        .calling_convention = core::CallingConvention{"windows-x64", {}},
+    };
+    const core::StorageLocation address_bits{"register", 8U, 8U};
+    const core::StorageLocation displacement{"const", 0x18U, 8U};
+    const core::StorageLocation field_address{"unique", 0x2000U, 8U};
+    const core::StorageLocation old_value{"unique", 0x2008U, 4U};
+    const core::StorageLocation new_value{"unique", 0x200cU, 4U};
+    core::Instruction instruction;
+    instruction.key = {core::EntityId{"snapshot-offset-subtract-body"}, entry};
+    instruction.length = 1U;
+    instruction.architecture = "x86:LE:64:default";
+    instruction.provenance = "sleigh-fixture-contract";
+    instruction.pcode.instruction = entry;
+    instruction.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::int_add, field_address, {address_bits, displacement}},
+        core::PcodeOp{core::PcodeOpcode::load, old_value, {field_address}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::int_sub, new_value, {old_value, core::StorageLocation{"register", 16U, 4U}}},
+        core::PcodeOp{core::PcodeOpcode::store, std::nullopt, {field_address, new_value}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}},
+    };
+    instruction.flow.kind = core::FlowKind::return_op;
+    instruction.flow.terminal = true;
+    instruction.flow.has_fallthrough = false;
+
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), relative_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_offset_subtract(int8,uint4)->void-v1",
+        .parameter_types =
+            {
+                core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::signed_integer, 8U, false},
+                core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false},
+            },
+        .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::void_type, 0U, false},
+        .instructions = {std::move(instruction)},
+        .snapshot_directory = output_directory,
+    };
+}
+
+/// Builds the pure scalar mask callback with omitted positional storage and a normal RAX return.
+/// @param executable Fixture PE image used to derive the stable module identity.
+/// @param output_directory Isolated destination for this target's invocation snapshots.
+/// @param relative_entry Image-relative RVA of the exported callback body.
+/// @return A one-argument Windows x64 scalar target reached by the debuggee through a function pointer.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_callback_mask_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                          std::uint64_t relative_entry) {
+    namespace core = recode::core;
+    const core::Address entry{core::AddressSpaceId{"ram"}, relative_entry};
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-callback-mask"}, entry};
+    function.name = "snapshot_callback_mask";
+    function.signature = core::FunctionSignature{
+        .parameters = {core::FunctionParameter{.name = "value", .type = core::DataTypeId{"uint4"}, .ordinal = 0U}},
+        .return_type = core::DataTypeId{"uint4"},
+        .calling_convention = core::CallingConvention{"windows-x64", {}},
+    };
+    const core::StorageLocation input{"register", 8U, 4U};
+    const core::StorageLocation mixed{"unique", 0x2000U, 4U};
+    const core::StorageLocation masked{"unique", 0x2004U, 4U};
+    core::Instruction instruction;
+    instruction.key = {core::EntityId{"snapshot-callback-mask-body"}, entry};
+    instruction.length = 1U;
+    instruction.architecture = "x86:LE:64:default";
+    instruction.provenance = "sleigh-fixture-contract";
+    instruction.pcode.instruction = entry;
+    instruction.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::int_xor, mixed, {input, core::StorageLocation{"const", 0xffa5a5a5U, 4U}}},
+        core::PcodeOp{core::PcodeOpcode::int_and, masked, {mixed, core::StorageLocation{"const", 0xffffffU, 4U}}},
+        core::PcodeOp{core::PcodeOpcode::copy, core::StorageLocation{"register", 0U, 4U}, {masked}},
+        core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}},
+    };
+    instruction.flow.kind = core::FlowKind::return_op;
+    instruction.flow.terminal = true;
+    instruction.flow.has_fallthrough = false;
+
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), relative_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_callback_mask(uint4)->uint4-v1",
+        .parameter_types = {core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false}},
+        .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false},
+        .instructions = {std::move(instruction)},
+        .snapshot_directory = output_directory,
+    };
+}
+
 /// Builds an analyzed binary64 target whose positional arguments and return value use Windows x64 XMM storage.
 /// @param executable Fixture image whose exported symbol supplies the stable module identity.
 /// @param output_directory Generated test snapshot destination used by the extraction service.
@@ -1014,6 +1130,8 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     ASSERT_TRUE(std::filesystem::is_regular_file(trace));
     ASSERT_TRUE(std::filesystem::is_regular_file(executable));
     const auto scalar_rva = snapshot_fixture_rva(executable, "snapshot_add");
+    const auto integer_address_rva = snapshot_fixture_rva(executable, "snapshot_offset_subtract");
+    const auto callback_mask_rva = snapshot_fixture_rva(executable, "snapshot_callback_mask");
     const auto float_rva = snapshot_fixture_rva(executable, "snapshot_add_float");
     const auto indexed_rva = snapshot_fixture_rva(executable, "snapshot_indexed_increment");
     const auto recursive_rva = snapshot_fixture_rva(executable, "snapshot_recursive_sum");
@@ -1032,6 +1150,8 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     const auto effect_target_rva = snapshot_fixture_rva(executable, "snapshot_observe_external_effect");
     const auto effect_callee_rva = snapshot_fixture_rva(executable, "snapshot_external_mutate");
     ASSERT_NE(scalar_rva, 0U);
+    ASSERT_NE(integer_address_rva, 0U);
+    ASSERT_NE(callback_mask_rva, 0U);
     ASSERT_NE(float_rva, 0U);
     ASSERT_NE(indexed_rva, 0U);
     ASSERT_NE(recursive_rva, 0U);
@@ -1077,22 +1197,27 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
                                       concurrent_helper_rva, global_value_rva);
     auto call_effect = make_call_effect_target(executable, output_root / "snapshot_observe_external_effect",
                                                effect_target_rva, effect_callee_rva);
+    auto integer_address =
+        make_opaque_integer_address_target(executable, output_root / "snapshot_offset_subtract", integer_address_rva);
+    auto callback_mask =
+        make_callback_mask_target(executable, output_root / "snapshot_callback_mask", callback_mask_rva);
     core::contracts::TraceTestSnapshotRequest request{
         .trace_path = trace,
         .targets = {std::move(scalar), std::move(recursive), std::move(caller), std::move(callee),
                     std::move(unsupported), std::move(pointer), std::move(write_before_read), std::move(global),
                     std::move(call_effect), std::move(nested_pointer), std::move(pointer_return), std::move(floating),
-                    std::move(indexed), std::move(concurrent_global)}};
+                    std::move(indexed), std::move(concurrent_global), std::move(integer_address),
+                    std::move(callback_mask)}};
     core::contracts::OperationContext context;
     context.operation_id = core::OperationId{"snapshot-extraction-test"};
     const auto service = create_win_ttd_function_test_snapshot_service();
     ASSERT_TRUE(service) << service.error().message;
     const auto result = (*service)->create_function_test_snapshots(std::move(request), std::move(context)).get();
     ASSERT_TRUE(result) << result.error().message;
-    ASSERT_EQ(result->targets.size(), 14U);
-    EXPECT_EQ(result->targets_processed, 14U);
-    EXPECT_EQ(result->invocations_scanned, 19U);
-    EXPECT_EQ(result->snapshots_created, 14U);
+    ASSERT_EQ(result->targets.size(), 16U);
+    EXPECT_EQ(result->targets_processed, 16U);
+    EXPECT_EQ(result->invocations_scanned, 21U);
+    EXPECT_EQ(result->snapshots_created, 16U);
     EXPECT_EQ(result->invocations_unsupported, 5U);
 
     const auto& scalar_result = result->targets[0];
@@ -1119,6 +1244,53 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     EXPECT_EQ(snapshot.at("expectedReturn").at("bytes")[0], 15U);
     ASSERT_EQ(snapshot.at("expectedOutputs").size(), 1U);
     EXPECT_EQ(snapshot.at("expectedOutputs")[0].at("bytes")[0], 15U);
+
+    // A fixed-offset p-code address promotes the int8 value into an arena object without treating every int8 as a
+    // pointer.
+    const auto& integer_address_result = result->targets[14];
+    ASSERT_EQ(integer_address_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (integer_address_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                                       : integer_address_result.diagnostics.front().message);
+    ASSERT_EQ(integer_address_result.invocations_scanned, 1U);
+    ASSERT_EQ(integer_address_result.snapshots_created, 1U);
+    std::ifstream integer_address_stream{
+        output_root / "snapshot_offset_subtract" / integer_address_result.snapshot_files.front(), std::ios::binary};
+    ASSERT_TRUE(integer_address_stream.good());
+    const auto integer_address_snapshot = nlohmann::json::parse(
+        std::string{std::istreambuf_iterator<char>{integer_address_stream}, std::istreambuf_iterator<char>{}});
+    ASSERT_EQ(integer_address_snapshot.at("arguments").size(), 2U);
+    EXPECT_EQ(integer_address_snapshot.at("arguments")[0].at("kind"), "object_pointer");
+    EXPECT_EQ(integer_address_snapshot.at("arguments")[0].at("typeFingerprint"), "int8");
+    EXPECT_EQ(integer_address_snapshot.at("arguments")[1].at("bytes")[0], 8U);
+    ASSERT_EQ(integer_address_snapshot.at("objects").size(), 1U);
+    ASSERT_EQ(integer_address_snapshot.at("inputs").size(), 1U);
+    EXPECT_EQ(integer_address_snapshot.at("inputs")[0].at("path").at("root").at("argumentIndex"), 0U);
+    EXPECT_EQ(integer_address_snapshot.at("inputs")[0].at("path").at("byteOffset"), 24U);
+    EXPECT_EQ(integer_address_snapshot.at("inputs")[0].at("bytes")[0], 51U);
+    ASSERT_EQ(integer_address_snapshot.at("expectedOutputs").size(), 1U);
+    EXPECT_EQ(integer_address_snapshot.at("expectedOutputs")[0].at("path").at("byteOffset"), 24U);
+    EXPECT_EQ(integer_address_snapshot.at("expectedOutputs")[0].at("bytes")[0], 43U);
+    EXPECT_TRUE(integer_address_snapshot.at("expectedReturn").is_null());
+
+    // The callback body is reached through a volatile function pointer and must still receive an ordinary scalar
+    // snapshot.
+    const auto& callback_mask_result = result->targets[15];
+    ASSERT_EQ(callback_mask_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (callback_mask_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                                     : callback_mask_result.diagnostics.front().message);
+    ASSERT_EQ(callback_mask_result.invocations_scanned, 1U);
+    ASSERT_EQ(callback_mask_result.snapshots_created, 1U);
+    std::ifstream callback_mask_stream{
+        output_root / "snapshot_callback_mask" / callback_mask_result.snapshot_files.front(), std::ios::binary};
+    ASSERT_TRUE(callback_mask_stream.good());
+    const auto callback_mask_snapshot = nlohmann::json::parse(
+        std::string{std::istreambuf_iterator<char>{callback_mask_stream}, std::istreambuf_iterator<char>{}});
+    ASSERT_EQ(callback_mask_snapshot.at("arguments").size(), 1U);
+    EXPECT_EQ(callback_mask_snapshot.at("arguments")[0].at("bytes")[0], 0x78U);
+    EXPECT_EQ(callback_mask_snapshot.at("expectedReturn").at("bytes")[0], 0xddU);
+    EXPECT_EQ(callback_mask_snapshot.at("expectedReturn").at("bytes")[1], 0xf3U);
+    EXPECT_EQ(callback_mask_snapshot.at("expectedReturn").at("bytes")[2], 0x91U);
+    EXPECT_EQ(callback_mask_snapshot.at("expectedReturn").at("bytes")[3], 0U);
 
     const auto& recursive_result = result->targets[1];
     ASSERT_EQ(recursive_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)

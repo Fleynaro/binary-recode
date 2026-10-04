@@ -1043,9 +1043,10 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
         auto plan = validate_scalar_abi(request_target, target.module_size);
         if (plan) {
             target.abi_plan = std::move(*plan);
-            if (target.abi_plan->inferred_parameter_storage_count > 0U || target.abi_plan->inferred_return_storage) {
-                // This bounded debug record shows when a recovered prototype relied on default x64 locations without
-                // exporting target identity, source text, or any invocation argument values.
+            if (target.abi_plan->inferred_parameter_storage_count > 0U || target.abi_plan->inferred_return_storage ||
+                target.abi_plan->inferred_integer_pointer_root_count > 0U) {
+                // This bounded debug record shows both inferred ABI locations and p-code-proven integer address roots
+                // without exporting target identity, source text, or invocation argument values.
                 recode::runtime::telemetry::log(
                     recode::runtime::telemetry::Severity::debug, "trace_test_snapshot",
                     "Inferred positional Windows x64 storage for a recovered function signature",
@@ -1053,7 +1054,10 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
                                    "recode.trace_test_snapshot.inferred_parameter_storage_count",
                                    static_cast<std::int64_t>(target.abi_plan->inferred_parameter_storage_count)},
                                recode::runtime::telemetry::Field{"recode.trace_test_snapshot.inferred_return_storage",
-                                                                 target.abi_plan->inferred_return_storage}});
+                                                                 target.abi_plan->inferred_return_storage},
+                               recode::runtime::telemetry::Field{
+                                   "recode.trace_test_snapshot.inferred_integer_pointer_root_count",
+                                   static_cast<std::int64_t>(target.abi_plan->inferred_integer_pointer_root_count)}});
             }
         } else {
             target.unsupported_reason = std::move(plan.error());

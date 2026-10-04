@@ -144,6 +144,10 @@ struct ScalarAbiPlan {
     std::vector<bool> parameter_floating_point;
     /// Nonzero entries identify immediate scalar pointee widths for supported pointer arguments.
     std::vector<std::uint32_t> pointer_pointee_sizes;
+    /// Marks integer parameters promoted to object roots only after fixed-offset p-code proves address use.
+    std::vector<bool> opaque_pointer_root_arguments;
+    /// Counts positional integer parameters whose address-like use was proven by fixed-offset p-code.
+    std::uint32_t inferred_integer_pointer_root_count{};
     /// Canonical pointee type identities paired with pointer arguments.
     std::vector<std::string> pointer_pointee_fingerprints;
     /// Minimum allocation alignments for pointee objects, bounded by analyzed type metadata.
@@ -753,7 +757,9 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
     snapshot.arguments.resize(plan.parameter_sizes.size());
     for (std::size_t ordinal = 0U; ordinal < plan.parameter_sizes.size(); ++ordinal) {
         const auto value = argument_register_value(context, ordinal, plan.parameter_floating_point[ordinal]);
-        if (ordinal >= plan.pointer_pointee_sizes.size() || plan.pointer_pointee_sizes[ordinal] == 0U) {
+        if (ordinal >= plan.pointer_pointee_sizes.size() ||
+            (plan.pointer_pointee_sizes[ordinal] == 0U &&
+             (ordinal >= plan.opaque_pointer_root_arguments.size() || !plan.opaque_pointer_root_arguments[ordinal]))) {
             snapshot.arguments[ordinal] = core::SnapshotValue{
                 .kind = core::SnapshotValueKind::scalar,
                 .type_fingerprint = plan.parameter_fingerprints[ordinal],
@@ -768,9 +774,11 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
         };
     }
 
-    // Scalar indexes are captured before object sizing so dynamic array slots can be bounded without trace addresses.
+    // Scalar indexes and proven integer roots are captured before object sizing so routes stay trace-address-free.
     for (std::size_t ordinal = 0U; ordinal < plan.pointer_pointee_sizes.size(); ++ordinal) {
-        if (plan.pointer_pointee_sizes[ordinal] == 0U)
+        const bool pcode_proven_integer_root =
+            ordinal < plan.opaque_pointer_root_arguments.size() && plan.opaque_pointer_root_arguments[ordinal];
+        if (plan.pointer_pointee_sizes[ordinal] == 0U && !pcode_proven_integer_root)
             continue;
         const auto value = pointer_root_addresses[ordinal];
         if (value == 0U) {
@@ -790,7 +798,9 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
         const auto object_size = argument_object_size(ordinal, {});
         const auto root = core::SnapshotMemoryRoot{.kind = core::SnapshotRootKind::function_argument,
                                                    .argument_index = static_cast<std::uint32_t>(ordinal)};
-        argument_references[ordinal] = ensure_object(value, object_size, plan.pointer_pointee_alignments[ordinal]);
+        const auto alignment =
+            ordinal < plan.pointer_pointee_alignments.size() ? plan.pointer_pointee_alignments[ordinal] : 1U;
+        argument_references[ordinal] = ensure_object(value, object_size, alignment);
         if (!argument_references[ordinal])
             continue;
         add_alias(*argument_references[ordinal], root, {});

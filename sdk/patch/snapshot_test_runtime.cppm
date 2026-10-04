@@ -425,7 +425,7 @@ private:
         return decoded;
     }
 
-    /// Materializes one statically declared value, pointer, or lvalue-reference argument.
+    /// Materializes a value, pointer, lvalue-reference, or p-code-proven integer-encoded pointer argument.
     /// @tparam Argument Exact parameter type from the edited function pointer.
     /// @param index Zero-based argument position in the snapshot.
     /// @return A value or a reference bound directly into test-arena storage.
@@ -444,6 +444,17 @@ private:
             static_assert(!std::is_function_v<std::remove_pointer_t<Value>>,
                           "Function-pointer arguments require an explicit generated adapter.");
             return static_cast<Value>(value_pointer(values.at(index)));
+        } else if constexpr (std::is_integral_v<Value> && sizeof(Value) == sizeof(std::uintptr_t)) {
+            const auto& value = values.at(index);
+            const auto kind = value.at("kind").get<std::string>();
+            if (kind == "object_pointer" || kind == "null_pointer") {
+                // An edited decompiler signature can spell an address as int8. The extractor emits an object
+                // reference only after p-code proves address use, so the original process address can be replaced
+                // with this invocation's arena address without changing the generated function's ABI type.
+                const auto address = reinterpret_cast<std::uintptr_t>(value_pointer(value));
+                return std::bit_cast<Value>(address);
+            }
+            return value_scalar<Value>(value);
         } else {
             return value_scalar<Value>(values.at(index));
         }

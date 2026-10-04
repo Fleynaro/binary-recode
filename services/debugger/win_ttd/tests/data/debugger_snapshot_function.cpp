@@ -1,6 +1,7 @@
-// File purpose: This separately optimized fixture exposes scalar, direct-global, nested-pointer, and external-call
-// targets. It lets TTD extraction verify register inputs, bounded object-graph provenance, mock effects, and return
-// state while the debugger process remains unoptimized.
+// File purpose: This separately optimized fixture exposes scalar, integer-address, indirect-callback, global,
+// nested-pointer, and external-call targets. It lets TTD extraction verify register inputs, p-code-proven address
+// roots, bounded object graphs, callback entries, mock effects, and return state while the debugger process remains
+// unoptimized.
 
 /// Describes the one-pointer object used to verify nested snapshot memory paths.
 /// The concrete trace stores this pointer to a caller-owned scalar so pointer identity must survive arena replay.
@@ -21,6 +22,24 @@ extern "C" unsigned int g_snapshot_add_output;
 extern "C" void snapshot_external_mutate(unsigned int* value) noexcept;
 /// Links the blocked helper that permits a distinct trace thread to mutate a watched global root.
 extern "C" void snapshot_concurrent_wait() noexcept;
+
+/// Subtracts a scalar through a fixed-offset address carried by an ordinary eight-byte integer parameter.
+/// @param address_bits Integer representation of the object base; p-code proves the value reaches memory addressing.
+/// @param decrement Number subtracted from the 32-bit field at byte offset 24.
+/// @return No value; TTD captures the argument-relative memory input and output instead.
+extern "C" __declspec(dllexport) __declspec(noinline) void snapshot_offset_subtract(unsigned long long address_bits,
+                                                                                    unsigned int decrement) noexcept {
+    const auto address = address_bits + 0x18ULL;
+    auto* field = reinterpret_cast<unsigned int*>(address);
+    *field -= decrement;
+}
+
+/// Implements the callback-mask expression as a separately addressable indirect-call target.
+/// @param value Four-byte callback input passed in ECX by the Windows x64 ABI.
+/// @return The input XOR mask, limited to its low 24 bits and returned through EAX.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_callback_mask(unsigned int value) noexcept {
+    return (value ^ 0xffa5a5a5U) & 0x00ffffffU;
+}
 
 /// Computes a stable value while ignoring an opaque first register argument and storing the sum in a module global,
 /// matching the decompiler-recovered `add` implementation whose signature has no explicit ABI storage annotations.
