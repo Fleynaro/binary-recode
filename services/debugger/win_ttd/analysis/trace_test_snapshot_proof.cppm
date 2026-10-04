@@ -785,6 +785,20 @@ normalize_snapshot_proof_instructions(std::span<const core::Instruction> source_
                 continue;
             }
 
+            if (instruction.flow.kind == core::FlowKind::call && pointer_width == 64U &&
+                operation.opcode == core::PcodeOpcode::store && operation.memory_space &&
+                operation.memory_space->name() == "ram" && operation.inputs.size() == 2U &&
+                operation.inputs.front().space.name() == "register" && operation.inputs.front().offset == 0x20U &&
+                operation.inputs.front().size == address_size && operation.inputs.back().space.name() == "const" &&
+                instruction.key.address.offset <= std::numeric_limits<std::uint64_t>::max() - instruction.length &&
+                operation.inputs.back().offset == instruction.key.address.offset + instruction.length) {
+                // Windows x64 CALL writes its fallthrough address to the new RSP before transferring control.
+                // This stack word pairs with the RET load above and belongs to the TTD call boundary, not the
+                // function's observable memory contract; matching both RSP and fallthrough avoids suppressing an
+                // unrelated stack write that happens to share a CALL instruction's p-code stream.
+                continue;
+            }
+
             if (operation.opcode == core::PcodeOpcode::copy && operation.inputs.size() == 1U && operation.output) {
                 const auto& input = operation.inputs.front();
                 const bool reads_direct_ram = input.space.name() == "ram" && operation.output->space.name() != "ram";
@@ -810,7 +824,81 @@ normalize_snapshot_proof_instructions(std::span<const core::Instruction> source_
     return normalized;
 }
 
+/// Fills only absent direct-callee locations when the containing target proves the Windows x64 default ABI.
+/// @param target Parent target that establishes the same-image Windows x64 execution contract.
+/// @param callee Direct-call metadata whose missing convention or positional register locations may be recovered.
+/// @post Missing fields are filled only for recognized scalar register positions; explicit analyzer locations remain
+/// authoritative and are never rewritten.
+inline void infer_default_windows_x64_callee_storage(const core::contracts::TraceTestSnapshotTarget& target,
+                                                     core::contracts::TraceTestSnapshotCallTarget& callee) {
+    if (target.pointer_width != 64U || target.byte_order != core::SnapshotByteOrder::little_endian ||
+        target.architecture.find("x86:LE:64") == std::string::npos)
+        return;
+
+    auto& signature = callee.signature;
+    const auto& convention = signature.calling_convention.name;
+    const bool convention_missing = convention.empty() || convention == "unknown";
+    const bool windows_x64_convention =
+        convention_missing || convention == "__fastcall" || convention == "windows-x64" || convention == "win64";
+    if (!windows_x64_convention)
+        return;
+    if (convention_missing)
+        signature.calling_convention = core::CallingConvention{"windows-x64", {}};
+
+    static constexpr std::array<std::uint64_t, 4> integer_register_offsets{8U, 16U, 128U, 136U};
+    static constexpr std::array<std::uint64_t, 4> floating_register_offsets{0x1200U, 0x1210U, 0x1220U, 0x1230U};
+    for (std::size_t ordinal = 0U; ordinal < signature.parameters.size() && ordinal < callee.parameter_types.size() &&
+                                   ordinal < integer_register_offsets.size();
+         ++ordinal) {
+        auto& parameter = signature.parameters[ordinal];
+        const auto& type = callee.parameter_types[ordinal];
+        const bool scalar =
+            type.kind == core::DataTypeKind::boolean || type.kind == core::DataTypeKind::signed_integer ||
+            type.kind == core::DataTypeKind::unsigned_integer || type.kind == core::DataTypeKind::enumeration ||
+            (type.kind == core::DataTypeKind::unknown && type.size > 0U && type.size <= sizeof(std::uint64_t));
+        const bool floating_scalar = type.kind == core::DataTypeKind::floating_point &&
+                                     (type.size == sizeof(float) || type.size == sizeof(double));
+        const bool scalar_pointer =
+            type.kind == core::DataTypeKind::pointer && type.size == sizeof(std::uint64_t) &&
+            type.pointee_kind != core::DataTypeKind::void_type && type.pointee_kind != core::DataTypeKind::unknown &&
+            type.pointee_kind != core::DataTypeKind::function_definition && type.pointee_size > 0U &&
+            type.pointee_size <= 64U * 1024U && !type.pointee_fingerprint.empty();
+        const auto register_size = scalar_pointer ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : type.size;
+        if (!parameter.storage.empty() || parameter.indirect || parameter.type.empty() ||
+            (!scalar && !floating_scalar && !scalar_pointer) || register_size == 0U || register_size > 8U)
+            continue;
+
+        // Windows x64 assigns the argument-register class by parameter ordinal, including mixed float/integer lists.
+        const auto register_offset =
+            floating_scalar ? floating_register_offsets[ordinal] : integer_register_offsets[ordinal];
+        parameter.storage.emplace_back("register", register_offset, register_size);
+    }
+
+    if (!signature.return_storage.empty() || signature.return_type.empty())
+        return;
+    const auto& return_type = callee.return_type;
+    const bool integer_return =
+        return_type.kind == core::DataTypeKind::boolean || return_type.kind == core::DataTypeKind::signed_integer ||
+        return_type.kind == core::DataTypeKind::unsigned_integer || return_type.kind == core::DataTypeKind::enumeration;
+    const bool floating_return = return_type.kind == core::DataTypeKind::floating_point &&
+                                 (return_type.size == sizeof(float) || return_type.size == sizeof(double));
+    const bool pointer_return =
+        return_type.kind == core::DataTypeKind::pointer && return_type.size == sizeof(std::uint64_t) &&
+        return_type.pointee_kind != core::DataTypeKind::void_type &&
+        return_type.pointee_kind != core::DataTypeKind::unknown &&
+        return_type.pointee_kind != core::DataTypeKind::function_definition && return_type.pointee_size > 0U &&
+        return_type.pointee_size <= 64U * 1024U && !return_type.pointee_fingerprint.empty();
+    const auto return_size = pointer_return ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : return_type.size;
+    if ((!integer_return && !floating_return && !pointer_return) || return_size == 0U || return_size > 8U)
+        return;
+    // The verified default convention returns floating values in XMM0 and integer/pointer values in RAX.
+    signature.return_storage.emplace_back("register", floating_return ? 0x1200U : 0U, return_size);
+}
+
 /// Builds the supported scalar call-site ABI from analyzed callee metadata rather than guessed register widths.
+/// @param target Parent target establishing the Windows x64 module and byte-order contract.
+/// @param callee Direct callee whose recovered prototype and type metadata define mock register values.
+/// @return Validated mock-call ABI plan, or an unsupported_abi diagnostic for missing or unrepresentable metadata.
 [[nodiscard]] inline std::expected<ScalarAbiPlan, core::SnapshotDiagnostic>
 validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& target,
                            const core::contracts::TraceTestSnapshotCallTarget& callee) {
@@ -820,7 +908,9 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
                                           "floating-point, or resolved pointer register values and a supported "
                                           "scalar or normalized pointer return."));
     };
-    const auto& signature = callee.signature;
+    auto normalized_callee = callee;
+    infer_default_windows_x64_callee_storage(target, normalized_callee);
+    const auto& signature = normalized_callee.signature;
     if (target.pointer_width != 64U || target.byte_order != core::SnapshotByteOrder::little_endian ||
         target.architecture.find("x86:LE:64") == std::string::npos)
         return unsupported("Direct call mocks currently require the little-endian Windows x64 ABI.");
@@ -835,6 +925,11 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
     static constexpr std::array<std::uint64_t, 4> register_offsets{8U, 16U, 128U, 136U};
     static constexpr std::array<std::uint64_t, 4> floating_register_offsets{0x1200U, 0x1210U, 0x1220U, 0x1230U};
     ScalarAbiPlan plan;
+    plan.inferred_parameter_storage_count = static_cast<std::uint32_t>(std::ranges::count_if(
+        callee.signature.parameters, [](const auto& parameter) { return parameter.storage.empty(); }));
+    plan.inferred_parameter_storage_count = std::min<std::uint32_t>(
+        plan.inferred_parameter_storage_count, static_cast<std::uint32_t>(signature.parameters.size()));
+    plan.inferred_return_storage = callee.signature.return_storage.empty() && !signature.return_storage.empty();
     for (std::size_t ordinal = 0U; ordinal < signature.parameters.size(); ++ordinal) {
         const auto& parameter = signature.parameters[ordinal];
         const auto& type = callee.parameter_types[ordinal];
@@ -911,9 +1006,14 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
 /// @param source_target Analyzed function, ABI descriptors, and its ordered native instruction/p-code body.
 /// @param module_size Loaded image size used to bound every module-global access.
 /// @return Supported scalar ABI and memory proof plan, or a diagnostic that identifies unsupported behavior.
+/// @post Does not mutate the caller's target; only the returned plan contains normalized p-code and inferred ABI
+/// locations.
 [[nodiscard]] inline std::expected<ScalarAbiPlan, core::SnapshotDiagnostic>
 validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_target, std::uint64_t module_size) {
     auto target = source_target;
+    // Pointer-provenance analysis reads callee argument storage too, so use the same bounded default inference there.
+    for (auto& callee : target.call_targets)
+        infer_default_windows_x64_callee_storage(target, callee);
     target.instructions =
         normalize_snapshot_proof_instructions(source_target.instructions, source_target.pointer_width);
     const auto unsupported = [](std::string message) {

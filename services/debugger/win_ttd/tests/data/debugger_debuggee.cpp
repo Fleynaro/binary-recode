@@ -64,6 +64,8 @@ volatile std::uint32_t g_snapshot_callback_sink{};
 volatile std::uint32_t g_snapshot_callback_tail_jump_sink{};
 // Keeps the recursive target's result visible in the real TTD fixture.
 volatile std::uint32_t g_snapshot_recursive_sink{};
+/// Retains the finite mutual-recursion result so both directions remain visible in the recorded instruction stream.
+volatile std::uint64_t g_ttd_mutual_recursion_sink{};
 // Keeps the XMM-register snapshot result observable in the real TTD fixture.
 volatile double g_snapshot_float_sink{};
 // Keeps the dynamically indexed array result observable in the real TTD fixture.
@@ -186,11 +188,44 @@ extern "C" __declspec(dllexport) __declspec(noinline) std::uint64_t compute_valu
     return g_debug_value;
 }
 
-// Contains deterministic heap, global, and loop data flow for breakpoint tests.
+/// Declares the beta member so alpha can call it directly and retain a real recursive CALL boundary.
+/// @param depth Remaining transitions through the mutually recursive pair.
+/// @return The value computed by beta for this recursion depth.
+extern "C" __declspec(dllexport) __declspec(noinline) std::uint64_t ttd_mutual_beta(std::uint64_t depth);
+
+/// Declares the alpha entry point used by the fixture and by symbol-based replay tests.
+/// @param depth Number of finite mutual-recursion transitions before the result is returned.
+/// @return Deterministic arithmetic result retained in the fixture sink.
+extern "C" __declspec(dllexport) __declspec(noinline) std::uint64_t ttd_mutual_alpha(std::uint64_t depth);
+
+/// Calls beta on every non-base path so repeated executions revisit this same dynamic callsite.
+/// @param depth Remaining alpha-to-beta transitions before the result is returned.
+/// @return Two at the base case, otherwise beta's result plus one.
+extern "C" __declspec(dllexport) __declspec(noinline) std::uint64_t ttd_mutual_alpha(std::uint64_t depth) {
+    // This base case terminates the alternating calls when alpha receives the last transition.
+    if (depth == 0U)
+        return 2U;
+    return ttd_mutual_beta(depth - 1U) + 1U;
+}
+
+/// Calls alpha from beta so a Step Over started in alpha encounters identical call and return addresses recursively.
+/// @param depth Remaining beta-to-alpha transitions before the result is returned.
+/// @return Three at the base case, otherwise alpha's result plus two.
+extern "C" __declspec(dllexport) __declspec(noinline) std::uint64_t ttd_mutual_beta(std::uint64_t depth) {
+    // A distinct beta base case keeps the result sensitive to the recursion path and guarantees termination.
+    if (depth == 0U)
+        return 3U;
+    return ttd_mutual_alpha(depth - 1U) + 2U;
+}
+
+/// Drives deterministic heap, global, loop, and finite mutual-recursion paths recorded by the debugger fixture.
+/// @return No value; externally observed results are retained in exported fixture globals.
 extern "C" __declspec(dllexport) __declspec(noinline) void debugger_test_entry() {
     std::uint64_t local = 7U;
     for (unsigned index = 0; index != 4U; ++index)
         local += compute_value(index);
+    // The short depth revisits alpha's callsite without extending ordinary debugger tests indefinitely.
+    g_ttd_mutual_recursion_sink = ttd_mutual_alpha(5U);
     if (g_heap_value)
         *g_heap_value = local;
 }

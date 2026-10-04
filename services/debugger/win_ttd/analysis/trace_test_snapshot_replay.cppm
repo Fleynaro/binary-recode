@@ -1142,7 +1142,10 @@ void __fastcall indirect_jump_callback(std::uintptr_t context, TTD::GuestAddress
     }
 }
 
-/// Interrupts the sequential pass at a scheduler boundary once either caller or task cancellation is observed.
+/// Records replay progress and interrupts the sequential pass at a scheduler boundary when cancellation is observed.
+/// @param context Opaque pointer to the active replay run installed as TTD callback context.
+/// @param position Latest TTD scheduler position used for progress and boundary reporting.
+/// @post Updates the run's progress and cancellation atomics; requests a replay cancellation on either stop source.
 void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position const& position) noexcept {
     auto& run = *reinterpret_cast<ReplayRun*>(context);
     run.latest_progress = {static_cast<std::uint64_t>(position.Sequence), static_cast<std::uint64_t>(position.Steps)};
@@ -1217,6 +1220,8 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
         } else {
             target.unsupported_reason = std::move(plan.error());
         }
+        std::uint64_t inferred_callee_parameter_storage_count{};
+        std::uint64_t inferred_callee_return_storage_count{};
         for (const auto& callee : request_target.call_targets) {
             if (module_identity(callee.identity.module) != module_identity(request_target.identity.module) ||
                 callee.identity.relative_entry >= target.module_size ||
@@ -1225,8 +1230,22 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
             auto callee_abi = validate_scalar_callee_abi(request_target, callee);
             if (!callee_abi)
                 continue;
+            inferred_callee_parameter_storage_count += callee_abi->inferred_parameter_storage_count;
+            inferred_callee_return_storage_count += callee_abi->inferred_return_storage ? 1U : 0U;
             target.callees.emplace(target.module_base + callee.identity.relative_entry,
                                    ResolvedCallee{callee.identity, std::move(*callee_abi)});
+        }
+        if (inferred_callee_parameter_storage_count > 0U || inferred_callee_return_storage_count > 0U) {
+            // Summarize recovered direct-callee ABI facts without adding callee identities or values to telemetry.
+            recode::runtime::telemetry::log(
+                recode::runtime::telemetry::Severity::debug, "trace_test_snapshot",
+                "Inferred Windows x64 ABI locations for recovered direct callees",
+                std::array{recode::runtime::telemetry::Field{
+                               "recode.trace_test_snapshot.inferred_callee_parameter_count",
+                               static_cast<std::int64_t>(inferred_callee_parameter_storage_count)},
+                           recode::runtime::telemetry::Field{
+                               "recode.trace_test_snapshot.inferred_callee_return_count",
+                               static_cast<std::int64_t>(inferred_callee_return_storage_count)}});
         }
         if (!run.entries.emplace(target.absolute_entry, run.targets.size()).second) {
             target.result.status = core::contracts::TraceTestSnapshotTargetStatus::failed;

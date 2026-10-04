@@ -367,6 +367,7 @@ private:
     /// @param query Read-only canonical project view used to resolve parameter and return types.
     /// @param create_test_folder Whether the backend may create the implied generated `build/tests` directory.
     /// @return Fully validated TTD target, or no value when bulk selection should skip a function without tests.
+    /// @post Creates missing generated test directories only when `create_test_folder` is true.
     /// @throws RpcError When metadata is stale, a path escapes the function's generated tree, or filesystem access
     /// fails.
     [[nodiscard]] std::optional<core::contracts::TraceTestSnapshotTarget>
@@ -517,20 +518,24 @@ private:
                 !instruction.flow.target)
                 continue;
             const auto callee = query->function_at(*instruction.flow.target);
-            if (!callee || !callee->signature || callee->key.entry.offset < query_state_.preferred_image_base)
+            if (!callee || callee->key.entry.offset < query_state_.preferred_image_base)
                 continue;
             const auto callee_rva = callee->key.entry.offset - query_state_.preferred_image_base;
             if (!included_callees.insert(callee_rva).second)
                 continue;
+            // A direct callee can have a rendered/recovered C prototype without an analyzer-persisted signature.
+            const auto callee_signature = effective_function_signature(*callee);
+            if (!callee_signature)
+                continue;
             std::vector<core::contracts::TraceTestSnapshotAbiType> callee_parameter_types;
-            callee_parameter_types.reserve(callee->signature->parameters.size());
-            for (const auto& parameter : callee->signature->parameters)
+            callee_parameter_types.reserve(callee_signature->parameters.size());
+            for (const auto& parameter : callee_signature->parameters)
                 callee_parameter_types.push_back(type_for(parameter.type.value()));
             call_targets.push_back(core::contracts::TraceTestSnapshotCallTarget{
                 .identity = {module, callee_rva},
-                .signature = *callee->signature,
+                .signature = *callee_signature,
                 .parameter_types = std::move(callee_parameter_types),
-                .return_type = type_for(callee->signature->return_type.value()),
+                .return_type = type_for(callee_signature->return_type.value()),
             });
         }
         return core::contracts::TraceTestSnapshotTarget{

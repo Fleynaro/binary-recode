@@ -973,14 +973,13 @@ make_direct_call_target(const std::filesystem::path& executable, const std::file
     core::FunctionSnapshot function;
     function.key = {core::EntityId{"snapshot-calls-external"}, entry};
     function.name = "snapshot_calls_external";
+    // A recovered direct callee may expose its scalar prototype while omitting ABI locations and convention.
     const core::FunctionSignature callee_signature{
-        .parameters = {core::FunctionParameter{.name = "value",
-                                               .type = core::DataTypeId{"u32"},
-                                               .storage = {core::StorageLocation{"register", 8U, 4U}},
-                                               .ordinal = 0U}},
+        .parameters = {core::FunctionParameter{
+            .name = "value", .type = core::DataTypeId{"u32"}, .storage = {}, .ordinal = 0U}},
         .return_type = core::DataTypeId{"u32"},
-        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
-        .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+        .return_storage = {},
+        .calling_convention = core::CallingConvention{"unknown", {}},
     };
     function.signature = core::FunctionSignature{
         .parameters = callee_signature.parameters,
@@ -988,6 +987,10 @@ make_direct_call_target(const std::filesystem::path& executable, const std::file
         .return_storage = {core::StorageLocation{"register", 0U, 4U}},
         .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
     };
+    /// Builds each repeated scalar call with its own fall-through stack value so TTD extraction can preserve order.
+    /// @param offset Image address assigned to this callsite.
+    /// @param id Stable instruction identifier used by the extracted target model.
+    /// @return One direct-call instruction containing its Windows x64 return-address stack push.
     const auto make_call = [&](std::uint64_t offset, std::string id) {
         core::Instruction instruction;
         instruction.key = {core::EntityId{std::move(id)}, core::Address{core::AddressSpaceId{"ram"}, offset}};
@@ -995,7 +998,14 @@ make_direct_call_target(const std::filesystem::path& executable, const std::file
         instruction.architecture = "x86:LE:64:default";
         instruction.provenance = "sleigh-fixture-contract";
         instruction.pcode.instruction = instruction.key.address;
-        instruction.pcode.operations = {core::PcodeOp{core::PcodeOpcode::call, std::nullopt, {}}};
+        // The synthetic p-code retains x64 CALL's implicit stack push so the extraction test covers its removal
+        // from the function's observable-memory boundary before direct call mocks are planned.
+        instruction.pcode.operations = {core::PcodeOp{core::PcodeOpcode::store,
+                                                      std::nullopt,
+                                                      {core::StorageLocation{"register", 0x20U, 8U},
+                                                       core::StorageLocation{"const", offset + 1U, 8U}},
+                                                      core::AddressSpaceId{"ram"}},
+                                        core::PcodeOp{core::PcodeOpcode::call, std::nullopt, {}}};
         instruction.flow.kind = core::FlowKind::call;
         instruction.flow.target = core::Address{core::AddressSpaceId{"ram"}, callee_rva};
         instruction.flow.has_fallthrough = true;

@@ -1097,6 +1097,62 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesUnknownPointerObje
 #endif
 }
 
+/// Verifies the production snapshot RPC derives missing ABI locations for a recovered mutually recursive callee.
+TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsRecoveredMutualRecursionCalleeAbi) {
+#if !defined(RECODE_HAS_TTD_REPLAY)
+    GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
+#else
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
+    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
+        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes FUN_140001180 and FUN_1400011B0";
+
+    const auto trace_source = std::filesystem::path{recorded_trace_value};
+    ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
+    const auto function_id = function_id_at_entry("0x140001180");
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_EQ(function.at("name").string(), "FUN_140001180") << function.stringify();
+
+    // The production RPC restricts trace access to the active project, so it receives a suite-owned copy.
+    const auto trace_directory = project_root_ / "recode" / "traces";
+    std::error_code error;
+    std::filesystem::create_directories(trace_directory, error);
+    ASSERT_FALSE(error) << error.message();
+    const auto project_trace = trace_directory / "test_analyzers_integration.run";
+    std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
+    ASSERT_FALSE(error) << error.message();
+
+    const auto function_test_directory = project_root_ / "recode" / "functions" / "FUN_140001180" / "build" / "tests";
+    std::filesystem::create_directories(function_test_directory, error);
+    ASSERT_FALSE(error) << error.message();
+    JsonValue result;
+    try {
+        result = service().handle("traceTestSnapshot/create",
+                                  object({{"tracePath", project_trace.string()}, {"functionId", function_id}}));
+    } catch (const std::exception& error_exception) {
+        FAIL() << "traceTestSnapshot/create threw: " << error_exception.what();
+    }
+    ASSERT_TRUE(result.is_object()) << result.stringify();
+    ASSERT_EQ(result.at("targets").array().size(), 1U) << result.stringify();
+    const auto& target = result.at("targets").array().front();
+    ASSERT_EQ(target.at("status").string(), "created") << target.at("diagnostics").stringify();
+    ASSERT_GT(target.at("invocationsScanned").integer(), 0) << target.stringify();
+    ASSERT_EQ(target.at("snapshotsCreated").integer(), target.at("invocationsScanned").integer()) << target.stringify();
+    ASSERT_FALSE(target.at("snapshotFiles").array().empty()) << target.stringify();
+
+    auto snapshot_path = std::filesystem::path{target.at("snapshotFiles").array().front().string()};
+    if (!snapshot_path.is_absolute())
+        snapshot_path = function_test_directory / "snapshots" / snapshot_path;
+    std::ifstream snapshot_stream{snapshot_path, std::ios::binary};
+    ASSERT_TRUE(snapshot_stream.good()) << snapshot_path.string();
+    const std::string snapshot_text{std::istreambuf_iterator<char>{snapshot_stream}, std::istreambuf_iterator<char>{}};
+    const auto snapshot = JsonValue::parse(snapshot_text);
+    ASSERT_TRUE(snapshot.is_object()) << snapshot.stringify();
+    ASSERT_NE(snapshot.find("mockCalls"), nullptr) << snapshot.stringify();
+    EXPECT_FALSE(snapshot.at("mockCalls").array().empty()) << snapshot.stringify();
+#endif
+}
+
 /// Verifies a conditional branch produces distinct CFG blocks, edges, and instruction ownership over RPC.
 TEST_F(BackendServiceIntegrationTest, CfgQuerySplitsConditionalBranchAndMapsOwnedInstructions) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
