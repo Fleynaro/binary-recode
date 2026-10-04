@@ -194,7 +194,7 @@ struct TargetRuntime {
     std::size_t request_index{};
     /// Loaded trace module base address used only during replay, never persisted in JSON.
     std::uint64_t module_base{};
-    /// Loaded trace entry address used to recognize call events for this target.
+    /// Loaded trace entry address used to recognize CALL and indirect-jump entries for this target.
     std::uint64_t absolute_entry{};
     /// Loaded image size used to reject direct calls whose module identity cannot be normalized safely.
     std::uint64_t module_size{};
@@ -208,7 +208,7 @@ struct TargetRuntime {
     core::contracts::TraceTestSnapshotTargetResult result;
     /// Completed portable invocations held until deterministic ordering and atomic file output.
     std::vector<core::FunctionTestSnapshot> snapshots;
-    /// Next stable ordinal assigned to a matched call into this target.
+    /// Next stable ordinal assigned to a matched CALL or indirect tail-jump entry into this target.
     std::uint64_t next_invocation_index{};
     /// Number of target entries rejected because their ABI or interval is not safe to replay.
     std::uint64_t unsupported_invocations{};
@@ -220,9 +220,9 @@ struct ActiveInvocation {
     std::uint64_t invocation_id{};
     /// Index into the target runtime array whose body owns this invocation.
     std::size_t target_runtime_index{};
-    /// Call instruction's fallthrough address used transiently to pair its returning callback.
+    /// CALL fallthrough or tail-jump caller return address used transiently to pair the target's return callback.
     std::uint64_t return_address{};
-    /// Portable snapshot populated at the matching call boundary.
+    /// Portable snapshot populated at the matching CALL or indirect tail-jump boundary.
     core::FunctionTestSnapshot snapshot;
     /// Callback-local pointer root addresses used to query input/output bytes; never serialized.
     std::vector<std::uint64_t> pointer_root_addresses;
@@ -248,7 +248,7 @@ struct ObservedInvocationMemory {
     std::uint64_t invocation_ordinal{};
     /// TTD thread that owned the target invocation; writes by this thread are target/mock execution.
     std::uint32_t thread_identity{};
-    /// Replay position at the target call boundary.
+    /// Replay position at the target CALL or indirect tail-jump entry boundary.
     core::SnapshotPosition entry_position;
     /// Replay position at the matching return boundary.
     core::SnapshotPosition completion_position;
@@ -260,9 +260,9 @@ struct ObservedInvocationMemory {
 
 /// Holds one selected target frame while the second TTD pass checks writes from other threads.
 struct ActiveAuditInvocation {
-    /// Target whose call/return boundary is currently open on this trace thread.
+    /// Target whose CALL or indirect tail-jump interval is open on this trace thread.
     std::size_t target_runtime_index{};
-    /// Exact return fallthrough used to close the frame without comparing cross-thread positions.
+    /// Exact CALL fallthrough or tail-jump stack return PC used to close the frame.
     std::uint64_t return_address{};
     /// Completed snapshot range set for this entry, absent when the first pass rejected its behavior.
     std::optional<std::size_t> observation_index;
@@ -298,7 +298,7 @@ struct ReplayRun {
     const core::contracts::TraceTestSnapshotRequest* request{};
     /// Target metadata indexed by call-entry and return lookup tables.
     std::vector<TargetRuntime> targets;
-    /// Loaded call-entry address to target-runtime index map for constant-time callback filtering.
+    /// Loaded target-entry address to runtime-index map for constant-time call/jump event filtering.
     std::unordered_map<std::uint64_t, std::size_t> entries;
     /// Active target invocation stacks keyed by TTD's unique trace thread identity.
     std::unordered_map<std::uint32_t, std::vector<ActiveInvocation>> active_by_thread;
@@ -306,7 +306,7 @@ struct ReplayRun {
     std::unordered_map<std::uint32_t, std::vector<ActiveMockCall>> mock_calls_by_thread;
     /// Completed snapshots retained for a second-pass audit of writes from other trace threads.
     std::vector<ObservedInvocationMemory> observed_invocations;
-    /// Active target call stacks rebuilt from real TTD call/return events during the mutation audit pass.
+    /// Active target stacks rebuilt from TTD call/return and indirect tail-jump events during mutation auditing.
     std::unordered_map<std::uint32_t, std::vector<ActiveAuditInvocation>> audit_active_by_thread;
     /// Per-target entry ordinal advanced in the same ordered replay as the first extraction pass.
     std::vector<std::uint64_t> audit_next_invocation_indices;

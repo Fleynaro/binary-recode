@@ -1,7 +1,7 @@
 // File purpose: This separately optimized fixture exposes scalar, integer-address, indirect-callback, global,
 // nested-pointer, and external-call targets. It lets TTD extraction verify register inputs, p-code-proven address
-// roots, bounded object graphs, callback entries, mock effects, and return state while the debugger process remains
-// unoptimized.
+// roots, bounded object graphs, ordinary callback calls, optimized indirect tail jumps, mock effects, and return
+// state while the debugger process remains unoptimized.
 
 /// Describes the one-pointer object used to verify nested snapshot memory paths.
 /// The concrete trace stores this pointer to a caller-owned scalar so pointer identity must survive arena replay.
@@ -39,6 +39,17 @@ extern "C" __declspec(dllexport) __declspec(noinline) void snapshot_offset_subtr
 /// @return The input XOR mask, limited to its low 24 bits and returned through EAX.
 extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_callback_mask(unsigned int value) noexcept {
     return (value ^ 0xffa5a5a5U) & 0x00ffffffU;
+}
+
+/// Tail-calls the mask target through a volatile callback slot so /O2 emits an indirect JMP with the caller's return
+/// address still at RSP, reproducing optimized analyzer callbacks that have no CALL fallthrough of their own.
+/// @param value Four-byte input forwarded unchanged through ECX to the callback target.
+/// @return The callback's low-24-bit masked result, returned directly to the original caller.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_callback_tail_jump(unsigned int value) noexcept {
+    using SnapshotMaskCallback = unsigned int (*)(unsigned int) noexcept;
+    SnapshotMaskCallback volatile callback = &snapshot_callback_mask;
+    return callback(value);
 }
 
 /// Computes a stable value while ignoring an opaque first register argument and storing the sum in a module global,

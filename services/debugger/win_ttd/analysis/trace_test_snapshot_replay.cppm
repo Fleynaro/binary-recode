@@ -486,6 +486,113 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
         run.active_by_thread.erase(thread_identity);
 }
 
+/// Reads the Windows x64 return address left at RSP by an optimized indirect tail jump.
+/// @param thread_view Callback-local thread state positioned at the indirect jump boundary.
+/// @return Nonzero return PC at the current stack pointer, or no value if the boundary has no readable return slot.
+[[nodiscard]] std::optional<std::uint64_t>
+read_tail_jump_return_address(const TTD::Replay::IThreadView& thread_view) noexcept {
+    const auto stack_pointer = static_cast<std::uint64_t>(thread_view.GetStackPointer());
+    // Only the normal Windows x64 tail-call shape leaves the original caller PC at the current stack pointer.
+    if (stack_pointer == 0U || stack_pointer > std::numeric_limits<std::uint64_t>::max() - sizeof(std::uint64_t))
+        return std::nullopt;
+    std::uint64_t return_address{};
+    const auto read =
+        thread_view.QueryMemoryBuffer(static_cast<TTD::GuestAddress>(stack_pointer),
+                                      TTD::BufferView{std::addressof(return_address), sizeof(return_address)});
+    if (read.Memory.Size != sizeof(return_address) || return_address == 0U)
+        return std::nullopt;
+    return return_address;
+}
+
+/// Creates one active snapshot frame from a call boundary or a proven returning tail-jump entry.
+/// @param run Ordered replay state containing the request, target plans, and per-thread active frames.
+/// @param target_runtime_index Index of the selected target whose entry was observed.
+/// @param thread_identity TTD's stable identity for the callback thread.
+/// @param return_address CALL fallthrough or the value read from RSP for a tail jump; missing values fail closed.
+/// @param tail_jump True when the return PC came from the stack at an indirect-jump callback.
+/// @param thread_view Callback-local register state containing the positional arguments at function entry.
+/// @param memory_view Independent process-wide memory view used to capture modeled object roots.
+/// @return No value; the target count, invocation frame, or unsupported diagnostic is updated in place.
+void begin_target_invocation(ReplayRun& run, std::size_t target_runtime_index, std::uint32_t thread_identity,
+                             std::optional<std::uint64_t> return_address, bool tail_jump,
+                             const TTD::Replay::IThreadView& thread_view,
+                             const SnapshotCallbackMemoryView& memory_view) {
+    auto& target = run.targets[target_runtime_index];
+    const auto limit = run.request->invocation_limit_per_target;
+    if (limit != 0U && target.result.invocations_scanned >= limit)
+        return;
+    ++target.result.invocations_scanned;
+    if (!target.abi_plan) {
+        ++target.unsupported_invocations;
+        return;
+    }
+    // Without a proven return boundary we cannot delimit memory effects or safely finish this frame later.
+    if (!return_address || *return_address == 0U) {
+        target.result.diagnostics.push_back(
+            diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
+                       tail_jump ? "The TTD indirect-jump callback had no readable Windows x64 stack return address."
+                                 : "The TTD call event did not provide a return address for this invocation.",
+                       "Use a returning call or a standard Windows x64 tail-call sequence with a readable caller "
+                       "return address."));
+        ++target.unsupported_invocations;
+        return;
+    }
+
+    std::vector<std::uint64_t> pointer_root_addresses;
+    std::map<std::uint64_t, std::uint64_t> trace_object_addresses;
+    auto snapshot =
+        make_invocation_snapshot(run.request->targets[target.request_index], *target.abi_plan, thread_view, memory_view,
+                                 target.next_invocation_index++, trace_identity(run.request->trace_path),
+                                 target.module_base, pointer_root_addresses, trace_object_addresses);
+    auto& active = run.active_by_thread[thread_identity];
+    active.push_back(ActiveInvocation{.invocation_id = run.next_invocation_id++,
+                                      .target_runtime_index = target_runtime_index,
+                                      .return_address = *return_address,
+                                      .snapshot = std::move(snapshot),
+                                      .pointer_root_addresses = std::move(pointer_root_addresses),
+                                      .trace_object_addresses = std::move(trace_object_addresses)});
+}
+
+/// Starts one audit frame for a target entry that was observed during the first extraction pass.
+/// @param run Ordered replay state containing completed invocation observations and audit-local stacks.
+/// @param target_runtime_index Index of the selected target whose entry was observed.
+/// @param thread_identity TTD's stable identity for the callback thread.
+/// @param return_address CALL fallthrough or the value read from RSP at an indirect tail-jump boundary.
+/// @return No value; advances the matching snapshot ordinal and stores a frame only when the return boundary is usable.
+void begin_audit_target_invocation(ReplayRun& run, std::size_t target_runtime_index, std::uint32_t thread_identity,
+                                   std::optional<std::uint64_t> return_address) {
+    auto& target = run.targets[target_runtime_index];
+    if (!target.abi_plan)
+        return;
+    const auto existing_stack = run.audit_active_by_thread.find(thread_identity);
+    if (existing_stack != run.audit_active_by_thread.end() &&
+        std::ranges::any_of(existing_stack->second, [&](const ActiveAuditInvocation& active) {
+            return active.target_runtime_index == target_runtime_index;
+        }))
+        return;
+    // Only pairable entries consume an ordinal because the first pass assigns snapshot indices after validating return.
+    if (!return_address || *return_address == 0U)
+        return;
+    auto& next_ordinal = run.audit_next_invocation_indices[target_runtime_index];
+    const auto limit = run.request->invocation_limit_per_target;
+    if (limit != 0U && next_ordinal >= limit)
+        return;
+    const auto invocation_ordinal = next_ordinal++;
+    auto& stack = run.audit_active_by_thread[thread_identity];
+    const auto observation = std::ranges::find_if(run.observed_invocations, [&](const auto& candidate) {
+        return candidate.target_runtime_index == target_runtime_index &&
+               candidate.invocation_ordinal == invocation_ordinal;
+    });
+    stack.push_back(ActiveAuditInvocation{
+        .target_runtime_index = target_runtime_index,
+        .return_address = *return_address,
+        .observation_index =
+            observation == run.observed_invocations.end()
+                ? std::nullopt
+                : std::optional<std::size_t>{static_cast<std::size_t>(observation - run.observed_invocations.begin())},
+    });
+}
+
 /// Rebuilds selected function call stacks so the second pass can identify which snapshots are actively executing.
 /// @param context Extraction state with first-pass observation ranges and audit-local active call stacks.
 /// @param guest_instruction_address Address of the CALL or return instruction observed by TTD.
@@ -500,36 +607,17 @@ void __fastcall audit_call_return_callback(std::uintptr_t context, TTD::GuestAdd
         auto& run = *reinterpret_cast<ReplayRun*>(context);
         const auto thread_identity = static_cast<std::uint32_t>(thread_view->GetThreadInfo().UniqueId);
         const auto address = static_cast<std::uint64_t>(guest_instruction_address);
-        auto& stack = run.audit_active_by_thread[thread_identity];
         if (guest_fallthrough_instruction_address != TTD::GuestAddress::Null) {
             const auto entry = run.entries.find(address);
-            if (entry == run.entries.end())
-                return;
-            const auto target_runtime_index = entry->second;
-            auto& target = run.targets[target_runtime_index];
-            if (!target.abi_plan || std::ranges::any_of(stack, [&](const ActiveAuditInvocation& active) {
-                    return active.target_runtime_index == target_runtime_index;
-                }))
-                return;
-            auto& next_ordinal = run.audit_next_invocation_indices[target_runtime_index];
-            const auto limit = run.request->invocation_limit_per_target;
-            if (limit != 0U && next_ordinal >= limit)
-                return;
-            const auto invocation_ordinal = next_ordinal++;
-            const auto observation = std::ranges::find_if(run.observed_invocations, [&](const auto& candidate) {
-                return candidate.target_runtime_index == target_runtime_index &&
-                       candidate.invocation_ordinal == invocation_ordinal;
-            });
-            stack.push_back(ActiveAuditInvocation{
-                .target_runtime_index = target_runtime_index,
-                .return_address = static_cast<std::uint64_t>(guest_fallthrough_instruction_address),
-                .observation_index = observation == run.observed_invocations.end()
-                                         ? std::nullopt
-                                         : std::optional<std::size_t>{static_cast<std::size_t>(
-                                               observation - run.observed_invocations.begin())},
-            });
+            if (entry != run.entries.end())
+                begin_audit_target_invocation(run, entry->second, thread_identity,
+                                              static_cast<std::uint64_t>(guest_fallthrough_instruction_address));
             return;
         }
+        const auto thread = run.audit_active_by_thread.find(thread_identity);
+        if (thread == run.audit_active_by_thread.end())
+            return;
+        auto& stack = thread->second;
         for (std::size_t index = stack.size(); index > 0U; --index) {
             if (stack[index - 1U].return_address != address)
                 continue;
@@ -537,7 +625,27 @@ void __fastcall audit_call_return_callback(std::uintptr_t context, TTD::GuestAdd
             break;
         }
         if (stack.empty())
-            run.audit_active_by_thread.erase(thread_identity);
+            run.audit_active_by_thread.erase(thread);
+    } catch (...) {
+        reinterpret_cast<ReplayRun*>(context)->callback_failed.store(true, std::memory_order_release);
+    }
+}
+
+/// Tracks an indirect tail jump in the mutation-audit pass using the original caller return address on the stack.
+/// @param context Extraction state with first-pass observations and audit-local active stacks.
+/// @param target_address Indirect jump destination that may be a selected target function entry.
+/// @param thread_view Callback-local registers, position, stack pointer, and memory supplied by TTD.
+void __fastcall audit_indirect_jump_callback(std::uintptr_t context, TTD::GuestAddress target_address,
+                                             const TTD::Replay::IThreadView* thread_view) noexcept {
+    try {
+        if (thread_view == nullptr)
+            return;
+        auto& run = *reinterpret_cast<ReplayRun*>(context);
+        const auto entry = run.entries.find(static_cast<std::uint64_t>(target_address));
+        if (entry == run.entries.end())
+            return;
+        const auto thread_identity = static_cast<std::uint32_t>(thread_view->GetThreadInfo().UniqueId);
+        begin_audit_target_invocation(run, entry->second, thread_identity, read_tail_jump_return_address(*thread_view));
     } catch (...) {
         reinterpret_cast<ReplayRun*>(context)->callback_failed.store(true, std::memory_order_release);
     }
@@ -898,7 +1006,35 @@ void finish_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64
     owner->snapshot.mock_calls.push_back(std::move(frame.call));
 }
 
+/// Withholds a target frame whose control flow was replaced by an unmodeled tail call.
+/// @param run Ordered replay state containing the current thread's active target frames.
+/// @param thread_identity TTD's stable identity for the callback thread.
+/// @return No value; the replaced frame is discarded with an explicit unsupported-completion diagnostic.
+void discard_tail_called_target(ReplayRun& run, std::uint32_t thread_identity) {
+    const auto thread = run.active_by_thread.find(thread_identity);
+    if (thread == run.active_by_thread.end() || thread->second.empty())
+        return;
+    auto invocation = std::move(thread->second.back());
+    thread->second.pop_back();
+    auto& target = run.targets[invocation.target_runtime_index];
+    mark_invocation_unsupported(
+        invocation,
+        diagnostic(core::SnapshotDiagnosticCode::unsupported_completion,
+                   "An indirect tail jump replaced an active target without a modeled call boundary.",
+                   "Capture the tail-jump destination separately or represent the caller's indirect dependency "
+                   "before generating its snapshot."));
+    ++target.unsupported_invocations;
+    target.result.diagnostics.insert(target.result.diagnostics.end(), invocation.snapshot.diagnostics.begin(),
+                                     invocation.snapshot.diagnostics.end());
+    if (thread->second.empty())
+        run.active_by_thread.erase(thread);
+}
+
 /// Observes call and return boundaries, keeping registers callback-local and querying memory on an isolated cursor.
+/// @param context Ordered replay state shared by TTD callbacks for this extraction task.
+/// @param guest_instruction_address Called-to address or return PC supplied by the TTD call/return callback.
+/// @param guest_fallthrough_instruction_address Non-null CALL fallthrough, or null for a return event.
+/// @param thread_view Callback-local registers, memory, and position supplied by the Replay API.
 void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress guest_instruction_address,
                                      TTD::GuestAddress guest_fallthrough_instruction_address,
                                      TTD::Replay::IThreadView const* thread_view) noexcept {
@@ -943,37 +1079,9 @@ void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress g
             }
             if (entry == run.entries.end())
                 return;
-            auto& target = run.targets[entry->second];
-            const auto limit = run.request->invocation_limit_per_target;
-            if (limit != 0U && target.result.invocations_scanned >= limit)
-                return;
-            ++target.result.invocations_scanned;
-            if (!target.abi_plan) {
-                ++target.unsupported_invocations;
-                return;
-            }
-            std::vector<std::uint64_t> pointer_root_addresses;
-            std::map<std::uint64_t, std::uint64_t> trace_object_addresses;
-            auto snapshot = make_invocation_snapshot(run.request->targets[target.request_index], *target.abi_plan,
-                                                     *thread_view, memory_view, target.next_invocation_index++,
-                                                     trace_identity(run.request->trace_path), target.module_base,
-                                                     pointer_root_addresses, trace_object_addresses);
-            auto& active = run.active_by_thread[thread_identity];
-            const auto return_address = static_cast<std::uint64_t>(guest_fallthrough_instruction_address);
-            if (return_address == 0U) {
-                target.result.diagnostics.push_back(
-                    diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
-                               "The TTD call event did not provide a return address for this invocation.",
-                               "Regenerate the trace with a supported returning call boundary."));
-                ++target.unsupported_invocations;
-                return;
-            }
-            active.push_back(ActiveInvocation{.invocation_id = run.next_invocation_id++,
-                                              .target_runtime_index = entry->second,
-                                              .return_address = return_address,
-                                              .snapshot = std::move(snapshot),
-                                              .pointer_root_addresses = std::move(pointer_root_addresses),
-                                              .trace_object_addresses = std::move(trace_object_addresses)});
+            begin_target_invocation(run, entry->second, thread_identity,
+                                    static_cast<std::uint64_t>(guest_fallthrough_instruction_address), false,
+                                    *thread_view, memory_view);
             return;
         }
 
@@ -986,6 +1094,49 @@ void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress g
                 }
         // A tested target called by another target closes both nested records at the same caller fallthrough.
         finish_mock_call(run, thread_identity, address, *thread_view, memory_view);
+    } catch (...) {
+        reinterpret_cast<ReplayRun*>(context)->callback_failed.store(true, std::memory_order_release);
+    }
+}
+
+/// Starts snapshots for selected functions entered by an optimized indirect tail jump.
+/// @param context Ordered replay state shared by TTD callbacks for this extraction task.
+/// @param target_address Destination address reported for the indirect jump.
+/// @param thread_view Callback-local arguments, stack pointer, position, and memory supplied by TTD.
+void __fastcall indirect_jump_callback(std::uintptr_t context, TTD::GuestAddress target_address,
+                                       const TTD::Replay::IThreadView* thread_view) noexcept {
+    try {
+        if (thread_view == nullptr)
+            return;
+        auto& run = *reinterpret_cast<ReplayRun*>(context);
+        const auto entry = run.entries.find(static_cast<std::uint64_t>(target_address));
+        if (entry == run.entries.end())
+            return;
+        if (run.memory_cursor == nullptr)
+            throw std::runtime_error("The process-wide TTD snapshot memory cursor is unavailable.");
+        const auto thread_identity = static_cast<std::uint32_t>(thread_view->GetThreadInfo().UniqueId);
+        const auto active_thread = run.active_by_thread.find(thread_identity);
+        const bool has_active_target = active_thread != run.active_by_thread.end() && !active_thread->second.empty();
+        const bool recursive_target_event =
+            has_active_target && std::ranges::any_of(active_thread->second, [&](const ActiveInvocation& invocation) {
+                return invocation.target_runtime_index == entry->second;
+            });
+        // The ordinary CALL/RET handler already owns recursive entries, so a matching JMP is not a new invocation.
+        if (recursive_target_event)
+            return;
+        const auto mock_thread = run.mock_calls_by_thread.find(thread_identity);
+        const bool inside_opaque_callee = mock_thread != run.mock_calls_by_thread.end() &&
+                                          !mock_thread->second.empty() &&
+                                          (!has_active_target || mock_thread->second.back().owner_invocation_id ==
+                                                                     active_thread->second.back().invocation_id);
+        // A selected destination inside a modeled caller's own indirect tail call can still be captured, but the
+        // caller frame has no separately observable return boundary and must not be emitted as a valid snapshot.
+        if (has_active_target && !inside_opaque_callee)
+            discard_tail_called_target(run, thread_identity);
+
+        SnapshotCallbackMemoryView memory_view{*run.memory_cursor, *thread_view};
+        begin_target_invocation(run, entry->second, thread_identity, read_tail_jump_return_address(*thread_view), true,
+                                *thread_view, memory_view);
     } catch (...) {
         reinterpret_cast<ReplayRun*>(context)->callback_failed.store(true, std::memory_order_release);
     }
@@ -1200,6 +1351,7 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
                            TTD::Replay::ReplayFlags::ReplaySegmentsSequentially);
     cursor->SetReplayProgressCallback(progress_callback, reinterpret_cast<std::uintptr_t>(&run));
     cursor->SetCallReturnCallback(call_return_callback, reinterpret_cast<std::uintptr_t>(&run));
+    cursor->SetIndirectJumpCallback(indirect_jump_callback, reinterpret_cast<std::uintptr_t>(&run));
     cursor->SetPosition(TTD::Replay::Position::Min);
     const auto started = std::chrono::steady_clock::now();
     const auto replay_result = cursor->ReplayForward();
@@ -1274,6 +1426,7 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
         // The first pass identifies exact object ranges; the second pass audits only those addresses against each
         // completed invocation's global trace interval, so unrelated writes elsewhere in the process are ignored.
         cursor->SetCallReturnCallback(audit_call_return_callback, reinterpret_cast<std::uintptr_t>(&run));
+        cursor->SetIndirectJumpCallback(audit_indirect_jump_callback, reinterpret_cast<std::uintptr_t>(&run));
         cursor->SetMemoryWatchpointCallback(concurrent_memory_write_callback, reinterpret_cast<std::uintptr_t>(&run));
         cursor->SetEventMask(TTD::Replay::EventMask::MemoryWatchpoint);
         cursor->SetPosition(TTD::Replay::Position::Min);

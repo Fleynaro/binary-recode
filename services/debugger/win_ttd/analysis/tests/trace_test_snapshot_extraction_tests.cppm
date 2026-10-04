@@ -1216,8 +1216,8 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     ASSERT_TRUE(result) << result.error().message;
     ASSERT_EQ(result->targets.size(), 16U);
     EXPECT_EQ(result->targets_processed, 16U);
-    EXPECT_EQ(result->invocations_scanned, 21U);
-    EXPECT_EQ(result->snapshots_created, 16U);
+    EXPECT_EQ(result->invocations_scanned, 22U);
+    EXPECT_EQ(result->snapshots_created, 17U);
     EXPECT_EQ(result->invocations_unsupported, 5U);
 
     const auto& scalar_result = result->targets[0];
@@ -1272,25 +1272,35 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     EXPECT_EQ(integer_address_snapshot.at("expectedOutputs")[0].at("bytes")[0], 43U);
     EXPECT_TRUE(integer_address_snapshot.at("expectedReturn").is_null());
 
-    // The callback body is reached through a volatile function pointer and must still receive an ordinary scalar
-    // snapshot.
+    // This target runs once through an indirect CALL and once through an optimized indirect tail JMP. Both entry
+    // shapes must capture the positional scalar input and pair the return with the original caller's stack address.
     const auto& callback_mask_result = result->targets[15];
     ASSERT_EQ(callback_mask_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
         << (callback_mask_result.diagnostics.empty() ? "No target diagnostics were provided."
                                                      : callback_mask_result.diagnostics.front().message);
-    ASSERT_EQ(callback_mask_result.invocations_scanned, 1U);
-    ASSERT_EQ(callback_mask_result.snapshots_created, 1U);
-    std::ifstream callback_mask_stream{
-        output_root / "snapshot_callback_mask" / callback_mask_result.snapshot_files.front(), std::ios::binary};
-    ASSERT_TRUE(callback_mask_stream.good());
-    const auto callback_mask_snapshot = nlohmann::json::parse(
-        std::string{std::istreambuf_iterator<char>{callback_mask_stream}, std::istreambuf_iterator<char>{}});
-    ASSERT_EQ(callback_mask_snapshot.at("arguments").size(), 1U);
-    EXPECT_EQ(callback_mask_snapshot.at("arguments")[0].at("bytes")[0], 0x78U);
-    EXPECT_EQ(callback_mask_snapshot.at("expectedReturn").at("bytes")[0], 0xddU);
-    EXPECT_EQ(callback_mask_snapshot.at("expectedReturn").at("bytes")[1], 0xf3U);
-    EXPECT_EQ(callback_mask_snapshot.at("expectedReturn").at("bytes")[2], 0x91U);
-    EXPECT_EQ(callback_mask_snapshot.at("expectedReturn").at("bytes")[3], 0U);
+    ASSERT_EQ(callback_mask_result.invocations_scanned, 2U);
+    ASSERT_EQ(callback_mask_result.snapshots_created, 2U);
+    ASSERT_EQ(callback_mask_result.snapshot_files.size(), 2U);
+    const std::array<std::uint32_t, 2> callback_inputs{0x12345678U, 0x2468ACE0U};
+    for (std::size_t invocation = 0U; invocation < callback_inputs.size(); ++invocation) {
+        std::ifstream callback_mask_stream{
+            output_root / "snapshot_callback_mask" / callback_mask_result.snapshot_files[invocation], std::ios::binary};
+        ASSERT_TRUE(callback_mask_stream.good()) << invocation;
+        const auto callback_mask_snapshot = nlohmann::json::parse(
+            std::string{std::istreambuf_iterator<char>{callback_mask_stream}, std::istreambuf_iterator<char>{}});
+        ASSERT_EQ(callback_mask_snapshot.at("arguments").size(), 1U);
+        const auto& input_bytes = callback_mask_snapshot.at("arguments")[0].at("bytes");
+        const auto expected_return = (callback_inputs[invocation] ^ 0xffa5a5a5U) & 0x00ffffffU;
+        const auto& return_bytes = callback_mask_snapshot.at("expectedReturn").at("bytes");
+        ASSERT_EQ(input_bytes.size(), sizeof(std::uint32_t));
+        ASSERT_EQ(return_bytes.size(), sizeof(std::uint32_t));
+        // The known recording order is direct indirect-call first, then tail-jump; exact bytes prove the latter was
+        // not silently omitted while preserving the earlier callback contract.
+        for (std::size_t byte = 0U; byte < sizeof(std::uint32_t); ++byte) {
+            EXPECT_EQ(input_bytes[byte], (callback_inputs[invocation] >> (byte * 8U)) & 0xffU);
+            EXPECT_EQ(return_bytes[byte], (expected_return >> (byte * 8U)) & 0xffU);
+        }
+    }
 
     const auto& recursive_result = result->targets[1];
     ASSERT_EQ(recursive_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)

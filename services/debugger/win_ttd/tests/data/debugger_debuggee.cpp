@@ -60,6 +60,8 @@ volatile std::uint32_t g_snapshot_sink{};
 volatile std::uint32_t g_snapshot_opaque_pointer_sink{};
 /// Keeps the indirect callback result visible in the recorded TTD run.
 volatile std::uint32_t g_snapshot_callback_sink{};
+/// Keeps the optimized indirect tail-jump callback result visible in the recorded TTD run.
+volatile std::uint32_t g_snapshot_callback_tail_jump_sink{};
 // Keeps the recursive target's result visible in the real TTD fixture.
 volatile std::uint32_t g_snapshot_recursive_sink{};
 // Keeps the XMM-register snapshot result observable in the real TTD fixture.
@@ -98,6 +100,8 @@ extern "C" unsigned int snapshot_add(unsigned long long opaque, unsigned int lef
 extern "C" void snapshot_offset_subtract(unsigned long long address_bits, unsigned int decrement) noexcept;
 /// Links the scalar callback body reached through an indirect function-pointer call.
 extern "C" unsigned int snapshot_callback_mask(unsigned int value) noexcept;
+/// Links an optimized wrapper that tail-jumps indirectly to the scalar callback body.
+extern "C" unsigned int snapshot_callback_tail_jump(unsigned int value) noexcept;
 /// Links the recursive scalar target from the separately compiled snapshot fixture.
 extern "C" unsigned int snapshot_recursive_sum(unsigned int value) noexcept;
 /// Links the XMM-register fixture used to validate binary64 argument and return capture.
@@ -243,6 +247,8 @@ extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) 
     // Volatile storage preserves an indirect call so this fixture exercises callback-entry capture explicitly.
     SnapshotMaskCallback volatile mask_callback = &snapshot_callback_mask;
     g_snapshot_callback_sink = mask_callback(0x12345678U);
+    // The optimized wrapper replaces its own return boundary with an indirect jump to the same callback target.
+    g_snapshot_callback_tail_jump_sink = snapshot_callback_tail_jump(0x2468ACE0U);
     g_snapshot_recursive_sink = snapshot_recursive_sum(3U);
     g_snapshot_float_sink = snapshot_add_float(2.0, 1.0);
     unsigned int snapshot_indexed_values[4]{6U, 9U, 12U, 15U};
