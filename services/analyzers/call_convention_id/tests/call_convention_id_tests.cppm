@@ -1,5 +1,5 @@
-// Module purpose: Verifies that convention analysis recognizes only the target declaration emitted by the decompiler
-// and preserves existing signature state when the artifact does not provide unambiguous ABI evidence.
+// Module purpose: Verifies that convention analysis consumes the native recovered compiler model, applies the
+// Windows x64 default ABI as `__fastcall`, and preserves the function's stronger signature facts.
 
 module;
 
@@ -11,41 +11,58 @@ import analyzer_call_convention_id;
 import analyzer_test_support;
 import std;
 
-/// Verifies declaration scoping excludes body text, nested callback conventions, and unrelated prototypes.
-TEST(CallConventionId, ReadsExplicitDecompilerConvention) {
-    EXPECT_EQ(recode::analyzer::identify_calling_convention(
-                  "int __fastcall convention_target(int a, int b, int c) { return a; }", "convention_target"),
-              std::optional<std::string>("__fastcall"));
-    EXPECT_FALSE(recode::analyzer::identify_calling_convention(
-        "int convention_target(int a) { const char *text = \"__fastcall\"; return a; }", "convention_target"));
-    EXPECT_FALSE(recode::analyzer::identify_calling_convention(
-        "/* __stdcall */ int convention_target(int a) { return a; }", "convention_target"));
-    EXPECT_FALSE(recode::analyzer::identify_calling_convention(
-        "int convention_target(int (__stdcall *callback)(int)) { return 0; }", "convention_target"));
-    EXPECT_FALSE(recode::analyzer::identify_calling_convention(
-        "int __stdcall unrelated(int); int convention_target(int a) { return a; }", "convention_target"));
-    EXPECT_FALSE(recode::analyzer::identify_calling_convention("int something__fastcall(int a) { return a; }",
-                                                               "something__fastcall"));
-}
-
-/// Verifies that an eligible fixture function remains model-consistent when the frontend has no explicit convention.
-TEST(CallConventionId, DoesNotInventConventionWhenFrontendOmitsOne) {
+/// Verifies the x64 Windows compiler-spec default model is recovered as `__fastcall` without relying on printed C.
+TEST(CallConventionId, RecoversWindowsX64DefaultConventionFromNativePrototype) {
     auto context = recode::analyzer::tests::load_fixture("call_convention_id");
     context.options().call_convention_id = true;
     ASSERT_TRUE(context.disassemble_flow(0x140001000ULL));
     ASSERT_TRUE(context.create_function(0x140001000ULL, "convention_target"));
     ASSERT_TRUE(context.set_function_signature(
-        0x140001000ULL, "default", "int",
-        {{"a", "int", {}, 0, 4, false}, {"b", "int", {}, 0, 4, false}, {"c", "int", {}, 0, 4, false}}, false, false));
+        0x140001000ULL, "unknown", "int",
+        {{"first", "int", {}, 0, 4, false}, {"second", "int", {}, 0, 4, false}, {"third", "int", {}, 0, 4, false}},
+        false, true, recode::analyzer::SymbolSource::user_defined));
     const auto original_parameters = context.function_at(0x140001000ULL)->parameters;
     recode::analyzer::CallConventionIdAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
     const auto* function = context.function_at(0x140001000ULL);
     ASSERT_NE(function, nullptr);
-    EXPECT_EQ(function->calling_convention, "default");
-    EXPECT_FALSE(function->signature_committed);
+    EXPECT_EQ(function->calling_convention, "__fastcall");
+    EXPECT_TRUE(function->signature_committed);
+    EXPECT_EQ(function->signature_source, recode::analyzer::SymbolSource::user_defined);
     EXPECT_EQ(function->parameters, original_parameters);
+}
+
+/// Verifies a known ABI does not become a convention-analysis candidate, even when its parameters have useful types.
+TEST(CallConventionId, PreservesKnownConvention) {
+    auto context = recode::analyzer::tests::load_fixture("call_convention_id");
+    context.options().call_convention_id = true;
+    ASSERT_TRUE(context.disassemble_flow(0x140001000ULL));
+    ASSERT_TRUE(context.create_function(0x140001000ULL, "convention_target"));
+    ASSERT_TRUE(context.set_function_signature(0x140001000ULL, "__cdecl", "int", {{"first", "int", {}, 0, 4, false}},
+                                               false, true));
+
+    recode::analyzer::CallConventionIdAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_EQ(context.function_at(0x140001000ULL)->calling_convention, "__cdecl");
+}
+
+/// Verifies the analyzer leaves the standard-library namespace untouched, matching Ghidra's thiscall namespace guard.
+TEST(CallConventionId, SkipsStandardLibraryNamespaceFunctions) {
+    auto context = recode::analyzer::tests::load_fixture("call_convention_id");
+    context.options().call_convention_id = true;
+    ASSERT_TRUE(context.disassemble_flow(0x140001000ULL));
+    ASSERT_TRUE(context.create_function(0x140001000ULL, "std::convention_target"));
+    ASSERT_TRUE(context.set_function_signature(0x140001000ULL, "unknown", "int", {{"first", "int", {}, 0, 4, false}},
+                                               false, true));
+
+    recode::analyzer::CallConventionIdAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_EQ(context.function_at(0x140001000ULL)->calling_convention, "unknown");
 }
 
 /// Verifies that one unsupported native body cannot escape the convention

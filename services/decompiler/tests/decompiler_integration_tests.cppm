@@ -210,6 +210,31 @@ TEST(DecompilerFrontend, PreservesLoadStoreMemoryOperands) {
     }
 }
 
+/// Verifies the compiler-spec stack space is added to the global scope's range map before analysis uses it.
+TEST(DecompilerFrontend, RegistersCompilerStackSpaceInExistingScopes) {
+    constexpr std::uint64_t entry = 0x4200;
+    const std::vector<std::uint8_t> function_bytes{
+        0x48, 0x89, 0x4c, 0x24, 0x08, // MOV [RSP+8], RCX: create a stack-backed value.
+        0x48, 0x8b, 0x44, 0x24, 0x08, // MOV RAX, [RSP+8]: recover the value from the same slot.
+        0xc3,                         // RET.
+    };
+    std::vector<std::uint8_t> image_bytes = function_bytes;
+    image_bytes.insert(image_bytes.end(), 16, 0x90); // Provide the read-ahead bytes required by Sleigh.
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(image_bytes));
+    auto provider = std::make_shared<SleighPcodeProvider>("x86-64.sla", memory, x86_64_context());
+    ProviderContext providers;
+    providers.pcode = provider;
+    providers.memory = memory;
+    Decompiler decompiler(test_architecture(), std::move(providers));
+
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"stack_cache_growth", entry, entry + function_bytes.size()});
+
+    ASSERT_EQ(result.raw_instructions.size(), 3U);
+    EXPECT_FALSE(result.high_pcode.empty());
+    EXPECT_NE(result.c_source.find("stack_cache_growth"), std::string::npos);
+}
+
 /// Verifies that union/typedef declarations, signedness, explicit composite
 /// size, custom convention, custom storage, and a symbol namespace survive the
 /// provider-to-native frontend boundary.
@@ -366,7 +391,7 @@ TEST(DecompilerExamples, Example1StringLengthWorkerWEndToEnd) {
         "addrsize=2, opsize=1, rexprefix=0, longMode=1", 0x1000, function_bytes, metadata, result);
 }
 
-/// Verifies that an explicitly fastcall prototype binds its third argument to the x86-64 R8 input slot.
+/// Verifies fastcall's R8 binding remains usable when legacy providers omit optional SIMD and flag registers.
 TEST(DecompilerExamples, X64FastcallUsesR8ForThirdParameter) {
     constexpr std::uint64_t entry = 0x140001070;
     const std::vector<std::uint8_t> function_bytes{0x42, 0x8d, 0x04, 0x02, 0xc3}; // LEA EAX, [RDX+R8]; RET.
@@ -376,6 +401,14 @@ TEST(DecompilerExamples, X64FastcallUsesR8ForThirdParameter) {
     SleighPcodeProvider provider("x86-64.sla", memory, x86_64_context());
     ArchitectureDescription architecture = make_x86_64_architecture();
     architecture.calling_convention = "default";
+    // The ABI still assigns GP arguments correctly when a legacy provider exports no optional state registers.
+    std::erase_if(architecture.registers, [](const RegisterDescription& reg) {
+        return reg.name == "MXCSR" || reg.name == "DF" || reg.name == "GS_OFFSET";
+    });
+    EXPECT_TRUE(
+        std::none_of(architecture.registers.begin(), architecture.registers.end(), [](const RegisterDescription& reg) {
+            return reg.name == "MXCSR" || reg.name == "DF" || reg.name == "GS_OFFSET";
+        }));
     ProviderContext providers;
     providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
     providers.memory = memory;
@@ -400,6 +433,189 @@ TEST(DecompilerExamples, X64FastcallUsesR8ForThirdParameter) {
     EXPECT_EQ(result.c_source.find("WARNING: Unknown calling convention: __fastcall"), std::string::npos);
     EXPECT_NE(result.c_source.find("param_2 + param_3"), std::string::npos);
     EXPECT_EQ(result.c_source.find("in_register_00000080"), std::string::npos);
+}
+
+/// Verifies the implicit Windows x64 fastcall model selects positional XMM slots for floating-point parameters.
+TEST(DecompilerExamples, X64DefaultPrototypeReportsFastcallAndFloatingStorage) {
+    constexpr std::uint64_t entry = 0x1400010f0;
+    const std::vector<std::uint8_t> function_bytes{0xf3, 0x0f, 0x58, 0xc1, 0xc3}; // ADDSS XMM0, XMM1; RET.
+    std::vector<std::uint8_t> image_bytes = function_bytes;
+    image_bytes.insert(image_bytes.end(), 16, 0x90); // Sleigh read-ahead padding.
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(image_bytes));
+    SleighPcodeProvider provider("x86-64.sla", memory, x86_64_context());
+    ArchitectureDescription architecture = make_x86_64_architecture();
+    architecture.calling_convention = "default";
+    ProviderContext providers;
+    providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
+    providers.memory = memory;
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .type(legacy_type("float", 4, TypeKind::floating_point))
+            .prototype(entry, make_prototype("default", "float", storage("register", 0x1200, 4),
+                                             {PrototypeParameterDescription{"left", "float", std::nullopt},
+                                              PrototypeParameterDescription{"right", "float", std::nullopt}}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(std::move(architecture), std::move(providers));
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"fastcall_add_floats", entry, entry + function_bytes.size()});
+
+    ASSERT_FALSE(result.c_source.empty());
+    EXPECT_EQ(result.recovered_prototype.calling_convention, "__fastcall");
+    EXPECT_EQ(result.c_source.find("__fastcall fastcall_add_floats"), std::string::npos);
+    ASSERT_EQ(result.recovered_prototype.parameters.size(), 2U);
+    ASSERT_TRUE(result.recovered_prototype.parameters[0].storage.has_value());
+    ASSERT_TRUE(result.recovered_prototype.parameters[1].storage.has_value());
+    EXPECT_EQ(result.recovered_prototype.parameters[0].storage->space.name(), "register");
+    EXPECT_EQ(result.recovered_prototype.parameters[0].storage->offset, 0x1200U);
+    EXPECT_EQ(result.recovered_prototype.parameters[1].storage->space.name(), "register");
+    EXPECT_EQ(result.recovered_prototype.parameters[1].storage->offset, 0x1210U);
+    ASSERT_TRUE(result.recovered_prototype.return_storage.has_value());
+    EXPECT_EQ(result.recovered_prototype.return_storage->offset, 0x1200U);
+    // ParamID reports all native input varnodes, so extra ABI candidates may follow the two typed formals.
+    ASSERT_GE(result.parameter_id_inputs.size(), 2U);
+    EXPECT_EQ(result.parameter_id_inputs[0].type_name, "float");
+    ASSERT_TRUE(result.parameter_id_inputs[0].storage.has_value());
+    EXPECT_EQ(result.parameter_id_inputs[0].storage->offset, 0x1200U);
+    EXPECT_EQ(result.parameter_id_inputs[1].type_name, "float");
+    ASSERT_TRUE(result.parameter_id_inputs[1].storage.has_value());
+    EXPECT_EQ(result.parameter_id_inputs[1].storage->offset, 0x1210U);
+}
+
+/// Verifies Microsoft's four position-based GP/XMM slots and the first stack argument beyond the 32-byte home area.
+TEST(DecompilerExamples, X64FastcallAssignsMixedPositionedArgumentsAndFifthStackSlot) {
+    constexpr std::uint64_t entry = 0x140001130;
+    std::vector<std::uint8_t> image_bytes{0xc3};     // RET keeps the provider-declared arguments otherwise unused.
+    image_bytes.insert(image_bytes.end(), 16, 0x90); // Sleigh read-ahead padding.
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(image_bytes));
+    SleighPcodeProvider provider("x86-64.sla", memory, x86_64_context());
+    ArchitectureDescription architecture = make_x86_64_architecture();
+    architecture.calling_convention = "default";
+    ProviderContext providers;
+    providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
+    providers.memory = memory;
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .type(legacy_type("int4", 4, TypeKind::signed_integer))
+            .type(legacy_type("float", 4, TypeKind::floating_point))
+            .prototype(entry, make_prototype("default", "void", std::nullopt,
+                                             {PrototypeParameterDescription{"integer_1", "int4", std::nullopt},
+                                              PrototypeParameterDescription{"floating_2", "float", std::nullopt},
+                                              PrototypeParameterDescription{"integer_3", "int4", std::nullopt},
+                                              PrototypeParameterDescription{"floating_4", "float", std::nullopt},
+                                              PrototypeParameterDescription{"stack_5", "int4", std::nullopt}}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(std::move(architecture), std::move(providers));
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"fastcall_mixed_slots", entry, entry + 1});
+
+    ASSERT_FALSE(result.c_source.empty());
+    EXPECT_EQ(result.recovered_prototype.calling_convention, "__fastcall");
+    ASSERT_EQ(result.recovered_prototype.parameters.size(), 5U);
+    const auto& parameters = result.recovered_prototype.parameters;
+    ASSERT_TRUE(parameters[0].storage.has_value());
+    EXPECT_EQ(parameters[0].storage->space.name(), "register");
+    EXPECT_EQ(parameters[0].storage->offset, 0x08U); // RCX: first integer/pointer argument position.
+    ASSERT_TRUE(parameters[1].storage.has_value());
+    EXPECT_EQ(parameters[1].storage->space.name(), "register");
+    EXPECT_EQ(parameters[1].storage->offset, 0x1210U); // XMM1: second argument position, not first float slot.
+    ASSERT_TRUE(parameters[2].storage.has_value());
+    EXPECT_EQ(parameters[2].storage->space.name(), "register");
+    EXPECT_EQ(parameters[2].storage->offset, 0x80U); // R8: third argument position.
+    ASSERT_TRUE(parameters[3].storage.has_value());
+    EXPECT_EQ(parameters[3].storage->space.name(), "register");
+    EXPECT_EQ(parameters[3].storage->offset, 0x1230U); // XMM3: fourth argument position.
+    ASSERT_TRUE(parameters[4].storage.has_value());
+    EXPECT_EQ(parameters[4].storage->space.name(), "stack");
+    EXPECT_EQ(parameters[4].storage->offset, 40U); // Return address plus the 32-byte shadow space.
+}
+
+/// Verifies the compiler-spec aggregate-pointer rule applies to fastcall while explicit x64 thiscall keeps its own rule
+/// set.
+TEST(DecompilerExamples, X64FastcallAndThiscallUseDifferentSmallAggregateRules) {
+    constexpr std::uint64_t fastcall_entry = 0x140001150;
+    constexpr std::uint64_t thiscall_entry = 0x140001170;
+    std::vector<std::uint8_t> image_bytes(0x20U + 1U + 16U, 0x90);
+    image_bytes[0] = 0xc3;    // First declared aggregate return exercises the fastcall layout.
+    image_bytes[0x20] = 0xc3; // Second aggregate return starts at the explicit thiscall entry.
+    auto memory = std::make_shared<SparseMemory>(fastcall_entry, std::move(image_bytes));
+    SleighPcodeProvider provider("x86-64.sla", memory, x86_64_context());
+    ArchitectureDescription architecture = make_x86_64_architecture();
+    architecture.calling_convention = "default";
+    ProviderContext providers;
+    providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
+    providers.memory = memory;
+    TypeDescription small_aggregate;
+    small_aggregate.name = "SmallAggregate3";
+    small_aggregate.size = 3;
+    small_aggregate.kind = TypeKind::structure;
+    small_aggregate.fields = {TypeFieldDescription{"first", "char", 0}, TypeFieldDescription{"second", "char", 1},
+                              TypeFieldDescription{"third", "char", 2}};
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .type(legacy_type("char", 1, TypeKind::signed_integer))
+            .type(std::move(small_aggregate))
+            .prototype(fastcall_entry, make_prototype("__fastcall", "SmallAggregate3", std::nullopt, {}))
+            .prototype(thiscall_entry, make_prototype("__thiscall", "SmallAggregate3", std::nullopt, {}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(std::move(architecture), std::move(providers));
+    const DecompilationResult fastcall_result =
+        decompiler.decompile(FunctionDescription{"fastcall_small_return", fastcall_entry, fastcall_entry + 1});
+    const DecompilationResult thiscall_result =
+        decompiler.decompile(FunctionDescription{"thiscall_small_return", thiscall_entry, thiscall_entry + 1});
+
+    ASSERT_FALSE(fastcall_result.c_source.empty());
+    ASSERT_FALSE(thiscall_result.c_source.empty());
+    ASSERT_TRUE(std::any_of(fastcall_result.recovered_prototype.parameters.begin(),
+                            fastcall_result.recovered_prototype.parameters.end(),
+                            [](const RecoveredParameterDescription& parameter) { return parameter.hidden_return; }));
+    EXPECT_TRUE(std::none_of(thiscall_result.recovered_prototype.parameters.begin(),
+                             thiscall_result.recovered_prototype.parameters.end(),
+                             [](const RecoveredParameterDescription& parameter) { return parameter.hidden_return; }));
+    ASSERT_TRUE(thiscall_result.recovered_prototype.return_storage.has_value());
+    EXPECT_EQ(thiscall_result.recovered_prototype.return_storage->offset, 0U); // Small returns stay in RAX here.
+}
+
+/// Verifies Windows x64 uses its two-byte wchar_t size when selecting wide string-copy recovery.
+TEST(DecompilerExamples, X64WindowsWcharWidthMatchesCompilerSpecification) {
+    constexpr std::uint64_t entry = 0x140001190;
+    const std::vector<std::uint8_t> function_bytes{
+        0x48, 0xb8, 0x57, 0x00, 0x49, 0x00, 0x44, 0x00, 0x45, 0x00, // MOV RAX, UTF-16 "WIDE".
+        0x48, 0x89, 0x01,                                           // MOV [RCX], RAX.
+        0xc3,                                                       // RET.
+    };
+    std::vector<std::uint8_t> image_bytes = function_bytes;
+    image_bytes.insert(image_bytes.end(), 16, 0x90); // Sleigh read-ahead padding.
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(image_bytes));
+    SleighPcodeProvider provider("x86-64.sla", memory, x86_64_context());
+    ArchitectureDescription architecture = make_x86_64_architecture();
+    architecture.calling_convention = "default";
+    ProviderContext providers;
+    providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
+    providers.memory = memory;
+    ProviderContext metadata =
+        MetadataBuilder{}
+            .type(legacy_type("wchar2", 2, TypeKind::unicode_character))
+            .type(pointer_type("Wchar2Ptr", "wchar2"))
+            .prototype(entry, make_prototype("default", "void", std::nullopt,
+                                             {PrototypeParameterDescription{"destination", "Wchar2Ptr",
+                                                                            storage("register", 8, 8)}}))
+            .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(std::move(architecture), std::move(providers));
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"windows_wide_copy", entry, entry + function_bytes.size()});
+
+    ASSERT_FALSE(result.c_source.empty());
+    EXPECT_NE(result.c_source.find("builtin_wcsncpy"), std::string::npos);
+    EXPECT_NE(result.c_source.find("L\"WIDE\""), std::string::npos);
+    EXPECT_NE(result.c_source.find(",4);"), std::string::npos);
 }
 
 /// Verifies every Windows x64 convention resolves, while an unspecified convention stays out of C++ text.
@@ -434,6 +650,33 @@ TEST(DecompilerExamples, X64WindowsCallingConventionsAreKnown) {
             EXPECT_EQ(result.c_source.find("default convention_target"), std::string::npos)
                 << "the platform's implicit ABI must not be emitted as an invalid C++ token";
     }
+}
+
+/// Verifies an architecture whose selected default is `__cdecl` still installs a real named fastcall model.
+TEST(DecompilerExamples, X64CdeclDefaultKeepsNamedFastcallModel) {
+    constexpr std::uint64_t entry = 0x140001120;
+    std::vector<std::uint8_t> image_bytes{0xc3};     // RET.
+    image_bytes.insert(image_bytes.end(), 16, 0x90); // Sleigh read-ahead padding.
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(image_bytes));
+    SleighPcodeProvider provider("x86-64.sla", memory, x86_64_context());
+    ArchitectureDescription architecture = make_x86_64_architecture();
+    architecture.calling_convention = "__cdecl";
+    ProviderContext providers;
+    providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
+    providers.memory = memory;
+    ProviderContext metadata = MetadataBuilder{}
+                                   .symbol(entry, "cdecl_default_fastcall_target")
+                                   .prototype(entry, make_prototype("__fastcall", "void", std::nullopt, {}))
+                                   .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(std::move(architecture), std::move(providers));
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"cdecl_default_fastcall_target", entry, entry + 1});
+
+    EXPECT_EQ(result.recovered_prototype.calling_convention, "__fastcall");
+    EXPECT_NE(result.c_source.find("__fastcall cdecl_default_fastcall_target"), std::string::npos);
+    EXPECT_EQ(result.c_source.find("WARNING: Unknown calling convention"), std::string::npos);
 }
 
 /// Verifies that an unmatched x86-64 R8 input uses its register name instead of a raw storage offset.

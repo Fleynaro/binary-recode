@@ -1,11 +1,12 @@
-// Module purpose: Identifies an unknown function calling convention from the declaration emitted by the native
-// decompiler. This analyzer owns eligibility, declaration-scoped token recognition, and safe signature mutation;
-// ABI choice and C rendering remain responsibilities of the decompiler frontend.
+// Module purpose: Identifies an unknown function calling convention from the native decompiler's recovered
+// prototype model. This analyzer owns candidate selection and safe signature mutation; ABI selection and rendering
+// remain responsibilities of the decompiler frontend.
 
 export module analyzer_call_convention_id;
 
 import analyzer;
 import decompiler;
+import recode.runtime.telemetry;
 import sleigh_runtime;
 import std;
 
@@ -14,13 +15,6 @@ import std;
 // DecompilerCallConventionAnalyzer.java and DecompilerParallelConventionAnalysisCmd.java.
 
 export namespace recode::analyzer {
-
-/// Extracts a convention only from the requested function's declaration, ignoring its body and unrelated declarations.
-/// @param c_source Complete C artifact emitted by the decompiler frontend.
-/// @param function_name Exact function identifier supplied to the decompiler request.
-/// @return Explicit convention token from the matching declaration, or no value when it is unknown or ambiguous.
-[[nodiscard]] std::optional<std::string> identify_calling_convention(std::string_view c_source,
-                                                                     std::string_view function_name);
 
 /// Identifies unknown function conventions by running the decompiler frontend.
 class CallConventionIdAnalyzer final : public Analyzer {
@@ -40,6 +34,7 @@ public:
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
+namespace telemetry = recode::runtime::telemetry;
 namespace {
 
 /// Supplies PE bytes to the decompiler's immutable memory boundary.
@@ -83,8 +78,11 @@ private:
 /// Supplies the prototype already retained by the analyzer model.
 class ContextPrototype final : public recode::decompiler::PrototypeProvider {
 public:
-    /// Borrows the function table for one synchronous frontend invocation.
-    explicit ContextPrototype(const AnalysisContext& context) : context_(context) {}
+    /// Borrows function facts and identifies the root whose unknown prototype uses the compiler default.
+    /// @param context Analysis state supplying the root and called-function prototypes.
+    /// @param inference_entry Root address whose unresolved convention and parameters are recovered from p-code.
+    ContextPrototype(const AnalysisContext& context, Address inference_entry)
+        : context_(context), inference_entry_(inference_entry) {}
 
     /// Converts the current native function signature without adding ABI guesses.
     [[nodiscard]] std::optional<recode::decompiler::PrototypeDescription>
@@ -92,6 +90,13 @@ public:
         const auto* function = context_.function_at(address);
         if (!function)
             return std::nullopt;
+        if (address == inference_entry_ &&
+            (function->calling_convention.empty() || function->calling_convention == "default" ||
+             function->calling_convention == "unknown")) {
+            // The original analyzer exposes an unknown root to compiler-model analysis instead of pinning a default
+            // provider prototype; returning no root record lets the native engine apply its actual default model.
+            return std::nullopt;
+        }
         recode::decompiler::PrototypeDescription prototype;
         prototype.calling_convention = function->calling_convention.empty() ? "default" : function->calling_convention;
         prototype.return_type = function->return_type.empty() ? "void" : function->return_type;
@@ -131,6 +136,8 @@ private:
     }
 
     const AnalysisContext& context_;
+    /// Entry whose unresolved convention must be inferred from the compiler's default prototype model.
+    const Address inference_entry_;
 };
 
 /// Supplies the current function name to the decompiler printer.
@@ -149,6 +156,7 @@ public:
     }
 
 private:
+    /// Borrows the analysis context for this synchronous provider lifetime.
     const AnalysisContext& context_;
 };
 
@@ -175,7 +183,7 @@ private:
     recode::decompiler::ProviderContext providers;
     providers.pcode = std::make_shared<ContextPcode>(context);
     providers.memory = std::make_shared<ContextMemory>(context);
-    providers.prototypes = std::make_shared<ContextPrototype>(context);
+    providers.prototypes = std::make_shared<ContextPrototype>(context, function.entry);
     providers.symbols = std::make_shared<ContextSymbols>(context);
     recode::decompiler::Decompiler frontend(architecture(), std::move(providers));
     return frontend.decompile({function.name, function.entry, *end});
@@ -183,153 +191,55 @@ private:
 
 } // namespace
 
-namespace {
-
-/// Blanks comments and literals while retaining byte positions for safe C declaration slicing.
-/// @param source C text to sanitize for declaration-token searches.
-/// @return Same-length text with comments and quoted literals replaced by whitespace.
-[[nodiscard]] std::string mask_c_comments_and_literals(std::string_view source) {
-    std::string masked{source};
-    for (std::size_t position = 0; position < source.size();) {
-        const bool line_comment =
-            position + 1U < source.size() && source[position] == '/' && source[position + 1U] == '/';
-        const bool block_comment =
-            position + 1U < source.size() && source[position] == '/' && source[position + 1U] == '*';
-        if (line_comment || block_comment) {
-            const std::size_t comment_start = position;
-            position += 2U;
-            while (position < source.size()) {
-                if (line_comment && (source[position] == '\r' || source[position] == '\n')) {
-                    break;
-                }
-                if (block_comment && position + 1U < source.size() && source[position] == '*' &&
-                    source[position + 1U] == '/') {
-                    position += 2U;
-                    break;
-                }
-                ++position;
-            }
-            for (std::size_t index = comment_start; index < position; ++index) {
-                if (masked[index] != '\r' && masked[index] != '\n') {
-                    masked[index] = ' ';
-                }
-            }
-            continue;
-        }
-
-        if (source[position] != '"' && source[position] != '\'') {
-            ++position;
-            continue;
-        }
-
-        const std::size_t literal_start = position;
-        const char delimiter = source[position++];
-        while (position < source.size()) {
-            if (source[position] == '\\') {
-                position = std::min(source.size(), position + 2U);
-                continue;
-            }
-            if (source[position++] == delimiter) {
-                break;
-            }
-        }
-        for (std::size_t index = literal_start; index < position; ++index) {
-            if (masked[index] != '\r' && masked[index] != '\n') {
-                masked[index] = ' ';
-            }
-        }
-    }
-    return masked;
-}
-
-/// Identifies C identifier bytes used to reject convention-name substrings inside larger names.
-/// @param character Candidate byte from a generated C identifier.
-/// @return True when `character` can continue a C identifier.
-[[nodiscard]] bool is_c_identifier_byte(char character) {
-    const auto byte = static_cast<unsigned char>(character);
-    return std::isalnum(byte) != 0 || character == '_';
-}
-
-/// Returns whether a named declaration prefix contains one standalone convention token.
-/// @param declaration Prefix ending immediately before the target function identifier.
-/// @return Recognized convention token, or no value when this prefix provides no explicit convention.
-[[nodiscard]] std::optional<std::string> convention_in_declaration_prefix(std::string_view declaration) {
-    for (const std::string_view convention : {"__fastcall", "__stdcall", "__thiscall", "__vectorcall", "__cdecl"}) {
-        std::size_t position = declaration.find(convention);
-        while (position != std::string_view::npos) {
-            const bool left_boundary = position == 0U || !is_c_identifier_byte(declaration[position - 1U]);
-            const std::size_t end = position + convention.size();
-            const bool right_boundary = end == declaration.size() || !is_c_identifier_byte(declaration[end]);
-            if (left_boundary && right_boundary) {
-                return std::string(convention);
-            }
-            position = declaration.find(convention, position + 1U);
-        }
-    }
-    return std::nullopt;
-}
-
-} // namespace
-
-/// Finds an explicit convention in the target's declaration, never in comments, literals, parameters, or its body.
-/// @param c_source Complete C artifact emitted by the decompiler frontend.
-/// @param function_name Exact function identifier supplied to the decompiler request.
-/// @return Explicit convention token from that declaration, or no value when it is unknown or ambiguous.
-std::optional<std::string> identify_calling_convention(std::string_view c_source, std::string_view function_name) {
-    if (function_name.empty()) {
-        return std::nullopt;
-    }
-    const std::string masked = mask_c_comments_and_literals(c_source);
-    std::size_t occurrence = masked.find(function_name);
-    while (occurrence != std::string::npos) {
-        const bool left_boundary = occurrence == 0U || !is_c_identifier_byte(masked[occurrence - 1U]);
-        const std::size_t name_end = occurrence + function_name.size();
-        const bool right_boundary = name_end == masked.size() || !is_c_identifier_byte(masked[name_end]);
-        std::size_t declarator_end = name_end;
-        while (declarator_end < masked.size() &&
-               std::isspace(static_cast<unsigned char>(masked[declarator_end])) != 0) {
-            ++declarator_end;
-        }
-        if (left_boundary && right_boundary && declarator_end < masked.size() && masked[declarator_end] == '(') {
-            // Delimiters isolate the target declarator from preceding prototypes and from body-local calls.
-            std::size_t declaration_start = 0U;
-            for (std::size_t index = 0U; index < occurrence; ++index) {
-                if (masked[index] == ';' || masked[index] == '{' || masked[index] == '}') {
-                    declaration_start = index + 1U;
-                }
-            }
-            if (const auto convention = convention_in_declaration_prefix(
-                    std::string_view(masked).substr(declaration_start, occurrence - declaration_start))) {
-                return convention;
-            }
-        }
-        occurrence = masked.find(function_name, occurrence + 1U);
-    }
-    return std::nullopt;
-}
-
 /// Returns the decompiler convention analyzer scheduling contract.
 AnalyzerDescriptor CallConventionIdAnalyzer::descriptor() const {
     return {"Call Convention ID", 900, {EventKind::function_added, EventKind::function_changed}, {}};
 }
 
-/// Decompiles uncommitted functions and stores only conventions emitted by the frontend.
+/// Decompiles unresolved functions with signature evidence and stores the native compiler model that analyzed them.
 /// @param context Mutable program facts and providers used for each synchronous decompilation.
 /// @param events Event batch that triggered this pass; candidates are read from the current context snapshot.
 /// @param cancellation Cooperative stop signal checked between function decompilations.
-/// @return None; successful evidence is committed to `context` and unsupported bodies are skipped.
+/// @return None; recovered models update only the convention and retain stronger signature provenance.
 void CallConventionIdAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] std::span<const AnalysisEvent> events,
                                        CancellationToken& cancellation) {
-    if (!context.options().call_convention_id)
+    telemetry::Span analysis_span{"analyzer.call_convention_id", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "analyzer"};
+    if (!context.options().call_convention_id) {
+        analysis_span.result("disabled");
         return;
+    }
+
+    // Ghidra requires at least one non-default parameter type or a non-default namespaced signature before analysis.
+    const auto has_defined_parameters = [](const Function& function) {
+        return std::any_of(function.parameters.begin(), function.parameters.end(),
+                           [](const FunctionParameter& parameter) {
+                               const std::string_view type = parameter.type;
+                               return !type.empty() && type != "default" && type != "unknown" && type != "void" &&
+                                      !type.starts_with("undefined");
+                           });
+    };
     std::vector<Address> entries;
-    for (const auto& [entry, function] : context.functions())
-        if (!function.external && !function.signature_committed &&
-            (function.calling_convention.empty() || function.calling_convention == "default"))
+    for (const auto& [entry, function] : context.functions()) {
+        const bool unknown_convention = function.calling_convention.empty() ||
+                                        function.calling_convention == "default" ||
+                                        function.calling_convention == "unknown";
+        const bool qualified_nondefault_signature =
+            function.name.find("::") != std::string::npos && function.signature_source != SymbolSource::default_source;
+        const bool standard_library_namespace = function.name.starts_with("std::");
+        if (!function.external && !function.thunk && !function.call_fixup_name && !standard_library_namespace &&
+            unknown_convention && (has_defined_parameters(function) || qualified_nondefault_signature)) {
             entries.push_back(entry);
+        }
+    }
+    analysis_span.attribute("recode.analyzer.candidate_count", static_cast<std::int64_t>(entries.size()));
+    std::int64_t updated_count = 0;
+    std::int64_t failed_count = 0;
     for (const Address entry : entries) {
-        if (cancellation.is_cancelled())
+        if (cancellation.is_cancelled()) {
+            analysis_span.result("cancelled");
             return;
+        }
         const auto* function = context.function_at(entry);
         if (!function)
             continue;
@@ -337,17 +247,27 @@ void CallConventionIdAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]
             const auto result = decompile(context, *function);
             if (!result)
                 continue;
-            const auto convention = identify_calling_convention(result->c_source, function->name);
-            if (convention && *convention != "default")
-                static_cast<void>(context.set_function_signature(entry, *convention, function->return_type,
-                                                                 function->parameters, function->variadic, true));
+            const std::string& convention = result->recovered_prototype.calling_convention;
+            if (convention.empty() || convention == "default" || convention == "unknown")
+                continue;
+            const SymbolSource source = function->signature_source == SymbolSource::default_source
+                                            ? SymbolSource::analysis
+                                            : function->signature_source;
+            if (context.set_function_signature(entry, convention, function->return_type, function->parameters,
+                                               function->variadic, function->signature_committed, source)) {
+                ++updated_count;
+            }
         } catch (...) {
             // One malformed or unsupported native function must not abort the
             // aggregate run. The Java analyzer skips a failed decompiler task;
             // preserve that isolation while allowing later functions to run.
+            ++failed_count;
             continue;
         }
     }
+    analysis_span.attribute("recode.analyzer.updated_count", updated_count);
+    analysis_span.attribute("recode.analyzer.failed_count", failed_count);
+    analysis_span.result("ok");
 }
 
 } // namespace recode::analyzer

@@ -1324,30 +1324,45 @@ public:
     /// @param variadic Whether the signature accepts additional arguments.
     /// @param committed Whether the signature is committed rather than speculative.
     /// @param source Provenance whose priority is compared with the stored signature.
-    /// @return True when signature facts or their source priority change.
+    /// @param complete_parameter_id Whether this same mutation also completes recovered parameter analysis.
+    /// @return True when signature facts or completion state change; all mutations emit at most one function event.
     [[nodiscard]] bool set_function_signature(Address entry, std::string calling_convention, std::string return_type,
                                               std::vector<FunctionParameter> parameters, bool variadic,
-                                              bool committed = true, SymbolSource source = SymbolSource::analysis) {
+                                              bool committed = true, SymbolSource source = SymbolSource::analysis,
+                                              bool complete_parameter_id = false) {
         auto function = functions_.find(entry);
         if (function == functions_.end() ||
             symbol_source_priority(source) < symbol_source_priority(function->second.signature_source)) {
             return false;
         }
-        if (function->second.calling_convention == calling_convention && function->second.return_type == return_type &&
-            function->second.parameters == parameters && function->second.variadic == variadic &&
-            function->second.signature_committed == committed && function->second.signature_source == source) {
+        const bool signature_changed =
+            function->second.calling_convention != calling_convention || function->second.return_type != return_type ||
+            function->second.parameters != parameters || function->second.variadic != variadic ||
+            function->second.signature_committed != committed || function->second.signature_source != source;
+        const bool completion_changed = complete_parameter_id && !function->second.parameter_id_complete;
+        const bool attempt_changed = complete_parameter_id && !function->second.parameter_id_attempted;
+        if (!signature_changed && !completion_changed && !attempt_changed) {
             return false;
         }
-        // Parameter analysis describes a particular prototype, so a signature update invalidates both cached states.
-        function->second.parameter_id_complete = false;
-        function->second.parameter_id_attempted = false;
-        function->second.calling_convention = std::move(calling_convention);
-        function->second.return_type = std::move(return_type);
-        function->second.parameters = std::move(parameters);
-        function->second.variadic = variadic;
-        function->second.signature_committed = committed;
-        function->second.signature_source = source;
-        emit(EventKind::function_changed, entry);
+        if (signature_changed) {
+            // Parameter analysis describes a particular prototype, so a signature update invalidates old cached state.
+            function->second.parameter_id_complete = false;
+            function->second.parameter_id_attempted = false;
+            function->second.calling_convention = std::move(calling_convention);
+            function->second.return_type = std::move(return_type);
+            function->second.parameters = std::move(parameters);
+            function->second.variadic = variadic;
+            function->second.signature_committed = committed;
+            function->second.signature_source = source;
+        }
+        if (complete_parameter_id) {
+            // Commit the recovered signature and its completion fact atomically to avoid event-driven re-analysis.
+            function->second.parameter_id_complete = true;
+            function->second.parameter_id_attempted = true;
+        }
+        if (signature_changed || completion_changed) {
+            emit(EventKind::function_changed, entry);
+        }
         return true;
     }
 

@@ -9,6 +9,20 @@ extern ElementId ELEM_PARAMMEASURES;
 extern ElementId ELEM_PROTO;
 extern ElementId ELEM_RANK;
 
+/// Exposes one native ParamID input varnode with its analyzed type and storage.
+struct ParameterMeasureDescription {
+    /// Processor or stack space that owns the location; empty when native join storage is not representable.
+    std::string space;
+    /// Byte offset of the parameter location within `space`.
+    std::uint64_t offset{};
+    /// Width in bytes of the measured input varnode.
+    std::uint32_t size{};
+    /// Data-type name attached to the input varnode after native analysis.
+    std::string type_name;
+    /// Native ParamID data-flow rank, retained for compatibility and diagnostics.
+    std::int32_t rank{};
+};
+
 /// Calculate and serialize the data-flow rank of one formal parameter or return value.
 class ParamMeasure {
 public:
@@ -53,6 +67,14 @@ public:
         io = io_in;
         rank = WORSTRANK;
     }
+    /// Copies this measure's native address, datatype, and rank into a frontend value object.
+    /// @return A snapshot that does not retain native decompiler pointers.
+    [[nodiscard]] ParameterMeasureDescription description() const {
+        const bool representable_space = vndata.space != nullptr && vndata.space->getType() != IPTR_JOIN;
+        return {representable_space ? vndata.space->getName() : std::string{}, vndata.offset,
+                vndata.size <= 0 ? 0U : static_cast<std::uint32_t>(vndata.size),
+                vntype == nullptr ? std::string{} : vntype->getName(), static_cast<std::int32_t>(rank)};
+    }
     void calculateRank(bool best, Varnode* basevn, PcodeOp* ignoreop);
     void encode(Encoder& encoder, ElementId& tag, bool moredetail) const;
     void savePretty(ostream& s, bool moredetail) const;
@@ -69,6 +91,16 @@ class ParamIDAnalysis {
 
 public:
     ParamIDAnalysis(Funcdata* fd_in, bool justproto);
+    /// Returns input measurements collected using the original `ParamIDAnalysis(fd, false)` path.
+    /// @return Ordered snapshots of every input varnode after native action analysis.
+    [[nodiscard]] std::vector<ParameterMeasureDescription> input_measurements() const {
+        std::vector<ParameterMeasureDescription> result;
+        result.reserve(InputParamMeasures.size());
+        for (const ParamMeasure& measure : InputParamMeasures) {
+            result.push_back(measure.description());
+        }
+        return result;
+    }
     void encode(Encoder& encoder, bool moredetail) const;
     void savePretty(ostream& s, bool moredetail) const;
 };

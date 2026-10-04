@@ -1,5 +1,5 @@
-// Module purpose: Exercises native parameter analysis against compiled PE fixtures and protects the boundary between
-// a successful decompiler run and a genuinely committed function signature.
+// Module purpose: Exercises structured parameter recovery against compiled PE fixtures, including signature source
+// protection and atomic completion of recovered types while preserving known ABI storage.
 
 module;
 
@@ -11,8 +11,9 @@ import analyzer_decompiler_parameter_id;
 import analyzer_test_support;
 import std;
 
-/// Finds the exported target entry so the fixture can add typed helper functions without making
-/// the native unit tests depend on linker ordering or a hard-coded text address.
+/// Finds the exported target entry without depending on linker ordering.
+/// @param context PE-backed analyzer state whose export table contains the fixture target.
+/// @return The target's preferred-image virtual address, or no value when the fixture export is absent.
 [[nodiscard]] std::optional<std::uint64_t> parameter_fixture_entry(const recode::analyzer::AnalysisContext& context) {
     const auto symbol =
         std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
@@ -22,22 +23,66 @@ import std;
     return symbol->address_va;
 }
 
-/// Verifies that an available C artifact is not mistaken for recovered and committed parameter state.
-TEST(DecompilerParameterId, DoesNotCompleteWithoutCommittedParameterRecovery) {
+/// Verifies that weak ParamID evidence still updates the ABI model without erasing stronger stored parameter facts.
+TEST(DecompilerParameterId, PreservesSignatureFactsWithoutStrongerParamIdTypeEvidence) {
     auto context = recode::analyzer::tests::load_fixture("decompiler_parameter_id");
     context.options().decompiler_parameter_id = true;
     const auto entry = parameter_fixture_entry(context);
     ASSERT_TRUE(entry.has_value());
     ASSERT_TRUE(context.disassemble_flow(*entry));
     ASSERT_TRUE(context.create_function(*entry, "parameter_target"));
+    const std::vector<recode::analyzer::FunctionParameter> seeded_parameters{
+        {"param_1", "uint", "ECX:4", 0, 4, false},
+        {"param_2", "longlong", "RDX:8", 0, 8, false},
+        {"param_3", "longlong", "R8:8", 0, 8, false},
+    };
+    ASSERT_TRUE(context.set_function_signature(*entry, "unknown", "uint", seeded_parameters, false, true,
+                                               recode::analyzer::SymbolSource::analysis));
     recode::analyzer::DecompilerParameterIdAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
     const auto* function = context.function_at(*entry);
     ASSERT_NE(function, nullptr);
-    EXPECT_FALSE(function->parameter_id_complete);
+    EXPECT_TRUE(function->parameter_id_complete);
     EXPECT_TRUE(function->parameter_id_attempted);
-    EXPECT_TRUE(function->parameters.empty());
+    EXPECT_TRUE(function->signature_committed);
+    EXPECT_EQ(function->signature_source, recode::analyzer::SymbolSource::analysis);
+    EXPECT_EQ(function->calling_convention, "__fastcall");
+    ASSERT_EQ(function->parameters.size(), 3U);
+    // ParamID measurements are width-only for this PE-only fixture, so the analyzer must retain existing types.
+    for (std::size_t index = 0; index < seeded_parameters.size(); ++index) {
+        EXPECT_EQ(function->parameters[index].type, seeded_parameters[index].type);
+    }
+    for (std::size_t index = 0; index < seeded_parameters.size(); ++index) {
+        EXPECT_EQ(function->parameters[index].storage, seeded_parameters[index].storage);
+        EXPECT_EQ(function->parameters[index].size, seeded_parameters[index].size);
+    }
+    EXPECT_NE(function->return_type, "");
+}
+
+/// Verifies user-authored function signatures are excluded before decompilation and keep retry state untouched.
+TEST(DecompilerParameterId, PreservesUserDefinedSignature) {
+    auto context = recode::analyzer::tests::load_fixture("decompiler_parameter_id");
+    context.options().decompiler_parameter_id = true;
+    const auto entry = parameter_fixture_entry(context);
+    ASSERT_TRUE(entry.has_value());
+    ASSERT_TRUE(context.disassemble_flow(*entry));
+    ASSERT_TRUE(context.create_function(*entry, "parameter_target"));
+    const std::vector<recode::analyzer::FunctionParameter> parameters{{"chosen", "size_t", "RCX:8", 0, 8, false}};
+    ASSERT_TRUE(context.set_function_signature(*entry, "__cdecl", "size_t", parameters, false, true,
+                                               recode::analyzer::SymbolSource::user_defined));
+
+    recode::analyzer::DecompilerParameterIdAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto* function = context.function_at(*entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->calling_convention, "__cdecl");
+    EXPECT_EQ(function->return_type, "size_t");
+    EXPECT_EQ(function->parameters, parameters);
+    EXPECT_FALSE(function->parameter_id_complete);
+    EXPECT_FALSE(function->parameter_id_attempted);
 }
 
 /// Verifies that an already completed signature is not rewritten by a later event.

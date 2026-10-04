@@ -6,6 +6,7 @@ module decompiler;
 import std;
 import recode.runtime.telemetry;
 import recode.decompiler;
+import recode.decompiler.paramid;
 import recode.decompiler.signature;
 import sleigh_runtime;
 
@@ -1458,8 +1459,6 @@ private:
 
     /// Builds every native subsystem that does not require XML or Java state.
     void initialize() {
-        ghidra::AttributeId::initialize();
-        ghidra::ElementId::initialize();
         loader = new ProviderLoadImage(memory_);
         translate = new ProviderTranslate(description_, provider_);
         copySpaces(translate);
@@ -1618,29 +1617,127 @@ private:
         if (legacy_x86) {
             // Preserve the original provider's x86-64 bootstrap contract and
             // generated C output while allowing generic descriptions below.
-            // The GCC compiler specification declares four-byte wchar_t; this
-            // controls ArraySequence's wcsncpy-versus-memcpy selection.
-            const std::string legacy_model_name =
-                description_.calling_convention.empty() ? model_name : description_.calling_convention;
-            specification_xml = "<compiler_spec><data_organization><wchar_size value=\"4\"/></data_organization>"
-                                "<global><range space=\"ram\"/></global>";
+            // Keep wide-character lowering tied to the caller's ABI description; Windows x64 uses two-byte wchar_t.
+            // Ghidra distinguishes the selected default model from the named `__fastcall` model even though
+            // both use the same Windows x64 register ABI. That distinction keeps default C declarations quiet.
+            const bool uses_default_model =
+                description_.calling_convention.empty() || description_.calling_convention == "default";
+            const std::string legacy_model_name = uses_default_model ? "default" : description_.calling_convention;
+            const bool has_windows_x64_float_args = has_register("XMM0_Qa") && has_register("XMM1_Qa") &&
+                                                    has_register("XMM2_Qa") && has_register("XMM3_Qa");
+            std::string x64_input_contents;
+            std::string x64_output_contents;
+            const std::string small_aggregate_input_rule =
+                "<rule><datatype name=\"struct\" sizes=\"3,5,6,7\"/><convert_to_ptr/></rule>";
+            const std::string small_aggregate_output_rule =
+                "<rule><datatype name=\"struct\" sizes=\"3,5,6,7\"/><hidden_return/></rule>";
+            if (has_windows_x64_float_args) {
+                // Only advertise positional XMM alternatives when the caller supplied their Sleigh register aliases.
+                x64_input_contents =
+                    "<group><pentry minsize=\"4\" maxsize=\"8\" metatype=\"float\"><register name=\"XMM0_Qa\"/>"
+                    "</pentry><pentry minsize=\"1\" maxsize=\"8\"><register name=\"RCX\"/></pentry></group>"
+                    "<group><pentry minsize=\"4\" maxsize=\"8\" metatype=\"float\"><register name=\"XMM1_Qa\"/>"
+                    "</pentry><pentry minsize=\"1\" maxsize=\"8\"><register name=\"RDX\"/></pentry></group>"
+                    "<group><pentry minsize=\"4\" maxsize=\"8\" metatype=\"float\"><register name=\"XMM2_Qa\"/>"
+                    "</pentry><pentry minsize=\"1\" maxsize=\"8\"><register name=\"R8\"/></pentry></group>"
+                    "<group><pentry minsize=\"4\" maxsize=\"8\" metatype=\"float\"><register name=\"XMM3_Qa\"/>"
+                    "</pentry><pentry minsize=\"1\" maxsize=\"8\"><register name=\"R9\"/></pentry></group>"
+                    "<pentry minsize=\"1\" maxsize=\"500\" align=\"8\"><addr offset=\"40\" space=\"stack\"/>"
+                    "</pentry>";
+                x64_output_contents =
+                    "<output><pentry minsize=\"4\" maxsize=\"8\" metatype=\"float\"><register name=\"XMM0_Qa\"/>"
+                    "</pentry><pentry minsize=\"1\" maxsize=\"8\"><register name=\"RAX\"/></pentry></output>";
+            } else {
+                // Sparse legacy providers lack XMM aliases; retain their earlier integer-only model and wchar setup.
+                x64_input_contents = "<pentry minsize=\"1\" maxsize=\"8\"><register name=\"RCX\"/></pentry>"
+                                     "<pentry minsize=\"1\" maxsize=\"8\"><register name=\"RDX\"/></pentry>"
+                                     "<pentry minsize=\"1\" maxsize=\"8\"><register name=\"R8\"/></pentry>"
+                                     "<pentry minsize=\"1\" maxsize=\"8\"><register name=\"R9\"/></pentry>";
+                x64_output_contents =
+                    "<output><pentry minsize=\"1\" maxsize=\"8\"><register name=\"RAX\"/></pentry></output>";
+            }
+            const auto x64_prototype = [&](std::string_view name, bool this_before_return) {
+                if (!has_windows_x64_float_args) {
+                    // Legacy providers without XMM aliases retain their exact integer-only bootstrap contract.
+                    return "<prototype name=\"" + xml_escape(name) + "\" extrapop=\"8\" stackshift=\"8\"><input>" +
+                           x64_input_contents + "</input>" + x64_output_contents + "</prototype>";
+                }
+                std::string prototype = "<prototype name=\"" + xml_escape(name) + "\" extrapop=\"8\" stackshift=\"8\">";
+                prototype += "<input pointermax=\"8\"";
+                if (this_before_return) {
+                    // Windows thiscall inserts its object pointer before any hidden structure-return pointer.
+                    prototype += " thisbeforeretpointer=\"true\"";
+                }
+                prototype += ">" + x64_input_contents;
+                if (!this_before_return) {
+                    // The original fastcall model converts only 3/5/6/7-byte aggregates; x86-64 __thiscall does not.
+                    prototype += small_aggregate_input_rule;
+                }
+                prototype += "</input>" + x64_output_contents;
+                if (!this_before_return) {
+                    // Keep the hidden return-pointer rule scoped to the original Windows fastcall model.
+                    prototype.insert(prototype.size() - std::string("</output>").size(), small_aggregate_output_rule);
+                }
+                // Sparse providers may omit registers they never model, so only name preserved locations they declared.
+                prototype += "<unaffected>";
+                // Optional architectural state is declared only when this provider exports its Sleigh register.
+                for (const std::string_view register_name : {std::string_view{"DF"}, std::string_view{"GS_OFFSET"}}) {
+                    if (has_register(register_name)) {
+                        prototype += "<register name=\"" + std::string(register_name) + "\"/>";
+                    }
+                }
+                constexpr std::array<std::string_view, 9> windows_x64_preserved_gp{"RBX", "RBP", "RDI", "RSI", "RSP",
+                                                                                   "R12", "R13", "R14", "R15"};
+                for (const std::string_view register_name : windows_x64_preserved_gp) {
+                    if (has_register(register_name)) {
+                        prototype += "<register name=\"" + std::string(register_name) + "\"/>";
+                    }
+                }
+                if (has_windows_x64_float_args) {
+                    for (std::uint32_t index = 6; index < 16; ++index) {
+                        const std::string register_name = "XMM" + std::to_string(index);
+                        if (has_register(register_name)) {
+                            prototype += "<register name=\"" + register_name + "\"/>";
+                        }
+                    }
+                }
+                prototype += "</unaffected><killedbycall><register name=\"RAX\"/>";
+                if (has_register("XMM0")) {
+                    prototype += "<register name=\"XMM0\"/>";
+                }
+                // The compiler spec excludes the return-address/home-space area from local stack discovery.
+                prototype += "</killedbycall><localrange>"
+                             "<range space=\"stack\" first=\"0xfffffffffff0bdc1\" last=\"0xffffffffffffffff\"/>"
+                             "<range space=\"stack\" first=\"8\" last=\"39\"/>"
+                             "</localrange></prototype>";
+                return prototype;
+            };
+            specification_xml = "<compiler_spec><data_organization><wchar_size value=\"" +
+                                std::to_string(description_.wchar_size) +
+                                "\"/></data_organization><global><range space=\"ram\"/>";
+            if (has_register("MXCSR")) {
+                // Some legacy providers omit SIMD control state; never reference a register absent from their model.
+                specification_xml += "<register name=\"MXCSR\"/>";
+            }
+            specification_xml += "</global>";
             specification_xml += "<stackpointer register=\"RSP\" space=\"ram\"/>";
             specification_xml += "<returnaddress><varnode space=\"stack\" offset=\"0\" size=\"8\"/></returnaddress>";
-            specification_xml += "<default_proto><prototype name=\"" + xml_escape(legacy_model_name) +
-                                 "\" extrapop=\"8\" stackshift=\"8\"><input>"
-                                 "<pentry minsize=\"1\" maxsize=\"8\"><register name=\"RCX\"/></pentry>"
-                                 "<pentry minsize=\"1\" maxsize=\"8\"><register name=\"RDX\"/></pentry>"
-                                 "<pentry minsize=\"1\" maxsize=\"8\"><register name=\"R8\"/></pentry>"
-                                 "<pentry minsize=\"1\" maxsize=\"8\"><register name=\"R9\"/></pentry>"
-                                 "</input><output><pentry minsize=\"1\" maxsize=\"8\"><register name=\"RAX\"/>"
-                                 "</pentry></output></prototype></default_proto>";
-            // Ghidra's Windows x64 compiler spec aliases cdecl/stdcall to the
-            // fastcall register ABI; this provider model uses that same layout.
-            constexpr std::array<std::string_view, 3> windows_x64_conventions{"__cdecl", "__fastcall", "__stdcall"};
-            for (const std::string_view convention : windows_x64_conventions) {
+            specification_xml += "<default_proto>" +
+                                 x64_prototype(legacy_model_name, legacy_model_name == "__thiscall") +
+                                 "</default_proto>";
+            if (legacy_model_name != "__fastcall") {
+                // Alias targets must be real models; Ghidra rejects aliases whose parent is itself an alias.
+                specification_xml += x64_prototype("__fastcall", false);
+            }
+            if (legacy_model_name != "__thiscall") {
+                specification_xml += x64_prototype("__thiscall", true);
+            }
+            // Both standard aliases resolve directly to the real fastcall model, never through an alias chain.
+            constexpr std::string_view windows_x64_alias_parent = "__fastcall";
+            for (const std::string_view convention : {std::string_view{"__cdecl"}, std::string_view{"__stdcall"}}) {
                 if (convention != legacy_model_name) {
                     specification_xml += "<modelalias name=\"" + xml_escape(convention) + "\" parent=\"" +
-                                         xml_escape(legacy_model_name) + "\"/>";
+                                         xml_escape(windows_x64_alias_parent) + "\"/>";
                 }
             }
             specification_xml += "</compiler_spec>";
@@ -1658,24 +1755,32 @@ private:
                                  "\" extrapop=\"0\"><input>" + input_register_entries + "</input><output>" +
                                  output_register_entry + "</output></prototype></default_proto></compiler_spec>";
         }
-        std::istringstream specification_text(specification_xml);
-        ghidra::Document* document = specification.parseDocument(specification_text);
-        specification.registerTag(document->getRoot());
-        parseCompilerConfig(specification);
-        apply_provider_analysis_options();
-        apply_provider_volatile_ranges();
-        if (defaultfp != nullptr) {
-            // The architecture's implicit convention is ABI metadata, not a valid C++ identifier.
-            // Preserve explicitly named models while allowing an empty/default choice to use the host ABI.
-            const bool has_explicit_convention =
-                !description_.calling_convention.empty() && description_.calling_convention != "default";
-            defaultfp->setPrintInDecl(has_explicit_convention);
+        try {
+            std::istringstream specification_text(specification_xml);
+            ghidra::Document* document = specification.parseDocument(specification_text);
+            specification.registerTag(document->getRoot());
+            parseCompilerConfig(specification);
+            // Compiler-spec parsing creates the stack address space after the provider's global scope exists;
+            // resize each scope's range map now, matching Architecture::init before native analysis uses stack vars.
+            symboltab->adjustCaches();
+            apply_provider_analysis_options();
+            apply_provider_volatile_ranges();
+            if (defaultfp != nullptr) {
+                // The architecture's implicit convention is ABI metadata, not a valid C++ identifier.
+                // Preserve explicitly named models while allowing an empty/default choice to use the host ABI.
+                const bool has_explicit_convention =
+                    !description_.calling_convention.empty() && description_.calling_convention != "default";
+                defaultfp->setPrintInDecl(has_explicit_convention);
+            }
+            const_cast<ghidra::Translate*>(translate)->setDefaultFloatFormats();
+            ghidra::DocumentStorage empty;
+            buildInstructions(empty);
+            buildAction(empty);
+            print->initializeFromArchitecture();
+        } catch (const ghidra::LowlevelError& error) {
+            // LowlevelError is not a std::exception; normalize it so frontend callers receive a stage-specific reason.
+            throw std::runtime_error("Native architecture/compiler specification setup failed: " + error.explain);
         }
-        const_cast<ghidra::Translate*>(translate)->setDefaultFloatFormats();
-        ghidra::DocumentStorage empty;
-        buildInstructions(empty);
-        buildAction(empty);
-        print->initializeFromArchitecture();
     }
 
     /// Provides the factory hook for the native Architecture base.
@@ -2587,17 +2692,23 @@ std::expected<Instruction, ProviderError> SleighPcodeProvider::decode(std::uint6
     return result;
 }
 
-/// Initializes process-wide capability registries once before concurrent native sessions are created.
-static void initialize_native_capabilities_once() {
+/// Initializes native identifier and capability registries before any Architecture owns option handlers.
+static void initialize_native_registries_once() {
     static std::once_flag capability_initialization;
-    std::call_once(capability_initialization, [] { ghidra::CapabilityPoint::initializeAll(); });
+    std::call_once(capability_initialization, [] {
+        // OptionDatabase is constructed by Architecture's base before ProviderArchitecture::initialize runs.
+        // Register IDs first so option names such as `readonly` never collapse to the uninitialized ID zero.
+        ghidra::AttributeId::initialize();
+        ghidra::ElementId::initialize();
+        ghidra::CapabilityPoint::initializeAll();
+    });
 }
 
 /// Constructs the provider-backed native decompiler.
 Decompiler::Decompiler(ArchitectureDescription description, std::shared_ptr<PcodeProvider> provider,
                        std::shared_ptr<MemoryProvider> memory) {
     ghidra::forcePrintCLanguageRegistration();
-    initialize_native_capabilities_once();
+    initialize_native_registries_once();
     ProviderContext context;
     context.pcode = std::move(provider);
     context.memory = std::move(memory);
@@ -2607,7 +2718,7 @@ Decompiler::Decompiler(ArchitectureDescription description, std::shared_ptr<Pcod
 /// Constructs the provider-backed native decompiler with all external services.
 Decompiler::Decompiler(ArchitectureDescription description, ProviderContext context) {
     ghidra::forcePrintCLanguageRegistration();
-    initialize_native_capabilities_once();
+    initialize_native_registries_once();
     if (!context.pcode) {
         throw std::invalid_argument("A p-code provider is required");
     }
@@ -3231,6 +3342,83 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             throw;
         }
     }
+    // Preserve the prototype model and parameter decisions made by the native engine. The C printer suppresses a
+    // default convention token, so rendered text alone cannot report the x86-64 Windows model chosen here.
+    const ghidra::FuncProto& recovered_native_prototype = data->getFuncProto();
+    result.recovered_prototype.calling_convention = recovered_native_prototype.getModelName();
+    if (result.recovered_prototype.calling_convention == "default" &&
+        !state_->description.default_calling_convention.empty()) {
+        // The C printer and generic model retain `default`; export the architecture's ABI name for analyzers.
+        result.recovered_prototype.calling_convention = state_->description.default_calling_convention;
+    }
+    result.recovered_prototype.variadic = recovered_native_prototype.isDotdotdot();
+    const auto capture_storage = [](const ghidra::ProtoParameter* parameter) -> std::optional<Storage> {
+        if (parameter == nullptr || parameter->getType() == nullptr || parameter->getSize() <= 0) {
+            return std::nullopt;
+        }
+        const ghidra::Address address = parameter->getAddress();
+        if (address.isInvalid() || address.getSpace() == nullptr ||
+            address.getSpace()->getType() == ghidra::IPTR_JOIN) {
+            // Joined locations cannot be encoded as one Storage record; callers can retain existing piece metadata.
+            return std::nullopt;
+        }
+        return Storage{address.getSpace()->getName(), address.getOffset(),
+                       static_cast<std::uint32_t>(parameter->getSize())};
+    };
+    if (const ghidra::ProtoParameter* output = recovered_native_prototype.getOutput();
+        output != nullptr && output->getType() != nullptr) {
+        result.recovered_prototype.return_type = output->getType()->getName();
+    }
+    if (const auto output_storage = capture_storage(recovered_native_prototype.getOutput())) {
+        result.recovered_prototype.return_storage = output_storage;
+    }
+    const ghidra::int4 recovered_parameter_count = recovered_native_prototype.numParams();
+    result.recovered_prototype.parameters.reserve(static_cast<std::size_t>(std::max(0, recovered_parameter_count)));
+    for (ghidra::int4 index = 0; index < recovered_parameter_count; ++index) {
+        const ghidra::ProtoParameter* parameter = recovered_native_prototype.getParam(index);
+        if (parameter == nullptr || parameter->getType() == nullptr) {
+            continue;
+        }
+        result.recovered_prototype.parameters.push_back({parameter->getName(), parameter->getType()->getName(),
+                                                         capture_storage(parameter), parameter->isThisPointer(),
+                                                         parameter->isHiddenReturn()});
+    }
+    // Ghidra's HighParamID commits input measurements from ParamIDAnalysis(fd, false), not only the final FuncProto.
+    try {
+        const ghidra::ParamIDAnalysis parameter_id_analysis(data, false);
+        for (const ghidra::ParameterMeasureDescription& measure : parameter_id_analysis.input_measurements()) {
+            if (measure.size == 0 || measure.type_name.empty()) {
+                continue;
+            }
+            std::optional<Storage> measure_storage;
+            if (!measure.space.empty()) {
+                measure_storage = Storage{measure.space, measure.offset, measure.size};
+            }
+            result.parameter_id_inputs.push_back({{}, measure.type_name, std::move(measure_storage), false, false});
+        }
+    } catch (const std::exception&) {
+        result.parameter_id_inputs.clear();
+        try {
+            telemetry::log(
+                telemetry::Severity::warning, "decompiler",
+                "Native parameter-measure capture was unavailable for a completed decompilation",
+                std::array{telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
+                           telemetry::Field{"recode.error.category", "parameter_measure_standard_exception"}});
+        } catch (...) {
+            // Telemetry must not turn an optional measurement into a failed decompilation.
+        }
+    } catch (...) {
+        result.parameter_id_inputs.clear();
+        try {
+            telemetry::log(
+                telemetry::Severity::warning, "decompiler",
+                "Native parameter-measure capture was unavailable for a completed decompilation",
+                std::array{telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
+                           telemetry::Field{"recode.error.category", "parameter_measure_unknown_exception"}});
+        } catch (...) {
+            // Telemetry must not turn an optional measurement into a failed decompilation.
+        }
+    }
     // Install provider-owned dynamic constant formats after native action
     // analysis and before C printing. This is the same lifecycle point used by
     // the original `force varnode` and `map convert` interface commands: the
@@ -3338,6 +3526,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             artifact_span.attribute("recode.decompiler.provenance_operation_count",
                                     static_cast<std::int64_t>(result.pcode_provenance.size()));
             artifact_span.result("ok");
+        } catch (const ghidra::LowlevelError& error) {
+            artifact_span.fail("High P-code, CFG, AST, or provenance capture failed");
+            // Preserve Ghidra's plain-struct error detail while identifying the failed frontend stage.
+            throw std::runtime_error("Native artifact capture failed: " + error.explain);
         } catch (...) {
             artifact_span.fail("High P-code, CFG, AST, or provenance capture failed");
             throw;
@@ -3371,6 +3563,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                                      static_cast<std::int64_t>(result.c_source.size()));
             detail::trace_stage_snapshot("c_source", result.c_source, function);
             rendering_span.result("ok");
+        } catch (const ghidra::LowlevelError& error) {
+            rendering_span.fail("C source rendering failed");
+            // Preserve Ghidra's plain-struct error detail while identifying the failed frontend stage.
+            throw std::runtime_error("Native C rendering failed: " + error.explain);
         } catch (...) {
             rendering_span.fail("C source rendering failed");
             throw;
@@ -3411,6 +3607,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                               static_cast<std::int64_t>(result.debug_instruction_mappings.size()));
         detail::trace_stage_snapshot("clang_markup", result.clang_markup, function);
         markup_span.result("ok");
+    } catch (const ghidra::LowlevelError& error) {
+        markup_span.fail("Clang markup rendering or provenance capture failed");
+        // Preserve Ghidra's plain-struct error detail while identifying the failed frontend stage.
+        throw std::runtime_error("Native Clang markup capture failed: " + error.explain);
     } catch (...) {
         markup_span.fail("Clang markup rendering or provenance capture failed");
         throw;

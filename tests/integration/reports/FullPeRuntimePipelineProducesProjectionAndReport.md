@@ -106,7 +106,7 @@
 | ram | 5368713696 | switch_mode |  | false | false | decoded | 9 | ram:5368713696-5368713776 | C source: undefined8 switch_mode(undefined4 param_1) | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713824 | sparse_mode |  | false | false | decoded | 13 | ram:5368713824-5368713862 | <none> | blocks=6, thunk=<none>, variables=0 |
 | ram | 5368713872 | invoke_callback |  | false | false | decoded | 6 | ram:5368713872-5368713892 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713904 | update_entity |  | false | false | decoded | 19 | ram:5368713904-5368713962 | C source: uint8 update_entity(int8 *param_1) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713904 | update_entity |  | false | false | decoded | 19 | ram:5368713904-5368713962 | C source: undefined4 update_entity(int8 *param_1) | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713984 | update_entity_pointer |  | false | false | decoded | 6 | ram:5368713984-5368713999 | C source: undefined8 update_entity_pointer(int8 param_1,int4 param_2) | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368714016 | engine_abort |  | false | false | decoded | 5 | ram:5368714016-5368714036 | C source: void engine_abort(void) | blocks=2, thunk=<none>, variables=0 |
 | ram | 5368714048 | abort_path_one |  | false | false | decoded | 19 | ram:5368714048-5368714095 | <none> | blocks=3, thunk=<none>, variables=0 |
@@ -938,7 +938,7 @@ undefined8 switch_mode(undefined4 param_1)
 
 - Status: `complete`
 - Read revision: 585
-- Signature: `C source: uint8 update_entity(int8 *param_1)`
+- Signature: `C source: undefined4 update_entity(int8 *param_1)`
 - Raw instructions: 19
 - Control-flow chars: 48
 - Switches: 0
@@ -947,18 +947,16 @@ undefined8 switch_mode(undefined4 param_1)
 
 ```c
 
-uint8 update_entity(int8 *param_1)
+undefined4 update_entity(int8 *param_1)
 
 {
-  uint4 uVar1;
+  undefined4 xVar1;
   char *pcVar2;
-  uint8 uVar3;
 
-  uVar1 = (**(code **)*param_1)();
-  uVar3 = (uint8)uVar1;
+  xVar1 = (**(code **)*param_1)();
   pcVar2 = (char *)(**(code **)(*param_1 + 8))(param_1);
   DAT_14000302c = DAT_14000302c ^ (int4)*pcVar2;
-  return uVar3 & 0xffffffff;
+  return xVar1;
 }
 
 ```

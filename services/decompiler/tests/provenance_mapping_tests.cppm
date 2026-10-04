@@ -722,6 +722,10 @@ TEST(DecompilerProvenance, MinimalVoidFunctionHasDebugInstructionSourceAnchor) {
 
     const DecompilationResult result = decompile_sleigh(entry, bytes, bytes.size(), "minimal_void_function", metadata);
 
+    // Missing input measurements must not prevent the native prototype and source-coverage result from being emitted.
+    EXPECT_FALSE(result.c_source.empty());
+    EXPECT_EQ(result.recovered_prototype.return_type, "void");
+    EXPECT_TRUE(result.parameter_id_inputs.empty());
     ASSERT_FALSE(result.raw_instructions.empty());
     ASSERT_EQ(result.debug_instruction_mappings.size(), result.raw_instructions.size());
     const auto& mapping = result.debug_instruction_mappings.front();

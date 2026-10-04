@@ -48,10 +48,13 @@ The selected source mappings are recorded in
 [`../../sleigh_runtime/specifications/README.md`](../../sleigh_runtime/specifications/README.md).
 
 The x86-64 end-to-end regressions in [`decompiler_integration_tests.cppm`](decompiler_integration_tests.cppm) verify that a
-`__fastcall` third parameter is bound to the `R8` register at offset `0x80`, and that an unmatched
-register input at that location is rendered as `in_R8` rather than a raw `in_register_...` name.
-They also verify that all Windows x64 calling-convention choices exposed by the prototype editor
-resolve without an unknown-model warning.
+`__fastcall` third parameter is bound to the `R8` register at offset `0x80`, mixed integer/floating
+arguments use positional GP/XMM slots, and the fifth integer argument starts in stack storage at
+offset 40. They also check that small-aggregate hidden-return rules apply to fastcall but not
+`__thiscall`, Windows `wchar_t` is two bytes, and the default model reports `__fastcall` without
+printing an explicit token. ParamID checks retain measured native float type/storage; the suite also
+verifies readable `in_R8` fallback names and that all Windows x64 calling-convention choices exposed
+by the prototype editor resolve without an unknown-model warning.
 
 The target is registered by [`CMakeLists.txt`](CMakeLists.txt) and is invoked from the parent
 feature build.
