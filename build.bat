@@ -625,7 +625,8 @@ if not exist "%TTD_DEBUGGEE%" (
 "%CMAKE_EXE%" --build "%BUILD_DIR%" --target ttd_recorder_tests --parallel
 if errorlevel 1 exit /b 1
 echo Recording the automatic multi-thread TTD fixture...
-"%CMAKE_EXE%" -E env "TTD_TEST_PROGRAM=%TTD_DEBUGGEE%" TTD_TEST_AUTO_EXIT=1 TTD_KEEP_TRACE=1 ctest --test-dir "%BUILD_DIR%" --output-on-failure -R "^ttd_recorder_tests$"
+rem A focused analysis filter must not prevent the recorder test from generating its shared trace fixture.
+"%CMAKE_EXE%" -E env --unset=GTEST_FILTER "TTD_TEST_PROGRAM=%TTD_DEBUGGEE%" TTD_TEST_AUTO_EXIT=1 TTD_KEEP_TRACE=1 ctest --test-dir "%BUILD_DIR%" --output-on-failure -R "^ttd_recorder_tests$"
 if errorlevel 1 exit /b 1
 if not exist "%TTD_AUTO_TRACE_PATH%" (
     echo ERROR: The recorder did not produce the automatic TTD trace.

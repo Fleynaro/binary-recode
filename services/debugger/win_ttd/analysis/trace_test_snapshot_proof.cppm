@@ -768,9 +768,11 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
     for (std::size_t ordinal = 0U; ordinal < signature.parameters.size(); ++ordinal) {
         const auto& parameter = signature.parameters[ordinal];
         const auto& type = callee.parameter_types[ordinal];
+        // Unknown types with a bounded width preserve register bits but never establish pointer or object identity.
         const bool scalar =
             type.kind == core::DataTypeKind::boolean || type.kind == core::DataTypeKind::signed_integer ||
-            type.kind == core::DataTypeKind::unsigned_integer || type.kind == core::DataTypeKind::enumeration;
+            type.kind == core::DataTypeKind::unsigned_integer || type.kind == core::DataTypeKind::enumeration ||
+            (type.kind == core::DataTypeKind::unknown && type.size > 0U && type.size <= sizeof(std::uint64_t));
         const bool floating_scalar = type.kind == core::DataTypeKind::floating_point &&
                                      (type.size == sizeof(float) || type.size == sizeof(double));
         const bool scalar_pointer =
@@ -870,9 +872,11 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
     for (std::size_t ordinal = 0; ordinal < signature.parameters.size(); ++ordinal) {
         const auto& parameter = signature.parameters[ordinal];
         const auto& type = target.parameter_types[ordinal];
+        // Undefined types are accepted only as bounded positional bits; the later pointer proof remains fail closed.
         const bool scalar =
             type.kind == core::DataTypeKind::boolean || type.kind == core::DataTypeKind::signed_integer ||
-            type.kind == core::DataTypeKind::unsigned_integer || type.kind == core::DataTypeKind::enumeration;
+            type.kind == core::DataTypeKind::unsigned_integer || type.kind == core::DataTypeKind::enumeration ||
+            (type.kind == core::DataTypeKind::unknown && type.size > 0U && type.size <= sizeof(std::uint64_t));
         const bool floating_scalar = type.kind == core::DataTypeKind::floating_point &&
                                      (type.size == sizeof(float) || type.size == sizeof(double));
         const bool scalar_pointer =
@@ -887,9 +891,20 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
             register_size > 8U || parameter.indirect || parameter.storage.size() != 1U ||
             parameter.storage.front().space.name() != "register" ||
             parameter.storage.front().offset != expected_register_offset ||
-            parameter.storage.front().size != register_size)
-            return unsupported("A parameter is not a positional Windows x64 integer/XMM scalar or a pointer to a "
-                               "resolved object type.");
+            parameter.storage.front().size != register_size) {
+            auto rejected_parameter = diagnostic(
+                core::SnapshotDiagnosticCode::unsupported_abi,
+                "A parameter is not a positional Windows x64 integer/XMM scalar or a pointer to a resolved object "
+                "type.",
+                "Use positional scalar values or pointers to resolved objects; unresolved values cannot be used as "
+                "memory roots.");
+            rejected_parameter.parameter_ordinal = static_cast<std::uint32_t>(ordinal);
+            rejected_parameter.parameter_type_kind = type.kind;
+            rejected_parameter.parameter_width = type.size;
+            return std::unexpected(std::move(rejected_parameter));
+        }
+        // Unknown one-to-eight-byte values preserve ABI bits as scalars; the pointer-origin proof deliberately does
+        // not promote them into object roots, so any later dereference remains unsupported.
         plan.parameter_fingerprints.push_back(parameter.type.value());
         plan.parameter_sizes.push_back(register_size);
         plan.parameter_floating_point.push_back(floating_scalar);

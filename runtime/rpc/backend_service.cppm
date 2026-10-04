@@ -1045,7 +1045,17 @@ private:
 
         JsonValue::Array targets;
         targets.reserve(extracted->targets.size());
+        std::size_t unsupported_target_count{};
+        std::size_t failed_target_count{};
+        const core::SnapshotDiagnostic* first_diagnostic{};
+        // A successful RPC can contain unsupported targets, so summarize target status and its first diagnostic.
         for (const auto& result : extracted->targets) {
+            if (result.status == core::contracts::TraceTestSnapshotTargetStatus::unsupported)
+                ++unsupported_target_count;
+            else if (result.status == core::contracts::TraceTestSnapshotTargetStatus::failed)
+                ++failed_target_count;
+            if (first_diagnostic == nullptr && !result.diagnostics.empty())
+                first_diagnostic = std::addressof(result.diagnostics.front());
             const auto function = std::ranges::find_if(query_state_.functions, [&](const auto& candidate) {
                 return candidate.key.entry.offset >= query_state_.preferred_image_base &&
                        candidate.key.entry.offset - query_state_.preferred_image_base == result.target.relative_entry &&
@@ -1097,17 +1107,59 @@ private:
                        static_cast<std::int64_t>(extracted->snapshots_created));
         span.attribute("recode.trace_test_snapshot.unsupported_count",
                        static_cast<std::int64_t>(extracted->invocations_unsupported));
-        span.result(extracted->target_failures == 0U ? "ok" : "partial_failure");
-        telemetry::log(extracted->target_failures == 0U ? telemetry::Severity::info : telemetry::Severity::warning,
-                       "trace_test_snapshot", "TTD function snapshot extraction completed",
-                       std::array{telemetry::Field{"recode.trace_test_snapshot.target_count",
-                                                   static_cast<std::int64_t>(extracted->targets_processed)},
-                                  telemetry::Field{"recode.trace_test_snapshot.created_count",
-                                                   static_cast<std::int64_t>(extracted->snapshots_created)},
-                                  telemetry::Field{"recode.trace_test_snapshot.unsupported_count",
-                                                   static_cast<std::int64_t>(extracted->invocations_unsupported)},
-                                  telemetry::Field{"recode.trace_test_snapshot.failure_count",
-                                                   static_cast<std::int64_t>(extracted->target_failures)}});
+        span.attribute("recode.trace_test_snapshot.unsupported_target_count",
+                       static_cast<std::int64_t>(unsupported_target_count));
+        span.attribute("recode.trace_test_snapshot.failed_target_count",
+                       static_cast<std::int64_t>(failed_target_count));
+        // Separate extraction outcome from RPC transport success so an empty artifact set is visible in telemetry.
+        const std::string_view result_category = failed_target_count > 0U ? "partial_failure"
+                                                 : unsupported_target_count > 0U
+                                                     ? (extracted->snapshots_created == 0U ? "unsupported" : "partial")
+                                                 : extracted->invocations_scanned == 0U ? "no_invocations"
+                                                 : extracted->snapshots_created == 0U   ? "no_snapshots"
+                                                                                        : "ok";
+        // Stable sentinels preserve a bounded attribute shape when the batch has no diagnostic.
+        const auto diagnostic_code =
+            first_diagnostic == nullptr ? std::int64_t{0} : static_cast<std::int64_t>(first_diagnostic->code);
+        const auto diagnostic_parameter_ordinal = first_diagnostic == nullptr || !first_diagnostic->parameter_ordinal
+                                                      ? std::int64_t{-1}
+                                                      : static_cast<std::int64_t>(*first_diagnostic->parameter_ordinal);
+        const auto diagnostic_parameter_type = first_diagnostic == nullptr || !first_diagnostic->parameter_type_kind
+                                                   ? std::string{"none"}
+                                                   : type_wire_kind(*first_diagnostic->parameter_type_kind);
+        const auto diagnostic_parameter_width = first_diagnostic == nullptr || !first_diagnostic->parameter_width
+                                                    ? std::int64_t{0}
+                                                    : static_cast<std::int64_t>(*first_diagnostic->parameter_width);
+        span.attribute("recode.trace_test_snapshot.result_category", result_category);
+        span.attribute("recode.trace_test_snapshot.first_diagnostic_code", diagnostic_code);
+        span.attribute("recode.trace_test_snapshot.first_diagnostic_parameter_ordinal", diagnostic_parameter_ordinal);
+        span.attribute("recode.trace_test_snapshot.first_diagnostic_parameter_type", diagnostic_parameter_type);
+        span.attribute("recode.trace_test_snapshot.first_diagnostic_parameter_width", diagnostic_parameter_width);
+        span.result(result_category);
+        const bool partial_result = unsupported_target_count > 0U || failed_target_count > 0U;
+        telemetry::log(
+            partial_result ? telemetry::Severity::warning : telemetry::Severity::info, "trace_test_snapshot",
+            "TTD function snapshot extraction completed",
+            std::array{telemetry::Field{"recode.trace_test_snapshot.result_category", std::string{result_category}},
+                       telemetry::Field{"recode.trace_test_snapshot.target_count",
+                                        static_cast<std::int64_t>(extracted->targets_processed)},
+                       telemetry::Field{"recode.trace_test_snapshot.created_count",
+                                        static_cast<std::int64_t>(extracted->snapshots_created)},
+                       telemetry::Field{"recode.trace_test_snapshot.unsupported_count",
+                                        static_cast<std::int64_t>(extracted->invocations_unsupported)},
+                       telemetry::Field{"recode.trace_test_snapshot.unsupported_target_count",
+                                        static_cast<std::int64_t>(unsupported_target_count)},
+                       telemetry::Field{"recode.trace_test_snapshot.failed_target_count",
+                                        static_cast<std::int64_t>(failed_target_count)},
+                       telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_code", diagnostic_code},
+                       telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_parameter_ordinal",
+                                        diagnostic_parameter_ordinal},
+                       telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_parameter_type",
+                                        diagnostic_parameter_type},
+                       telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_parameter_width",
+                                        diagnostic_parameter_width},
+                       telemetry::Field{"recode.trace_test_snapshot.failure_count",
+                                        static_cast<std::int64_t>(extracted->target_failures)}});
         return object({{"traceFile", path_utf8(trace.filename())},
                        {"targetsScanned", static_cast<std::int64_t>(functions.size())},
                        {"targetsWithTests", static_cast<std::int64_t>(targets_with_tests)},

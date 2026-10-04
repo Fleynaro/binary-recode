@@ -20,13 +20,16 @@ extern "C" void snapshot_external_mutate(unsigned int* value) noexcept;
 /// Links the blocked helper that permits a distinct trace thread to mutate a watched global root.
 extern "C" void snapshot_concurrent_wait() noexcept;
 
-/// Computes a stable value using only two Windows x64 integer-register arguments.
-/// @param left First unsigned value passed in RCX.
-/// @param right Second unsigned value passed in RDX and multiplied before addition.
+/// Computes a stable value while ignoring an opaque first register argument, matching the unresolved `undefined8`
+/// parameter shape that generated function snapshots must preserve.
+/// @param opaque First eight-byte value passed in RCX and intentionally unused by the target body.
+/// @param left First arithmetic value passed in RDX.
+/// @param right Second arithmetic value passed in R8.
 /// @return The exact result captured from the target's EAX/RAX return register.
-extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_add(unsigned int left,
-                                                                                unsigned int right) noexcept {
-    return left + right * 3U;
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_add(unsigned long long opaque, unsigned int left, unsigned int right) noexcept {
+    static_cast<void>(opaque);
+    return left + right;
 }
 
 /// Computes a deterministic double result through the Windows x64 positional XMM argument and return registers.

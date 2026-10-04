@@ -80,7 +80,74 @@ public:
                                       static_cast<std::int64_t>(result->snapshots_created));
                 worker_span.attribute("recode.trace_test_snapshot.unsupported_count",
                                       static_cast<std::int64_t>(result->invocations_unsupported));
-                worker_span.result("ok");
+                std::size_t unsupported_target_count{};
+                std::size_t failed_target_count{};
+                const snapshot_core::SnapshotDiagnostic* first_diagnostic{};
+                // Aggregate target outcomes once so a completed task can report unsupported work as its own result.
+                for (const auto& target : result->targets) {
+                    if (target.status == snapshot_core::contracts::TraceTestSnapshotTargetStatus::unsupported)
+                        ++unsupported_target_count;
+                    else if (target.status == snapshot_core::contracts::TraceTestSnapshotTargetStatus::failed)
+                        ++failed_target_count;
+                    if (first_diagnostic == nullptr && !target.diagnostics.empty())
+                        first_diagnostic = std::addressof(target.diagnostics.front());
+                }
+                // Keep extraction outcome distinct from worker completion and RPC transport status.
+                const std::string_view result_category =
+                    failed_target_count > 0U            ? "partial_failure"
+                    : unsupported_target_count > 0U     ? (result->snapshots_created == 0U ? "unsupported" : "partial")
+                    : result->invocations_scanned == 0U ? "no_invocations"
+                    : result->snapshots_created == 0U   ? "no_snapshots"
+                                                        : "ok";
+                // Stable sentinels preserve a bounded attribute shape when the batch has no diagnostic.
+                const auto diagnostic_code =
+                    first_diagnostic == nullptr ? std::int64_t{0} : static_cast<std::int64_t>(first_diagnostic->code);
+                const auto diagnostic_parameter_ordinal =
+                    first_diagnostic == nullptr || !first_diagnostic->parameter_ordinal
+                        ? std::int64_t{-1}
+                        : static_cast<std::int64_t>(*first_diagnostic->parameter_ordinal);
+                const auto diagnostic_parameter_type =
+                    first_diagnostic == nullptr || !first_diagnostic->parameter_type_kind
+                        ? std::string{"none"}
+                        : snapshot_core::events::data_type_kind_name(*first_diagnostic->parameter_type_kind);
+                const auto diagnostic_parameter_width =
+                    first_diagnostic == nullptr || !first_diagnostic->parameter_width
+                        ? std::int64_t{0}
+                        : static_cast<std::int64_t>(*first_diagnostic->parameter_width);
+                worker_span.attribute("recode.trace_test_snapshot.unsupported_target_count",
+                                      static_cast<std::int64_t>(unsupported_target_count));
+                worker_span.attribute("recode.trace_test_snapshot.failed_target_count",
+                                      static_cast<std::int64_t>(failed_target_count));
+                worker_span.attribute("recode.trace_test_snapshot.result_category", result_category);
+                worker_span.attribute("recode.trace_test_snapshot.first_diagnostic_code", diagnostic_code);
+                worker_span.attribute("recode.trace_test_snapshot.first_diagnostic_parameter_ordinal",
+                                      diagnostic_parameter_ordinal);
+                worker_span.attribute("recode.trace_test_snapshot.first_diagnostic_parameter_type",
+                                      diagnostic_parameter_type);
+                worker_span.attribute("recode.trace_test_snapshot.first_diagnostic_parameter_width",
+                                      diagnostic_parameter_width);
+                worker_span.result(result_category);
+                // One bounded warning summarizes a degraded batch; per-invocation values and trace contents stay out
+                // of telemetry so repeated calls cannot create high-cardinality attributes.
+                if (unsupported_target_count > 0U || failed_target_count > 0U)
+                    operation_telemetry::log(
+                        operation_telemetry::Severity::warning, "trace_test_snapshot",
+                        "TTD snapshot batch completed with unsupported or failed targets",
+                        std::array{
+                            operation_telemetry::Field{"recode.trace_test_snapshot.result_category",
+                                                       std::string{result_category}},
+                            operation_telemetry::Field{"recode.trace_test_snapshot.unsupported_target_count",
+                                                       static_cast<std::int64_t>(unsupported_target_count)},
+                            operation_telemetry::Field{"recode.trace_test_snapshot.failed_target_count",
+                                                       static_cast<std::int64_t>(failed_target_count)},
+                            operation_telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_code",
+                                                       diagnostic_code},
+                            operation_telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_parameter_ordinal",
+                                                       diagnostic_parameter_ordinal},
+                            operation_telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_parameter_type",
+                                                       diagnostic_parameter_type},
+                            operation_telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_parameter_width",
+                                                       diagnostic_parameter_width}});
                 return result;
 #endif
             });

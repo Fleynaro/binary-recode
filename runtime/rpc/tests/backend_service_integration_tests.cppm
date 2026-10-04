@@ -967,6 +967,25 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     expect_rpc_error([&] { return service().handle("instruction/delete", object({})); }, -32001, "not yet supported");
 }
 
+/// Verifies runtime RPC preserves the unknown eight-byte first argument on the analyzer fixture's `add` function.
+TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataRetainsUndefinedEightAbiWidth) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140001070");
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_EQ(function.at("name").string(), "add");
+    const auto& parameters = function.at("prototype").at("parameters").array();
+    ASSERT_EQ(parameters.size(), 3U);
+    EXPECT_EQ(parameters[0].at("displayType").string(), "undefined8");
+    EXPECT_EQ(parameters[0].at("typeId").string(), "type.undefined8");
+    EXPECT_EQ(parameters[0].at("ordinal").integer(), 0);
+    EXPECT_EQ(parameters[1].at("displayType").string(), "int4");
+    EXPECT_EQ(parameters[2].at("displayType").string(), "int4");
+
+    const auto unknown_type = find_type_summary(service().handle("types/get", object({})), "type.undefined8");
+    EXPECT_EQ(unknown_type.at("kind").string(), "unknown");
+    EXPECT_EQ(unknown_type.at("size").integer(), 8);
+}
+
 /// Verifies a conditional branch produces distinct CFG blocks, edges, and instruction ownership over RPC.
 TEST_F(BackendServiceIntegrationTest, CfgQuerySplitsConditionalBranchAndMapsOwnedInstructions) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

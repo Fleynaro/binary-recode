@@ -4,6 +4,7 @@
 export module recode.core.function_test_snapshot;
 
 import std;
+import recode.core.data_type;
 import recode.core.diagnostics;
 
 export namespace recode::core {
@@ -262,6 +263,12 @@ struct SnapshotDiagnostic {
     std::string message;
     /// Action a user can take, such as editing the function or regenerating snapshots.
     std::string remediation;
+    /// Zero-based ABI parameter ordinal when the diagnostic identifies one argument.
+    std::optional<std::uint32_t> parameter_ordinal;
+    /// Canonical type category for the identified parameter, without its user-defined type name.
+    std::optional<DataTypeKind> parameter_type_kind;
+    /// Declared storage width in bytes for the identified parameter.
+    std::optional<std::uint32_t> parameter_width;
 };
 
 /// Contains the versioned portable record for exactly one observed invocation.

@@ -39,11 +39,11 @@ namespace {
 #endif
 }
 
-/// Builds one analyzed pure scalar target with the Windows x64 parameter register layout from the Ghidra cspec.
+/// Builds one analyzed pure scalar target with an opaque first Windows x64 register value followed by two integers.
 /// @param executable Fixture PE image used to derive the stable module identity.
 /// @param output_directory Isolated destination for this target's invocation snapshots.
 /// @param relative_entry Image-relative RVA of the exported scalar target.
-/// @return A two-argument Windows x64 integer target whose return boundary is decoded by Sleigh metadata.
+/// @return A three-argument Windows x64 target whose first unknown value is captured as raw scalar bits.
 [[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
 make_scalar_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
                    std::uint64_t relative_entry) {
@@ -55,14 +55,18 @@ make_scalar_target(const std::filesystem::path& executable, const std::filesyste
     function.signature = core::FunctionSignature{
         .parameters =
             {
-                core::FunctionParameter{.name = "left",
-                                        .type = core::DataTypeId{"u32"},
-                                        .storage = {core::StorageLocation{"register", 8U, 4U}},
+                core::FunctionParameter{.name = "opaque",
+                                        .type = core::DataTypeId{"undefined8"},
+                                        .storage = {core::StorageLocation{"register", 8U, 8U}},
                                         .ordinal = 0U},
-                core::FunctionParameter{.name = "right",
+                core::FunctionParameter{.name = "left",
                                         .type = core::DataTypeId{"u32"},
                                         .storage = {core::StorageLocation{"register", 16U, 4U}},
                                         .ordinal = 1U},
+                core::FunctionParameter{.name = "right",
+                                        .type = core::DataTypeId{"u32"},
+                                        .storage = {core::StorageLocation{"register", 128U, 4U}},
+                                        .ordinal = 2U},
             },
         .return_type = core::DataTypeId{"u32"},
         .return_storage = {core::StorageLocation{"register", 0U, 4U}},
@@ -75,7 +79,9 @@ make_scalar_target(const std::filesystem::path& executable, const std::filesyste
     instruction.provenance = "sleigh-fixture-contract";
     instruction.pcode.instruction = entry;
     instruction.pcode.operations = {
-        core::PcodeOp{core::PcodeOpcode::int_add, std::nullopt, {}},
+        core::PcodeOp{core::PcodeOpcode::int_add,
+                      core::StorageLocation{"unique", 0x2000U, 4U},
+                      {core::StorageLocation{"register", 16U, 4U}, core::StorageLocation{"register", 128U, 4U}}},
         core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}},
     };
     instruction.flow.kind = core::FlowKind::return_op;
@@ -89,9 +95,10 @@ make_scalar_target(const std::filesystem::path& executable, const std::filesyste
         .pointer_width = 64U,
         .byte_order = core::SnapshotByteOrder::little_endian,
         .calling_convention = "windows-x64",
-        .prototype_fingerprint = "snapshot_add(u32,u32)->u32-v1",
+        .prototype_fingerprint = "snapshot_add(undefined8,u32,u32)->u32-v1",
         .parameter_types =
             {
+                core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unknown, 8U, false},
                 core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false},
                 core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false},
             },
@@ -1100,11 +1107,16 @@ TEST(WinTtdFunctionTestSnapshot, CapturesPureScalarAndReportsUnsupportedTargetIn
     const auto snapshot_text =
         std::string{std::istreambuf_iterator<char>{snapshot_stream}, std::istreambuf_iterator<char>{}};
     const auto snapshot = nlohmann::json::parse(snapshot_text);
-    ASSERT_EQ(snapshot.at("arguments").size(), 2U);
-    EXPECT_EQ(snapshot.at("arguments")[0].at("bytes")[0], 6U);
-    EXPECT_EQ(snapshot.at("arguments")[1].at("bytes")[0], 9U);
+    ASSERT_EQ(snapshot.at("arguments").size(), 3U);
+    EXPECT_EQ(snapshot.at("arguments")[0].at("kind"), "scalar");
+    EXPECT_EQ(snapshot.at("arguments")[0].at("typeFingerprint"), "undefined8");
+    ASSERT_EQ(snapshot.at("arguments")[0].at("bytes").size(), 8U);
+    EXPECT_EQ(snapshot.at("arguments")[0].at("bytes")[0], 0x08U);
+    EXPECT_EQ(snapshot.at("arguments")[0].at("bytes")[7], 0xA1U);
+    EXPECT_EQ(snapshot.at("arguments")[1].at("bytes")[0], 6U);
+    EXPECT_EQ(snapshot.at("arguments")[2].at("bytes")[0], 9U);
     ASSERT_TRUE(snapshot.at("expectedReturn").is_object());
-    EXPECT_EQ(snapshot.at("expectedReturn").at("bytes")[0], 33U);
+    EXPECT_EQ(snapshot.at("expectedReturn").at("bytes")[0], 15U);
 
     const auto& recursive_result = result->targets[1];
     ASSERT_EQ(recursive_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
@@ -1353,6 +1365,33 @@ TEST(WinTtdFunctionTestSnapshot, CapturesPureScalarAndReportsUnsupportedTargetIn
         return item.code == core::SnapshotDiagnosticCode::non_hermetic_state &&
                item.message.find("Another trace thread wrote memory reachable") != std::string::npos;
     }));
+
+    // Unknown-type values remain opaque scalars; changing a pointer root to `undefined8` must not make a dereference
+    // appear hermetic when the proof no longer has a resolved object identity.
+    auto unresolved_pointer = make_pointer_target(executable, output_root / "snapshot_unknown_pointer", pointer_rva);
+    unresolved_pointer.function.signature->parameters[0].type = core::DataTypeId{"undefined8"};
+    unresolved_pointer.parameter_types[0] =
+        core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unknown, 8U, false};
+    unresolved_pointer.prototype_fingerprint = "snapshot_increment(undefined8)->u32-v1";
+    core::contracts::TraceTestSnapshotRequest unresolved_pointer_request;
+    unresolved_pointer_request.trace_path = trace;
+    unresolved_pointer_request.targets.push_back(std::move(unresolved_pointer));
+    core::contracts::OperationContext unresolved_pointer_context;
+    unresolved_pointer_context.operation_id = core::OperationId{"snapshot-unknown-pointer-rejection"};
+    const auto unresolved_pointer_result = (*service)
+                                               ->create_function_test_snapshots(std::move(unresolved_pointer_request),
+                                                                                std::move(unresolved_pointer_context))
+                                               .get();
+    ASSERT_TRUE(unresolved_pointer_result) << unresolved_pointer_result.error().message;
+    ASSERT_EQ(unresolved_pointer_result->targets.size(), 1U);
+    EXPECT_EQ(unresolved_pointer_result->targets[0].status,
+              core::contracts::TraceTestSnapshotTargetStatus::unsupported);
+    EXPECT_EQ(unresolved_pointer_result->targets[0].snapshots_created, 0U);
+    EXPECT_TRUE(std::ranges::any_of(unresolved_pointer_result->targets[0].diagnostics, [](const auto& item) {
+        return item.code == core::SnapshotDiagnosticCode::unsupported_abi &&
+               item.message.find("not rooted in a supported scalar function-pointer argument") != std::string::npos;
+    }));
+    EXPECT_FALSE(std::filesystem::exists(output_root / "snapshot_unknown_pointer"));
     std::filesystem::remove_all(output_root, ignored);
 #endif
 }

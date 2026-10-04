@@ -72,8 +72,12 @@ volatile std::uintptr_t g_snapshot_pointer_return_sink{};
 /// Keeps the rejected cross-thread-mutation fixture result observable in the recorded trace.
 volatile std::uint32_t g_snapshot_concurrent_sink{};
 
-// Links the optimized noinline scalar target compiled in debugger_snapshot_function.cpp.
-extern "C" unsigned int snapshot_add(unsigned int left, unsigned int right) noexcept;
+/// Links the optimized noinline target whose first ABI value is opaque and unused by its arithmetic body.
+/// @param opaque Eight-byte first value passed in RCX; its bits are recorded but not consumed.
+/// @param left First sum input passed in RDX.
+/// @param right Second sum input passed in R8.
+/// @return The sum of the two arithmetic inputs, captured from EAX.
+extern "C" unsigned int snapshot_add(unsigned long long opaque, unsigned int left, unsigned int right) noexcept;
 /// Links the recursive scalar target from the separately compiled snapshot fixture.
 extern "C" unsigned int snapshot_recursive_sum(unsigned int value) noexcept;
 /// Links the XMM-register fixture used to validate binary64 argument and return capture.
@@ -210,8 +214,8 @@ extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) 
     if (!auto_exit)
         debugger_ready_break();
     debugger_test_entry();
-    // Exercises a deterministic leaf function whose input and return registers can become an isolated snapshot.
-    g_snapshot_sink = snapshot_add(6U, 9U);
+    // Exercises a deterministic leaf function with an unused eight-byte first argument and a two-value sum.
+    g_snapshot_sink = snapshot_add(0xA1B2C3D4E5F60708ULL, 6U, 9U);
     g_snapshot_recursive_sink = snapshot_recursive_sum(3U);
     g_snapshot_float_sink = snapshot_add_float(2.0, 1.0);
     unsigned int snapshot_indexed_values[4]{6U, 9U, 12U, 15U};
