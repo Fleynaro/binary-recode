@@ -31,6 +31,7 @@ import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.trace_recording;
 import recode.service.debugger.win_ttd.recorder;
+import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_extractor;
 import analyzer;
 import std;
 
@@ -43,6 +44,7 @@ namespace project = recode::runtime::project;
 namespace telemetry = recode::runtime::telemetry;
 namespace trace_model = recode::core::trace_recording;
 namespace ttd_recorder = recode::services::debugger::win_ttd::recorder;
+namespace ttd_analysis = recode::services::debugger::win_ttd::analysis;
 namespace source = recode::runtime::rpc::service::source;
 using recode::runtime::rpc::TraceRecordingCoordinator;
 using recode::runtime::rpc::service::AnalysisRpcService;
@@ -80,7 +82,7 @@ public:
     /// @param debugger_hosting Worker-hosting mode used to create debugger sessions.
     explicit BackendService(DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers)
         : runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting),
-          trace_recording_(create_trace_recorder()) {}
+          trace_recording_(create_trace_recorder()), trace_test_snapshots_(create_trace_test_snapshot_service()) {}
 
     /// Closes the active project before the runtime worker pool is destroyed.
     ~BackendService() {
@@ -129,6 +131,8 @@ public:
         }
         if (method.starts_with("traceRecorder/"))
             return trace_recording_rpc(method, params);
+        if (method.starts_with("traceTestSnapshot/"))
+            return trace_test_snapshot_rpc(method, params);
         if (method.starts_with("debug/")) {
             auto result = debug_sessions_.handle(method, params);
             if (method == "debug/launch" || method == "debug/attach") {
@@ -256,9 +260,279 @@ private:
         return std::move(*recorder);
     }
 
+    /// Creates the optional Windows TTD extractor behind the portable core contract.
+    /// @return A service whose requests report unsupported when the Replay SDK is unavailable.
+    [[nodiscard]] static std::shared_ptr<core::contracts::ITraceTestSnapshotService>
+    create_trace_test_snapshot_service() {
+        const auto service = ttd_analysis::create_win_ttd_function_test_snapshot_service();
+        if (!service)
+            throw std::runtime_error{"The Windows TTD snapshot service could not be initialized."};
+        return *service;
+    }
+
     /// Converts a UTF-8 RPC path to the current platform's filesystem representation.
     [[nodiscard]] static std::filesystem::path trace_path(std::string_view value) {
         return std::filesystem::u8path(value.begin(), value.end());
+    }
+
+    /// Checks canonical path containment before an RPC-supplied file is opened or generated state is written.
+    /// @param parent Canonical directory that owns the permitted subtree.
+    /// @param candidate Canonical file or directory to validate.
+    /// @return True when candidate is strictly beneath parent and has no parent traversal component.
+    [[nodiscard]] static bool path_is_within(const std::filesystem::path& parent,
+                                             const std::filesystem::path& candidate) {
+        const auto relative = candidate.lexically_relative(parent);
+        if (relative.empty() || relative.is_absolute())
+            return false;
+        return std::ranges::none_of(relative, [](const auto& component) { return component == ".."; });
+    }
+
+    /// Computes the backend-owned prototype token used to reject stale generated snapshots.
+    /// @param signature Canonical function signature including ordered ABI storage assignments.
+    /// @return Stable FNV-1a token for the return type, parameter types, calling convention, and ABI shape.
+    [[nodiscard]] static std::string prototype_fingerprint(const core::FunctionSignature& signature) {
+        std::string normalized = "recode-snapshot-abi-v1|";
+        const auto append = [&normalized](std::string_view value) {
+            normalized += std::to_string(value.size());
+            normalized.push_back(':');
+            normalized.append(value);
+            normalized.push_back('|');
+        };
+        const auto append_storage = [&append](const std::vector<core::StorageLocation>& storage) {
+            append(std::to_string(storage.size()));
+            for (const auto& location : storage) {
+                append(location.space.name());
+                append(std::to_string(location.offset));
+                append(std::to_string(location.size));
+            }
+        };
+        append(signature.return_type.value());
+        append_storage(signature.return_storage);
+        append(signature.calling_convention.name);
+        append(signature.calling_convention.compiler_spec_id);
+        append(signature.variadic ? "1" : "0");
+        append(signature.this_call ? "1" : "0");
+        append(signature.no_return ? "1" : "0");
+        for (const auto& parameter : signature.parameters) {
+            append(parameter.type.value());
+            append(parameter.indirect ? "1" : "0");
+            append_storage(parameter.storage);
+        }
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const unsigned char byte : normalized) {
+            hash ^= byte;
+            hash *= 1099511628211ULL;
+        }
+        return std::format("fnv1a64:{:016x}", hash);
+    }
+
+    /// Resolves the selected finalized trace and rejects symlinks or files outside the project trace catalog.
+    /// @param value UTF-8 trace path supplied by the VS Code trace picker.
+    /// @return Canonical `.run` file path within the active project's `recode/traces` directory.
+    /// @throws RpcError When the file is missing, unfinished, linked, or outside the project trace catalog.
+    [[nodiscard]] std::filesystem::path validated_snapshot_trace(std::string_view value) const {
+        if (!project_state_.facade)
+            throw RpcError{-32001, "No project is open."};
+        std::error_code error;
+        const auto generated_root =
+            std::filesystem::canonical(std::filesystem::path{project_state_.descriptor.rootPath} / "recode", error);
+        if (error)
+            throw RpcError{-32001, "The generated ReCode source root is unavailable."};
+        const auto trace_root = generated_root / "traces";
+        const auto trace_root_status = std::filesystem::symlink_status(trace_root, error);
+        if (error || std::filesystem::is_symlink(trace_root_status) ||
+            !std::filesystem::is_directory(trace_root_status))
+            throw RpcError{-32602, "Snapshot traces must be stored under the project's recode/traces directory."};
+        auto candidate = trace_path(value);
+        auto extension = candidate.extension().string();
+        std::ranges::transform(extension, extension.begin(),
+                               [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+        if (extension != ".run")
+            throw RpcError{-32602, "Select a finalized .run trace file."};
+        const auto candidate_status = std::filesystem::symlink_status(candidate, error);
+        if (error || std::filesystem::is_symlink(candidate_status) ||
+            !std::filesystem::is_regular_file(candidate_status))
+            throw RpcError{-32602, "The selected trace must be a regular file and cannot be a symbolic link."};
+        const auto canonical_root = std::filesystem::canonical(trace_root, error);
+        if (error)
+            throw RpcError{-32602, "The project's trace directory could not be resolved."};
+        const auto canonical_candidate = std::filesystem::canonical(candidate, error);
+        if (error || !path_is_within(canonical_root, canonical_candidate))
+            throw RpcError{-32602, "The selected trace is outside the project's recode/traces directory."};
+        return canonical_candidate;
+    }
+
+    /// Builds one extraction target solely from current backend analysis and an existing editable test folder.
+    /// @param function Canonical analyzed function selected by stable backend identity.
+    /// @param query Read-only canonical project view used to resolve parameter and return types.
+    /// @param create_test_folder Whether the backend may create the implied generated `build/tests` directory.
+    /// @return Fully validated TTD target, or no value when bulk selection should skip a function without tests.
+    /// @throws RpcError When metadata is stale, a path escapes the function's generated tree, or filesystem access
+    /// fails.
+    [[nodiscard]] std::optional<core::contracts::TraceTestSnapshotTarget>
+    trace_test_snapshot_target(const core::FunctionSnapshot& function,
+                               const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                               bool create_test_folder) const {
+        const auto generated_root = std::filesystem::path{project_state_.descriptor.rootPath} / "recode";
+        const auto function_root =
+            generated_root / "functions" / source::GeneratedSourceRepository::function_source_name(function);
+        const auto build_root = function_root / "build";
+        const auto test_root = build_root / "tests";
+        std::error_code error;
+        for (const auto& path : {function_root, build_root, test_root}) {
+            const auto status = std::filesystem::symlink_status(path, error);
+            if (!error && std::filesystem::is_symlink(status))
+                throw RpcError{-32602, "Generated function test paths cannot contain symbolic links."};
+            if (error == std::errc::no_such_file_or_directory) {
+                error.clear();
+                if (!create_test_folder)
+                    return std::nullopt;
+                continue;
+            }
+            if (error)
+                throw RpcError{-32001, "Unable to inspect the generated function test folder."};
+        }
+        if (create_test_folder)
+            std::filesystem::create_directories(test_root, error);
+        if (error)
+            throw RpcError{-32001, "Unable to create the generated function test folder."};
+        const auto test_status = std::filesystem::symlink_status(test_root, error);
+        if (error || std::filesystem::is_symlink(test_status) || !std::filesystem::is_directory(test_status))
+            return std::nullopt;
+        const auto canonical_generated = std::filesystem::canonical(generated_root, error);
+        if (error)
+            throw RpcError{-32001, "The generated ReCode source root is unavailable."};
+        const auto canonical_tests = std::filesystem::canonical(test_root, error);
+        if (error || !path_is_within(canonical_generated, canonical_tests))
+            throw RpcError{-32602, "The generated function test folder resolves outside the ReCode source tree."};
+        if (!function.signature)
+            throw RpcError{-32602,
+                           "The function has no analyzed prototype. Refresh its signature before creating tests."};
+        auto signature = *function.signature;
+        const auto prototype = prototype_fingerprint(signature);
+        // Resolve one ABI type and its immediate pointee so the TTD service can accept only explicitly bounded
+        // pointer-to-scalar access; nested pointers and aggregates remain visible as unsupported types.
+        const auto type_for = [&](std::string type_id) {
+            core::contracts::TraceTestSnapshotAbiType result;
+            for (std::size_t depth = 0; depth < 16U; ++depth) {
+                const auto type = query->data_type(type_id);
+                if (!type)
+                    return result;
+                if (type->kind == core::DataTypeKind::typedef_type && !type->element_type.empty()) {
+                    type_id = type->element_type;
+                    continue;
+                }
+                result.kind = type->kind;
+                result.size = type->size;
+                result.signed_value = type->signed_value;
+                if (type->kind == core::DataTypeKind::pointer && !type->element_type.empty()) {
+                    auto pointee_id = type->element_type;
+                    for (std::size_t pointee_depth = 0; pointee_depth < 16U; ++pointee_depth) {
+                        const auto pointee = query->data_type(pointee_id);
+                        if (!pointee)
+                            break;
+                        if (pointee->kind == core::DataTypeKind::typedef_type && !pointee->element_type.empty()) {
+                            pointee_id = pointee->element_type;
+                            continue;
+                        }
+                        result.pointee_kind = pointee->kind;
+                        result.pointee_size = pointee->size;
+                        result.pointee_alignment = pointee->alignment;
+                        result.pointee_signed = pointee->signed_value;
+                        result.pointee_fingerprint = pointee_id;
+                        break;
+                    }
+                }
+                return result;
+            }
+            return result;
+        };
+        std::vector<core::contracts::TraceTestSnapshotAbiType> parameter_types;
+        parameter_types.reserve(signature.parameters.size());
+        for (const auto& parameter : signature.parameters)
+            parameter_types.push_back(type_for(parameter.type.value()));
+
+        const auto binary = std::filesystem::path{project_state_.descriptor.binaryPath};
+        const auto module = binary.filename().string();
+        if (function.key.entry.offset < query_state_.preferred_image_base)
+            throw RpcError{-32602, "The function entry cannot be normalized to the analyzed image RVA."};
+        const auto instruction_owner = query_state_.function_index_by_entry.find(function.key.entry);
+        if (instruction_owner == query_state_.function_index_by_entry.end())
+            throw RpcError{-32602, "The analyzed function instruction index is stale. Reload the project and retry."};
+        std::vector<core::Instruction> instructions;
+        for (const auto index : query_state_.function_instruction_indices[instruction_owner->second]) {
+            if (index >= query_state_.instructions.size())
+                throw RpcError{-32001, "The analyzed function instruction index is inconsistent."};
+            auto instruction = query_state_.instructions[index];
+            if (instruction.pcode.operations.empty() && project_state_.facade && !instruction.bytes.empty()) {
+                const core::contracts::DecodeRequest decode_request{instruction.key.address, instruction.bytes,
+                                                                    instruction_processor_context()};
+                const auto decoded = project_state_.facade->decode_instruction(decode_request);
+                if (decoded)
+                    instruction = core::materialize_decoded_instruction(*decoded, instruction.key.address);
+            }
+            instructions.push_back(std::move(instruction));
+        }
+
+        auto snapshot_directory = test_root / "snapshots";
+        std::filesystem::create_directories(snapshot_directory, error);
+        if (error)
+            throw RpcError{-32001, "Unable to create the generated snapshot output directory."};
+        const auto snapshot_status = std::filesystem::symlink_status(snapshot_directory, error);
+        if (error || std::filesystem::is_symlink(snapshot_status) || !std::filesystem::is_directory(snapshot_status))
+            throw RpcError{-32602, "The snapshot output directory must be a regular generated test directory."};
+        const auto canonical_snapshots = std::filesystem::canonical(snapshot_directory, error);
+        if (error || !path_is_within(canonical_tests, canonical_snapshots))
+            throw RpcError{-32602, "The snapshot output directory resolves outside its generated test folder."};
+        const auto pointer_width = static_cast<std::uint8_t>(
+            project_state_.descriptor.architecture.find("64") != std::string::npos ? 64U : 32U);
+        // The SDK accepts a normalized ABI name; preserve the analyzed spelling separately in the prototype hash.
+        const auto& analyzed_calling_convention = signature.calling_convention.name;
+        const auto snapshot_calling_convention =
+            pointer_width == 64U &&
+                    (analyzed_calling_convention == "__fastcall" || analyzed_calling_convention == "windows-x64" ||
+                     analyzed_calling_convention == "win64")
+                ? std::string{"windows-x64"}
+                : analyzed_calling_convention;
+        auto return_type = type_for(signature.return_type.value());
+        std::vector<core::contracts::TraceTestSnapshotCallTarget> call_targets;
+        std::set<std::uint64_t> included_callees;
+        for (const auto& instruction : instructions) {
+            if ((instruction.flow.kind != core::FlowKind::call &&
+                 instruction.flow.kind != core::FlowKind::conditional_call) ||
+                !instruction.flow.target)
+                continue;
+            const auto callee = query->function_at(*instruction.flow.target);
+            if (!callee || !callee->signature || callee->key.entry.offset < query_state_.preferred_image_base)
+                continue;
+            const auto callee_rva = callee->key.entry.offset - query_state_.preferred_image_base;
+            if (!included_callees.insert(callee_rva).second)
+                continue;
+            std::vector<core::contracts::TraceTestSnapshotAbiType> callee_parameter_types;
+            callee_parameter_types.reserve(callee->signature->parameters.size());
+            for (const auto& parameter : callee->signature->parameters)
+                callee_parameter_types.push_back(type_for(parameter.type.value()));
+            call_targets.push_back(core::contracts::TraceTestSnapshotCallTarget{
+                .identity = {module, callee_rva},
+                .signature = *callee->signature,
+                .parameter_types = std::move(callee_parameter_types),
+                .return_type = type_for(callee->signature->return_type.value()),
+            });
+        }
+        return core::contracts::TraceTestSnapshotTarget{
+            .function = function,
+            .identity =
+                core::SnapshotFunctionIdentity{module, function.key.entry.offset - query_state_.preferred_image_base},
+            .architecture = project_state_.descriptor.architecture,
+            .pointer_width = pointer_width,
+            .byte_order = core::SnapshotByteOrder::little_endian,
+            .calling_convention = snapshot_calling_convention,
+            .prototype_fingerprint = prototype,
+            .parameter_types = std::move(parameter_types),
+            .return_type = return_type,
+            .call_targets = std::move(call_targets),
+            .instructions = std::move(instructions),
+            .snapshot_directory = std::move(snapshot_directory)};
     }
 
     /// Converts a filesystem path to UTF-8 for stable frontend transport.
@@ -677,6 +951,163 @@ private:
         throw RpcError{-32601, "Unknown trace recorder method: " + std::string(method)};
     }
 
+    /// Creates one or a bulk set of isolated snapshots from the selected project trace.
+    /// @param method RPC operation selecting one function or every existing generated test project.
+    /// @param params Validated trace path, optional function identity, and optional invocation bound.
+    /// @return Aggregate counts and stable per-function diagnostics for the extraction operation.
+    /// @throws RpcError When project state, trace scope, test projects, or ordered replay is invalid.
+    [[nodiscard]] JsonValue trace_test_snapshot_rpc(std::string_view method, const JsonValue& params) {
+        if (method != "traceTestSnapshot/create" && method != "traceTestSnapshot/createAll")
+            throw RpcError{-32601, "Unknown function snapshot method: " + std::string(method)};
+        if (!project_state_.facade)
+            throw RpcError{-32001, "No project is open."};
+        telemetry::Span span{"rpc.trace_test_snapshot", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "rpc"};
+        const auto trace = validated_snapshot_trace(required_string(params, "tracePath"));
+        std::uint64_t invocation_limit{};
+        if (const auto* limit = params.find("limit"); limit != nullptr) {
+            if (!std::holds_alternative<std::int64_t>(limit->storage()) || limit->integer() < 0 ||
+                limit->integer() > 100000)
+                throw RpcError{-32602, "Snapshot invocation limit must be an integer from 0 through 100000."};
+            invocation_limit = static_cast<std::uint64_t>(limit->integer());
+        }
+        const auto query = project_state_.facade->query();
+        std::vector<const core::FunctionSnapshot*> functions;
+        if (method == "traceTestSnapshot/create") {
+            functions.push_back(std::addressof(find_function(required_string(params, "functionId"))));
+        } else {
+            functions.reserve(query_state_.functions.size());
+            for (const auto& function : query_state_.functions)
+                functions.push_back(std::addressof(function));
+        }
+
+        core::contracts::TraceTestSnapshotRequest request;
+        request.trace_path = trace;
+        request.invocation_limit_per_target = invocation_limit;
+        request.targets.reserve(functions.size());
+        for (const auto* function : functions) {
+            auto target = trace_test_snapshot_target(*function, query, false);
+            if (!target)
+                continue;
+            request.targets.push_back(std::move(*target));
+        }
+        if (request.targets.empty()) {
+            if (method == "traceTestSnapshot/create")
+                throw RpcError{-32602, "Create tests for this editable function before generating snapshots."};
+            span.attribute("recode.trace_test_snapshot.target_count", std::int64_t{0});
+            span.result("no_test_projects");
+            return object({{"traceFile", path_utf8(trace.filename())},
+                           {"targetsScanned", static_cast<std::int64_t>(functions.size())},
+                           {"targetsWithTests", std::int64_t{0}},
+                           {"targetsProcessed", std::int64_t{0}},
+                           {"targetsCreated", std::int64_t{0}},
+                           {"invocationsScanned", std::int64_t{0}},
+                           {"snapshotsCreated", std::int64_t{0}},
+                           {"invocationsUnsupported", std::int64_t{0}},
+                           {"targetFailures", std::int64_t{0}},
+                           {"targets", JsonValue::Array{}}});
+        }
+        const auto targets_with_tests = request.targets.size();
+
+        core::contracts::OperationContext operation;
+        operation.project = core::ProjectId{project_state_.descriptor.id};
+        operation.read_revision = query->current_revision();
+        operation.operation_id = telemetry::current_operation_id();
+        auto task = trace_test_snapshots_->create_function_test_snapshots(std::move(request), std::move(operation));
+        task.wait();
+        auto extracted = task.get();
+        if (!extracted) {
+            const auto& failure = extracted.error();
+            span.fail("TTD function snapshot extraction failed");
+            telemetry::log(telemetry::Severity::error, "trace_test_snapshot", "TTD function snapshot extraction failed",
+                           std::array{telemetry::Field{"recode.error.category", std::string{"snapshot_extraction"}},
+                                      telemetry::Field{"recode.error.code",
+                                                       std::to_string(static_cast<std::uint16_t>(failure.code))}});
+            if (failure.code == core::DiagnosticCode::invalid_argument)
+                throw RpcError{-32602, failure.message};
+            if (failure.code == core::DiagnosticCode::cancelled)
+                throw RpcError{-32800, failure.message};
+            throw RpcError{-32001, failure.message};
+        }
+
+        JsonValue::Array targets;
+        targets.reserve(extracted->targets.size());
+        for (const auto& result : extracted->targets) {
+            const auto function = std::ranges::find_if(query_state_.functions, [&](const auto& candidate) {
+                return candidate.key.entry.offset >= query_state_.preferred_image_base &&
+                       candidate.key.entry.offset - query_state_.preferred_image_base == result.target.relative_entry &&
+                       std::filesystem::path{project_state_.descriptor.binaryPath}.filename().string() ==
+                           result.target.module;
+            });
+            JsonValue::Array diagnostics;
+            diagnostics.reserve(result.diagnostics.size());
+            for (const auto& diagnostic : result.diagnostics)
+                diagnostics.push_back(object({{"code", static_cast<std::int64_t>(diagnostic.code)},
+                                              {"message", diagnostic.message},
+                                              {"remediation", diagnostic.remediation}}));
+            JsonValue::Array snapshot_files;
+            snapshot_files.reserve(result.snapshot_files.size());
+            for (const auto& file : result.snapshot_files)
+                snapshot_files.push_back(path_utf8(file));
+            std::string status;
+            switch (result.status) {
+                case core::contracts::TraceTestSnapshotTargetStatus::created:
+                    status = "created";
+                    break;
+                case core::contracts::TraceTestSnapshotTargetStatus::no_invocations:
+                    status = "no_invocations";
+                    break;
+                case core::contracts::TraceTestSnapshotTargetStatus::unsupported:
+                    status = "unsupported";
+                    break;
+                case core::contracts::TraceTestSnapshotTargetStatus::failed:
+                    status = "failed";
+                    break;
+            }
+            targets.push_back(
+                object({{"functionId",
+                         function == query_state_.functions.end() ? std::string{} : function->key.entity.value()},
+                        {"name", function == query_state_.functions.end() ? std::string{} : function->name},
+                        {"module", result.target.module},
+                        {"relativeEntry", std::to_string(result.target.relative_entry)},
+                        {"status", status},
+                        {"invocationsScanned", static_cast<std::int64_t>(result.invocations_scanned)},
+                        {"snapshotsCreated", static_cast<std::int64_t>(result.snapshots_created)},
+                        {"snapshotFiles", std::move(snapshot_files)},
+                        {"diagnostics", std::move(diagnostics)}}));
+        }
+        span.attribute("recode.trace_test_snapshot.target_count",
+                       static_cast<std::int64_t>(extracted->targets_processed));
+        span.attribute("recode.trace_test_snapshot.invocation_count",
+                       static_cast<std::int64_t>(extracted->invocations_scanned));
+        span.attribute("recode.trace_test_snapshot.created_count",
+                       static_cast<std::int64_t>(extracted->snapshots_created));
+        span.attribute("recode.trace_test_snapshot.unsupported_count",
+                       static_cast<std::int64_t>(extracted->invocations_unsupported));
+        span.result(extracted->target_failures == 0U ? "ok" : "partial_failure");
+        telemetry::log(extracted->target_failures == 0U ? telemetry::Severity::info : telemetry::Severity::warning,
+                       "trace_test_snapshot", "TTD function snapshot extraction completed",
+                       std::array{telemetry::Field{"recode.trace_test_snapshot.target_count",
+                                                   static_cast<std::int64_t>(extracted->targets_processed)},
+                                  telemetry::Field{"recode.trace_test_snapshot.created_count",
+                                                   static_cast<std::int64_t>(extracted->snapshots_created)},
+                                  telemetry::Field{"recode.trace_test_snapshot.unsupported_count",
+                                                   static_cast<std::int64_t>(extracted->invocations_unsupported)},
+                                  telemetry::Field{"recode.trace_test_snapshot.failure_count",
+                                                   static_cast<std::int64_t>(extracted->target_failures)}});
+        return object({{"traceFile", path_utf8(trace.filename())},
+                       {"targetsScanned", static_cast<std::int64_t>(functions.size())},
+                       {"targetsWithTests", static_cast<std::int64_t>(targets_with_tests)},
+                       {"targetsProcessed", static_cast<std::int64_t>(extracted->targets_processed)},
+                       {"targetsCreated", static_cast<std::int64_t>(extracted->targets_created)},
+                       {"invocationsScanned", static_cast<std::int64_t>(extracted->invocations_scanned)},
+                       {"snapshotsCreated", static_cast<std::int64_t>(extracted->snapshots_created)},
+                       {"invocationsUnsupported", static_cast<std::int64_t>(extracted->invocations_unsupported)},
+                       {"targetFailures", static_cast<std::int64_t>(extracted->target_failures)},
+                       {"elapsedMs", std::chrono::duration_cast<std::chrono::milliseconds>(extracted->elapsed).count()},
+                       {"targets", JsonValue{std::move(targets)}}});
+    }
+
     /// Maps a portable validation or provider error into a stable JSON-RPC failure response.
     [[noreturn]] static void throw_trace_recording_error(const core::Error& error) {
         std::int64_t code = -32000;
@@ -900,6 +1331,17 @@ private:
         result.emplace("signature", signature ? function_signature_text(function.name, *signature) : function.name);
         result.emplace("returnType", signature ? type_name_for_id(signature->return_type.value()) : "unknown");
         result.emplace("namespace", function.namespace_name);
+        if (signature) {
+            result.emplace("prototypeFingerprint", prototype_fingerprint(*signature));
+            result.emplace("module", std::filesystem::path{project_state_.descriptor.binaryPath}.filename().string());
+            result.emplace("architecture", project_state_.descriptor.architecture);
+            result.emplace("pointerWidth",
+                           static_cast<std::int64_t>(
+                               project_state_.descriptor.architecture.find("64") != std::string::npos ? 64 : 32));
+            if (function.key.entry.offset >= query_state_.preferred_image_base)
+                result.emplace("relativeEntry",
+                               std::to_string(function.key.entry.offset - query_state_.preferred_image_base));
+        }
         JsonValue::Array parameters;
         if (signature) {
             result["callingConvention"] = signature->calling_convention.name;
@@ -3120,6 +3562,8 @@ private:
     DebugSessionRegistry debug_sessions_;
     /// Coordinator that owns the active or most recent trace-recording session.
     TraceRecordingCoordinator trace_recording_;
+    /// Service that owns ordered TTD trace replay for generated function snapshot tests.
+    std::shared_ptr<core::contracts::ITraceTestSnapshotService> trace_test_snapshots_;
     /// Current project lifecycle and facade state.
     ProjectLifecycleState project_state_;
     /// Canonical function, instruction, symbol, and address indexes for RPC queries.

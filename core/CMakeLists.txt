@@ -40,6 +40,7 @@ set(RECODE_CORE_MODULES
     domain/replay.cppm
     domain/trace_recording.cppm
     domain/trace_analysis.cppm
+    domain/function_test_snapshot.cppm
     contracts/contracts.cppm
     contracts/operation.cppm
     contracts/bsim.cppm
@@ -61,6 +62,7 @@ set(RECODE_CORE_MODULES
     contracts/runtime_library_loader.cppm
     contracts/trace_recorder.cppm
     contracts/trace_analysis.cppm
+    contracts/trace_test_snapshot.cppm
     events/events.cppm
     events/event.cppm
     events/project_events.cppm

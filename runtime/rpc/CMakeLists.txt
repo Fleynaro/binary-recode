@@ -52,6 +52,7 @@ target_link_libraries(recode_runtime_rpc PUBLIC
     ReCode::RuntimeProject
     ReCode::WinDbgEng
     ReCode::WinTtdReplay
+    ReCode::WinTtdAnalysis
     ReCode::TtdRecorder
 )
 target_link_libraries(recode_runtime_rpc PRIVATE nlohmann_json::nlohmann_json)

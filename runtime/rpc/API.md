@@ -172,6 +172,17 @@ Recording is coordinated by the provider-neutral `TraceRecordingCoordinator`, wh
 
 The coordinator enforces `maximumDurationMs` on the backend and reports `durationLimitReached`; this works even if the editor closes. `maximumFileSizeBytes`, rolling mode, children, module filters, and replay CPU/virtual CPU settings are advertised through provider capabilities, with provider-specific values carried only in `providerConfiguration`. Existing trace and advertised diagnostic companion files are never silently replaced: explicit naming fails on collision, while numeric/timestamp strategies choose an unused stem. `keepDiagnosticLog` controls whether a provider-created companion log remains after capture; the Windows TTD provider removes its `.out` sidecar when the option is false. Backend shutdown requests a provider stop and joins the session worker. TTD attach may leave its injected recorder components in the target after tracing stops, as documented by Microsoft; stopping capture does not kill the target.
 
+### Function Snapshot Generation
+
+Snapshot generation uses the active project's trace catalog and backend-owned function identities. `tracePath` must name a regular finalized `.run` file under the open project's `recode/traces` directory; symbolic links and paths outside that directory are rejected. The backend derives the function RVA, ABI metadata, decoded instruction/p-code slice, and `functions/FUN_<entry>/build/tests/snapshots` output path from the loaded project. Callers cannot submit output paths or instruction data.
+
+| Method | Parameters | Result and behavior |
+|---|---|---|
+| `traceTestSnapshot/create` | `{ tracePath, functionId, limit? }`; `limit` is an optional integer from 0 through 100000, where 0 means no per-function limit. | `FunctionSnapshotBatchResult` for the selected function. The function must already have a generated `build/tests` directory. Each successful invocation is written as one schema-v1 JSON file. |
+| `traceTestSnapshot/createAll` | `{ tracePath, limit? }` with the same limit semantics. | `FunctionSnapshotBatchResult` for only analyzed functions with an existing generated `build/tests` directory. The backend performs one ordered trace pass for that catalog and reports unsupported calls per target without discarding successful snapshots from other targets. |
+
+Both methods wait for ordered TTD replay to finish and return aggregate counts plus per-function status, relative snapshot filenames, and diagnostics. The schema-v1 extractor supports little-endian Windows x64 targets with at most four positionally passed integer, Boolean, enum, modeled pointer, binary32, or binary64 values. Non-void returns may be supported integers/enums up to eight bytes, binary32/binary64 values, or normalized pointers into the captured object graph. By-value aggregates, stack arguments, implicit `this`, variadic and non-returning prototypes remain unsupported. Pointer-bearing memory targets require straight-line p-code and allow constant nonnegative fields plus bounded affine array offsets derived from one integer argument (`index * positive_stride + displacement`); scalar accesses are limited to eight bytes within a 64 KiB per-object bound. Supported roots are pointer arguments, nested pointer fields, and direct module-relative globals. Input bytes first read before a target store, target-written final bytes, nulls, and pointer aliases are represented separately with normalized paths. Direct same-image callees with analyzed prototypes become ordered mocks; supported returns are immediate, and caller-observed pointer bytes are attached to a mock boundary only when the extractor can prove that boundary. Same-image mock effects and captured entry inputs are re-read at target return; inconsistent or unexplained concurrent changes are rejected as non-hermetic rather than serialized as stale values. Unsupported cases include branches in memory-bearing targets, dynamically indexed pointer tables, indirect global pointers, TLS and stack roots, arbitrary escaping pointers, recursive memory targets, indirect or external-module callees, non-trapping-proof failures, and ambiguous/incomplete intervals. The extractor fails closed for these cases and never labels them hermetic. It does not currently enumerate all address spaces or claim general symbolic execution. Existing snapshot files are preserved and a name collision is reported rather than replaced. HTTP remains request/response only and receives no intermediate progress notification; cancellation uses the backend operation context where the ordered replay supports interruption.
+
 ### Analysis and Functions
 
 | Method | Parameters | Result and behavior |
@@ -220,6 +231,11 @@ result contains `kind`, `id`, and `name`, plus optional `path` for types or
 `entry` for functions. `hasMore` indicates that the user can refine the query.
 Missing/non-string queries or non-positive limits return `-32602`; a missing
 project returns `-32001`.
+
+When a function has a canonical signature, `FunctionMetadata` also carries
+`prototypeFingerprint`, `module`, `relativeEntry`, `architecture`, and
+`pointerWidth`. Generated snapshot adapters use these backend-owned values to
+reject snapshots created for a stale prototype or another image.
 
 ### Listing, Bookmarks, and Settings
 
@@ -292,7 +308,7 @@ bitfield's runtime bit position on every compiler or target ABI.
 
 ## Notifications
 
-The backend publishes `rpc/writeCompleted` on stdio after every successful write method: `workspace/initialize`, `project/create`, `project/close`, `analysis/start`, `instruction/delete`, listing bookmark create/update/delete, `listing/breakpoint/set`, `listing/settings/set`, `function/prototype/set`, all `source/*` mutation methods, type and type-file create/update/delete, and `search/delete`. Its `RpcWriteCompleted` payload contains `method`, `operationId`, and `traceId`. The event is delivered over the existing frontend stdio connection even when an authenticated HTTP client initiated the write; HTTP itself remains request/response only.
+The backend publishes `rpc/writeCompleted` on stdio after every successful write method: `workspace/initialize`, `project/create`, `project/close`, `analysis/start`, `instruction/delete`, listing bookmark create/update/delete, `listing/breakpoint/set`, `listing/settings/set`, `function/prototype/set`, both `traceTestSnapshot/*` methods, all `source/*` mutation methods, type and type-file create/update/delete, and `search/delete`. Its `RpcWriteCompleted` payload contains `method`, `operationId`, and `traceId`. The event is delivered over the existing frontend stdio connection even when an authenticated HTTP client initiated the write; HTTP itself remains request/response only.
 
 Successful source, function-prototype, and data-type mutations additionally publish `source/changed` with `SourceChange`: `changedFiles`, `removedFiles`, `invalidatedFiles`, and `sourceVersion`. This includes enum-value and symbol-comment edits. HTTP callers receive the same source metadata in the mutation result.
 

@@ -1,4 +1,5 @@
-// Module purpose: This is the public aggregate import for backend-independent service and infrastructure contracts, letting runtime composition depend on stable interfaces.
+// Module purpose: This is the public aggregate import for backend-independent service and infrastructure contracts,
+// letting runtime composition depend on stable interfaces.
 export module recode.core.contracts;
 
 export import recode.core.contracts.operation;
@@ -21,3 +22,4 @@ export import recode.core.contracts.debugger;
 export import recode.core.contracts.runtime_library_loader;
 export import recode.core.contracts.trace_recorder;
 export import recode.core.contracts.trace_analysis;
+export import recode.core.contracts.trace_test_snapshot;

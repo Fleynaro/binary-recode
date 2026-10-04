@@ -151,6 +151,15 @@ if /I "%MODE%"=="ttd_replay" (
     set "TTD_TEST_ENV=TTD_TEST_REQUIRED=1"
     goto mode_selected
 )
+if /I "%MODE%"=="ttd_analysis" (
+    set "RUN_TESTS=1"
+    set "BUILD_TARGET=win_ttd_analysis_tests"
+    set "TEST_FILTER=^win_ttd_analysis_tests$"
+    set "TTD_CMAKE_OPTION=-DRECODE_REQUIRE_TTD_REPLAY=ON"
+    set "TTD_TEST_ENV=TTD_TEST_REQUIRED=1"
+    set "AUTO_TTD_TRACE=1"
+    goto mode_selected
+)
 if /I "%MODE%"=="ttd_all" (
     set "FULL_BUILD=1"
     set "BUILD_TARGET="
@@ -595,6 +604,8 @@ exit /b %errorlevel%
 if exist "%TTD_AUTO_TRACE_PATH%" del /q /f "%TTD_AUTO_TRACE_PATH%"
 if exist "%TTD_AUTO_TRACE_PATH:.run=.idx%" del /q /f "%TTD_AUTO_TRACE_PATH:.run=.idx%"
 if exist "%TTD_AUTO_TRACE_PATH%.idx" del /q /f "%TTD_AUTO_TRACE_PATH%.idx"
+if exist "%TTD_AUTO_TRACE_PATH:.run=.idxt%" del /q /f "%TTD_AUTO_TRACE_PATH:.run=.idxt%"
+if exist "%TTD_AUTO_TRACE_PATH:.run=.out%" del /q /f "%TTD_AUTO_TRACE_PATH:.run=.out%"
 exit /b 0
 
 :prepare_ttd_trace
@@ -603,6 +614,7 @@ if exist "%TTD_AUTO_TRACE_PATH%" del /q /f "%TTD_AUTO_TRACE_PATH%"
 if exist "%TTD_AUTO_TRACE_PATH:.run=.idx%" del /q /f "%TTD_AUTO_TRACE_PATH:.run=.idx%"
 if exist "%TTD_AUTO_TRACE_PATH%.idx" del /q /f "%TTD_AUTO_TRACE_PATH%.idx"
 if exist "%TTD_AUTO_TRACE_PATH%.idxt" del /q /f "%TTD_AUTO_TRACE_PATH%.idxt"
+if exist "%TTD_AUTO_TRACE_PATH:.run=.out%" del /q /f "%TTD_AUTO_TRACE_PATH:.run=.out%"
 set "TTD_DEBUGGEE=%SCRIPT_DIR%services\debugger\win_ttd\tests\data\debugger_debuggee.exe"
 if not exist "%TTD_DEBUGGEE%" (
     echo ERROR: The prebuilt multi-thread TTD debuggee is missing:
@@ -662,7 +674,7 @@ call :parse_gtest_filter_option "%~1" "%~2"
 exit /b 0
 
 :usage
-echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|patch^|rpc^|rpc_debugger^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--test] [--clean] [--profile] [--gtest_filter=PATTERN]
+echo Usage: build.bat [app^|hello^|sleigh^|pe^|function_id^|decompiler^|patch^|rpc^|rpc_debugger^|bsim^|debugger^|ttd_setup^|ttd_replay^|ttd_analysis^|ttd_all^|trace_recorder^|analyzer^|analyzer_global_integration^|shared_function_body^|all] [--test] [--clean] [--profile] [--gtest_filter=PATTERN]
 echo.
 echo Default mode: all. The build directory is preserved for fast incremental builds.
 echo Tests are disabled by default; add --test to run the selected registered tests.

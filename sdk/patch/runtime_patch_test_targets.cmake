@@ -1,0 +1,42 @@
+# Module purpose: This SDK-owned CMake fragment adds an optional standalone GoogleTest executable from editable
+# function implementations and their generated test modules. It excludes patch_entry.cpp and runtime hook setup so
+# recorded invocations execute without target-process initialization or DLL injection.
+if(RECODE_BUILD_RUNTIME_PATCH_TESTS)
+    file(GLOB_RECURSE recode_snapshot_test_modules CONFIGURE_DEPENDS
+        "${RECODE_ROOT}/functions/*/build/tests/*.cppm"
+    )
+    if(NOT recode_snapshot_test_modules)
+        message(FATAL_ERROR "No generated snapshot test modules were found under functions/*/build/tests/*.cppm. Use ReCode: Create tests first.")
+    endif()
+    find_package(GTest CONFIG REQUIRED)
+    add_executable(ReCodePatchSnapshotTests ${recode_patch_sources})
+    target_sources(ReCodePatchSnapshotTests PRIVATE
+        FILE_SET cxx_modules TYPE CXX_MODULES
+        BASE_DIRS "${RECODE_ROOT}"
+        FILES ${recode_snapshot_test_modules}
+    )
+    target_link_libraries(ReCodePatchSnapshotTests PRIVATE
+        ReCode::PatchSDK
+        ReCode::PatchTestRuntime
+        GTest::gtest_main
+    )
+    target_include_directories(ReCodePatchSnapshotTests PRIVATE
+        "${RECODE_ROOT}"
+        "${RECODE_ROOT}/.."
+        "${RECODE_ROOT}/sdk/patch/include"
+        "${RECODE_ROOT}/types"
+    )
+    target_compile_features(ReCodePatchSnapshotTests PRIVATE cxx_std_23)
+    target_compile_definitions(ReCodePatchSnapshotTests PRIVATE UNICODE _UNICODE)
+    set_target_properties(ReCodePatchSnapshotTests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${RECODE_ROOT}/build/bin/tests"
+    )
+    foreach(configuration Debug Release RelWithDebInfo MinSizeRel)
+        string(TOUPPER "${configuration}" configuration_upper)
+        set_target_properties(ReCodePatchSnapshotTests PROPERTIES
+            "RUNTIME_OUTPUT_DIRECTORY_${configuration_upper}" "${RECODE_ROOT}/build/bin/tests"
+        )
+    endforeach()
+    add_test(NAME ReCodePatchSnapshotTests COMMAND ReCodePatchSnapshotTests)
+    set_tests_properties(ReCodePatchSnapshotTests PROPERTIES TIMEOUT 120)
+endif()

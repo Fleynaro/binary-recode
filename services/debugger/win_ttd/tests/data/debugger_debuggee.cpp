@@ -1,7 +1,9 @@
-// Real MSVC x64 debuggee for the generic debugger contract integration suite.
+// File purpose: This MSVC x64 process is the real debugger/TTD integration fixture. It owns deterministic threads,
+// exported observation points, and the scalar mock callee that the optimized snapshot caller enters directly.
 //
 // The fixture intentionally uses normal CRT synchronization and a PDB.  The
 // debugger tests inspect real process state rather than a synthetic trace.
+// Snapshot extraction adds separately optimized scalar functions so ABI and mock-call TTD boundaries are reproducible.
 
 #include <atomic>
 #include <condition_variable>
@@ -14,6 +16,13 @@
 #include <thread>
 #include <vector>
 #include <windows.h>
+
+/// Mirrors the optimized snapshot target's one-pointer object layout across the two fixture translation units.
+/// The debuggee owns the pointed-to scalar so TTD records a nested object relationship rather than an inline field.
+struct SnapshotNestedState {
+    /// Pointer consumed by the isolated nested-memory fixture target.
+    unsigned int* value;
+};
 
 // Used by debugger integration tests to verify reading and writing process memory.
 extern "C" __declspec(dllexport) volatile std::uint64_t g_debug_value = 0x1122334455667788ULL;
@@ -30,6 +39,85 @@ std::mutex g_worker_mutex;
 std::condition_variable g_worker_condition;
 std::atomic<unsigned> g_ready_workers{};
 std::atomic<bool> g_release_workers{};
+
+/// Kernel event used to order the writer's start after the target enters its opaque helper.
+HANDLE g_snapshot_concurrent_requested_event{};
+/// Kernel event used to keep the target inside its helper until the writer's global store is recorded.
+HANDLE g_snapshot_concurrent_written_event{};
+
+// Keeps the scalar snapshot fixture call observable without changing debugger-test state.
+volatile std::uint32_t g_snapshot_sink{};
+// Keeps the recursive target's result visible in the real TTD fixture.
+volatile std::uint32_t g_snapshot_recursive_sink{};
+// Keeps the XMM-register snapshot result observable in the real TTD fixture.
+volatile double g_snapshot_float_sink{};
+// Keeps the dynamically indexed array result observable in the real TTD fixture.
+volatile std::uint32_t g_snapshot_indexed_sink{};
+// Keeps the repeated external-call result observable in the recorded fixture.
+volatile std::uint32_t g_snapshot_mock_sink{};
+// Keeps the scalar pointer target's post-call return observable in the recorded fixture.
+volatile std::uint32_t g_snapshot_pointer_sink{};
+// Keeps the write-before-read pointer target's return observable in the recorded fixture.
+volatile std::uint32_t g_snapshot_write_first_sink{};
+// Holds the stable module-global value read and updated by the snapshot global target.
+extern "C" __declspec(dllexport) unsigned int g_snapshot_global_value = 100U;
+// Keeps the direct-global target return observable in the recorded fixture.
+volatile std::uint32_t g_snapshot_global_sink{};
+// Keeps the caller-observed mock-effect target result observable in the recorded fixture.
+volatile std::uint32_t g_snapshot_effect_sink{};
+// Keeps the nested-pointer target result observable in the recorded fixture.
+volatile std::uint32_t g_snapshot_nested_sink{};
+// Keeps the normalized pointer-return target result observable without persisting a pointer in snapshot data.
+volatile std::uintptr_t g_snapshot_pointer_return_sink{};
+/// Keeps the rejected cross-thread-mutation fixture result observable in the recorded trace.
+volatile std::uint32_t g_snapshot_concurrent_sink{};
+
+// Links the optimized noinline scalar target compiled in debugger_snapshot_function.cpp.
+extern "C" unsigned int snapshot_add(unsigned int left, unsigned int right) noexcept;
+/// Links the recursive scalar target from the separately compiled snapshot fixture.
+extern "C" unsigned int snapshot_recursive_sum(unsigned int value) noexcept;
+/// Links the XMM-register fixture used to validate binary64 argument and return capture.
+extern "C" double snapshot_add_float(double left, double right) noexcept;
+/// Links the separately optimized indexed target used to validate argument-derived array offsets.
+extern "C" unsigned int snapshot_indexed_increment(unsigned int* values, unsigned int index) noexcept;
+// Links a two-call wrapper to the separately optimized scalar helper fixture.
+extern "C" unsigned int snapshot_calls_external(unsigned int value) noexcept;
+// Links the separately optimized one-scalar pointer target used to validate memory provenance.
+extern "C" unsigned int snapshot_increment(unsigned int* value) noexcept;
+/// Links the separately optimized nested-pointer target used to validate object-edge fixups.
+extern "C" unsigned int snapshot_nested_increment(SnapshotNestedState* state, unsigned int* alias) noexcept;
+/// Links the separately optimized target that returns an input pointer unchanged.
+extern "C" unsigned int* snapshot_return_argument_pointer(unsigned int* value) noexcept;
+// Links the separately optimized output-only pointer target used to prove stores do not become inputs.
+extern "C" unsigned int snapshot_store_then_read(unsigned int* value) noexcept;
+// Links the separately optimized direct-global target used to validate module-relative roots.
+extern "C" unsigned int snapshot_global_increment() noexcept;
+// Links a target that observes a scalar mutation made by its direct external callee.
+extern "C" unsigned int snapshot_observe_external_effect(unsigned int* value) noexcept;
+/// Links the fixture target that reads a global after a helper releases a concurrent writer.
+extern "C" unsigned int snapshot_observe_concurrent_global() noexcept;
+
+/// Releases the fixture writer and waits for its global mutation while the owning snapshot invocation is active.
+/// @return No value; the helper exists only as an opaque call boundary for the concurrent mutation fixture.
+extern "C" __declspec(dllexport) __declspec(noinline) void snapshot_concurrent_wait() noexcept {
+    SetEvent(g_snapshot_concurrent_requested_event);
+    WaitForSingleObject(g_snapshot_concurrent_written_event, INFINITE);
+}
+
+/// Provides the externally visible scalar callee whose dynamic boundary is recorded as a test mock.
+/// @param value Input captured from the Windows x64 RCX register at call entry.
+/// @return Twice the value plus three, captured from the EAX/RAX return register.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_external_scale(unsigned int value) noexcept {
+    return value * 2U + 3U;
+}
+
+/// Mutates only the scalar pointee that the tested caller reads after this modeled call boundary.
+/// @param value Pointer to caller-owned unsigned storage whose new value becomes immediately observable.
+/// @return No value; the bounded pointed-to write is the behavior captured by the caller snapshot.
+extern "C" __declspec(dllexport) __declspec(noinline) void snapshot_external_mutate(unsigned int* value) noexcept {
+    *value = 75U;
+}
 
 // The debugger tests set a data breakpoint on this heap-backed storage.
 std::unique_ptr<std::uint64_t> g_heap_value;
@@ -91,7 +179,11 @@ extern "C" __declspec(dllexport) __declspec(noinline) void debugger_ready_break(
     DebugBreak();
 }
 
-// Exported wrapper target gives trace analysis a stable module-relative entry identity.
+/// Provides the deterministic debugger and snapshot integration process entry point.
+/// @param argc Number of command-line arguments supplied by the process launcher.
+/// @param argv Null-terminated command-line argument vector; `--auto-exit` releases fixture workers and exits normally.
+/// @return Windows success or the controlled process status selected by fixture startup.
+/// @sideeffect Starts fixture worker threads, records debugger state, and emits the TTD snapshot scenarios.
 extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) {
     bool auto_exit = false;
     // The normal debugger fixture remains paused for live tests; recorder runs
@@ -118,6 +210,51 @@ extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) 
     if (!auto_exit)
         debugger_ready_break();
     debugger_test_entry();
+    // Exercises a deterministic leaf function whose input and return registers can become an isolated snapshot.
+    g_snapshot_sink = snapshot_add(6U, 9U);
+    g_snapshot_recursive_sink = snapshot_recursive_sum(3U);
+    g_snapshot_float_sink = snapshot_add_float(2.0, 1.0);
+    unsigned int snapshot_indexed_values[4]{6U, 9U, 12U, 15U};
+    g_snapshot_indexed_sink = snapshot_indexed_increment(snapshot_indexed_values, 2U);
+    g_snapshot_mock_sink = snapshot_calls_external(8U);
+    // The target receives a stack-backed ABI pointer; snapshots must retain only its argument-relative value.
+    std::uint32_t snapshot_pointer_value = 41U;
+    g_snapshot_pointer_sink = snapshot_increment(&snapshot_pointer_value);
+    std::uint32_t snapshot_nested_value = 93U;
+    SnapshotNestedState snapshot_nested_state{&snapshot_nested_value};
+    g_snapshot_nested_sink = snapshot_nested_increment(&snapshot_nested_state, &snapshot_nested_value);
+    g_snapshot_pointer_return_sink =
+        reinterpret_cast<std::uintptr_t>(snapshot_return_argument_pointer(&snapshot_nested_value));
+    // Keep a separate recorded invocation for null normalization; the target returns the pointer without dereferencing
+    // it.
+    g_snapshot_pointer_return_sink = reinterpret_cast<std::uintptr_t>(snapshot_return_argument_pointer(nullptr));
+    std::uint32_t snapshot_write_first_value = 5U;
+    g_snapshot_write_first_sink = snapshot_store_then_read(&snapshot_write_first_value);
+    g_snapshot_global_sink = snapshot_global_increment();
+    // The helper call holds this invocation open while the writer changes the exact module-global root it observes.
+    g_snapshot_concurrent_requested_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_snapshot_concurrent_written_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    // Fail the fixture immediately if either event is unavailable so the writer and target cannot deadlock.
+    if (g_snapshot_concurrent_requested_event == nullptr || g_snapshot_concurrent_written_event == nullptr) {
+        if (g_snapshot_concurrent_requested_event != nullptr)
+            CloseHandle(g_snapshot_concurrent_requested_event);
+        if (g_snapshot_concurrent_written_event != nullptr)
+            CloseHandle(g_snapshot_concurrent_written_event);
+        ExitProcess(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    std::thread snapshot_writer([] {
+        WaitForSingleObject(g_snapshot_concurrent_requested_event, INFINITE);
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_snapshot_global_value), 321L);
+        SetEvent(g_snapshot_concurrent_written_event);
+    });
+    g_snapshot_concurrent_sink = snapshot_observe_concurrent_global();
+    snapshot_writer.join();
+    CloseHandle(g_snapshot_concurrent_requested_event);
+    CloseHandle(g_snapshot_concurrent_written_event);
+    g_snapshot_concurrent_requested_event = nullptr;
+    g_snapshot_concurrent_written_event = nullptr;
+    std::uint32_t snapshot_effect_value = 12U;
+    g_snapshot_effect_sink = snapshot_observe_external_effect(&snapshot_effect_value);
     if (g_debugger_trigger_exception == 1U)
         trigger_controlled_exception();
 

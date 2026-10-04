@@ -255,7 +255,14 @@ TEST(WinTtdRecorder, RecordsProvidedProgram) {
     auto recorder_service = recorder::create_win_ttd_recorder();
     ASSERT_TRUE(recorder_service) << recorder_service.error().message;
     trace::RecordingRequest request;
-    request.target = trace::LaunchTarget{.executable = std::filesystem::path(program_name)};
+    trace::LaunchTarget launch_target{.executable = std::filesystem::path(program_name)};
+    if (const char* auto_exit = std::getenv("TTD_TEST_AUTO_EXIT");
+        auto_exit != nullptr && std::string_view{auto_exit} == "1") {
+        // Finite fixture recording must pass the mode the debuggee itself recognizes; an environment variable alone
+        // cannot change a launched process's argv.
+        launch_target.arguments.emplace_back("--auto-exit");
+    }
+    request.target = std::move(launch_target);
     request.output_directory = output.parent_path();
     request.output_trace = output;
     request.trace_name = output.stem().string();

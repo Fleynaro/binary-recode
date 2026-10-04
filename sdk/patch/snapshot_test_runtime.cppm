@@ -1,0 +1,832 @@
+// Module purpose: This module loads invocation JSON for the standalone generated test executable. It allocates
+// bounded aligned objects, fixes normalized pointers, routes references through a scoped context, and compares
+// actual edited-function results without copying expected target outputs into execution state.
+module;
+
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <nlohmann/json.hpp>
+#include <windows.h>
+
+export module recode.patch.snapshot_test_runtime;
+
+import recode.patch;
+import std;
+
+export namespace recode::patch {
+
+namespace snapshot_runtime_detail {
+
+using Json = nlohmann::json;
+
+/// Converts a Windows module name into its lower-case UTF-8 basename for stable comparisons.
+[[nodiscard]] inline std::string normalize_module_name(std::wstring_view module) {
+    std::wstring name{module};
+    const auto separator = name.find_last_of(L"\\/");
+    if (separator != std::wstring::npos)
+        name.erase(0U, separator + 1U);
+    if (name.empty())
+        throw std::runtime_error{"Snapshot module identity is empty."};
+    const int required = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()),
+                                             nullptr, 0, nullptr, nullptr);
+    if (required <= 0)
+        throw std::runtime_error{"Snapshot module name could not be encoded as UTF-8."};
+    std::string converted(static_cast<std::size_t>(required), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()), converted.data(),
+                            required, nullptr, nullptr) != required)
+        throw std::runtime_error{"Snapshot module name conversion failed."};
+    std::ranges::transform(converted, converted.begin(),
+                           [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    return converted;
+}
+
+/// Resolves the stable basename represented by an SDK target without retaining a process address.
+[[nodiscard]] inline std::string module_name(TargetAddress target) {
+    if (target.kind() == TargetAddressKind::named_module)
+        return normalize_module_name(target.module_name());
+    const HMODULE executable = GetModuleHandleW(nullptr);
+    if (executable == nullptr)
+        throw std::runtime_error{"Snapshot test could not identify the current executable module."};
+    std::wstring buffer(32768U, L'\0');
+    const DWORD length = GetModuleFileNameW(executable, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0U || length >= buffer.size())
+        throw std::runtime_error{"Snapshot test could not read the current executable module name."};
+    buffer.resize(length);
+    return normalize_module_name(buffer);
+}
+
+/// Reads a non-negative integer field and rejects malformed schema values.
+[[nodiscard]] inline std::uint64_t unsigned_field(const Json& object, std::string_view field) {
+    const auto& value = object.at(field);
+    if (!value.is_number_unsigned() && (!value.is_number_integer() || value.get<std::int64_t>() < 0))
+        throw std::runtime_error{"Snapshot field '" + std::string{field} + "' must be a non-negative integer."};
+    return value.get<std::uint64_t>();
+}
+
+/// Decodes an array of canonical bytes while rejecting values outside the byte range.
+[[nodiscard]] inline std::vector<std::uint8_t> byte_array(const Json& value) {
+    if (!value.is_array())
+        throw std::runtime_error{"Snapshot byte payload must be an array."};
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(value.size());
+    for (const auto& item : value) {
+        if (!item.is_number_integer() || item.get<std::int64_t>() < 0 ||
+            item.get<std::uint64_t>() > std::numeric_limits<std::uint8_t>::max())
+            throw std::runtime_error{"Snapshot byte payload contains a value outside the byte range."};
+        bytes.push_back(item.get<std::uint8_t>());
+    }
+    return bytes;
+}
+
+/// Describes a fixed non-variadic free-function pointer for generated argument materialization.
+template <class FunctionPointer> struct FunctionTraits;
+
+/// Extracts the return and ordered parameter types from a free-function pointer.
+template <class Return, class... Arguments> struct FunctionTraits<Return (*)(Arguments...)> {
+    /// Static return type used for semantic output comparison.
+    using return_type = Return;
+    /// Ordered types used to construct the invocation arguments.
+    using arguments = std::tuple<Arguments...>;
+    /// Number of statically declared arguments.
+    static constexpr std::size_t argument_count = sizeof...(Arguments);
+};
+
+} // namespace snapshot_runtime_detail
+
+/// Owns one hermetic invocation, aligned object arena, and ordered mock cursor for a generated test adapter.
+class SnapshotTestRuntime final : public SnapshotTestContext {
+public:
+    /// Loads one schema-v1 snapshot and validates its compiled target identity before memory allocation.
+    /// @param snapshot_file JSON file containing exactly one invocation record.
+    /// @param target Stable module-relative target identity compiled into the test adapter.
+    /// @param prototype_fingerprint Normalized source prototype expected by the adapter.
+    /// @return An owned test runtime ready for one call to run.
+    /// @throws std::runtime_error When the file, schema, target, ABI, or object graph is invalid.
+    [[nodiscard]] static std::unique_ptr<SnapshotTestRuntime>
+    open(const std::filesystem::path& snapshot_file, TargetAddress target, std::string_view prototype_fingerprint) {
+        return std::unique_ptr<SnapshotTestRuntime>{
+            new SnapshotTestRuntime{snapshot_file, target, prototype_fingerprint}};
+    }
+
+    /// Releases every RAII-owned allocation after the test scope and generated function have returned.
+    ~SnapshotTestRuntime() override = default;
+
+    /// Prevents copying ownership of invocation storage and ordered mock state.
+    SnapshotTestRuntime(const SnapshotTestRuntime&) = delete;
+    /// Prevents copy assignment from aliasing invocation storage.
+    SnapshotTestRuntime& operator=(const SnapshotTestRuntime&) = delete;
+    /// Prevents moving the context while its thread-local scope may point to it.
+    SnapshotTestRuntime(SnapshotTestRuntime&&) = delete;
+    /// Prevents move assignment from invalidating the scope owner.
+    SnapshotTestRuntime& operator=(SnapshotTestRuntime&&) = delete;
+
+    /// Calls one edited function with statically typed snapshot arguments and compares its actual outputs.
+    /// @tparam FunctionPointer Non-variadic pointer type of the editable function compiled into this test process.
+    /// @param function Edited function pointer; it must not point into the original target process.
+    /// @return The actual edited return value for non-void functions.
+    /// @throws std::runtime_error When an argument, mock, return, or final memory value differs.
+    template <class FunctionPointer>
+        requires std::is_pointer_v<FunctionPointer> && std::is_function_v<std::remove_pointer_t<FunctionPointer>>
+    auto run(FunctionPointer function) ->
+        typename snapshot_runtime_detail::FunctionTraits<FunctionPointer>::return_type {
+        using Traits = snapshot_runtime_detail::FunctionTraits<FunctionPointer>;
+        using Return = typename Traits::return_type;
+        static_assert(!std::is_reference_v<Return>, "Reference returns require an explicit generated adapter.");
+        if (has_run_)
+            throw std::runtime_error{"A snapshot runtime can execute its invocation only once."};
+        has_run_ = true;
+        ScopedSnapshotTestContext scope{*this};
+        if constexpr (std::is_void_v<Return>) {
+            invoke_with_materialized_arguments<FunctionPointer>(function,
+                                                                std::make_index_sequence<Traits::argument_count>{});
+            finish_and_compare(nullptr, 0U, false);
+        } else {
+            Return result = invoke_with_materialized_arguments<FunctionPointer>(
+                function, std::make_index_sequence<Traits::argument_count>{});
+            finish_and_compare(std::addressof(result), sizeof(Return), std::is_pointer_v<Return>);
+            return result;
+        }
+    }
+
+    /// Dispatches the next expected external call and reconciles only its recorded mock effects.
+    /// @param target Stable SDK identity supplied by the generated function reference.
+    /// @param arguments Actual edited-function call-site values.
+    /// @param return_type Static return type expected by the call site.
+    /// @return Canonical result bytes or an arena pointer for the recorded result.
+    /// @throws std::runtime_error When target, arguments, occurrence, or order differ.
+    [[nodiscard]] SnapshotDispatchResult invoke_function(TargetAddress target,
+                                                         std::span<const SnapshotDispatchArgument> arguments,
+                                                         const std::type_info& return_type) override {
+        const auto& calls = snapshot_.at("mockCalls");
+        if (next_mock_ >= calls.size())
+            throw std::runtime_error{"Edited function called an external reference absent from this snapshot."};
+        const auto& expected = calls.at(next_mock_);
+        if (!identity_matches(expected.at("callee"), target))
+            throw std::runtime_error{"Edited function called an unexpected callee or changed recorded call order."};
+        verify_call_arguments(expected, arguments);
+        active_mock_arguments_ = arguments;
+        active_mock_ordinal_ =
+            static_cast<std::uint32_t>(snapshot_runtime_detail::unsigned_field(expected, "callOrdinal"));
+        // Only state observed across this callee boundary is restored; target-owned computations remain untouched.
+        apply_memory_values(expected.at("effects"), arguments);
+        auto result = decode_mock_result(expected, return_type);
+        ++next_mock_;
+        active_mock_arguments_ = {};
+        return result;
+    }
+
+    /// Resolves a generated data reference into an isolated module-global allocation alias.
+    /// @param target Stable module-relative identity of the requested global.
+    /// @param data_type Static data type expected by generated code.
+    /// @param size Required byte count for typed access.
+    /// @param alignment Required alignment for typed access.
+    /// @return Aligned writable arena storage or null only for an absent identity.
+    /// @throws std::runtime_error When the global cannot be safely resolved to recorded storage.
+    [[nodiscard]] void* resolve_data(TargetAddress target, const std::type_info& data_type, std::size_t size,
+                                     std::size_t alignment) override {
+        static_cast<void>(data_type);
+        const auto module = module_name_for_snapshot(target);
+        for (const auto& object : snapshot_.at("objects")) {
+            for (const auto& alias : object.at("aliases")) {
+                const auto& root = alias.at("root");
+                if (root.at("kind") != "module_global" || !module_matches(root.at("module"), module) ||
+                    snapshot_runtime_detail::unsigned_field(root, "relativeAddress") != target.rva())
+                    continue;
+                auto* storage = resolve_allocation_alias(object, alias);
+                if (!contains(storage, size) || alignment == 0U ||
+                    reinterpret_cast<std::uintptr_t>(storage) % alignment != 0U)
+                    throw std::runtime_error{"Snapshot global reference exceeds aligned arena storage."};
+                return storage;
+            }
+        }
+        throw std::runtime_error{"Snapshot test blocked an unrecorded global reference to protect isolation."};
+    }
+
+private:
+    /// Chooses the matching deallocation overload for one ordinary or over-aligned object.
+    struct AllocationDeleter {
+        /// Alignment used when the allocation was created.
+        std::size_t alignment{alignof(std::max_align_t)};
+
+        /// Releases one allocation with the matching C++ delete contract.
+        /// @param address Base pointer returned by the corresponding new overload.
+        void operator()(std::byte* address) const noexcept {
+            if (address == nullptr)
+                return;
+            if (alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+                ::operator delete(address, std::align_val_t{alignment});
+            else
+                ::operator delete(address);
+        }
+    };
+
+    /// Owns one aligned allocation and its validated writable byte extent.
+    struct Allocation {
+        /// RAII owner that frees the base pointer with its matching delete overload.
+        std::unique_ptr<std::byte, AllocationDeleter> bytes{nullptr, AllocationDeleter{}};
+        /// Number of bytes that belong to the normalized object.
+        std::size_t size{};
+        /// Required alignment preserved for typed global resolution.
+        std::size_t alignment{};
+    };
+
+    /// Parses, validates, allocates, and initializes input memory for one invocation.
+    /// @param snapshot_file JSON input retained only for concise diagnostics.
+    /// @param target Stable generated function identity.
+    /// @param prototype_fingerprint Expected source prototype identity.
+    explicit SnapshotTestRuntime(const std::filesystem::path& snapshot_file, TargetAddress target,
+                                 std::string_view prototype_fingerprint)
+        : snapshot_file_(snapshot_file), snapshot_(read_snapshot(snapshot_file)) {
+        validate_header(target, prototype_fingerprint);
+        allocate_objects();
+        // Pointer paths must resolve into the allocated graph before ordinary entry bytes are restored.
+        apply_pointer_edges();
+        apply_memory_values(snapshot_.at("inputs"), {});
+    }
+
+    /// Reads one bounded JSON document without exposing parser payloads in diagnostics.
+    /// @param path Selected snapshot path.
+    /// @return Parsed schema object containing one invocation.
+    /// @throws std::runtime_error When the file is missing, too large, or malformed.
+    [[nodiscard]] static snapshot_runtime_detail::Json read_snapshot(const std::filesystem::path& path) {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(path, error);
+        if (error || size == 0U || size > 64U * 1024U * 1024U)
+            throw std::runtime_error{"Snapshot file is missing, empty, or exceeds the 64 MiB safety limit."};
+        std::ifstream input{path, std::ios::binary};
+        if (!input)
+            throw std::runtime_error{"Snapshot file could not be opened: " + path.filename().string()};
+        try {
+            auto document = snapshot_runtime_detail::Json::parse(input);
+            if (!document.is_object())
+                throw std::runtime_error{"Snapshot root must be a JSON object."};
+            return document;
+        } catch (const nlohmann::json::exception&) {
+            throw std::runtime_error{"Snapshot JSON is malformed: " + path.filename().string()};
+        }
+    }
+
+    /// Validates schema, hermetic completion, identity, prototype, and supported Windows x64 ABI.
+    /// @param target Stable target compiled into the generated test adapter.
+    /// @param prototype_fingerprint Normalized prototype expected by editable source.
+    /// @throws std::runtime_error When the snapshot is stale, unsupported, or not hermetic.
+    void validate_header(TargetAddress target, std::string_view prototype_fingerprint) const {
+        if (snapshot_runtime_detail::unsigned_field(snapshot_.at("schemaVersion"), "major") != 1U)
+            throw std::runtime_error{"Snapshot schema major version is unsupported; regenerate function tests."};
+        const auto& invocation = snapshot_.at("invocation");
+        if (!invocation.at("hermetic").get<bool>() || invocation.at("completion") != "normal_return" ||
+            !snapshot_.at("diagnostics").empty())
+            throw std::runtime_error{
+                "Snapshot is non-hermetic or unsupported; resolve its diagnostics and regenerate."};
+        if (!identity_matches(snapshot_.at("targetFunction"), target))
+            throw std::runtime_error{"Snapshot target module or RVA no longer matches the edited function."};
+        const auto& abi = snapshot_.at("abi");
+        const auto actual_prototype = abi.at("prototypeFingerprint").get<std::string>();
+        if (actual_prototype != prototype_fingerprint)
+            throw std::runtime_error{
+                "Snapshot prototype is stale; regenerate after refreshing the function signature."};
+        if (snapshot_runtime_detail::unsigned_field(abi, "pointerWidth") != sizeof(void*) * 8U ||
+            abi.at("byteOrder") != "little_endian" || abi.at("callingConvention") != "windows-x64" ||
+            sizeof(void*) != 8U)
+            throw std::runtime_error{"Snapshot ABI is unsupported by this Windows x64 test runtime."};
+        for (const auto field : {"objects", "inputs", "mockCalls", "expectedOutputs", "pointerEdges"})
+            if (!snapshot_.at(field).is_array())
+                throw std::runtime_error{"Snapshot is missing a required schema-v1 collection."};
+    }
+
+    /// Compares a persisted module-relative identity with an SDK target descriptor.
+    /// @param identity JSON object containing module and relativeEntry fields.
+    /// @param target SDK descriptor supplied by a generated function reference.
+    /// @return True only when normalized module basename and RVA match.
+    [[nodiscard]] bool identity_matches(const snapshot_runtime_detail::Json& identity, TargetAddress target) const {
+        return module_matches(identity.at("module"), module_name_for_snapshot(target)) &&
+               snapshot_runtime_detail::unsigned_field(identity, "relativeEntry") == target.rva();
+    }
+
+    /// Resolves the original image identity when a generated reference uses the existing main-executable RVA API.
+    /// @param target SDK address retained by a generated function or data reference.
+    /// @return Snapshot module identity for main-image references, or the explicit named-module identity.
+    [[nodiscard]] std::string module_name_for_snapshot(TargetAddress target) const {
+        if (target.kind() == TargetAddressKind::main_executable)
+            return module_name_from_json(snapshot_.at("targetFunction").at("module"));
+        return snapshot_runtime_detail::module_name(target);
+    }
+
+    /// Compares a JSON UTF-8 module name to a normalized loaded module basename.
+    /// @param json_module Persisted module identity.
+    /// @param normalized_module Lower-case UTF-8 basename resolved from TargetAddress.
+    /// @return True when names match after case-insensitive basename normalization.
+    [[nodiscard]] static bool module_matches(const snapshot_runtime_detail::Json& json_module,
+                                             std::string_view normalized_module) {
+        std::string module = json_module.get<std::string>();
+        std::ranges::replace(module, '\\', '/');
+        if (const auto separator = module.find_last_of('/'); separator != std::string::npos)
+            module.erase(0U, separator + 1U);
+        std::ranges::transform(module, module.begin(),
+                               [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+        return module == normalized_module;
+    }
+
+    /// Allocates unique objects with bounded sizes and poisons bytes before explicit inputs are written.
+    /// @throws std::runtime_error When identity, size, alignment, or total memory limits are invalid.
+    void allocate_objects() {
+        constexpr std::uint64_t max_total_bytes = 256U * 1024U * 1024U;
+        std::uint64_t total_bytes{};
+        for (const auto& object : snapshot_.at("objects")) {
+            const auto identity = snapshot_runtime_detail::unsigned_field(object, "objectId");
+            const auto size = snapshot_runtime_detail::unsigned_field(object, "byteSize");
+            const auto alignment = snapshot_runtime_detail::unsigned_field(object, "alignment");
+            if (identity == 0U || size == 0U || alignment == 0U || !std::has_single_bit(alignment) ||
+                size > max_total_bytes - total_bytes || allocations_.contains(identity))
+                throw std::runtime_error{"Snapshot object graph has invalid identity or exceeds arena limits."};
+            total_bytes += size;
+            Allocation allocation;
+            allocation.size = static_cast<std::size_t>(size);
+            allocation.alignment = static_cast<std::size_t>(alignment);
+            auto* storage =
+                allocation.alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__
+                    ? static_cast<std::byte*>(::operator new(allocation.size, std::align_val_t{allocation.alignment}))
+                    : static_cast<std::byte*>(::operator new(allocation.size));
+            allocation.bytes = decltype(allocation.bytes){storage, AllocationDeleter{allocation.alignment}};
+            std::ranges::fill(std::span{allocation.bytes.get(), allocation.size}, std::byte{0xcd});
+            allocations_.emplace(identity, std::move(allocation));
+        }
+    }
+
+    /// Resolves an invocation-local object ID to allocation metadata.
+    /// @param identity Stable object ID from a snapshot value or pointer edge.
+    /// @return Mutable allocation metadata owned by this runtime.
+    /// @throws std::runtime_error When the object is missing from the validated arena.
+    [[nodiscard]] Allocation& allocation(std::uint64_t identity) {
+        const auto found = allocations_.find(identity);
+        if (found == allocations_.end())
+            throw std::runtime_error{"Snapshot refers to an object absent from the bounded arena."};
+        return found->second;
+    }
+
+    /// Resolves an invocation-local object ID to immutable allocation metadata.
+    /// @param identity Stable object ID from a snapshot value or pointer edge.
+    /// @return Allocation metadata owned by this runtime.
+    /// @throws std::runtime_error When the object is missing from the validated arena.
+    [[nodiscard]] const Allocation& allocation(std::uint64_t identity) const {
+        const auto found = allocations_.find(identity);
+        if (found == allocations_.end())
+            throw std::runtime_error{"Snapshot refers to an object absent from the bounded arena."};
+        return found->second;
+    }
+
+    /// Resolves a normalized null or object pointer into its isolated arena address.
+    /// @param value Snapshot value containing a null or object-pointer encoding.
+    /// @return Null or an interior pointer into a known object allocation.
+    /// @throws std::runtime_error When the payload or object offset is malformed.
+    [[nodiscard]] void* value_pointer(const snapshot_runtime_detail::Json& value) {
+        const auto kind = value.at("kind").get<std::string>();
+        if (kind == "null_pointer")
+            return nullptr;
+        if (kind != "object_pointer" || !value.at("object").is_object())
+            throw std::runtime_error{"Snapshot pointer value is not normalized to an object identity."};
+        const auto& reference = value.at("object");
+        auto& target = allocation(snapshot_runtime_detail::unsigned_field(reference, "objectId"));
+        const auto offset = snapshot_runtime_detail::unsigned_field(reference, "offset");
+        if (offset > target.size)
+            throw std::runtime_error{"Snapshot pointer offset exceeds its arena object."};
+        return target.bytes.get() + static_cast<std::size_t>(offset);
+    }
+
+    /// Decodes one trivially copyable scalar or aggregate from canonical bytes.
+    /// @tparam Value Static function parameter or result type.
+    /// @param value JSON value with a matching scalar or opaque-byte encoding.
+    /// @return A value with the recorded native representation.
+    /// @throws std::runtime_error When the kind or byte width is incompatible.
+    template <class Value> [[nodiscard]] static Value value_scalar(const snapshot_runtime_detail::Json& value) {
+        static_assert(std::is_trivially_copyable_v<Value> && !std::is_pointer_v<Value>);
+        if (value.at("kind") != "scalar" && value.at("kind") != "opaque_bytes")
+            throw std::runtime_error{"Snapshot scalar value has an incompatible kind."};
+        const auto bytes = snapshot_runtime_detail::byte_array(value.at("bytes"));
+        if (bytes.size() != sizeof(Value))
+            throw std::runtime_error{"Snapshot scalar width differs from the generated function prototype."};
+        Value decoded{};
+        std::memcpy(std::addressof(decoded), bytes.data(), sizeof(Value));
+        return decoded;
+    }
+
+    /// Materializes one statically declared value, pointer, or lvalue-reference argument.
+    /// @tparam Argument Exact parameter type from the edited function pointer.
+    /// @param index Zero-based argument position in the snapshot.
+    /// @return A value or a reference bound directly into test-arena storage.
+    /// @throws std::runtime_error When a value cannot safely produce the compiled parameter type.
+    template <class Argument> decltype(auto) materialize_argument(std::size_t index) {
+        const auto& values = snapshot_.at("arguments");
+        if (index >= values.size())
+            throw std::runtime_error{"Snapshot argument count differs from the generated function prototype."};
+        using Value = std::remove_cvref_t<Argument>;
+        if constexpr (std::is_lvalue_reference_v<Argument>) {
+            auto* pointer = static_cast<Value*>(value_pointer(values.at(index)));
+            if (pointer == nullptr)
+                throw std::runtime_error{"Snapshot cannot bind a reference argument to null."};
+            return static_cast<Argument>(*pointer);
+        } else if constexpr (std::is_pointer_v<Value>) {
+            static_assert(!std::is_function_v<std::remove_pointer_t<Value>>,
+                          "Function-pointer arguments require an explicit generated adapter.");
+            return static_cast<Value>(value_pointer(values.at(index)));
+        } else {
+            return value_scalar<Value>(values.at(index));
+        }
+    }
+
+    /// Invokes the edited function after expanding arguments according to its static function-pointer type.
+    /// @tparam FunctionPointer Exact non-variadic free-function pointer type.
+    /// @tparam Indices Ordered compile-time parameter positions.
+    /// @param function Edited implementation compiled in the separate test executable.
+    /// @param indices Index sequence matching each declared argument.
+    /// @return Actual return value or no value for a void function.
+    template <class FunctionPointer, std::size_t... Indices>
+    decltype(auto) invoke_with_materialized_arguments(FunctionPointer function, std::index_sequence<Indices...>) {
+        using Arguments = typename snapshot_runtime_detail::FunctionTraits<FunctionPointer>::arguments;
+        return std::invoke(function, materialize_argument<std::tuple_element_t<Indices, Arguments>>(Indices)...);
+    }
+
+    /// Checks whether a full address range lies inside one of the known object allocations.
+    /// @param address Candidate pointer into the arena.
+    /// @param size Required bytes beginning at address.
+    /// @return True only when the complete half-open range is bounded by one allocation.
+    [[nodiscard]] bool contains(const void* address, std::size_t size) const noexcept {
+        if (address == nullptr)
+            return false;
+        const auto value = reinterpret_cast<std::uintptr_t>(address);
+        for (const auto& [identity, candidate] : allocations_) {
+            static_cast<void>(identity);
+            const auto begin = reinterpret_cast<std::uintptr_t>(candidate.bytes.get());
+            if (value >= begin && value - begin <= candidate.size)
+                return size <= candidate.size - static_cast<std::size_t>(value - begin);
+        }
+        return false;
+    }
+
+    /// Maps a live pointer back to a stable object identity and interior byte offset.
+    /// @param pointer Pointer returned or passed by the edited implementation.
+    /// @return Normalized object ID/offset for arena pointers, or no value otherwise.
+    [[nodiscard]] std::optional<std::pair<std::uint64_t, std::uint64_t>> normalize_pointer(const void* pointer) const {
+        if (pointer == nullptr)
+            return std::nullopt;
+        const auto value = reinterpret_cast<std::uintptr_t>(pointer);
+        for (const auto& [identity, candidate] : allocations_) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(candidate.bytes.get());
+            if (value >= begin && value - begin <= candidate.size)
+                return std::pair{identity, static_cast<std::uint64_t>(value - begin)};
+        }
+        return std::nullopt;
+    }
+
+    /// Resolves one module-global alias from its owning allocation and stable relative path.
+    /// @param object JSON allocation that contains the alias.
+    /// @param alias Canonical global path recorded in the object alias list.
+    /// @return Address represented by the alias within the arena.
+    [[nodiscard]] std::byte* resolve_allocation_alias(const snapshot_runtime_detail::Json& object,
+                                                      const snapshot_runtime_detail::Json& alias) {
+        auto& owner = allocation(snapshot_runtime_detail::unsigned_field(object, "objectId"));
+        return resolve_steps(owner.bytes.get(), alias.at("steps"),
+                             snapshot_runtime_detail::unsigned_field(alias, "byteOffset"));
+    }
+
+    /// Resolves a portable memory path root and ordered relative steps into test-arena storage.
+    /// @param path Canonical path from an argument, module global, or active mock pointer argument.
+    /// @param mock_arguments Actual synchronous call arguments used by mock-only roots.
+    /// @return Resolved path address, proven to be inside a known arena allocation.
+    /// @throws std::runtime_error When the root is unsupported, missing, or escapes bounded memory.
+    [[nodiscard]] std::byte* resolve_path(const snapshot_runtime_detail::Json& path,
+                                          std::span<const SnapshotDispatchArgument> mock_arguments) {
+        const auto& root = path.at("root");
+        const auto root_kind = root.at("kind").get<std::string>();
+        std::byte* base{};
+        if (root_kind == "function_argument" || root_kind == "this_pointer") {
+            const std::size_t index =
+                root_kind == "this_pointer"
+                    ? 0U
+                    : static_cast<std::size_t>(snapshot_runtime_detail::unsigned_field(root, "argumentIndex"));
+            if (index >= snapshot_.at("arguments").size())
+                throw std::runtime_error{"Snapshot memory path refers to a missing function argument."};
+            base = static_cast<std::byte*>(value_pointer(snapshot_.at("arguments").at(index)));
+        } else if (root_kind == "module_global") {
+            const auto module = root.at("module");
+            const auto rva = snapshot_runtime_detail::unsigned_field(root, "relativeAddress");
+            for (const auto& object : snapshot_.at("objects")) {
+                for (const auto& alias : object.at("aliases")) {
+                    const auto& alias_root = alias.at("root");
+                    if (alias_root.at("kind") == "module_global" &&
+                        module_matches(alias_root.at("module"), module_name_from_json(module)) &&
+                        snapshot_runtime_detail::unsigned_field(alias_root, "relativeAddress") == rva) {
+                        base = resolve_allocation_alias(object, alias);
+                        break;
+                    }
+                }
+                if (base != nullptr)
+                    break;
+            }
+        } else if (root_kind == "mock_argument") {
+            const auto ordinal = snapshot_runtime_detail::unsigned_field(root, "callOrdinal");
+            const auto index = snapshot_runtime_detail::unsigned_field(root, "callArgumentIndex");
+            if (ordinal != active_mock_ordinal_ || index >= mock_arguments.size())
+                throw std::runtime_error{"Snapshot mock effect refers to another call or a missing pointer argument."};
+            const auto& argument = mock_arguments[static_cast<std::size_t>(index)];
+            if (!argument.is_pointer_value || argument.pointer_value == nullptr)
+                throw std::runtime_error{"Snapshot mock effect requires a non-null object-pointer argument."};
+            base = const_cast<std::byte*>(static_cast<const std::byte*>(argument.pointer_value));
+        } else {
+            throw std::runtime_error{"Snapshot TLS or unknown memory roots are unsupported by this runtime."};
+        }
+        if (base == nullptr)
+            throw std::runtime_error{"Snapshot memory path root has no arena-backed object."};
+        return resolve_steps(base, path.at("steps"), snapshot_runtime_detail::unsigned_field(path, "byteOffset"));
+    }
+
+    /// Converts a module name stored in JSON into the normalized form used by alias lookup.
+    /// @param module JSON string containing a module basename or path.
+    /// @return Lower-case UTF-8 module basename.
+    [[nodiscard]] static std::string module_name_from_json(const snapshot_runtime_detail::Json& module) {
+        std::string name = module.get<std::string>();
+        std::ranges::replace(name, '\\', '/');
+        if (const auto separator = name.find_last_of('/'); separator != std::string::npos)
+            name.erase(0U, separator + 1U);
+        std::ranges::transform(name, name.begin(),
+                               [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+        return name;
+    }
+
+    /// Applies relative field, array, and pointer steps with overflow and arena-bound checks.
+    /// @param initial Starting allocation or pointer argument.
+    /// @param steps Ordered schema path traversal steps.
+    /// @param terminal_offset Final byte offset after traversal.
+    /// @return Resolved interior address.
+    /// @throws std::runtime_error When arithmetic overflows or traversal escapes the arena.
+    [[nodiscard]] std::byte* resolve_steps(std::byte* initial, const snapshot_runtime_detail::Json& steps,
+                                           std::uint64_t terminal_offset) const {
+        std::byte* current = initial;
+        for (const auto& step : steps) {
+            const auto kind = step.at("kind").get<std::string>();
+            if (kind == "field_offset") {
+                const auto displacement = step.at("displacement").get<std::int64_t>();
+                const auto address = reinterpret_cast<std::uintptr_t>(current);
+                if ((displacement < 0 && static_cast<std::uint64_t>(-(displacement + 1)) + 1U > address) ||
+                    (displacement > 0 &&
+                     static_cast<std::uint64_t>(displacement) > std::numeric_limits<std::uintptr_t>::max() - address))
+                    throw std::runtime_error{"Snapshot field path displacement overflows the address width."};
+                current = reinterpret_cast<std::byte*>(address + static_cast<std::uintptr_t>(displacement));
+            } else if (kind == "array_index") {
+                const auto index = snapshot_runtime_detail::unsigned_field(step, "index");
+                const auto stride = snapshot_runtime_detail::unsigned_field(step, "elementSize");
+                if (stride == 0U || index > std::numeric_limits<std::uintptr_t>::max() / stride)
+                    throw std::runtime_error{"Snapshot array path has invalid or overflowing stride metadata."};
+                const auto amount = static_cast<std::uintptr_t>(index * stride);
+                const auto address = reinterpret_cast<std::uintptr_t>(current);
+                if (amount > std::numeric_limits<std::uintptr_t>::max() - address)
+                    throw std::runtime_error{"Snapshot array path overflows the address width."};
+                current = reinterpret_cast<std::byte*>(address + amount);
+            } else if (kind == "pointer_dereference") {
+                if (!contains(current, sizeof(std::uintptr_t)))
+                    throw std::runtime_error{"Snapshot pointer dereference is outside its source allocation."};
+                std::uintptr_t address{};
+                std::memcpy(std::addressof(address), current, sizeof(address));
+                current = reinterpret_cast<std::byte*>(address);
+            } else {
+                throw std::runtime_error{"Snapshot memory path contains an unknown traversal step."};
+            }
+            if (!contains(current, 0U))
+                throw std::runtime_error{"Snapshot memory path escaped the isolated object arena."};
+        }
+        const auto address = reinterpret_cast<std::uintptr_t>(current);
+        if (terminal_offset > std::numeric_limits<std::uintptr_t>::max() - address)
+            throw std::runtime_error{"Snapshot memory path terminal offset overflows the address width."};
+        current = reinterpret_cast<std::byte*>(address + static_cast<std::uintptr_t>(terminal_offset));
+        if (!contains(current, 0U))
+            throw std::runtime_error{"Snapshot memory path terminal offset escaped the isolated object arena."};
+        return current;
+    }
+
+    /// Writes one bounded input or mock-effect range into its resolved arena location.
+    /// @param values JSON memory-value array for a semantic execution boundary.
+    /// @param mock_arguments Actual call arguments when mock-argument roots are present.
+    /// @throws std::runtime_error When a path or byte range is empty or out of bounds.
+    void apply_memory_values(const snapshot_runtime_detail::Json& values,
+                             std::span<const SnapshotDispatchArgument> mock_arguments) {
+        for (const auto& value : values) {
+            const auto bytes = snapshot_runtime_detail::byte_array(value.at("bytes"));
+            if (bytes.empty())
+                throw std::runtime_error{"Snapshot memory boundary contains an empty byte range."};
+            auto* destination = resolve_path(value.at("path"), mock_arguments);
+            if (!contains(destination, bytes.size()))
+                throw std::runtime_error{"Snapshot memory range exceeds its resolved arena object."};
+            std::memcpy(destination, bytes.data(), bytes.size());
+        }
+    }
+
+    /// Fixes pointer fields only after entry bytes are written so no trace-process pointer can remain in the arena.
+    /// @throws std::runtime_error When an edge does not fit its source allocation or names an unknown target.
+    void apply_pointer_edges() {
+        for (const auto& edge : snapshot_.at("pointerEdges")) {
+            auto& source = allocation(snapshot_runtime_detail::unsigned_field(edge, "sourceObjectId"));
+            const auto offset = snapshot_runtime_detail::unsigned_field(edge, "sourceOffset");
+            if (offset > source.size || sizeof(void*) > source.size - offset)
+                throw std::runtime_error{"Snapshot pointer fixup exceeds its source allocation."};
+            void* pointer{};
+            if (edge.at("target").is_object())
+                pointer = value_pointer(
+                    snapshot_runtime_detail::Json{{"kind", "object_pointer"}, {"object", edge.at("target")}});
+            std::memcpy(source.bytes.get() + static_cast<std::size_t>(offset), std::addressof(pointer),
+                        sizeof(pointer));
+        }
+    }
+
+    /// Verifies recorded scalar, null, or arena-pointer arguments at one ordered mock boundary.
+    /// @param expected JSON mock call selected by its invocation-local order.
+    /// @param actual Decayed arguments supplied by the edited function.
+    /// @throws std::runtime_error When a verifiable call argument differs from the trace.
+    void verify_call_arguments(const snapshot_runtime_detail::Json& expected,
+                               std::span<const SnapshotDispatchArgument> actual) const {
+        const auto& values = expected.at("arguments");
+        if (values.empty())
+            return;
+        if (values.size() != actual.size())
+            throw std::runtime_error{"Mock call argument count differs from the recorded caller boundary."};
+        for (std::size_t index = 0U; index < values.size(); ++index) {
+            const auto kind = values.at(index).at("kind").get<std::string>();
+            if (kind == "object_pointer" || kind == "null_pointer") {
+                if (!actual[index].is_pointer_value)
+                    throw std::runtime_error{"Mock expected a pointer at an edited non-pointer call site."};
+                if (kind == "null_pointer") {
+                    if (actual[index].pointer_value != nullptr)
+                        throw std::runtime_error{"Mock expected a null pointer argument."};
+                    continue;
+                }
+                const auto normalized = normalize_pointer(actual[index].pointer_value);
+                const auto& reference = values.at(index).at("object");
+                if (!normalized ||
+                    normalized->first != snapshot_runtime_detail::unsigned_field(reference, "objectId") ||
+                    normalized->second != snapshot_runtime_detail::unsigned_field(reference, "offset"))
+                    throw std::runtime_error{"Mock pointer argument differs in object identity or offset."};
+            } else if (snapshot_runtime_detail::byte_array(values.at(index).at("bytes")) !=
+                       actual[index].representation) {
+                throw std::runtime_error{"Mock scalar argument differs from the recorded value."};
+            }
+        }
+    }
+
+    /// Converts a recorded mock result to the type-erased representation consumed by a typed SDK reference.
+    /// @param expected JSON mock call selected by call order.
+    /// @param return_type Static return type requested by the edited call site.
+    /// @return Canonical result bytes or a normalized arena pointer, including null pointer results.
+    /// @throws std::runtime_error When the call completion or return value is unsupported.
+    [[nodiscard]] SnapshotDispatchResult decode_mock_result(const snapshot_runtime_detail::Json& expected,
+                                                            const std::type_info& return_type) {
+        if (expected.at("completion") != "normal_return")
+            throw std::runtime_error{"Snapshot mock completion is unsupported by this test adapter."};
+        const auto& result = expected.at("result");
+        if (return_type == typeid(void)) {
+            if (!result.is_null())
+                throw std::runtime_error{"Void mock call contains a recorded return value."};
+            return {};
+        }
+        if (result.is_null())
+            throw std::runtime_error{"Mock call has no return value for a non-void call site."};
+        const auto kind = result.at("kind").get<std::string>();
+        if (kind == "null_pointer")
+            return SnapshotDispatchResult{.is_pointer_value = true};
+        if (kind == "object_pointer")
+            return SnapshotDispatchResult{.object_pointer = value_pointer(result), .is_pointer_value = true};
+        return SnapshotDispatchResult{.representation = snapshot_runtime_detail::byte_array(result.at("bytes"))};
+    }
+
+    /// Confirms all expected calls were consumed before comparing actual return and final memory values.
+    /// @param actual_return Address of the local result, or null for void.
+    /// @param return_size Exact sizeof the statically compiled return type.
+    /// @param is_pointer True when actual_return stores an object pointer.
+    /// @throws std::runtime_error When a call is missing or an output differs from the trace.
+    void finish_and_compare(const void* actual_return, std::size_t return_size, bool is_pointer) {
+        if (next_mock_ != snapshot_.at("mockCalls").size())
+            throw std::runtime_error{"Edited function returned before every recorded external call was dispatched."};
+        compare_return(actual_return, return_size, is_pointer);
+        compare_memory_values(snapshot_.at("expectedOutputs"));
+    }
+
+    /// Compares an actual return against scalar bytes or a normalized null/object pointer.
+    /// @param actual_return Address of result storage, or null for a void result.
+    /// @param return_size Size of the compiled return type.
+    /// @param is_pointer True for object-pointer return types.
+    /// @throws std::runtime_error When the actual return kind, bytes, or object identity differs.
+    void compare_return(const void* actual_return, std::size_t return_size, bool is_pointer) const {
+        const auto& expected = snapshot_.at("expectedReturn");
+        if (return_size == 0U) {
+            if (!expected.is_null())
+                throw std::runtime_error{"Snapshot records a return value for a void edited function."};
+            return;
+        }
+        if (expected.is_null() || actual_return == nullptr)
+            throw std::runtime_error{"Snapshot or edited function is missing a required return value."};
+        const auto kind = expected.at("kind").get<std::string>();
+        if (is_pointer) {
+            const void* actual_pointer{};
+            if (return_size != sizeof(actual_pointer))
+                throw std::runtime_error{"Edited pointer return width differs from the supported target ABI."};
+            std::memcpy(std::addressof(actual_pointer), actual_return, sizeof(actual_pointer));
+            if (kind == "null_pointer") {
+                if (actual_pointer != nullptr)
+                    throw std::runtime_error{"Edited function returned non-null where the trace returned null."};
+                return;
+            }
+            const auto actual_identity = normalize_pointer(actual_pointer);
+            const auto& reference = expected.at("object");
+            if (kind != "object_pointer" || !actual_identity ||
+                actual_identity->first != snapshot_runtime_detail::unsigned_field(reference, "objectId") ||
+                actual_identity->second != snapshot_runtime_detail::unsigned_field(reference, "offset"))
+                throw std::runtime_error{"Edited function return pointer has different object identity or offset."};
+            return;
+        }
+        if (kind != "scalar" && kind != "opaque_bytes")
+            throw std::runtime_error{"Snapshot pointer return is incompatible with the edited scalar return type."};
+        const auto expected_bytes = snapshot_runtime_detail::byte_array(expected.at("bytes"));
+        if (expected_bytes.size() != return_size)
+            throw std::runtime_error{"Snapshot return width differs from the generated function prototype."};
+        std::vector<std::uint8_t> actual_bytes(return_size);
+        std::memcpy(actual_bytes.data(), actual_return, return_size);
+        if (actual_bytes != expected_bytes)
+            throw std::runtime_error{"Edited function return differs from the trace oracle."};
+    }
+
+    /// Compares final output bytes at normalized paths without modifying the edited function's result.
+    /// @param expected_values JSON array containing target-owned final values.
+    /// @throws std::runtime_error When an output path is missing, unbounded, or has different bytes.
+    void compare_memory_values(const snapshot_runtime_detail::Json& expected_values) {
+        for (const auto& expected : expected_values) {
+            const auto bytes = snapshot_runtime_detail::byte_array(expected.at("bytes"));
+            const auto* actual = resolve_path(expected.at("path"), {});
+            if (bytes.empty() || !contains(actual, bytes.size()))
+                throw std::runtime_error{"Snapshot output path exceeds its resolved arena object."};
+            if (!std::ranges::equal(bytes, std::span{reinterpret_cast<const std::uint8_t*>(actual), bytes.size()}))
+                throw std::runtime_error{"Edited function output differs at a normalized memory path."};
+        }
+    }
+
+    /// Snapshot source path retained for stable, concise load errors.
+    std::filesystem::path snapshot_file_;
+    /// Parsed JSON object holding exactly one invocation.
+    snapshot_runtime_detail::Json snapshot_;
+    /// Stable object identities mapped to their aligned isolated storage.
+    std::map<std::uint64_t, Allocation> allocations_;
+    /// Index of the next expected function-reference call.
+    std::size_t next_mock_{};
+    /// Call ordinal whose effect roots are currently being applied.
+    std::uint32_t active_mock_ordinal_{};
+    /// Actual call arguments for one synchronous mock-effects boundary.
+    std::span<const SnapshotDispatchArgument> active_mock_arguments_;
+    /// Prevents replaying this invocation more than once.
+    bool has_run_{};
+};
+
+} // namespace recode::patch
+
+/// Provides the compact generated-test entry point for one function's versioned invocation files.
+export namespace recode::patch::test {
+
+/// Discovers and runs every JSON snapshot in deterministic filename order against one compiled function.
+/// @tparam Function Edited function with a fixed, non-variadic free-function prototype.
+/// @param snapshot_directory Directory containing one schema-v1 JSON document per observed invocation.
+/// @param target Stable target RVA used to validate the function identity in every snapshot.
+/// @param prototype_fingerprint Backend-generated ABI token compiled into this test adapter.
+/// @return Number of invocation snapshots successfully executed and compared.
+/// @throws std::runtime_error When the directory is unavailable, empty, or contains an invalid/failing snapshot.
+template <auto Function>
+[[nodiscard]] std::size_t run_all_snapshots(const std::filesystem::path& snapshot_directory, TargetAddress target,
+                                            std::string_view prototype_fingerprint) {
+    std::error_code error;
+    const auto root_status = std::filesystem::symlink_status(snapshot_directory, error);
+    if (error || std::filesystem::is_symlink(root_status) || !std::filesystem::is_directory(root_status))
+        throw std::runtime_error{"Snapshot test directory is unavailable or is not a directory."};
+    std::vector<std::filesystem::path> snapshots;
+    for (std::filesystem::directory_iterator iterator{snapshot_directory, error}, end; !error && iterator != end;
+         iterator.increment(error)) {
+        const auto entry_status = iterator->symlink_status(error);
+        if (error)
+            break;
+        auto extension = iterator->path().extension().string();
+        std::ranges::transform(extension, extension.begin(),
+                               [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+        // Do not follow a JSON symlink out of the test-owned directory into arbitrary user or workspace files.
+        if (std::filesystem::is_symlink(entry_status)) {
+            if (extension == ".json")
+                throw std::runtime_error{"Snapshot JSON entries must be regular files, not symbolic links."};
+            continue;
+        }
+        if (std::filesystem::is_regular_file(entry_status) && extension == ".json")
+            snapshots.push_back(iterator->path());
+    }
+    if (error)
+        throw std::runtime_error{"Snapshot test directory could not be enumerated."};
+    std::ranges::sort(snapshots, {}, [](const auto& path) { return path.filename().native(); });
+    if (snapshots.empty())
+        throw std::runtime_error{"No JSON snapshots were found; record a TTD invocation before running tests."};
+    for (const auto& path : snapshots)
+        SnapshotTestRuntime::open(path, target, prototype_fingerprint)->run(Function);
+    return snapshots.size();
+}
+
+} // namespace recode::patch::test

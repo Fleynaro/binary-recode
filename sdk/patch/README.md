@@ -15,6 +15,8 @@ The ReCode Patch SDK is a small C++23 runtime for user-authored Windows patch DL
 - [`tests/`](tests/README.md) contains SDK unit tests and the runtime injection fixture support.
 - [`CMakeLists.txt`](CMakeLists.txt) builds the SDK independently and discovers MinHook through vcpkg.
 - [`runtime_patch_project.cmake.in`](runtime_patch_project.cmake.in) is copied as `recode/build/CMakeLists.txt` by the VS Code Edit Function command.
+- [`runtime_patch_test_targets.cmake`](runtime_patch_test_targets.cmake) adds an opt-in standalone GoogleTest executable that compiles editable functions without linking the DLL entry point.
+- [`VERSION`](VERSION) identifies the managed SDK baseline used to upgrade generated projects safely.
 - Generated runtime-patch projects compile replacement sources with MSVC PDB line data and write `ReCodePatch.pdb` beside the injected DLL, allowing the live DbgEng adapter to resolve source breakpoints and frame symbols.
 
 ## Hook registration
@@ -40,6 +42,27 @@ cmake --workflow --preset recode-runtime-patch
 
 The artifact is written to `recode/build/bin/ReCodePatch.dll`; CMake state remains under `.cmake`. The preset matches the static MSVC runtime to the `x64-windows-static` vcpkg triplet. `minhook` is a vcpkg dependency. The first implementation supports Windows x64 and MSVC; the core loader contract is platform-neutral so another debugger service can implement a later native-library loader.
 
+## Snapshot test build
+
+The generated project offers a separate `recode-runtime-patch-tests` workflow. It enables the `snapshot-tests` vcpkg feature (GoogleTest and `nlohmann-json`), builds only `ReCodePatchSnapshotTests`, and runs its registered CTest entry. The ordinary DLL preset does not enable that feature, so snapshot-test dependencies do not enter the injected DLL workflow. The shared [runtime_patch_test_targets.cmake](runtime_patch_test_targets.cmake) intentionally excludes `patch_entry.cpp` from the standalone test executable.
+
 ## Limitations
 
 Generated function copies use a deliberately narrow lexical transformation. It maps current `FUN_<hex VA>` and `DAT_<hex VA>` identifiers and renamed function symbols whose address-backed headers are included by that function source, skips comments, string/character literals and preprocessor lines, and reports ambiguous included names or unsupported address relationships rather than guessing. The first version does not discover renamed globals, rewrite arbitrary indirect calls, or resolve symbols outside the analyzed main image. The call alias relies on the target's x64 platform ABI when recovered argument counts differ; custom calling conventions with different register rules remain outside this Windows x64 workflow. The frontend supplies the PE's actual preferred image base for VA-to-RVA conversion.
+
+## Isolated Snapshot-Test Routing
+
+snapshot_test_context.cppm defines the thread-scoped test dispatch contract and fail-closed guard used by generated snapshot tests. The same generated function_reference and data_reference aliases support injected runtime mode and snapshot-test mode. Outside a scoped snapshot context they retain the existing lazy RVA resolution. During a test, function calls dispatch through the current thread's SnapshotTestContext, and globals resolve to its arena backing storage. TargetAddress overloads preserve named-module identity as well as the existing main-executable RVA factory.
+
+`snapshot_test_runtime.cppm` is built as the optional `ReCode::PatchTestRuntime` target. It reads one schema-v1 JSON invocation, reconstructs exact scalar bytes (including `float` and `double`), allocates bounded aligned objects, fixes nested pointer edges while preserving aliases and nulls, resolves module-global aliases, dispatches recorded mocks in order, and compares actual return/output values including normalized arena-pointer returns. It never copies expected function outputs into the arena. The target is enabled by `RECODE_PATCH_BUILD_TEST_RUNTIME`, which defaults with the SDK test option; DLL-only generated builds keep this target and its `nlohmann-json` dependency disabled.
+
+The runtime's schema vocabulary is intentionally broader than the current TTD writer. TTD extracts straight-line scalar accesses through pointer arguments, nested pointer fields, direct module-global roots, and bounded affine array indexes derived from captured integer arguments. It can attach caller-observed bytes to a same-image mock boundary even when the target wrote those bytes earlier; a later target write takes precedence and is never repaired from the oracle. The extractor rejects arbitrary dynamic paths, dynamically indexed pointer tables, branches in memory targets, TLS, stack roots, recursive memory effects, and unmodeled callees rather than publishing a misleading hermetic record. The SDK tests cover nested pointer fixups, shared aliases, pointer returns, pointer mock effects, global resolution, schema/prototype rejection, floating-point values, and deliberately incorrect return/output values.
+
+ScopedSnapshotTestContext uses thread-local ownership and restores nested contexts in LIFO order. A synchronized process-wide scope count is only a fail-closed signal: a reference reached from an unbound worker thread must throw instead of falling through to the original executable. Native function-pointer conversion, direct target resolution, original_reference trampoline calls, and original() access are rejected while any snapshot test is active. Asynchronous code is unsupported unless the generated harness explicitly propagates a compatible context. Existing runtime fallback remains available after the scope ends.
+
+The virtual dispatch interface is intentionally independent of backend core and trace formats. A generated test context supplies expected call matching, JSON loading, typed value reconstruction, and arena-backed global lookup; the test executable does not link the DLL patch entry point or install hooks.
+
+- snapshot_test_context.cppm: scoped context, reference routing, and cross-thread fail-closed behavior.
+- snapshot_test_runtime.cppm: schema-checked invocation loading, arena reconstruction, ordered mocks, output comparison, and deterministic JSON discovery; symbolic-link JSON entries are rejected so generated tests cannot follow snapshot files outside their owned directory.
+- tests/patch_sdk_tests.cppm: runtime reference checks and isolated routing tests.
+- tests/patch_sdk_runtime_tests.cppm: injected-hook regression coverage.

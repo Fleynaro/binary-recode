@@ -8,3 +8,7 @@ This directory contains Windows SDK unit and runtime-hook integration tests. The
 - Parent component: [`../README.md`](../README.md).
 - SDK module sources: [`../target_address.cppm`](../target_address.cppm), [`../hook_registration.cppm`](../hook_registration.cppm), [`../hook_registry.cppm`](../hook_registry.cppm), and [`../patch_runtime.cppm`](../patch_runtime.cppm).
 - Root build/test registration: [`../../../CMakeLists.txt`](../../../CMakeLists.txt).
+
+## Snapshot Reference Routing Coverage
+
+The existing patch_sdk_tests.cppm target now verifies direct function-reference mock dispatch, arena-backed data_reference access, native function-pointer escape rejection, original-trampoline rejection, and fail-closed behavior when a worker thread has no propagated test context. The same file retains runtime-mode tests proving the legacy RVA resolver still serves ordinary injected-code references outside a scoped test.

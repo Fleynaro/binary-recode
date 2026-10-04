@@ -18,10 +18,14 @@ if errorlevel 1 (
     if errorlevel 1 exit /b 1
 )
 
+cl /nologo /c /std:c++20 /O2 /Ob0 /W4 /WX /MDd /D_DEBUG /DWIN32_LEAN_AND_MEAN debugger_snapshot_function.cpp
+if errorlevel 1 exit /b 1
+
 cl /nologo /std:c++20 /EHsc /Zi /Od /Ob0 /W4 /WX /MDd /D_DEBUG /DWIN32_LEAN_AND_MEAN ^
-    debugger_debuggee.cpp /Fe:debugger_debuggee.exe /link /DEBUG:FULL /INCREMENTAL:NO
+    debugger_debuggee.cpp debugger_snapshot_function.obj /Fe:debugger_debuggee.exe /link /DEBUG:FULL /INCREMENTAL:NO
 if errorlevel 1 exit /b 1
 
 del /q debugger_debuggee.obj >nul 2>&1
+del /q debugger_snapshot_function.obj >nul 2>&1
 echo Built debugger_debuggee.exe
 exit /b 0

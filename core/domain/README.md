@@ -1,4 +1,4 @@
-# Core Domain
+﻿# Core Domain
 
 This directory contains immutable, serializable vocabulary shared by the C++23 services and runtime.
 
@@ -32,3 +32,9 @@ This directory contains immutable, serializable vocabulary shared by the C++23 s
 The module is compiled by [`../CMakeLists.txt`](../CMakeLists.txt), re-exported by [`domain.cppm`](domain.cppm), and validated by [`../tests/domain_tests.cppm`](../tests/domain_tests.cppm). Runtime promotion into the listing snapshot is covered by [`../../services/sleigh/sleigh_service.cppm`](../../services/sleigh/sleigh_service.cppm); native frontend materialization is covered by [`../../services/decompiler/src/decompiler_impl.cppm`](../../services/decompiler/src/decompiler_impl.cppm) and its provider tests.
 
 The types are adapted from the Java SoftwareModeling address/listing/p-code contracts and the native Ghidra `address.hh`, `pcoderaw.hh`, and `translate.hh` values. Domain code does not own a project, service, file, native engine, or database.
+
+## Isolated Function Test Snapshots
+
+[function_test_snapshot.cppm](function_test_snapshot.cppm) owns the portable schema for one observed invocation. It separates read-before-definition inputs, target-owned final outputs, call-attached mock effects, stable object aliases, ABI fingerprints, and completion status. The validate_function_test_snapshot() helper checks basic schema and object-graph invariants before serialization or replay. The JSON reader and memory arena belong to the standalone patch SDK rather than core.
+
+The request/response and extraction boundary are declared in [../contracts/trace_test_snapshot.cppm](../contracts/trace_test_snapshot.cppm). Tests in [../tests/function_test_snapshot_tests.cppm](../tests/function_test_snapshot_tests.cppm) cover schema-version rejection, object identities, pointer edges, call order, stable roots, nonempty ranges, and exception metadata. The module is registered in [../CMakeLists.txt](../CMakeLists.txt) and re-exported through [domain.cppm](domain.cppm).

@@ -1,7 +1,16 @@
+find_package(nlohmann_json CONFIG REQUIRED)
+
 add_library(recode_win_ttd_analysis STATIC)
-target_sources(recode_win_ttd_analysis PUBLIC FILE_SET cxx_modules TYPE CXX_MODULES FILES function_call_analyzer.cppm)
+target_sources(recode_win_ttd_analysis PUBLIC FILE_SET cxx_modules TYPE CXX_MODULES FILES
+    function_call_analyzer.cppm
+    trace_test_snapshot_json.cppm
+    trace_test_snapshot_model.cppm
+    trace_test_snapshot_proof.cppm
+    trace_test_snapshot_replay.cppm
+    trace_test_snapshot_extractor.cppm
+)
 add_library(ReCode::WinTtdAnalysis ALIAS recode_win_ttd_analysis)
-target_link_libraries(recode_win_ttd_analysis PUBLIC ReCode::Core ReCode::Std ReCode::RuntimeTelemetry)
+target_link_libraries(recode_win_ttd_analysis PUBLIC ReCode::Core ReCode::Std ReCode::RuntimeTelemetry nlohmann_json::nlohmann_json)
 target_compile_features(recode_win_ttd_analysis PUBLIC cxx_std_23)
 
 if(RECODE_HAS_TTD_REPLAY)

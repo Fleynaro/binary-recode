@@ -121,6 +121,8 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"traceRecorder/stop"},
         std::string_view{"traceRecorder/targets"},
         std::string_view{"traceRecorder/validate"},
+        std::string_view{"traceTestSnapshot/create"},
+        std::string_view{"traceTestSnapshot/createAll"},
         std::string_view{"type/create"},
         std::string_view{"type/delete"},
         std::string_view{"type/file/create"},
@@ -616,6 +618,8 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
         std::string_view{"type/file/update"},
         std::string_view{"type/file/delete"},
         std::string_view{"search/delete"},
+        std::string_view{"traceTestSnapshot/create"},
+        std::string_view{"traceTestSnapshot/createAll"},
     };
     for (const auto method : writes)
         EXPECT_TRUE(Server::is_write_method(method)) << method;
