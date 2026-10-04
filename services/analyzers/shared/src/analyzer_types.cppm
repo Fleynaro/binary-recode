@@ -221,6 +221,8 @@ struct Function {
     SymbolSource name_source{SymbolSource::default_source};
     /// Source priority of the current calling convention, return type, and parameter list.
     SymbolSource signature_source{SymbolSource::default_source};
+    /// Whether this analysis context has already run a successful parameter pass without a commit-capable result.
+    bool parameter_id_attempted{};
 };
 
 /// Represents one explicitly defined data object in program memory.

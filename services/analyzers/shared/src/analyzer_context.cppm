@@ -1338,6 +1338,9 @@ public:
             function->second.signature_committed == committed && function->second.signature_source == source) {
             return false;
         }
+        // Parameter analysis describes a particular prototype, so a signature update invalidates both cached states.
+        function->second.parameter_id_complete = false;
+        function->second.parameter_id_attempted = false;
         function->second.calling_convention = std::move(calling_convention);
         function->second.return_type = std::move(return_type);
         function->second.parameters = std::move(parameters);
@@ -1379,14 +1382,39 @@ public:
         return true;
     }
 
-    /// Marks a function's recovered parameter analysis as complete.
+    /// Marks a function's recovered parameter analysis as complete or clears its retry guard.
+    /// @param entry Entry address of the function whose parameter-analysis state changes.
+    /// @param complete Whether structured recovery committed successfully; false clears completion and retry state.
+    /// @return True when either cached state changed; only a completion change emits a function event.
     [[nodiscard]] bool set_parameter_id_complete(Address entry, bool complete = true) {
         auto function = functions_.find(entry);
-        if (function == functions_.end() || function->second.parameter_id_complete == complete) {
+        if (function == functions_.end()) {
+            return false;
+        }
+        const bool completion_changed = function->second.parameter_id_complete != complete;
+        const bool attempt_changed = function->second.parameter_id_attempted != complete;
+        if (!completion_changed && !attempt_changed) {
             return false;
         }
         function->second.parameter_id_complete = complete;
-        emit(EventKind::function_changed, entry);
+        function->second.parameter_id_attempted = complete;
+        if (completion_changed) {
+            emit(EventKind::function_changed, entry);
+        }
+        return true;
+    }
+
+    /// Caches one successful decompilation pass that produced no structured parameter commit.
+    /// @param entry Entry address of the function whose analysis attempt completed without a signature update.
+    /// @return True when the transient retry guard changed; no program fact or event is emitted.
+    [[nodiscard]] bool set_parameter_id_attempted(Address entry) {
+        auto function = functions_.find(entry);
+        if (function == functions_.end() || function->second.parameter_id_complete ||
+            function->second.parameter_id_attempted) {
+            return false;
+        }
+        // This cache prevents function_changed feedback from repeating an expensive no-op pass in the same analysis.
+        function->second.parameter_id_attempted = true;
         return true;
     }
 

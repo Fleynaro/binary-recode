@@ -1,7 +1,9 @@
 # Call Convention ID
 
 This analyzer invokes the existing native decompiler frontend and accepts only
-an explicit calling-convention token emitted by its C printer. It does not
+an explicit calling-convention token in the target function declaration emitted
+by its C printer. Comments, literals, parameter callback types, unrelated
+prototypes, and function bodies cannot supply convention evidence. It does not
 replace decompiler convention analysis with register or platform heuristics.
 
 - [`src/call_convention_id.cppm`](src/call_convention_id.cppm) is the one declaration/implementation module.

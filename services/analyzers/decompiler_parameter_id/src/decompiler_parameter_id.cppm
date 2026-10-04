@@ -1,3 +1,7 @@
+// Module purpose: Runs the native decompiler for eligible functions and distinguishes an analysis attempt from an
+// applied parameter signature. The native frontend currently exposes no structured high-variable commit result, so
+// this module must not claim Ghidra's completion state from a C-source artifact alone.
+
 export module analyzer_decompiler_parameter_id;
 
 import analyzer;
@@ -17,8 +21,13 @@ public:
     /// Returns the parameter identification scheduling contract.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
-    /// Runs the existing decompiler and records completion only after a result exists.
-    void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
+    /// Runs the existing decompiler and records a transient attempt guard when no signature can be committed.
+    /// @param context Mutable function facts and providers used by each synchronous decompilation.
+    /// @param events Event batch that triggered this pass; eligible candidates come from the current context.
+    /// @param cancellation Cooperative stop signal checked between function decompilations.
+    /// @return None; this port updates only its transient attempt guard without publishing recovered parameters.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 CancellationToken& cancellation) override;
 };
 
 } // namespace recode::analyzer
@@ -93,14 +102,19 @@ AnalyzerDescriptor DecompilerParameterIdAnalyzer::descriptor() const {
     return {"Decompiler Parameter ID", 901, {EventKind::function_added, EventKind::function_changed}, {}};
 }
 
-/// Runs the native frontend and records completion without manufacturing parameters or storage.
-void DecompilerParameterIdAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+/// Runs the native frontend without claiming completion when it cannot commit recovered parameter facts.
+/// @param context Mutable function facts and providers used by each synchronous decompilation.
+/// @param events Event batch that triggered this pass; eligible candidates come from the current context.
+/// @param cancellation Cooperative stop signal checked between function decompilations.
+/// @return None; this port updates only its transient attempt guard without publishing recovered parameters.
+void DecompilerParameterIdAnalyzer::analyze(AnalysisContext& context,
+                                            [[maybe_unused]] std::span<const AnalysisEvent> events,
                                             CancellationToken& cancellation) {
     if (!context.options().decompiler_parameter_id)
         return;
     std::vector<Address> entries;
     for (const auto& [entry, function] : context.functions())
-        if (!function.external && !function.parameter_id_complete)
+        if (!function.external && !function.parameter_id_complete && !function.parameter_id_attempted)
             entries.push_back(entry);
     for (const Address entry : entries) {
         if (cancellation.is_cancelled())
@@ -109,8 +123,10 @@ void DecompilerParameterIdAnalyzer::analyze(AnalysisContext& context, std::span<
         if (!function)
             continue;
         try {
-            if (has_decompilation(context, *function))
-                static_cast<void>(context.set_parameter_id_complete(entry));
+            if (has_decompilation(context, *function)) {
+                // Producing C proves the frontend ran, not that its inferred high variables were committed.
+                static_cast<void>(context.set_parameter_id_attempted(entry));
+            }
         } catch (...) {
             // A single unsupported native body must not prevent parameter
             // identification for every other function in the aggregate run.

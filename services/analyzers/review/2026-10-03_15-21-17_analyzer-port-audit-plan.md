@@ -105,13 +105,13 @@ This read-only audit covers every analyzer instance registered by [`analyzer_bui
 - **Plan:** [ ] Port model/session/scoring or explicitly scope to ASCII. [ ] Add width/alignment, negative-model, minimum length, conflicts, cancellation, and rerun parity tests.
 - **Risk / acceptance:** thresholds affect many strings; compare exact ranges and terminators with Java.
 
-#### AUD-HIGH-004 — Call Convention ID guesses from printed C and commits incomplete state
+#### AUD-HIGH-004 — Call Convention ID can accept convention text outside the target declaration
 
-- **Evidence:** [`call_convention_id.cppm`](../call_convention_id/src/call_convention_id.cppm) extracts tokens from rendered C. Ghidra reads the prototype model, excludes thunk/inline/external/call-fixup/custom-storage/defined cases, temporarily resets signature source, and restores it on failure. Native checks fewer conditions and may commit the full signature.
-- **Expected / actual:** only eligible functions should change convention from structured prototype facts while preserving signature-source state; native may match a comment/string and does not implement restoration policy.
-- **Impact / reproduction:** wrong convention or user metadata changes; [`call_convention_id_tests.cppm`](../call_convention_id/tests/call_convention_id_tests.cppm) accepts `default` or `__fastcall` in one case, so a no-op passes.
+- **Evidence:** [`call_convention_id.cppm`](../call_convention_id/src/call_convention_id.cppm) previously searched the complete generated C artifact for convention substrings, so body text, comments, string literals, callback parameter types, or unrelated declarations could be mistaken for the target function's convention. It now sanitizes comments/literals, locates the requested function declaration, and checks only the declaration prefix. Ghidra reads the prototype model, excludes thunk/inline/external/call-fixup/custom-storage/defined cases, temporarily resets signature source, and restores it on failure; native still lacks those structured eligibility/model passes.
+- **Expected / actual:** only eligible functions should change convention from structured prototype facts while preserving signature-source state; native now restricts evidence to the target declaration but still leaves `default` when its C printer emits no explicit token. The PyGhidra fixture reports `__fastcall`, so full recovery parity remains open.
+- **Impact / reproduction:** incidental text can no longer trigger a convention write. Regression cases reject body strings, comments, nested callback conventions, unrelated prototypes, and identifier substrings; the integration test asserts that no explicit C declaration evidence leaves the entire existing signature unchanged. This mitigates false writes but does not yet recover the fixture's Ghidra `__fastcall` result.
 - **Root cause:** structured prototype/compiler-model and signature transaction APIs are absent.
-- **Plan:** [ ] Expose prototype model/architecture. [ ] Port eligibility and restore/warning behavior. [ ] Assert exact convention, exclusions, x86 corrections, namespace `thiscall`, and retry.
+- **Plan:** [ ] Expose prototype model/architecture. [ ] Port eligibility and restore/warning behavior. [x] Restrict convention recognition to the exact target declaration and reject convention-like text in bodies/comments/literals/callback parameters/unrelated prototypes. [x] Preserve the exact existing signature when no explicit convention is emitted. [ ] Recover the Ghidra fixture's `__fastcall` from compiler-model analysis and assert the exact result. [ ] Assert remaining exclusions, x86 corrections, namespace `thiscall`, and retry.
 - **Risk / acceptance:** convention writes alter decompilation; compare the full signature before and after.
 
 #### AUD-HIGH-005 — Call-Fixup Installer does not install payloads or full flow repair
@@ -150,13 +150,13 @@ This read-only audit covers every analyzer instance registered by [`analyzer_bui
 - **Plan:** [ ] Port inherited scan with `createFunctions` disabled. [ ] Match event scope/pointer-width/relocation behavior. [ ] Test non-relocated, offcut, conflicts, mapped/unmapped targets. [ ] Add `GHIDRA_PORT.md`.
 - **Risk / acceptance:** references cascade into function/table discovery; compare exact refs/data.
 
-#### AUD-HIGH-009 — Parameter ID marks completion without committing parameters
+#### AUD-HIGH-009 — Parameter ID has no structured signature commit path
 
-- **Evidence:** [`decompiler_parameter_id.cppm`](../decompiler_parameter_id/src/decompiler_parameter_id.cppm) treats nonempty C output as successful and marks complete. Ghidra validates `HighFunction`, commits parameter and return type/storage, and supports clear-level/type/void/timeout/one-time options.
-- **Expected / actual:** success should persist structured signature facts; native can mark an unchanged signature complete.
-- **Impact / reproduction:** downstream passes skip a function without recovered parameters. Tests assert completion/preservation, not recovered signature; architecture is fixed x86-64.
+- **Evidence:** [`decompiler_parameter_id.cppm`](../decompiler_parameter_id/src/decompiler_parameter_id.cppm) decompiles functions but stores no recovered parameter state. Ghidra validates `HighFunction`, commits parameter and return type/storage, and supports clear-level/type/void/timeout/one-time options. Native previously treated nonempty C output as successful parameter recovery; it now records only a transient no-change attempt guard and keeps completion false.
+- **Expected / actual:** success should persist structured signature facts; native no longer marks an unchanged signature complete, but still does not expose or commit recovered types/storage.
+- **Impact / reproduction:** downstream passes will not skip an unchanged signature as if parameters were recovered; the focused test asserts empty parameters remain incomplete while successful C generation is cached only for the current analysis context. Architecture remains fixed x86-64.
 - **Root cause:** frontend exports C text but no high-variable/signature transaction.
-- **Plan:** [ ] Export structured params/return/storage/consistency. [ ] Port selection and option/lifecycle rules. [ ] Use program architecture. [ ] Test register/stack/split params, returns, trusted signatures, and replay.
+- **Plan:** [ ] Export structured params/return/storage/consistency. [ ] Port selection and option/lifecycle rules. [ ] Use program architecture. [x] Do not mark analysis complete without a committed signature; test the transient no-change attempt guard. [ ] Test register/stack/split params, returns, trusted signatures, and replay.
 - **Risk / acceptance:** signature changes affect decompilation; assert exact type/storage/source/completion.
 
 #### AUD-HIGH-010 — Switch Analysis infers cases from C text and nearby returns

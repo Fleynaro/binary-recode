@@ -1,3 +1,7 @@
+// Module purpose: Identifies an unknown function calling convention from the declaration emitted by the native
+// decompiler. This analyzer owns eligibility, declaration-scoped token recognition, and safe signature mutation;
+// ABI choice and C rendering remain responsibilities of the decompiler frontend.
+
 export module analyzer_call_convention_id;
 
 import analyzer;
@@ -11,8 +15,12 @@ import std;
 
 export namespace recode::analyzer {
 
-/// Extracts an explicit convention emitted by the native decompiler C printer.
-[[nodiscard]] std::optional<std::string> identify_calling_convention(std::string_view c_source);
+/// Extracts a convention only from the requested function's declaration, ignoring its body and unrelated declarations.
+/// @param c_source Complete C artifact emitted by the decompiler frontend.
+/// @param function_name Exact function identifier supplied to the decompiler request.
+/// @return Explicit convention token from the matching declaration, or no value when it is unknown or ambiguous.
+[[nodiscard]] std::optional<std::string> identify_calling_convention(std::string_view c_source,
+                                                                     std::string_view function_name);
 
 /// Identifies unknown function conventions by running the decompiler frontend.
 class CallConventionIdAnalyzer final : public Analyzer {
@@ -21,7 +29,12 @@ public:
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
     /// Decompiles eligible functions and persists only explicit convention results.
-    void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
+    /// @param context Mutable program facts and providers used for each synchronous decompilation.
+    /// @param events Event batch that triggered this pass; candidates are read from the current context snapshot.
+    /// @param cancellation Cooperative stop signal checked between function decompilations.
+    /// @return None; successful evidence is committed to `context` and unsupported bodies are skipped.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 CancellationToken& cancellation) override;
 };
 
 } // namespace recode::analyzer
@@ -170,11 +183,128 @@ private:
 
 } // namespace
 
-/// Finds an explicit convention token in generated C, never inferring from registers or names.
-std::optional<std::string> identify_calling_convention(std::string_view c_source) {
-    for (const std::string_view convention : {"__fastcall", "__stdcall", "__thiscall", "__vectorcall", "__cdecl"})
-        if (c_source.find(convention) != std::string_view::npos)
-            return std::string(convention);
+namespace {
+
+/// Blanks comments and literals while retaining byte positions for safe C declaration slicing.
+/// @param source C text to sanitize for declaration-token searches.
+/// @return Same-length text with comments and quoted literals replaced by whitespace.
+[[nodiscard]] std::string mask_c_comments_and_literals(std::string_view source) {
+    std::string masked{source};
+    for (std::size_t position = 0; position < source.size();) {
+        const bool line_comment =
+            position + 1U < source.size() && source[position] == '/' && source[position + 1U] == '/';
+        const bool block_comment =
+            position + 1U < source.size() && source[position] == '/' && source[position + 1U] == '*';
+        if (line_comment || block_comment) {
+            const std::size_t comment_start = position;
+            position += 2U;
+            while (position < source.size()) {
+                if (line_comment && (source[position] == '\r' || source[position] == '\n')) {
+                    break;
+                }
+                if (block_comment && position + 1U < source.size() && source[position] == '*' &&
+                    source[position + 1U] == '/') {
+                    position += 2U;
+                    break;
+                }
+                ++position;
+            }
+            for (std::size_t index = comment_start; index < position; ++index) {
+                if (masked[index] != '\r' && masked[index] != '\n') {
+                    masked[index] = ' ';
+                }
+            }
+            continue;
+        }
+
+        if (source[position] != '"' && source[position] != '\'') {
+            ++position;
+            continue;
+        }
+
+        const std::size_t literal_start = position;
+        const char delimiter = source[position++];
+        while (position < source.size()) {
+            if (source[position] == '\\') {
+                position = std::min(source.size(), position + 2U);
+                continue;
+            }
+            if (source[position++] == delimiter) {
+                break;
+            }
+        }
+        for (std::size_t index = literal_start; index < position; ++index) {
+            if (masked[index] != '\r' && masked[index] != '\n') {
+                masked[index] = ' ';
+            }
+        }
+    }
+    return masked;
+}
+
+/// Identifies C identifier bytes used to reject convention-name substrings inside larger names.
+/// @param character Candidate byte from a generated C identifier.
+/// @return True when `character` can continue a C identifier.
+[[nodiscard]] bool is_c_identifier_byte(char character) {
+    const auto byte = static_cast<unsigned char>(character);
+    return std::isalnum(byte) != 0 || character == '_';
+}
+
+/// Returns whether a named declaration prefix contains one standalone convention token.
+/// @param declaration Prefix ending immediately before the target function identifier.
+/// @return Recognized convention token, or no value when this prefix provides no explicit convention.
+[[nodiscard]] std::optional<std::string> convention_in_declaration_prefix(std::string_view declaration) {
+    for (const std::string_view convention : {"__fastcall", "__stdcall", "__thiscall", "__vectorcall", "__cdecl"}) {
+        std::size_t position = declaration.find(convention);
+        while (position != std::string_view::npos) {
+            const bool left_boundary = position == 0U || !is_c_identifier_byte(declaration[position - 1U]);
+            const std::size_t end = position + convention.size();
+            const bool right_boundary = end == declaration.size() || !is_c_identifier_byte(declaration[end]);
+            if (left_boundary && right_boundary) {
+                return std::string(convention);
+            }
+            position = declaration.find(convention, position + 1U);
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+/// Finds an explicit convention in the target's declaration, never in comments, literals, parameters, or its body.
+/// @param c_source Complete C artifact emitted by the decompiler frontend.
+/// @param function_name Exact function identifier supplied to the decompiler request.
+/// @return Explicit convention token from that declaration, or no value when it is unknown or ambiguous.
+std::optional<std::string> identify_calling_convention(std::string_view c_source, std::string_view function_name) {
+    if (function_name.empty()) {
+        return std::nullopt;
+    }
+    const std::string masked = mask_c_comments_and_literals(c_source);
+    std::size_t occurrence = masked.find(function_name);
+    while (occurrence != std::string::npos) {
+        const bool left_boundary = occurrence == 0U || !is_c_identifier_byte(masked[occurrence - 1U]);
+        const std::size_t name_end = occurrence + function_name.size();
+        const bool right_boundary = name_end == masked.size() || !is_c_identifier_byte(masked[name_end]);
+        std::size_t declarator_end = name_end;
+        while (declarator_end < masked.size() &&
+               std::isspace(static_cast<unsigned char>(masked[declarator_end])) != 0) {
+            ++declarator_end;
+        }
+        if (left_boundary && right_boundary && declarator_end < masked.size() && masked[declarator_end] == '(') {
+            // Delimiters isolate the target declarator from preceding prototypes and from body-local calls.
+            std::size_t declaration_start = 0U;
+            for (std::size_t index = 0U; index < occurrence; ++index) {
+                if (masked[index] == ';' || masked[index] == '{' || masked[index] == '}') {
+                    declaration_start = index + 1U;
+                }
+            }
+            if (const auto convention = convention_in_declaration_prefix(
+                    std::string_view(masked).substr(declaration_start, occurrence - declaration_start))) {
+                return convention;
+            }
+        }
+        occurrence = masked.find(function_name, occurrence + 1U);
+    }
     return std::nullopt;
 }
 
@@ -184,7 +314,11 @@ AnalyzerDescriptor CallConventionIdAnalyzer::descriptor() const {
 }
 
 /// Decompiles uncommitted functions and stores only conventions emitted by the frontend.
-void CallConventionIdAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+/// @param context Mutable program facts and providers used for each synchronous decompilation.
+/// @param events Event batch that triggered this pass; candidates are read from the current context snapshot.
+/// @param cancellation Cooperative stop signal checked between function decompilations.
+/// @return None; successful evidence is committed to `context` and unsupported bodies are skipped.
+void CallConventionIdAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] std::span<const AnalysisEvent> events,
                                        CancellationToken& cancellation) {
     if (!context.options().call_convention_id)
         return;
@@ -203,7 +337,7 @@ void CallConventionIdAnalyzer::analyze(AnalysisContext& context, std::span<const
             const auto result = decompile(context, *function);
             if (!result)
                 continue;
-            const auto convention = identify_calling_convention(result->c_source);
+            const auto convention = identify_calling_convention(result->c_source, function->name);
             if (convention && *convention != "default")
                 static_cast<void>(context.set_function_signature(entry, *convention, function->return_type,
                                                                  function->parameters, function->variadic, true));

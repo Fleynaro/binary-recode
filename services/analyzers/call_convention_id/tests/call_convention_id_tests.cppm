@@ -1,3 +1,6 @@
+// Module purpose: Verifies that convention analysis recognizes only the target declaration emitted by the decompiler
+// and preserves existing signature state when the artifact does not provide unambiguous ABI evidence.
+
 module;
 
 #include <gtest/gtest.h>
@@ -8,11 +11,21 @@ import analyzer_call_convention_id;
 import analyzer_test_support;
 import std;
 
-/// Verifies that convention identification consumes generated decompiler output rather than ABI register patterns.
+/// Verifies declaration scoping excludes body text, nested callback conventions, and unrelated prototypes.
 TEST(CallConventionId, ReadsExplicitDecompilerConvention) {
-    EXPECT_EQ(recode::analyzer::identify_calling_convention("int __fastcall convention_target(int a, int b, int c)"),
+    EXPECT_EQ(recode::analyzer::identify_calling_convention(
+                  "int __fastcall convention_target(int a, int b, int c) { return a; }", "convention_target"),
               std::optional<std::string>("__fastcall"));
-    EXPECT_FALSE(recode::analyzer::identify_calling_convention("int convention_target(int a, int b, int c)"));
+    EXPECT_FALSE(recode::analyzer::identify_calling_convention(
+        "int convention_target(int a) { const char *text = \"__fastcall\"; return a; }", "convention_target"));
+    EXPECT_FALSE(recode::analyzer::identify_calling_convention(
+        "/* __stdcall */ int convention_target(int a) { return a; }", "convention_target"));
+    EXPECT_FALSE(recode::analyzer::identify_calling_convention(
+        "int convention_target(int (__stdcall *callback)(int)) { return 0; }", "convention_target"));
+    EXPECT_FALSE(recode::analyzer::identify_calling_convention(
+        "int __stdcall unrelated(int); int convention_target(int a) { return a; }", "convention_target"));
+    EXPECT_FALSE(recode::analyzer::identify_calling_convention("int something__fastcall(int a) { return a; }",
+                                                               "something__fastcall"));
 }
 
 /// Verifies that an eligible fixture function remains model-consistent when the frontend has no explicit convention.
@@ -24,13 +37,15 @@ TEST(CallConventionId, DoesNotInventConventionWhenFrontendOmitsOne) {
     ASSERT_TRUE(context.set_function_signature(
         0x140001000ULL, "default", "int",
         {{"a", "int", {}, 0, 4, false}, {"b", "int", {}, 0, 4, false}, {"c", "int", {}, 0, 4, false}}, false, false));
+    const auto original_parameters = context.function_at(0x140001000ULL)->parameters;
     recode::analyzer::CallConventionIdAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
     const auto* function = context.function_at(0x140001000ULL);
     ASSERT_NE(function, nullptr);
-    EXPECT_TRUE(function->calling_convention == "default" || function->calling_convention == "__fastcall");
-    EXPECT_EQ(function->parameters.size(), 3U);
+    EXPECT_EQ(function->calling_convention, "default");
+    EXPECT_FALSE(function->signature_committed);
+    EXPECT_EQ(function->parameters, original_parameters);
 }
 
 /// Verifies that one unsupported native body cannot escape the convention

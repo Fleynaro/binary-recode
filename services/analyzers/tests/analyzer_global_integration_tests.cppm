@@ -333,12 +333,14 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
     EXPECT_FALSE(bitfield_mutator->body.empty());
     EXPECT_FALSE(bitfield_mutator->instruction_starts.empty());
 
-    // The stack, parameter, calling-convention, and switch passes must leave
-    // observable state on functions created by earlier flow analyzers.
+    // The stack, calling-convention, and switch passes must leave their supported state on earlier functions. The
+    // current parameter port must cache its successful decompiler attempt without claiming an unapplied signature.
     const auto* tick = function_at_export(context, "engine_tick");
     ASSERT_NE(tick, nullptr);
     EXPECT_FALSE(tick->stack_variables.empty());
-    EXPECT_TRUE(tick->parameter_id_complete || !tick->parameters.empty());
+    EXPECT_TRUE(tick->parameter_id_attempted);
+    EXPECT_FALSE(tick->parameter_id_complete);
+    EXPECT_TRUE(tick->parameters.empty());
     EXPECT_TRUE(std::any_of(context.functions().begin(), context.functions().end(),
                             [](const auto& item) { return !item.second.calling_convention.empty(); }));
     const auto* dense_switch = function_at_export(context, "switch_mode");
