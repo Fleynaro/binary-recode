@@ -160,6 +160,134 @@ TEST(WindowsResourceReferenceAnalyzerTest, FollowsRegisterCopiesAndStopsAtBranch
     }));
 }
 
+/// Verifies the analyzer evaluates MSVC's x64 LEA resource-ID form and preserves full-width values across arithmetic.
+TEST(WindowsResourceReferenceAnalyzerTest, FollowsLeaResourceIdsWithoutTruncatingFullWidthBases) {
+    auto context = load_fixture("windows_resource_reference");
+    context.options().seed_provider_functions = false;
+    context.options().create_analysis_bookmarks = true;
+    const auto entry = context.image().entry_point_va();
+    ASSERT_TRUE(entry.has_value());
+    ASSERT_GT(context.disassemble_flow(*entry), 0U);
+    const auto api =
+        std::find_if(context.external_symbols().begin(), context.external_symbols().end(),
+                     [](const ExternalSymbol& symbol) { return symbol.name.find("LoadStringW") != std::string::npos; });
+    ASSERT_NE(api, context.external_symbols().end());
+
+    Address cursor = context.instructions().rbegin()->first + 0x10U;
+    const auto executable = std::find_if(context.image().memory_regions().begin(),
+                                         context.image().memory_regions().end(), [&](const pe::MemoryRegion& region) {
+                                             return region.executable && cursor >= region.start &&
+                                                    cursor - region.start < region.size &&
+                                                    region.size - (cursor - region.start) >= 0x40U;
+                                         });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    // The aggregate fixture uses this R9-based LEA form, whose 32-bit destination zero-extends the resource ID.
+    sleigh_runtime::Instruction load_base;
+    load_base.address = cursor;
+    load_base.length = 2U;
+    load_base.mnemonic = "MOV";
+    load_base.assembly = "mov r9d, 0x40";
+    load_base.operands = {{"r9d", sleigh_runtime::OperandKind::register_value, std::nullopt},
+                          {"0x40", sleigh_runtime::OperandKind::immediate, 0x40U}};
+    ASSERT_TRUE(context.define_instruction(std::move(load_base)));
+    sleigh_runtime::Instruction calculate_id;
+    calculate_id.address = cursor + 2U;
+    calculate_id.length = 4U;
+    calculate_id.mnemonic = "LEA";
+    calculate_id.assembly = "lea edx, [r9 + 0x25]";
+    calculate_id.operands = {{"edx", sleigh_runtime::OperandKind::register_value, std::nullopt},
+                             {"[r9 + 0x25]", sleigh_runtime::OperandKind::memory, std::nullopt}};
+    ASSERT_TRUE(context.define_instruction(std::move(calculate_id)));
+    sleigh_runtime::Instruction lea_call;
+    lea_call.address = cursor + 6U;
+    lea_call.length = 1U;
+    ASSERT_TRUE(context.define_instruction(std::move(lea_call)));
+    ASSERT_TRUE(context.add_reference(Reference{cursor + 6U, api->iat_address, ReferenceKind::external, std::nullopt,
+                                                std::nullopt, FlowOverride::none, false}));
+
+    // A later 64-bit computation must not alias the low resource ID after full-width arithmetic.
+    sleigh_runtime::Instruction load_wide_base;
+    load_wide_base.address = cursor + 8U;
+    load_wide_base.length = 10U;
+    load_wide_base.mnemonic = "MOV";
+    load_wide_base.assembly = "mov rax, 0x100000000";
+    load_wide_base.operands = {{"rax", sleigh_runtime::OperandKind::register_value, std::nullopt},
+                               {"0x100000000", sleigh_runtime::OperandKind::immediate, 0x1'0000'0000ULL}};
+    ASSERT_TRUE(context.define_instruction(std::move(load_wide_base)));
+    sleigh_runtime::Instruction add_wide_id;
+    add_wide_id.address = cursor + 18U;
+    add_wide_id.length = 4U;
+    add_wide_id.mnemonic = "ADD";
+    add_wide_id.assembly = "add rax, 0x65";
+    add_wide_id.operands = {{"rax", sleigh_runtime::OperandKind::register_value, std::nullopt},
+                            {"0x65", sleigh_runtime::OperandKind::immediate, 0x65U}};
+    ASSERT_TRUE(context.define_instruction(std::move(add_wide_id)));
+    sleigh_runtime::Instruction copy_wide_id;
+    copy_wide_id.address = cursor + 22U;
+    copy_wide_id.length = 3U;
+    copy_wide_id.mnemonic = "MOV";
+    copy_wide_id.assembly = "mov rdx, rax";
+    copy_wide_id.operands = {{"rdx", sleigh_runtime::OperandKind::register_value, std::nullopt},
+                             {"rax", sleigh_runtime::OperandKind::register_value, std::nullopt}};
+    ASSERT_TRUE(context.define_instruction(std::move(copy_wide_id)));
+    sleigh_runtime::Instruction wide_call;
+    wide_call.address = cursor + 25U;
+    wide_call.length = 1U;
+    ASSERT_TRUE(context.define_instruction(std::move(wide_call)));
+    ASSERT_TRUE(context.add_reference(Reference{cursor + 25U, api->iat_address, ReferenceKind::external, std::nullopt,
+                                                std::nullopt, FlowOverride::none, false}));
+
+    // Reading EAX after a wide RAX write must retain only the low dword before passing the ID in EDX.
+    sleigh_runtime::Instruction load_wide_source;
+    load_wide_source.address = cursor + 28U;
+    load_wide_source.length = 10U;
+    load_wide_source.mnemonic = "MOV";
+    load_wide_source.assembly = "mov rax, 0x100000065";
+    load_wide_source.operands = {{"rax", sleigh_runtime::OperandKind::register_value, std::nullopt},
+                                 {"0x100000065", sleigh_runtime::OperandKind::immediate, 0x1'0000'0065ULL}};
+    ASSERT_TRUE(context.define_instruction(std::move(load_wide_source)));
+    sleigh_runtime::Instruction copy_low_dword;
+    copy_low_dword.address = cursor + 38U;
+    copy_low_dword.length = 2U;
+    copy_low_dword.mnemonic = "MOV";
+    copy_low_dword.assembly = "mov edx, eax";
+    copy_low_dword.operands = {{"edx", sleigh_runtime::OperandKind::register_value, std::nullopt},
+                               {"eax", sleigh_runtime::OperandKind::register_value, std::nullopt}};
+    ASSERT_TRUE(context.define_instruction(std::move(copy_low_dword)));
+    sleigh_runtime::Instruction narrow_call;
+    narrow_call.address = cursor + 40U;
+    narrow_call.length = 1U;
+    ASSERT_TRUE(context.define_instruction(std::move(narrow_call)));
+    ASSERT_TRUE(context.add_reference(Reference{cursor + 40U, api->iat_address, ReferenceKind::external, std::nullopt,
+                                                std::nullopt, FlowOverride::none, false}));
+
+    CancellationToken cancellation;
+    WindowsResourceReferenceAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == cursor + 6U && reference.target == 0x1400051daULL &&
+               reference.kind == ReferenceKind::data && reference.analysis_source;
+    }));
+    EXPECT_FALSE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == cursor + 25U && reference.kind == ReferenceKind::data && reference.analysis_source;
+    }));
+    EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
+        return bookmark.address == cursor + 6U && bookmark.category == "WindowsResourceReference";
+    }));
+    EXPECT_FALSE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
+        return bookmark.address == cursor + 25U && bookmark.category == "WindowsResourceReference";
+    }));
+    EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == cursor + 40U && reference.target == 0x1400051daULL &&
+               reference.kind == ReferenceKind::data && reference.analysis_source;
+    }));
+    EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
+        return bookmark.address == cursor + 40U && bookmark.category == "WindowsResourceReference";
+    }));
+}
+
 /// Verifies the one-time analyzer remains disabled when its option is false.
 TEST(WindowsResourceReferenceAnalyzerTest, HonorsDisableOption) {
     auto context = load_fixture("windows_resource_reference");

@@ -69,10 +69,12 @@ TEST(MicrosoftDemanglerTest, ParsesMemberAndStaticFunctions) {
     EXPECT_EQ(virtual_table.namespace_name, "fixture::Calculator");
 }
 
-/// Verifies Ghidra's overloaded-operator vectors, including class-name back-references and global operators.
+/// Verifies tagged Ghidra operator vectors and the Microsoft wrapper's default tag suppression.
 TEST(MicrosoftDemanglerTest, ParsesGhidraOperatorOverloadVectors) {
     const MicrosoftDemangler demangler;
-    const auto plus_with_class_parameter = demangler.demangle("??HFoo@@QAE?AV0@V0@@Z");
+    // The upstream MDMang renderer defaults to tags; MicrosoftDemanglerOptions deliberately defaults to removing them.
+    const MicrosoftDemanglerOptions raw_mdmang_output{true, true};
+    const auto plus_with_class_parameter = demangler.demangle("??HFoo@@QAE?AV0@V0@@Z", raw_mdmang_output);
     ASSERT_TRUE(plus_with_class_parameter.valid);
     EXPECT_TRUE(plus_with_class_parameter.function);
     EXPECT_EQ(plus_with_class_parameter.short_name, "operator+");
@@ -82,28 +84,32 @@ TEST(MicrosoftDemanglerTest, ParsesGhidraOperatorOverloadVectors) {
     EXPECT_EQ(plus_with_class_parameter.return_type, "class Foo");
     EXPECT_EQ(plus_with_class_parameter.parameter_types, (std::vector<std::string>{"Foo *", "class Foo"}));
 
-    const auto plus_with_integer_parameter = demangler.demangle("??HFoo@@QAE?AV0@H@Z");
+    const auto plus_with_integer_parameter = demangler.demangle("??HFoo@@QAE?AV0@H@Z", raw_mdmang_output);
     ASSERT_TRUE(plus_with_integer_parameter.valid);
     EXPECT_EQ(plus_with_integer_parameter.short_name, "operator+");
     EXPECT_EQ(plus_with_integer_parameter.return_type, "class Foo");
     EXPECT_EQ(plus_with_integer_parameter.parameter_types, (std::vector<std::string>{"Foo *", "int"}));
 
-    const auto compound_assignment = demangler.demangle("??_4Foo@@QAEHH@Z");
+    const auto compound_assignment = demangler.demangle("??_4Foo@@QAEHH@Z", raw_mdmang_output);
     ASSERT_TRUE(compound_assignment.valid);
     EXPECT_EQ(compound_assignment.short_name, "operator&=");
 
-    const auto array_allocation = demangler.demangle("??_UFoo@@SAPAXI@Z");
+    const auto array_allocation = demangler.demangle("??_UFoo@@SAPAXI@Z", raw_mdmang_output);
     ASSERT_TRUE(array_allocation.valid);
     EXPECT_EQ(array_allocation.short_name, "operator new[]");
     EXPECT_EQ(array_allocation.return_type, "void *");
     EXPECT_EQ(array_allocation.parameter_types, (std::vector<std::string>{"unsigned int"}));
 
-    const auto global_plus = demangler.demangle("??H@YAHHH@Z");
+    const auto global_plus = demangler.demangle("??H@YAHHH@Z", raw_mdmang_output);
     ASSERT_TRUE(global_plus.valid);
     EXPECT_EQ(global_plus.short_name, "operator+");
     EXPECT_TRUE(global_plus.namespace_name.empty());
     EXPECT_EQ(global_plus.return_type, "int");
     EXPECT_EQ(global_plus.parameter_types, (std::vector<std::string>{"int", "int"}));
+
+    const auto wrapper_default = demangler.demangle("??HFoo@@QAE?AV0@V0@@Z");
+    ASSERT_TRUE(wrapper_default.valid);
+    EXPECT_EQ(wrapper_default.parameter_types, (std::vector<std::string>{"Foo *", "Foo"}));
 
     const auto unsupported_cast = demangler.demangle("??BFoo@@QAEHXZ");
     EXPECT_FALSE(unsupported_cast.valid);
@@ -124,15 +130,16 @@ TEST(MicrosoftDemanglerTest, ParsesGhidraMemberFunctionVector) {
     EXPECT_EQ(method.parameter_types[6], "char *");
 }
 
-/// Verifies Ghidra's primitive-template data and function vectors preserve scope, type, and complex-parameter backrefs.
+/// Verifies tagged upstream template vectors and the wrapper-default spelling of complex function parameters.
 TEST(MicrosoftDemanglerTest, ParsesGhidraPrimitiveTemplateVectors) {
     const MicrosoftDemangler demangler;
+    const MicrosoftDemanglerOptions raw_mdmang_output{true, true};
     const auto templated_data = demangler.demangle("?Ti@@3V?$Tc@H@@A");
     ASSERT_TRUE(templated_data.valid);
     EXPECT_EQ(templated_data.short_name, "Ti");
     EXPECT_EQ(templated_data.data_type, "class Tc<int>");
 
-    const auto templated_function = demangler.demangle("??$name0@D@name1@@YAIPAD0PBD1PBUname2@@@Z");
+    const auto templated_function = demangler.demangle("??$name0@D@name1@@YAIPAD0PBD1PBUname2@@@Z", raw_mdmang_output);
     ASSERT_TRUE(templated_function.valid);
     EXPECT_EQ(templated_function.short_name, "name0<char>");
     EXPECT_EQ(templated_function.namespace_name, "name1");
@@ -144,28 +151,42 @@ TEST(MicrosoftDemanglerTest, ParsesGhidraPrimitiveTemplateVectors) {
     EXPECT_EQ(templated_function.parameter_types[2], "char const *");
     EXPECT_EQ(templated_function.parameter_types[3], "char const *");
     EXPECT_EQ(templated_function.parameter_types[4], "struct name2 const *");
+
+    const auto wrapper_default = demangler.demangle("??$name0@D@name1@@YAIPAD0PBD1PBUname2@@@Z");
+    ASSERT_TRUE(wrapper_default.valid);
+    EXPECT_EQ(wrapper_default.parameter_types[4], "name2 const *");
 }
 
-/// Verifies nested UDT template arguments consume their own encoded terminators before the outer type closes.
+/// Verifies nested UDT templates preserve upstream tags when requested and strip argument tags by wrapper default.
 TEST(MicrosoftDemanglerTest, ParsesGhidraNestedTemplateTypeVector) {
     const MicrosoftDemangler demangler;
-    const auto nested_template = demangler.demangle("?Ti@@3V?$Tc@V?$Tb@H@@@@A");
+    const MicrosoftDemanglerOptions raw_mdmang_output{true, true};
+    const auto nested_template = demangler.demangle("?Ti@@3V?$Tc@V?$Tb@H@@@@A", raw_mdmang_output);
 
     ASSERT_TRUE(nested_template.valid);
     EXPECT_EQ(nested_template.short_name, "Ti");
     EXPECT_EQ(nested_template.data_type, "class Tc<class Tb<int> >");
 
+    const auto wrapper_default = demangler.demangle("?Ti@@3V?$Tc@V?$Tb@H@@@@A");
+    ASSERT_TRUE(wrapper_default.valid);
+    EXPECT_EQ(wrapper_default.data_type, "class Tc<Tb<int> >");
+
     const auto truncated_template = demangler.demangle("?Ti@@3V?$Tc@V?$Tb@H@@A");
     EXPECT_FALSE(truncated_template.valid);
 }
 
-/// Verifies nested-template type back-references reuse a prior complex argument and reject an unavailable index.
+/// Verifies tagged template back-references and untagged wrapper output both reuse the prior complex argument.
 TEST(MicrosoftDemanglerTest, ParsesGhidraTemplateArgumentBackReference) {
     const MicrosoftDemangler demangler;
-    const auto repeated_argument = demangler.demangle("?Ti@@3V?$Tc@V?$Tb@H@@0@@A");
+    const MicrosoftDemanglerOptions raw_mdmang_output{true, true};
+    const auto repeated_argument = demangler.demangle("?Ti@@3V?$Tc@V?$Tb@H@@0@@A", raw_mdmang_output);
 
     ASSERT_TRUE(repeated_argument.valid);
     EXPECT_EQ(repeated_argument.data_type, "class Tc<class Tb<int>, class Tb<int> >");
+
+    const auto wrapper_default = demangler.demangle("?Ti@@3V?$Tc@V?$Tb@H@@0@@A");
+    ASSERT_TRUE(wrapper_default.valid);
+    EXPECT_EQ(wrapper_default.data_type, "class Tc<Tb<int>, Tb<int> >");
 
     // The template list has only one prior complex argument, so index one must not alias or invent a type.
     EXPECT_FALSE(demangler.demangle("?Ti@@3V?$Tc@V?$Tb@H@@1@@A").valid);

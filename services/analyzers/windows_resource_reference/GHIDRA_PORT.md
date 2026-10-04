@@ -21,15 +21,20 @@ defined `Data` walk. The native regression test asserts the exact Ghidra call-to
 resource-ID fact to ensure it cannot override a call's argument. A second test
 follows a 32-bit register copy from EAX into the API's EDX argument and rejects
 the same chain when a conditional branch separates the source definition from
-the copy.
+the copy. The bounded x64 value resolver also evaluates LEA expressions with one
+64-bit base register plus a signed literal displacement. Its focused test models
+the MSVC `lea edx, [r9 + 0x25]` resource-ID sequence from the aggregate fixture,
+checks the resulting bookmark/reference, and verifies that 64-bit arithmetic is
+not truncated to alias a small valid resource ID.
 
 **Known limitations:** the Java helper decompiles caller functions, follows constant definitions and
 selected expressions/interprocedural parameters through `HighFunction`, resolves merged definitions,
 and records a persistent `WindowsResourceChecked` property map. The native public API does not expose
 that decompiler data-flow or property-map contract. The current native path follows bounded
-straight-line chains of immediate moves, full-width/zero-extending register copies, and immediate
-`add`/`sub` operations into the first four Windows x64 argument registers; it stops at calls and
-control-flow boundaries. Other arithmetic and computed values, propagated/interprocedural parameters, stack arguments,
+straight-line chains of immediate moves, full-width/zero-extending register copies, immediate
+`add`/`sub`, and simple base-plus-displacement LEA operations into the first four Windows x64 argument
+registers; it stops at calls and control-flow boundaries. LEA indexing, scaled indexes, memory-derived
+values, other arithmetic and computed values, propagated/interprocedural parameters, stack arguments,
 non-x64 PE calling conventions, locale-selection parity, and persistent checked-address scheduling
 remain unsupported. The analyzer skips those cases instead of treating unrelated constants as IDs.
 Optional analysis bookmarks are retained; exact loader symbol naming and the original persistent

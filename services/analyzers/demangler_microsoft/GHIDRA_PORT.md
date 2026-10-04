@@ -53,9 +53,15 @@ vector. It does not yet port the full type grammar, type objects, or architectur
 Templates and operators
 remain partial. Function-name template components currently handle primitive arguments, while tagged data/function
 types additionally parse recursive class/struct/union/enum arguments when each nested type uses the supported grammar.
-The upstream nested-type vector `?Ti@@3V?$Tc@V?$Tb@H@@@@A` and complex-argument back-reference vector
-`?Ti@@3V?$Tc@V?$Tb@H@@0@@A` now render as `class Tc<class Tb<int> >` and
-`class Tc<class Tb<int>, class Tb<int> >`; an out-of-range reference is rejected. This still does not add
+The wrapper default intentionally differs from the low-level parser default: `MicrosoftDemanglerOptions.java`
+sets `DEFAULT_MSD_APPLY_UDT_TAG` to false, while `MDOutputOptions.java` sets
+`DEFAULT_APPLY_UDT_TAG` to true. Ported low-level Ghidra vectors therefore request tagged output explicitly;
+their paired assertions verify that the Microsoft wrapper's default still removes tags from function and
+template arguments. The upstream nested-type vector `?Ti@@3V?$Tc@V?$Tb@H@@@@A` and complex-argument
+back-reference vector `?Ti@@3V?$Tc@V?$Tb@H@@0@@A` render as `class Tc<class Tb<int> >` and
+`class Tc<class Tb<int>, class Tb<int> >` with tags enabled, and as `class Tc<Tb<int> >` and
+`class Tc<Tb<int>, Tb<int> >` under wrapper defaults; an out-of-range reference is rejected. The upstream
+operator and primitive-template vectors use the same explicit low-level output mode. This still does not add
 non-type template arguments, namespaced template arguments, or complete template-name backreferences. Pointer/type
 qualifier rendering still supports only the common subset exercised by imported vectors. Parsed data types are exposed on the native
 symbol result, but the analyzer does not commit data types to the shared listing.

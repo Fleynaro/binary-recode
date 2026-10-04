@@ -212,6 +212,36 @@ struct AnalysisFingerprint {
                        [&](const Bookmark& bookmark) { return bookmark.category == category; });
 }
 
+/// Counts analysis-created data references from one function that land inside parsed PE resource payloads.
+/// @param context Completed analyzer state containing references and PE resource leaves.
+/// @param function Resource-calling function whose resolved references are counted.
+/// @return Number of analysis-created reference records from `function` that target a resource leaf.
+[[nodiscard]] std::size_t resource_data_reference_count(const AnalysisContext& context, const Function& function) {
+    const auto resources = context.image().resources();
+    if (!resources) {
+        return 0U;
+    }
+    std::size_t count = 0U;
+    for (const auto& reference : context.references()) {
+        if (context.function_containing(reference.source) != &function || reference.kind != ReferenceKind::data ||
+            !reference.analysis_source) {
+            continue;
+        }
+        bool points_into_resource = false;
+        for (const auto& leaf : resources->leaves) {
+            const auto base = context.image().rva_to_va(leaf.data_rva);
+            if (base && reference.target >= *base && reference.target - *base < leaf.size) {
+                points_into_resource = true;
+                break;
+            }
+        }
+        if (points_into_resource) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 /// Returns whether a reference of a given kind targets a data or code object.
 [[nodiscard]] bool has_reference_kind(const AnalysisContext& context, ReferenceKind kind) {
     return std::any_of(context.references().begin(), context.references().end(),
@@ -292,7 +322,8 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
     EXPECT_NE(function_at_export(context, "recursive_score"), nullptr);
     EXPECT_NE(function_at_export(context, "mutual_alpha"), nullptr);
     EXPECT_NE(function_at_export(context, "switch_mode"), nullptr);
-    EXPECT_NE(function_at_export(context, "resource_lookup"), nullptr);
+    const auto* resource_lookup = function_at_export(context, "resource_lookup");
+    ASSERT_NE(resource_lookup, nullptr);
     EXPECT_EQ(function_named(context, "not_a_fixture_function"), nullptr);
 
     // The compiled bitfield mutator must remain a complete function in the aggregate PE so runtime RPC can assign its
@@ -349,6 +380,8 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
     EXPECT_TRUE(has_bookmark_category(context, "Embedded Media"));
     EXPECT_TRUE(has_bookmark_category(context, "Address Table"));
     EXPECT_TRUE(has_bookmark_category(context, "WindowsResourceReference"));
+    // Both compiler-produced LoadStringW calls calculate their IDs with `lea edx, [r9 + displacement]`.
+    EXPECT_EQ(resource_data_reference_count(context, *resource_lookup), 2U);
     EXPECT_TRUE(std::any_of(context.symbols().begin(), context.symbols().end(), [](const SymbolRecord& symbol) {
         return symbol.mangled_name.find("?add@Calculator@demangle_fixture") != std::string::npos &&
                symbol.demangled_name == "add";

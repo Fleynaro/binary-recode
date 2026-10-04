@@ -85,8 +85,20 @@ struct ResourceRoutine {
     return found == routines.end() ? std::nullopt : std::optional{found->second};
 }
 
-/// Normalizes a Windows x64 general-purpose register spelling to its parent and full-value status.
-[[nodiscard]] std::optional<std::pair<std::string_view, bool>> x64_register_parent(std::string_view text) {
+/// Describes how one x64 register alias affects its 64-bit parent register.
+struct X64RegisterAlias {
+    /// Canonical 64-bit general-purpose register name shared by this alias.
+    std::string_view parent;
+    /// Whether the alias write establishes every bit of the parent register.
+    bool defines_complete_value{};
+    /// Whether a 32-bit alias write zero-extends into the parent register.
+    bool zero_extends_to_64_bits{};
+};
+
+/// Normalizes a Windows x64 general-purpose register spelling and its write semantics.
+/// @param text Printed register alias, with optional whitespace or a leading percent sign.
+/// @return The canonical parent and write behavior, or no value for an unsupported register.
+[[nodiscard]] std::optional<X64RegisterAlias> x64_register_parent(std::string_view text) {
     std::string value{text};
     std::transform(value.begin(), value.end(), value.begin(),
                    [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
@@ -98,6 +110,9 @@ struct ResourceRoutine {
     }
     if (value.starts_with("%")) {
         value.erase(value.begin());
+    }
+    if (value.empty()) {
+        return std::nullopt;
     }
     static constexpr std::array<std::pair<std::string_view, std::array<std::string_view, 5>>, 16> aliases{{
         {"rax", {"rax", "eax", "ax", "al", "ah"}},
@@ -120,12 +135,96 @@ struct ResourceRoutine {
     for (const auto& [parent, names] : aliases) {
         const auto alias = std::find(names.begin(), names.end(), value);
         if (alias != names.end()) {
-            // Full-width or 32-bit writes define the complete 64-bit value; subword aliases leave unknown bits.
-            const bool full_value = alias == names.begin() || alias == names.begin() + 1;
-            return std::pair{parent, full_value};
+            // A 32-bit alias defines the whole parent through architectural zero-extension; narrower aliases do not.
+            const bool zero_extends = alias == names.begin() + 1;
+            const bool defines_complete_value = alias == names.begin() || zero_extends;
+            return X64RegisterAlias{parent, defines_complete_value, zero_extends};
         }
     }
     return std::nullopt;
+}
+
+/// Removes surrounding whitespace from one assembly operand fragment.
+/// @param text Operand text whose leading and trailing whitespace should be ignored.
+/// @return A view into `text` without surrounding whitespace; the caller retains ownership.
+[[nodiscard]] std::string_view trim_operand_view(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+        text.remove_prefix(1U);
+    }
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+        text.remove_suffix(1U);
+    }
+    return text;
+}
+
+/// Parses the conservative x64 LEA form used for resource IDs: one 64-bit base plus a signed literal.
+/// @param operand Printed source operand, including square brackets.
+/// @return The canonical base register and signed displacement, or no value for indexed or malformed forms.
+[[nodiscard]] std::optional<std::pair<std::string_view, std::int64_t>>
+x64_lea_base_displacement(std::string_view operand) {
+    operand = trim_operand_view(operand);
+    if (operand.size() < 3U || operand.front() != '[' || operand.back() != ']') {
+        return std::nullopt;
+    }
+
+    const auto expression = trim_operand_view(operand.substr(1U, operand.size() - 2U));
+    std::size_t base_end = 0U;
+    while (base_end < expression.size()) {
+        const auto character = static_cast<unsigned char>(expression[base_end]);
+        if (std::isalnum(character) == 0 && expression[base_end] != '%') {
+            break;
+        }
+        ++base_end;
+    }
+    if (base_end == 0U) {
+        return std::nullopt;
+    }
+    const auto base = x64_register_parent(expression.substr(0U, base_end));
+    // Address-size overrides and scaled indexes need distinct arithmetic; reject them until modeled explicitly.
+    if (!base || !base->defines_complete_value || base->zero_extends_to_64_bits) {
+        return std::nullopt;
+    }
+
+    auto displacement_text = trim_operand_view(expression.substr(base_end));
+    std::int64_t sign = 1;
+    if (!displacement_text.empty()) {
+        if (displacement_text.front() == '+') {
+            displacement_text.remove_prefix(1U);
+        } else if (displacement_text.front() == '-') {
+            sign = -1;
+            displacement_text.remove_prefix(1U);
+        } else {
+            return std::nullopt;
+        }
+        displacement_text = trim_operand_view(displacement_text);
+
+        // Some Intel printers render a negative immediate as `+ -0xNN`; compose both signs without guessing.
+        if (!displacement_text.empty() && (displacement_text.front() == '+' || displacement_text.front() == '-')) {
+            if (displacement_text.front() == '-') {
+                sign = -sign;
+            }
+            displacement_text.remove_prefix(1U);
+            displacement_text = trim_operand_view(displacement_text);
+        }
+    } else {
+        return std::pair{base->parent, std::int64_t{0}};
+    }
+
+    std::uint64_t magnitude = 0U;
+    int radix = 10;
+    if (displacement_text.starts_with("0x") || displacement_text.starts_with("0X")) {
+        radix = 16;
+        displacement_text.remove_prefix(2U);
+    }
+    const auto parsed = std::from_chars(displacement_text.data(), displacement_text.data() + displacement_text.size(),
+                                        magnitude, radix);
+    if (displacement_text.empty() || parsed.ec != std::errc{} ||
+        parsed.ptr != displacement_text.data() + displacement_text.size() ||
+        magnitude > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return std::nullopt;
+    }
+    const auto signed_displacement = static_cast<std::int64_t>(magnitude) * sign;
+    return std::pair{base->parent, signed_displacement};
 }
 
 /// Resolves one register value from a bounded, straight-line x64 definition chain.
@@ -160,33 +259,58 @@ struct ResourceRoutine {
             continue;
         }
         const auto destination = x64_register_parent(decoded.operands.front().text);
-        if (!destination || destination->first != target_register) {
+        if (!destination || destination->parent != target_register) {
             continue;
         }
         const auto mnemonic = lower_copy(decoded.mnemonic);
         if (mnemonic == "cmp" || mnemonic == "test") {
             continue;
         }
-        if (!destination->second || decoded.operands.size() < 2U) {
+        if (!destination->defines_complete_value || decoded.operands.size() < 2U) {
             return std::nullopt;
         }
         const auto& source_operand = decoded.operands[1];
         if (mnemonic.starts_with("mov")) {
             if (source_operand.kind == sleigh_runtime::OperandKind::immediate && source_operand.value) {
-                return source_operand.value;
+                return destination->zero_extends_to_64_bits ? *source_operand.value & 0xffff'ffffULL
+                                                            : *source_operand.value;
             }
             const auto source_register = x64_register_parent(source_operand.text);
-            if (source_register && source_register->second) {
+            if (source_register && source_register->defines_complete_value) {
                 // Follow only full-width or zero-extending 32-bit copies; partial source writes leave unknown bits.
-                return x64_register_value_before(context, decoded.address, source_register->first, depth + 1U);
+                const auto source_value =
+                    x64_register_value_before(context, decoded.address, source_register->parent, depth + 1U);
+                if (!source_value) {
+                    return std::nullopt;
+                }
+                // Reading or writing a 32-bit alias observes only the low dword before architectural zero-extension.
+                return source_register->zero_extends_to_64_bits || destination->zero_extends_to_64_bits
+                           ? *source_value & 0xffff'ffffULL
+                           : *source_value;
             }
             return std::nullopt;
         }
         if (mnemonic == "xor") {
             const auto source_register = x64_register_parent(source_operand.text);
-            if (source_register && source_register->first == target_register && source_register->second) {
+            if (source_register && source_register->parent == target_register &&
+                source_register->defines_complete_value) {
                 return 0U;
             }
+        }
+        if (mnemonic == "lea") {
+            const auto expression = x64_lea_base_displacement(source_operand.text);
+            if (!expression) {
+                return std::nullopt;
+            }
+            const auto base = x64_register_value_before(context, decoded.address, expression->first, depth + 1U);
+            if (!base) {
+                return std::nullopt;
+            }
+            // LEA computes an address value without reading memory; 32-bit destinations then zero-extend it.
+            const auto displacement = expression->second;
+            const std::uint64_t value = displacement < 0 ? *base - static_cast<std::uint64_t>(-displacement)
+                                                         : *base + static_cast<std::uint64_t>(displacement);
+            return destination->zero_extends_to_64_bits ? value & 0xffff'ffffULL : value;
         }
         if ((mnemonic == "add" || mnemonic == "sub") && source_operand.kind == sleigh_runtime::OperandKind::immediate &&
             source_operand.value) {
@@ -197,7 +321,7 @@ struct ResourceRoutine {
             // x86 arithmetic wraps at the destination width; 32-bit writes then zero-extend into the x64 register.
             const std::uint64_t value =
                 mnemonic == "add" ? *previous + *source_operand.value : *previous - *source_operand.value;
-            return destination->second ? value & 0xffff'ffffULL : value;
+            return destination->zero_extends_to_64_bits ? value & 0xffff'ffffULL : value;
         }
         // Memory loads and other computed definitions remain unknown until a sound transfer is added.
         return std::nullopt;
