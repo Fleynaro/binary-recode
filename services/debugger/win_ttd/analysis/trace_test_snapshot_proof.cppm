@@ -92,6 +92,25 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
         bool pointer_edge_start{};
     };
     constexpr std::uint64_t maximum_object_extent = 64U * 1024U;
+    // These x86 Sleigh register-space slots map the Windows x64 nonvolatile GPRs retained across a direct CALL.
+    /// Identifies x86 register-space slots whose full-width values Windows x64 callees preserve.
+    /// @param offset Byte offset of one register-space varnode.
+    /// @return True for RBX, RBP, RSI, RDI, and R12-R15.
+    const auto is_windows_x64_nonvolatile_integer_register = [](std::uint64_t offset) {
+        switch (offset) {
+            case 0x18U: // RBX
+            case 0x28U: // RBP
+            case 0x30U: // RSI
+            case 0x38U: // RDI
+            case 0xa0U: // R12
+            case 0xa8U: // R13
+            case 0xb0U: // R14
+            case 0xb8U: // R15
+                return true;
+            default:
+                return false;
+        }
+    };
     const auto unsupported = [](std::string message) {
         return std::unexpected(diagnostic(
             core::SnapshotDiagnosticCode::unsupported_abi, std::move(message),
@@ -324,9 +343,16 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                             .origin = *origin,
                         });
                 }
-                // Windows x64 treats argument and return registers as caller-clobbered; only explicit p-code saves
-                // into unique storage may carry a pointer origin across this external boundary.
-                std::erase_if(origins, [](const auto& item) { return std::get<0>(item.first) == "register"; });
+                // The direct call is ABI-validated above, so only full-width Windows x64 nonvolatile GPR facts
+                // survive; volatile and partial-register origins may have been replaced by the callee.
+                std::erase_if(origins, [&](const auto& item) {
+                    const auto& [space, offset, size] = item.first;
+                    if (space != "register")
+                        return false;
+                    const bool preserved_register =
+                        size == sizeof(std::uint64_t) && is_windows_x64_nonvolatile_integer_register(offset);
+                    return !preserved_register;
+                });
             }
 
             if (is_load || is_store) {
@@ -346,8 +372,12 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                                                 (origin->argument_index < plan.opaque_pointer_root_arguments.size() &&
                                                  plan.opaque_pointer_root_arguments[origin->argument_index]))));
                 if (!supported_memory_root || width == 0U || width > 8U)
-                    return unsupported("A load or store is not rooted in a resolved pointer, a p-code-proven "
-                                       "positional address value, or a direct module-global address.");
+                    return unsupported(std::format(
+                        "A load or store is not rooted in a resolved pointer, a p-code-proven positional address "
+                        "value, or a direct module-global address (instruction 0x{:X}, address space '{}', "
+                        "offset 0x{:X}, width {}).",
+                        instruction->key.address.offset, operation.inputs.front().space.name(),
+                        operation.inputs.front().offset, width));
                 if (origin->offset > maximum_object_extent || width > maximum_object_extent - origin->offset)
                     return unsupported("A pointer access exceeds the bounded 64 KiB per-object snapshot extent.");
                 if (origin->module_global && (origin->global_relative_address >= module_size ||
@@ -403,6 +433,8 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                                 }
                             }
                         }
+                        // Previously written caller bytes remain output oracles; final output and return checks
+                        // detect a callee mutation that a zero-argument source mock cannot replay.
                         if (mock_origin) {
                             const auto effect_offset = origin->offset - mock_origin->origin.offset;
                             const SnapshotPointerRoute effect_route{.dynamic_offset = origin->dynamic_offset};
@@ -415,7 +447,7 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                                                                     .dynamic_offset = origin->dynamic_offset};
                             mock_global_effect_bytes[*latest_call_plan_index][origin->global_relative_address]
                                                     [effect_route][offset] = ByteState{.input = false, .output = true};
-                        } else if (latest_call_plan_index && !target_redefined_after_latest_call) {
+                        } else if (latest_call_plan_index && !target_redefined_after_latest_call && !state.written) {
                             return unsupported("A caller read follows an external call that cannot be tied to a "
                                                "modeled pointer argument; its memory effect is ambiguous.");
                         } else if (!state.written) {
@@ -754,10 +786,199 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
 /// Converts native Sleigh memory forms into the explicit operations consumed by snapshot memory proof.
 /// @param source_instructions Ordered function instructions copied from the analyzed project.
 /// @param pointer_width Target pointer width used to materialize absolute image addresses as p-code constants.
-/// @return Owned instructions with direct RAM copies expressed as LOAD/STORE and x64 return-stack reads elided.
+/// @return Owned instructions with direct RAM copies expressed as LOAD/STORE, matched x64 register saves represented
+/// as proof-local copies, and x64 CALL/RET control-stack accesses elided.
 [[nodiscard]] inline std::vector<core::Instruction>
 normalize_snapshot_proof_instructions(std::span<const core::Instruction> source_instructions,
                                       std::uint8_t pointer_width) {
+    struct PendingRegisterSave {
+        /// Full-width register storage read by the PUSH save and required by the POP restore.
+        core::StorageLocation register_storage;
+        /// Address of the PUSH instruction whose implicit stack store is being normalized.
+        std::uint64_t push_address{};
+        /// P-code operation index of the PUSH's implicit RSP-based stack store.
+        std::size_t store_operation_index{};
+        /// Proof-local storage that preserves the exact pre-PUSH register value across the body.
+        core::StorageLocation saved_value;
+    };
+    std::map<std::pair<std::uint64_t, std::size_t>, core::StorageLocation> normalized_push_stores;
+    std::map<std::pair<std::uint64_t, std::size_t>, core::StorageLocation> normalized_pop_loads;
+    std::vector<const core::Instruction*> ordered_instructions;
+    ordered_instructions.reserve(source_instructions.size());
+    for (const auto& instruction : source_instructions)
+        ordered_instructions.push_back(std::addressof(instruction));
+    std::ranges::sort(ordered_instructions, {},
+                      [](const core::Instruction* instruction) { return instruction->key.address.offset; });
+
+    // Pair full-width register saves in control-flow order so only matched ABI frame plumbing bypasses memory proof.
+    // The function-body p-code may omit assembly mnemonics, so storage identity and operation shape define the pair.
+    std::vector<std::optional<PendingRegisterSave>> pending_register_saves;
+    std::uint64_t next_saved_value_offset{};
+    /// Compares complete storage identity so save pairing cannot cross register slices or spaces.
+    /// @param left First analyzer storage location.
+    /// @param right Second analyzer storage location.
+    /// @return True only when space, offset, and width match exactly.
+    const auto storage_matches = [](const core::StorageLocation& left, const core::StorageLocation& right) {
+        return left.space.name() == right.space.name() && left.offset == right.offset && left.size == right.size;
+    };
+    // Native SLEIGH loads and stores may carry one leading constant address-space selector that is removed later.
+    /// Counts the raw-Sleigh address-space selector before normalized memory operands are compared.
+    /// @param operation Raw p-code memory operation from the analyzed instruction.
+    /// @param expected_input_count Number of memory operands after selector removal.
+    /// @return One when a leading const selector is present, otherwise zero.
+    const auto memory_space_selector_count = [](const core::PcodeOp& operation, std::size_t expected_input_count) {
+        return operation.inputs.size() > expected_input_count && !operation.inputs.empty() &&
+                       operation.inputs.front().space.name() == "const"
+                   ? 1U
+                   : 0U;
+    };
+    /// Confirms the instruction adjusts RSP by one pointer-width ABI slot at the selected p-code operation.
+    /// @param instruction Instruction owning the stack adjustment.
+    /// @param index P-code operation index to inspect.
+    /// @param expected Opcode that distinguishes PUSH subtraction from POP addition.
+    /// @return True only for an exact full-width RSP +/- 8 operation.
+    const auto stack_adjustment_matches = [](const core::Instruction& instruction, std::size_t index,
+                                             core::PcodeOpcode expected) {
+        if (index >= instruction.pcode.operations.size())
+            return false;
+        const auto& operation = instruction.pcode.operations[index];
+        return operation.opcode == expected && operation.output && operation.output->space.name() == "register" &&
+               operation.output->offset == 0x20U && operation.output->size == sizeof(std::uint64_t) &&
+               operation.inputs.size() == 2U && operation.inputs[0].space.name() == "register" &&
+               operation.inputs[0].offset == 0x20U && operation.inputs[0].size == sizeof(std::uint64_t) &&
+               operation.inputs[1].space.name() == "const" && operation.inputs[1].offset == sizeof(std::uint64_t) &&
+               operation.inputs[1].size == sizeof(std::uint64_t);
+    };
+    /// Recognizes a PUSH-shaped full-width register save whose stack adjustment immediately precedes its STORE.
+    /// @param instruction Candidate instruction containing one implicit stack save.
+    /// @return Operation index, copied value storage, and original non-RSP register storage for an exact save shape.
+    const auto stack_store_value = [&](const core::Instruction& instruction)
+        -> std::optional<std::tuple<std::size_t, core::StorageLocation, core::StorageLocation>> {
+        for (std::size_t index = 0U; index < instruction.pcode.operations.size(); ++index) {
+            const auto& operation = instruction.pcode.operations[index];
+            const auto selector_count = memory_space_selector_count(operation, 2U);
+            if (operation.opcode != core::PcodeOpcode::store || !operation.memory_space ||
+                operation.memory_space->name() != "ram" || operation.inputs.size() != 2U + selector_count ||
+                operation.inputs[selector_count].space.name() != "register" ||
+                operation.inputs[selector_count].offset != 0x20U ||
+                operation.inputs[selector_count].size != sizeof(std::uint64_t) ||
+                operation.inputs[selector_count + 1U].size != sizeof(std::uint64_t) || index < 2U ||
+                !stack_adjustment_matches(instruction, index - 1U, core::PcodeOpcode::int_sub))
+                continue;
+            const auto& candidate = instruction.pcode.operations[index - 2U];
+            if (candidate.opcode == core::PcodeOpcode::copy && candidate.output && candidate.inputs.size() == 1U &&
+                storage_matches(*candidate.output, operation.inputs[selector_count + 1U]) &&
+                candidate.inputs.front().space.name() == "register" && candidate.inputs.front().offset != 0x20U &&
+                candidate.inputs.front().size == sizeof(std::uint64_t))
+                return std::tuple{index, *candidate.output, candidate.inputs.front()};
+        }
+        return std::nullopt;
+    };
+    /// Recognizes a POP-shaped restore whose LOAD, RSP addition, and register COPY occur in ABI order.
+    /// @param instruction Candidate instruction containing one implicit stack restore.
+    /// @return Operation index, loaded value storage, and restored non-RSP register storage for an exact restore shape.
+    const auto stack_load = [&](const core::Instruction& instruction)
+        -> std::optional<std::tuple<std::size_t, core::StorageLocation, core::StorageLocation>> {
+        for (std::size_t index = 0U; index < instruction.pcode.operations.size(); ++index) {
+            const auto& operation = instruction.pcode.operations[index];
+            const auto selector_count = memory_space_selector_count(operation, 1U);
+            if (operation.opcode != core::PcodeOpcode::load || !operation.output || !operation.memory_space ||
+                operation.memory_space->name() != "ram" || operation.inputs.size() != 1U + selector_count ||
+                operation.inputs[selector_count].space.name() != "register" ||
+                operation.inputs[selector_count].offset != 0x20U ||
+                operation.inputs[selector_count].size != sizeof(std::uint64_t) ||
+                operation.output->size != sizeof(std::uint64_t) || index + 2U >= instruction.pcode.operations.size() ||
+                !stack_adjustment_matches(instruction, index + 1U, core::PcodeOpcode::int_add))
+                continue;
+            const auto& restore = instruction.pcode.operations[index + 2U];
+            if (restore.opcode == core::PcodeOpcode::copy && restore.output &&
+                restore.output->space.name() == "register" && restore.output->offset != 0x20U &&
+                restore.output->size == sizeof(std::uint64_t) && restore.inputs.size() == 1U &&
+                storage_matches(restore.inputs.front(), *operation.output))
+                return std::tuple{index, *operation.output, *restore.output};
+        }
+        return std::nullopt;
+    };
+    /// Detects exact direct RSP-based RAM traffic that must be paired or recognized as a CALL return slot.
+    /// @param instruction Instruction whose p-code is being scanned.
+    /// @param opcode LOAD or STORE operation to locate.
+    /// @return True when the instruction accesses RAM through full-width RSP.
+    const auto has_direct_stack_access = [&](const core::Instruction& instruction, core::PcodeOpcode opcode) {
+        return std::ranges::any_of(instruction.pcode.operations, [&](const core::PcodeOp& operation) {
+            const auto expected_input_count = opcode == core::PcodeOpcode::load ? 1U : 2U;
+            const auto selector_count = memory_space_selector_count(operation, expected_input_count);
+            return operation.opcode == opcode && operation.memory_space && operation.memory_space->name() == "ram" &&
+                   operation.inputs.size() == expected_input_count + selector_count &&
+                   operation.inputs[selector_count].space.name() == "register" &&
+                   operation.inputs[selector_count].offset == 0x20U &&
+                   operation.inputs[selector_count].size == sizeof(std::uint64_t);
+        });
+    };
+    /// Recognizes a CALL-generated RSP store containing that instruction's exact fallthrough address.
+    /// @param instruction Candidate instruction carrying a direct CALL.
+    /// @return True only for the ABI return-address push, not local data.
+    const auto is_exact_call_return_store = [&](const core::Instruction& instruction) {
+        if (instruction.key.address.offset > std::numeric_limits<std::uint64_t>::max() - instruction.length ||
+            !std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                return operation.opcode == core::PcodeOpcode::call;
+            }))
+            return false;
+        const auto fallthrough = instruction.key.address.offset + instruction.length;
+        return std::ranges::any_of(instruction.pcode.operations, [&](const core::PcodeOp& operation) {
+            const auto selector_count = memory_space_selector_count(operation, 2U);
+            return operation.opcode == core::PcodeOpcode::store && operation.memory_space &&
+                   operation.memory_space->name() == "ram" && operation.inputs.size() == 2U + selector_count &&
+                   operation.inputs[selector_count].space.name() == "register" &&
+                   operation.inputs[selector_count].offset == 0x20U &&
+                   operation.inputs[selector_count].size == sizeof(std::uint64_t) &&
+                   operation.inputs[selector_count + 1U].space.name() == "const" &&
+                   operation.inputs[selector_count + 1U].offset == fallthrough;
+        });
+    };
+
+    if (pointer_width == 64U) {
+        for (const auto* instruction : ordered_instructions) {
+            const auto store_candidate = stack_store_value(*instruction);
+            const auto load_candidate = stack_load(*instruction);
+            if (store_candidate) {
+                pending_register_saves.emplace_back(PendingRegisterSave{
+                    .register_storage = std::get<2>(*store_candidate),
+                    .push_address = instruction->key.address.offset,
+                    .store_operation_index = std::get<0>(*store_candidate),
+                    .saved_value = core::StorageLocation{"snapshot_stack", next_saved_value_offset,
+                                                         static_cast<std::uint32_t>(sizeof(std::uint64_t))},
+                });
+                next_saved_value_offset += sizeof(std::uint64_t);
+                continue;
+            }
+            if (has_direct_stack_access(*instruction, core::PcodeOpcode::store)) {
+                if (!is_exact_call_return_store(*instruction))
+                    pending_register_saves.emplace_back(std::nullopt);
+                continue;
+            }
+            const auto& load = load_candidate;
+            if (!load) {
+                if (has_direct_stack_access(*instruction, core::PcodeOpcode::load) &&
+                    instruction->flow.kind != core::FlowKind::return_op)
+                    pending_register_saves.clear();
+                continue;
+            }
+            if (pending_register_saves.empty())
+                continue;
+            auto pending_save = std::move(pending_register_saves.back());
+            pending_register_saves.pop_back();
+            if (!pending_save || !storage_matches(pending_save->register_storage, std::get<2>(*load))) {
+                // A mismatched stack operation makes nesting ambiguous; do not pair any outer save through it.
+                pending_register_saves.clear();
+                continue;
+            }
+            normalized_push_stores.emplace(std::pair{pending_save->push_address, pending_save->store_operation_index},
+                                           pending_save->saved_value);
+            normalized_pop_loads.emplace(std::pair{instruction->key.address.offset, std::get<0>(*load)},
+                                         pending_save->saved_value);
+        }
+    }
+
     std::vector<core::Instruction> normalized;
     normalized.reserve(source_instructions.size());
     const auto address_size = static_cast<std::uint32_t>(pointer_width / 8U);
@@ -765,7 +986,26 @@ normalize_snapshot_proof_instructions(std::span<const core::Instruction> source_
         auto instruction = source_instruction;
         std::vector<core::PcodeOp> operations;
         operations.reserve(source_instruction.pcode.operations.size());
-        for (auto operation : source_instruction.pcode.operations) {
+        for (std::size_t operation_index = 0U; operation_index < source_instruction.pcode.operations.size();
+             ++operation_index) {
+            auto operation = source_instruction.pcode.operations[operation_index];
+            const auto operation_identity = std::pair{source_instruction.key.address.offset, operation_index};
+            if (const auto saved_value = normalized_push_stores.find(operation_identity);
+                saved_value != normalized_push_stores.end()) {
+                // A matched PUSH save is local frame plumbing, so retain its value in an isolated proof space instead
+                // of classifying the stack write as a caller-visible object effect.
+                operation.opcode = core::PcodeOpcode::copy;
+                operation.output = saved_value->second;
+                operation.inputs = {operation.inputs.back()};
+                operation.memory_space.reset();
+            } else if (const auto saved_value = normalized_pop_loads.find(operation_identity);
+                       saved_value != normalized_pop_loads.end()) {
+                // The matching POP restores precisely the value saved at PUSH, preserving origin flow while avoiding
+                // an unrooted RSP read from entering the snapshot's process-memory boundary.
+                operation.opcode = core::PcodeOpcode::copy;
+                operation.inputs = {saved_value->second};
+                operation.memory_space.reset();
+            }
             const bool memory_operation =
                 operation.opcode == core::PcodeOpcode::load || operation.opcode == core::PcodeOpcode::store;
             const auto normalized_input_count = operation.opcode == core::PcodeOpcode::load ? 1U : 2U;

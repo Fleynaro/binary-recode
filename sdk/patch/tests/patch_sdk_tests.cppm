@@ -147,6 +147,17 @@ std::int32_t snapshot_repeated_mock_function(std::int32_t input, SnapshotOutput*
     return output->value;
 }
 
+/// Calls a recovered two-parameter callee through a zero-argument lifted expression and returns its captured value.
+/// @param input Entry value materialized from the snapshot and unused by this callsite-arity fixture.
+/// @param output Arena-backed output object assigned from the call result for independent boundary comparison.
+/// @return The result supplied by the mock even though the edited call expression has no arguments.
+std::int32_t snapshot_zero_argument_mock_function(std::int32_t input, SnapshotOutput* output) {
+    static_cast<void>(input);
+    const auto mock = function_reference<std::int32_t (*)(std::int64_t, std::int32_t)>(
+        TargetAddress::main_executable(snapshot_mock_rva));
+    output->value = mock();
+    return output->value;
+}
 /// Skips a recorded callee while writing the expected result directly to isolate call-consumption validation.
 /// @param input Entry value materialized from the snapshot and unused by this intentional omission fixture.
 /// @param output Arena-backed output object written to the expected boundary value without invoking its mock.
@@ -741,6 +752,26 @@ TEST(PatchSdkSnapshotRuntimeTests, ReplaysRecordedInputsAndComparesEditedOutput)
     EXPECT_EQ(runtime->run(&snapshot_good_function), 47);
 }
 
+/// Verifies stale ABI argument observations do not block an edited zero-argument call from consuming its return.
+TEST(PatchSdkSnapshotRuntimeTests, ReplaysZeroArgumentCallAgainstRecoveredCalleePrototype) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        document["mockCalls"][0]["arguments"] = {
+            nlohmann::ordered_json{{"kind", "scalar"},
+                                   {"typeFingerprint", "i64"},
+                                   {"bytes", {1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}},
+                                   {"object", nullptr}},
+            nlohmann::ordered_json{
+                {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {2U, 0U, 0U, 0U}}, {"object", nullptr}},
+        };
+        document["mockCalls"][0]["result"] = nlohmann::ordered_json{
+            {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {47U, 0U, 0U, 0U}}, {"object", nullptr}};
+        document["mockCalls"][0]["effects"] = nlohmann::ordered_json::array();
+    });
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+
+    EXPECT_EQ(runtime->run(&snapshot_zero_argument_mock_function), 47);
+}
 /// Verifies repeated calls to one function identity consume their corresponding effects by ordinal.
 TEST(PatchSdkSnapshotRuntimeTests, ReplaysRepeatedMockCallsInRecordedOrder) {
     SnapshotFixtureFile fixture;

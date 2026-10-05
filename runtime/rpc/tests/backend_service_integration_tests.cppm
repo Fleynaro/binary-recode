@@ -1202,6 +1202,74 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturn
 #endif
 }
 
+/// Verifies a caller-owned pointer remains rooted through a direct call so only its visible output and callee result
+/// are captured, without importing the callee's unrelated memory writes.
+TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesObjectAndCalleeResultWithRegisterSavePair) {
+#if !defined(RECODE_HAS_TTD_REPLAY)
+    GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
+#else
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
+    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
+        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes FUN_140001B60 and FUN_140001B40";
+
+    const auto trace_source = std::filesystem::path{recorded_trace_value};
+    ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
+    const auto function_id = function_id_at_entry("0x140001B60");
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_EQ(function.at("name").string(), "FUN_140001B60") << function.stringify();
+    // The RPC validates that the trace belongs to the project, so replay a suite-owned copy of the analyzer trace.
+    const auto trace_directory = project_root_ / "recode" / "traces";
+    std::error_code error;
+    std::filesystem::create_directories(trace_directory, error);
+    ASSERT_FALSE(error) << error.message();
+    const auto project_trace = trace_directory / "test_analyzers_integration.run";
+    std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
+    ASSERT_FALSE(error) << error.message();
+
+    const auto function_test_directory = project_root_ / "recode" / "functions" / "FUN_140001B60" / "build" / "tests";
+    std::filesystem::create_directories(function_test_directory, error);
+    ASSERT_FALSE(error) << error.message();
+    JsonValue result;
+    try {
+        result = service().handle("traceTestSnapshot/create",
+                                  object({{"tracePath", project_trace.string()}, {"functionId", function_id}}));
+    } catch (const std::exception& error_exception) {
+        FAIL() << "traceTestSnapshot/create for FUN_140001B60 threw: " << error_exception.what();
+    }
+    ASSERT_EQ(result.at("targets").array().size(), 1U) << result.stringify();
+    const auto& target = result.at("targets").array().front();
+    ASSERT_EQ(target.at("status").string(), "created") << target.at("diagnostics").stringify();
+    ASSERT_GT(target.at("invocationsScanned").integer(), 0) << target.stringify();
+    ASSERT_EQ(target.at("snapshotsCreated").integer(), target.at("invocationsScanned").integer()) << target.stringify();
+    ASSERT_FALSE(target.at("snapshotFiles").array().empty()) << target.stringify();
+
+    auto snapshot_path = std::filesystem::path{target.at("snapshotFiles").array().front().string()};
+    if (!snapshot_path.is_absolute())
+        snapshot_path = function_test_directory / "snapshots" / snapshot_path;
+    std::ifstream snapshot_stream{snapshot_path, std::ios::binary};
+    ASSERT_TRUE(snapshot_stream.good()) << snapshot_path.string();
+    const std::string snapshot_text{std::istreambuf_iterator<char>{snapshot_stream}, std::istreambuf_iterator<char>{}};
+    const auto snapshot = JsonValue::parse(snapshot_text);
+    ASSERT_EQ(snapshot.at("arguments").array().size(), 2U) << snapshot.stringify();
+    EXPECT_EQ(snapshot.at("arguments").array()[0].at("kind").string(), "object_pointer") << snapshot.stringify();
+    ASSERT_FALSE(snapshot.at("inputs").array().empty()) << snapshot.stringify();
+    ASSERT_EQ(snapshot.at("expectedOutputs").array().size(), 1U) << snapshot.stringify();
+    ASSERT_EQ(snapshot.at("mockCalls").array().size(), 1U) << snapshot.stringify();
+    const auto& mock_call = snapshot.at("mockCalls").array().front();
+    EXPECT_EQ(mock_call.at("callee").at("relativeEntry").integer(), 0x1B40) << snapshot.stringify();
+    ASSERT_EQ(mock_call.at("result").at("bytes").array().size(), 4U) << snapshot.stringify();
+    EXPECT_TRUE(mock_call.at("effects").array().empty()) << snapshot.stringify();
+    ASSERT_EQ(snapshot.at("expectedReturn").at("bytes").array().size(), 4U) << snapshot.stringify();
+    const auto expected_low_byte = (mock_call.at("result").at("bytes").array()[0].integer() +
+                                    snapshot.at("expectedOutputs").array()[0].at("bytes").array()[0].integer()) &
+                                   0xFF;
+    // The caller returns the callee's scalar result plus the object field it updated before the call.
+    EXPECT_EQ(snapshot.at("expectedReturn").at("bytes").array()[0].integer(), expected_low_byte)
+        << snapshot.stringify();
+#endif
+}
+
 /// Verifies a conditional branch produces distinct CFG blocks, edges, and instruction ownership over RPC.
 TEST_F(BackendServiceIntegrationTest, CfgQuerySplitsConditionalBranchAndMapsOwnedInstructions) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
