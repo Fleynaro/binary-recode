@@ -26,6 +26,38 @@ The original application executable is not loaded or called by the SDK test. Fun
 - **Root**: a stable way to name memory, such as tested-function argument 0 or a module global RVA.
 - **RVA**: an image-relative address. Unlike a loaded virtual address, it does not change when ASLR places an image at a different base.
 
+## Quick visual map
+
+The diagram shows the two stages. TTD provides observed state for extraction. The SDK test runs the edited implementation in its own process.
+
+~~~mermaid
+flowchart LR
+  subgraph Create["Stage 1: create from TTD"]
+    App["Original application"] --> Trace["Recorded TTD trace"]
+    Trace --> Proof["ABI and memory-path proof"]
+    Proof --> Replay["Replay entries, calls, and returns"]
+    Replay --> Json["One JSON snapshot per invocation"]
+  end
+  subgraph Test["Stage 2: test edited code"]
+    Json --> Validate["Validate identity and ABI"]
+    Validate --> Arena["Build isolated object arena"]
+    Arena --> Edited["Call compiled edited function"]
+    Edited --> Dispatch{"Recorded function_reference call?"}
+    Dispatch -->|yes| Mock["Apply effects and return mock value"]
+    Mock --> Edited
+    Dispatch -->|no: function returned| Compare["Compare return and final memory"]
+  end
+~~~
+
+The JSON fields have different jobs. Separating them prevents the test from accidentally using an expected answer as an input.
+
+| Snapshot data | When the SDK uses it | Example |
+|---|---|---|
+| **arguments** and **inputs** | Before the edited function starts | Set argument 0 to 3 and copy recorded entry bytes into the arena |
+| **pointerEdges** and **objects** | While building the arena | Recreate that two pointers refer to the same object |
+| **mockCalls[].result** and **mockCalls[].effects** | At that call boundary | Return the recorded scalar and apply caller-visible bytes |
+| **expectedReturn** and **expectedOutputs** | After the edited function returns | Compare the computed return and written memory |
+
 ## Stage 1: Creating snapshots from a TTD trace
 
 ### 1. Select the trace and analyzed function
@@ -96,7 +128,7 @@ The test routes the edited call through **function_reference** and supplies the 
 
 A mock effect is not a dump of every byte the callee happened to write. It contains only bytes the caller later reads, and only when the extractor can prove that those bytes belong to a pointer argument or supported global at that call boundary. The test applies those bytes immediately before the mock returns. The caller then sees the same state it saw after the real callee returned.
 
-The trace may show ABI arguments to a callee even when the edited C   call has no explicit arguments, for example because the decompiler omitted a callee prototype. In that case:
+The trace may show ABI arguments to a callee even when the edited C++ call has no explicit arguments, for example because the decompiler omitted a callee prototype. In that case:
 
 - **mockCalls[n].arguments** are the callee's recorded arguments. They are not the tested function's top-level arguments.
 - A memory effect rooted at **mock_argument** identifies the mock call ordinal and the callee argument index that owns the memory.
@@ -127,7 +159,7 @@ The service reports counts and per-target status, including diagnostics. A compl
 
 ### 1. The generated test calls the edited implementation
 
-A generated test includes the edited function's header and passes that compiled function directly to **run_all_snapshots**, for example the address of **FUN_140001000**. The generated executable is the test project compiled from the edited C   sources and SDK runtime.
+A generated test includes the edited function's header and passes that compiled function directly to **run_all_snapshots**, for example the address of **FUN_140001000**. The generated executable is the test project compiled from the edited C++ sources and SDK runtime.
 
 It does not call the original function by using its trace address or by resolving **TargetAddress::main_executable(...)**. The **targetFunction** module/RVA and prototype fingerprint are metadata for confirming that a JSON record belongs to the edited function. During the scoped test, **function_reference** and **data_reference** references inside edited code are routed by the SDK test context to mock dispatch and arena globals. Outside the test scope, those references retain normal runtime-patch behavior.
 
@@ -160,7 +192,7 @@ Top-level function arguments are materialized from their recorded values:
 - an integer-typed argument that p-code proved is an object pointer receives the arena address as integer bits, preserving the edited function's declared type;
 - function-pointer arguments and unsupported reference forms require a specific adapter and are rejected by the current workflow.
 
-Because the test function is compiled by the local C   compiler, it receives ordinary C   arguments. The SDK does not emulate the original CPU register file. ABI register locations were needed to extract trace values; the test executable's own calling convention delivers reconstructed values to the edited function.
+Because the test function is compiled by the local C++ compiler, it receives ordinary C++ arguments. The SDK does not emulate the original CPU register file. ABI register locations were needed to extract trace values; the test executable's own calling convention delivers reconstructed values to the edited function.
 
 ### 4. Route globals into the arena
 
@@ -282,6 +314,270 @@ Some root JSON objects contain selector fields that do not apply to that root ki
 Path steps can add a field displacement, select an array element by index and stride, or follow a pointer field. The schema can describe more forms than the current extractor emits: production code accepts only memory shapes its p-code proof and bounds can establish.
 
 Module globals and functions use module basenames plus RVAs. Object IDs are local to one snapshot. They only have meaning inside that JSON file and are not process addresses or stable IDs across invocations.
+
+## Concrete walkthroughs
+
+These small examples connect source code to observed TTD values and then to the SDK test. Names such as **helper_** and **counter_** stand for aliases generated for edited source. Snapshot module names and RVAs below are illustrative.
+
+The code blocks focus on function implementations. A generated C++ module also has its module declaration, imports, type declarations, and aliases around these excerpts.
+
+### 1. Scalar call: record a result, run the edited caller
+
+The trace shows the helper receiving 3 and returning 6. The tested function adds 1 and returns 7.
+
+~~~cpp
+std::int32_t traced_helper(std::int32_t value)
+{
+    return value * 2;
+}
+
+std::int32_t edited_target(std::int32_t value)
+{
+    return helper_(value) + 1; // In snapshot tests, helper_ returns the recorded mock result.
+}
+~~~
+
+The top-level **arguments** belong to **edited_target**. The arguments under **mockCalls[0]** belong to **traced_helper**.
+
+~~~json
+{
+  "arguments": [
+    { "kind": "scalar", "typeFingerprint": "type.int4", "bytes": [3, 0, 0, 0], "object": null }
+  ],
+  "mockCalls": [
+    {
+      "callee": { "module": "app.exe", "relativeEntry": 4096 },
+      "callOrdinal": 0,
+      "arguments": [
+        { "kind": "scalar", "typeFingerprint": "type.int4", "bytes": [3, 0, 0, 0], "object": null }
+      ],
+      "result": { "kind": "scalar", "typeFingerprint": "type.int4", "bytes": [6, 0, 0, 0], "object": null },
+      "effects": []
+    }
+  ],
+  "expectedReturn": {
+    "kind": "scalar", "typeFingerprint": "type.int4", "bytes": [7, 0, 0, 0], "object": null
+  }
+}
+~~~
+
+The SDK does not execute **traced_helper**. It sees **helper_(3)**, matches the next mock by callee identity and call order, returns 6, and verifies that the compiled **edited_target** returns 7.
+
+A generated GoogleTest follows this pattern; the project generator supplies the identity and fingerprint values:
+
+~~~cpp
+TEST(EditedTarget, ReplaysObservedInvocation)
+{
+    const auto count = recode::patch::test::run_all_snapshots<&edited_target>(
+        snapshot_directory, target_identity, prototype_fingerprint);
+    EXPECT_EQ(count, 1U);
+}
+~~~
+
+### 2. Mock memory effect: the caller reads bytes changed by a callee
+
+In the real execution, a helper receives an object pointer, writes a 32-bit field at offset 16, and returns 2. The edited caller's recovered call has no explicit argument, but it reads the same object after the call.
+
+~~~cpp
+struct SampleObject
+{
+    std::uint32_t reserved[4]; // Four words place observed at byte offset 16.
+    std::int32_t observed;
+};
+
+std::int32_t traced_helper(SampleObject* object)
+{
+    object->observed = 0x1000;
+    return 2;
+}
+
+std::int32_t edited_caller(SampleObject* object)
+{
+    const auto result = helper_(); // The lifted call omits the unrecovered argument.
+    return result + object->observed;
+}
+~~~
+
+Both the tested function argument and the callee argument name the same captured object. The mock-effect path is rooted at the callee argument, then uses that shared object identity to find the arena allocation.
+
+~~~mermaid
+flowchart LR
+  TargetArg["edited_caller argument 0"] --> Object["objectId 1"]
+  MockArg["mockCalls[0] argument 0"] --> Object
+  Object --> Field["byte offset 16"]
+  Field -->|effect writes 0x1000| Read["edited caller reads observed"]
+  MockResult["mock returns 2"] --> Add["caller adds result and field"]
+  Read --> Add
+  Add --> Return["expectedReturn = 0x1002"]
+~~~
+
+A simplified fragment of the snapshot is:
+
+~~~json
+{
+  "arguments": [
+    { "kind": "object_pointer", "typeFingerprint": "type.SampleObject*", "bytes": [],
+      "object": { "objectId": 1, "offset": 0 } }
+  ],
+  "objects": [
+    {
+      "objectId": 1, "byteSize": 20, "alignment": 4,
+      "aliases": [
+        {
+          "root": { "kind": "function_argument", "argumentIndex": 0, "module": "", "relativeAddress": 0, "threadLocalKey": "", "callOrdinal": 0, "callArgumentIndex": 0 },
+          "steps": [], "byteOffset": 0
+        },
+        {
+          "root": { "kind": "mock_argument", "argumentIndex": 0, "module": "", "relativeAddress": 0, "threadLocalKey": "", "callOrdinal": 0, "callArgumentIndex": 0 },
+          "steps": [], "byteOffset": 0
+        }
+      ]
+    }
+  ],
+  "inputs": [],
+  "mockCalls": [
+    {
+      "callee": { "module": "app.exe", "relativeEntry": 4080 },
+      "callOrdinal": 0,
+      "arguments": [
+        { "kind": "object_pointer", "typeFingerprint": "type.SampleObject*", "bytes": [],
+          "object": { "objectId": 1, "offset": 0 } }
+      ],
+      "result": { "kind": "scalar", "typeFingerprint": "type.int4", "bytes": [2, 0, 0, 0],
+        "object": null },
+      "effects": [
+        {
+          "path": {
+            "root": { "kind": "mock_argument", "callOrdinal": 0, "callArgumentIndex": 0 },
+            "steps": [],
+            "byteOffset": 16
+          },
+          "bytes": [0, 16, 0, 0]
+        }
+      ]
+    }
+  ],
+  "expectedOutputs": [],
+  "expectedReturn": { "kind": "scalar", "typeFingerprint": "type.int4",
+    "bytes": [2, 16, 0, 0], "object": null }
+}
+~~~
+
+There are no entry inputs for offset 16 because this invocation first reads the field after the mock boundary. The SDK writes the effect before returning 2 from the mock. Little-endian bytes **[0, 16, 0, 0]** mean **0x1000**; adding 2 gives **0x1002**. **mock_argument** means callee argument 0, not tested-function argument 0, even though both point to object 1.
+
+### 3. Global variable: inject old value, compare new value
+
+Suppose the trace starts with global **counter** equal to 40, the function receives 2, and the function adds it to the global and returns the new value.
+
+~~~cpp
+std::int32_t edited_add_to_counter(std::int32_t amount)
+{
+    counter_ += amount; // Generated data_reference alias for the module global.
+    return counter_;
+}
+~~~
+
+The snapshot identifies the global by module and RVA. The test injects 40 before execution, then checks that both the final global bytes and return value are 42.
+
+~~~mermaid
+flowchart LR
+  Input["module global input = 40"] --> Arena["arena-backed counter"]
+  Argument["function argument = 2"] --> Add["edited function adds"]
+  Arena --> Add
+  Add --> Value["counter becomes 42"]
+  Value --> Output["expectedOutputs = 42"]
+  Value --> Return["expectedReturn = 42"]
+~~~
+
+The test never reads or writes the original executable's global address.
+
+The corresponding snapshot records the old global bytes as an input and the new bytes as an output. This fragment shows the module-relative path; the object alias makes that global resolvable in the arena.
+
+~~~json
+{
+  "objects": [
+    {
+      "objectId": 1, "byteSize": 4, "alignment": 4,
+      "aliases": [
+        {
+          "root": {
+            "kind": "module_global", "argumentIndex": 0, "module": "app.exe",
+            "relativeAddress": 12288, "threadLocalKey": "", "callOrdinal": 0, "callArgumentIndex": 0
+          },
+          "steps": [], "byteOffset": 0
+        }
+      ]
+    }
+  ],
+  "inputs": [
+    {
+      "path": {
+        "root": {
+          "kind": "module_global", "argumentIndex": 0, "module": "app.exe",
+          "relativeAddress": 12288, "threadLocalKey": "", "callOrdinal": 0, "callArgumentIndex": 0
+        },
+        "steps": [], "byteOffset": 0
+      },
+      "bytes": [40, 0, 0, 0]
+    }
+  ],
+  "expectedOutputs": [
+    {
+      "path": {
+        "root": {
+          "kind": "module_global", "argumentIndex": 0, "module": "app.exe",
+          "relativeAddress": 12288, "threadLocalKey": "", "callOrdinal": 0, "callArgumentIndex": 0
+        },
+        "steps": [], "byteOffset": 0
+      },
+      "bytes": [42, 0, 0, 0]
+    }
+  ],
+  "expectedReturn": {
+    "kind": "scalar", "typeFingerprint": "type.int4",
+    "bytes": [42, 0, 0, 0], "object": null
+  }
+}
+~~~
+
+
+### 4. Mutual recursion: match a return to the correct frame
+
+~~~cpp
+std::int32_t FUN_140001180(std::int32_t value)
+{
+    if (value < 1)
+        return 2;
+    return FUN_1400011B0(value - 1) + 1;
+}
+
+std::int32_t FUN_1400011B0(std::int32_t value)
+{
+    if (value < 1)
+        return 3;
+    return FUN_140001180(value - 1) + 2;
+}
+~~~
+
+For **FUN_140001180(3)**, the trace's nested calls return as follows:
+
+~~~mermaid
+sequenceDiagram
+  participant A as FUN_140001180(3)
+  participant B as FUN_1400011B0(2)
+  participant C as FUN_140001180(1)
+  participant D as FUN_1400011B0(0)
+  participant Host as Test harness
+  A->>B: call with 2
+  B->>C: call with 1
+  C->>D: call with 0
+  D-->>C: return 3
+  C-->>B: return 4
+  B-->>A: return 6
+  A-->>Host: final return 7
+~~~
+
+The inner 3 belongs to **FUN_1400011B0(0)**; the outer callee returns 6, and the original target returns 7. Static return addresses can repeat in recursion, so the extractor also tracks dynamic nested CALL/RET depth before closing a frame.
 
 ## Interesting cases and support boundaries
 
