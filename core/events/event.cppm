@@ -1,4 +1,5 @@
-// Module purpose: This module defines event drafts, committed envelopes, batches, deterministic fields, and checksums that make project changes durable and replayable.
+// Module purpose: This module defines event drafts, committed envelopes, batches, deterministic fields, and checksums
+// that make project changes durable and replayable.
 export module recode.core.events.event;
 
 import std;
@@ -8,6 +9,20 @@ export namespace recode::core::events {
 
 /// Describes how one state-event partition is updated.
 enum class StateOperation : std::uint8_t { upsert, replace_scope, remove, invalidate };
+
+/// Identifies immutable event payload bytes retained outside the event frame by content digest.
+struct RetainedPayloadRef final {
+    /// Lowercase hexadecimal SHA-256 digest that names the immutable payload file.
+    std::string sha256;
+    /// Exact number of bytes that the digest covers.
+    std::uint64_t byte_length{};
+
+    /// Compares two retained-payload references including their integrity length guard.
+    /// @param left First digest and byte-length identity.
+    /// @param right Second digest and byte-length identity.
+    /// @return True when both references identify the same immutable bytes.
+    friend bool operator==(const RetainedPayloadRef&, const RetainedPayloadRef&) = default;
+};
 
 /// Carries common provenance and idempotency metadata for state changes.
 struct StateChangeHeader {
@@ -81,8 +96,10 @@ struct EventEnvelope {
     std::uint64_t payload_length{};
     /// Checksum used to validate the encoded payload.
     std::uint32_t checksum{};
-    /// Serialized event data needed to rebuild projected state.
+    /// Serialized bytes needed to rebuild projected state; empty only while a codec holds an unresolved external ref.
     std::string payload;
+    /// Optional content-addressed location for payload bytes stored outside the event frame.
+    std::optional<RetainedPayloadRef> payload_reference;
 };
 
 /// Groups committed events in one atomic project commit.

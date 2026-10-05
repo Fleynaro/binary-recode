@@ -1,4 +1,5 @@
-// Module purpose: This module creates typed event drafts for analyzer run lifecycle changes, allowing persisted history to rebuild analysis status.
+// Module purpose: This module creates typed event drafts for analyzer run lifecycle changes, allowing persisted history
+// to rebuild analysis status.
 export module recode.core.events.analysis;
 
 import std;

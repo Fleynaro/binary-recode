@@ -8,6 +8,7 @@ target_sources(decompiler_tests
             decompiler_integration_tests.cppm
             decompiler_report_generator.cppm
             decompiler_datatests.cppm
+            decompiler_service_provider_tests.cppm
             native_marshal_tests.cppm
             native_scalar_tests.cppm
             native_type_tests.cppm
@@ -15,6 +16,7 @@ target_sources(decompiler_tests
             provenance_mapping_tests.cppm
 )
 target_link_libraries(decompiler_tests PRIVATE
+    ReCode::DecompilerService
     ReCode::DecompilerFrontend
     GTest::gtest_main
 )

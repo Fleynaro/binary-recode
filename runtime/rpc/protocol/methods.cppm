@@ -1,4 +1,5 @@
-// Module purpose: This module catalogs RPC methods and metadata so dispatch can apply write-completion and generated-source invalidation behavior consistently.
+// Module purpose: This module catalogs RPC methods and metadata so dispatch can apply write-completion and
+// generated-source invalidation behavior consistently.
 export module recode.runtime.rpc.protocol.methods;
 
 import std;
@@ -23,13 +24,17 @@ struct MethodMetadata final {
         MethodMetadata{"cfg/get"},
         MethodMetadata{"debug/attach"},
         MethodMetadata{"debug/launch"},
+        MethodMetadata{"decompiler/candidateGet"},
         MethodMetadata{"decompiler/get"},
+        MethodMetadata{"function/candidate/select", true, true},
+        MethodMetadata{"function/candidates"},
         MethodMetadata{"function/dependencies"},
         MethodMetadata{"function/get"},
         MethodMetadata{"function/prototype/search"},
         MethodMetadata{"function/prototype/set", true, true},
         MethodMetadata{"function/resolveAddress"},
         MethodMetadata{"highPcode/get"},
+        MethodMetadata{"hypothesis/endpoint/field-accesses"},
         MethodMetadata{"instruction/delete", true},
         MethodMetadata{"instructions/get"},
         MethodMetadata{"listing/bookmark/create", true},

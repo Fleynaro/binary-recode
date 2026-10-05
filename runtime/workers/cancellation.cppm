@@ -1,4 +1,5 @@
-// Module purpose: This module provides cooperative cancellation state for long-running operations, allowing workers to stop promptly without owning operation lifecycle.
+// Module purpose: This module provides cooperative cancellation state for long-running operations, allowing workers to
+// stop promptly without owning operation lifecycle.
 export module recode.runtime.workers.cancellation;
 
 export import recode.core.contracts.operation;

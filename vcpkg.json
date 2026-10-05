@@ -11,6 +11,7 @@
     },
     "nlohmann-json",
     "pugixml",
+    "openssl",
     "zlib",
     "sqlite3",
     {

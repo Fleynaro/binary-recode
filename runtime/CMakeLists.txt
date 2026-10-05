@@ -23,6 +23,7 @@ target_compile_features(recode_runtime_telemetry PUBLIC cxx_std_23)
 add_subdirectory(workers)
 
 set(RECODE_RUNTIME_MODULES
+    storage/retained_blob_store.cppm
     event_bus/event_bus.cppm
     event_store/event_store.cppm
     event_store/event_codec.cppm
@@ -37,6 +38,8 @@ set(RECODE_RUNTIME_MODULES
     projections/diagnostics_projection.cppm
     projections/projection_coordinator.cppm
     projections/projections.cppm
+    hypotheses/hypothesis_store.cppm
+    hypotheses/hypothesis_resolver.cppm
     analysis/analyzer_registry.cppm
     analysis/trigger_coalescer.cppm
     analysis/analysis_scheduler.cppm

@@ -1,4 +1,5 @@
-// Module purpose: This module verifies event round-trip, deterministic encoding, and replay compatibility. The checks protect the shared core contracts that runtime persistence and analysis depend on.
+// Module purpose: This module verifies event round-trip, deterministic encoding, and replay compatibility. The checks
+// protect the shared core contracts that runtime persistence and analysis depend on.
 module;
 
 #include <gtest/gtest.h>
@@ -6,6 +7,7 @@ module;
 export module recode.core.tests.events;
 
 import recode.core;
+import recode.core.condition_expression;
 import std;
 
 namespace recode::core::tests {
@@ -17,6 +19,244 @@ TEST(CoreEventTest, EnvelopePayloadLengthAndChecksumAreDeterministic) {
     EXPECT_EQ(events::checksum(draft.payload), events::checksum(draft.payload));
     EXPECT_FALSE(draft.payload.empty());
     EXPECT_EQ(events::decode_fields(draft.payload).at("project"), "codec-project");
+}
+
+/// Verifies authority cuts use typed semantic-kind keys and cannot name an empty resource or unknown category.
+TEST(CoreEventTest, SemanticAuthorityEventUsesStableKindAndResourceFields) {
+    const auto event = events::semantic_authority_changed(ProjectId{"authority-project"}, "artifact-sha256",
+                                                          contracts::SemanticKind::function_body,
+                                                          CorrelationId{"authority-cut"}, "user", "cut-body-v1");
+    ASSERT_TRUE(event);
+    EXPECT_EQ(event->event_type, events::semantic_authority_changed_event_type);
+    EXPECT_EQ(event->aggregate_id, "semantic-authority:artifact-sha256:function_body");
+    EXPECT_EQ(events::decode_fields(event->payload),
+              (std::map<std::string, std::string>{
+                  {"resource", "artifact-sha256"}, {"kind", "function_body"}, {"authority", "hypothesis"}}));
+    EXPECT_EQ(event->idempotency_key, "cut-body-v1");
+    EXPECT_FALSE(events::semantic_authority_changed(
+        ProjectId{"authority-project"}, "", contracts::SemanticKind::function_body, CorrelationId{"authority-cut"}));
+    EXPECT_FALSE(events::semantic_authority_changed(ProjectId{"authority-project"}, "artifact-sha256",
+                                                    static_cast<contracts::SemanticKind>(255U),
+                                                    CorrelationId{"authority-cut"}));
+}
+
+/// Verifies exact immutable records and one-shot support operations survive the bounded binary event codec.
+TEST(CoreEventTest, HypothesisEventsRoundTripRecordsAndSupportLifecycle) {
+    const auto owner = HypothesisRecord::create(
+        HypothesisIdentity{"FunctionHypothesis:v1", SubjectRef{"function:owner"}, "body", ScopeRef{"main"}, {}});
+    const auto proposition = HypothesisRecord::create(HypothesisIdentity{"StructFieldHypothesis:v1",
+                                                                         SubjectRef{"type:Player/field:+0x20"},
+                                                                         std::string{"a\0;b=\n", 6},
+                                                                         ScopeRef{"main"},
+                                                                         {owner.id}});
+    const auto recorded =
+        events::hypothesis_recorded(ProjectId{"codec-project"}, proposition, CorrelationId{"codec-correlation"});
+    ASSERT_TRUE(recorded);
+    EXPECT_EQ(recorded->event_type, events::hypothesis_recorded_event_type);
+    EXPECT_EQ(recorded->schema_version, events::hypothesis_event_schema_version);
+    const auto decoded_proposition =
+        events::decode_hypothesis_event_payload(recorded->event_type, recorded->schema_version, recorded->payload);
+    ASSERT_TRUE(decoded_proposition);
+    const auto* restored_proposition = std::get_if<HypothesisRecord>(&*decoded_proposition);
+    ASSERT_NE(restored_proposition, nullptr);
+    EXPECT_EQ(restored_proposition->id, proposition.id);
+    EXPECT_EQ(restored_proposition->canonical_key, proposition.canonical_key);
+    EXPECT_EQ(restored_proposition->identity, proposition.identity);
+
+    const auto recipe = DerivationRecord::create(proposition.id, std::string{"decoder=rule;version\0one", 24U},
+                                                 {owner.id}, ScopeRef{"main"});
+    const auto recipe_event =
+        events::derivation_recorded(ProjectId{"codec-project"}, recipe, CorrelationId{"codec-correlation"});
+    ASSERT_TRUE(recipe_event);
+    const auto decoded_recipe = events::decode_hypothesis_event_payload(
+        recipe_event->event_type, recipe_event->schema_version, recipe_event->payload);
+    ASSERT_TRUE(decoded_recipe);
+    const auto* restored_recipe = std::get_if<DerivationRecord>(&*decoded_recipe);
+    ASSERT_NE(restored_recipe, nullptr);
+    EXPECT_EQ(restored_recipe->id, recipe.id);
+    EXPECT_EQ(restored_recipe->conclusion, recipe.conclusion);
+    EXPECT_EQ(restored_recipe->recipe_key, recipe.recipe_key);
+    EXPECT_EQ(restored_recipe->scope, recipe.scope);
+    EXPECT_EQ(restored_recipe->premises, recipe.premises);
+
+    const SupportActivationId activation_id{"decoder-run-1"};
+    const auto activation = events::support_activated(ProjectId{"codec-project"}, recipe.id, activation_id,
+                                                      CorrelationId{"codec-correlation"});
+    ASSERT_TRUE(activation);
+    const auto decoded_activation = events::decode_hypothesis_event_payload(
+        activation->event_type, activation->schema_version, activation->payload);
+    ASSERT_TRUE(decoded_activation);
+    ASSERT_TRUE(std::holds_alternative<events::HypothesisSupportActivation>(*decoded_activation));
+    EXPECT_EQ(std::get<events::HypothesisSupportActivation>(*decoded_activation),
+              (events::HypothesisSupportActivation{recipe.id, activation_id}));
+
+    const auto withdrawal =
+        events::support_withdrawn(ProjectId{"codec-project"}, activation_id, CorrelationId{"codec-correlation"});
+    ASSERT_TRUE(withdrawal);
+    const auto decoded_withdrawal = events::decode_hypothesis_event_payload(
+        withdrawal->event_type, withdrawal->schema_version, withdrawal->payload);
+    ASSERT_TRUE(decoded_withdrawal);
+    ASSERT_TRUE(std::holds_alternative<events::HypothesisSupportWithdrawal>(*decoded_withdrawal));
+    EXPECT_EQ(std::get<events::HypothesisSupportWithdrawal>(*decoded_withdrawal).activation_id, activation_id);
+    EXPECT_EQ(proposition.identity.payload_key, (std::string{"a\0;b=\n", 6}));
+}
+
+/// Verifies invalid typed body candidates are rejected while still in the draft factory, before an event can be
+/// appended and later make project replay fail.
+TEST(CoreEventTest, HypothesisEventFactoryRejectsMismatchedFunctionBodySubject) {
+    const Address entry{AddressSpaceId{"ram"}, 0x4000U};
+    const FunctionBodyHypothesisPayload body{entry, {{0x4000U, 0x4002U}}, {0x4000U}, {{0x4000U, {0x90U, 0xc3U}}}};
+    const auto encoded_body = encode_function_body_hypothesis_payload(body);
+    ASSERT_TRUE(encoded_body) << (encoded_body ? "" : encoded_body.error().message);
+    const auto mismatched = HypothesisRecord::create(
+        HypothesisIdentity{"FunctionBodyHypothesis.v1",
+                           function_body_subject("codec-artifact", Address{entry.space, 0x4001U}),
+                           *encoded_body,
+                           ScopeRef{"resource:codec-artifact"},
+                           {}});
+
+    const auto event =
+        events::hypothesis_recorded(ProjectId{"codec-project"}, mismatched, CorrelationId{"codec-correlation"});
+    ASSERT_FALSE(event);
+    EXPECT_EQ(event.error().code, DiagnosticCode::event_corrupt);
+}
+
+/// Verifies a durable function-selection preference cannot name a different candidate than its mandatory owner.
+TEST(CoreEventTest, HypothesisEventFactoryRejectsMismatchedFunctionSelectionOwner) {
+    const Address entry{AddressSpaceId{"ram"}, 0x5000U};
+    const auto mismatched =
+        HypothesisRecord::create(HypothesisIdentity{"FunctionSelectionPreference.v1",
+                                                    function_selection_subject("codec-artifact", entry),
+                                                    "hypothesis-candidate-a",
+                                                    ScopeRef{"resource:codec-artifact"},
+                                                    {HypothesisId{"hypothesis-candidate-b"}}});
+
+    const auto event =
+        events::hypothesis_recorded(ProjectId{"codec-project"}, mismatched, CorrelationId{"codec-correlation"});
+    ASSERT_FALSE(event);
+    EXPECT_EQ(event.error().code, DiagnosticCode::event_corrupt);
+}
+
+/// Verifies graph hypotheses cannot place malformed native CFG bytes in the durable log.
+TEST(CoreEventTest, HypothesisEventFactoryRejectsMalformedGraphPayloadBeforeAppend) {
+    const auto malformed =
+        HypothesisRecord::create(HypothesisIdentity{std::string{high_control_flow_graph_hypothesis_kind},
+                                                    SubjectRef{"function:graph-owner"},
+                                                    "not-json",
+                                                    ScopeRef{"resource:graph-owner"},
+                                                    {HypothesisId{"hypothesis-owner"}}});
+
+    const auto event =
+        events::hypothesis_recorded(ProjectId{"codec-project"}, malformed, CorrelationId{"codec-correlation"});
+    ASSERT_FALSE(event);
+    EXPECT_EQ(event.error().code, DiagnosticCode::event_corrupt);
+}
+
+/// Verifies a canonical condition payload cannot name one DFG while attaching ownership to another record.
+TEST(CoreEventTest, ConditionExpressionEventRequiresItsPayloadDfgAsTheOnlyOwner) {
+    const HypothesisId payload_graph{"dfg-condition-event-owner"};
+    ConditionDagBuilder builder;
+    ConditionAtom atom;
+    atom.left = ConditionValueObservation{payload_graph, 7U, 8U};
+    const auto leaf = builder.atom(atom);
+    ASSERT_TRUE(leaf);
+    const auto dag = builder.finish(*leaf);
+    ASSERT_TRUE(dag);
+    ConditionExpressionExtraction extraction{
+        payload_graph, 7U, *dag,
+        GuardSummary{*leaf, GuardPrecision::exact, ConditionContextRef{"event-condition-context"}, {}}};
+    const auto payload = encode_condition_expression_extraction(extraction);
+    ASSERT_TRUE(payload);
+    const auto malformed =
+        HypothesisRecord::create(HypothesisIdentity{std::string{condition_expression_hypothesis_kind},
+                                                    SubjectRef{"function:condition-event-owner"},
+                                                    *payload,
+                                                    ScopeRef{"resource:condition-event-owner"},
+                                                    {HypothesisId{"different-dfg-owner"}}});
+
+    const auto event =
+        events::hypothesis_recorded(ProjectId{"codec-project"}, malformed, CorrelationId{"codec-correlation"});
+    ASSERT_FALSE(event);
+    EXPECT_EQ(event.error().code, DiagnosticCode::event_corrupt);
+}
+
+/// Verifies edge-guard events require the exact graph pair and optional source-condition references named by payload.
+TEST(CoreEventTest, ConditionEdgeGuardEventRequiresItsPayloadOwners) {
+    const HypothesisId cfg_id{"cfg-edge-event-owner"};
+    const HypothesisId dfg_id{"dfg-edge-event-owner"};
+    const HypothesisId condition_id{"condition-edge-event-owner"};
+    const ConditionEdgeGuardHypothesisPayload payload{
+        cfg_id, dfg_id, condition_id,
+        DecompilationHighControlFlowEdge{.source_block = 1U,
+                                         .target_block = 2U,
+                                         .outgoing_ordinal = 0U,
+                                         .incoming_ordinal = 0U,
+                                         .condition_state = DecompilationHighControlFlowConditionState::unknown},
+        GuardSummary{std::nullopt,
+                     GuardPrecision::unknown,
+                     ConditionContextRef{"event-edge-context"},
+                     {"native edge polarity is unavailable"}}};
+    const auto encoded = encode_condition_edge_guard_payload(payload);
+    ASSERT_TRUE(encoded);
+    const auto mismatched =
+        HypothesisRecord::create(HypothesisIdentity{std::string{condition_edge_guard_hypothesis_kind},
+                                                    SubjectRef{"function:edge-event-owner"},
+                                                    *encoded,
+                                                    ScopeRef{"resource:edge-event-owner"},
+                                                    {dfg_id, cfg_id}});
+    const auto rejected =
+        events::hypothesis_recorded(ProjectId{"codec-project"}, mismatched, CorrelationId{"codec-correlation"});
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, DiagnosticCode::event_corrupt);
+
+    const auto accepted_record =
+        HypothesisRecord::create(HypothesisIdentity{std::string{condition_edge_guard_hypothesis_kind},
+                                                    SubjectRef{"function:edge-event-owner"},
+                                                    *encoded,
+                                                    ScopeRef{"resource:edge-event-owner"},
+                                                    {cfg_id, dfg_id, condition_id}});
+    EXPECT_TRUE(
+        events::hypothesis_recorded(ProjectId{"codec-project"}, accepted_record, CorrelationId{"codec-correlation"}));
+}
+
+/// Verifies schema, frame, envelope, and content-ID corruption fail before runtime projection can publish a record.
+TEST(CoreEventTest, HypothesisEventDecoderRejectsMalformedAndMismatchedPayloads) {
+    const auto record = HypothesisRecord::create(
+        HypothesisIdentity{"FunctionHypothesis:v1", SubjectRef{"function:codec"}, "body", {}, {}});
+    const auto event =
+        events::hypothesis_recorded(ProjectId{"codec-project"}, record, CorrelationId{"codec-correlation"});
+    ASSERT_TRUE(event);
+
+    auto truncated = event->payload;
+    truncated.pop_back();
+    const auto rejected_truncated =
+        events::decode_hypothesis_event_payload(event->event_type, event->schema_version, truncated);
+    ASSERT_FALSE(rejected_truncated);
+    EXPECT_EQ(rejected_truncated.error().code, DiagnosticCode::event_corrupt);
+
+    const auto rejected_version = events::decode_hypothesis_event_payload(event->event_type, 99, event->payload);
+    ASSERT_FALSE(rejected_version);
+    EXPECT_EQ(rejected_version.error().code, DiagnosticCode::event_corrupt);
+
+    const auto rejected_type = events::decode_hypothesis_event_payload(events::derivation_recorded_event_type,
+                                                                       event->schema_version, event->payload);
+    ASSERT_FALSE(rejected_type);
+    EXPECT_EQ(rejected_type.error().code, DiagnosticCode::event_corrupt);
+
+    auto corrupt_identity = event->payload;
+    const auto identity_byte = sizeof(std::uint64_t) * 3U + events::hypothesis_recorded_event_type.size();
+    corrupt_identity[identity_byte] = corrupt_identity[identity_byte] == 'a' ? 'b' : 'a';
+    const auto rejected_identity =
+        events::decode_hypothesis_event_payload(event->event_type, event->schema_version, corrupt_identity);
+    ASSERT_FALSE(rejected_identity);
+    EXPECT_EQ(rejected_identity.error().code, DiagnosticCode::event_corrupt);
+
+    auto trailing = event->payload;
+    trailing.push_back('x');
+    const auto rejected_trailing =
+        events::decode_hypothesis_event_payload(event->event_type, event->schema_version, trailing);
+    ASSERT_FALSE(rejected_trailing);
+    EXPECT_EQ(rejected_trailing.error().code, DiagnosticCode::event_corrupt);
 }
 
 /// Verifies a standalone no-return analysis fact survives function-event encoding without a full signature.
@@ -35,6 +275,38 @@ TEST(CoreEventTest, FunctionStateEventPreservesNoReturnFact) {
     const auto returning_event = events::function_state_changed(ProjectId{"codec-project"}, returning_function,
                                                                 CorrelationId{"codec-correlation"});
     EXPECT_NE(event.idempotency_key, returning_event.idempotency_key);
+}
+
+/// Verifies a metadata-only event retains name/prototype fields while refusing to carry body or CFG state.
+TEST(CoreEventTest, FunctionMetadataEventOmitsHypothesisOwnedBodyAndGraph) {
+    const AddressSpaceId ram{"ram"};
+    FunctionSnapshot function;
+    function.key = FunctionKey{EntityId{"metadata-only-function"}, Address{ram, 0x1400}};
+    function.name = "metadata_only_name";
+    function.body.add(AddressRange{function.key.entry, Address{ram, 0x141f}});
+    function.instruction_starts = {0x1400, 0x1404};
+    BasicBlock block;
+    block.id = EntityId{"metadata-only-function.block.0"};
+    block.instruction_starts = function.instruction_starts;
+    function.blocks.push_back(block);
+    FunctionSignature signature;
+    signature.return_type = DataTypeId{"type.uint32"};
+    function.signature = signature;
+
+    const auto event = events::function_metadata_changed(ProjectId{"codec-project"}, function,
+                                                         CorrelationId{"codec-correlation"}, "test", "metadata-1");
+    const auto fields = events::decode_fields(event.payload);
+    EXPECT_EQ(event.event_type, "FunctionMetadataStateChanged");
+    EXPECT_EQ(event.aggregate_kind, "function-metadata");
+    EXPECT_EQ(fields.at("name"), "metadata_only_name");
+    EXPECT_EQ(fields.at("has_signature"), "1");
+    EXPECT_EQ(fields.at("signature.return_type"), "type.uint32");
+    EXPECT_EQ(fields.at("end"), "0");
+    EXPECT_EQ(fields.at("instruction_start_count"), "0");
+    EXPECT_EQ(fields.at("block_count"), "0");
+    EXPECT_FALSE(fields.contains("instruction_start.0"));
+    EXPECT_FALSE(fields.contains("block.0.id"));
+    EXPECT_EQ(event.idempotency_key, "function-metadata:metadata-1");
 }
 
 /// Verifies durable function events retain every editable signature flag and split ABI storage piece.

@@ -1,4 +1,5 @@
-// Module purpose: This module declares the executable-image loading boundary. It keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without changing the core interface.
+// Module purpose: This module declares the executable-image loading boundary. It keeps shared callers independent of
+// runtime infrastructure so implementations can be composed or replaced without changing the core interface.
 export module recode.core.contracts.pe_loader;
 
 import std;

@@ -4,13 +4,17 @@ This package isolates the legacy analyzer pipeline used by `ProjectSession`
 while the native scheduler and legacy analyzer implementations coexist. It
 owns the complete default analyzer profile, verifies its expected coverage,
 repairs provider-bounded PE function bodies before promotion, and translates
-legacy function and instruction facts into canonical event drafts when the
-project configuration enables promotion.
+legacy function and instruction facts plus pre-carving body/name proposals into
+canonical event drafts when the project configuration enables promotion.
 
 ## Navigation
 
 - [`legacy_analysis_adapter.cppm`](legacy_analysis_adapter.cppm) runs one
-  temporary legacy context and returns owned analyzer names and event drafts.
+  temporary legacy context, translates candidate bodies and names into
+  independently supported shadow hypotheses, returns event drafts, and
+  exposes a deterministic adapter for importing only current replayed legacy
+  function snapshots. The importer preserves exact instruction bytes and
+  explicitly skips unsupported address spaces or missing evidence.
 - [`analysis_coordinator.cppm`](analysis_coordinator.cppm) owns run markers,
   snapshot construction, native scheduler execution, legacy result aggregation,
   and durable event commit callbacks.
@@ -20,7 +24,8 @@ project configuration enables promotion.
 - Project policy and input values: [`project_config.cppm`](../project_config.cppm).
 - Project module file set: [`runtime/project/CMakeLists.txt`](../CMakeLists.txt).
 - Lifecycle, real-binary, replay, and analysis tests:
-  [`runtime/project/tests/project_tests.cppm`](../tests/project_tests.cppm).
+  [`runtime/project/tests/project_tests.cppm`](../tests/project_tests.cppm) and
+  [`runtime/project/tests/project_migration_tests.cppm`](../tests/project_migration_tests.cppm).
 - Legacy analyzer implementation: [`services/analyzers`](../../../services/analyzers/README.md).
 
 ## Ownership and invariants
@@ -35,6 +40,63 @@ profile bypasses the complete-default-profile count check; the default profile
 must still execute 34 unique analyzers. Provider-bounded one-byte PE bodies are
 rebuilt only when canonical promotion is enabled. The event IDs, `ram` address
 space, block edge mapping, and `legacy-analyzer` provenance remain stable.
+When promotion is enabled, pre-carving proposals are published in the same
+commit batch as compatibility facts. Candidate body identity omits the
+discovered name and producer; separate name hypotheses require their exact body
+candidate, while producer and recipe-version provenance live in independent
+derivation recipes. Stable artifact-scoped candidate content keeps an unchanged
+analysis rerun idempotent even as run-lifecycle events advance project history.
+The versioned body payload stores half-open address ranges and the exact bytes
+for each decoded instruction start; derivation provenance uses the SHA-256
+digest of the resolved compiled SLA plus the PE machine without retaining a
+machine-local path. Pinned hypothesis reads can enumerate candidates at an
+exact entry or any address covered by their body intervals. Legacy function
+queries and decompilation remain the selected authority until a later explicit
+cut. Candidate-specific decompilation and exact source artifacts remain
+pending. `LegacyAnalysisAdapter::candidate_events` provides a pure
+proposal-to-event seam for deterministic tests without loading a PE or running
+the legacy analyzer profile.
+
+The project-open shadow importer consumes only the latest projection row per
+live function entity; older FunctionStateChanged events stay historical and
+are not imported as simultaneous body/name/prototype alternatives. A manifest
+maps each representable source entity and each descriptor reachable from the
+current signature through element, field, or nested function-signature edges
+to deterministic hypothesis IDs and records every skip or unresolved type ID.
+Prototype payloads preserve the complete ordered signature, comments, flags,
+calling convention, compiler-spec identity, and ABI storage. The prototype has
+the exact body candidate and each available return/parameter type hypothesis as
+mandatory references. Missing descriptor rows remain explicitly marked as
+unresolved and keep the migration manifest partial.
+
+DataType hypotheses retain the complete current descriptor payload. The v4
+importer walks element, field, and function-signature references iteratively so
+shared or cyclic descriptor graphs terminate and each reachable row is mapped
+once; absent nested IDs remain explicit in the manifest and keep its status
+partial. The previous manifest's type map lets a later signature edit withdraw
+only this importer's no-longer-reachable activations while preserving unrelated
+support. These are descriptor-closure and lifecycle guarantees, not recursive
+SameType/field inference or prototype resolution. Projection replay tracks
+function, listing, and DataType source sequences; a new row triggers a retry.
+Reducer v4 upgrades v1/v2/v3 manifests and keeps immutable old claims queryable
+as unsupported history. The importer supports `ram` bodies with complete
+decoded-byte evidence.
+The first body authority cut is recorded with the explicit user candidate selection.
+The selected compatibility adapter uses one pinned candidate view for
+`function_at`, `function_containing`, and `functions`; a unique supported body
+can resolve even without a legacy function row, while ambiguous or unsupported
+body partitions stay absent and candidate queries retain their explanations.
+After the cut, the legacy analyzer adapter and primary loader publish body
+proposals through hypothesis events. User `CreateFunction`, selection, rename,
+and signature commands likewise use a hypothesis body proposal plus
+`FunctionMetadataStateChanged`, whose projection merge preserves selected body
+and CFG facts. Candidate creation requires exact instruction bytes from the
+committed listing or retained supported body evidence and fails before commit
+when any requested start has no bytes. Name, prototype, and type authority
+remain legacy; other command/RPC writers and shadow retirement are still
+pending. The focused command test covers history shape and reopen replay, but
+loader/analyzer after-cut execution and all external RPC write paths do not yet
+have dedicated after-cut integration tests.
 
 ## Dependencies and validation
 

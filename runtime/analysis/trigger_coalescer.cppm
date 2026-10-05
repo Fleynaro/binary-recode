@@ -1,4 +1,5 @@
-// Module purpose: This module removes duplicate analysis triggers while retaining committed-envelope order, preventing redundant work without losing event causality.
+// Module purpose: This module removes duplicate analysis triggers while retaining committed-envelope order, preventing
+// redundant work without losing event causality.
 export module recode.runtime.analysis.coalescer;
 
 import std;

@@ -1,4 +1,6 @@
-// Module purpose: This module defines address identity and checked offset arithmetic across named address spaces. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
+// Module purpose: This module defines address identity and checked offset arithmetic across named address spaces.
+// Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to
+// project lifecycle or native implementations.
 export module recode.core.address;
 
 import std;

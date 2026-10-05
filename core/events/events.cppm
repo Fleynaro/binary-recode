@@ -1,4 +1,5 @@
-// Module purpose: This is the public aggregate import for typed project-change events and envelopes, giving persistence and projection code one consistent event vocabulary.
+// Module purpose: This is the public aggregate import for typed project-change events and envelopes, giving persistence
+// and projection code one consistent event vocabulary.
 export module recode.core.events;
 
 export import recode.core.events.event;
@@ -9,3 +10,4 @@ export import recode.core.events.function;
 export import recode.core.events.symbol;
 export import recode.core.events.type;
 export import recode.core.events.analysis;
+export import recode.core.events.hypothesis;

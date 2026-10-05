@@ -1,4 +1,6 @@
-// Module purpose: This module declares the recorded-trace analysis service boundary. It keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without changing the core interface.
+// Module purpose: This module declares the recorded-trace analysis service boundary. It keeps shared callers
+// independent of runtime infrastructure so implementations can be composed or replaced without changing the core
+// interface.
 export module recode.core.contracts.trace_analysis;
 
 import std;

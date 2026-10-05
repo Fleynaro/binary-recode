@@ -1,4 +1,6 @@
-// Module purpose: This module defines strongly typed identities that prevent unrelated IDs from being interchanged. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
+// Module purpose: This module defines strongly typed identities that prevent unrelated IDs from being interchanged.
+// Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to
+// project lifecycle or native implementations.
 export module recode.core.identifiers;
 
 import std;
@@ -57,6 +59,20 @@ struct CausationIdTag;
 struct AnalysisRunIdTag;
 /// Tags one user-visible logical operation independently of its distributed trace.
 struct OperationIdTag;
+/// Tags the identity of one immutable semantic hypothesis.
+struct HypothesisIdTag;
+/// Tags the identity of one sufficient derivation recipe for a hypothesis.
+struct DerivationIdTag;
+/// Tags one immutable activation assertion for a derivation recipe.
+struct SupportActivationIdTag;
+/// Tags one content-addressed immutable Boolean condition expression.
+struct ConditionExpressionIdTag;
+/// Tags one stable analysis context used to qualify a path guard.
+struct ConditionContextRefTag;
+/// Tags a stable subject anchor that names the question answered by hypotheses.
+struct SubjectRefTag;
+/// Tags the analysis or history scope in which a hypothesis applies.
+struct ScopeRefTag;
 
 /// Stable project identifier.
 using ProjectId = StrongIdentifier<ProjectIdTag>;
@@ -76,6 +92,20 @@ using CausationId = StrongIdentifier<CausationIdTag>;
 using AnalysisRunId = StrongIdentifier<AnalysisRunIdTag>;
 /// Stable identifier for one logical user operation across frontend, backend, and queued work.
 using OperationId = StrongIdentifier<OperationIdTag>;
+/// Stable identity of one immutable semantic proposition.
+using HypothesisId = StrongIdentifier<HypothesisIdTag>;
+/// Stable identity of one immutable sufficient derivation recipe.
+using DerivationId = StrongIdentifier<DerivationIdTag>;
+/// Stable identity of one activation assertion for a derivation recipe.
+using SupportActivationId = StrongIdentifier<SupportActivationIdTag>;
+/// Stable identity of one immutable expression node in a Boolean condition DAG.
+using ConditionExpressionId = StrongIdentifier<ConditionExpressionIdTag>;
+/// Stable identity of one call or analysis context qualifying a guard summary.
+using ConditionContextRef = StrongIdentifier<ConditionContextRefTag>;
+/// Stable identity of a durable subject anchor.
+using SubjectRef = StrongIdentifier<SubjectRefTag>;
+/// Stable identity of an applicability/history scope.
+using ScopeRef = StrongIdentifier<ScopeRefTag>;
 
 /// Represents a monotonically increasing position in one project's event log.
 struct Revision {

@@ -1,4 +1,6 @@
-// Module purpose: This module declares backend-independent live and replay debugger session operations. It keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without changing the core interface.
+// Module purpose: This module declares backend-independent live and replay debugger session operations. It keeps shared
+// callers independent of runtime infrastructure so implementations can be composed or replaced without changing the
+// core interface.
 export module recode.core.contracts.debugger;
 
 import std;
@@ -123,8 +125,8 @@ public:
     /// Steps into or over one native source line using the active PDB's line table.
     /// @param step_into Whether source stepping enters the next called function.
     /// @param context Operation context carrying cancellation and logical identity into this work.
-    [[nodiscard]] virtual Task<Result<debugger::StopReason>>
-    step_source_line(bool step_into, OperationContext context) = 0;
+    [[nodiscard]] virtual Task<Result<debugger::StopReason>> step_source_line(bool step_into,
+                                                                              OperationContext context) = 0;
     /// Steps live execution out of the current frame.
     /// @param context Operation context carrying cancellation and logical identity into this work.
     [[nodiscard]] virtual Task<Result<debugger::StopReason>> step_out(OperationContext context) = 0;
@@ -134,8 +136,7 @@ public:
     /// @param scope Selects local variables, arguments, or children of an expression.
     /// @param expression Parent expression required when scope selects children.
     [[nodiscard]] virtual Result<std::vector<debugger::NativeVariable>>
-    native_frame_variables(debugger::ThreadId thread, std::uint32_t frame_level,
-                           debugger::NativeVariableScope scope,
+    native_frame_variables(debugger::ThreadId thread, std::uint32_t frame_level, debugger::NativeVariableScope scope,
                            std::optional<std::string> expression = std::nullopt) const = 0;
     /// Evaluates one native expression in a specific stopped stack frame.
     /// @param thread Thread whose stack contains the requested frame.

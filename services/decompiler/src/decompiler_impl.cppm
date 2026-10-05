@@ -1,3 +1,6 @@
+// Module purpose: This module implements the standalone native decompiler pipeline over ReCode providers. It validates
+// decoded p-code, drives Ghidra-compatible flow/SSA/actions, and captures immutable graph and source provenance before
+// native state is released.
 module;
 
 #include <pugixml.hpp>
@@ -307,6 +310,73 @@ static void validate_provider_pcode_arity(const PcodeOperation& operation) {
 static void capture_native_provenance(const ghidra::Funcdata& data, DecompilationResult& result) {
     result.pcode_provenance.clear();
     result.varnode_provenance.clear();
+    result.high_control_flow_blocks.clear();
+    result.high_control_flow_edges.clear();
+
+    // Funcdata owns the basic graph used by its High P-Code operations. Function-local
+    // vector positions provide IDs so edges and phi operands remain portable after release.
+    const ghidra::BlockGraph& graph = data.getBasicBlocks();
+    std::unordered_map<const ghidra::FlowBlock*, std::uint32_t> block_ids;
+    block_ids.reserve(static_cast<std::size_t>(graph.getSize()));
+    for (ghidra::int4 index = 0; index < graph.getSize(); ++index) {
+        const auto block_id = static_cast<std::uint32_t>(index);
+        const ghidra::FlowBlock* flow_block = graph.getBlock(index);
+        block_ids.emplace(flow_block, block_id);
+        const auto* block = static_cast<const ghidra::BlockBasic*>(flow_block);
+        HighControlFlowBlockProvenance snapshot;
+        snapshot.id = block_id;
+        const ghidra::Address entry_address = block->getEntryAddr();
+        if (!entry_address.isInvalid() && entry_address.getSpace() != nullptr) {
+            snapshot.address_space = entry_address.getSpace()->getName();
+            snapshot.entry_address = entry_address.getOffset();
+        }
+        result.high_control_flow_blocks.push_back(std::move(snapshot));
+    }
+    for (ghidra::int4 index = 0; index < graph.getSize(); ++index) {
+        const auto* block = static_cast<const ghidra::FlowBlock*>(graph.getBlock(index));
+        const auto* basic_block = static_cast<const ghidra::BlockBasic*>(block);
+        const ghidra::PcodeOp* terminator = basic_block->lastOp();
+        for (ghidra::int4 outgoing = 0; outgoing < block->sizeOut(); ++outgoing) {
+            const ghidra::FlowBlock* target = block->getOut(outgoing);
+            const auto target_id = block_ids.find(target);
+            const auto incoming = block->getOutRevIndex(outgoing);
+            if (target_id == block_ids.end() || incoming < 0 || incoming >= target->sizeIn() ||
+                target->getIn(incoming) != block)
+                throw std::logic_error("Native High CFG edge has inconsistent endpoint slots");
+            HighControlFlowEdgeProvenance edge{
+                static_cast<std::uint32_t>(index),    target_id->second,
+                static_cast<std::uint32_t>(outgoing), static_cast<std::uint32_t>(incoming),
+                block->isBackEdgeOut(outgoing),       block->isLoopOut(outgoing),
+                block->isIrreducibleOut(outgoing),    block->isGotoOut(outgoing),
+                block->isLoopExitOut(outgoing),       block->isDefaultBranch(outgoing),
+            };
+
+            // Ghidra's output ordering and PcodeOp polarity flags are separate contracts. Preserve both
+            // so later guard analysis can normalize them with the original condition Varnode in hand.
+            if (terminator != nullptr && terminator->code() == ghidra::CPUI_CBRANCH) {
+                if (terminator->numInput() > 1 && terminator->getIn(1) != nullptr) {
+                    edge.condition_state = recode::core::DecompilationHighControlFlowConditionState::cbranch;
+                    edge.branch_condition_value = static_cast<std::uint32_t>(terminator->getIn(1)->getCreateIndex());
+                    edge.condition_boolean_flip = terminator->isBooleanFlip();
+                    edge.fallthrough_when_true = terminator->isFallthruTrue();
+                    const ghidra::FlowBlock* true_output = basic_block->getTrueOut();
+                    const ghidra::FlowBlock* false_output = basic_block->getFalseOut();
+                    if (true_output != nullptr && false_output != nullptr && true_output != false_output) {
+                        if (target == true_output)
+                            edge.native_true_edge = true;
+                        else if (target == false_output)
+                            edge.native_true_edge = false;
+                    }
+                }
+            } else if ((terminator == nullptr || terminator->code() != ghidra::CPUI_BRANCHIND) &&
+                       block->sizeOut() <= 1) {
+                // A single-successor direct/fall-through block has no captured CBRANCH predicate. Indirect
+                // branches and multi-target dispatches remain unknown even if the current CFG is narrow.
+                edge.condition_state = recode::core::DecompilationHighControlFlowConditionState::no_condition;
+            }
+            result.high_control_flow_edges.push_back(std::move(edge));
+        }
+    }
 
     for (auto iter = data.beginLoc(); iter != data.endLoc(); ++iter) {
         const ghidra::Varnode* varnode = *iter;
@@ -343,6 +413,10 @@ static void capture_native_provenance(const ghidra::Funcdata& data, Decompilatio
         snapshot.sequence = operation->getTime();
         snapshot.opcode = operation->getOpName();
         snapshot.opcode_value = static_cast<std::uint32_t>(operation->code());
+        // Native opcode tables use BUILD as an internal Sleigh placeholder for MULTIEQUAL; the exported graph keeps
+        // the semantic opcode so merge categorization and consumers agree with the actual SSA operation.
+        if (operation->code() == ghidra::CPUI_MULTIEQUAL)
+            snapshot.opcode = "MULTIEQUAL";
         snapshot.address_space =
             operation->getAddr().getSpace() == nullptr ? std::string{} : operation->getAddr().getSpace()->getName();
         snapshot.address = operation->getAddr().getOffset();
@@ -351,6 +425,41 @@ static void capture_native_provenance(const ghidra::Funcdata& data, Decompilatio
         }
         for (ghidra::int4 slot = 0; slot < operation->numInput(); ++slot) {
             snapshot.input_varnodes.push_back(operation->getIn(slot)->getCreateIndex());
+        }
+        if ((operation->code() == ghidra::CPUI_LOAD || operation->code() == ghidra::CPUI_STORE) &&
+            operation->numInput() > 0) {
+            // LOAD/STORE input zero names the target space through a constant Varnode; keeping this separately
+            // prevents consumers from mistaking the selector for the effective-address operand.
+            try {
+                if (ghidra::AddrSpace* memory_space = operation->getIn(0)->getSpaceFromConst(); memory_space != nullptr)
+                    snapshot.memory_space = memory_space->getName();
+            } catch (const ghidra::LowlevelError&) {
+                // Preserve the memory operation with unknown space when native metadata is malformed or incomplete.
+            }
+        }
+        if (const ghidra::BlockBasic* parent = operation->getParent(); parent != nullptr) {
+            if (const auto parent_id = block_ids.find(parent); parent_id != block_ids.end())
+                snapshot.parent_block = parent_id->second;
+            if (operation->code() == ghidra::CPUI_MULTIEQUAL) {
+                snapshot.phi_inputs.reserve(static_cast<std::size_t>(operation->numInput()));
+                for (ghidra::int4 slot = 0; slot < operation->numInput(); ++slot) {
+                    PhiInputProvenance phi_input;
+                    phi_input.operand_ordinal = static_cast<std::uint32_t>(slot);
+                    if (slot < parent->sizeIn()) {
+                        const ghidra::FlowBlock* predecessor = parent->getIn(slot);
+                        const auto predecessor_id = block_ids.find(predecessor);
+                        const auto predecessor_outgoing = parent->getInRevIndex(slot);
+                        if (predecessor_id != block_ids.end() && predecessor_outgoing >= 0 &&
+                            predecessor_outgoing < predecessor->sizeOut() &&
+                            predecessor->getOut(predecessor_outgoing) == parent) {
+                            phi_input.predecessor_block = predecessor_id->second;
+                            phi_input.predecessor_outgoing_ordinal = static_cast<std::uint32_t>(predecessor_outgoing);
+                            phi_input.incoming_ordinal = static_cast<std::uint32_t>(slot);
+                        }
+                    }
+                    snapshot.phi_inputs.push_back(std::move(phi_input));
+                }
+            }
         }
         result.pcode_provenance.push_back(std::move(snapshot));
     }
@@ -2267,6 +2376,37 @@ static ghidra::ProtoModel* resolve_provider_model(ghidra::Architecture* architec
     return architecture->createUnknownModel(std::string(convention));
 }
 
+/// Builds the flags that preserve one provider parameter's declared storage interpretation.
+/// @param parameter Provider parameter whose indirect-storage contract must survive native symbol creation.
+/// @return Type/name/size locks plus the native indirect-storage bit when ABI storage holds a pointer to the value.
+static ghidra::uint4 provider_parameter_flags(const PrototypeParameterDescription& parameter) {
+    // `indirectstorage` changes how native analysis relates the ABI slot to the logical value; pointer spelling alone
+    // cannot preserve that distinction when compiler-spec storage and the provider's declared type differ.
+    return ghidra::ParameterPieces::typelock | ghidra::ParameterPieces::namelock | ghidra::ParameterPieces::sizelock |
+           (parameter.indirect_storage ? ghidra::ParameterPieces::indirectstorage : 0U);
+}
+
+/// Reuses a convention-assigned parameter location while imposing the provider's indirect-value interpretation.
+/// @param assigned Native parameter slot whose ABI address and type have already been selected by the model.
+/// @param parameter Provider metadata supplying the logical name and indirect-storage assertion.
+/// @return Locked parameter pieces at the assigned location with the indirect-storage bit applied.
+static ghidra::ParameterPieces reflag_assigned_parameter(ghidra::ProtoParameter* assigned,
+                                                         const PrototypeParameterDescription& parameter) {
+    if (assigned == nullptr)
+        throw ghidra::BadDataError("Indirect provider parameter has no convention-assigned ABI location");
+
+    ghidra::ParameterPieces result{};
+    result.addr = assigned->getAddress();
+    result.type = assigned->getType();
+    result.flags = provider_parameter_flags(parameter);
+    // Preserve ABI roles already assigned by the model when replacing the native parameter record.
+    if (assigned->isThisPointer())
+        result.flags |= ghidra::ParameterPieces::isthis;
+    if (assigned->isHiddenReturn())
+        result.flags |= ghidra::ParameterPieces::hiddenretparm;
+    return result;
+}
+
 /// Applies provider types, the requested calling convention, and exact
 /// parameter/return storage without asking the bootstrap ABI to reassign any
 /// explicitly supplied locations. The model fills omitted locations, while
@@ -2304,6 +2444,14 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
         pieces.intypes.push_back(resolve_provider_type(context, architecture->types, parameter.type_name, type_cache,
                                                        pointer_size, declarations));
     }
+    if (prototype.variadic) {
+        if (pieces.intypes.size() > static_cast<std::size_t>(std::numeric_limits<ghidra::int4>::max())) {
+            throw std::invalid_argument("Provider variadic prototype has too many fixed parameters");
+        }
+        // Ghidra's firstVarArgSlot counts the fixed native input slots, including
+        // an explicitly described hidden return pointer.
+        pieces.firstVarArgSlot = static_cast<ghidra::int4>(pieces.intypes.size());
+    }
 
     ghidra::FuncProto& function_prototype = data->getFuncProto();
     const bool has_ordered_storage =
@@ -2339,11 +2487,9 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
             if (parameter_storage.empty()) {
                 throw ghidra::BadDataError("Ordered provider prototype requires storage for every parameter");
             }
-            storage.push_back(
-                make_provider_storage(architecture, pieces.intypes[index + parameter_type_offset], parameter_storage,
-                                      ghidra::ParameterPieces::typelock | ghidra::ParameterPieces::namelock |
-                                          ghidra::ParameterPieces::sizelock,
-                                      "Prototype parameter storage"));
+            storage.push_back(make_provider_storage(architecture, pieces.intypes[index + parameter_type_offset],
+                                                    parameter_storage, provider_parameter_flags(parameter),
+                                                    "Prototype parameter storage"));
         }
         function_prototype.setCustomPieces(pieces, storage);
     } else if (has_ordered_storage) {
@@ -2373,9 +2519,7 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
             }
             ghidra::ParameterPieces native_parameter =
                 make_provider_storage(architecture, pieces.intypes[index + parameter_type_offset], parameter_storage,
-                                      ghidra::ParameterPieces::typelock | ghidra::ParameterPieces::namelock |
-                                          ghidra::ParameterPieces::sizelock,
-                                      "Prototype parameter storage");
+                                      provider_parameter_flags(parameter), "Prototype parameter storage");
             function_prototype.setParam(static_cast<ghidra::int4>(index + parameter_type_offset), parameter.name,
                                         native_parameter);
         }
@@ -2420,8 +2564,7 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
             }
             ghidra::ParameterPieces parameter_storage{};
             parameter_storage.type = pieces.intypes[index + parameter_index_offset];
-            parameter_storage.flags = ghidra::ParameterPieces::typelock | ghidra::ParameterPieces::namelock |
-                                      ghidra::ParameterPieces::sizelock;
+            parameter_storage.flags = provider_parameter_flags(parameter);
             validate_storage(*parameter.storage, "Prototype parameter storage");
             ghidra::AddrSpace* parameter_space = architecture->getSpaceByName(parameter.storage->space.name());
             if (parameter_space == nullptr) {
@@ -2433,8 +2576,20 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
             function_prototype.setParam(static_cast<ghidra::int4>(index + parameter_index_offset), parameter.name,
                                         parameter_storage);
         }
+        for (std::size_t index = 0; index < prototype.parameters.size(); ++index) {
+            const PrototypeParameterDescription& parameter = prototype.parameters[index];
+            if (!parameter.indirect_storage || parameter.storage || !parameter.storage_pieces.empty())
+                continue;
+            const auto parameter_index = static_cast<ghidra::int4>(index + parameter_index_offset);
+            const ghidra::ParameterPieces parameter_storage =
+                reflag_assigned_parameter(function_prototype.getParam(parameter_index), parameter);
+            function_prototype.setParam(parameter_index, parameter.name, parameter_storage);
+        }
     }
     function_prototype.setNoReturn(prototype.no_return);
+    // The provider-storage branches bypass updateAllTypes, so preserve the same
+    // variadic state explicitly for both model-assigned and custom ABIs.
+    function_prototype.setDotdotdot(prototype.variadic);
     function_prototype.setInline(prototype.inline_function);
     if (prototype.call_fixup) {
         const ghidra::int4 injection_id =
@@ -2659,8 +2814,25 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                            telemetry::Field{"recode.error.code", std::string{"invalid_provider_body_range"}}});
             throw std::invalid_argument("FunctionProvider returned an invalid function range");
         }
-        std::vector<Instruction> instructions;
-        for (std::uint64_t address = body.entry; address < body.end;) {
+        auto body_ranges = body.body_ranges;
+        if (body_ranges.empty())
+            body_ranges.push_back(FunctionCodeRange{body.entry, body.end});
+        std::uint64_t previous_range_end{};
+        for (std::size_t index = 0; index < body_ranges.size(); ++index) {
+            const auto& range = body_ranges[index];
+            if (range.start >= range.end_exclusive || range.end_exclusive > body.end ||
+                (index > 0U && range.start < previous_range_end))
+                throw std::invalid_argument("FunctionDescription has invalid or overlapping body ranges");
+            previous_range_end = range.end_exclusive;
+        }
+        if (!body.body_ranges.empty() && !std::ranges::any_of(body_ranges, [&](const auto& range) {
+                return range.start <= body.entry && body.entry < range.end_exclusive;
+            }))
+            throw std::invalid_argument("FunctionDescription body ranges do not contain the function entry");
+
+        // Candidate starts are exact decode evidence; they prevent bytes from a competing body in a hole from being
+        // accepted merely because the native frontend represents a function with one outer symbol range.
+        const auto decode_at = [&](std::uint64_t address, std::uint64_t range_end) {
             const auto decoded = state_->provider->decode(address);
             if (!decoded) {
                 telemetry::log(
@@ -2680,7 +2852,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                                telemetry::Field{"recode.error.code", std::string{"provider_instruction_invalid"}}});
                 throw std::runtime_error(error.explain);
             }
-            if (decoded->length > body.end - address) {
+            if (address >= range_end || decoded->length > range_end - address) {
                 telemetry::log(
                     telemetry::Severity::error, "decompiler", "Decoded instruction exceeds its body range",
                     std::array{
@@ -2689,8 +2861,34 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                         telemetry::Field{"recode.error.code", std::string{"provider_instruction_out_of_range"}}});
                 throw std::runtime_error("Provider returned an instruction outside the function range");
             }
-            instructions.push_back(*decoded);
-            address += decoded->length;
+            return *decoded;
+        };
+
+        std::vector<Instruction> instructions;
+        if (!body.instruction_starts.empty()) {
+            std::uint64_t previous_instruction_end{};
+            for (std::size_t index = 0; index < body.instruction_starts.size(); ++index) {
+                const auto address = body.instruction_starts[index];
+                if ((index > 0U && address <= body.instruction_starts[index - 1U]) ||
+                    (index > 0U && address < previous_instruction_end))
+                    throw std::invalid_argument("FunctionDescription instruction starts overlap or are unordered");
+                const auto range = std::ranges::find_if(body_ranges, [&](const auto& candidate) {
+                    return candidate.start <= address && address < candidate.end_exclusive;
+                });
+                if (range == body_ranges.end())
+                    throw std::invalid_argument("FunctionDescription instruction start is outside its body ranges");
+                auto decoded = decode_at(address, range->end_exclusive);
+                previous_instruction_end = address + decoded.length;
+                instructions.push_back(std::move(decoded));
+            }
+        } else {
+            // Compatibility descriptions retain sequential decoding but never scan across an explicit body gap.
+            for (const auto& range : body_ranges)
+                for (std::uint64_t address = range.start; address < range.end_exclusive;) {
+                    auto decoded = decode_at(address, range.end_exclusive);
+                    address += decoded.length;
+                    instructions.push_back(std::move(decoded));
+                }
         }
         return instructions;
     };
@@ -3037,6 +3235,16 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     ghidra::FunctionSymbol* symbol = native_functions.at(function.entry);
     ghidra::Funcdata* data = symbol->getFunction();
     const std::string function_name = symbol->getName();
+    const auto follow_body = [&](ghidra::Funcdata& body_data, const FunctionDescription& body) {
+        if (body.body_ranges.empty()) {
+            body_data.followFlow(ghidra::Address(code_space, body.entry), ghidra::Address(code_space, body.end));
+            return;
+        }
+        // Flow each explicit interval independently so the native engine cannot admit a competing body in a gap.
+        for (const auto& range : body.body_ranges)
+            body_data.followFlow(ghidra::Address(code_space, range.start),
+                                 ghidra::Address(code_space, range.end_exclusive));
+    };
 
     {
         telemetry::Span flow_span{"decompiler.flow_recovery", telemetry::current_operation_id(),
@@ -3058,11 +3266,9 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 if (body.entry == function.entry) {
                     continue;
                 }
-                native_functions.at(body.entry)
-                    ->getFunction()
-                    ->followFlow(ghidra::Address(code_space, body.entry), ghidra::Address(code_space, body.end));
+                follow_body(*native_functions.at(body.entry)->getFunction(), body);
             }
-            data->followFlow(entry, ghidra::Address(code_space, function.end));
+            follow_body(*data, function);
             flow_span.attribute("recode.decompiler.body_count", static_cast<std::int64_t>(bodies.size()));
             flow_span.attribute("recode.decompiler.instruction_count",
                                 static_cast<std::int64_t>(result.raw_instructions.size()));
@@ -3192,7 +3398,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         // the normal decompiler action can still produce C output without
         // contaminating the already-captured signature snapshot.
         data->clear();
-        data->followFlow(entry, ghidra::Address(code_space, function.end));
+        follow_body(*data, function);
     }
     if (action != nullptr) {
         telemetry::Span action_span{"decompiler.native_action_pipeline", telemetry::current_operation_id(),

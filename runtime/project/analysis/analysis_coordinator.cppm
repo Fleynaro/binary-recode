@@ -1,4 +1,7 @@
-// Module purpose: This module coordinates native and legacy analysis, provider repair, and optional fact promotion while the project session retains commit serialization.
+// Module purpose: This module coordinates native and legacy analysis, provider repair, and optional fact promotion
+// while the project session retains commit serialization. It reads the resource's body-authority state so analyzer body
+// proposals remain hypothesis-owned after cutover even while other legacy metadata continues through compatibility
+// events.
 export module recode.runtime.project.analysis.coordinator;
 
 import analyzer;
@@ -98,7 +101,15 @@ public:
             span.fail("Dependency-aware analysis scheduler failed");
             return std::unexpected(report.error());
         }
-        auto legacy_analysis = LegacyAnalysisAdapter::run(config, std::move(selected_options), correlation, span);
+        const auto artifact_key = config.primary_artifact.sha256.empty()
+                                      ? config.id.value() + ":" + config.primary_artifact.id.value()
+                                      : config.primary_artifact.sha256;
+        const bool hypothesis_body_authority =
+            projection->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body) ==
+            core::contracts::SemanticAuthority::hypothesis;
+        span.attribute("recode.semantic.function_body_authority", hypothesis_body_authority ? "hypothesis" : "legacy");
+        auto legacy_analysis = LegacyAnalysisAdapter::run(config, std::move(selected_options), correlation, span,
+                                                          hypothesis_body_authority);
         if (!legacy_analysis)
             return std::unexpected(legacy_analysis.error());
         auto legacy_output = std::move(*legacy_analysis);

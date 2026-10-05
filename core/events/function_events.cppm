@@ -1,7 +1,11 @@
-// Module purpose: This module creates typed, replayable event payloads for function snapshots, signatures, and control-flow graph changes. Keeping the event schema in core allows durable history to rebuild projections without calling feature services.
+// Module purpose: This module creates typed, replayable events for function snapshots, metadata-only updates,
+// signatures, and control-flow graph changes. Keeping both body-bearing and metadata-only schemas in core lets durable
+// history rebuild legacy compatibility facts without allowing post-cut metadata writers to replace hypothesis-owned
+// bodies.
 export module recode.core.events.function;
 
 import std;
+import recode.core.address_range;
 import recode.core.events.event;
 import recode.core.function;
 import recode.core.identifiers;
@@ -163,6 +167,27 @@ export namespace recode::core::events {
     }
     return EventDraft{project,      "function", function.key.entity.value(), "FunctionStateChanged", 1, correlation,
                       std::nullopt, source,     std::move(idempotency_key),  encode_fields(fields)};
+}
+
+/// Creates a legacy-owned function-metadata event without serializing body or CFG facts.
+/// @param project Project that owns the function metadata.
+/// @param function Current name, termination, and prototype values to retain in the compatibility projection.
+/// @param correlation Trace identifier associated with the command or analysis operation.
+/// @param source Name of the producer responsible for the metadata snapshot.
+/// @param idempotency_key Optional command identity; an empty value uses a stable metadata snapshot key.
+/// @return Metadata-only event draft whose body range, instruction starts, and blocks are empty.
+[[nodiscard]] inline EventDraft function_metadata_changed(const ProjectId& project, const FunctionSnapshot& function,
+                                                          const CorrelationId& correlation, std::string source = "user",
+                                                          std::string idempotency_key = {}) {
+    auto metadata = function;
+    metadata.body = AddressRangeSet{};
+    metadata.instruction_starts.clear();
+    metadata.blocks.clear();
+    auto event = function_state_changed(project, metadata, correlation, std::move(source), std::move(idempotency_key));
+    event.aggregate_kind = "function-metadata";
+    event.event_type = "FunctionMetadataStateChanged";
+    event.idempotency_key = "function-metadata:" + event.idempotency_key;
+    return event;
 }
 
 } // namespace recode::core::events

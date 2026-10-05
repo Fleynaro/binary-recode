@@ -1,6 +1,7 @@
 # PE Loader Tests
 
-The [`pe_loader_tests.cpp`](pe_loader_tests.cpp) target uses GoogleTest through
+The [`pe_loader_tests.cpp`](pe_loader_tests.cpp) parser target and
+[`pe_loader_service_tests.cppm`](pe_loader_service_tests.cppm) service-contract target use GoogleTest through
 [`CMakeLists.txt`](CMakeLists.txt). The primary integration fixture is
 [`data/test.exe`](data/test.exe), with expected values documented in
 
@@ -8,6 +9,8 @@ The suite asserts concrete headers, Rich records, Ghidra-compatible section bloc
 virtual-range validation, directory addresses,
 imports/exports, relocation and exception counts, CodeView identity, TLS callbacks, CFG load-config
 fields, resource leaves and payload bytes, memory bytes, address translation, and malformed-input errors.
+The service-contract test verifies that the AMD64 COFF machine enum produces the canonical x86-64 Windows Sleigh
+language ID even though the exposed machine display label is `AMD64 / x86-64`.
 Synthetic PE byte builders cover PE32/PE32+, SectionAlignment and FileAlignment, 64-bit thunk overflow,
 CLR `cb` bounds, strict versus partial parsing, forwarded exports, RVA/VA delay imports, certificates,
 ARM-family exception records, architecture/global-pointer directories, and resource payload extraction.

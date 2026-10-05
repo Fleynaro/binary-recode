@@ -1,4 +1,5 @@
-// Module purpose: This module assembles type and generated-file DTOs, validates descriptors, and maps CRUD, impact, and source-mutation operations through narrow callbacks.
+// Module purpose: This module assembles type and generated-file DTOs, validates descriptors, and maps CRUD, impact, and
+// source-mutation operations through narrow callbacks.
 export module recode.runtime.rpc.service.types;
 
 import recode.core;

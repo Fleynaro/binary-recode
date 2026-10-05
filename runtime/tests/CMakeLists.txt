@@ -2,9 +2,18 @@ if(BUILD_TESTING)
     find_package(GTest CONFIG REQUIRED)
     add_executable(recode_runtime_tests)
     target_sources(recode_runtime_tests PRIVATE
-        FILE_SET cxx_modules TYPE CXX_MODULES FILES runtime_tests.cppm
+        FILE_SET cxx_modules TYPE CXX_MODULES FILES
+            hypothesis_durability_tests.cppm
+            hypothesis_report_contract_tests.cppm
+            runtime_tests.cppm
     )
     target_link_libraries(recode_runtime_tests PRIVATE ReCode::Runtime GTest::gtest_main)
     target_compile_features(recode_runtime_tests PRIVATE cxx_std_23)
+    target_compile_definitions(recode_runtime_tests PRIVATE
+        RECODE_RUNTIME_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        RECODE_HYPOTHESIS_TEST_REPORT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-reports/hypothesis/runtime"
+    )
     add_test(NAME recode_runtime_tests COMMAND recode_runtime_tests)
+    # Bound persistence fixtures that launch a child process or exercise recovery from incomplete writes.
+    set_tests_properties(recode_runtime_tests PROPERTIES TIMEOUT 120)
 endif()

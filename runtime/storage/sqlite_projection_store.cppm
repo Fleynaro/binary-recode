@@ -1,4 +1,5 @@
-// Module purpose: This module persists event identities, payloads, checkpoints, and materialized software-model rows in SQLite so projection state can be recovered durably.
+// Module purpose: This module persists event identities, payloads, checkpoints, and materialized software-model rows in
+// SQLite so projection state can be recovered durably.
 export module recode.runtime.storage.projection;
 
 import std;
@@ -164,19 +165,34 @@ public:
                 "flow_target=excluded.flow_target,pcode_count=excluded.pcode_count,source_service=excluded.source_"
                 "service;",
                 values);
-        } else if (event.event_type == "FunctionStateChanged") {
+        } else if (event.event_type == "FunctionStateChanged" || event.event_type == "FunctionMetadataStateChanged") {
+            const bool metadata_only = event.event_type == "FunctionMetadataStateChanged";
             auto entry = number("entry");
-            auto end = number("end");
-            if (!entry || !end)
-                return fail((!entry ? entry.error() : end.error()));
-            const std::vector<std::string> values{field("id"),     field("space"),      *entry, *end, field("name"),
-                                                  field("status"), event.source_service};
-            entity_result = connection_->execute(
-                "INSERT INTO functions(entity_id,space,entry_address,end_address,name,status,source_service) "
-                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
-                "entry_address=excluded.entry_address,end_address=excluded.end_address,name=excluded.name,"
-                "status=excluded.status,source_service=excluded.source_service;",
-                values);
+            if (!entry)
+                return fail(entry.error());
+            if (metadata_only) {
+                // The legacy SQL schema has no empty-body row, so an insert uses an entry-only anchor while updates
+                // preserve the prior body bounds instead of accepting a hypothesis-owned range.
+                const std::vector<std::string> values{
+                    field("id"), field("space"), *entry, *entry, field("name"), field("status"), event.source_service};
+                entity_result = connection_->execute(
+                    "INSERT INTO functions(entity_id,space,entry_address,end_address,name,status,source_service) "
+                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET name=excluded.name,"
+                    "status=excluded.status,source_service=excluded.source_service;",
+                    values);
+            } else {
+                auto end = number("end");
+                if (!end)
+                    return fail(end.error());
+                const std::vector<std::string> values{field("id"),     field("space"),      *entry, *end, field("name"),
+                                                      field("status"), event.source_service};
+                entity_result = connection_->execute(
+                    "INSERT INTO functions(entity_id,space,entry_address,end_address,name,status,source_service) "
+                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
+                    "entry_address=excluded.entry_address,end_address=excluded.end_address,name=excluded.name,"
+                    "status=excluded.status,source_service=excluded.source_service;",
+                    values);
+            }
         } else if (event.event_type == "SymbolStateChanged") {
             const auto address = field("address");
             const std::vector<std::string> values{field("id"),   address.empty() ? "" : "ram", address,

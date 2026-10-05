@@ -1,4 +1,5 @@
-// Module purpose: This module defines the canonical return, ordered-parameter, calling-convention, and ABI-storage model shared by analyzed functions and explicit signature types.
+// Module purpose: This module defines the canonical return, ordered-parameter, calling-convention, and ABI-storage
+// model shared by analyzed functions and explicit signature types.
 export module recode.core.function_signature;
 
 import std;

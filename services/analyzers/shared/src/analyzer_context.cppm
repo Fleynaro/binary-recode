@@ -1,3 +1,5 @@
+// Module purpose: This module owns PE/Sleigh analysis state and legacy selected-map behavior, while retaining bounded
+// discovery proposals at the boundary before duplicate rejection and overlap carving discard alternatives.
 export module analyzer_context;
 
 import analyzer_types;
@@ -24,6 +26,32 @@ class AutoAnalysisManager;
 /// independent from the Java database layer.
 export class GHIDRA_ANALYZER_MODULE_EXPORT AnalysisContext final {
 private:
+    /// Builds path-independent provenance for the exact compiled decoder and active executable machine.
+    /// @param sla_path Compiled Sleigh specification whose exact bytes configured instruction decoding.
+    /// @param machine PE machine value that selects the processor-context mode for this analysis.
+    /// @return Stable schema-qualified digest that changes when the decoder bytes or machine mode changes.
+    /// @throws std::runtime_error when the already-loaded decoder file can no longer be read for provenance.
+    [[nodiscard]] static std::string decoder_identity_for(const std::filesystem::path& sla_path, pe::Machine machine) {
+        // Decoder accepts bare names by resolving them below its packaged specification directory; provenance must
+        // hash the same file rather than assuming the caller passed an explicit filesystem path.
+        const auto resolved_path = sleigh_runtime::resolve_sla_path(sla_path);
+        std::ifstream input{resolved_path, std::ios::binary};
+        if (!input) {
+            throw std::runtime_error("Cannot read the compiled SLA to record stable function-candidate provenance: " +
+                                     resolved_path.filename().string());
+        }
+
+        // The runtime owns parsed decoder state, but the candidate derivation needs a portable identity that survives
+        // moving the checkout; hashing the exact compiled bytes avoids persisting a machine-local source path.
+        const std::string specification_bytes{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        if (input.bad()) {
+            throw std::runtime_error("Failed while reading the compiled SLA for function-candidate provenance: " +
+                                     resolved_path.filename().string());
+        }
+        return "sleigh-sla-sha256-v1:" + recode::core::hypothesis_digest_hex(specification_bytes) +
+               ":pe-machine:" + std::to_string(static_cast<std::uint16_t>(machine));
+    }
+
     /// Adds a displacement to an address without allowing wraparound.
     [[nodiscard]] static std::optional<Address> checked_add(Address address, std::uint64_t displacement) {
         if (displacement > std::numeric_limits<Address>::max() - address) {
@@ -436,6 +464,8 @@ private:
 
     pe::LoadedPeImage image_;
     mutable sleigh_runtime::Decoder decoder_;
+    /// Machine-independent SLA filename retained as a bounded decode-assumption identity for candidate recipes.
+    std::string decoder_identity_;
     sleigh_runtime::ProcessorContext processor_context_;
     AnalysisOptions options_;
     std::map<Address, InstructionRecord> instructions_;
@@ -456,6 +486,10 @@ private:
     std::set<Address> external_entries_;
     std::map<Address, std::size_t> potential_function_starts_;
     std::map<Address, FunctionStartProperties> potential_function_properties_;
+    /// Candidate proposals retained before the legacy function map rejects duplicates or carves overlaps.
+    std::vector<FunctionCandidateProposal> function_candidate_proposals_;
+    /// Analyzer currently mutating this context; used only to attribute candidate discovery evidence.
+    std::string active_analyzer_name_;
     std::vector<AnalysisEvent> pending_events_;
     std::uint64_t next_event_sequence_{1};
     std::size_t total_disassembled_{0};
@@ -465,8 +499,11 @@ private:
 public:
     /// Creates a context from an already validated PE image and compiled SLA.
     /// Throws `std::runtime_error` when the decoder cannot load the SLA.
+    /// @param image Validated executable contents and PE metadata owned for the analysis lifetime.
+    /// @param sla_path Compiled decoder specification path; its content digest and PE machine form proposal provenance.
     AnalysisContext(pe::LoadedPeImage image, std::filesystem::path sla_path)
-        : image_(std::move(image)), decoder_(std::move(sla_path)), processor_context_({}) {
+        : image_(std::move(image)), decoder_(sla_path),
+          decoder_identity_(decoder_identity_for(sla_path, image_.coff_header().machine)), processor_context_({}) {
         // Ghidra's x86 language defaults are part of the processor context, not
         // instruction bytes. Keeping them here is required for correct relative
         // CALL/JMP targets and prevents state leakage between decoded instructions.
@@ -642,22 +679,25 @@ public:
         return true;
     }
 
-    /// Creates a function using CreateFunctionCmd's flow, overlap, and thunk
-    /// responsibilities.  The body is constructed synchronously here; there
-    /// is no upstream FunctionBodyAnalyzer that performs a second pass.
-    [[nodiscard]] bool create_function(Address entry, std::string name = {}) {
+    /// Creates a legacy selected function while retaining its complete proposal before duplicate or overlap loss.
+    /// @param entry Entry address being claimed by this function interpretation.
+    /// @param name Name observed by the producer; downstream identity treats it as separate from body identity.
+    /// @param producer Optional explicit discovery producer; empty uses the active analyzer or direct-call label.
+    /// @return True when the legacy selected map accepts a new function; duplicate proposals are retained but return
+    /// false.
+    [[nodiscard]] bool create_function(Address entry, std::string name = {}, std::string producer = {}) {
         // Ghidra retries thunk/function creation around overlapping-function
         // exceptions.  This guard supplies the equivalent circular-thunk
         // protection for the native recursive target-creation path.
         if (!function_creation_stack_.insert(entry).second) {
             return false;
         }
-        const auto cleanup_function = [this, entry](int*) { function_creation_stack_.erase(entry); };
-        const std::unique_ptr<int, decltype(cleanup_function)> cleanup(nullptr, cleanup_function);
+        const auto cleanup_function = [this, entry](void*) { function_creation_stack_.erase(entry); };
+        // unique_ptr skips a null pointer's deleter; a borrowed non-null context token guarantees stack cleanup on
+        // every return path without taking ownership of the AnalysisContext itself.
+        const std::unique_ptr<void, decltype(cleanup_function)> cleanup(this, cleanup_function);
 
-        if (functions_.contains(entry)) {
-            return false;
-        }
+        const bool entry_already_selected = functions_.contains(entry);
         // CreateFunctionCmd refuses an entry in the middle of an existing
         // instruction; accepting it would create an invalid offcut function body.
         if (is_instruction_offcut(*this, entry)) {
@@ -714,6 +754,54 @@ public:
             }
         }
         if (new_body.empty() || !new_body.contains(entry)) {
+            return false;
+        }
+
+        // Preserve the uncarved discovery claim first; selected-map overlap reconciliation below is intentionally
+        // lossy and cannot be used as a source for candidate-aware migration.
+        std::set<Address> proposed_starts;
+        for (const Address start : discovered) {
+            if (contains_instruction(*this, new_body, start)) {
+                proposed_starts.insert(start);
+            }
+        }
+        if (proposed_starts.empty()) {
+            return false;
+        }
+        const auto proposal_ranges = build_body_ranges(*this, proposed_starts);
+        const auto proposal_producer =
+            producer.empty() ? (active_analyzer_name_.empty() ? "direct-create-function" : active_analyzer_name_)
+                             : std::move(producer);
+        const auto proposal_name = name.empty() ? address_name(entry) : name;
+        const std::vector<Address> proposal_instruction_starts(proposed_starts.begin(), proposed_starts.end());
+        std::vector<recode::core::FunctionInstructionEvidence> proposal_instruction_evidence;
+        proposal_instruction_evidence.reserve(proposal_instruction_starts.size());
+        bool complete_instruction_evidence = true;
+        for (const auto start : proposal_instruction_starts) {
+            const auto decoded = instructions_.find(start);
+            if (decoded == instructions_.end() || decoded->second.instruction.length == 0U ||
+                decoded->second.instruction.bytes.size() != decoded->second.instruction.length) {
+                complete_instruction_evidence = false;
+                break;
+            }
+            proposal_instruction_evidence.push_back(
+                recode::core::FunctionInstructionEvidence{start, decoded->second.instruction.bytes});
+        }
+        const auto duplicate_proposal = std::ranges::find_if(function_candidate_proposals_, [&](const auto& proposal) {
+            return proposal.entry == entry && proposal.name == proposal_name &&
+                   proposal.body_ranges == proposal_ranges &&
+                   proposal.instruction_starts == proposal_instruction_starts &&
+                   proposal.producer == proposal_producer && proposal.decoder_identity == decoder_identity_ &&
+                   proposal.instruction_evidence == proposal_instruction_evidence;
+        });
+        if (complete_instruction_evidence && duplicate_proposal == function_candidate_proposals_.end()) {
+            function_candidate_proposals_.push_back(FunctionCandidateProposal{
+                entry, proposal_name, proposal_ranges, proposal_instruction_starts, proposal_producer,
+                decoder_identity_, std::move(proposal_instruction_evidence)});
+        }
+        // The second proposal at an occupied entry remains evidence, but changing the legacy selected row here would
+        // violate existing clients' one-function-per-entry contract.
+        if (entry_already_selected) {
             return false;
         }
 
@@ -790,7 +878,7 @@ public:
             return false;
         }
 
-        Function function{entry, name.empty() ? address_name(entry) : std::move(name), {}, {}, {}, false, false};
+        Function function{entry, proposal_name, {}, {}, {}, false, false};
         assign_body_from_starts(*this, function, std::move(new_starts));
         if (thunk_target && *thunk_target != entry) {
             function.thunk = true;
@@ -1426,6 +1514,18 @@ public:
     /// Returns functions in deterministic entry-address order.
     [[nodiscard]] const std::map<Address, Function>& functions() const noexcept {
         return functions_;
+    }
+
+    /// Returns all discovered function proposals before legacy selected-map normalization.
+    /// @return Stable insertion-order proposals with independent producer attribution.
+    [[nodiscard]] const std::vector<FunctionCandidateProposal>& function_candidate_proposals() const noexcept {
+        return function_candidate_proposals_;
+    }
+
+    /// Returns the SLA filename used to produce decoder evidence without retaining its machine-local parent path.
+    /// @return Stable filename identity associated with decoded instruction bytes in this context.
+    [[nodiscard]] const std::string& decoder_identity() const noexcept {
+        return decoder_identity_;
     }
 
     /// Returns retained bookmarks in deterministic insertion order.

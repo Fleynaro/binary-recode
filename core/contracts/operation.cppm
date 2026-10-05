@@ -1,4 +1,6 @@
-// Module purpose: This module declares operation identity, cancellation, priorities, and asynchronous task results. It keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without changing the core interface.
+// Module purpose: This module declares operation identity, cancellation, priorities, and asynchronous task results. It
+// keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without
+// changing the core interface.
 export module recode.core.contracts.operation;
 
 import std;

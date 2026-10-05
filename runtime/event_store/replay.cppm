@@ -1,4 +1,5 @@
-// Module purpose: This module applies committed event envelopes to projections in order, rebuilding current project views from durable history.
+// Module purpose: This module applies committed event envelopes to projections in order, rebuilding current project
+// views from durable history.
 export module recode.runtime.event_store.replay;
 
 import std;

@@ -1,3 +1,5 @@
+// Module purpose: This test module verifies the standalone decompiler's provider contracts, especially rejection of
+// malformed p-code, preservation of native address spaces, and exact bounded function-body decoding.
 module;
 
 #include <gtest/gtest.h>
@@ -72,6 +74,34 @@ public:
     }
 };
 
+/// Supplies RET instructions only at an explicitly admitted pair of disjoint candidate-body starts.
+class CandidateDisjointBodyProvider final : public PcodeProvider {
+public:
+    /// Records each decode request and rejects addresses from body gaps or outside the captured evidence.
+    /// @param address Requested machine-instruction byte address.
+    /// @return One return instruction at either captured start, or a diagnostic for a gap address.
+    [[nodiscard]] std::expected<Instruction, ProviderError> decode(std::uint64_t address) const override {
+        requested_addresses_.push_back(address);
+        if (address != 0x1000 && address != 0x1002)
+            return std::unexpected(ProviderError{"Candidate provider rejected an address outside its body evidence"});
+        Instruction instruction;
+        instruction.address = address;
+        instruction.length = 1;
+        instruction.pcode.push_back(
+            PcodeOperation{static_cast<std::uint32_t>(ghidra::CPUI_RETURN), std::nullopt, {Storage{"register", 0, 4}}});
+        return instruction;
+    }
+
+    /// Returns every address passed to the native decompiler for exact-range assertions.
+    [[nodiscard]] const std::vector<std::uint64_t>& requested_addresses() const noexcept {
+        return requested_addresses_;
+    }
+
+private:
+    /// Captured provider calls prove no decoder request crosses an unclaimed interval.
+    mutable std::vector<std::uint64_t> requested_addresses_;
+};
+
 /// Builds an architecture whose data space is `io` and whose addressable unit
 /// size differs from the code space, covering the production Address boundary.
 static ArchitectureDescription contract_architecture() {
@@ -122,6 +152,25 @@ TEST(ProviderContract, PreservesMemorySpaceThroughLoadImage) {
     static_cast<void>(decompiler.decompile(FunctionDescription{"io_load", 0, 1}));
 
     EXPECT_EQ(memory->last_space(), "io");
+}
+
+/// Verifies disjoint candidate ranges and exact instruction starts prevent native flow recovery from decoding a gap.
+TEST(ProviderContract, DecompilesOnlyCandidateRangesAndInstructionEvidence) {
+    auto provider = std::make_shared<CandidateDisjointBodyProvider>();
+    auto memory = std::make_shared<SparseMemory>(0x1000, std::vector<std::uint8_t>{0xC3, 0x90, 0xC3});
+    Decompiler decompiler(contract_architecture(), provider, std::move(memory));
+    FunctionDescription function{"disjoint_candidate", 0x1000, 0x1003};
+    function.body_ranges = {FunctionCodeRange{0x1000, 0x1001}, FunctionCodeRange{0x1002, 0x1003}};
+    function.instruction_starts = {0x1000, 0x1002};
+
+    const auto result = decompiler.decompile(function);
+
+    ASSERT_EQ(result.raw_instructions.size(), 2U);
+    EXPECT_EQ(result.raw_instructions[0].address, 0x1000U);
+    EXPECT_EQ(result.raw_instructions[1].address, 0x1002U);
+    EXPECT_FALSE(provider->requested_addresses().empty());
+    EXPECT_TRUE(std::ranges::all_of(provider->requested_addresses(),
+                                    [](std::uint64_t address) { return address == 0x1000 || address == 0x1002; }));
 }
 
 } // namespace recode::decompiler::provider_contract_tests

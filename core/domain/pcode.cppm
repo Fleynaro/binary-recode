@@ -1,4 +1,6 @@
-// Module purpose: This module defines machine-independent p-code operation and varnode values used to express instruction semantics. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
+// Module purpose: This module defines machine-independent p-code operation and varnode values used to express
+// instruction semantics. Keeping this vocabulary in core lets services and persistence exchange the same meaning
+// without coupling values to project lifecycle or native implementations.
 export module recode.core.pcode;
 
 import std;
@@ -56,6 +58,9 @@ struct PcodeOp {
             std::optional<std::size_t> operation_source_operand = std::nullopt)
         : PcodeOp(static_cast<PcodeOpcode>(operation_opcode), std::move(operation_output), std::move(operation_inputs),
                   std::move(operation_memory_space), operation_sequence_index, operation_source_operand) {}
+
+    /// Compares every native opcode, ordered operand, and provider provenance field.
+    friend bool operator==(const PcodeOp&, const PcodeOp&) = default;
 };
 
 /// Groups ordered p-code operations belonging to one instruction.

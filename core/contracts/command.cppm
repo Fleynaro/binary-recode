@@ -1,4 +1,6 @@
-// Module purpose: This module declares application commands and their execution results. It keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without changing the core interface.
+// Module purpose: This module declares application commands and their execution results. It keeps shared callers
+// independent of runtime infrastructure so implementations can be composed or replaced without changing the core
+// interface.
 export module recode.core.contracts.command;
 
 import std;
@@ -83,6 +85,14 @@ struct RenameFunction {
     std::string source{"user"};
 };
 
+/// Requests a durable user preference for one exact function-body hypothesis.
+struct SelectFunctionCandidate {
+    /// Function entry whose candidate partition contains the requested body interpretation.
+    FunctionKey function;
+    /// Exact supported body hypothesis that the user's selection applies to.
+    HypothesisId candidate;
+};
+
 /// Requests a complete signature replacement.
 struct AssignFunctionSignature {
     /// Function identity or snapshot to which this value applies.
@@ -121,8 +131,8 @@ struct CloseProject {};
 /// Enumerates every command accepted by the runtime dispatcher.
 using CommandPayload =
     std::variant<CreateProject, LoadPrimaryBinary, DecodeInstruction, DecodeInstructionBatch, DecompileFunction,
-                 IdentifyFunction, StartAnalysis, RenameFunction, AssignFunctionSignature, DefineData, CreateFunction,
-                 AddReference, SetFlowOverride, CloseProject>;
+                 IdentifyFunction, StartAnalysis, RenameFunction, SelectFunctionCandidate, AssignFunctionSignature,
+                 DefineData, CreateFunction, AddReference, SetFlowOverride, CloseProject>;
 
 /// Adds routing and optimistic-concurrency metadata to a command payload.
 struct CommandRequest {

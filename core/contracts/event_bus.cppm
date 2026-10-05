@@ -1,9 +1,12 @@
-// Module purpose: This module declares the publication boundary for committed events. It keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without changing the core interface.
+// Module purpose: This module declares the publication boundary for committed events. It keeps shared callers
+// independent of runtime infrastructure so implementations can be composed or replaced without changing the core
+// interface.
 export module recode.core.contracts.event_bus;
 
 import std;
 import recode.core.events.event;
 import recode.core.identifiers;
+import recode.core.diagnostics;
 
 export namespace recode::core::contracts {
 
@@ -26,9 +29,10 @@ public:
     /// @param subscription Subscription identity to remove from the event bus.
     virtual void unsubscribe(SubscriptionId subscription) = 0;
 
-    /// Publishes already-committed events in sequence order.
+    /// Publishes already-committed events in sequence order with at-least-once delivery.
     /// @param events Committed event envelopes considered by this operation.
-    virtual void publish(std::span<const events::EventEnvelope> events) = 0;
+    /// Consumers must deduplicate retries by stable EventId; a failure can follow partial delivery.
+    [[nodiscard]] virtual Result<void> publish(std::span<const events::EventEnvelope> events) = 0;
 };
 
 } // namespace recode::core::contracts

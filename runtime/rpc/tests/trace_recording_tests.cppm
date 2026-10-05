@@ -177,13 +177,6 @@ public:
         return stop_changed_.wait_for(lock, timeout, [this] { return stop_entered_; });
     }
 
-    /// Waits for at least one stop request, including a request rejected before task startup.
-    [[nodiscard]] bool wait_for_stop_attempt(std::chrono::milliseconds timeout) const {
-        std::unique_lock lock(mutex_);
-        return stop_changed_.wait_for(lock, timeout,
-                                      [this] { return stop_attempts_.load(std::memory_order_acquire) > 0; });
-    }
-
     /// Keeps a pending stop open long enough for the coordinator's duration timer to contend with it.
     void wait_for_duration_window(std::chrono::milliseconds timeout) const {
         std::unique_lock lock(mutex_);
@@ -259,6 +252,22 @@ wait_for_terminal(const rpc::TraceRecordingCoordinator& coordinator, std::string
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     return std::nullopt;
+}
+
+/// Waits for the coordinator to publish a stop-rejection diagnostic before a race test releases provider startup.
+/// @param coordinator Coordinator snapshot source whose stop retry state is being observed.
+/// @param expected_diagnostic Exact provider diagnostic proving the failed stop was fully processed.
+/// @param timeout Maximum wait before returning false so a broken lifecycle cannot hang the test.
+/// @return True once the coordinator snapshot contains the expected diagnostic; otherwise false at the deadline.
+[[nodiscard]] bool wait_for_diagnostic(const rpc::TraceRecordingCoordinator& coordinator,
+                                       std::string_view expected_diagnostic, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (coordinator.snapshot().diagnostic == expected_diagnostic)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return coordinator.snapshot().diagnostic == expected_diagnostic;
 }
 
 namespace recode::runtime::rpc::tests {
@@ -372,12 +381,15 @@ TEST(TraceRecordingCoordinator, StopsAndJoinsWhenShutdownRacesProviderStartup) {
     ASSERT_TRUE(started);
     const bool entered_record = recorder->wait_for_record_entry(std::chrono::seconds(1));
     std::jthread shutdown([&] { coordinator.shutdown(); });
-    const bool first_stop_attempt = recorder->wait_for_stop_attempt(std::chrono::seconds(1));
+    // A visible attempt counter increments before the provider inspects its pending task; wait for the returned
+    // diagnostic so releasing startup cannot race the first stop's rejection and accidentally skip the retry.
+    const bool first_stop_rejected = wait_for_diagnostic(
+        coordinator, "The controlled recorder has not accepted a recording yet.", std::chrono::seconds(1));
     recorder->release_record_start();
     shutdown.join();
 
     ASSERT_TRUE(entered_record);
-    ASSERT_TRUE(first_stop_attempt);
+    ASSERT_TRUE(first_stop_rejected);
     EXPECT_GE(recorder->stop_attempts(), 2U);
     EXPECT_EQ(recorder->stop_calls(), 1U);
     const auto completed = coordinator.snapshot();

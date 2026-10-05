@@ -1,4 +1,5 @@
-// Module purpose: This module verifies immutable domain-value invariants and address-aware analysis behavior. The checks protect the shared core contracts that runtime persistence and analysis depend on.
+// Module purpose: This module verifies immutable domain-value invariants and address-aware analysis behavior. The
+// checks protect the shared core contracts that runtime persistence and analysis depend on.
 module;
 
 #include <gtest/gtest.h>
@@ -10,6 +11,20 @@ import std;
 
 namespace recode::core::tests {
 namespace {
+
+/// Converts canonical identity bytes into lowercase hexadecimal for source-controlled codec vectors.
+/// @param bytes Canonical serialized bytes whose exact representation is being checked.
+/// @return Two lowercase hexadecimal digits per byte, independent of terminal encoding.
+[[nodiscard]] std::string to_hex(std::string_view bytes) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string result;
+    result.reserve(bytes.size() * 2U);
+    for (const unsigned char byte : bytes) {
+        result.push_back(digits[byte >> 4U]);
+        result.push_back(digits[byte & 0x0fU]);
+    }
+    return result;
+}
 
 /// Verifies that address arithmetic preserves space identity and rejects overflow.
 TEST(CoreDomainTest, AddressArithmeticIsCheckedAndSpaceAware) {
@@ -94,6 +109,45 @@ TEST(CoreDomainTest, AddressFactoryParsesFormattedHexOffsets) {
     EXPECT_EQ(*parsed, original);
 }
 
+/// Verifies canonical hypothesis and derivation IDs ignore unordered sets while retaining semantic alternatives and
+/// scope.
+TEST(HypothesisIdentity, CanonicalIdsDeduplicateEquivalentProposals) {
+    const HypothesisId owner_a{"owner-a"};
+    const HypothesisId owner_b{"owner-b"};
+    const auto first = HypothesisRecord::create(HypothesisIdentity{
+        "FunctionHypothesis", SubjectRef{"entry:0x1000"}, "body-A", ScopeRef{"main"}, {owner_a, owner_b}});
+    const auto reordered = HypothesisRecord::create(HypothesisIdentity{
+        "FunctionHypothesis", SubjectRef{"entry:0x1000"}, "body-A", ScopeRef{"main"}, {owner_b, owner_a, owner_a}});
+    const auto alternative = HypothesisRecord::create(HypothesisIdentity{
+        "FunctionHypothesis", SubjectRef{"entry:0x1000"}, "body-B", ScopeRef{"main"}, {owner_a, owner_b}});
+    const auto first_recipe = DerivationRecord::create(first.id, "decoder-v1", {owner_a, owner_b});
+    const auto reordered_recipe = DerivationRecord::create(first.id, "decoder-v1", {owner_b, owner_a});
+    const auto scoped_recipe = DerivationRecord::create(first.id, "decoder-v1", {owner_a, owner_b}, ScopeRef{"main"});
+
+    EXPECT_EQ(first.id, reordered.id);
+    EXPECT_NE(first.id, alternative.id);
+    EXPECT_EQ(first_recipe.id, reordered_recipe.id);
+    EXPECT_NE(first_recipe.id, scoped_recipe.id);
+    EXPECT_TRUE(first.id.value().starts_with("hyp-sha256-v1-"));
+    EXPECT_EQ(first.canonical_key, canonical_hypothesis_key(first.identity));
+    EXPECT_EQ(first.id.value(), "hyp-sha256-v1-80fab0eac18dd5080205184dcfd82997");
+    EXPECT_EQ(to_hex(first.canonical_key), "1d000000000000007265636f64652e6879706f7468657369732e6964656e746974792e7631"
+                                           "120000000000000046756e6374696f6e4879706f746865736973"
+                                           "0c00000000000000656e7472793a307831303030"
+                                           "0600000000000000626f64792d41"
+                                           "04000000000000006d61696e"
+                                           "010000000000000032"
+                                           "07000000000000006f776e65722d61"
+                                           "07000000000000006f776e65722d62");
+    EXPECT_EQ(first_recipe.id.value(), "drv-sha256-v1-1751d6b3604e6dd6cd90b0141531be57");
+}
+
+/// Verifies the configured digest provider against standard vectors that exercise empty and non-empty messages.
+TEST(HypothesisIdentity, Sha256DigestMatchesKnownVectors) {
+    EXPECT_EQ(hypothesis_digest_hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    EXPECT_EQ(hypothesis_digest_hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
 /// Verifies that the shared decoder snapshot preserves native p-code metadata while using canonical storage values.
 TEST(CoreDomainTest, DecodedInstructionRetainsSharedPcodeFacts) {
     const StorageLocation register_value{"register", 8, 8};
@@ -122,6 +176,76 @@ TEST(CoreDomainTest, EventFieldsRoundTripEscapedValues) {
     EXPECT_EQ(decoded.at("space"), "ram");
     EXPECT_EQ(events::checksum("abc"), events::checksum("abc"));
     EXPECT_NE(events::checksum("abc"), events::checksum("abd"));
+}
+
+/// Verifies canonical function subjects distinguish resource, address-space, entry, and body-versus-name identity.
+TEST(HypothesisSubjects, FunctionCandidateSubjectsAreCollisionSafe) {
+    const Address first_entry{AddressSpaceId{"ram"}, 2U};
+    const Address second_entry{AddressSpaceId{"ram:1:ram"}, 2U};
+    const auto first_body = function_body_subject("artifact:ram:1", first_entry);
+    const auto same_body = function_body_subject("artifact:ram:1", first_entry);
+    const auto colliding_delimiters = function_body_subject("artifact", second_entry);
+    const auto first_name = function_name_subject("artifact:ram:1", first_entry);
+    const auto first_selection = function_selection_subject("artifact:ram:1", first_entry);
+
+    EXPECT_EQ(first_body, same_body);
+    EXPECT_NE(first_body, colliding_delimiters);
+    EXPECT_NE(first_body, first_name);
+    EXPECT_NE(first_body, first_selection);
+    EXPECT_NE(first_name, first_selection);
+
+    const auto decoded = decode_function_body_subject(first_body);
+    ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+    EXPECT_EQ(decoded->resource_identity, "artifact:ram:1");
+    EXPECT_EQ(decoded->entry, first_entry);
+    const auto decoded_name = decode_function_name_subject(first_name);
+    ASSERT_TRUE(decoded_name) << (decoded_name ? "" : decoded_name.error().message);
+    EXPECT_EQ(decoded_name->resource_identity, "artifact:ram:1");
+    EXPECT_EQ(decoded_name->entry, first_entry);
+    const auto decoded_selection = decode_function_selection_subject(first_selection);
+    ASSERT_TRUE(decoded_selection) << (decoded_selection ? "" : decoded_selection.error().message);
+    EXPECT_EQ(decoded_selection->resource_identity, "artifact:ram:1");
+    EXPECT_EQ(decoded_selection->entry, first_entry);
+    const SubjectRef malformed_subject{first_body.value() + "x"};
+    const auto rejected_subject = decode_function_body_subject(malformed_subject);
+    EXPECT_FALSE(rejected_subject.has_value());
+}
+
+/// Verifies that the typed function-body codec preserves half-open ranges and exact binary instruction evidence.
+TEST(FunctionBodyHypothesisPayload, RoundTripsAndRejectsInconsistentDecodeEvidence) {
+    const FunctionBodyHypothesisPayload body{
+        Address{AddressSpaceId{"ram"}, 0x1000U},
+        {{0x1000U, 0x1004U}, {0x1010U, 0x1013U}},
+        {0x1000U, 0x1010U},
+        {{0x1000U, {0x48U, 0x89U, 0x00U, 0xc0U}}, {0x1010U, {0xc3U, 0x00U, 0x90U}}}};
+
+    const auto encoded = encode_function_body_hypothesis_payload(body);
+    ASSERT_TRUE(encoded) << (encoded ? "" : encoded.error().message);
+    const auto decoded = decode_function_body_hypothesis_payload(*encoded);
+    ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+    EXPECT_EQ(*decoded, body);
+
+    auto inconsistent = body;
+    inconsistent.instruction_evidence.front().start += 1U;
+    EXPECT_FALSE(encode_function_body_hypothesis_payload(inconsistent));
+
+    // Each decoder observation owns disjoint machine bytes; overlapping evidence would make address lookup
+    // ambiguous and could not be reproduced as a faithful instruction stream.
+    auto overlapping_instructions = body;
+    overlapping_instructions.instruction_starts[1] = 0x1002U;
+    overlapping_instructions.instruction_evidence[1] = {0x1002U, {0x90U}};
+    EXPECT_FALSE(encode_function_body_hypothesis_payload(overlapping_instructions));
+
+    auto missing_entry = body;
+    missing_entry.body_ranges.front() = {0x1001U, 0x1004U};
+    EXPECT_FALSE(encode_function_body_hypothesis_payload(missing_entry));
+
+    const auto truncated =
+        decode_function_body_hypothesis_payload(std::string_view{*encoded}.substr(0, encoded->size() - 1U));
+    EXPECT_FALSE(truncated);
+    auto trailing = *encoded;
+    trailing.push_back('\0');
+    EXPECT_FALSE(decode_function_body_hypothesis_payload(trailing));
 }
 
 } // namespace

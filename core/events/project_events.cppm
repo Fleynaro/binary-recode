@@ -1,4 +1,6 @@
-// Module purpose: This module creates typed, replayable event payloads for project lifecycle and binary identity changes. Keeping the event schema in core allows durable history to rebuild projections without calling feature services.
+// Module purpose: This module creates typed, replayable event payloads for project lifecycle and binary identity
+// changes. Keeping the event schema in core allows durable history to rebuild projections without calling feature
+// services.
 export module recode.core.events.project;
 
 import std;

@@ -64,3 +64,28 @@ separate nearest-source coverage relation for frame setup/teardown and other
 bookkeeping instructions. If a function has no statement markup, its function
 declaration becomes the source anchor. This coverage relation is not used as a C
 breakpoint candidate.
+
+`FunctionDescription` can also carry explicit half-open `body_ranges` and ordered
+`instruction_starts`. The native adapter decodes only those captured instruction
+addresses, rejects instruction bytes that cross an interval, and recovers flow
+separately inside each interval. Empty fields preserve the legacy contiguous
+range behavior. This keeps a candidate body with gaps from borrowing bytes that
+belong to another function candidate; the provider-boundary regression is in
+[`../tests/provider_contract_tests.cppm`](../tests/provider_contract_tests.cppm).
+
+When provenance capture is enabled, [`decompiler_impl.cppm`](decompiler_impl.cppm) snapshots the transformed native
+High CFG used by SSA: function-local block IDs, entry addresses, paired outgoing/incoming edge slots, and native loop,
+goto, irreducibility, loop-exit, and switch-default flags. For a block ending in `CBRANCH`, each edge also carries the
+condition Varnode create index, native true-output identity when the two outputs are distinguishable, and the raw
+Boolean-flip/fall-through flags. The Varnode link is retained even when optimization has removed the terminator from
+the alive operation set returned by Ghidra's `Funcdata::beginOpAll`. Unsupported dispatch forms and legacy rows remain
+unknown. This is branch evidence, not yet a normalized guard. Each High P-Code operation records its owning block when
+known. Every `MULTIEQUAL` input records the corresponding predecessor and both edge ordinals, or explicit unknowns if
+the native graph does not expose a verified pairing. The core adapter carries these records through
+[`../../../core/domain/decompilation.cppm`](../../../core/domain/decompilation.cppm), and RPC publishes them
+alongside High P-Code. This graph is distinct from decoded CFG recovery: a decoded block boundary cannot substitute
+for a transformed SSA predecessor edge. Native High P-Code LOAD/STORE operations also retain the target address-space
+selector resolved from input zero, separately from the ordered Varnode operands; unavailable selector metadata remains
+unknown and does not imply an effective address or reaching-store relation. Coverage is asserted by
+[`../tests/decompiler_integration_tests.cppm`](../tests/decompiler_integration_tests.cppm), and the RPC contract is
+described in [`../../../runtime/rpc/API.md`](../../../runtime/rpc/API.md).

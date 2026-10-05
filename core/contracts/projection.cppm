@@ -1,4 +1,6 @@
-// Module purpose: This module declares the event-applied projection storage boundary. It keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without changing the core interface.
+// Module purpose: This module declares the event-applied projection storage boundary. It keeps shared callers
+// independent of runtime infrastructure so implementations can be composed or replaced without changing the core
+// interface.
 export module recode.core.contracts.projection;
 
 import std;
@@ -18,8 +20,9 @@ public:
     /// @param event Committed event envelope to encode, apply, or inspect.
     [[nodiscard]] virtual Result<void> apply(const events::EventEnvelope& event) = 0;
 
-    /// Applies a committed batch in global-sequence order.
+    /// Applies a committed batch in global-sequence order as one complete query-head transition.
     /// @param events Committed event envelopes considered by this operation.
+    /// On failure, implementations must preserve the complete prior state and checkpoint.
     [[nodiscard]] virtual Result<void> apply_batch(std::span<const events::EventEnvelope> events) = 0;
 
     /// Returns the last event sequence applied to the projection.

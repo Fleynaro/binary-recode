@@ -1,4 +1,5 @@
-// Module purpose: This module implements the core resource-manager contract, coordinating shared compiled-resource acquisition and lifetime.
+// Module purpose: This module implements the core resource-manager contract, coordinating shared compiled-resource
+// acquisition and lifetime.
 export module recode.runtime.resources.manager;
 
 import std;

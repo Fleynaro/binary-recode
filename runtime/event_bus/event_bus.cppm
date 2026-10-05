@@ -1,10 +1,12 @@
-// Module purpose: This module publishes committed envelopes after projection application, allowing subscribers to react without becoming a command or persistence channel.
+// Module purpose: This module publishes committed envelopes after projection application, allowing subscribers to react
+// without becoming a command or persistence channel.
 export module recode.runtime.event_bus;
 
 import std;
 import recode.core;
 import recode.core.contracts.event_bus;
 import recode.core.events.event;
+import recode.runtime.telemetry;
 
 export namespace recode::runtime::event_bus {
 
@@ -32,9 +34,14 @@ public:
         subscribers_.erase(subscription);
     }
 
-    /// Delivers events in the supplied per-project sequence order.
+    /// Delivers events in order and returns a retryable error if any subscriber callback fails.
     /// @param events Committed event envelopes considered by this operation.
-    void publish(std::span<const core::events::EventEnvelope> events) override {
+    /// @return Success when every callback completes, or a committed-notification-pending diagnostic after failures.
+    [[nodiscard]] core::Result<void> publish(std::span<const core::events::EventEnvelope> events) override {
+        telemetry::Span span{"event_bus.publish", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "event_bus"};
+        span.attribute("recode.event_bus.publish.event_count", static_cast<std::int64_t>(events.size()));
+        std::size_t delivery_failures{};
         for (const auto& event : events) {
             std::vector<std::function<void(const core::events::EventEnvelope&)>> callbacks;
             {
@@ -43,9 +50,37 @@ public:
                     if (subscriber.project == event.project)
                         callbacks.push_back(subscriber.callback);
             }
-            for (auto& callback : callbacks)
-                callback(event);
+            for (auto& callback : callbacks) {
+                try {
+                    callback(event);
+                } catch (...) {
+                    // Continue the committed batch so one faulty observer cannot starve other IDs/subscribers.
+                    ++delivery_failures;
+                }
+            }
         }
+        if (delivery_failures > 0U) {
+            span.attribute("recode.event_bus.publish.failure_count", static_cast<std::int64_t>(delivery_failures));
+            span.fail("One or more subscriber callbacks failed during at-least-once event delivery");
+            span.result("committed_notification_pending");
+            const auto error = core::Error::make(
+                core::DiagnosticCode::committed_notification_pending,
+                "The event history and live projection are committed, but one or more event subscribers failed",
+                "Retry the same command with identical idempotency keys. Subscribers must deduplicate events by "
+                "EventId because already-delivered events can be replayed.");
+            telemetry::log(telemetry::Severity::warning, "event_bus", "Committed event delivery needs retry",
+                           std::array{telemetry::Field{"recode.event_bus.publish.failure_count",
+                                                       static_cast<std::int64_t>(delivery_failures)},
+                                      telemetry::Field{"recode.event_bus.publish.outcome",
+                                                       std::string{"committed_notification_pending"}}});
+            return std::unexpected(error);
+        }
+        span.result("delivered");
+        telemetry::log(telemetry::Severity::info, "event_bus", "Committed event batch delivered to subscribers",
+                       std::array{telemetry::Field{"recode.event_bus.publish.event_count",
+                                                   static_cast<std::int64_t>(events.size())},
+                                  telemetry::Field{"recode.event_bus.publish.outcome", std::string{"delivered"}}});
+        return {};
     }
 
 private:

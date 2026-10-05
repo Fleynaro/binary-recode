@@ -1,4 +1,5 @@
-// Module purpose: This module defines canonical facts produced by binary analysis and later committed to project state, giving analyzers a stable proposal vocabulary.
+// Module purpose: This module defines canonical facts produced by binary analysis and later committed to project state,
+// giving analyzers a stable proposal vocabulary.
 export module recode.core.analysis_fact;
 
 import std;

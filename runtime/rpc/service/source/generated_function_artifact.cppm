@@ -1,4 +1,5 @@
-// Module purpose: This module defines generated-function artifact values that pair rendered source with address and source associations for navigation.
+// Module purpose: This module defines generated-function artifact values that pair rendered source with address and
+// source associations for navigation.
 export module recode.runtime.rpc.service.source.generated_function_artifact;
 
 import recode.core;
@@ -25,6 +26,10 @@ struct GeneratedFunctionArtifact final {
     JsonValue::Array high_pcode_values;
     /// The high p-code instructions associated with this generated function artifact.
     JsonValue::Array high_pcode_instructions;
+    /// Native High CFG blocks that own the operations in this function artifact.
+    JsonValue::Array high_control_flow_blocks;
+    /// Native High CFG edges with reciprocal slot ordinals for exact phi routing.
+    JsonValue::Array high_control_flow_edges;
     /// The high p-code source nodes associated with this generated function artifact.
     JsonValue::Array high_pcode_source_nodes;
     /// The globals associated with this generated function artifact.

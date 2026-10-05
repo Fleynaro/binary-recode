@@ -1,4 +1,6 @@
-// Module purpose: This module defines named address spaces that prevent equal numeric offsets from being confused. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
+// Module purpose: This module defines named address spaces that prevent equal numeric offsets from being confused.
+// Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to
+// project lifecycle or native implementations.
 export module recode.core.address_space;
 
 import std;

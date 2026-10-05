@@ -869,7 +869,7 @@ int4 recursive_score(int4 param_1)
 - Status: `complete`
 - Read revision: 585
 - Signature: `C source: undefined8 switch_mode(undefined4 param_1)`
-- Raw instructions: 9
+- Raw instructions: 25
 - Control-flow chars: 499
 - Switches: 0
 - Evidence: 0

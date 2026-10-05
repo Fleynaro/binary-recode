@@ -1,4 +1,5 @@
-// Module purpose: This module caches compiled processor specifications so multiple analyses can reuse expensive resources under one explicit lifetime policy.
+// Module purpose: This module caches compiled processor specifications so multiple analyses can reuse expensive
+// resources under one explicit lifetime policy.
 export module recode.runtime.resources.compiler_spec_cache;
 
 import std;

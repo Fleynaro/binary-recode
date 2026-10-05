@@ -4,6 +4,7 @@
 module;
 
 #include <gtest/gtest.h>
+#include <openssl/evp.h>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -17,6 +18,7 @@ import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.core.debugger;
+import recode.core.condition_expression;
 import recode.core.pcode_opcode;
 import std;
 
@@ -24,6 +26,88 @@ namespace recode::runtime::rpc::tests {
 namespace {
 
 namespace debugger_model = recode::core::debugger;
+
+/// Decodes one Base64 page using OpenSSL so the integration assertion checks the RPC encoder independently.
+/// @param encoded Standard padded Base64 payload returned by `hypothesis/get`.
+/// @return Exact opaque source bytes after removing only the encoder's required padding.
+[[nodiscard]] std::string decode_base64_page(std::string_view encoded) {
+    if (encoded.empty())
+        return {};
+    if (encoded.size() % 4U != 0U)
+        throw std::runtime_error("Hypothesis payload page is not padded Base64");
+    std::string decoded((encoded.size() / 4U) * 3U, '\0');
+    const auto decoded_size =
+        EVP_DecodeBlock(reinterpret_cast<unsigned char*>(decoded.data()),
+                        reinterpret_cast<const unsigned char*>(encoded.data()), static_cast<int>(encoded.size()));
+    if (decoded_size < 0)
+        throw std::runtime_error("Hypothesis payload page contains invalid Base64");
+    auto exact_size = static_cast<std::size_t>(decoded_size);
+    if (encoded.ends_with("=="))
+        exact_size -= 2U;
+    else if (encoded.ends_with('='))
+        --exact_size;
+    decoded.resize(exact_size);
+    return decoded;
+}
+
+/// Decodes one hexadecimal field used by the RPC's opaque hypothesis cursor envelope.
+/// @param encoded Even-length hexadecimal bytes copied from a returned cursor.
+/// @return The exact decoded bytes; malformed test input throws before a cursor is rewritten.
+[[nodiscard]] std::string decode_cursor_hex(std::string_view encoded) {
+    if (encoded.size() % 2U != 0U)
+        throw std::runtime_error("Hypothesis cursor envelope contains an odd-length hexadecimal field");
+    // Validate each character independently so a typo in the test envelope cannot turn into a false cursor case.
+    const auto nibble = [](char value) -> unsigned char {
+        if (value >= '0' && value <= '9')
+            return static_cast<unsigned char>(value - '0');
+        if (value >= 'a' && value <= 'f')
+            return static_cast<unsigned char>(value - 'a' + 10);
+        if (value >= 'A' && value <= 'F')
+            return static_cast<unsigned char>(value - 'A' + 10);
+        throw std::runtime_error("Hypothesis cursor envelope contains a non-hexadecimal field");
+    };
+    std::string decoded;
+    decoded.reserve(encoded.size() / 2U);
+    for (std::size_t offset = 0U; offset < encoded.size(); offset += 2U)
+        decoded.push_back(static_cast<char>((nibble(encoded[offset]) << 4U) | nibble(encoded[offset + 1U])));
+    return decoded;
+}
+
+/// Hex-frames one cursor field so a test can modify the inner cursor without changing its lease token.
+/// @param value Arbitrary snapshot ID or endpoint cursor bytes.
+/// @return Lowercase hexadecimal text accepted by the production cursor-envelope parser.
+[[nodiscard]] std::string encode_cursor_hex(std::string_view value) {
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string encoded;
+    encoded.reserve(value.size() * 2U);
+    for (const unsigned char byte : value) {
+        encoded.push_back(digits[byte >> 4U]);
+        encoded.push_back(digits[byte & 0x0fU]);
+    }
+    return encoded;
+}
+
+/// Reads the lease and versioned cursor bodies from a returned hypothesis continuation.
+/// @param encoded Complete `hys1` cursor emitted by a paginated read endpoint.
+/// @return Snapshot lease ID and endpoint-specific inner cursor in that order.
+[[nodiscard]] std::pair<std::string, std::string> decode_hypothesis_cursor(std::string_view encoded) {
+    constexpr std::string_view prefix{"hys1."};
+    if (!encoded.starts_with(prefix))
+        throw std::runtime_error("Hypothesis continuation does not contain a snapshot envelope");
+    const auto separator = encoded.find('.', prefix.size());
+    if (separator == std::string_view::npos || separator + 1U == encoded.size())
+        throw std::runtime_error("Hypothesis continuation envelope is incomplete");
+    return {decode_cursor_hex(encoded.substr(prefix.size(), separator - prefix.size())),
+            decode_cursor_hex(encoded.substr(separator + 1U))};
+}
+
+/// Rebuilds a versioned envelope after a test intentionally alters its endpoint-specific cursor body.
+/// @param snapshot_id Existing lease token that must remain bound to this test continuation.
+/// @param inner_cursor Modified endpoint-specific cursor body.
+/// @return Well-framed opaque cursor with the original lease and altered body.
+[[nodiscard]] std::string encode_hypothesis_cursor(std::string_view snapshot_id, std::string_view inner_cursor) {
+    return "hys1." + encode_cursor_hex(snapshot_id) + "." + encode_cursor_hex(inner_cursor);
+}
 
 /// Builds a JSON array containing owned strings for RPC request parameters.
 /// @param values Ordered values supplied to the encoder or query.
@@ -907,6 +991,26 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
 /// Verifies function summaries, address ownership, CFG edges, bounded instructions, dependencies, and decompilation.
 TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFacts) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    // The dispatcher must keep unsupported identities, malformed leases, and page bounds inside the endpoint query's
+    // documented invalid-parameter contract instead of falling through to a generic unknown-method response.
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/endpoint/field-accesses", object({{"endpointId", "missing-endpoint"}}));
+        },
+        -32602, "not an ABI endpoint");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/endpoint/field-accesses",
+                                    object({{"endpointId", "missing-endpoint"}, {"cursor", "malformed"}}));
+        },
+        -32602, "cursor is malformed");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/endpoint/field-accesses",
+                                    object({{"endpointId", "missing-endpoint"}, {"pageSize", std::int64_t{257}}}));
+        },
+        -32602, "pageSize");
+
     const auto function_id = first_function_id();
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     EXPECT_EQ(function.at("id").string(), function_id);
@@ -961,6 +1065,1019 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     EXPECT_EQ(decompiler.at("functionId").string(), function_id);
     EXPECT_FALSE(decompiler.at("source").string().empty());
     EXPECT_EQ(decompiler.at("language").string(), "c");
+
+    // Candidate RPCs preserve an immutable body identity through decompilation and optimistic selection.
+    const auto candidates = service().handle("function/candidates", object({{"functionId", function_id}}));
+    EXPECT_EQ(candidates.at("functionId").string(), function_id);
+    EXPECT_EQ(candidates.at("entry").string(), function.at("entry").string());
+    ASSERT_FALSE(candidates.at("candidates").array().empty());
+    // Select the existing compatibility extent so the RPC write verifies routing without changing fixture analysis.
+    const auto function_end = std::stoull(function.at("end").string(), nullptr, 0);
+    const auto candidate = std::ranges::find_if(candidates.at("candidates").array(), [&](const auto& item) {
+        const auto& ranges = item.at("bodyRanges").array();
+        return item.at("eligible").boolean() && ranges.size() == 1U &&
+               ranges.front().at("start").string() == function.at("entry").string() &&
+               std::stoull(ranges.front().at("endExclusive").string(), nullptr, 0) == function_end + 1U;
+    });
+    ASSERT_NE(candidate, candidates.at("candidates").array().end())
+        << "the compatibility extent must remain represented by an eligible body hypothesis";
+    const auto candidate_id = candidate->at("candidateId").string();
+    EXPECT_FALSE(candidate->at("bodyRanges").array().empty());
+    EXPECT_FALSE(candidate->at("instructionStarts").array().empty());
+    const auto candidate_decompiler =
+        service().handle("decompiler/candidateGet", object({{"candidateId", candidate_id}}));
+    EXPECT_EQ(candidate_decompiler.at("candidateId").string(), candidate_id);
+    EXPECT_EQ(candidate_decompiler.at("functionId").string(), function_id);
+    EXPECT_EQ(candidate_decompiler.at("entry").string(), function.at("entry").string());
+    EXPECT_EQ(candidate_decompiler.at("language").string(), "c");
+    EXPECT_EQ(candidate_decompiler.at("status").string(), "complete");
+    EXPECT_FALSE(candidate_decompiler.at("source").string().empty());
+    EXPECT_FALSE(candidate_decompiler.at("highPcode").string().empty());
+    const auto& graph_hypotheses = candidate_decompiler.at("graphHypotheses");
+    ASSERT_TRUE(graph_hypotheses.is_object());
+    EXPECT_FALSE(graph_hypotheses.at("highCfgId").string().empty());
+    EXPECT_FALSE(graph_hypotheses.at("dataFlowId").string().empty());
+    EXPECT_GE(graph_hypotheses.at("conditionExpressionCount").integer(), std::int64_t{0});
+    EXPECT_GE(graph_hypotheses.at("edgeGuardCount").integer(), std::int64_t{0});
+    EXPECT_EQ(graph_hypotheses.at("abiHighValueBindingVersion").string(), "abi-high-value-candidate.v1");
+    EXPECT_GE(graph_hypotheses.at("abiHighValueCandidateCount").integer(), std::int64_t{0});
+    EXPECT_GE(graph_hypotheses.at("abiHighValueUnmatchedSlotObservationCount").integer(), std::int64_t{0});
+    EXPECT_TRUE(graph_hypotheses.at("abiHighValueBindingBudgetExceeded").is_boolean());
+    EXPECT_EQ(graph_hypotheses.at("abiHighCallTargetBindingVersion").string(), "abi-high-call-target-candidate.v2");
+    EXPECT_GE(graph_hypotheses.at("abiHighCallTargetCandidateCount").integer(), std::int64_t{0});
+    EXPECT_GE(graph_hypotheses.at("abiHighCallTargetUnmatchedRawCallCount").integer(), std::int64_t{0});
+    EXPECT_TRUE(graph_hypotheses.at("abiHighCallTargetBindingBudgetExceeded").is_boolean());
+    EXPECT_GE(graph_hypotheses.at("callTargetHypothesisCount").integer(), std::int64_t{0});
+    EXPECT_GE(graph_hypotheses.at("abiCallEndpointHypothesisCount").integer(), std::int64_t{0});
+    EXPECT_GE(graph_hypotheses.at("abiCallEndpointIncompleteGraphPairCount").integer(), std::int64_t{0});
+    EXPECT_TRUE(graph_hypotheses.at("abiCallEndpointBindingBudgetExceeded").is_boolean());
+    EXPECT_GE(graph_hypotheses.at("abiCallReturnEndpointHypothesisCount").integer(), std::int64_t{0});
+    EXPECT_GE(graph_hypotheses.at("abiCallReturnEndpointIncompleteGraphPairCount").integer(), std::int64_t{0});
+    EXPECT_EQ(graph_hypotheses.at("exportFingerprint").string().size(), 64U);
+    EXPECT_GT(graph_hypotheses.at("publishedRevision").integer(), candidates.at("revision").integer());
+
+    // Repeating the same exact export returns the same durable graph identities without appending redundant support.
+    const auto repeated_candidate_decompiler =
+        service().handle("decompiler/candidateGet", object({{"candidateId", candidate_id}}));
+    EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses").at("highCfgId").string(),
+              graph_hypotheses.at("highCfgId").string());
+    EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses").at("dataFlowId").string(),
+              graph_hypotheses.at("dataFlowId").string());
+    EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses").at("publishedRevision").integer(),
+              graph_hypotheses.at("publishedRevision").integer());
+    EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses").at("callTargetHypothesisCount").integer(),
+              graph_hypotheses.at("callTargetHypothesisCount").integer());
+    EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses").at("abiCallEndpointHypothesisCount").integer(),
+              graph_hypotheses.at("abiCallEndpointHypothesisCount").integer());
+    EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses").at("abiCallReturnEndpointHypothesisCount").integer(),
+              graph_hypotheses.at("abiCallReturnEndpointHypothesisCount").integer());
+    EXPECT_EQ(
+        repeated_candidate_decompiler.at("graphHypotheses").at("abiCallEndpointIncompleteGraphPairCount").integer(),
+        graph_hypotheses.at("abiCallEndpointIncompleteGraphPairCount").integer());
+    EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses")
+                  .at("abiCallReturnEndpointIncompleteGraphPairCount")
+                  .integer(),
+              graph_hypotheses.at("abiCallReturnEndpointIncompleteGraphPairCount").integer());
+    EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses").at("abiCallEndpointBindingBudgetExceeded").boolean(),
+              graph_hypotheses.at("abiCallEndpointBindingBudgetExceeded").boolean());
+
+    // Payload pages carry exact identities and one leased revision; decoding each bounded Base64 page must recover
+    // the same canonical DFG JSON, while a cursor cannot be reused for another record.
+    const auto graph_id = graph_hypotheses.at("dataFlowId").string();
+    auto condition_page =
+        service().handle("hypothesis/dependencies",
+                         object({{"hypothesisId", graph_id}, {"mode", "ownership"}, {"pageSize", std::int64_t{64}}}));
+    std::int64_t condition_expression_count{};
+    std::int64_t edge_guard_count{};
+    std::int64_t call_target_hypothesis_count{};
+    std::int64_t abi_call_endpoint_hypothesis_count{};
+    std::int64_t abi_call_return_endpoint_hypothesis_count{};
+    while (true) {
+        for (const auto& owned : condition_page.at("items").array()) {
+            const auto condition_id = owned.at("hypothesisId").string();
+            const auto condition = service().handle(
+                "hypothesis/get", object({{"hypothesisId", condition_id}, {"maxBytes", std::int64_t{1}}}));
+            if (condition.at("kind").string() == core::condition_expression_hypothesis_kind)
+                ++condition_expression_count;
+            else if (condition.at("kind").string() == core::condition_edge_guard_hypothesis_kind)
+                ++edge_guard_count;
+            else if (condition.at("kind").string() == core::call_target_hypothesis_kind)
+                ++call_target_hypothesis_count;
+            else if (condition.at("kind").string() == core::abi_call_endpoint_hypothesis_kind)
+                ++abi_call_endpoint_hypothesis_count;
+            else if (condition.at("kind").string() == core::abi_call_return_endpoint_hypothesis_kind)
+                ++abi_call_return_endpoint_hypothesis_count;
+            else
+                FAIL() << "Unexpected child hypothesis kind " << condition.at("kind").string();
+        }
+        if (condition_page.at("nextCursor").is_null())
+            break;
+        condition_page =
+            service().handle("hypothesis/dependencies", object({{"hypothesisId", graph_id},
+                                                                {"mode", "ownership"},
+                                                                {"cursor", condition_page.at("nextCursor").string()},
+                                                                {"pageSize", std::int64_t{64}}}));
+    }
+    EXPECT_EQ(condition_expression_count, graph_hypotheses.at("conditionExpressionCount").integer());
+    EXPECT_EQ(edge_guard_count, graph_hypotheses.at("edgeGuardCount").integer());
+    EXPECT_EQ(call_target_hypothesis_count, graph_hypotheses.at("callTargetHypothesisCount").integer());
+    EXPECT_EQ(abi_call_endpoint_hypothesis_count, graph_hypotheses.at("abiCallEndpointHypothesisCount").integer());
+    EXPECT_EQ(abi_call_return_endpoint_hypothesis_count,
+              graph_hypotheses.at("abiCallReturnEndpointHypothesisCount").integer());
+    auto cfg_children =
+        service().handle("hypothesis/dependencies", object({{"hypothesisId", graph_hypotheses.at("highCfgId").string()},
+                                                            {"mode", "ownership"},
+                                                            {"pageSize", std::int64_t{64}}}));
+    std::int64_t cfg_dfg_child_count{};
+    std::int64_t cfg_edge_guard_count{};
+    while (true) {
+        for (const auto& owned : cfg_children.at("items").array()) {
+            const auto child_id = owned.at("hypothesisId").string();
+            const auto child =
+                service().handle("hypothesis/get", object({{"hypothesisId", child_id}, {"maxBytes", std::int64_t{1}}}));
+            if (child.at("kind").string() == core::function_data_flow_graph_hypothesis_kind)
+                ++cfg_dfg_child_count;
+            else if (child.at("kind").string() == core::condition_edge_guard_hypothesis_kind)
+                ++cfg_edge_guard_count;
+            else
+                FAIL() << "Unexpected CFG-owned hypothesis kind " << child.at("kind").string();
+        }
+        if (cfg_children.at("nextCursor").is_null())
+            break;
+        cfg_children = service().handle("hypothesis/dependencies",
+                                        object({{"hypothesisId", graph_hypotheses.at("highCfgId").string()},
+                                                {"mode", "ownership"},
+                                                {"cursor", cfg_children.at("nextCursor").string()},
+                                                {"pageSize", std::int64_t{64}}}));
+    }
+    EXPECT_EQ(cfg_dfg_child_count, 1);
+    EXPECT_EQ(cfg_edge_guard_count, graph_hypotheses.at("edgeGuardCount").integer());
+    const auto candidate_identity =
+        service().handle("hypothesis/get", object({{"hypothesisId", candidate_id}, {"maxBytes", std::int64_t{1}}}));
+    const auto candidate_subject = candidate_identity.at("subject").string();
+    const auto first_candidate_page = service().handle(
+        "hypothesis/candidates", object({{"subject", candidate_subject}, {"pageSize", std::int64_t{1}}}));
+    EXPECT_EQ(first_candidate_page.at("revision").integer(), graph_hypotheses.at("publishedRevision").integer());
+    const auto candidate_snapshot_id = first_candidate_page.at("snapshotId").string();
+    EXPECT_TRUE(candidate_snapshot_id.starts_with("hsl1."));
+    EXPECT_EQ(first_candidate_page.at("offset").integer(), std::int64_t{0});
+    EXPECT_GE(first_candidate_page.at("totalItems").integer(), std::int64_t{2});
+    ASSERT_EQ(first_candidate_page.at("candidates").array().size(), 1U);
+    EXPECT_EQ(first_candidate_page.at("candidates").array().front().at("subject").string(), candidate_subject);
+    EXPECT_EQ(first_candidate_page.at("candidates").array().front().find("payload"), nullptr);
+    std::vector<JsonValue> candidate_summaries{first_candidate_page.at("candidates").array().front()};
+    const auto candidates_cursor = first_candidate_page.at("nextCursor").string();
+    ASSERT_FALSE(candidates_cursor.empty());
+    EXPECT_EQ(decode_hypothesis_cursor(candidates_cursor).first, candidate_snapshot_id);
+    const auto pinned_payload_page = service().handle(
+        "hypothesis/get",
+        object({{"hypothesisId", candidate_id}, {"snapshot", candidate_snapshot_id}, {"maxBytes", std::int64_t{1}}}));
+    EXPECT_EQ(pinned_payload_page.at("revision").integer(), first_candidate_page.at("revision").integer());
+    EXPECT_EQ(pinned_payload_page.at("snapshotId").string(), candidate_snapshot_id);
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/candidates",
+                                    object({{"subject", candidate_subject}, {"snapshot", std::int64_t{7}}}));
+        },
+        -32602, "snapshot must be");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/candidates",
+                                    object({{"subject", candidate_subject}, {"snapshot", "hsl1.unknown.1"}}));
+        },
+        -32009, "unknown or expired");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/candidates",
+                object({{"subject", candidate_subject}, {"cursor", candidates_cursor}, {"snapshot", "hsl1.other.1"}}));
+        },
+        -32602, "different query epochs");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/candidates", object({{"subject", candidate_subject},
+                                                                     {"kind", "FunctionDataFlowGraphHypothesis.v1"},
+                                                                     {"cursor", candidates_cursor}}));
+        },
+        -32602, "different subject or candidate filter");
+    std::vector<std::string> candidate_page_ids{
+        first_candidate_page.at("candidates").array().front().at("hypothesisId").string()};
+    auto next_candidate_cursor = candidates_cursor;
+    std::size_t expected_candidate_offset = 1U;
+    while (!next_candidate_cursor.empty()) {
+        const auto page = service().handle(
+            "hypothesis/candidates",
+            object({{"subject", candidate_subject}, {"cursor", next_candidate_cursor}, {"pageSize", std::int64_t{1}}}));
+        EXPECT_EQ(page.at("offset").integer(), static_cast<std::int64_t>(expected_candidate_offset));
+        ++expected_candidate_offset;
+        EXPECT_EQ(page.at("revision").integer(), first_candidate_page.at("revision").integer());
+        EXPECT_EQ(page.at("snapshotId").string(), candidate_snapshot_id);
+        ASSERT_EQ(page.at("candidates").array().size(), 1U);
+        const auto& summary = page.at("candidates").array().front();
+        candidate_summaries.push_back(summary);
+        candidate_page_ids.push_back(summary.at("hypothesisId").string());
+        next_candidate_cursor = page.at("nextCursor").is_null() ? std::string{} : page.at("nextCursor").string();
+    }
+    EXPECT_EQ(candidate_page_ids.size(), static_cast<std::size_t>(first_candidate_page.at("totalItems").integer()));
+    EXPECT_TRUE(std::ranges::is_sorted(candidate_page_ids));
+    std::ranges::sort(candidate_page_ids);
+    EXPECT_EQ(std::ranges::adjacent_find(candidate_page_ids), candidate_page_ids.end());
+    EXPECT_NE(std::ranges::find(candidate_page_ids, candidate_id), candidate_page_ids.end());
+    EXPECT_NE(std::ranges::find(candidate_page_ids, graph_hypotheses.at("highCfgId").string()),
+              candidate_page_ids.end());
+    EXPECT_NE(std::ranges::find(candidate_page_ids, graph_id), candidate_page_ids.end());
+    const auto graph_summary = std::ranges::find_if(
+        candidate_summaries, [&](const auto& summary) { return summary.at("hypothesisId").string() == graph_id; });
+    ASSERT_NE(graph_summary, candidate_summaries.end());
+    EXPECT_EQ(graph_summary->at("ownerReferences").array().size(), 2U);
+    EXPECT_GE(graph_summary->at("payloadBytes").integer(), std::int64_t{1});
+    EXPECT_TRUE(graph_summary->at("eligible").boolean());
+    const auto dfg_candidates =
+        service().handle("hypothesis/candidates", object({{"subject", candidate_subject},
+                                                          {"kind", "FunctionDataFlowGraphHypothesis.v1"},
+                                                          {"scope", candidate_identity.at("scope").string()}}));
+    ASSERT_EQ(dfg_candidates.at("totalItems").integer(), std::int64_t{1});
+    ASSERT_EQ(dfg_candidates.at("candidates").array().size(), 1U);
+    EXPECT_EQ(dfg_candidates.at("candidates").array().front().at("hypothesisId").string(), graph_id);
+    // Preserve the page's exact subject/filter encoding while moving its offset beyond the indexed alternatives.
+    const auto invalid_candidate_offset = [&] {
+        auto [snapshot_id, inner_cursor] = decode_hypothesis_cursor(candidates_cursor);
+        const auto revision_end = inner_cursor.find('.', std::string_view{"hxc1."}.size());
+        const auto offset_end = inner_cursor.find('.', revision_end + 1U);
+        inner_cursor.replace(revision_end + 1U, offset_end - revision_end - 1U, "999");
+        return encode_hypothesis_cursor(snapshot_id, inner_cursor);
+    }();
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/candidates",
+                                    object({{"subject", candidate_subject}, {"cursor", invalid_candidate_offset}}));
+        },
+        -32602, "offset is out of range");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/candidates",
+                                    object({{"subject", candidate_subject}, {"cursor", "not-a-cursor"}}));
+        },
+        -32602, "cursor is malformed");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/candidates",
+                                    object({{"subject", candidate_subject}, {"pageSize", std::int64_t{0}}}));
+        },
+        -32602, "pageSize");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/candidates",
+                                    object({{"subject", candidate_subject}, {"pageSize", std::int64_t{65}}}));
+        },
+        -32602, "pageSize");
+    const auto empty_candidate_page =
+        service().handle("hypothesis/candidates", object({{"subject", "semantic:missing.subject"}}));
+    EXPECT_EQ(empty_candidate_page.at("totalItems").integer(), std::int64_t{0});
+    EXPECT_TRUE(empty_candidate_page.at("candidates").array().empty());
+
+    const auto first_graph_page =
+        service().handle("hypothesis/get", object({{"hypothesisId", graph_id}, {"maxBytes", std::int64_t{512}}}));
+    EXPECT_EQ(first_graph_page.at("hypothesisId").string(), graph_id);
+    EXPECT_EQ(first_graph_page.at("kind").string(), "FunctionDataFlowGraphHypothesis.v1");
+    EXPECT_EQ(first_graph_page.at("revision").integer(), graph_hypotheses.at("publishedRevision").integer());
+    EXPECT_EQ(first_graph_page.at("snapshotId").string(), candidate_snapshot_id);
+    EXPECT_EQ(first_graph_page.at("payloadOffset").integer(), std::int64_t{0});
+    EXPECT_EQ(first_graph_page.at("payloadEncoding").string(), "base64");
+    auto assembled_graph_payload = decode_base64_page(first_graph_page.at("payloadChunkBase64").string());
+    EXPECT_GT(first_graph_page.at("payloadBytes").integer(), static_cast<std::int64_t>(assembled_graph_payload.size()));
+    const auto first_graph_cursor = first_graph_page.at("nextCursor").string();
+    ASSERT_FALSE(first_graph_cursor.empty());
+    EXPECT_EQ(decode_hypothesis_cursor(first_graph_cursor).first, first_graph_page.at("snapshotId").string());
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/get",
+                                    object({{"hypothesisId", candidate_id}, {"cursor", first_graph_cursor}}));
+        },
+        -32602, "different hypothesis");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/get",
+                                    object({{"hypothesisId", graph_id}, {"maxBytes", std::int64_t{0}}}));
+        },
+        -32602, "maxBytes");
+    expect_rpc_error(
+        [&] { return service().handle("hypothesis/get", object({{"hypothesisId", graph_id}, {"maxBytes", 2.0}})); },
+        -32602, "maxBytes");
+
+    auto graph_cursor = first_graph_cursor;
+    while (!graph_cursor.empty()) {
+        const auto page = service().handle(
+            "hypothesis/get",
+            object({{"hypothesisId", graph_id}, {"cursor", graph_cursor}, {"maxBytes", std::int64_t{512}}}));
+        EXPECT_EQ(page.at("revision").integer(), first_graph_page.at("revision").integer());
+        EXPECT_EQ(page.at("snapshotId").string(), first_graph_page.at("snapshotId").string());
+        EXPECT_EQ(page.at("payloadOffset").integer(), static_cast<std::int64_t>(assembled_graph_payload.size()));
+        assembled_graph_payload += decode_base64_page(page.at("payloadChunkBase64").string());
+        graph_cursor = page.at("nextCursor").is_null() ? std::string{} : page.at("nextCursor").string();
+    }
+    EXPECT_EQ(static_cast<std::int64_t>(assembled_graph_payload.size()), first_graph_page.at("payloadBytes").integer());
+    const auto decoded_graph_payload = JsonValue::parse(assembled_graph_payload);
+    EXPECT_EQ(decoded_graph_payload.at("exportFingerprint").string(),
+              graph_hypotheses.at("exportFingerprint").string());
+
+    // Direct explanations keep mandatory owner links separate from proof premises and expose live activation tags.
+    const auto explanation =
+        service().handle("hypothesis/explain", object({{"hypothesisId", graph_id}, {"maxRecipes", std::int64_t{1}}}));
+    EXPECT_EQ(explanation.at("hypothesisId").string(), graph_id);
+    EXPECT_EQ(explanation.at("kind").string(), "FunctionDataFlowGraphHypothesis.v1");
+    EXPECT_EQ(explanation.at("revision").integer(), graph_hypotheses.at("publishedRevision").integer());
+    EXPECT_EQ(explanation.at("snapshotId").string(), candidate_snapshot_id);
+    EXPECT_EQ(explanation.at("offset").integer(), std::int64_t{0});
+    EXPECT_EQ(explanation.at("totalRecipes").integer(), std::int64_t{1});
+    EXPECT_TRUE(explanation.at("complete").boolean());
+    EXPECT_TRUE(explanation.at("nextCursor").is_null());
+    ASSERT_EQ(explanation.at("ownerReferences").array().size(), 2U);
+    /// Compares exact IDs while keeping separate owner-reference and evidence arrays.
+    /// @param values Serialized IDs returned by one explanation role.
+    /// @param expected Stable hypothesis identity to find.
+    /// @return Whether the exact string identity occurs in the selected role.
+    const auto has_string = [](const JsonValue::Array& values, std::string_view expected) {
+        return std::ranges::any_of(values,
+                                   [&](const auto& value) { return value.is_string() && value.string() == expected; });
+    };
+    EXPECT_TRUE(has_string(explanation.at("ownerReferences").array(), candidate_id));
+    EXPECT_TRUE(has_string(explanation.at("ownerReferences").array(), graph_hypotheses.at("highCfgId").string()));
+    ASSERT_EQ(explanation.at("recipes").array().size(), 1U);
+    const auto& explanation_recipe = explanation.at("recipes").array().front();
+    EXPECT_FALSE(explanation_recipe.at("recipeKey").string().empty());
+    EXPECT_EQ(explanation_recipe.at("scope").string(), explanation.at("scope").string());
+    EXPECT_EQ(explanation_recipe.at("premises").array().size(), 2U);
+    EXPECT_TRUE(has_string(explanation_recipe.at("premises").array(), candidate_id));
+    EXPECT_TRUE(has_string(explanation_recipe.at("premises").array(), graph_hypotheses.at("highCfgId").string()));
+    EXPECT_FALSE(explanation_recipe.at("activeActivationIds").array().empty());
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/explain",
+                                    object({{"hypothesisId", graph_id}, {"maxRecipes", std::int64_t{0}}}));
+        },
+        -32602, "maxRecipes");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/explain",
+                                    object({{"hypothesisId", graph_id}, {"maxRecipes", std::int64_t{65}}}));
+        },
+        -32602, "maxRecipes");
+    expect_rpc_error(
+        [&] { return service().handle("hypothesis/explain", object({{"hypothesisId", "missing-hypothesis-id"}})); },
+        -32602, "Unknown hypothesis ID");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/explain",
+                                    object({{"hypothesisId", graph_id}, {"cursor", "not-a-cursor"}}));
+        },
+        -32602, "cursor is malformed");
+    const auto encoded_explanation_cursor = "hxe1." + std::to_string(explanation.at("revision").integer()) + ".0.";
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/explain",
+                object({{"hypothesisId", graph_id}, {"cursor", encoded_explanation_cursor + candidate_id}}));
+        },
+        -32602, "different hypothesis");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/explain",
+                                    object({{"hypothesisId", graph_id},
+                                            {"cursor", "hxe1." + std::to_string(explanation.at("revision").integer()) +
+                                                           ".2." + graph_id}}));
+        },
+        -32602, "cursor offset");
+
+    // Recursive pages preserve depth-first row order and expose when a deeper proof branch is bounded.
+    const auto first_expansion_page = service().handle(
+        "hypothesis/explain",
+        object({{"hypothesisId", graph_id}, {"maxDepth", std::int64_t{1}}, {"maxItems", std::int64_t{1}}}));
+    EXPECT_EQ(first_expansion_page.at("snapshotId").string(), candidate_snapshot_id);
+    const auto& first_expansion = first_expansion_page.at("expansion");
+    EXPECT_EQ(first_expansion.at("maxDepth").integer(), std::int64_t{1});
+    EXPECT_EQ(first_expansion.at("offset").integer(), std::int64_t{0});
+    ASSERT_EQ(first_expansion.at("items").array().size(), 1U);
+    EXPECT_EQ(first_expansion.at("items").array().front().at("recordType").string(), "hypothesis");
+    EXPECT_EQ(first_expansion.at("items").array().front().at("hypothesisId").string(), graph_id);
+    ASSERT_FALSE(first_expansion.at("nextCursor").is_null());
+    const auto first_expansion_cursor = first_expansion.at("nextCursor").string();
+    std::vector<std::string> expanded_hypotheses;
+    std::vector<std::string> expanded_derivations;
+    /// Collects discriminated explanation rows without merging ownership and evidence identities.
+    /// @param page Recursive page whose protocol rows are accumulated.
+    /// @return No value; the captured identity lists are extended in traversal order.
+    const auto collect_expansion_rows = [&](const JsonValue& page) {
+        for (const auto& item : page.at("items").array()) {
+            if (item.at("recordType").string() == "hypothesis")
+                expanded_hypotheses.push_back(item.at("hypothesisId").string());
+            else if (item.at("recordType").string() == "derivation")
+                expanded_derivations.push_back(item.at("derivationId").string());
+        }
+    };
+    collect_expansion_rows(first_expansion);
+    auto expansion_cursor = first_expansion_cursor;
+    auto expected_expansion_offset = std::int64_t{1};
+    bool expansion_complete = false;
+    bool expansion_truncated_by_depth = false;
+    for (std::size_t page_number = 0U; !expansion_cursor.empty() && page_number < 64U; ++page_number) {
+        const auto page = service().handle(
+            "hypothesis/explain",
+            object({{"hypothesisId", graph_id}, {"expansionCursor", expansion_cursor}, {"maxItems", std::int64_t{1}}}));
+        EXPECT_EQ(page.at("revision").integer(), explanation.at("revision").integer());
+        const auto& recursive_page = page.at("expansion");
+        EXPECT_EQ(recursive_page.at("maxDepth").integer(), std::int64_t{1});
+        EXPECT_EQ(recursive_page.at("offset").integer(), expected_expansion_offset);
+        ASSERT_EQ(recursive_page.at("items").array().size(), 1U);
+        for (const auto& item : recursive_page.at("items").array())
+            EXPECT_LE(item.at("depth").integer(), std::int64_t{1});
+        collect_expansion_rows(recursive_page);
+        expected_expansion_offset += static_cast<std::int64_t>(recursive_page.at("items").array().size());
+        expansion_complete = recursive_page.at("complete").boolean();
+        expansion_truncated_by_depth = recursive_page.at("truncatedByDepth").boolean();
+        expansion_cursor =
+            recursive_page.at("nextCursor").is_null() ? std::string{} : recursive_page.at("nextCursor").string();
+    }
+    EXPECT_TRUE(expansion_cursor.empty()) << "depth-first traversal must finish within the explicit item/depth bounds";
+    EXPECT_TRUE(expansion_complete || expansion_truncated_by_depth);
+    EXPECT_TRUE(std::ranges::find(expanded_hypotheses, graph_id) != expanded_hypotheses.end());
+    EXPECT_TRUE(std::ranges::find(expanded_hypotheses, candidate_id) != expanded_hypotheses.end());
+    EXPECT_TRUE(std::ranges::find(expanded_hypotheses, graph_hypotheses.at("highCfgId").string()) !=
+                expanded_hypotheses.end());
+    EXPECT_TRUE(std::ranges::find(expanded_derivations, explanation_recipe.at("derivationId").string()) !=
+                expanded_derivations.end());
+
+    // A zero premise depth still returns the root recipe and says exactly which evidence was left unexplored.
+    const auto depth_limited_page = service().handle(
+        "hypothesis/explain",
+        object({{"hypothesisId", graph_id}, {"maxDepth", std::int64_t{0}}, {"maxItems", std::int64_t{64}}}));
+    const auto& depth_limited_expansion = depth_limited_page.at("expansion");
+    EXPECT_FALSE(depth_limited_expansion.at("complete").boolean());
+    EXPECT_TRUE(depth_limited_expansion.at("truncatedByDepth").boolean());
+    EXPECT_TRUE(depth_limited_expansion.at("nextCursor").is_null());
+    EXPECT_TRUE(std::ranges::any_of(depth_limited_expansion.at("items").array(), [](const auto& item) {
+        return item.at("recordType").string() == "derivation" && item.at("depthLimited").boolean() &&
+               !item.at("premises").array().empty();
+    }));
+
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/explain",
+                                    object({{"hypothesisId", graph_id}, {"maxItems", std::int64_t{1}}}));
+        },
+        -32602, "maxItems requires");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/explain",
+                                    object({{"hypothesisId", graph_id}, {"maxDepth", std::int64_t{17}}}));
+        },
+        -32602, "maxDepth");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/explain",
+                                    object({{"hypothesisId", graph_id}, {"maxBytes", std::int64_t{1}}}));
+        },
+        -32002, "maxBytes");
+    const auto direct_response_bytes = explanation.stringify().size();
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/explain",
+                                    object({{"hypothesisId", graph_id},
+                                            {"maxDepth", std::int64_t{0}},
+                                            {"maxItems", std::int64_t{64}},
+                                            {"maxBytes", static_cast<std::int64_t>(direct_response_bytes + 256U)}}));
+        },
+        -32002, "maxBytes");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/explain",
+                object({{"hypothesisId", graph_id}, {"maxDepth", std::int64_t{1}}, {"expansionCursor", "malformed"}}));
+        },
+        -32602, "expansionCursor is malformed");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/explain", object({{"hypothesisId", candidate_id},
+                                                                  {"expansionCursor", first_expansion_cursor}}));
+        },
+        -32602, "different root");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/explain", object({{"hypothesisId", graph_id},
+                                                                  {"maxDepth", std::int64_t{2}},
+                                                                  {"expansionCursor", first_expansion_cursor}}));
+        },
+        -32602, "different maxDepth");
+
+    // Direct dependency pages preserve relation meaning and bind continuations to the exact identity and mode.
+    const auto first_ownership_page = service().handle(
+        "hypothesis/dependencies",
+        object({{"hypothesisId", candidate_id}, {"mode", "ownership"}, {"pageSize", std::int64_t{1}}}));
+    EXPECT_EQ(first_ownership_page.at("revision").integer(), explanation.at("revision").integer());
+    EXPECT_EQ(first_ownership_page.at("snapshotId").string(), candidate_snapshot_id);
+    EXPECT_EQ(first_ownership_page.at("offset").integer(), std::int64_t{0});
+    ASSERT_EQ(first_ownership_page.at("items").array().size(), 1U);
+    EXPECT_EQ(first_ownership_page.at("items").array().front().at("recordType").string(), "ownedHypothesis");
+    const auto ownership_cursor = first_ownership_page.at("nextCursor").string();
+    ASSERT_FALSE(ownership_cursor.empty());
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/dependencies",
+                object({{"hypothesisId", graph_id}, {"mode", "ownership"}, {"cursor", ownership_cursor}}));
+        },
+        -32602, "different hypothesis or dependency mode");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/dependencies",
+                object({{"hypothesisId", candidate_id}, {"mode", "dependents"}, {"cursor", ownership_cursor}}));
+        },
+        -32602, "different hypothesis or dependency mode");
+    const auto second_ownership_page =
+        service().handle("hypothesis/dependencies", object({{"hypothesisId", candidate_id},
+                                                            {"mode", "ownership"},
+                                                            {"cursor", ownership_cursor},
+                                                            {"pageSize", std::int64_t{1}}}));
+    EXPECT_EQ(second_ownership_page.at("offset").integer(), std::int64_t{1});
+    EXPECT_EQ(second_ownership_page.at("revision").integer(), first_ownership_page.at("revision").integer());
+    ASSERT_EQ(second_ownership_page.at("items").array().size(), 1U);
+    EXPECT_NE(second_ownership_page.at("items").array().front().at("hypothesisId").string(),
+              first_ownership_page.at("items").array().front().at("hypothesisId").string());
+    std::vector<std::string> owned_graph_ids{
+        first_ownership_page.at("items").array().front().at("hypothesisId").string(),
+        second_ownership_page.at("items").array().front().at("hypothesisId").string()};
+    auto following_ownership_cursor = second_ownership_page.at("nextCursor").string();
+    while (!following_ownership_cursor.empty()) {
+        const auto page = service().handle("hypothesis/dependencies", object({{"hypothesisId", candidate_id},
+                                                                              {"mode", "ownership"},
+                                                                              {"cursor", following_ownership_cursor},
+                                                                              {"pageSize", std::int64_t{1}}}));
+        EXPECT_EQ(page.at("offset").integer(), static_cast<std::int64_t>(owned_graph_ids.size()));
+        EXPECT_EQ(page.at("revision").integer(), first_ownership_page.at("revision").integer());
+        ASSERT_EQ(page.at("items").array().size(), 1U);
+        owned_graph_ids.push_back(page.at("items").array().front().at("hypothesisId").string());
+        following_ownership_cursor = page.at("nextCursor").is_null() ? std::string{} : page.at("nextCursor").string();
+    }
+    EXPECT_EQ(owned_graph_ids.size(), static_cast<std::size_t>(first_ownership_page.at("totalItems").integer()));
+    EXPECT_TRUE(std::ranges::is_sorted(owned_graph_ids));
+    EXPECT_EQ(std::ranges::adjacent_find(owned_graph_ids), owned_graph_ids.end());
+    EXPECT_NE(std::ranges::find(owned_graph_ids, graph_hypotheses.at("highCfgId").string()), owned_graph_ids.end());
+    EXPECT_NE(std::ranges::find(owned_graph_ids, graph_id), owned_graph_ids.end());
+
+    const auto graph_premises_page =
+        service().handle("hypothesis/dependencies", object({{"hypothesisId", graph_id}, {"mode", "premises"}}));
+    ASSERT_EQ(graph_premises_page.at("items").array().size(), 1U);
+    EXPECT_EQ(graph_premises_page.at("items").array().front().at("recordType").string(), "premiseRecipe");
+    EXPECT_EQ(graph_premises_page.at("items").array().front().at("derivationId").string(),
+              explanation_recipe.at("derivationId").string());
+
+    const auto candidate_dependents_page =
+        service().handle("hypothesis/dependencies", object({{"hypothesisId", candidate_id}, {"mode", "dependents"}}));
+    std::vector<std::string> dependent_graph_ids;
+    std::vector<std::string> dependent_derivation_ids;
+    for (const auto& dependency : candidate_dependents_page.at("items").array()) {
+        EXPECT_EQ(dependency.at("recordType").string(), "premiseDependent");
+        dependent_derivation_ids.push_back(dependency.at("derivationId").string());
+        dependent_graph_ids.push_back(dependency.at("conclusionHypothesisId").string());
+    }
+    EXPECT_TRUE(std::ranges::is_sorted(dependent_derivation_ids));
+    EXPECT_NE(std::ranges::find(dependent_graph_ids, graph_hypotheses.at("highCfgId").string()),
+              dependent_graph_ids.end());
+    EXPECT_NE(std::ranges::find(dependent_graph_ids, graph_id), dependent_graph_ids.end());
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/dependencies",
+                                    object({{"hypothesisId", candidate_id}, {"mode", "unknown"}}));
+        },
+        -32602, "mode must be");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/dependencies",
+                object({{"hypothesisId", candidate_id}, {"mode", "ownership"}, {"cursor", "malformed"}}));
+        },
+        -32602, "cursor is malformed");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/dependencies",
+                                    object({{"hypothesisId", candidate_id},
+                                            {"mode", "ownership"},
+                                            {"cursor", "hxd1." + std::to_string(explanation.at("revision").integer()) +
+                                                           ".4.ownership." + candidate_id}}));
+        },
+        -32602, "offset is out of range");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/dependencies",
+                object({{"hypothesisId", candidate_id}, {"mode", "ownership"}, {"pageSize", std::int64_t{0}}}));
+        },
+        -32602, "pageSize");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/dependencies",
+                object({{"hypothesisId", candidate_id}, {"mode", "ownership"}, {"pageSize", std::int64_t{65}}}));
+        },
+        -32602, "pageSize");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/dependencies",
+                                    object({{"hypothesisId", "missing-hypothesis-id"}, {"mode", "ownership"}}));
+        },
+        -32602, "Unknown hypothesis ID");
+
+    // Structured pages expose bounded native records and derived edge roles while keeping cursors tied to one graph,
+    // section, and project revision.
+    const auto first_values_page =
+        service().handle("hypothesis/graph/page",
+                         object({{"hypothesisId", graph_id}, {"section", "values"}, {"pageSize", std::int64_t{1}}}));
+    EXPECT_EQ(first_values_page.at("revision").integer(), graph_hypotheses.at("publishedRevision").integer());
+    EXPECT_EQ(first_values_page.at("snapshotId").string(), candidate_snapshot_id);
+    EXPECT_EQ(first_values_page.at("offset").integer(), std::int64_t{0});
+    EXPECT_EQ(first_values_page.at("totalItems").integer(),
+              static_cast<std::int64_t>(decoded_graph_payload.at("values").array().size()));
+    ASSERT_EQ(first_values_page.at("items").array().size(), 1U);
+    EXPECT_EQ(first_values_page.at("items").array().front().at("recordType").string(), "value");
+    const auto values_cursor = first_values_page.at("nextCursor").string();
+    ASSERT_FALSE(values_cursor.empty()) << "a native DFG with more than one value must expose a continuation";
+    EXPECT_EQ(decode_hypothesis_cursor(values_cursor).first, candidate_snapshot_id);
+    const auto second_values_page = service().handle("hypothesis/graph/page", object({{"hypothesisId", graph_id},
+                                                                                      {"section", "values"},
+                                                                                      {"cursor", values_cursor},
+                                                                                      {"pageSize", std::int64_t{1}}}));
+    EXPECT_EQ(second_values_page.at("offset").integer(), std::int64_t{1});
+    EXPECT_EQ(second_values_page.at("revision").integer(), first_values_page.at("revision").integer());
+    EXPECT_NE(second_values_page.at("items").array().front().at("id").integer(),
+              first_values_page.at("items").array().front().at("id").integer());
+    // Normalized metadata is derived from the retained opcode and cannot replace its exact native spelling.
+    const auto operation_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", graph_id}, {"section", "operations"}, {"pageSize", std::int64_t{32}}}));
+    ASSERT_FALSE(operation_page.at("items").array().empty());
+    for (const auto& item : operation_page.at("items").array()) {
+        ASSERT_EQ(item.at("recordType").string(), "operation");
+        ASSERT_TRUE(item.find("memorySpace") != nullptr);
+        if (item.at("opcode").string() == "LOAD" || item.at("opcode").string() == "load" ||
+            item.at("opcode").string() == "STORE" || item.at("opcode").string() == "store") {
+            if (!item.at("memorySpace").is_null())
+                EXPECT_FALSE(item.at("memorySpace").string().empty());
+        } else {
+            EXPECT_TRUE(item.at("memorySpace").is_null());
+        }
+        const auto expected_semantics = core::pcode_operation_semantics(item.at("opcode").string());
+        const auto& actual_semantics = item.at("semantics");
+        EXPECT_EQ(actual_semantics.at("version").string(), core::pcode_semantics_version);
+        EXPECT_EQ(actual_semantics.at("kind").string(), core::pcode_semantic_kind_name(expected_semantics.kind));
+        EXPECT_EQ(actual_semantics.at("comparisonDomain").string(),
+                  core::pcode_comparison_domain_name(expected_semantics.comparison_domain));
+        const auto& actual_effects = actual_semantics.at("effects");
+        EXPECT_EQ(actual_effects.at("readsMemory").boolean(), expected_semantics.effects.reads_memory);
+        EXPECT_EQ(actual_effects.at("writesMemory").boolean(), expected_semantics.effects.writes_memory);
+        EXPECT_EQ(actual_effects.at("mayCall").boolean(), expected_semantics.effects.may_call);
+        EXPECT_EQ(actual_effects.at("changesControlFlow").boolean(), expected_semantics.effects.changes_control_flow);
+        EXPECT_EQ(actual_effects.at("mayTrap").boolean(), expected_semantics.effects.may_trap);
+        EXPECT_EQ(actual_effects.at("unknownEffect").boolean(), expected_semantics.effects.unknown_effect);
+    }
+    // The derived access inventory keeps every native LOAD/STORE site and its address expression on the same DFG.
+    const auto memory_access_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", graph_id}, {"section", "memoryAccesses"}, {"pageSize", std::int64_t{64}}}));
+    std::size_t expected_memory_access_count = 0U;
+    for (const auto& operation : decoded_graph_payload.at("operations").array()) {
+        const auto semantics = core::pcode_operation_semantics(operation.at("opcode").string());
+        if (semantics.kind == core::PcodeSemanticKind::memory_read ||
+            semantics.kind == core::PcodeSemanticKind::memory_write)
+            ++expected_memory_access_count;
+    }
+    EXPECT_EQ(memory_access_page.at("totalItems").integer(), static_cast<std::int64_t>(expected_memory_access_count));
+    ASSERT_EQ(memory_access_page.at("items").array().size(), expected_memory_access_count);
+    for (const auto& item : memory_access_page.at("items").array()) {
+        ASSERT_EQ(item.at("recordType").string(), "memoryAccess");
+        EXPECT_EQ(item.at("graphScope").string(), graph_id);
+        EXPECT_FALSE(item.at("operationId").string().empty());
+        EXPECT_FALSE(item.at("instructionAddress").string().empty());
+        EXPECT_TRUE(item.at("direction").string() == "read" || item.at("direction").string() == "write");
+        EXPECT_TRUE(item.at("memorySpace").is_null() || !item.at("memorySpace").string().empty());
+        if (item.at("addressExpression").is_object()) {
+            const auto& expression = item.at("addressExpression");
+            EXPECT_EQ(expression.at("graphScope").string(), item.at("graphScope").string());
+            EXPECT_EQ(expression.at("memorySpace").is_null(), item.at("memorySpace").is_null());
+            EXPECT_GT(expression.at("pointerWidthBytes").integer(), 0);
+            EXPECT_LE(expression.at("pointerWidthBytes").integer(), 8);
+            EXPECT_TRUE(expression.at("displacementBits").is_string());
+            ASSERT_TRUE(expression.at("terms").is_array());
+            for (const auto& term : expression.at("terms").array()) {
+                EXPECT_GE(term.at("valueId").integer(), 0);
+                EXPECT_FALSE(term.at("coefficient").string().empty());
+                EXPECT_TRUE(term.at("atomKind").string() == "value" || term.at("atomKind").string() == "residual");
+            }
+        }
+        EXPECT_TRUE(item.at("accessWidthBytes").is_null() || item.at("accessWidthBytes").integer() > 0);
+    }
+    // Memory-flow rows are emitted only for retained loads and preserve exact graph-local store references.
+    const auto memory_flow_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", graph_id}, {"section", "memoryFlow"}, {"pageSize", std::int64_t{64}}}));
+    std::size_t expected_load_count = 0U;
+    for (const auto& operation : decoded_graph_payload.at("operations").array())
+        if (core::pcode_operation_semantics(operation.at("opcode").string()).kind ==
+            core::PcodeSemanticKind::memory_read)
+            ++expected_load_count;
+    EXPECT_EQ(memory_flow_page.at("totalItems").integer(), static_cast<std::int64_t>(expected_load_count));
+    ASSERT_EQ(memory_flow_page.at("items").array().size(), expected_load_count);
+    for (const auto& item : memory_flow_page.at("items").array()) {
+        ASSERT_EQ(item.at("recordType").string(), "memoryFlow");
+        EXPECT_EQ(item.at("analysisVersion").string(), core::memory_flow_analysis_version);
+        EXPECT_EQ(item.at("graphScope").string(), graph_id);
+        EXPECT_FALSE(item.at("loadOperationId").string().empty());
+        EXPECT_TRUE(item.at("certainty").string() == "must" || item.at("certainty").string() == "may" ||
+                    item.at("certainty").string() == "unknown");
+        ASSERT_TRUE(item.at("mayReachingStoreIds").is_array());
+        EXPECT_TRUE(item.at("effectBarrierAfterCandidate").is_boolean());
+        if (item.at("certainty").string() == "must") {
+            ASSERT_TRUE(item.at("mustReachingStoreId").is_string());
+            EXPECT_TRUE(std::ranges::any_of(item.at("mayReachingStoreIds").array(), [&](const auto& store_id) {
+                return store_id.string() == item.at("mustReachingStoreId").string();
+            }));
+            EXPECT_TRUE(item.at("reason").is_null());
+        } else {
+            EXPECT_TRUE(item.at("mustReachingStoreId").is_null());
+            EXPECT_FALSE(item.at("reason").string().empty());
+        }
+    }
+    // Raw provider rows remain queryable even when the matching optimized graph omits their storage use.
+    const auto raw_low_pcode_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", graph_id}, {"section", "rawLowPcode"}, {"pageSize", std::int64_t{64}}}));
+    EXPECT_EQ(raw_low_pcode_page.at("totalItems").integer(),
+              static_cast<std::int64_t>(decoded_graph_payload.at("rawLowPcode").array().size()));
+    ASSERT_FALSE(raw_low_pcode_page.at("items").array().empty())
+        << "The real PE provider must retain Low P-Code before native optimization";
+    for (const auto& item : raw_low_pcode_page.at("items").array()) {
+        ASSERT_EQ(item.at("recordType").string(), "rawLowPcodeOperation");
+        EXPECT_EQ(item.at("instructionAddressSpace").string(), "ram");
+        EXPECT_FALSE(item.at("instructionAddress").string().empty());
+        EXPECT_EQ(item.at("opcode").string(),
+                  core::pcode_opcode_name(static_cast<core::PcodeOpcode>(item.at("opcodeValue").integer())));
+        EXPECT_EQ(item.at("semantics").at("version").string(), core::pcode_semantics_version);
+        ASSERT_TRUE(item.at("inputs").is_array());
+        for (const auto& input : item.at("inputs").array()) {
+            EXPECT_FALSE(input.at("addressSpace").string().empty());
+            EXPECT_GT(input.at("sizeBytes").integer(), 0);
+            EXPECT_FALSE(input.at("offset").string().empty());
+        }
+    }
+    // Entry-register candidates must refer back to those exact raw operands and remain storage-only may-evidence.
+    const auto abi_register_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", graph_id}, {"section", "abiRegisterInputs"}, {"pageSize", std::int64_t{64}}}));
+    EXPECT_EQ(
+        abi_register_page.at("totalItems").integer(),
+        static_cast<std::int64_t>(decoded_graph_payload.at("abiRegisterInputs").at("observations").array().size()));
+    ASSERT_TRUE(decoded_graph_payload.at("abiRegisterInputs").at("bodyInstructionsComplete").boolean());
+    const auto& abi_register_spaces = decoded_graph_payload.at("abiRegisterInputs").at("registerAddressSpaces").array();
+    EXPECT_TRUE(std::ranges::any_of(abi_register_spaces, [](const auto& item) { return item.string() == "register"; }))
+        << "The loaded Sleigh language must classify exact processor-register storage even when PE metadata omits it";
+    const auto& abi_convention_profiles =
+        decoded_graph_payload.at("abiRegisterInputs").at("conventionProfiles").array();
+    ASSERT_EQ(abi_convention_profiles.size(), 1U);
+    EXPECT_EQ(abi_convention_profiles.front().at("id").string(), "microsoft-x64.windows.v1");
+    EXPECT_EQ(abi_convention_profiles.front().at("compilerSpecId").string(), "windows");
+    EXPECT_EQ(abi_convention_profiles.front().at("argumentRegisterSlots").array().size(), 8U);
+    const auto abi_register_slot_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", graph_id}, {"section", "abiRegisterSlots"}, {"pageSize", std::int64_t{64}}}));
+    EXPECT_EQ(abi_register_slot_page.at("totalItems").integer(),
+              static_cast<std::int64_t>(
+                  decoded_graph_payload.at("abiRegisterInputs").at("registerSlotObservations").array().size()));
+    for (const auto& item : abi_register_slot_page.at("items").array()) {
+        ASSERT_EQ(item.at("recordType").string(), "abiRegisterSlot");
+        EXPECT_EQ(item.at("profileId").string(), "microsoft-x64.windows.v1");
+        EXPECT_GE(item.at("ordinal").integer(), 0);
+        EXPECT_TRUE(item.at("valueClass").string() == "integerOrPointer" ||
+                    item.at("valueClass").string() == "floatingPoint");
+        EXPECT_FALSE(item.at("slotStorage").at("addressSpace").string().empty());
+        EXPECT_FALSE(item.at("entryBackedPieces").array().empty());
+        if (item.at("site").string() == "functionEntryInput") {
+            EXPECT_TRUE(item.at("inputOrdinal").is_number());
+            EXPECT_TRUE(item.at("inputStorage").is_object());
+        } else {
+            EXPECT_EQ(item.at("site").string(), "callArgument");
+            EXPECT_TRUE(item.at("inputOrdinal").is_null());
+            EXPECT_TRUE(item.at("inputStorage").is_null());
+        }
+    }
+    const auto abi_high_value_candidate_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", graph_id}, {"section", "abiHighValueCandidates"}, {"pageSize", std::int64_t{64}}}));
+    EXPECT_EQ(abi_high_value_candidate_page.at("totalItems").integer(),
+              graph_hypotheses.at("abiHighValueCandidateCount").integer());
+    EXPECT_EQ(
+        abi_high_value_candidate_page.at("totalItems").integer(),
+        static_cast<std::int64_t>(decoded_graph_payload.at("abiHighValueBindings").at("candidates").array().size()));
+    for (const auto& item : abi_high_value_candidate_page.at("items").array()) {
+        ASSERT_EQ(item.at("recordType").string(), "abiHighValueCandidate");
+        EXPECT_GE(item.at("slotObservationIndex").integer(), 0);
+        EXPECT_LT(static_cast<std::size_t>(item.at("slotObservationIndex").integer()),
+                  decoded_graph_payload.at("abiRegisterInputs").at("registerSlotObservations").array().size());
+        EXPECT_FALSE(item.at("highOperationId").string().empty());
+        EXPECT_GE(item.at("inputOrdinal").integer(), 0);
+        EXPECT_GE(item.at("highValueId").integer(), 0);
+        EXPECT_FALSE(item.at("matchedStoragePieces").array().empty());
+        EXPECT_TRUE(item.at("controlFlowOverapproximated").is_boolean());
+    }
+    const auto abi_high_call_target_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", graph_id}, {"section", "abiHighCallTargets"}, {"pageSize", std::int64_t{64}}}));
+    EXPECT_EQ(abi_high_call_target_page.at("totalItems").integer(),
+              graph_hypotheses.at("abiHighCallTargetCandidateCount").integer());
+    EXPECT_EQ(
+        abi_high_call_target_page.at("totalItems").integer(),
+        static_cast<std::int64_t>(decoded_graph_payload.at("abiHighCallTargets").at("candidates").array().size()));
+    for (const auto& item : abi_high_call_target_page.at("items").array()) {
+        ASSERT_EQ(item.at("recordType").string(), "abiHighCallTargetCandidate");
+        EXPECT_GE(item.at("rawCallObservationIndex").integer(), 0);
+        EXPECT_LT(static_cast<std::size_t>(item.at("rawCallObservationIndex").integer()),
+                  decoded_graph_payload.at("rawLowPcode").array().size());
+        EXPECT_FALSE(item.at("highOperationId").string().empty());
+        EXPECT_GE(item.at("highTargetValueId").integer(), 0);
+        EXPECT_FALSE(item.at("matchedStoragePieces").array().empty());
+    }
+    for (const auto& item : abi_register_page.at("items").array()) {
+        ASSERT_EQ(item.at("recordType").string(), "abiRegisterInput");
+        EXPECT_FALSE(item.at("instructionAddressSpace").string().empty());
+        EXPECT_FALSE(item.at("instructionAddress").string().empty());
+        EXPECT_GE(item.at("operationOrdinal").integer(), 0);
+        EXPECT_GE(item.at("inputOrdinal").integer(), 0);
+        EXPECT_FALSE(item.at("inputStorage").at("addressSpace").string().empty());
+        EXPECT_FALSE(item.at("inputStorage").at("offset").string().empty());
+        EXPECT_GT(item.at("inputStorage").at("sizeBytes").integer(), 0);
+        ASSERT_TRUE(item.at("entryBackedPieces").is_array());
+        EXPECT_FALSE(item.at("entryBackedPieces").array().empty());
+        EXPECT_TRUE(item.at("controlFlowOverapproximated").is_boolean());
+    }
+    // Pre-clobber call snapshots must be pageable from the exact graph payload that captured their raw operations.
+    const auto abi_call_boundary_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", graph_id}, {"section", "abiCallBoundaries"}, {"pageSize", std::int64_t{64}}}));
+    EXPECT_EQ(
+        abi_call_boundary_page.at("totalItems").integer(),
+        static_cast<std::int64_t>(decoded_graph_payload.at("abiRegisterInputs").at("callBoundaries").array().size()));
+    for (const auto& item : abi_call_boundary_page.at("items").array()) {
+        ASSERT_EQ(item.at("recordType").string(), "abiCallBoundary");
+        EXPECT_FALSE(item.at("instructionAddressSpace").string().empty());
+        EXPECT_FALSE(item.at("instructionAddress").string().empty());
+        EXPECT_GE(item.at("operationOrdinal").integer(), 0);
+        ASSERT_TRUE(item.at("entryBackedPieces").is_array());
+        EXPECT_FALSE(item.at("entryBackedPieces").array().empty());
+        EXPECT_TRUE(item.at("controlFlowOverapproximated").is_boolean());
+    }
+    // The native export must identify which prototype results its provider actually returned, including misses.
+    const auto prototype_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", graph_id}, {"section", "prototypeAssumptions"}, {"pageSize", std::int64_t{64}}}));
+    EXPECT_EQ(prototype_page.at("totalItems").integer(),
+              static_cast<std::int64_t>(decoded_graph_payload.at("prototypeAssumptions").array().size()));
+    ASSERT_FALSE(prototype_page.at("items").array().empty())
+        << "Native decompilation should retain at least its root prototype-provider query";
+    const auto root_address = std::stoull(candidate->at("bodyRanges").array().front().at("start").string(), nullptr, 0);
+    bool observed_root_prototype_query = false;
+    for (const auto& item : prototype_page.at("items").array()) {
+        ASSERT_EQ(item.at("recordType").string(), "prototypeAssumption");
+        EXPECT_EQ(item.at("functionAddressSpace").string(), "ram");
+        EXPECT_FALSE(item.at("functionAddress").string().empty());
+        if (!item.at("prototype").is_null()) {
+            EXPECT_TRUE(item.at("prototype").at("parameters").is_array());
+            EXPECT_TRUE(item.at("prototype").at("returnStoragePieces").is_array());
+            EXPECT_TRUE(item.at("prototype").at("variadic").is_boolean());
+            for (const auto& parameter : item.at("prototype").at("parameters").array())
+                EXPECT_TRUE(parameter.at("indirectStorage").is_boolean());
+        }
+        observed_root_prototype_query =
+            observed_root_prototype_query || item.at("functionAddress").string() == std::to_string(root_address);
+    }
+    EXPECT_TRUE(observed_root_prototype_query);
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/graph/page",
+                object({{"hypothesisId", graph_id}, {"section", "operations"}, {"cursor", values_cursor}}));
+        },
+        -32602, "different graph or section");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/graph/page",
+                object({{"hypothesisId", candidate_id}, {"section", "values"}, {"cursor", values_cursor}}));
+        },
+        -32602, "different graph or section");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/graph/page",
+                object({{"hypothesisId", graph_id}, {"section", "values"}, {"pageSize", std::int64_t{0}}}));
+        },
+        -32602, "pageSize");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/graph/page",
+                object({{"hypothesisId", graph_id}, {"section", "values"}, {"pageSize", std::int64_t{257}}}));
+        },
+        -32602, "pageSize");
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/graph/page",
+                                    object({{"hypothesisId", graph_id}, {"section", "unknown"}}));
+        },
+        -32602, "section");
+
+    const auto first_edges_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", graph_id}, {"section", "dataFlowEdges"}, {"pageSize", std::int64_t{2}}}));
+    std::size_t expected_edge_count = 0U;
+    for (const auto& operation : decoded_graph_payload.at("operations").array())
+        expected_edge_count += operation.at("inputValues").array().size() +
+                               static_cast<std::size_t>(!operation.at("outputValue").is_null());
+    EXPECT_EQ(first_edges_page.at("totalItems").integer(), static_cast<std::int64_t>(expected_edge_count));
+    ASSERT_FALSE(first_edges_page.at("items").array().empty());
+    EXPECT_EQ(first_edges_page.at("items").array().front().at("recordType").string(), "dataFlowEdge");
+    if (!first_edges_page.at("nextCursor").is_null()) {
+        const auto second_edges_page =
+            service().handle("hypothesis/graph/page", object({{"hypothesisId", graph_id},
+                                                              {"section", "dataFlowEdges"},
+                                                              {"cursor", first_edges_page.at("nextCursor").string()},
+                                                              {"pageSize", std::int64_t{2}}}));
+        EXPECT_EQ(second_edges_page.at("offset").integer(), std::int64_t{2});
+        EXPECT_EQ(second_edges_page.at("totalItems").integer(), first_edges_page.at("totalItems").integer());
+    }
+
+    // Graph publication advances the project head, so selection uses a listing captured after that commit.
+    const auto current_candidates = service().handle("function/candidates", object({{"functionId", function_id}}));
+    const auto selection = service().handle(
+        "function/candidate/select", object({{"functionId", function_id},
+                                             {"candidateId", candidate_id},
+                                             {"expectedRevision", current_candidates.at("revision").integer()}}));
+    EXPECT_EQ(selection.at("candidateId").string(), candidate_id);
+    EXPECT_GT(selection.at("revision").integer(), current_candidates.at("revision").integer());
+    ASSERT_EQ(selection.at("invalidatedFiles").array().size(), 2U);
+    EXPECT_TRUE(selection.at("invalidatedFiles").array()[0].string().ends_with(".cpp"));
+    EXPECT_TRUE(selection.at("invalidatedFiles").array()[1].string().ends_with(".h"));
+    // Each issued cursor keeps reading its original immutable registry even after selection advances the project head.
+    const auto retained_payload_page = service().handle(
+        "hypothesis/get",
+        object({{"hypothesisId", graph_id}, {"cursor", first_graph_cursor}, {"maxBytes", std::int64_t{512}}}));
+    EXPECT_EQ(retained_payload_page.at("revision").integer(), first_graph_page.at("revision").integer());
+    EXPECT_EQ(retained_payload_page.at("snapshotId").string(), first_graph_page.at("snapshotId").string());
+    const auto retained_graph_page = service().handle("hypothesis/graph/page", object({{"hypothesisId", graph_id},
+                                                                                       {"section", "values"},
+                                                                                       {"cursor", values_cursor},
+                                                                                       {"pageSize", std::int64_t{1}}}));
+    EXPECT_EQ(retained_graph_page.at("revision").integer(), first_values_page.at("revision").integer());
+    EXPECT_EQ(retained_graph_page.at("snapshotId").string(), first_values_page.at("snapshotId").string());
+    const auto pinned_explanation = service().handle(
+        "hypothesis/explain", object({{"hypothesisId", graph_id}, {"snapshot", explanation.at("snapshotId")}}));
+    EXPECT_EQ(pinned_explanation.at("revision").integer(), explanation.at("revision").integer());
+    const auto retained_expansion_page =
+        service().handle("hypothesis/explain", object({{"hypothesisId", graph_id},
+                                                       {"expansionCursor", first_expansion_cursor},
+                                                       {"maxItems", std::int64_t{1}}}));
+    EXPECT_EQ(retained_expansion_page.at("revision").integer(), first_expansion_page.at("revision").integer());
+    EXPECT_EQ(retained_expansion_page.at("snapshotId").string(), first_expansion_page.at("snapshotId").string());
+    const auto retained_ownership_page =
+        service().handle("hypothesis/dependencies", object({{"hypothesisId", candidate_id},
+                                                            {"mode", "ownership"},
+                                                            {"cursor", ownership_cursor},
+                                                            {"pageSize", std::int64_t{1}}}));
+    EXPECT_EQ(retained_ownership_page.at("revision").integer(), first_ownership_page.at("revision").integer());
+    EXPECT_EQ(retained_ownership_page.at("snapshotId").string(), first_ownership_page.at("snapshotId").string());
+    const auto retained_candidate_page = service().handle(
+        "hypothesis/candidates",
+        object({{"subject", candidate_subject}, {"cursor", candidates_cursor}, {"pageSize", std::int64_t{1}}}));
+    EXPECT_EQ(retained_candidate_page.at("revision").integer(), first_candidate_page.at("revision").integer());
+    EXPECT_EQ(retained_candidate_page.at("snapshotId").string(), first_candidate_page.at("snapshotId").string());
+    const auto latest_candidate_page =
+        service().handle("hypothesis/candidates", object({{"subject", candidate_subject}}));
+    EXPECT_GT(latest_candidate_page.at("revision").integer(), first_candidate_page.at("revision").integer());
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/explain", object({{"hypothesisId", graph_id},
+                                                                  {"cursor", encoded_explanation_cursor + graph_id}}));
+        },
+        -32009, "revision does not match");
+    const auto selected = service().handle("function/candidates", object({{"functionId", function_id}}));
+    EXPECT_EQ(selected.at("selectedCandidateId").string(), candidate_id);
+    ASSERT_GT(selected.at("revision").integer(), 0);
+    expect_rpc_error(
+        [&] {
+            return service().handle("function/candidate/select",
+                                    object({{"functionId", function_id},
+                                            {"candidateId", candidate_id},
+                                            {"expectedRevision", selected.at("revision").integer() - 1}}));
+        },
+        -32009, "project changed");
     EXPECT_FALSE(service().handle("function/dependencies", object({{"functionId", function_id}})).is_null());
     expect_rpc_error([&] { return service().handle("symbol/references", object({{"symbolId", "missing"}})); }, -32602,
                      "Unknown symbol");
@@ -1039,9 +2156,50 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
     const auto& operations = response.at("operations").array();
     const auto& values = response.at("values").array();
     const auto& instructions = response.at("instructions").array();
+    const auto& high_blocks = response.at("highControlFlowBlocks").array();
+    const auto& high_edges = response.at("highControlFlowEdges").array();
     ASSERT_FALSE(operations.empty());
     ASSERT_FALSE(values.empty());
     EXPECT_FALSE(instructions.empty());
+    ASSERT_FALSE(high_blocks.empty());
+    ASSERT_FALSE(high_edges.empty());
+
+    // High CFG identities and endpoint ordinals remain graph-local and reciprocal across the RPC projection.
+    std::set<std::int64_t> high_block_ids;
+    for (const auto& block : high_blocks)
+        EXPECT_TRUE(high_block_ids.insert(block.at("id").integer()).second);
+    std::set<std::tuple<std::int64_t, std::int64_t>> outgoing_slots;
+    std::set<std::tuple<std::int64_t, std::int64_t>> incoming_slots;
+    std::set<std::tuple<std::int64_t, std::int64_t, std::int64_t, std::int64_t>> high_edge_identities;
+    std::vector<std::int64_t> branch_condition_value_ids;
+    std::size_t captured_branch_condition_edges = 0U;
+    for (const auto& edge : high_edges) {
+        EXPECT_TRUE(high_block_ids.contains(edge.at("sourceBlock").integer()));
+        EXPECT_TRUE(high_block_ids.contains(edge.at("targetBlock").integer()));
+        EXPECT_TRUE(
+            outgoing_slots.emplace(edge.at("sourceBlock").integer(), edge.at("outgoingOrdinal").integer()).second);
+        EXPECT_TRUE(
+            incoming_slots.emplace(edge.at("targetBlock").integer(), edge.at("incomingOrdinal").integer()).second);
+        high_edge_identities.emplace(edge.at("sourceBlock").integer(), edge.at("targetBlock").integer(),
+                                     edge.at("outgoingOrdinal").integer(), edge.at("incomingOrdinal").integer());
+        const auto& condition_state = edge.at("conditionState");
+        ASSERT_FALSE(condition_state.is_null());
+        if (condition_state.string() == "cbranch") {
+            ++captured_branch_condition_edges;
+            ASSERT_FALSE(edge.at("branchConditionValue").is_null());
+            ASSERT_FALSE(edge.at("conditionBooleanFlip").is_null());
+            ASSERT_FALSE(edge.at("fallthroughWhenTrue").is_null());
+            EXPECT_TRUE(edge.at("nativeTrueEdge").is_null() || edge.at("nativeTrueEdge").is_boolean());
+            branch_condition_value_ids.push_back(edge.at("branchConditionValue").integer());
+        } else if (condition_state.string() == "noCondition" || condition_state.string() == "unknown") {
+            EXPECT_TRUE(edge.at("branchConditionValue").is_null());
+            EXPECT_TRUE(edge.at("nativeTrueEdge").is_null());
+            EXPECT_TRUE(edge.at("conditionBooleanFlip").is_null());
+            EXPECT_TRUE(edge.at("fallthroughWhenTrue").is_null());
+        } else {
+            ADD_FAILURE() << "unsupported High CFG condition state: " << condition_state.string();
+        }
+    }
 
     std::set<std::string> operation_ids;
     std::set<std::string> value_ids;
@@ -1062,6 +2220,8 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
         ASSERT_TRUE(operation.find("inputs") != nullptr);
         ASSERT_TRUE(operation.find("output") != nullptr);
         ASSERT_TRUE(operation.find("display") != nullptr);
+        ASSERT_TRUE(operation.find("parentBlock") != nullptr);
+        ASSERT_TRUE(operation.find("phiInputs") != nullptr);
         EXPECT_TRUE(operation_ids.insert(operation.at("id").string()).second);
         EXPECT_FALSE(operation.at("opcode").string().empty());
         EXPECT_FALSE(operation.at("display").string().empty());
@@ -1069,6 +2229,35 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
             EXPECT_TRUE(value_ids.contains(input.string()));
         if (!operation.at("output").is_null())
             EXPECT_TRUE(value_ids.contains(operation.at("output").string()));
+        if (!operation.at("parentBlock").is_null())
+            EXPECT_TRUE(high_block_ids.contains(operation.at("parentBlock").integer()));
+        if (operation.at("opcode").string() == "MULTIEQUAL") {
+            ASSERT_EQ(operation.at("phiInputs").array().size(), operation.at("inputs").array().size());
+            ASSERT_FALSE(operation.at("parentBlock").is_null());
+            for (std::size_t operand = 0; operand < operation.at("phiInputs").array().size(); ++operand) {
+                const auto& phi_input = operation.at("phiInputs").array()[operand];
+                EXPECT_EQ(phi_input.at("operandOrdinal").integer(), static_cast<std::int64_t>(operand));
+                const auto& predecessor = phi_input.at("predecessorBlock");
+                const auto& outgoing = phi_input.at("predecessorOutgoingOrdinal");
+                const auto& incoming = phi_input.at("incomingOrdinal");
+                if (predecessor.is_null() || outgoing.is_null() || incoming.is_null()) {
+                    EXPECT_TRUE(predecessor.is_null());
+                    EXPECT_TRUE(outgoing.is_null());
+                    EXPECT_TRUE(incoming.is_null());
+                    continue;
+                }
+                EXPECT_TRUE(high_edge_identities.contains({predecessor.integer(), operation.at("parentBlock").integer(),
+                                                           outgoing.integer(), incoming.integer()}));
+            }
+        } else {
+            EXPECT_TRUE(operation.at("phiInputs").array().empty());
+        }
+    }
+    EXPECT_GT(captured_branch_condition_edges, 0U)
+        << "the recursive fixture must expose at least one native CBRANCH edge";
+    for (const auto condition_value : branch_condition_value_ids) {
+        const std::string value_id = "vn." + std::to_string(condition_value);
+        EXPECT_TRUE(value_ids.contains(value_id));
     }
     for (const auto& value : values)
         for (const auto& use : value.at("uses").array())
@@ -1084,6 +2273,8 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
     const auto simplified =
         service().handle("highPcode/get", object({{"functionId", function_id}, {"mode", "simplified"}}));
     EXPECT_EQ(simplified.at("mode").string(), "simplified");
+    EXPECT_EQ(simplified.at("highControlFlowBlocks").array().size(), high_blocks.size());
+    EXPECT_EQ(simplified.at("highControlFlowEdges").array().size(), high_edges.size());
     std::set<std::string> simplified_operation_ids;
     std::set<std::string> simplified_value_ids;
     for (const auto& value : simplified.at("values").array())

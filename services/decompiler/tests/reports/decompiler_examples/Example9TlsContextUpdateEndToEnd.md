@@ -150,6 +150,27 @@ flowchart TD
 
 The SSA graph below uses the structured operation and Varnode provenance captured from the native analysis. The full native Varnode inventory follows as text.
 
+#### Native High Control-Flow Graph
+
+This is the transformed native graph that owns SSA operations. It is reported separately from the decoded machine CFG above because block boundaries and edge order can differ.
+
+```mermaid
+flowchart TD
+  high_block_0["High block 0 · 0x0000000141500e30"]
+```
+
+#### High CFG block inventory
+
+| Block | Address space | Entry address |
+| ---: | --- | --- |
+| 0 | `ram` | `0x0000000141500e30` |
+
+#### High CFG edge inventory
+
+| Source | Target | Outgoing slot | Incoming slot | Native flags |
+| ---: | ---: | ---: | ---: | --- |
+| _none_ |  |  |  |  |
+
 ### High P-Code SSA graph
 
 Each operation is connected to its input and output Varnode. Node IDs are the native per-result creation/sequence IDs; addresses identify the source instruction.
@@ -322,28 +343,28 @@ flowchart LR
 
 #### Operation inventory
 
-| Sequence | Origin address | Opcode | Inputs | Output |
-| ---: | --- | --- | --- | --- |
-| 0 | `0x0000000141500e30` | `+` | v67, v2 | v97 |
-| 1 | `0x0000000141500e30` | `load` | v4, v0 | v3 |
-| 3 | `0x0000000141500e34` | `+` | v85, v10 | v98 |
-| 4 | `0x0000000141500e34` | `load` | v12, v8 | v11 |
-| 8 | `0x0000000141500e43` | `*` | v79, v22 | v20 |
-| 9 | `0x0000000141500e43` | `+` | v11, v20 | v99 |
-| 10 | `0x0000000141500e43` | `load` | v27, v23 | v26 |
-| 14 | `0x0000000141500e4d` | `+` | v26, v93 | v100 |
-| 15 | `0x0000000141500e4d` | `load` | v40, v36 | v39 |
-| 17 | `0x0000000141500e51` | `load` | v45, v3 | v44 |
-| 20 | `0x0000000141500e53` | `+` | v39, v53 | v101 |
-| 22 | `0x0000000141500e53` | `store` | v56, v51, v44 | _none_ |
-| 25 | `0x0000000141500e56` | `return` | v66 | _none_ |
-| 26 | `0x0000000141500e56` | `copy` | v87 | v68 |
-| 31 | `0x0000000141500e3d` | `ZEXT` | v87 | v79 |
-| 36 | `0x0000000141500e30` | `(cast)` | v97 | v0 |
-| 37 | `0x0000000141500e34` | `(cast)` | v98 | v8 |
-| 38 | `0x0000000141500e43` | `(cast)` | v99 | v23 |
-| 39 | `0x0000000141500e4d` | `(cast)` | v100 | v36 |
-| 40 | `0x0000000141500e53` | `(cast)` | v101 | v51 |
+| Sequence | Origin address | Opcode | Parent block | Inputs / phi predecessor edges | Output |
+| ---: | --- | --- | ---: | --- | --- |
+| 0 | `0x0000000141500e30` | `+` | 0 | v67, v2 | v97 |
+| 1 | `0x0000000141500e30` | `load` | 0 | v4, v0 | v3 |
+| 3 | `0x0000000141500e34` | `+` | 0 | v85, v10 | v98 |
+| 4 | `0x0000000141500e34` | `load` | 0 | v12, v8 | v11 |
+| 8 | `0x0000000141500e43` | `*` | 0 | v79, v22 | v20 |
+| 9 | `0x0000000141500e43` | `+` | 0 | v11, v20 | v99 |
+| 10 | `0x0000000141500e43` | `load` | 0 | v27, v23 | v26 |
+| 14 | `0x0000000141500e4d` | `+` | 0 | v26, v93 | v100 |
+| 15 | `0x0000000141500e4d` | `load` | 0 | v40, v36 | v39 |
+| 17 | `0x0000000141500e51` | `load` | 0 | v45, v3 | v44 |
+| 20 | `0x0000000141500e53` | `+` | 0 | v39, v53 | v101 |
+| 22 | `0x0000000141500e53` | `store` | 0 | v56, v51, v44 | _none_ |
+| 25 | `0x0000000141500e56` | `return` | 0 | v66 | _none_ |
+| 26 | `0x0000000141500e56` | `copy` | 0 | v87 | v68 |
+| 31 | `0x0000000141500e3d` | `ZEXT` | 0 | v87 | v79 |
+| 36 | `0x0000000141500e30` | `(cast)` | 0 | v97 | v0 |
+| 37 | `0x0000000141500e34` | `(cast)` | 0 | v98 | v8 |
+| 38 | `0x0000000141500e43` | `(cast)` | 0 | v99 | v23 |
+| 39 | `0x0000000141500e4d` | `(cast)` | 0 | v100 | v36 |
+| 40 | `0x0000000141500e53` | `(cast)` | 0 | v101 | v51 |
 
 #### Varnode inventory
 

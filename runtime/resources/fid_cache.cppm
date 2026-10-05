@@ -1,4 +1,5 @@
-// Module purpose: This module caches function-identification data so repeated matching operations can reuse loaded databases safely.
+// Module purpose: This module caches function-identification data so repeated matching operations can reuse loaded
+// databases safely.
 export module recode.runtime.resources.fid_cache;
 
 import std;

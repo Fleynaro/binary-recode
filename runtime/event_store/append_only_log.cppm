@@ -1,4 +1,5 @@
-// Module purpose: This module owns framed append-only event-history I/O and torn-tail recovery, providing durable ordering independently of the storage backend.
+// Module purpose: This module owns framed append-only event-history I/O and torn-tail recovery, providing durable
+// ordering independently of the storage backend.
 export module recode.runtime.event_store.log;
 
 import std;
@@ -7,18 +8,75 @@ import recode.core.contracts.event_store;
 import recode.core.events.event;
 import recode.core.diagnostics;
 import recode.runtime.event_store.codec;
+import recode.runtime.storage.retained_blob_store;
 
 export namespace recode::runtime::event_store {
 
 namespace core = recode::core;
+namespace storage = recode::runtime::storage;
+
+/// Names deterministic write boundaries used to exercise event-log rollback and retry behavior.
+enum class EventLogAppendFaultPoint : std::uint8_t {
+    /// Runs after the complete frame header is written and before batch bytes begin.
+    after_frame_header,
+    /// Runs after a non-empty prefix of the batch payload is written.
+    after_batch_payload_prefix,
+    /// Runs immediately before the stream flush that makes the frame a successful append.
+    before_commit_flush,
+    /// Runs after the complete frame flush succeeds but before the append result is returned to its caller.
+    after_commit_flush,
+};
+
+/// Optional test hook that returns true to inject a pre-commit I/O failure or a post-flush lost acknowledgement.
+using EventLogAppendFaultInjector = std::function<bool(EventLogAppendFaultPoint)>;
+
+/// Collects optional persistence fault seams and the maximum event payload kept inline in events.log.
+struct AppendOnlyLogOptions final {
+    /// Optional deterministic event-frame failure hook; empty in normal project opens.
+    EventLogAppendFaultInjector append_fault_injector;
+    /// Optional deterministic retained-payload failure hook used by storage tests.
+    storage::RetainedBlobFaultInjector retained_blob_fault_injector;
+    /// Payloads larger than this byte count are retained by digest beside the event log.
+    std::size_t inline_payload_limit_bytes{1024U * 1024U};
+};
 
 /// Owns one append-only framed binary project history file.
 class AppendOnlyLog final : public core::contracts::IEventStore {
 public:
     /// Opens an existing log or creates its parent directory and empty file.
     /// @param path Filesystem path of the selected artifact or resource.
-    static core::Result<std::shared_ptr<AppendOnlyLog>> open(std::filesystem::path path) {
-        auto result = std::shared_ptr<AppendOnlyLog>(new AppendOnlyLog(std::move(path)));
+    /// @return Recovered append-only log or the first history/blob integrity diagnostic.
+    [[nodiscard]] static core::Result<std::shared_ptr<AppendOnlyLog>> open(std::filesystem::path path) {
+        return open(std::move(path), AppendOnlyLogOptions{});
+    }
+
+    /// Opens a log with only the legacy append-frame fault observer configured.
+    /// @param path Filesystem path of the selected artifact or resource.
+    /// @param fault_injector Optional deterministic test hook; an empty hook preserves ordinary frame behavior.
+    /// @return Recovered append-only log or a storage diagnostic.
+    [[nodiscard]] static core::Result<std::shared_ptr<AppendOnlyLog>> open(std::filesystem::path path,
+                                                                           EventLogAppendFaultInjector fault_injector) {
+        AppendOnlyLogOptions options;
+        options.append_fault_injector = std::move(fault_injector);
+        return open(std::move(path), std::move(options));
+    }
+
+    /// Opens an event log and verifies every retained payload referenced by its committed records.
+    /// @param path Filesystem path of the selected artifact or resource.
+    /// @param options Inline threshold and optional deterministic persistence fault hooks.
+    /// @return Recovered append-only log or a storage diagnostic.
+    [[nodiscard]] static core::Result<std::shared_ptr<AppendOnlyLog>> open(std::filesystem::path path,
+                                                                           AppendOnlyLogOptions options) {
+        if (options.inline_payload_limit_bytes > storage::maximum_retained_payload_bytes)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "The event payload inline limit exceeds the retained size limit"));
+        const auto retained_root = path.parent_path() / "event-blobs";
+        auto blobs = storage::RetainedBlobStore::open(retained_root, std::move(options.retained_blob_fault_injector));
+        if (!blobs)
+            return std::unexpected(blobs.error());
+        auto result =
+            std::shared_ptr<AppendOnlyLog>(new AppendOnlyLog(std::move(path), std::move(options.append_fault_injector),
+                                                             std::move(*blobs), options.inline_payload_limit_bytes));
         if (const auto recovered = result->recover(); !recovered)
             return std::unexpected(recovered.error());
         return result;
@@ -34,11 +92,9 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Event store is closed"));
         const auto previous = records_.empty() ? 0 : records_.back().global_sequence;
         core::contracts::AppendResult result{core::Revision{previous}, core::Revision{previous}, {}};
-        std::ofstream output(path_, std::ios::binary | std::ios::app);
-        if (!output)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to open events.log for append",
-                                                     "Check the project directory permissions."));
+        std::vector<core::events::EventEnvelope> staged_events;
+        auto staged_next_sequence = next_sequence_;
+        auto committed_sequence = previous;
         for (const auto& draft : drafts) {
             if (draft.project != project)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -48,13 +104,31 @@ public:
                        record.idempotency_key == draft.idempotency_key;
             });
             if (duplicate != records_.end()) {
+                if (!draft_matches_event(draft, *duplicate))
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::conflict,
+                                          "An event idempotency key was reused for different event content",
+                                          "Use a new command or producer-run identity for the distinct event."));
                 result.batch.events.push_back(*duplicate);
-                result.committed_revision = core::Revision{duplicate->global_sequence};
+                committed_sequence = std::max(committed_sequence, duplicate->global_sequence);
+                continue;
+            }
+            const auto staged_duplicate = std::ranges::find_if(staged_events, [&](const auto& record) {
+                return !draft.idempotency_key.empty() && record.idempotency_key == draft.idempotency_key;
+            });
+            if (staged_duplicate != staged_events.end()) {
+                if (!draft_matches_event(draft, *staged_duplicate))
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::conflict,
+                                          "An event batch reused one idempotency key for different event content",
+                                          "Give each distinct event in the batch its own stable idempotency key."));
+                result.batch.events.push_back(*staged_duplicate);
+                committed_sequence = std::max(committed_sequence, staged_duplicate->global_sequence);
                 continue;
             }
             core::events::EventEnvelope event;
-            event.event_id = core::EventId{core::make_identifier("event", next_sequence_)};
-            event.global_sequence = next_sequence_++;
+            event.event_id = core::EventId{core::make_identifier("event", staged_next_sequence)};
+            event.global_sequence = staged_next_sequence++;
             event.project = project;
             event.aggregate_kind = draft.aggregate_kind;
             event.aggregate_id = draft.aggregate_id;
@@ -69,18 +143,74 @@ public:
             event.idempotency_key = draft.idempotency_key;
             event.payload = draft.payload;
             event.payload_length = event.payload.size();
-            const auto encoded = EventCodec::encode(event);
-            event.checksum = core::events::checksum(encoded);
-            if (!write_frame(output, encoded, event.checksum))
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::io_failure, "Unable to append a complete event frame"));
-            records_.push_back(event);
-            result.batch.events.push_back(std::move(event));
+            result.batch.events.push_back(event);
+            committed_sequence = std::max(committed_sequence, event.global_sequence);
+            staged_events.push_back(std::move(event));
         }
-        output.flush();
-        if (!output)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure, "Unable to flush events.log"));
-        result.committed_revision = core::Revision{result.batch.last_sequence()};
+
+        if (!staged_events.empty()) {
+            // Validate the whole command first; otherwise a later conflict could leave a needless retained blob.
+            for (auto& event : staged_events) {
+                if (event.payload.size() > inline_payload_limit_bytes_) {
+                    auto retained = blob_store_->put(event.payload);
+                    if (!retained)
+                        return std::unexpected(retained.error());
+                    event.payload_reference = std::move(*retained);
+                }
+                event.checksum = core::events::checksum(EventCodec::encode(event));
+                // The caller sees the same hydrated payload and reference as projection/replay readers.
+                for (auto& returned : result.batch.events)
+                    if (returned.event_id == event.event_id)
+                        returned = event;
+            }
+            std::error_code size_error;
+            const auto original_size = std::filesystem::file_size(path_, size_error);
+            if (size_error)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                         "Unable to determine the event-log append position"));
+            const auto batch_payload = encode_batch(staged_events);
+            if (!batch_payload)
+                return std::unexpected(batch_payload.error());
+
+            std::ofstream output(path_, std::ios::binary | std::ios::app);
+            if (!output)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                         "Unable to open events.log for append",
+                                                         "Check the project directory permissions."));
+            const auto frame_checksum = core::events::checksum(*batch_payload);
+            if (!write_frame(output, *batch_payload, frame_checksum, format_version_, fault_injector_)) {
+                output.close();
+                if (const auto rollback = rollback_incomplete_append(original_size); !rollback)
+                    return std::unexpected(rollback.error());
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::io_failure, "Unable to append a complete event batch"));
+            }
+            // The test seam fails before the durability boundary so this path exercises the same rollback as a real
+            // stream failure, without sleeping or depending on a read-only filesystem race.
+            if (should_inject_fault(fault_injector_, EventLogAppendFaultPoint::before_commit_flush))
+                output.setstate(std::ios::badbit);
+            output.flush();
+            if (!output) {
+                output.close();
+                if (const auto rollback = rollback_incomplete_append(original_size); !rollback)
+                    return std::unexpected(rollback.error());
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::io_failure, "Unable to flush the committed event batch"));
+            }
+            // A post-flush callback models an acknowledgement lost after the complete frame crossed the stream
+            // boundary. Preserve its committed identities and report pending publication; rolling it back could
+            // destroy history that a retry or recovery reader is already entitled to observe.
+            const bool append_acknowledgement_lost =
+                should_inject_fault(fault_injector_, EventLogAppendFaultPoint::after_commit_flush);
+            records_.insert(records_.end(), staged_events.begin(), staged_events.end());
+            next_sequence_ = staged_next_sequence;
+            if (append_acknowledgement_lost)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::committed_projection_pending,
+                    "The event batch is committed to history, but the append acknowledgement was lost",
+                    "Retry the same command with identical idempotency keys or recover the project event history."));
+        }
+        result.committed_revision = core::Revision{committed_sequence};
         return result;
     }
 
@@ -131,9 +261,15 @@ public:
     }
 
 private:
-    /// Stores the path while deferring file validation to `recover`.
+    /// Stores the path and payload store while deferring log validation to `recover`.
     /// @param path Filesystem path of the selected artifact or resource.
-    explicit AppendOnlyLog(std::filesystem::path path) : path_(std::move(path)) {}
+    /// @param fault_injector Test hook invoked at named append boundaries.
+    /// @param blob_store Project-local content-addressed storage for external event payloads.
+    /// @param inline_payload_limit_bytes Maximum payload size stored directly in event frames.
+    AppendOnlyLog(std::filesystem::path path, EventLogAppendFaultInjector fault_injector,
+                  std::shared_ptr<storage::RetainedBlobStore> blob_store, std::size_t inline_payload_limit_bytes)
+        : path_(std::move(path)), fault_injector_(std::move(fault_injector)), blob_store_(std::move(blob_store)),
+          inline_payload_limit_bytes_(inline_payload_limit_bytes) {}
 
     /// Reads complete frames and truncates only an incomplete final frame.
     [[nodiscard]] core::Result<void> recover() {
@@ -166,7 +302,8 @@ private:
             const auto version = read_u32(bytes, offset);
             const auto size = read_u64(bytes, offset);
             const auto expected_checksum = read_u32(bytes, offset);
-            if (!version || !size || !expected_checksum || *version != format_version_)
+            if (!version || !size || !expected_checksum ||
+                (*version != legacy_event_format_version_ && *version != format_version_))
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "events.log has an unsupported or truncated frame header"));
             if (*size > bytes.size() - offset)
@@ -177,13 +314,140 @@ private:
             if (core::events::checksum(payload) != *expected_checksum)
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::event_corrupt, "events.log contains a checksum failure"));
-            auto decoded = EventCodec::decode(payload);
-            if (!decoded)
-                return std::unexpected(decoded.error());
-            decoded->checksum = *expected_checksum;
-            records_.push_back(std::move(*decoded));
-            next_sequence_ = std::max(next_sequence_, records_.back().global_sequence + 1);
+            if (*version == legacy_event_format_version_) {
+                auto decoded = EventCodec::decode(payload);
+                if (!decoded)
+                    return std::unexpected(decoded.error());
+                decoded->checksum = *expected_checksum;
+                if (const auto hydrated = hydrate_retained_payload(*decoded); !hydrated)
+                    return std::unexpected(hydrated.error());
+                if (const auto sequence = validate_next_event(*decoded); !sequence)
+                    return std::unexpected(sequence.error());
+                records_.push_back(std::move(*decoded));
+                next_sequence_ = records_.back().global_sequence + 1U;
+            } else {
+                auto decoded_batch = decode_batch(payload);
+                if (!decoded_batch)
+                    return std::unexpected(decoded_batch.error());
+                for (auto& event : *decoded_batch) {
+                    if (const auto hydrated = hydrate_retained_payload(event); !hydrated)
+                        return std::unexpected(hydrated.error());
+                    if (const auto sequence = validate_next_event(event); !sequence)
+                        return std::unexpected(sequence.error());
+                    records_.push_back(std::move(event));
+                    next_sequence_ = records_.back().global_sequence + 1U;
+                }
+            }
         }
+        return {};
+    }
+
+    /// Confirms an idempotency retry names the same event content as the original committed event.
+    /// @param draft Proposed event whose idempotency key may already exist.
+    /// @param event Previously committed event found by that key.
+    /// @return True when immutable event identity and payload are unchanged.
+    [[nodiscard]] static bool draft_matches_event(const core::events::EventDraft& draft,
+                                                  const core::events::EventEnvelope& event) {
+        return draft.project == event.project && draft.aggregate_kind == event.aggregate_kind &&
+               draft.aggregate_id == event.aggregate_id && draft.event_type == event.event_type &&
+               draft.schema_version == event.schema_version && draft.payload == event.payload;
+    }
+
+    /// Restores the exact payload bytes from their verified retained reference before projection or query use.
+    /// @param event Decoded committed event whose external payload may not yet be hydrated.
+    /// @return Success for inline data or verified referenced bytes; corruption if committed closure is incomplete.
+    [[nodiscard]] core::Result<void> hydrate_retained_payload(core::events::EventEnvelope& event) const {
+        if (!event.payload_reference)
+            return {};
+        auto bytes = blob_store_->read(*event.payload_reference);
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        if (bytes->size() != event.payload_length)
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::event_corrupt,
+                                  "A retained event payload length disagrees with its committed reference"));
+        event.payload = std::move(*bytes);
+        return {};
+    }
+
+    /// Encodes a complete event batch as one bounded frame payload.
+    /// @param events Ordered new event envelopes that share one append operation.
+    /// @return Length-delimited batch bytes, or a resource diagnostic when the output size would overflow.
+    [[nodiscard]] static core::Result<std::string> encode_batch(std::span<const core::events::EventEnvelope> events) {
+        if (events.empty())
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::invalid_argument, "An event batch frame cannot be empty"));
+        std::string payload;
+        append_u64(payload, events.size());
+        for (const auto& event : events) {
+            const auto encoded = EventCodec::encode(event);
+            if (payload.size() > payload.max_size() - sizeof(std::uint64_t) ||
+                encoded.size() > payload.max_size() - payload.size() - sizeof(std::uint64_t))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "An event batch exceeds the supported frame size"));
+            append_u64(payload, encoded.size());
+            payload.append(encoded);
+        }
+        return payload;
+    }
+
+    /// Decodes every envelope in a complete batch frame and rejects missing, malformed, or trailing bytes.
+    /// @param payload Length-delimited frame payload protected by the outer log checksum.
+    /// @return Ordered committed envelopes, or a corruption diagnostic when any boundary is invalid.
+    [[nodiscard]] static core::Result<std::vector<core::events::EventEnvelope>> decode_batch(std::string_view payload) {
+        std::size_t offset{};
+        // Decode lengths from the bounded frame view so malformed counts never escape the physical payload.
+        const auto read_value = [&](std::size_t& cursor) -> std::optional<std::uint64_t> {
+            if (cursor > payload.size() || payload.size() - cursor < sizeof(std::uint64_t))
+                return std::nullopt;
+            std::uint64_t value{};
+            for (unsigned shift = 0; shift < 64U; shift += 8U)
+                value |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(payload[cursor++])) << shift;
+            return value;
+        };
+        const auto count = read_value(offset);
+        if (!count || *count == 0 || *count > payload.size() / sizeof(std::uint64_t))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "events.log contains an invalid event-batch count"));
+        std::vector<core::events::EventEnvelope> result;
+        result.reserve(static_cast<std::size_t>(*count));
+        for (std::uint64_t index = 0; index < *count; ++index) {
+            const auto length = read_value(offset);
+            if (!length || *length > payload.size() - offset)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "events.log contains a truncated event-batch member"));
+            auto event = EventCodec::decode(payload.substr(offset, static_cast<std::size_t>(*length)));
+            if (!event)
+                return std::unexpected(event.error());
+            offset += static_cast<std::size_t>(*length);
+            result.push_back(std::move(*event));
+        }
+        if (offset != payload.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "events.log contains trailing event-batch bytes"));
+        return result;
+    }
+
+    /// Rejects an event whose global sequence is duplicate or out of order during recovery.
+    /// @param event Envelope recovered from one physical frame.
+    /// @return Success when the global event order remains strictly increasing.
+    [[nodiscard]] core::Result<void> validate_next_event(const core::events::EventEnvelope& event) const {
+        if (!records_.empty() && event.global_sequence <= records_.back().global_sequence)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "events.log event sequences are not strictly increasing"));
+        return {};
+    }
+
+    /// Restores the previous file size after a failed physical batch write.
+    /// @param original_size Byte size observed immediately before writing the new frame.
+    /// @return Success after truncation or an I/O diagnostic if rollback cannot be guaranteed.
+    [[nodiscard]] core::Result<void> rollback_incomplete_append(std::uintmax_t original_size) const {
+        std::error_code error;
+        std::filesystem::resize_file(path_, original_size, error);
+        if (error)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "A failed event append could not be rolled back",
+                                                     "Close the project and recover events.log before retrying."));
         return {};
     }
 
@@ -198,18 +462,71 @@ private:
         return {};
     }
 
-    /// Writes one framed payload with magic/version/size/checksum metadata.
-    /// @param output Output stream that receives the encoded text.
-    /// @param payload The payload input used to update the associated state.
+    /// Writes one framed payload with magic/version/size/checksum metadata and deterministic failure checkpoints.
+    /// @param output Output stream that receives the encoded batch bytes.
+    /// @param payload Encoded logical commit protected by the outer frame checksum.
     /// @param event_checksum Checksum stored in the framed event record.
-    [[nodiscard]] static bool write_frame(std::ofstream& output, std::string_view payload,
-                                          std::uint32_t event_checksum) {
+    /// @param version Physical frame schema version written to the header.
+    /// @param fault_injector Optional callback for test-only append-boundary failures.
+    /// @return Whether every header and payload byte was accepted by the output stream.
+    [[nodiscard]] static bool write_frame(std::ofstream& output, std::string_view payload, std::uint32_t event_checksum,
+                                          std::uint32_t version, const EventLogAppendFaultInjector& fault_injector) {
         output.write(magic_.data(), static_cast<std::streamsize>(magic_.size()));
-        write_u32(output, format_version_);
+        write_u32(output, version);
         write_u64(output, payload.size());
         write_u32(output, event_checksum);
-        output.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        if (!output || flush_fault_checkpoint(output, fault_injector, EventLogAppendFaultPoint::after_frame_header))
+            return false;
+
+        // Splitting the payload gives tests a stable boundary inside a logical batch without changing frame bytes.
+        const auto prefix_size = std::max<std::size_t>(1U, payload.size() / 2U);
+        output.write(payload.data(), static_cast<std::streamsize>(prefix_size));
+        if (!output ||
+            flush_fault_checkpoint(output, fault_injector, EventLogAppendFaultPoint::after_batch_payload_prefix))
+            return false;
+        output.write(payload.data() + prefix_size, static_cast<std::streamsize>(payload.size() - prefix_size));
         return static_cast<bool>(output);
+    }
+
+    /// Flushes a test-observed frame prefix to the operating-system file handle before invoking its fault callback.
+    /// @param output Stream that currently holds a partial logical frame.
+    /// @param fault_injector Optional observer that names a deterministic write boundary.
+    /// @param point Boundary reached after the current frame prefix was written.
+    /// @return True when flushing failed or the callback requests an in-process append failure.
+    [[nodiscard]] static bool flush_fault_checkpoint(std::ofstream& output,
+                                                     const EventLogAppendFaultInjector& fault_injector,
+                                                     EventLogAppendFaultPoint point) {
+        // The real process-crash fixture must leave a reproducible torn tail in the OS cache. Ordinary opens have no
+        // callback and retain the single end-of-frame flush path; this intermediate flush is not a device durability
+        // barrier and must not be presented as a power-loss simulation.
+        if (!fault_injector)
+            return false;
+        output.flush();
+        return !output || should_inject_fault(fault_injector, point);
+    }
+
+    /// Invokes the optional test hook and treats hook exceptions as an injected boundary failure.
+    /// @param fault_injector Callback associated with the event-log instance.
+    /// @param point Exact write boundary currently reached by the append operation.
+    /// @return Whether the caller should fail before commit or report a lost acknowledgement after commit.
+    [[nodiscard]] static bool should_inject_fault(const EventLogAppendFaultInjector& fault_injector,
+                                                  EventLogAppendFaultPoint point) noexcept {
+        if (!fault_injector)
+            return false;
+        try {
+            return fault_injector(point);
+        } catch (...) {
+            // A test callback must not escape the storage contract or bypass the append rollback path.
+            return true;
+        }
+    }
+
+    /// Appends a little-endian unsigned 64-bit value to a batch payload.
+    /// @param output Batch payload currently being assembled.
+    /// @param value Unsigned 64-bit count or member length to append.
+    static void append_u64(std::string& output, std::uint64_t value) {
+        for (std::size_t index = 0; index < sizeof(value); ++index)
+            output.push_back(static_cast<char>((value >> (index * 8)) & 0xffU));
     }
 
     /// Writes a little-endian unsigned 32-bit frame value.
@@ -257,9 +574,18 @@ private:
     /// Format signature used to identify the resource contents.
     static constexpr std::string_view magic_ = "NGHEVT01";
     /// Version of the serialized event or resource format.
-    static constexpr std::uint32_t format_version_ = 1;
+    /// Legacy frame version that stored one event per physical record.
+    static constexpr std::uint32_t legacy_event_format_version_ = 1;
+    /// Current frame version that stores an entire logical commit as one physical record.
+    static constexpr std::uint32_t format_version_ = 2;
     /// Filesystem path used by the operation.
     std::filesystem::path path_;
+    /// Optional deterministic failure hook used by storage tests; empty in normal project opens.
+    EventLogAppendFaultInjector fault_injector_;
+    /// Content-addressed store used to resolve all referenced payloads before history is exposed.
+    std::shared_ptr<storage::RetainedBlobStore> blob_store_;
+    /// Maximum event payload size retained inline in each physical event envelope.
+    std::size_t inline_payload_limit_bytes_{};
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
     /// Decoded records contained in the event log.

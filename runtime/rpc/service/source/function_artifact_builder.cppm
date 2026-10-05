@@ -1,4 +1,5 @@
-// Module purpose: This module turns completed decompilation into generated-function source, High P-code DTOs, and source-map entries.
+// Module purpose: This module turns completed decompilation into generated-function source, High P-code DTOs, and
+// source-map entries.
 export module recode.runtime.rpc.service.source.function_artifact_builder;
 
 import recode.core;
@@ -158,6 +159,38 @@ public:
                 value.emplace("definingOperationId", high_pcode_operation_id(*varnode.defining_op));
             artifact.high_pcode_values.emplace_back(JsonValue{std::move(value)});
         }
+        // The block IDs are local to this exact decompilation and are shared by operation ownership,
+        // edge endpoints, and phi predecessor mappings; preserving one table prevents accidental remapping.
+        for (const auto& block : result->high_control_flow_blocks) {
+            artifact.high_control_flow_blocks.push_back(object({
+                {"id", static_cast<std::int64_t>(block.id)},
+                {"addressSpace", block.address_space},
+                {"entryAddress", block.entry_address ? JsonValue{address_string(*block.entry_address)} : JsonValue{}},
+            }));
+        }
+        for (const auto& edge : result->high_control_flow_edges) {
+            artifact.high_control_flow_edges.push_back(object({
+                {"sourceBlock", static_cast<std::int64_t>(edge.source_block)},
+                {"targetBlock", static_cast<std::int64_t>(edge.target_block)},
+                {"outgoingOrdinal", static_cast<std::int64_t>(edge.outgoing_ordinal)},
+                {"incomingOrdinal", static_cast<std::int64_t>(edge.incoming_ordinal)},
+                {"backEdge", edge.back_edge},
+                {"loopEdge", edge.loop_edge},
+                {"irreducible", edge.irreducible},
+                {"gotoEdge", edge.goto_edge},
+                {"loopExit", edge.loop_exit},
+                {"defaultSwitch", edge.default_switch},
+                {"conditionState", std::string{core::high_control_flow_condition_state_name(edge.condition_state)}},
+                {"branchConditionValue", edge.branch_condition_value
+                                             ? JsonValue{static_cast<std::int64_t>(*edge.branch_condition_value)}
+                                             : JsonValue{}},
+                {"nativeTrueEdge", edge.native_true_edge ? JsonValue{*edge.native_true_edge} : JsonValue{}},
+                {"conditionBooleanFlip",
+                 edge.condition_boolean_flip ? JsonValue{*edge.condition_boolean_flip} : JsonValue{}},
+                {"fallthroughWhenTrue",
+                 edge.fallthrough_when_true ? JsonValue{*edge.fallthrough_when_true} : JsonValue{}},
+            }));
+        }
         for (const auto& operation : result->pcode_provenance) {
             JsonValue::Array inputs;
             std::string display = operation.opcode;
@@ -179,6 +212,23 @@ public:
             JsonValue::Array clang_nodes;
             for (const auto node : operation.clang_node_ids)
                 clang_nodes.emplace_back(static_cast<std::int64_t>(node));
+            JsonValue::Array phi_inputs;
+            phi_inputs.reserve(operation.phi_inputs.size());
+            for (const auto& phi_input : operation.phi_inputs) {
+                phi_inputs.push_back(object({
+                    {"operandOrdinal", static_cast<std::int64_t>(phi_input.operand_ordinal)},
+                    {"predecessorBlock", phi_input.predecessor_block
+                                             ? JsonValue{static_cast<std::int64_t>(*phi_input.predecessor_block)}
+                                             : JsonValue{}},
+                    {"predecessorOutgoingOrdinal",
+                     phi_input.predecessor_outgoing_ordinal
+                         ? JsonValue{static_cast<std::int64_t>(*phi_input.predecessor_outgoing_ordinal)}
+                         : JsonValue{}},
+                    {"incomingOrdinal", phi_input.incoming_ordinal
+                                            ? JsonValue{static_cast<std::int64_t>(*phi_input.incoming_ordinal)}
+                                            : JsonValue{}},
+                }));
+            }
             artifact.high_pcode_operations.push_back(object({
                 {"id", high_pcode_operation_id(operation.sequence)},
                 {"opcode", operation.opcode},
@@ -191,6 +241,9 @@ public:
                  operation.output_varnode ? JsonValue{high_pcode_value_id(*operation.output_varnode)} : JsonValue{}},
                 {"display", std::move(display)},
                 {"clangNodeIds", std::move(clang_nodes)},
+                {"parentBlock",
+                 operation.parent_block ? JsonValue{static_cast<std::int64_t>(*operation.parent_block)} : JsonValue{}},
+                {"phiInputs", std::move(phi_inputs)},
             }));
         }
         for (const auto& instruction : result->instruction_provenance) {

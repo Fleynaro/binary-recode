@@ -244,6 +244,40 @@ flowchart TD
 
 The SSA graph below uses the structured operation and Varnode provenance captured from the native analysis. The full native Varnode inventory follows as text.
 
+#### Native High Control-Flow Graph
+
+This is the transformed native graph that owns SSA operations. It is reported separately from the decoded machine CFG above because block boundaries and edge order can differ.
+
+```mermaid
+flowchart TD
+  high_block_0["High block 0 · 0x0000000140001500"]
+  high_block_1["High block 1 · 0x000000014000152a"]
+  high_block_2["High block 2 · 0x0000000140001522"]
+  high_block_3["High block 3 · 0x000000014000152e"]
+  high_block_0 -->|"out 0 / in 0"| high_block_1
+  high_block_1 -->|"out 0 / in 0"| high_block_3
+  high_block_1 -->|"out 1 / in 0"| high_block_2
+  high_block_2 -->|"out 0 / in 1 · back · loop"| high_block_1
+```
+
+#### High CFG block inventory
+
+| Block | Address space | Entry address |
+| ---: | --- | --- |
+| 0 | `ram` | `0x0000000140001500` |
+| 1 | `ram` | `0x000000014000152a` |
+| 2 | `ram` | `0x0000000140001522` |
+| 3 | `ram` | `0x000000014000152e` |
+
+#### High CFG edge inventory
+
+| Source | Target | Outgoing slot | Incoming slot | Native flags |
+| ---: | ---: | ---: | ---: | --- |
+| 0 | 1 | 0 | 0 | _none_ |
+| 1 | 3 | 0 | 0 | _none_ |
+| 1 | 2 | 1 | 0 | _none_ |
+| 2 | 1 | 0 | 1 | back, loop |
+
 ### High P-Code SSA graph
 
 Each operation is connected to its input and output Varnode. Node IDs are the native per-result creation/sequence IDs; addresses identify the source instruction.
@@ -318,7 +352,7 @@ flowchart LR
   vn_242 -->|in 0| op_92
   vn_245 -->|in 1| op_92
   op_92 -->|out| vn_244
-  op_93{"op 93 · ? · 0x000000014000152a"}
+  op_93{"op 93 · MULTIEQUAL · 0x000000014000152a"}
   vn_238 -->|in 0| op_93
   vn_244 -->|in 1| op_93
   op_93 -->|out| vn_246
@@ -326,7 +360,7 @@ flowchart LR
   vn_258 -->|in 0| op_96
   vn_257 -->|in 1| op_96
   op_96 -->|out| vn_256
-  op_97{"op 97 · ? · 0x000000014000152a"}
+  op_97{"op 97 · MULTIEQUAL · 0x000000014000152a"}
   vn_204 -->|in 0| op_97
   vn_256 -->|in 1| op_97
   op_97 -->|out| vn_258
@@ -334,7 +368,7 @@ flowchart LR
   vn_264 -->|in 0| op_98
   vn_263 -->|in 1| op_98
   op_98 -->|out| vn_262
-  op_99{"op 99 · ? · 0x000000014000152a"}
+  op_99{"op 99 · MULTIEQUAL · 0x000000014000152a"}
   vn_206 -->|in 0| op_99
   vn_262 -->|in 1| op_99
   op_99 -->|out| vn_264
@@ -342,7 +376,7 @@ flowchart LR
   vn_270 -->|in 0| op_100
   vn_269 -->|in 1| op_100
   op_100 -->|out| vn_268
-  op_101{"op 101 · ? · 0x000000014000152a"}
+  op_101{"op 101 · MULTIEQUAL · 0x000000014000152a"}
   vn_203 -->|in 0| op_101
   vn_179 -->|in 1| op_101
   op_101 -->|out| vn_270
@@ -421,30 +455,30 @@ flowchart LR
 
 #### Operation inventory
 
-| Sequence | Origin address | Opcode | Inputs | Output |
-| ---: | --- | --- | --- | --- |
-| 26 | `0x0000000140001520` | `goto` | v68 | _none_ |
-| 28 | `0x000000014000152a` | `-` | v73, v400 | v72 |
-| 30 | `0x000000014000152a` | `<` | v371, v402 | v77 |
-| 37 | `0x000000014000152c` | `goto` | v96, v77 | _none_ |
-| 62 | `0x0000000140001542` | `return` | v202 | _none_ |
-| 66 | `0x0000000140001525` | `callind` | v264, v270 | _none_ |
-| 69 | `0x0000000140001527` | `+` | v403, v256 | v404 |
-| 83 | `0x000000014000152a` | `SUB` | v246, v226 | v73 |
-| 89 | `0x0000000140001517` | `ZEXT` | v401 | v238 |
-| 91 | `0x000000014000152a` | `ZEXT` | v72 | v242 |
-| 92 | `0x0000000140001525` | `[]` | v242, v245 | v244 |
-| 93 | `0x000000014000152a` | `?` | v238, v244 | v246 |
-| 96 | `0x0000000140001525` | `[]` | v258, v257 | v256 |
-| 97 | `0x000000014000152a` | `?` | v204, v256 | v258 |
-| 98 | `0x0000000140001525` | `[]` | v264, v263 | v262 |
-| 99 | `0x000000014000152a` | `?` | v206, v262 | v264 |
-| 100 | `0x0000000140001525` | `[]` | v270, v269 | v268 |
-| 101 | `0x000000014000152a` | `?` | v203, v179 | v270 |
-| 136 | `0x0000000140001517` | `(cast)` | v205 | v401 |
-| 137 | `0x000000014000152a` | `(cast)` | v72 | v402 |
-| 138 | `0x0000000140001527` | `(cast)` | v268 | v403 |
-| 139 | `0x0000000140001527` | `(cast)` | v404 | v179 |
+| Sequence | Origin address | Opcode | Parent block | Inputs / phi predecessor edges | Output |
+| ---: | --- | --- | ---: | --- | --- |
+| 26 | `0x0000000140001520` | `goto` | 0 | v68 | _none_ |
+| 28 | `0x000000014000152a` | `-` | 1 | v73, v400 | v72 |
+| 30 | `0x000000014000152a` | `<` | 1 | v371, v402 | v77 |
+| 37 | `0x000000014000152c` | `goto` | 1 | v96, v77 | _none_ |
+| 62 | `0x0000000140001542` | `return` | 3 | v202 | _none_ |
+| 66 | `0x0000000140001525` | `callind` | 2 | v264, v270 | _none_ |
+| 69 | `0x0000000140001527` | `+` | 2 | v403, v256 | v404 |
+| 83 | `0x000000014000152a` | `SUB` | 1 | v246, v226 | v73 |
+| 89 | `0x0000000140001517` | `ZEXT` | 0 | v401 | v238 |
+| 91 | `0x000000014000152a` | `ZEXT` | 1 | v72 | v242 |
+| 92 | `0x0000000140001525` | `[]` | 2 | v242, v245 | v244 |
+| 93 | `0x000000014000152a` | `MULTIEQUAL` | 1 | v238, v244 (0<-b0/out0/in0, 1<-b2/out0/in1) | v246 |
+| 96 | `0x0000000140001525` | `[]` | 2 | v258, v257 | v256 |
+| 97 | `0x000000014000152a` | `MULTIEQUAL` | 1 | v204, v256 (0<-b0/out0/in0, 1<-b2/out0/in1) | v258 |
+| 98 | `0x0000000140001525` | `[]` | 2 | v264, v263 | v262 |
+| 99 | `0x000000014000152a` | `MULTIEQUAL` | 1 | v206, v262 (0<-b0/out0/in0, 1<-b2/out0/in1) | v264 |
+| 100 | `0x0000000140001525` | `[]` | 2 | v270, v269 | v268 |
+| 101 | `0x000000014000152a` | `MULTIEQUAL` | 1 | v203, v179 (0<-b0/out0/in0, 1<-b2/out0/in1) | v270 |
+| 136 | `0x0000000140001517` | `(cast)` | 0 | v205 | v401 |
+| 137 | `0x000000014000152a` | `(cast)` | 1 | v72 | v402 |
+| 138 | `0x0000000140001527` | `(cast)` | 2 | v268 | v403 |
+| 139 | `0x0000000140001527` | `(cast)` | 2 | v404 | v179 |
 
 #### Varnode inventory
 

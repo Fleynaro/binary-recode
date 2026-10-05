@@ -1,3 +1,6 @@
+// Module purpose: This module coordinates analyzer registration, execution ordering, and publication of analysis facts.
+// It bridges individual analyzer implementations to the shared AnalysisContext while preserving cancellation, progress,
+// and telemetry boundaries.
 export module analyzer_manager;
 
 import analyzer_base;
@@ -213,6 +216,8 @@ public:
                                           telemetry::SpanKind::internal, "analyzer"};
             analyzer_span.attribute("recode.analysis.analyzer_id", task.name);
             analyzer_span.attribute("recode.analysis.input_event_count", static_cast<std::int64_t>(events.size()));
+            // Proposal attribution must name the analyzer that observed the candidate before legacy carving.
+            context_.active_analyzer_name_ = task.name;
             try {
                 std::vector<AnalysisEvent> added;
                 std::vector<AnalysisEvent> removed;
@@ -236,6 +241,7 @@ public:
                                std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name}});
                 result.errors.push_back(task.name + ": " + error.what());
             }
+            context_.active_analyzer_name_.clear();
             dispatch(std::exchange(context_.pending_events_, std::vector<AnalysisEvent>{}));
         }
         if (result.cancelled) {

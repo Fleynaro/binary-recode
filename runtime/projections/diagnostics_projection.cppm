@@ -1,4 +1,5 @@
-// Module purpose: This module retains bounded project diagnostics as a queryable read model, preserving useful failure context without unbounded history growth.
+// Module purpose: This module retains bounded project diagnostics as a queryable read model, preserving useful failure
+// context without unbounded history growth.
 export module recode.runtime.projections.diagnostics;
 
 import std;

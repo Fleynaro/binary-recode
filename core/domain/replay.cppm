@@ -1,4 +1,6 @@
-// Module purpose: This module defines opaque trace replay positions that preserve sequence and step identity even when timelines have gaps. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
+// Module purpose: This module defines opaque trace replay positions that preserve sequence and step identity even when
+// timelines have gaps. Keeping this vocabulary in core lets services and persistence exchange the same meaning without
+// coupling values to project lifecycle or native implementations.
 export module recode.core.replay;
 
 import std;

@@ -1,4 +1,6 @@
-// Module purpose: This module defines basic-block ranges and control-flow membership within analyzed functions. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
+// Module purpose: This module defines basic-block ranges and control-flow membership within analyzed functions. Keeping
+// this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project
+// lifecycle or native implementations.
 export module recode.core.basic_block;
 
 import std;

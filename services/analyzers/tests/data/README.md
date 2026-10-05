@@ -24,7 +24,20 @@ their sources.
   linker with `/NODEFAULTLIB`, `/OPT:NOREF`, `/OPT:NOICF`, and `/DEBUG:FULL`.
 - `test_analyzers_integration.exe` and its PDB are generated inputs, not runtime
   report data.
+- [`hypothesis_f10_fixture.cpp`](hypothesis_f10_fixture.cpp) and
+  [`build_hypothesis_f10_fixture.bat`](build_hypothesis_f10_fixture.bat) define
+  a separate no-PDB, no-CRT caller/callee PE fixture. The caller forwards a
+  pointer to a `noinline` callee, the callee reads its 32-bit field at `+0x20`,
+  and the result returns through the normal x64 integer ABI. A volatile
+  module-local result witness keeps the optimized caller as a native CALL
+  instead of allowing tail-call conversion. The independent binary prevents
+  changes to this file from perturbing the broad analyzer integration image
+  and its existing address-sensitive goldens. The project-test CMake target
+  invokes the build script into the build tree, so a clean checkout never
+  needs a checked-in generated executable or PDB.
 
 The fixture has no graphics, network, timing, randomness, templates, or
 third-party dependencies. `GetTickCount` is retained only as an imported API
 reference; the test never executes the fixture.
+
+F10 multi-support update (2026-10-05): the dedicated callee reads its `+0x20` member twice through a volatile pointer, compelling MSVC to retain two separate four-byte loads in the optimized PE. The project integration test uses those exact operations to check independent field recipes and withdrawable support; the fixture is still never executed and remains no-PDB/no-CRT.

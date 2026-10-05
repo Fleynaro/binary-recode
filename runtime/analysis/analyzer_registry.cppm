@@ -1,4 +1,5 @@
-// Module purpose: This module rejects duplicate analyzer IDs, validates prerequisites, and orders analyzers by dependency and priority so the scheduler receives a coherent run plan.
+// Module purpose: This module rejects duplicate analyzer IDs, validates prerequisites, and orders analyzers by
+// dependency and priority so the scheduler receives a coherent run plan.
 export module recode.runtime.analysis.registry;
 
 import std;

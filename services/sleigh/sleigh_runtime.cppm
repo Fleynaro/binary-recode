@@ -54,6 +54,11 @@ public:
     /// Returns the processor register name for one exact storage range, or an empty string.
     [[nodiscard]] std::string register_name(std::string_view space_name, std::uint64_t offset, std::uint32_t size);
 
+    /// Resolves one named processor register to exact byte-addressed storage, or returns no value when it is absent.
+    /// @param name Processor register name as declared by the loaded SLA.
+    /// @return Exact register address-space/offset/size storage, or no value for an unsupported name.
+    [[nodiscard]] std::optional<Varnode> register_storage(std::string_view name);
+
 private:
     class Implementation;
     std::unique_ptr<Implementation> implementation_;

@@ -1,4 +1,5 @@
-// Module purpose: This module defines project paths, load options, artifacts, and resources before a session acquires them.
+// Module purpose: This module defines project paths, load options, artifacts, and resources before a session acquires
+// them.
 export module recode.runtime.project.config;
 
 import std;

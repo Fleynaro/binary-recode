@@ -124,6 +124,27 @@ flowchart TD
 
 The SSA graph below uses the structured operation and Varnode provenance captured from the native analysis. The full native Varnode inventory follows as text.
 
+#### Native High Control-Flow Graph
+
+This is the transformed native graph that owns SSA operations. It is reported separately from the decoded machine CFG above because block boundaries and edge order can differ.
+
+```mermaid
+flowchart TD
+  high_block_0["High block 0 · 0x0000000000004100"]
+```
+
+#### High CFG block inventory
+
+| Block | Address space | Entry address |
+| ---: | --- | --- |
+| 0 | `ram` | `0x0000000000004100` |
+
+#### High CFG edge inventory
+
+| Source | Target | Outgoing slot | Incoming slot | Native flags |
+| ---: | ---: | ---: | ---: | --- |
+| _none_ |  |  |  |  |
+
 ### High P-Code SSA graph
 
 Each operation is connected to its input and output Varnode. Node IDs are the native per-result creation/sequence IDs; addresses identify the source instruction.
@@ -187,14 +208,14 @@ flowchart LR
 
 #### Operation inventory
 
-| Sequence | Origin address | Opcode | Inputs | Output |
-| ---: | --- | --- | --- | --- |
-| 0 | `0x0000000000004100` | `load` | v1, v16 | v0 |
-| 1 | `0x0000000000004100` | `+` | v0, v17 | v3 |
-| 2 | `0x0000000000004100` | `store` | v6, v16, v3 | _none_ |
-| 3 | `0x0000000000004100` | `load` | v10, v16 | v9 |
-| 4 | `0x0000000000004100` | `copy` | v9 | v12 |
-| 5 | `0x0000000000004100` | `return` | v14, v12 | _none_ |
+| Sequence | Origin address | Opcode | Parent block | Inputs / phi predecessor edges | Output |
+| ---: | --- | --- | ---: | --- | --- |
+| 0 | `0x0000000000004100` | `load` | 0 | v1, v16 | v0 |
+| 1 | `0x0000000000004100` | `+` | 0 | v0, v17 | v3 |
+| 2 | `0x0000000000004100` | `store` | 0 | v6, v16, v3 | _none_ |
+| 3 | `0x0000000000004100` | `load` | 0 | v10, v16 | v9 |
+| 4 | `0x0000000000004100` | `copy` | 0 | v9 | v12 |
+| 5 | `0x0000000000004100` | `return` | 0 | v14, v12 | _none_ |
 
 #### Varnode inventory
 

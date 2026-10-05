@@ -1,3 +1,6 @@
+// Module purpose: This module defines the analyzer's portable address, event, listing, function, proposal, and option
+// values. Its records preserve discovery evidence before legacy normalization so runtime adapters can publish
+// alternatives without coupling the analyzer to project storage.
 export module analyzer_types;
 
 import std;
@@ -165,6 +168,24 @@ struct Function {
     bool signature_committed{};
     bool parameter_id_complete{};
     bool switch_recovered{};
+};
+
+/// Retains one discovered function interpretation before the legacy selected map trims overlapping body ranges.
+struct FunctionCandidateProposal final {
+    /// Candidate entry address used to group competing function-body interpretations.
+    Address entry{};
+    /// Name observed alongside this proposal; downstream identity treats it as separate evidence from the body.
+    std::string name;
+    /// Complete pre-carving body ranges proposed by the active analyzer.
+    std::vector<AddressRange> body_ranges;
+    /// Decoded instruction starts belonging to the proposed body before selected-map overlap normalization.
+    std::vector<Address> instruction_starts;
+    /// Analyzer or explicit adapter identity that supplied this candidate evidence.
+    std::string producer;
+    /// Stable compiled-SLA digest and PE-machine identity, recorded as derivation provenance rather than body meaning.
+    std::string decoder_identity;
+    /// Original decoded instruction bytes aligned with instruction_starts before legacy body carving.
+    std::vector<recode::core::FunctionInstructionEvidence> instruction_evidence;
 };
 
 /// Represents one explicitly defined data object in program memory.

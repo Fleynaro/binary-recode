@@ -5,14 +5,14 @@ This module owns the common analysis model and event-driven scheduler used by ev
 ## Navigation
 
 - [`CMakeLists.txt`](CMakeLists.txt) contributes all shared modules to `ReCode::AnalyzerShared` and includes [`test_support/`](test_support/) and [`tests/`](tests/).
-- [`src/analyzer_types.cppm`](src/analyzer_types.cppm) defines the observable address, listing, function, event, option, and result value types and re-exports [`../../pe_loader`](../../pe_loader) and [`../../sleigh_runtime`](../../sleigh_runtime).
+- [`src/analyzer_types.cppm`](src/analyzer_types.cppm) defines the observable address, listing, function, pre-carving `FunctionCandidateProposal`, exact decoded-byte evidence, machine-independent decoder filename, event, option, and result value types and re-exports [`../../pe_loader`](../../pe_loader) and [`../../sleigh_runtime`](../../sleigh_runtime).
 - [`src/analyzer_cancellation_token.cppm`](src/analyzer_cancellation_token.cppm) defines `CancellationToken` with atomic cooperative cancellation state.
 - [`src/analyzer_base.cppm`](src/analyzer_base.cppm) defines the abstract `Analyzer` callback contract.
-- [`src/analyzer_context.cppm`](src/analyzer_context.cppm) defines `AnalysisContext`, including PE/Sleigh ownership, disassembly, references, functions, CFGs, strings, symbols, datatype archives, address tables, embedded media, PDB records, signatures, and observable state mutation.
+- [`src/analyzer_context.cppm`](src/analyzer_context.cppm) defines `AnalysisContext`, including PE/Sleigh ownership, disassembly, references, the legacy selected function map, and a separate proposal list captured before duplicate-entry rejection and overlap carving with the exact decoded bytes for each instruction start, plus CFGs, strings, symbols, datatype archives, address tables, embedded media, PDB records, signatures, and observable state mutation.
 - [`src/analyzer_registry.cppm`](src/analyzer_registry.cppm) defines `AnalyzerRegistry` and duplicate-name validation.
 - [`src/analyzer_manager.cppm`](src/analyzer_manager.cppm) defines `AutoAnalysisManager` and its deterministic event scheduler. Built-in feature registration is supplied by [`../analyzer_builtin.cpp`](../analyzer_builtin.cpp) through the aggregate target adapter to avoid a module import cycle.
 - The shared analyzer target uses [`../../../runtime/telemetry.cppm`](../../../runtime/telemetry.cppm) for aggregate profile and per-analyzer spans; hot event/address loops are represented by counts rather than per-item spans.
 - [`test_support/analyzer_test_support.cppm`](test_support/analyzer_test_support.cppm) contains shared GoogleTest fixture helpers and test analyzers.
-- [`tests/function_body_tests.cppm`](tests/function_body_tests.cppm) verifies shared `AnalysisContext` body, CFG, overlap, thunk, flow-repair, string, signature, and shared-return behavior; its dedicated PE/oracle is under [`tests/data/`](tests/data/).
+- [`tests/function_body_tests.cppm`](tests/function_body_tests.cppm) verifies shared `AnalysisContext` body, CFG, candidate survival before overlap carving, duplicate-entry producer provenance, thunk, flow-repair, string, signature, and shared-return behavior; its dedicated PE/oracle is under [`tests/data/`](tests/data/).
 
 Feature-specific implementations are sibling directories under [`../`](../), and their tests and fixture data remain isolated from this shared runtime.

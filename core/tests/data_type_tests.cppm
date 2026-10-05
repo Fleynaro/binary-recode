@@ -1,4 +1,5 @@
-// Module purpose: This module verifies data-type descriptor invariants and canonical serialization behavior. The checks protect the shared core contracts that runtime persistence and analysis depend on.
+// Module purpose: This module verifies data-type descriptor invariants and canonical serialization behavior. The checks
+// protect the shared core contracts that runtime persistence and analysis depend on.
 module;
 
 #include <gtest/gtest.h>

@@ -1,4 +1,5 @@
-// Module purpose: This module parses bounded HTTP request heads into validated values, making framing and size checks testable without sockets or RPC dispatch.
+// Module purpose: This module parses bounded HTTP request heads into validated values, making framing and size checks
+// testable without sockets or RPC dispatch.
 export module recode.runtime.rpc.http.request_parser;
 
 import std;

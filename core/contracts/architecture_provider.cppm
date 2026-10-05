@@ -1,4 +1,6 @@
-// Module purpose: This module declares the provider boundary for processor architecture and language specifications. It keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without changing the core interface.
+// Module purpose: This module declares the provider boundary for processor architecture and language specifications. It
+// keeps shared callers independent of runtime infrastructure so implementations can be composed or replaced without
+// changing the core interface.
 export module recode.core.contracts.architecture_provider;
 
 import std;

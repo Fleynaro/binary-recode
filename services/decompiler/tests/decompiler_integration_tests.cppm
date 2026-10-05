@@ -84,8 +84,8 @@ TEST(DecompilerLowPcode, DecompilesArithmeticOperationsDirectly) {
 }
 
 /// Verifies that typed pointer parameters and canonical memory-space operands survive direct Low P-Code emission.
-/// The provider uses LOAD, INT_ADD, STORE, a second LOAD, COPY, and RETURN with no Sleigh decoder; retaining both
-/// memory operations in the raw record and producing a C function checks the side-effecting native analysis path.
+/// The provider uses LOAD, INT_ADD, STORE, a second LOAD, COPY, and RETURN with no Sleigh decoder; checking native
+/// High P-Code selectors and producing a C function covers both the analysis path and its lossless graph boundary.
 TEST(DecompilerLowPcode, DecompilesLoadAndStoreDirectly) {
     constexpr std::uint64_t entry = 0x4100;
     std::vector<PcodeOperation> operations{
@@ -125,6 +125,16 @@ TEST(DecompilerLowPcode, DecompilesLoadAndStoreDirectly) {
     EXPECT_EQ(std::ranges::count(result.raw_instructions.front().pcode, PcodeOpcode::load, &PcodeOperation::opcode), 2);
     EXPECT_EQ(std::ranges::count(result.raw_instructions.front().pcode, PcodeOpcode::store, &PcodeOperation::opcode),
               1);
+    const auto captured_memory_operations = std::ranges::count_if(result.pcode_provenance, [](const auto& operation) {
+        return operation.opcode == "LOAD" || operation.opcode == "load" || operation.opcode == "STORE" ||
+               operation.opcode == "store";
+    });
+    EXPECT_GE(captured_memory_operations, 1);
+    for (const auto& operation : result.pcode_provenance) {
+        if (operation.opcode == "LOAD" || operation.opcode == "load" || operation.opcode == "STORE" ||
+            operation.opcode == "store")
+            EXPECT_EQ(operation.memory_space, std::optional<std::string>{"ram"});
+    }
     EXPECT_NE(result.c_source.find("pcode_memory"), std::string::npos);
     EXPECT_NE(result.c_source.find("return"), std::string::npos);
     report::verify_function_report("DirectLowPcodeLoadStoreEndToEnd",
@@ -603,6 +613,68 @@ TEST(DecompilerExamples, Example2BsearchEndToEnd) {
     Decompiler decompiler(std::move(architecture), std::move(providers));
     const DecompilationResult result =
         decompiler.decompile(FunctionDescription{"bsearch", 0x14170ca74, 0x14170ca74 + function_bytes.size(), true});
+
+    // The High CFG table is the graph that owns SSA blocks; checking reciprocal slots here protects phi routing from
+    // accidentally using the separately decoded machine CFG or a display-order reconstruction.
+    ASSERT_FALSE(result.high_control_flow_blocks.empty());
+    ASSERT_FALSE(result.high_control_flow_edges.empty());
+    std::set<std::uint32_t> high_block_ids;
+    for (const auto& block : result.high_control_flow_blocks)
+        EXPECT_TRUE(high_block_ids.insert(block.id).second);
+    std::set<std::pair<std::uint32_t, std::uint32_t>> high_outgoing_slots;
+    std::set<std::pair<std::uint32_t, std::uint32_t>> high_incoming_slots;
+    std::size_t captured_cbranch_edge_count = 0U;
+    for (const auto& edge : result.high_control_flow_edges) {
+        EXPECT_TRUE(high_block_ids.contains(edge.source_block));
+        EXPECT_TRUE(high_block_ids.contains(edge.target_block));
+        EXPECT_TRUE(high_outgoing_slots.emplace(edge.source_block, edge.outgoing_ordinal).second);
+        EXPECT_TRUE(high_incoming_slots.emplace(edge.target_block, edge.incoming_ordinal).second);
+        if (edge.condition_state == recode::core::DecompilationHighControlFlowConditionState::cbranch) {
+            ++captured_cbranch_edge_count;
+            ASSERT_TRUE(edge.branch_condition_value.has_value());
+            ASSERT_TRUE(edge.condition_boolean_flip.has_value());
+            ASSERT_TRUE(edge.fallthrough_when_true.has_value());
+            // Ghidra's `beginOpAll` exports alive PcodeOps, while CFG terminators can remain available only through
+            // their BlockBasic after optimization. The condition Varnode must still exist in the captured DFG.
+            EXPECT_TRUE(std::ranges::any_of(result.varnode_provenance, [&](const auto& value) {
+                return value.create_index == *edge.branch_condition_value;
+            }));
+        } else if (edge.condition_state == recode::core::DecompilationHighControlFlowConditionState::no_condition) {
+            EXPECT_FALSE(edge.branch_condition_value.has_value());
+            EXPECT_FALSE(edge.native_true_edge.has_value());
+            EXPECT_FALSE(edge.condition_boolean_flip.has_value());
+            EXPECT_FALSE(edge.fallthrough_when_true.has_value());
+        }
+    }
+    EXPECT_GT(captured_cbranch_edge_count, 0U)
+        << "the bsearch fixture must exercise native CBRANCH operand and polarity capture";
+
+    // Each MULTIEQUAL operand stays indexed by its native input ordinal and names the exact reciprocal CFG edge.
+    std::size_t phi_operation_count = 0U;
+    for (const auto& operation : result.pcode_provenance) {
+        if (operation.opcode != "MULTIEQUAL") {
+            EXPECT_TRUE(operation.phi_inputs.empty());
+            continue;
+        }
+        ++phi_operation_count;
+        ASSERT_TRUE(operation.parent_block.has_value());
+        ASSERT_EQ(operation.phi_inputs.size(), operation.input_varnodes.size());
+        for (std::size_t operand = 0; operand < operation.phi_inputs.size(); ++operand) {
+            const auto& phi_input = operation.phi_inputs[operand];
+            EXPECT_EQ(phi_input.operand_ordinal, operand);
+            ASSERT_TRUE(phi_input.predecessor_block.has_value());
+            ASSERT_TRUE(phi_input.predecessor_outgoing_ordinal.has_value());
+            ASSERT_TRUE(phi_input.incoming_ordinal.has_value());
+            bool matching_high_edge_found = false;
+            for (const auto& edge : result.high_control_flow_edges)
+                if (edge.source_block == *phi_input.predecessor_block && edge.target_block == *operation.parent_block &&
+                    edge.outgoing_ordinal == *phi_input.predecessor_outgoing_ordinal &&
+                    edge.incoming_ordinal == *phi_input.incoming_ordinal)
+                    matching_high_edge_found = true;
+            EXPECT_TRUE(matching_high_edge_found);
+        }
+    }
+    EXPECT_GT(phi_operation_count, 0U) << "the bsearch loop must exercise native MULTIEQUAL predecessor capture";
 
     report::verify_function_report("Example2BsearchEndToEnd", "Example 2: the complete x64 bsearch implementation.",
                                    "addrsize=2, opsize=1, rexprefix=0, longMode=1", 0x14170ca74, function_bytes,

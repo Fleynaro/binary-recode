@@ -667,6 +667,72 @@ static void write_high_pcode_graph(std::ostream& output, const DecompilationResu
     std::unordered_map<std::uint32_t, const VarnodeProvenance*> varnodes;
     for (const auto& varnode : result.varnode_provenance)
         varnodes.emplace(varnode.create_index, &varnode);
+    /// Formats a possibly unavailable graph-local identity without converting unknown into a numeric sentinel.
+    /// @param value Optional block or edge identity to write into the readable regression report.
+    const auto optional_id = [](const auto& value) { return value ? std::to_string(*value) : std::string{"unknown"}; };
+    output << "#### Native High Control-Flow Graph\n\n"
+           << "This is the transformed native graph that owns SSA operations. It is reported separately from the "
+              "decoded machine CFG above because block boundaries and edge order can differ.\n\n"
+           << "```mermaid\nflowchart TD\n";
+    for (const auto& block : result.high_control_flow_blocks) {
+        const auto label = std::format("High block {} В· {}", block.id,
+                                       block.entry_address ? address_text(*block.entry_address) : "entry unknown");
+        output << "  high_block_" << block.id << "[\"" << mermaid_label(label) << "\"]\n";
+    }
+    for (const auto& edge : result.high_control_flow_edges) {
+        std::string label = std::format("out {} / in {}", edge.outgoing_ordinal, edge.incoming_ordinal);
+        if (edge.back_edge)
+            label += " В· back";
+        if (edge.loop_edge)
+            label += " В· loop";
+        if (edge.irreducible)
+            label += " В· irreducible";
+        if (edge.goto_edge)
+            label += " В· goto";
+        if (edge.loop_exit)
+            label += " В· loop exit";
+        if (edge.default_switch)
+            label += " В· switch default";
+        output << "  high_block_" << edge.source_block << " -->|\"" << mermaid_label(label) << "\"| high_block_"
+               << edge.target_block << '\n';
+    }
+    output << "```\n\n#### High CFG block inventory\n\n"
+           << "| Block | Address space | Entry address |\n"
+           << "| ---: | --- | --- |\n";
+    for (const auto& block : result.high_control_flow_blocks)
+        output << "| " << block.id << " | `" << markdown_cell(block.address_space) << "` | "
+               << (block.entry_address ? "`" + address_text(*block.entry_address) + "`" : "_unknown_") << " |\n";
+    if (result.high_control_flow_blocks.empty())
+        output << "| _none_ |  |  |\n";
+    output << "\n#### High CFG edge inventory\n\n"
+           << "| Source | Target | Outgoing slot | Incoming slot | Native flags |\n"
+           << "| ---: | ---: | ---: | ---: | --- |\n";
+    for (const auto& edge : result.high_control_flow_edges) {
+        std::vector<std::string_view> flags;
+        if (edge.back_edge)
+            flags.push_back("back");
+        if (edge.loop_edge)
+            flags.push_back("loop");
+        if (edge.irreducible)
+            flags.push_back("irreducible");
+        if (edge.goto_edge)
+            flags.push_back("goto");
+        if (edge.loop_exit)
+            flags.push_back("loop-exit");
+        if (edge.default_switch)
+            flags.push_back("switch-default");
+        std::string flag_text;
+        for (const auto flag : flags) {
+            if (!flag_text.empty())
+                flag_text += ", ";
+            flag_text += flag;
+        }
+        output << "| " << edge.source_block << " | " << edge.target_block << " | " << edge.outgoing_ordinal << " | "
+               << edge.incoming_ordinal << " | " << (flag_text.empty() ? "_none_" : flag_text) << " |\n";
+    }
+    if (result.high_control_flow_edges.empty())
+        output << "| _none_ |  |  |  |  |\n";
+    output << "\n";
     output << "### High P-Code SSA graph\n\n"
            << "Each operation is connected to its input and output Varnode. Node IDs are the native per-result "
               "creation/sequence IDs; addresses identify the source instruction.\n\n"
@@ -698,8 +764,8 @@ static void write_high_pcode_graph(std::ostream& output, const DecompilationResu
            << "- **Operations:** " << result.pcode_provenance.size() << "\n"
            << "- **Varnodes:** " << result.varnode_provenance.size() << "\n\n"
            << "#### Operation inventory\n\n"
-           << "| Sequence | Origin address | Opcode | Inputs | Output |\n"
-           << "| ---: | --- | --- | --- | --- |\n";
+           << "| Sequence | Origin address | Opcode | Parent block | Inputs / phi predecessor edges | Output |\n"
+           << "| ---: | --- | --- | ---: | --- | --- |\n";
     for (const auto* operation_pointer : ordered_operations) {
         const auto& operation = *operation_pointer;
         std::string inputs;
@@ -708,8 +774,19 @@ static void write_high_pcode_graph(std::ostream& output, const DecompilationResu
                 inputs += ", ";
             inputs += "v" + std::to_string(input);
         }
+        std::string phi_routes;
+        for (const auto& phi_input : operation.phi_inputs) {
+            if (!phi_routes.empty())
+                phi_routes += ", ";
+            phi_routes += std::to_string(phi_input.operand_ordinal) + "<-b" + optional_id(phi_input.predecessor_block) +
+                          "/out" + optional_id(phi_input.predecessor_outgoing_ordinal) + "/in" +
+                          optional_id(phi_input.incoming_ordinal);
+        }
+        if (!phi_routes.empty())
+            inputs += " (" + phi_routes + ")";
         output << "| " << operation.sequence << " | `" << address_text(operation.address) << "` | `"
-               << markdown_cell(operation.opcode) << "` | " << (inputs.empty() ? "_none_" : inputs) << " | "
+               << markdown_cell(operation.opcode) << "` | " << optional_id(operation.parent_block) << " | "
+               << (inputs.empty() ? "_none_" : inputs) << " | "
                << (operation.output_varnode ? "v" + std::to_string(*operation.output_varnode) : "_none_") << " |\n";
     }
     output << "\n#### Varnode inventory\n\n"

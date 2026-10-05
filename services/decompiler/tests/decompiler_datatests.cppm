@@ -1106,6 +1106,43 @@ TEST(DecompilerDatatests, PortedCallsAndPrototypes) {
     expect_contains(result.c_source, "return");
 }
 
+/// Exercises a provider-supplied fixed-parameter boundary and confirms the native signature retains its ellipsis.
+/// Original contract: Ghidra `PrototypePieces.firstVarArgSlot` marks the first optional argument position.
+TEST(DecompilerDatatests, ProviderVariadicFunctionSignature) {
+    const std::uint64_t entry = 0x40b100;
+    const std::vector<std::uint8_t> bytes{0x89, 0xc8, 0xc3}; // Return the fixed first argument unchanged.
+    PrototypeDescription prototype =
+        make_prototype("__cdecl", "int32", Storage{"register", 0, 4},
+                       {PrototypeParameterDescription{"fixed_value", "int32", Storage{"register", 8, 4}}});
+    prototype.variadic = true;
+    const auto metadata =
+        make_metadata({{entry, "variadic_root", ""}}, {integer_type("int32", 4, true)}, {{entry, prototype}});
+    const DecompilationResult result = decompile_embedded(entry, bytes, bytes.size(), "variadic_root", metadata);
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "fixed_value");
+    expect_contains(result.c_source, "...");
+}
+
+/// Verifies native prototype metadata preserves an indirect logical value stored behind its ABI pointer.
+/// Original contract: Ghidra `ParameterPieces::indirectstorage` marks storage as a pointer to the true parameter.
+TEST(DecompilerDatatests, ProviderIndirectStorageParameter) {
+    const std::uint64_t entry = 0x40b200;
+    const std::vector<std::uint8_t> bytes{0x8b, 0x01, 0xc3}; // Return the int32 value addressed by RCX.
+    PrototypeDescription prototype =
+        make_prototype("__cdecl", "int32", Storage{"register", 0, 4},
+                       {PrototypeParameterDescription{"indirect_value", "int32", Storage{"register", 8, 8}}});
+    prototype.parameters.front().indirect_storage = true;
+    const auto metadata =
+        make_metadata({{entry, "indirect_storage_root", ""}}, {integer_type("int32", 4, true)}, {{entry, prototype}});
+    const DecompilationResult result =
+        decompile_embedded(entry, bytes, bytes.size(), "indirect_storage_root", metadata);
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "indirect_value");
+    expect_contains(result.c_source, "return");
+}
+
 /// Exercises symbol namespace materialization independently of function metadata.
 /// Original source: `Ghidra/Features/Decompiler/src/decompile/datatests/namespace.xml`.
 TEST(DecompilerDatatests, PortedNamespaceAndSymbols) {

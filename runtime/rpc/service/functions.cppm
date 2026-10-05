@@ -1,4 +1,5 @@
-// Module purpose: This module implements function metadata and prototype endpoints, CFG and instruction queries, decompiler results, and related function operations using borrowed project snapshots.
+// Module purpose: This module implements function metadata and prototype endpoints, CFG and instruction queries,
+// decompiler results, and related function operations using borrowed project snapshots.
 export module recode.runtime.rpc.service.functions;
 
 import recode.core;
@@ -6,6 +7,7 @@ import recode.runtime.api.project;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.source.generated_function_artifact;
+import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.telemetry;
 import std;
@@ -19,6 +21,91 @@ using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
 using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
+using recode::runtime::rpc::service::source::GeneratedSourceRepository;
+
+/// Keeps a bounded set of immutable hypothesis query epochs alive while clients page or compare read results.
+/// Leases are intentionally process-local; durable historical reconstruction is owned by event/history storage.
+class HypothesisSnapshotLeaseRegistry final {
+    /// One query epoch retained until its idle lease expires or capacity pressure evicts it.
+    struct Lease final {
+        /// Immutable registry/query object captured at the leased revision.
+        std::shared_ptr<const core::contracts::IHypothesisQuery> query;
+        /// Project revision used to deduplicate same-epoch requests within one active project.
+        std::uint64_t revision{};
+        /// Idle expiry refreshed whenever the lease is used by a request.
+        std::chrono::steady_clock::time_point expires_at;
+    };
+
+public:
+    /// Retains or refreshes the exact query epoch and returns its opaque client token.
+    /// @param query Immutable query object captured from the project projection.
+    /// @return Snapshot token shared by requests for the same retained revision.
+    [[nodiscard]] std::string retain(std::shared_ptr<const core::contracts::IHypothesisQuery> query) {
+        const auto now = std::chrono::steady_clock::now();
+        std::scoped_lock lock{mutex_};
+        prune_expired(now);
+        const auto revision = query->revision().value;
+        for (auto& [snapshot_id, lease] : leases_) {
+            if (lease.revision == revision) {
+                lease.expires_at = now + idle_lifetime;
+                return snapshot_id;
+            }
+        }
+        if (leases_.size() >= maximum_leases) {
+            auto oldest = leases_.begin();
+            for (auto candidate = std::next(leases_.begin()); candidate != leases_.end(); ++candidate)
+                if (candidate->second.expires_at < oldest->second.expires_at)
+                    oldest = candidate;
+            leases_.erase(oldest);
+        }
+        const auto snapshot_id = "hsl1." + std::to_string(revision) + "." + std::to_string(next_id_++);
+        leases_.emplace(snapshot_id, Lease{std::move(query), revision, now + idle_lifetime});
+        return snapshot_id;
+    }
+
+    /// Resolves a live snapshot token and refreshes its bounded idle lifetime.
+    /// @param snapshot_id Client token returned by an earlier hypothesis response.
+    /// @return The exact immutable query epoch, or an empty pointer after expiry, eviction, or an unknown token.
+    [[nodiscard]] std::shared_ptr<const core::contracts::IHypothesisQuery> resolve(std::string_view snapshot_id) {
+        const auto now = std::chrono::steady_clock::now();
+        std::scoped_lock lock{mutex_};
+        prune_expired(now);
+        const auto found = leases_.find(std::string{snapshot_id});
+        if (found == leases_.end())
+            return {};
+        found->second.expires_at = now + idle_lifetime;
+        return found->second.query;
+    }
+
+    /// Drops every lease when the backend closes or replaces its active project.
+    void clear() {
+        std::scoped_lock lock{mutex_};
+        leases_.clear();
+    }
+
+private:
+    /// Removes idle-expired epochs before admitting or resolving a snapshot token.
+    /// @param now Monotonic time captured once by the public operation.
+    void prune_expired(std::chrono::steady_clock::time_point now) {
+        for (auto lease = leases_.begin(); lease != leases_.end();) {
+            if (lease->second.expires_at <= now)
+                lease = leases_.erase(lease);
+            else
+                ++lease;
+        }
+    }
+
+    /// Maximum number of immutable project epochs held for cross-request queries.
+    static constexpr std::size_t maximum_leases{8U};
+    /// Idle expiration bound that allows active paging without retaining stale epochs indefinitely.
+    static constexpr std::chrono::minutes idle_lifetime{10};
+    /// Protects lease lookup, refresh, eviction, and project-close cleanup.
+    std::mutex mutex_;
+    /// Live snapshot tokens and the immutable query objects that keep their store epochs alive.
+    std::map<std::string, Lease> leases_;
+    /// Monotonic disambiguator prevents a new process-local lease from reusing an earlier token.
+    std::uint64_t next_id_{1U};
+};
 
 /// Provides function snapshots and narrow DTO, lookup, and address conversion callbacks.
 /// Snapshot references and mutable state are borrowed from BackendService and require its request lock to remain held
@@ -69,10 +156,151 @@ struct FunctionRpcContext final {
     std::function<void()> refresh_model;
     /// Callback that builds the RPC result for a data-type mutation.
     std::function<JsonValue(std::string, std::uint64_t, std::string)> type_mutation_result;
+    /// Shared process-local query-epoch leases used across per-request function service instances.
+    std::shared_ptr<HypothesisSnapshotLeaseRegistry> hypothesis_snapshot_leases{
+        std::make_shared<HypothesisSnapshotLeaseRegistry>()};
 };
 
 /// Owns function search, address, CFG, instruction-range, and dependency RPC endpoints.
 class FunctionRpcService final {
+    /// Binds a continuation cursor to one immutable identity and registry revision.
+    struct HypothesisPayloadCursor final {
+        /// Snapshot revision captured before the first payload chunk was returned.
+        std::uint64_t revision{};
+        /// Byte offset of the next payload chunk in the opaque canonical payload.
+        std::size_t offset{};
+        /// Stable hypothesis ID whose canonical payload is being paged.
+        std::string hypothesis_id;
+        /// Lease that pins the immutable registry epoch referenced by this cursor.
+        std::string snapshot_id;
+    };
+
+    /// Binds a typed graph-section cursor to one graph identity and project revision.
+    struct HypothesisGraphPageCursor final {
+        /// Snapshot revision captured before the first structured graph page was returned.
+        std::uint64_t revision{};
+        /// Index of the next typed record in the named graph section.
+        std::size_t offset{};
+        /// Immutable graph identity whose section is being paged.
+        std::string hypothesis_id;
+        /// Exact graph section bound to this continuation token.
+        std::string section;
+        /// Lease that pins the immutable registry epoch referenced by this cursor.
+        std::string snapshot_id;
+    };
+
+    /// Binds one ABI endpoint field-access page to the endpoint identity, project revision, and snapshot lease.
+    struct HypothesisEndpointFieldAccessCursor final {
+        /// Snapshot revision represented by the first access page.
+        std::uint64_t revision{};
+        /// Index of the next access candidate in exact graph-operation order.
+        std::size_t offset{};
+        /// ABI argument endpoint whose callee graph is queried.
+        std::string endpoint_id;
+        /// Lease that pins the immutable hypothesis epoch used by the query.
+        std::string snapshot_id;
+    };
+
+    /// Binds a direct support-explanation page to one hypothesis and project revision.
+    struct HypothesisExplainCursor final {
+        /// Snapshot revision represented by the first explanation page.
+        std::uint64_t revision{};
+        /// Index of the next stable derivation ID in the conclusion index.
+        std::size_t offset{};
+        /// Immutable hypothesis whose direct recipes are being explained.
+        std::string hypothesis_id;
+        /// Lease that pins the immutable registry epoch referenced by this cursor.
+        std::string snapshot_id;
+    };
+
+    /// Tracks one hypothesis branch while a bounded depth-first explanation is paged.
+    enum class HypothesisExpansionPhase : std::uint8_t {
+        /// The hypothesis summary has not been emitted yet.
+        hypothesis,
+        /// The next alternative recipe for this conclusion should be inspected.
+        recipe,
+        /// The current recipe's premises are being visited in their recorded order.
+        premise
+    };
+
+    /// Stores enough traversal state to resume one branch without serializing the full proof graph.
+    struct HypothesisExpansionFrame final {
+        /// Stable hypothesis whose direct proof alternatives are being walked.
+        std::string hypothesis_id;
+        /// Premise-edge depth from the requested root; the root is depth zero.
+        std::size_t depth{};
+        /// First recipe offset not yet emitted for this conclusion.
+        std::size_t next_recipe_offset{};
+        /// First premise index not yet visited in the currently emitted recipe.
+        std::size_t next_premise_offset{};
+        /// Operation the traversal must resume for this hypothesis.
+        HypothesisExpansionPhase phase{HypothesisExpansionPhase::hypothesis};
+    };
+
+    /// Binds a recursive explanation continuation to one root, depth cap, revision, and bounded stack.
+    struct HypothesisExpansionCursor final {
+        /// Project event revision represented by every item in the continued explanation.
+        std::uint64_t revision{};
+        /// Maximum premise depth selected by the first request.
+        std::size_t max_depth{};
+        /// Number of explanation items emitted before this continuation.
+        std::size_t offset{};
+        /// Whether any branch was stopped by the configured depth cap before this page.
+        bool truncated_by_depth{};
+        /// Exact root hypothesis whose proof tree is being expanded.
+        std::string root_id;
+        /// Depth-first frames from the root through the next pending hypothesis branch.
+        std::vector<HypothesisExpansionFrame> frames;
+        /// Lease that pins the immutable registry epoch referenced by this cursor.
+        std::string snapshot_id;
+    };
+
+    /// Binds a direct dependency page to one hypothesis, relation kind, and project revision.
+    struct HypothesisDependencyCursor final {
+        /// Snapshot revision represented by the first dependency page.
+        std::uint64_t revision{};
+        /// Index of the next stable dependency reference in its relation-specific index.
+        std::size_t offset{};
+        /// Relation kind selected for the original request.
+        std::string mode;
+        /// Owner, conclusion, or evidence premise whose direct references are listed.
+        std::string hypothesis_id;
+        /// Lease that pins the immutable registry epoch referenced by this cursor.
+        std::string snapshot_id;
+    };
+
+    /// Binds a subject candidate page to its exact optional filters and project revision.
+    struct HypothesisCandidatesCursor final {
+        /// Snapshot revision represented by the first candidate page.
+        std::uint64_t revision{};
+        /// Index of the next filtered proposition in stable hypothesis-ID order.
+        std::size_t offset{};
+        /// Exact semantic subject selected for the candidate query.
+        std::string subject;
+        /// Optional versioned-kind filter included in the first page request.
+        std::optional<std::string> kind;
+        /// Optional exact scope filter included in the first page request.
+        std::optional<std::string> scope;
+        /// Lease that pins the immutable registry epoch referenced by this cursor.
+        std::string snapshot_id;
+    };
+
+    /// Couples a response token to the immutable query view it names.
+    struct ResolvedHypothesisSnapshot final {
+        /// Client-visible lease token echoed across hypothesis endpoints.
+        std::string snapshot_id;
+        /// Query object whose registry and revision remain immutable for the lease lifetime.
+        std::shared_ptr<const core::contracts::IHypothesisQuery> query;
+    };
+
+    /// Separates the lease identity from one versioned endpoint-specific cursor body.
+    struct HypothesisCursorEnvelope final {
+        /// Snapshot lease whose immutable query epoch the inner cursor resumes.
+        std::string snapshot_id;
+        /// Existing endpoint cursor body containing its specific ID, filter, and offset.
+        std::string inner_cursor;
+    };
+
 public:
     /// Creates an endpoint service over the active function snapshots and DTO callbacks.
     /// @param context RPC context containing the project services needed by this endpoint.
@@ -82,6 +310,1118 @@ public:
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue function_get(const JsonValue& params) const {
         return context_.function_metadata(context_.find_function(required_string(params, "functionId")));
+    }
+
+    /// Lists every body interpretation and body-owned name at one function entry.
+    /// @param params JSON-RPC parameter object containing `functionId`.
+    /// @return Revision-pinned candidate bodies, support state, and the current selection conflict.
+    /// @throws RpcError when no project is open or the requested compatibility function is unknown.
+    [[nodiscard]] JsonValue function_candidates(const JsonValue& params) const {
+        if (!context_.facade)
+            throw RpcError{-32001, "No project is open"};
+        const auto function = context_.find_function(required_string(params, "functionId"));
+        const auto listing = context_.facade->function_body_candidates_at(function.key.entry);
+        JsonValue::Array candidates;
+        candidates.reserve(listing.candidates.size());
+        for (const auto& candidate : listing.candidates) {
+            JsonValue::Array ranges;
+            ranges.reserve(candidate.body.body_ranges.size());
+            for (const auto& range : candidate.body.body_ranges)
+                ranges.push_back(
+                    object({{"start", context_.address_string(core::Address{function.key.entry.space, range.start})},
+                            {"endExclusive",
+                             context_.address_string(core::Address{function.key.entry.space, range.end_exclusive})}}));
+            JsonValue::Array instruction_starts;
+            instruction_starts.reserve(candidate.body.instruction_starts.size());
+            for (const auto address : candidate.body.instruction_starts)
+                instruction_starts.emplace_back(
+                    context_.address_string(core::Address{function.key.entry.space, address}));
+            JsonValue::Array names;
+            names.reserve(candidate.names.size());
+            for (const auto& name : candidate.names)
+                names.push_back(
+                    object({{"hypothesisId", name.id.value()}, {"name", name.name}, {"eligible", name.eligible}}));
+            candidates.push_back(object({{"candidateId", candidate.id.value()},
+                                         {"eligible", candidate.eligible},
+                                         {"bodyRanges", JsonValue{std::move(ranges)}},
+                                         {"instructionStarts", JsonValue{std::move(instruction_starts)}},
+                                         {"names", JsonValue{std::move(names)}}}));
+        }
+        JsonValue::Array conflicts;
+        conflicts.reserve(listing.selection.conflicting_candidates.size());
+        for (const auto& candidate : listing.selection.conflicting_candidates)
+            conflicts.emplace_back(candidate.value());
+        const JsonValue selected = listing.selection.selected_candidate
+                                       ? JsonValue{listing.selection.selected_candidate->value()}
+                                       : JsonValue{};
+        return object({{"functionId", function.key.entity.value()},
+                       {"entry", context_.address_string(function.key.entry)},
+                       {"revision", static_cast<std::int64_t>(listing.revision.value)},
+                       {"selectedCandidateId", selected},
+                       {"conflictingCandidateIds", JsonValue{std::move(conflicts)}},
+                       {"candidates", JsonValue{std::move(candidates)}}});
+    }
+
+    /// Returns one immutable hypothesis identity and a bounded chunk of its portable payload.
+    /// @param params JSON-RPC parameter object containing `hypothesisId` and optional `snapshot`, `cursor`, and
+    /// `maxBytes`.
+    /// @return Stable record metadata, a snapshot lease, and a Base64 payload page with a leased continuation cursor.
+    /// @throws RpcError when the project/record is unavailable, the cursor is malformed or stale, or the page
+    /// budget is invalid. Clients restart at the first page after a stale-snapshot error.
+    [[nodiscard]] JsonValue hypothesis_get(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.get", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "hypothesis"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto hypothesis_id = required_string(params, "hypothesisId");
+            std::optional<HypothesisPayloadCursor> cursor;
+            std::size_t offset = 0U;
+            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
+                if (!cursor_value->is_string())
+                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/get"};
+                cursor = parse_hypothesis_payload_cursor(cursor_value->string());
+                if (!cursor)
+                    throw RpcError{-32602, "cursor is malformed; restart payload retrieval from the first page"};
+                if (cursor->hypothesis_id != hypothesis_id)
+                    throw RpcError{-32602, "cursor belongs to a different hypothesis"};
+                offset = cursor->offset;
+            }
+            const auto snapshot = resolve_hypothesis_snapshot(
+                params, cursor && !cursor->snapshot_id.empty() ? std::optional<std::string_view>{cursor->snapshot_id}
+                                                               : std::nullopt);
+            const auto& query = snapshot.query;
+            const auto revision = query->revision();
+            if (cursor && cursor->revision != revision.value)
+                throw RpcError{-32009,
+                               "Cursor revision does not match its retained snapshot; restart payload retrieval"};
+
+            constexpr std::size_t default_page_bytes = 64U * 1024U;
+            constexpr std::size_t maximum_page_bytes = 1024U * 1024U;
+            std::size_t page_bytes = default_page_bytes;
+            if (const auto* requested = params.find("maxBytes"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_bytes)
+                    throw RpcError{-32602, "maxBytes must be an integer from 1 through 1048576"};
+                page_bytes = static_cast<std::size_t>(*integer);
+            }
+
+            const auto slice = query->hypothesis_payload_slice(core::HypothesisId{hypothesis_id}, offset, page_bytes);
+            if (!slice)
+                throw RpcError{-32602, offset == 0U ? "Unknown hypothesis ID"
+                                                    : "cursor offset is outside the hypothesis payload"};
+
+            JsonValue::Array required_references;
+            required_references.reserve(slice->required_references.size());
+            for (const auto& required : slice->required_references)
+                required_references.emplace_back(required.value());
+            const auto next_offset = offset + slice->chunk_bytes.size();
+            const auto next_cursor =
+                slice->has_more ? JsonValue{make_hypothesis_cursor_envelope(
+                                      snapshot.snapshot_id,
+                                      make_hypothesis_payload_cursor(slice->hypothesis_id, revision, next_offset))}
+                                : JsonValue{};
+            span.attribute("recode.hypothesis.kind", slice->kind);
+            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
+            span.attribute("recode.hypothesis.payload_bytes", static_cast<std::int64_t>(slice->payload_byte_count));
+            span.attribute("recode.hypothesis.page_bytes", static_cast<std::int64_t>(slice->chunk_bytes.size()));
+            span.attribute("recode.hypothesis.has_next_page", slice->has_more);
+            span.result("completed");
+            return object({{"hypothesisId", slice->hypothesis_id.value()},
+                           {"kind", slice->kind},
+                           {"subject", slice->subject.value()},
+                           {"scope", slice->scope.value()},
+                           {"requiredReferences", JsonValue{std::move(required_references)}},
+                           {"revision", static_cast<std::int64_t>(revision.value)},
+                           {"snapshotId", snapshot.snapshot_id},
+                           {"payloadBytes", static_cast<std::int64_t>(slice->payload_byte_count)},
+                           {"payloadOffset", static_cast<std::int64_t>(slice->byte_offset)},
+                           {"payloadEncoding", "base64"},
+                           {"payloadChunkBase64", base64_encode(slice->chunk_bytes)},
+                           {"nextCursor", next_cursor}});
+        } catch (...) {
+            span.fail("Hypothesis payload retrieval failed");
+            throw;
+        }
+    }
+
+    /// Returns one bounded page of typed nodes or edges from a retained High CFG/DFG hypothesis.
+    /// @param params JSON-RPC object containing `hypothesisId`, `section`, and optional `snapshot`, `cursor`, and
+    /// `pageSize`.
+    /// @return Typed graph records with a continuation cursor pinned to the exact project revision and section.
+    /// @throws RpcError when the graph/section is unavailable, the cursor is stale or foreign, or bounds are invalid.
+    [[nodiscard]] JsonValue hypothesis_graph_page(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.graph.page", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "hypothesis"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto hypothesis_id = required_string(params, "hypothesisId");
+            const auto section = required_string(params, "section");
+            const auto section_kind = parse_graph_section(section);
+            if (!section_kind)
+                throw RpcError{-32602, "section must name a supported High CFG/DFG collection"};
+
+            std::optional<HypothesisGraphPageCursor> cursor;
+            std::size_t offset = 0U;
+            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
+                if (!cursor_value->is_string())
+                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/graph/page"};
+                cursor = parse_hypothesis_graph_cursor(cursor_value->string());
+                if (!cursor)
+                    throw RpcError{-32602, "cursor is malformed; restart graph retrieval from the first page"};
+                if (cursor->hypothesis_id != hypothesis_id || cursor->section != section)
+                    throw RpcError{-32602, "cursor belongs to a different graph or section"};
+                offset = cursor->offset;
+            }
+            const auto snapshot = resolve_hypothesis_snapshot(
+                params, cursor && !cursor->snapshot_id.empty() ? std::optional<std::string_view>{cursor->snapshot_id}
+                                                               : std::nullopt);
+            const auto& query = snapshot.query;
+            const auto revision = query->revision();
+            if (cursor && cursor->revision != revision.value)
+                throw RpcError{-32009, "Cursor revision does not match its retained snapshot; restart graph retrieval"};
+
+            constexpr std::size_t default_page_size = 128U;
+            constexpr std::size_t maximum_page_size = 256U;
+            std::size_t page_size = default_page_size;
+            if (const auto* requested = params.find("pageSize"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_size)
+                    throw RpcError{-32602, "pageSize must be an integer from 1 through 256"};
+                page_size = static_cast<std::size_t>(*integer);
+            }
+
+            const auto page =
+                query->hypothesis_graph_page(core::HypothesisId{hypothesis_id}, *section_kind, offset, page_size);
+            if (!page) {
+                if (page.error().code == core::DiagnosticCode::resource_mismatch)
+                    throw RpcError{-32602, page.error().message};
+                throw_project_error(page.error());
+            }
+
+            JsonValue::Array items;
+            items.reserve(page->items.size());
+            constexpr std::size_t maximum_page_bytes = 1024U * 1024U;
+            constexpr std::size_t response_metadata_reserve = 512U;
+            std::size_t encoded_items_bytes = 0U;
+            for (const auto& item : page->items) {
+                auto encoded_item = graph_page_item_json(item);
+                const auto item_bytes = encoded_item.stringify().size() + 1U;
+                if (item_bytes > maximum_page_bytes - response_metadata_reserve - encoded_items_bytes)
+                    throw RpcError{
+                        -32002, "Structured graph page exceeds 1 MiB; reduce pageSize or use hypothesis/get byte pages "
+                                "for a single oversized record"};
+                encoded_items_bytes += item_bytes;
+                items.push_back(std::move(encoded_item));
+            }
+            const auto next_offset = offset + page->items.size();
+            const auto has_more = next_offset < page->total_items;
+            const auto next_cursor =
+                has_more ? JsonValue{make_hypothesis_cursor_envelope(
+                               snapshot.snapshot_id,
+                               make_hypothesis_graph_cursor(hypothesis_id, section, revision.value, next_offset))}
+                         : JsonValue{};
+            span.attribute("recode.hypothesis.graph_section", section);
+            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
+            span.attribute("recode.hypothesis.graph_offset", static_cast<std::int64_t>(offset));
+            span.attribute("recode.hypothesis.graph_item_count", static_cast<std::int64_t>(page->items.size()));
+            span.attribute("recode.hypothesis.graph_total_items", static_cast<std::int64_t>(page->total_items));
+            span.attribute("recode.hypothesis.graph_page_bytes", static_cast<std::int64_t>(encoded_items_bytes));
+            span.attribute("recode.hypothesis.has_next_page", has_more);
+            span.result("completed");
+            return object({{"hypothesisId", hypothesis_id},
+                           {"section", section},
+                           {"revision", static_cast<std::int64_t>(revision.value)},
+                           {"snapshotId", snapshot.snapshot_id},
+                           {"offset", static_cast<std::int64_t>(offset)},
+                           {"totalItems", static_cast<std::int64_t>(page->total_items)},
+                           {"items", JsonValue{std::move(items)}},
+                           {"nextCursor", next_cursor}});
+        } catch (...) {
+            span.fail("Structured hypothesis graph page retrieval failed");
+            throw;
+        }
+    }
+
+    /// Returns access-only field candidates rooted at one supported callee argument endpoint.
+    /// @param params JSON-RPC object with `endpointId` and optional snapshot-bound cursor/pageSize.
+    /// @return Exact graph-local LOAD/STORE observations, fixed offsets, endpoint provenance, and completeness state.
+    /// @throws RpcError when the endpoint is unsupported, stale, malformed, or its page exceeds the response bound.
+    [[nodiscard]] JsonValue hypothesis_endpoint_field_accesses(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.endpoint.field_accesses", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto endpoint_id = required_string(params, "endpointId");
+            std::optional<HypothesisEndpointFieldAccessCursor> cursor;
+            std::size_t offset = 0U;
+            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
+                if (!cursor_value->is_string())
+                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/endpoint/field-accesses"};
+                cursor = parse_hypothesis_endpoint_field_access_cursor(cursor_value->string());
+                if (!cursor)
+                    throw RpcError{-32602, "cursor is malformed; restart the endpoint field-access query"};
+                if (cursor->endpoint_id != endpoint_id)
+                    throw RpcError{-32602, "cursor belongs to a different ABI endpoint"};
+                offset = cursor->offset;
+            }
+            const auto snapshot = resolve_hypothesis_snapshot(
+                params, cursor && !cursor->snapshot_id.empty() ? std::optional<std::string_view>{cursor->snapshot_id}
+                                                               : std::nullopt);
+            const auto& query = snapshot.query;
+            const auto revision = query->revision();
+            if (cursor && cursor->revision != revision.value)
+                throw RpcError{-32009, "Cursor revision does not match its retained snapshot; restart the query"};
+
+            constexpr std::size_t default_page_size = 128U;
+            constexpr std::size_t maximum_page_size = 256U;
+            std::size_t page_size = default_page_size;
+            if (const auto* requested = params.find("pageSize"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_size)
+                    throw RpcError{-32602, "pageSize must be an integer from 1 through 256"};
+                page_size = static_cast<std::size_t>(*integer);
+            }
+
+            const auto page =
+                query->abi_call_endpoint_field_accesses(core::HypothesisId{endpoint_id}, offset, page_size);
+            if (!page) {
+                if (page.error().code == core::DiagnosticCode::invalid_argument ||
+                    page.error().code == core::DiagnosticCode::resource_mismatch)
+                    throw RpcError{-32602, page.error().message};
+                throw_project_error(page.error());
+            }
+
+            JsonValue::Array items;
+            items.reserve(page->candidates.size());
+            std::size_t item_bytes = 0U;
+            for (const auto& access : page->candidates) {
+                auto item = abi_endpoint_field_access_json(access);
+                const auto encoded_bytes = item.stringify().size() + 1U;
+                if (encoded_bytes > 1024U * 1024U - 512U - item_bytes)
+                    throw RpcError{-32002, "Field-access page exceeds 1 MiB; reduce pageSize"};
+                item_bytes += encoded_bytes;
+                items.push_back(std::move(item));
+            }
+            const auto next_offset = offset + page->candidates.size();
+            const bool has_more = !page->budget_exceeded && next_offset < page->total_items;
+            const auto next_cursor =
+                has_more ? JsonValue{make_hypothesis_cursor_envelope(
+                               snapshot.snapshot_id,
+                               make_hypothesis_endpoint_field_access_cursor(endpoint_id, revision.value, next_offset))}
+                         : JsonValue{};
+            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
+            span.attribute("recode.field_access.offset", static_cast<std::int64_t>(page->offset));
+            span.attribute("recode.field_access.item_count", static_cast<std::int64_t>(page->candidates.size()));
+            span.attribute("recode.field_access.total_items", static_cast<std::int64_t>(page->total_items));
+            span.attribute("recode.field_access.evidence_complete", page->evidence_complete);
+            span.attribute("recode.field_access.budget_exceeded", page->budget_exceeded);
+            span.result(page->budget_exceeded     ? "budget_exceeded"
+                        : page->evidence_complete ? "complete"
+                                                  : "incomplete");
+            return object(
+                {{"endpointId", endpoint_id},
+                 {"revision", static_cast<std::int64_t>(revision.value)},
+                 {"snapshotId", snapshot.snapshot_id},
+                 {"offset", static_cast<std::int64_t>(page->offset)},
+                 {"totalItems", static_cast<std::int64_t>(page->total_items)},
+                 {"unresolvedAddressAccessCount", static_cast<std::int64_t>(page->unresolved_address_access_count)},
+                 {"evidenceComplete", page->evidence_complete},
+                 {"budgetExceeded", page->budget_exceeded},
+                 {"items", JsonValue{std::move(items)}},
+                 {"nextCursor", next_cursor}});
+        } catch (...) {
+            span.fail("ABI endpoint field-access query failed");
+            throw;
+        }
+    }
+
+    /// Returns a bounded direct proof page and optionally a resumable depth-limited support tree.
+    /// @param params JSON-RPC object containing `hypothesisId`, optional `snapshot`, direct/expansion cursors, and
+    /// budgets.
+    /// @return Immutable owner metadata, a snapshot lease, direct OR-of-AND recipes, and an optional recursive page.
+    /// @throws RpcError when the hypothesis, cursor, page bound, snapshot, or encoded byte budget is invalid.
+    [[nodiscard]] JsonValue hypothesis_explain(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.explain", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "hypothesis"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto hypothesis_id = required_string(params, "hypothesisId");
+            constexpr std::size_t maximum_depth_limit = 16U;
+            constexpr std::size_t default_expansion_page_size = 32U;
+            constexpr std::size_t maximum_expansion_page_size = 64U;
+            constexpr std::size_t maximum_response_limit = 1024U * 1024U;
+            std::size_t maximum_response_bytes = maximum_response_limit;
+            if (const auto* requested = params.find("maxBytes"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_response_limit)
+                    throw RpcError{-32602, "maxBytes must be an integer from 1 through 1048576"};
+                maximum_response_bytes = static_cast<std::size_t>(*integer);
+            }
+
+            std::optional<std::size_t> requested_max_depth;
+            if (const auto* requested = params.find("maxDepth"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 0 || static_cast<std::uint64_t>(*integer) > maximum_depth_limit)
+                    throw RpcError{-32602, "maxDepth must be an integer from 0 through 16"};
+                requested_max_depth = static_cast<std::size_t>(*integer);
+            }
+            const auto* expansion_cursor_value = params.find("expansionCursor");
+            const bool expansion_requested = requested_max_depth.has_value() || expansion_cursor_value != nullptr;
+            std::size_t expansion_page_size = default_expansion_page_size;
+            if (const auto* requested = params.find("maxItems"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 1 ||
+                    static_cast<std::uint64_t>(*integer) > maximum_expansion_page_size)
+                    throw RpcError{-32602, "maxItems must be an integer from 1 through 64"};
+                if (!expansion_requested)
+                    throw RpcError{-32602, "maxItems requires maxDepth or an expansionCursor"};
+                expansion_page_size = static_cast<std::size_t>(*integer);
+            }
+            std::optional<HypothesisExpansionCursor> expansion_cursor;
+            if (expansion_cursor_value != nullptr) {
+                if (!expansion_cursor_value->is_string())
+                    throw RpcError{-32602, "expansionCursor must be a string returned by hypothesis/explain"};
+                expansion_cursor = parse_hypothesis_expansion_cursor(expansion_cursor_value->string());
+                if (!expansion_cursor)
+                    throw RpcError{-32602, "expansionCursor is malformed; restart explanation from the root"};
+                if (expansion_cursor->root_id != hypothesis_id)
+                    throw RpcError{-32602, "expansionCursor belongs to a different root hypothesis"};
+                if (requested_max_depth && *requested_max_depth != expansion_cursor->max_depth)
+                    throw RpcError{-32602, "expansionCursor belongs to a different maxDepth"};
+                if (expansion_cursor->frames.empty())
+                    throw RpcError{-32602, "expansionCursor contains no pending explanation work"};
+            }
+            if (expansion_requested && !requested_max_depth && !expansion_cursor)
+                throw RpcError{-32602, "maxDepth is required when starting recursive explanation"};
+            const auto expansion_max_depth =
+                requested_max_depth.value_or(expansion_cursor ? expansion_cursor->max_depth : 0U);
+            std::size_t expansion_offset = expansion_cursor ? expansion_cursor->offset : 0U;
+            bool expansion_truncated_by_depth = expansion_cursor && expansion_cursor->truncated_by_depth;
+            std::vector<HypothesisExpansionFrame> expansion_frames;
+            if (expansion_cursor)
+                expansion_frames = std::move(expansion_cursor->frames);
+            else if (expansion_requested)
+                expansion_frames.push_back(
+                    HypothesisExpansionFrame{hypothesis_id, 0U, 0U, 0U, HypothesisExpansionPhase::hypothesis});
+
+            std::optional<HypothesisExplainCursor> direct_cursor;
+            std::size_t offset = 0U;
+            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
+                if (!cursor_value->is_string())
+                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/explain"};
+                direct_cursor = parse_hypothesis_explain_cursor(cursor_value->string());
+                if (!direct_cursor)
+                    throw RpcError{-32602, "cursor is malformed; restart explanation from the first page"};
+                if (direct_cursor->hypothesis_id != hypothesis_id)
+                    throw RpcError{-32602, "cursor belongs to a different hypothesis"};
+                offset = direct_cursor->offset;
+            }
+
+            std::optional<std::string_view> cursor_snapshot_id;
+            if (expansion_cursor && !expansion_cursor->snapshot_id.empty())
+                cursor_snapshot_id = expansion_cursor->snapshot_id;
+            if (direct_cursor && !direct_cursor->snapshot_id.empty()) {
+                if (cursor_snapshot_id && *cursor_snapshot_id != direct_cursor->snapshot_id)
+                    throw RpcError{-32602, "direct and expansion cursors refer to different query epochs"};
+                cursor_snapshot_id = direct_cursor->snapshot_id;
+            }
+            const auto snapshot = resolve_hypothesis_snapshot(params, cursor_snapshot_id);
+            const auto& query = snapshot.query;
+            const auto revision = query->revision();
+            if (expansion_cursor && expansion_cursor->revision != revision.value)
+                throw RpcError{-32009, "Recursive explanation cursor revision does not match its retained snapshot"};
+            if (direct_cursor && direct_cursor->revision != revision.value)
+                throw RpcError{-32009, "Explanation cursor revision does not match its retained snapshot"};
+
+            constexpr std::size_t default_recipe_limit = 16U;
+            constexpr std::size_t maximum_recipe_limit = 64U;
+            std::size_t recipe_limit = default_recipe_limit;
+            if (const auto* requested = params.find("maxRecipes"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_recipe_limit)
+                    throw RpcError{-32602, "maxRecipes must be an integer from 1 through 64"};
+                recipe_limit = static_cast<std::size_t>(*integer);
+            }
+
+            // The slice carries only immutable identity metadata, avoiding a full payload copy for a support summary.
+            const auto metadata = query->hypothesis_payload_slice(core::HypothesisId{hypothesis_id}, 0U, 1U);
+            if (!metadata)
+                throw RpcError{-32602, "Unknown hypothesis ID"};
+            const auto support_page =
+                query->supporting_derivations(core::HypothesisId{hypothesis_id}, offset, recipe_limit);
+            if (!support_page)
+                throw RpcError{-32602, "cursor offset is outside the hypothesis recipe list"};
+            const auto count = support_page->derivation_ids.size();
+
+            // Bound string expansion before constructing recipe JSON; the serializer escapes controls by at most six
+            // bytes and leaves other UTF-8 bytes intact.
+            std::size_t estimated_response_bytes = 512U;
+            /// Adds one non-negative estimate without allowing arithmetic past the protocol's page ceiling.
+            /// @param bytes Number of additional encoded bytes reserved in the response estimate.
+            /// @return Whether the new estimate remains within the protocol response limit.
+            const auto add_estimate = [&](std::size_t bytes) {
+                if (estimated_response_bytes > maximum_response_bytes ||
+                    bytes > maximum_response_bytes - estimated_response_bytes)
+                    return false;
+                estimated_response_bytes += bytes;
+                return true;
+            };
+            /// Counts one JSON string's encoded size before its potentially large value is copied into the response.
+            /// @param value UTF-8 bytes whose compact JSON representation is estimated.
+            /// @return Whether the string fits inside the remaining response budget.
+            const auto add_string_estimate = [&](std::string_view value) {
+                std::size_t bytes = 2U;
+                if (bytes > maximum_response_bytes)
+                    return false;
+                for (const unsigned char character : value) {
+                    const std::size_t extra = character < 0x20U                         ? 6U
+                                              : (character == '"' || character == '\\') ? 2U
+                                                                                        : 1U;
+                    if (extra > maximum_response_bytes - bytes)
+                        return false;
+                    bytes += extra;
+                }
+                return add_estimate(bytes);
+            };
+            bool within_response_budget = add_string_estimate(hypothesis_id) && add_string_estimate(metadata->kind) &&
+                                          add_string_estimate(metadata->subject.value()) &&
+                                          add_string_estimate(metadata->scope.value());
+            for (const auto& owner : metadata->required_references)
+                within_response_budget =
+                    within_response_budget && add_estimate(1U) && add_string_estimate(owner.value());
+            if (!within_response_budget)
+                throw RpcError{-32002, "Support explanation metadata exceeds the requested maxBytes limit"};
+            JsonValue::Array owner_references;
+            owner_references.reserve(metadata->required_references.size());
+            for (const auto& owner : metadata->required_references)
+                owner_references.emplace_back(owner.value());
+
+            std::size_t encoded_recipe_bytes = 0U;
+            std::size_t active_assertion_count = 0U;
+            JsonValue::Array recipes;
+            recipes.reserve(count);
+            for (const auto& derivation_id : support_page->derivation_ids) {
+                const auto recipe = query->derivation(derivation_id);
+                if (!recipe || recipe->conclusion.value() != hypothesis_id)
+                    throw RpcError{-32000, "The pinned support index refers to a missing or mismatched recipe"};
+                const auto active_ids = query->active_activations_of(recipe->id);
+                // A conservative per-row reserve covers field names, commas, array delimiters, and bounded numbers.
+                bool recipe_within_budget = add_estimate(512U) && add_string_estimate(recipe->id.value()) &&
+                                            add_string_estimate(recipe->recipe_key) &&
+                                            add_string_estimate(recipe->scope.value());
+                for (const auto& premise : recipe->premises)
+                    recipe_within_budget =
+                        recipe_within_budget && add_estimate(1U) && add_string_estimate(premise.value());
+                for (const auto& activation : active_ids)
+                    recipe_within_budget =
+                        recipe_within_budget && add_estimate(1U) && add_string_estimate(activation.value());
+                if (!recipe_within_budget)
+                    throw RpcError{
+                        -32002,
+                        "Support explanation page exceeds maxBytes; reduce maxRecipes or inspect fewer recipes"};
+                JsonValue::Array premises;
+                premises.reserve(recipe->premises.size());
+                for (const auto& premise : recipe->premises)
+                    premises.emplace_back(premise.value());
+                active_assertion_count += active_ids.size();
+                JsonValue::Array active_activations;
+                active_activations.reserve(active_ids.size());
+                for (const auto& activation : active_ids)
+                    active_activations.emplace_back(activation.value());
+                auto item = object({{"derivationId", recipe->id.value()},
+                                    {"recipeKey", recipe->recipe_key},
+                                    {"scope", recipe->scope.value()},
+                                    {"premises", JsonValue{std::move(premises)}},
+                                    {"activeActivationIds", JsonValue{std::move(active_activations)}}});
+                const auto item_bytes = item.stringify().size() + 1U;
+                encoded_recipe_bytes += item_bytes;
+                recipes.push_back(std::move(item));
+            }
+
+            const auto next_offset = offset + count;
+            const auto has_more = next_offset < support_page->total_items;
+            if (has_more && (!add_estimate(64U) || !add_string_estimate(hypothesis_id)))
+                throw RpcError{-32002, "Support explanation cursor exceeds the requested maxBytes limit"};
+            const auto next_cursor =
+                has_more ? JsonValue{make_hypothesis_cursor_envelope(
+                               snapshot.snapshot_id,
+                               make_hypothesis_explain_cursor(hypothesis_id, revision.value, next_offset))}
+                         : JsonValue{};
+            auto response = object({{"hypothesisId", hypothesis_id},
+                                    {"kind", metadata->kind},
+                                    {"subject", metadata->subject.value()},
+                                    {"scope", metadata->scope.value()},
+                                    {"ownerReferences", JsonValue{std::move(owner_references)}},
+                                    {"revision", static_cast<std::int64_t>(revision.value)},
+                                    {"snapshotId", snapshot.snapshot_id},
+                                    {"offset", static_cast<std::int64_t>(offset)},
+                                    {"totalRecipes", static_cast<std::int64_t>(support_page->total_items)},
+                                    {"recipes", JsonValue{std::move(recipes)}},
+                                    {"complete", !has_more},
+                                    {"nextCursor", next_cursor}});
+
+            const auto base_response_bytes = response.stringify().size();
+            if (base_response_bytes > maximum_response_bytes)
+                throw RpcError{-32002, "Support explanation page exceeds the requested maxBytes limit"};
+
+            if (expansion_requested) {
+                estimated_response_bytes = base_response_bytes;
+                if (!add_estimate(256U))
+                    throw RpcError{-32002, "Recursive explanation page exceeds the requested maxBytes limit"};
+                const auto eligible_hypotheses = query->eligible_hypotheses();
+                JsonValue::Array expansion_items;
+                expansion_items.reserve(expansion_page_size);
+
+                while (!expansion_frames.empty()) {
+                    auto& frame = expansion_frames.back();
+                    // Emit each proposition once before visiting its alternatives so the row stream is pre-order.
+                    if (frame.phase == HypothesisExpansionPhase::hypothesis) {
+                        if (expansion_items.size() >= expansion_page_size)
+                            break;
+                        const auto branch =
+                            query->hypothesis_payload_slice(core::HypothesisId{frame.hypothesis_id}, 0U, 1U);
+                        if (!branch)
+                            throw RpcError{-32000, "A pinned explanation premise references a missing hypothesis"};
+                        bool branch_fits = add_estimate(192U) && add_string_estimate(branch->hypothesis_id.value()) &&
+                                           add_string_estimate(branch->kind) &&
+                                           add_string_estimate(branch->subject.value()) &&
+                                           add_string_estimate(branch->scope.value());
+                        for (const auto& owner : branch->required_references)
+                            branch_fits = branch_fits && add_estimate(1U) && add_string_estimate(owner.value());
+                        if (!branch_fits)
+                            throw RpcError{-32002,
+                                           "Recursive hypothesis item exceeds maxBytes; reduce maxItems or owners"};
+                        JsonValue::Array branch_owners;
+                        branch_owners.reserve(branch->required_references.size());
+                        for (const auto& owner : branch->required_references)
+                            branch_owners.emplace_back(owner.value());
+                        expansion_items.emplace_back(object(
+                            {{"recordType", "hypothesis"},
+                             {"hypothesisId", branch->hypothesis_id.value()},
+                             {"depth", static_cast<std::int64_t>(frame.depth)},
+                             {"kind", branch->kind},
+                             {"subject", branch->subject.value()},
+                             {"scope", branch->scope.value()},
+                             {"ownerReferences", JsonValue{std::move(branch_owners)}},
+                             {"eligible", std::ranges::binary_search(eligible_hypotheses, branch->hypothesis_id)}}));
+                        frame.phase = HypothesisExpansionPhase::recipe;
+                        continue;
+                    }
+
+                    // Query alternatives one at a time so a page boundary can resume at the exact stable recipe ID.
+                    if (frame.phase == HypothesisExpansionPhase::recipe) {
+                        const auto recipe_page = query->supporting_derivations(core::HypothesisId{frame.hypothesis_id},
+                                                                               frame.next_recipe_offset, 1U);
+                        if (!recipe_page)
+                            throw RpcError{-32000, "The pinned explanation recipe offset is inconsistent"};
+                        if (recipe_page->derivation_ids.empty()) {
+                            // Exhausted branches are removed before returning a cursor, avoiding empty continuation
+                            // pages.
+                            expansion_frames.pop_back();
+                            continue;
+                        }
+                        if (expansion_items.size() >= expansion_page_size)
+                            break;
+                        const auto recipe = query->derivation(recipe_page->derivation_ids.front());
+                        if (!recipe || recipe->conclusion.value() != frame.hypothesis_id)
+                            throw RpcError{-32000, "The pinned support index refers to a missing or mismatched recipe"};
+                        const auto activations = query->active_activations_of(recipe->id);
+                        // Keep evidence IDs visible at the boundary but do not claim that their support was expanded.
+                        const bool depth_limited = frame.depth >= expansion_max_depth && !recipe->premises.empty();
+                        bool recipe_fits = add_estimate(384U) && add_string_estimate(recipe->id.value()) &&
+                                           add_string_estimate(recipe->conclusion.value()) &&
+                                           add_string_estimate(recipe->recipe_key) &&
+                                           add_string_estimate(recipe->scope.value());
+                        for (const auto& premise : recipe->premises)
+                            recipe_fits = recipe_fits && add_estimate(1U) && add_string_estimate(premise.value());
+                        for (const auto& activation : activations)
+                            recipe_fits = recipe_fits && add_estimate(1U) && add_string_estimate(activation.value());
+                        if (!recipe_fits)
+                            throw RpcError{
+                                -32002,
+                                "Recursive recipe item exceeds maxBytes; reduce maxItems or inspect fewer premises"};
+                        JsonValue::Array premises;
+                        premises.reserve(recipe->premises.size());
+                        for (const auto& premise : recipe->premises)
+                            premises.emplace_back(premise.value());
+                        JsonValue::Array active_ids;
+                        active_ids.reserve(activations.size());
+                        for (const auto& activation : activations)
+                            active_ids.emplace_back(activation.value());
+                        expansion_items.emplace_back(object({{"recordType", "derivation"},
+                                                             {"derivationId", recipe->id.value()},
+                                                             {"conclusionHypothesisId", recipe->conclusion.value()},
+                                                             {"depth", static_cast<std::int64_t>(frame.depth)},
+                                                             {"recipeKey", recipe->recipe_key},
+                                                             {"scope", recipe->scope.value()},
+                                                             {"premises", JsonValue{std::move(premises)}},
+                                                             {"activeActivationIds", JsonValue{std::move(active_ids)}},
+                                                             {"depthLimited", depth_limited}}));
+                        ++frame.next_recipe_offset;
+                        frame.next_premise_offset = 0U;
+                        if (depth_limited) {
+                            expansion_truncated_by_depth = true;
+                            // Continue with sibling alternatives while preserving the explicit incompleteness flag.
+                            frame.phase = HypothesisExpansionPhase::recipe;
+                        } else if (recipe->premises.empty()) {
+                            frame.phase = HypothesisExpansionPhase::recipe;
+                        } else {
+                            frame.phase = HypothesisExpansionPhase::premise;
+                        }
+                        continue;
+                    }
+
+                    if (frame.next_recipe_offset == 0U)
+                        throw RpcError{-32000, "The pinned explanation cursor has an invalid premise phase"};
+                    // Re-read the immutable current recipe instead of copying the whole proof graph into the cursor.
+                    const auto current_recipe_page = query->supporting_derivations(
+                        core::HypothesisId{frame.hypothesis_id}, frame.next_recipe_offset - 1U, 1U);
+                    if (!current_recipe_page || current_recipe_page->derivation_ids.size() != 1U)
+                        throw RpcError{-32000, "The pinned explanation cursor lost its current recipe"};
+                    const auto current_recipe = query->derivation(current_recipe_page->derivation_ids.front());
+                    if (!current_recipe || current_recipe->conclusion.value() != frame.hypothesis_id)
+                        throw RpcError{-32000, "The pinned support index refers to a missing or mismatched recipe"};
+                    if (frame.next_premise_offset >= current_recipe->premises.size()) {
+                        frame.phase = HypothesisExpansionPhase::recipe;
+                        frame.next_premise_offset = 0U;
+                        continue;
+                    }
+                    if (expansion_items.size() >= expansion_page_size)
+                        break;
+                    const auto premise_id = current_recipe->premises[frame.next_premise_offset++];
+                    const auto child_depth = frame.depth + 1U;
+                    expansion_frames.push_back(HypothesisExpansionFrame{premise_id.value(), child_depth, 0U, 0U,
+                                                                        HypothesisExpansionPhase::hypothesis});
+                }
+
+                const auto expanded_item_count = expansion_items.size();
+                const auto maximum_offset = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
+                if (expansion_offset > maximum_offset || expanded_item_count > maximum_offset - expansion_offset)
+                    throw RpcError{-32002, "Recursive explanation offset exceeds the supported integer range"};
+                const auto expansion_has_more = !expansion_frames.empty();
+                const auto expansion_complete = !expansion_has_more && !expansion_truncated_by_depth;
+                JsonValue expansion_next_cursor;
+                if (expansion_has_more) {
+                    const auto cursor_offset = expansion_offset + expanded_item_count;
+                    const auto cursor = make_hypothesis_cursor_envelope(
+                        snapshot.snapshot_id, make_hypothesis_expansion_cursor(
+                                                  hypothesis_id, revision.value, expansion_max_depth, cursor_offset,
+                                                  expansion_truncated_by_depth, expansion_frames));
+                    if (!add_estimate(128U) || !add_string_estimate(cursor))
+                        throw RpcError{-32002, "Recursive explanation cursor exceeds the requested maxBytes limit"};
+                    expansion_next_cursor = JsonValue{cursor};
+                }
+                response.object().emplace("expansion",
+                                          object({{"maxDepth", static_cast<std::int64_t>(expansion_max_depth)},
+                                                  {"offset", static_cast<std::int64_t>(expansion_offset)},
+                                                  {"items", JsonValue{std::move(expansion_items)}},
+                                                  {"complete", expansion_complete},
+                                                  {"truncatedByDepth", expansion_truncated_by_depth},
+                                                  {"nextCursor", expansion_next_cursor}}));
+                span.attribute("recode.hypothesis.expansion_depth_limit",
+                               static_cast<std::int64_t>(expansion_max_depth));
+                span.attribute("recode.hypothesis.expansion_item_count",
+                               static_cast<std::int64_t>(expanded_item_count));
+                span.attribute("recode.hypothesis.expansion_truncated_by_depth", expansion_truncated_by_depth);
+                span.attribute("recode.hypothesis.expansion_complete", expansion_complete);
+            }
+
+            const auto exact_response_bytes = response.stringify().size();
+            if (exact_response_bytes > maximum_response_bytes)
+                throw RpcError{-32002, "Support explanation page exceeds the requested maxBytes limit"};
+            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
+            span.attribute("recode.hypothesis.support_recipe_count", static_cast<std::int64_t>(count));
+            span.attribute("recode.hypothesis.support_total_recipe_count",
+                           static_cast<std::int64_t>(support_page->total_items));
+            span.attribute("recode.hypothesis.active_assertion_count",
+                           static_cast<std::int64_t>(active_assertion_count));
+            span.attribute("recode.hypothesis.explanation_complete", !has_more);
+            span.attribute("recode.hypothesis.explanation_page_bytes", static_cast<std::int64_t>(exact_response_bytes));
+            span.attribute("recode.hypothesis.recipe_item_bytes", static_cast<std::int64_t>(encoded_recipe_bytes));
+            span.result("completed");
+            return response;
+        } catch (...) {
+            span.fail("Hypothesis support explanation failed");
+            throw;
+        }
+    }
+
+    /// Returns one bounded page of direct ownership or proof-premise dependencies for a hypothesis.
+    /// @param params JSON-RPC object containing `hypothesisId`, `mode`, and optional `snapshot`, `cursor`, and
+    /// `pageSize`.
+    /// @return Stable direct references from one project revision with a cursor when more rows remain.
+    /// @throws RpcError when the project, hypothesis, mode, cursor, page bounds, or response budget is invalid.
+    [[nodiscard]] JsonValue hypothesis_dependencies(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.dependencies", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto hypothesis_id = required_string(params, "hypothesisId");
+            const auto mode = required_string(params, "mode");
+            const auto mode_value = parse_hypothesis_dependency_mode(mode);
+            if (!mode_value)
+                throw RpcError{-32602, "mode must be ownership, premises, or dependents"};
+            std::optional<HypothesisDependencyCursor> cursor;
+            std::size_t offset = 0U;
+            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
+                if (!cursor_value->is_string())
+                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/dependencies"};
+                cursor = parse_hypothesis_dependency_cursor(cursor_value->string());
+                if (!cursor)
+                    throw RpcError{-32602, "cursor is malformed; restart dependencies from the first page"};
+                if (cursor->hypothesis_id != hypothesis_id || cursor->mode != mode)
+                    throw RpcError{-32602, "cursor belongs to a different hypothesis or dependency mode"};
+                offset = cursor->offset;
+            }
+            const auto snapshot = resolve_hypothesis_snapshot(
+                params, cursor && !cursor->snapshot_id.empty() ? std::optional<std::string_view>{cursor->snapshot_id}
+                                                               : std::nullopt);
+            const auto& query = snapshot.query;
+            const auto revision = query->revision();
+            if (cursor && cursor->revision != revision.value)
+                throw RpcError{-32009, "Cursor revision does not match its retained snapshot; restart dependencies"};
+
+            constexpr std::size_t default_page_size = 32U;
+            constexpr std::size_t maximum_page_size = 64U;
+            std::size_t page_size = default_page_size;
+            if (const auto* requested = params.find("pageSize"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_size)
+                    throw RpcError{-32602, "pageSize must be an integer from 1 through 64"};
+                page_size = static_cast<std::size_t>(*integer);
+            }
+
+            const auto metadata = query->hypothesis_payload_slice(core::HypothesisId{hypothesis_id}, 0U, 1U);
+            if (!metadata)
+                throw RpcError{-32602, "Unknown hypothesis ID"};
+            const auto page =
+                query->hypothesis_dependencies(core::HypothesisId{hypothesis_id}, *mode_value, offset, page_size);
+            if (!page)
+                throw RpcError{-32602, page.error().message};
+
+            constexpr std::size_t maximum_response_bytes = 1024U * 1024U;
+            std::size_t estimated_response_bytes = 512U;
+            /// Adds a bounded estimate while preventing arithmetic from exceeding the response ceiling.
+            /// @param bytes Number of estimated encoded bytes to reserve.
+            /// @return Whether the estimate remains within the 1 MiB response limit.
+            const auto add_estimate = [&](std::size_t bytes) {
+                if (bytes > maximum_response_bytes - estimated_response_bytes)
+                    return false;
+                estimated_response_bytes += bytes;
+                return true;
+            };
+            /// Reserves a conservative compact-JSON size for an ID before copying it into a response object.
+            /// @param value Opaque UTF-8 identity included in the page.
+            /// @return Whether this string fits within the remaining encoded response budget.
+            const auto add_string_estimate = [&](std::string_view value) {
+                std::size_t bytes = 2U;
+                for (const unsigned char character : value) {
+                    const std::size_t extra = character < 0x20U                         ? 6U
+                                              : (character == '"' || character == '\\') ? 2U
+                                                                                        : 1U;
+                    if (extra > maximum_response_bytes - bytes)
+                        return false;
+                    bytes += extra;
+                }
+                return add_estimate(bytes);
+            };
+            bool within_response_budget = add_string_estimate(hypothesis_id) && add_string_estimate(mode);
+            for (const auto& item : page->items) {
+                // Reserve space for the exact identity fields selected by this relation's discriminated row.
+                const bool item_fits = std::visit(
+                    [&](const auto& dependency) {
+                        using Item = std::remove_cvref_t<decltype(dependency)>;
+                        if constexpr (std::is_same_v<Item, core::OwnedHypothesisDependency>)
+                            return add_estimate(80U) && add_string_estimate(dependency.child_id.value());
+                        else if constexpr (std::is_same_v<Item, core::PremiseRecipeDependency>)
+                            return add_estimate(80U) && add_string_estimate(dependency.derivation_id.value());
+                        else
+                            return add_estimate(112U) && add_string_estimate(dependency.derivation_id.value()) &&
+                                   add_string_estimate(dependency.conclusion_id.value());
+                    },
+                    item);
+                within_response_budget = within_response_budget && item_fits;
+            }
+            const auto next_offset = offset + page->items.size();
+            const auto has_more = next_offset < page->total_items;
+            if (has_more)
+                within_response_budget = within_response_budget && add_estimate(96U) &&
+                                         add_string_estimate(hypothesis_id) && add_string_estimate(mode);
+            if (!within_response_budget)
+                throw RpcError{-32002, "Hypothesis dependency page exceeds the 1 MiB response limit"};
+
+            JsonValue::Array items;
+            items.reserve(page->items.size());
+            for (const auto& item : page->items) {
+                // Keep ownership, concluding alternatives, and reverse evidence uses distinct on the wire.
+                items.push_back(std::visit(
+                    [](const auto& dependency) -> JsonValue {
+                        using Item = std::remove_cvref_t<decltype(dependency)>;
+                        if constexpr (std::is_same_v<Item, core::OwnedHypothesisDependency>)
+                            return object(
+                                {{"recordType", "ownedHypothesis"}, {"hypothesisId", dependency.child_id.value()}});
+                        else if constexpr (std::is_same_v<Item, core::PremiseRecipeDependency>)
+                            return object(
+                                {{"recordType", "premiseRecipe"}, {"derivationId", dependency.derivation_id.value()}});
+                        else
+                            return object({{"recordType", "premiseDependent"},
+                                           {"derivationId", dependency.derivation_id.value()},
+                                           {"conclusionHypothesisId", dependency.conclusion_id.value()}});
+                    },
+                    item));
+            }
+            const auto next_cursor =
+                has_more ? JsonValue{make_hypothesis_cursor_envelope(
+                               snapshot.snapshot_id,
+                               make_hypothesis_dependency_cursor(hypothesis_id, mode, revision.value, next_offset))}
+                         : JsonValue{};
+            auto response = object({{"hypothesisId", hypothesis_id},
+                                    {"mode", mode},
+                                    {"revision", static_cast<std::int64_t>(revision.value)},
+                                    {"snapshotId", snapshot.snapshot_id},
+                                    {"offset", static_cast<std::int64_t>(offset)},
+                                    {"totalItems", static_cast<std::int64_t>(page->total_items)},
+                                    {"items", JsonValue{std::move(items)}},
+                                    {"nextCursor", next_cursor}});
+            const auto exact_response_bytes = response.stringify().size();
+            if (exact_response_bytes > maximum_response_bytes)
+                throw RpcError{-32002, "Hypothesis dependency page exceeds the 1 MiB response limit"};
+            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
+            span.attribute("recode.hypothesis.dependency_mode", mode);
+            span.attribute("recode.hypothesis.dependency_page_count", static_cast<std::int64_t>(page->items.size()));
+            span.attribute("recode.hypothesis.dependency_total_count", static_cast<std::int64_t>(page->total_items));
+            span.attribute("recode.hypothesis.dependency_page_bytes", static_cast<std::int64_t>(exact_response_bytes));
+            span.result(has_more ? "page" : "complete");
+            return response;
+        } catch (...) {
+            span.fail("Hypothesis dependency page retrieval failed");
+            throw;
+        }
+    }
+
+    /// Lists proposition alternatives for one semantic subject without returning their full payloads.
+    /// @param params JSON-RPC object containing `subject` and optional `kind`, `scope`, `snapshot`, `cursor`, and
+    /// `pageSize`.
+    /// @return Stable bounded proposition summaries, current grounded-support state, and a filtered continuation.
+    /// @throws RpcError when a filter, cursor, page bound, project snapshot, or encoded response is invalid.
+    [[nodiscard]] JsonValue hypothesis_candidates(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.candidates", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "hypothesis"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto subject = required_string(params, "subject");
+            std::optional<std::string> kind;
+            if (const auto* value = params.find("kind"); value != nullptr) {
+                if (!value->is_string() || value->string().empty())
+                    throw RpcError{-32602, "kind must be a non-empty versioned hypothesis kind string"};
+                kind = value->string();
+            }
+            std::optional<std::string> scope;
+            if (const auto* value = params.find("scope"); value != nullptr) {
+                if (!value->is_string() || value->string().empty())
+                    throw RpcError{-32602, "scope must be a non-empty applicability scope string"};
+                scope = value->string();
+            }
+
+            std::optional<HypothesisCandidatesCursor> cursor;
+            std::size_t offset = 0U;
+            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
+                if (!cursor_value->is_string())
+                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/candidates"};
+                cursor = parse_hypothesis_candidates_cursor(cursor_value->string());
+                if (!cursor)
+                    throw RpcError{-32602, "cursor is malformed; restart candidates from the first page"};
+                if (cursor->subject != subject || cursor->kind != kind || cursor->scope != scope)
+                    throw RpcError{-32602, "cursor belongs to a different subject or candidate filter"};
+                offset = cursor->offset;
+            }
+            const auto snapshot = resolve_hypothesis_snapshot(
+                params, cursor && !cursor->snapshot_id.empty() ? std::optional<std::string_view>{cursor->snapshot_id}
+                                                               : std::nullopt);
+            const auto& query = snapshot.query;
+            const auto revision = query->revision();
+            if (cursor && cursor->revision != revision.value)
+                throw RpcError{-32009, "Cursor revision does not match its retained snapshot; restart candidates"};
+
+            constexpr std::size_t default_page_size = 32U;
+            constexpr std::size_t maximum_page_size = 64U;
+            std::size_t page_size = default_page_size;
+            if (const auto* requested = params.find("pageSize"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_size)
+                    throw RpcError{-32602, "pageSize must be an integer from 1 through 64"};
+                page_size = static_cast<std::size_t>(*integer);
+            }
+
+            const auto scope_filter = scope ? std::optional<core::ScopeRef>{core::ScopeRef{*scope}} : std::nullopt;
+            const auto page =
+                query->hypothesis_candidates(core::SubjectRef{subject}, kind, scope_filter, offset, page_size);
+            if (!page)
+                throw RpcError{-32602, page.error().message};
+
+            constexpr std::size_t maximum_response_bytes = 1024U * 1024U;
+            std::size_t estimated_response_bytes = 512U;
+            /// Adds a conservative byte estimate without allowing arithmetic beyond the response ceiling.
+            /// @param bytes Number of additional encoded bytes reserved in the candidate page estimate.
+            /// @return Whether the estimate remains within the 1 MiB wire response limit.
+            const auto add_estimate = [&](std::size_t bytes) {
+                if (bytes > maximum_response_bytes - estimated_response_bytes)
+                    return false;
+                estimated_response_bytes += bytes;
+                return true;
+            };
+            /// Counts one compact JSON string before the large value is copied into an RPC DTO.
+            /// @param value UTF-8 bytes whose encoded response length is being estimated.
+            /// @return Whether this value fits inside the remaining page byte budget.
+            const auto add_string_estimate = [&](std::string_view value) {
+                std::size_t bytes = 2U;
+                for (const unsigned char character : value) {
+                    const std::size_t extra = character < 0x20U                         ? 6U
+                                              : (character == '"' || character == '\\') ? 2U
+                                                                                        : 1U;
+                    if (extra > maximum_response_bytes - bytes)
+                        return false;
+                    bytes += extra;
+                }
+                return add_estimate(bytes);
+            };
+            bool within_response_budget = add_string_estimate(subject);
+            if (kind)
+                within_response_budget = within_response_budget && add_estimate(16U) && add_string_estimate(*kind);
+            if (scope)
+                within_response_budget = within_response_budget && add_estimate(16U) && add_string_estimate(*scope);
+            for (const auto& candidate : page->candidates) {
+                bool candidate_fits =
+                    within_response_budget && add_estimate(192U) && add_string_estimate(candidate.id.value()) &&
+                    add_string_estimate(candidate.kind) && add_string_estimate(candidate.subject.value()) &&
+                    add_string_estimate(candidate.scope.value());
+                for (const auto& owner : candidate.required_references)
+                    candidate_fits = candidate_fits && add_estimate(1U) && add_string_estimate(owner.value());
+                within_response_budget = within_response_budget && candidate_fits;
+            }
+            const auto next_offset = offset + page->candidates.size();
+            const auto has_more = next_offset < page->total_items;
+            if (has_more) {
+                std::size_t cursor_filter_bytes = 0U;
+                /// Accounts for one cursor filter without allowing the encoded-length sum to overflow.
+                /// @param value_bytes Source bytes that will be hexadecimal-encoded into the cursor.
+                /// @return Whether this value fits in the cursor's bounded response allowance.
+                const auto add_cursor_filter_size = [&](std::size_t value_bytes) {
+                    // Candidate filter text is hex-encoded in the inner cursor and the complete cursor is hex-framed
+                    // again with its snapshot lease, so reserve four wire bytes per source byte.
+                    const auto maximum_cursor_filter_bytes = maximum_response_bytes / 4U;
+                    if (value_bytes > maximum_cursor_filter_bytes - cursor_filter_bytes)
+                        return false;
+                    cursor_filter_bytes += value_bytes;
+                    return true;
+                };
+                const auto filters_fit = add_cursor_filter_size(subject.size()) &&
+                                         (!kind || add_cursor_filter_size(kind->size())) &&
+                                         (!scope || add_cursor_filter_size(scope->size()));
+                within_response_budget =
+                    within_response_budget && filters_fit && add_estimate(192U + cursor_filter_bytes * 4U);
+            }
+            if (!within_response_budget)
+                throw RpcError{-32002, "Hypothesis candidate page exceeds the 1 MiB response limit"};
+
+            JsonValue::Array candidates;
+            candidates.reserve(page->candidates.size());
+            for (const auto& candidate : page->candidates) {
+                JsonValue::Array owners;
+                owners.reserve(candidate.required_references.size());
+                for (const auto& owner : candidate.required_references)
+                    owners.emplace_back(owner.value());
+                candidates.emplace_back(
+                    object({{"hypothesisId", candidate.id.value()},
+                            {"kind", candidate.kind},
+                            {"subject", candidate.subject.value()},
+                            {"scope", candidate.scope.value()},
+                            {"ownerReferences", JsonValue{std::move(owners)}},
+                            {"payloadBytes", static_cast<std::int64_t>(candidate.payload_byte_count)},
+                            {"eligible", candidate.eligible}}));
+            }
+            const auto next_cursor =
+                has_more ? JsonValue{make_hypothesis_cursor_envelope(
+                               snapshot.snapshot_id,
+                               make_hypothesis_candidates_cursor(subject, kind, scope, revision.value, next_offset))}
+                         : JsonValue{};
+            auto response = object({{"subject", subject},
+                                    {"revision", static_cast<std::int64_t>(revision.value)},
+                                    {"snapshotId", snapshot.snapshot_id},
+                                    {"offset", static_cast<std::int64_t>(offset)},
+                                    {"totalItems", static_cast<std::int64_t>(page->total_items)},
+                                    {"candidates", JsonValue{std::move(candidates)}},
+                                    {"nextCursor", next_cursor}});
+            const auto exact_response_bytes = response.stringify().size();
+            if (exact_response_bytes > maximum_response_bytes)
+                throw RpcError{-32002, "Hypothesis candidate page exceeds the 1 MiB response limit"};
+            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
+            span.attribute("recode.hypothesis.candidate_page_count",
+                           static_cast<std::int64_t>(page->candidates.size()));
+            span.attribute("recode.hypothesis.candidate_total_count", static_cast<std::int64_t>(page->total_items));
+            span.attribute("recode.hypothesis.candidate_page_bytes", static_cast<std::int64_t>(exact_response_bytes));
+            span.attribute("recode.hypothesis.candidate_filter_kind", kind.has_value());
+            span.attribute("recode.hypothesis.candidate_filter_scope", scope.has_value());
+            span.result(has_more ? "page" : "complete");
+            return response;
+        } catch (...) {
+            span.fail("Hypothesis candidate page retrieval failed");
+            throw;
+        }
+    }
+
+    /// Commits one durable candidate selection through the facade's optimistic project command lane.
+    /// @param params JSON-RPC parameter object containing `functionId`, `candidateId`, and optional revision.
+    /// @return The committed selection identity, revision, and generated documents invalidated by the selection.
+    /// @throws RpcError when the project/function/candidate is invalid, the expected revision is stale, or the
+    /// command cannot be completed. The project query and generated-artifact cache are refreshed after commit.
+    [[nodiscard]] JsonValue function_candidate_select(const JsonValue& params) const {
+        if (!context_.facade)
+            throw RpcError{-32001, "No project is open"};
+        // Copy the snapshot because a successful command refresh replaces the indexed vector it came from.
+        const auto function = context_.find_function(required_string(params, "functionId"));
+        const auto candidate_id = required_string(params, "candidateId");
+        auto operation_id = telemetry::current_operation_id();
+        if (operation_id.empty())
+            operation_id = telemetry::make_operation_id();
+        const auto current_revision = context_.facade->query()->current_revision();
+        const auto expected = expected_revision(params).value_or(current_revision);
+        const core::contracts::CommandRequest request{
+            core::CommandId{"rpc-function-candidate-select:" + operation_id.value()},
+            core::ProjectId{context_.project_id},
+            core::CorrelationId{operation_id.value()},
+            std::nullopt,
+            expected,
+            core::contracts::ExecutionMode::inline_mode,
+            core::contracts::WorkPriority::interactive,
+            core::contracts::SelectFunctionCandidate{function.key, core::HypothesisId{candidate_id}}};
+        const auto result = context_.facade->execute(request);
+        if (!result)
+            throw_project_error(result.error());
+        // Inline execution is required because this write reports the committed compatibility projection revision.
+        if (result->status != core::contracts::CommandStatus::completed)
+            throw RpcError{-32001, "Function candidate selection did not complete"};
+        context_.refresh_model();
+        const auto selected_view = context_.facade->function_body_candidates_at(function.key.entry);
+        // The persistent preference and compatibility adapter must be published in the same canonical commit.
+        if (selected_view.selection.selected_candidate != core::HypothesisId{candidate_id})
+            throw RpcError{-32009, "The candidate selection did not resolve to the requested body"};
+        const auto invalidated_source = GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
+        const auto invalidated_header = GeneratedSourceRepository::function_source_relative_path(function, ".h");
+        return object({{"functionId", function.key.entity.value()},
+                       {"candidateId", candidate_id},
+                       {"revision", static_cast<std::int64_t>(result->committed_revision.value_or(expected).value)},
+                       {"changedFiles", JsonValue::Array{}},
+                       {"removedFiles", JsonValue::Array{}},
+                       {"invalidatedFiles", JsonValue::Array{JsonValue{invalidated_source.generic_string()},
+                                                             JsonValue{invalidated_header.generic_string()}}},
+                       {"sourceVersion", static_cast<std::int64_t>(context_.source_version())}});
     }
 
     /// Searches function prototypes and signature types on the backend, returning only a bounded ranked page.
@@ -454,6 +1794,122 @@ public:
         }
     }
 
+    /// Decompiles one candidate by durable identity and keeps that identity in the source response.
+    /// @param params JSON-RPC parameter object containing `candidateId`.
+    /// @return Candidate-specific C, High P-Code, control-flow text, status, and pinned revision.
+    /// @throws RpcError when the project/candidate is unavailable, the worker fails, or the decompiler returns a
+    /// different body identity.
+    [[nodiscard]] JsonValue candidate_decompiler_get(const JsonValue& params) const {
+        telemetry::Span span{"decompiler.candidate.get", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompiler"};
+        const auto candidate_id = required_string(params, "candidateId");
+        span.attribute("recode.hypothesis.candidate_decompile", true);
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            core::Result<core::Decompilation> result = std::unexpected(
+                core::Error::make(core::DiagnosticCode::resource_unavailable, "Candidate decompilation did not run"));
+            try {
+                result = context_.facade->decompile_candidate(core::HypothesisId{candidate_id}).get();
+            } catch (const std::exception& error) {
+                throw RpcError{-32000, "Candidate decompilation failed: " + std::string{error.what()}};
+            } catch (...) {
+                throw RpcError{-32000, "Candidate decompilation failed with an unknown worker exception"};
+            }
+            if (!result)
+                throw_project_error(result.error());
+            if (result->body_hypothesis != core::HypothesisId{candidate_id})
+                throw RpcError{-32000, "Candidate decompiler returned a mismatched body identity"};
+            span.attribute("recode.function.id", result->function.entity.value());
+            span.attribute("recode.function.address", static_cast<std::int64_t>(result->function.entry.offset));
+            span.attribute("recode.source.version", static_cast<std::int64_t>(result->read_revision.value));
+            span.attribute("recode.hypothesis.graph_published", result->graph_hypotheses.has_value());
+            if (result->graph_hypotheses) {
+                span.attribute(
+                    "recode.decompiler.candidate.abi_high_call_target_count",
+                    static_cast<std::int64_t>(result->graph_hypotheses->abi_high_call_target_candidate_count));
+                span.attribute(
+                    "recode.decompiler.candidate.abi_high_call_target_unmatched_raw_call_count",
+                    static_cast<std::int64_t>(result->graph_hypotheses->abi_high_call_target_unmatched_raw_call_count));
+                span.attribute("recode.decompiler.candidate.abi_high_call_target_budget_exceeded",
+                               result->graph_hypotheses->abi_high_call_target_binding_budget_exceeded);
+                span.attribute("recode.decompiler.candidate.abi_call_endpoint_hypothesis_count",
+                               static_cast<std::int64_t>(result->graph_hypotheses->abi_call_endpoint_hypothesis_count));
+                span.attribute(
+                    "recode.decompiler.candidate.abi_call_return_endpoint_hypothesis_count",
+                    static_cast<std::int64_t>(result->graph_hypotheses->abi_call_return_endpoint_hypothesis_count));
+                span.attribute(
+                    "recode.decompiler.candidate.abi_call_endpoint_incomplete_graph_pair_count",
+                    static_cast<std::int64_t>(result->graph_hypotheses->abi_call_endpoint_incomplete_graph_pair_count));
+                span.attribute("recode.decompiler.candidate.abi_call_endpoint_binding_budget_exceeded",
+                               result->graph_hypotheses->abi_call_endpoint_binding_budget_exceeded);
+                span.attribute("recode.decompiler.candidate.abi_call_return_endpoint_incomplete_graph_pair_count",
+                               static_cast<std::int64_t>(
+                                   result->graph_hypotheses->abi_call_return_endpoint_incomplete_graph_pair_count));
+            }
+            span.result("completed");
+            return object(
+                {{"candidateId", candidate_id},
+                 {"functionId", result->function.entity.value()},
+                 {"entry", context_.address_string(result->function.entry)},
+                 {"revision", static_cast<std::int64_t>(result->read_revision.value)},
+                 {"status", std::string{decompilation_status(result->status)}},
+                 {"language", "c"},
+                 {"source", result->c_source},
+                 {"highPcode", result->high_pcode},
+                 {"controlFlow", result->control_flow_text},
+                 {"graphHypotheses",
+                  result->graph_hypotheses
+                      ? object(
+                            {{"highCfgId", result->graph_hypotheses->high_cfg.value()},
+                             {"dataFlowId", result->graph_hypotheses->data_flow.value()},
+                             {"conditionExpressionCount",
+                              static_cast<std::int64_t>(result->graph_hypotheses->condition_expression_count)},
+                             {"edgeGuardCount", static_cast<std::int64_t>(result->graph_hypotheses->edge_guard_count)},
+                             {"abiHighValueBindingVersion",
+                              result->graph_hypotheses->abi_high_value_binding_rule_version},
+                             {"abiHighValueCandidateCount",
+                              static_cast<std::int64_t>(result->graph_hypotheses->abi_high_value_candidate_count)},
+                             {"abiHighValueUnmatchedSlotObservationCount",
+                              static_cast<std::int64_t>(
+                                  result->graph_hypotheses->abi_high_value_unmatched_slot_observation_count)},
+                             {"abiHighValueBindingBudgetExceeded",
+                              result->graph_hypotheses->abi_high_value_binding_budget_exceeded},
+                             {"abiHighCallTargetBindingVersion",
+                              result->graph_hypotheses->abi_high_call_target_binding_rule_version},
+                             {"abiHighCallTargetCandidateCount",
+                              static_cast<std::int64_t>(
+                                  result->graph_hypotheses->abi_high_call_target_candidate_count)},
+                             {"abiHighCallTargetUnmatchedRawCallCount",
+                              static_cast<std::int64_t>(
+                                  result->graph_hypotheses->abi_high_call_target_unmatched_raw_call_count)},
+                             {"abiHighCallTargetBindingBudgetExceeded",
+                              result->graph_hypotheses->abi_high_call_target_binding_budget_exceeded},
+                             {"callTargetHypothesisCount",
+                              static_cast<std::int64_t>(result->graph_hypotheses->call_target_hypothesis_count)},
+                             {"abiCallEndpointHypothesisCount",
+                              static_cast<std::int64_t>(result->graph_hypotheses->abi_call_endpoint_hypothesis_count)},
+                             {"abiCallReturnEndpointHypothesisCount",
+                              static_cast<std::int64_t>(
+                                  result->graph_hypotheses->abi_call_return_endpoint_hypothesis_count)},
+                             {"abiCallEndpointIncompleteGraphPairCount",
+                              static_cast<std::int64_t>(
+                                  result->graph_hypotheses->abi_call_endpoint_incomplete_graph_pair_count)},
+                             {"abiCallReturnEndpointIncompleteGraphPairCount",
+                              static_cast<std::int64_t>(
+                                  result->graph_hypotheses->abi_call_return_endpoint_incomplete_graph_pair_count)},
+                             {"abiCallEndpointBindingBudgetExceeded",
+                              result->graph_hypotheses->abi_call_endpoint_binding_budget_exceeded},
+                             {"exportFingerprint", result->graph_hypotheses->export_fingerprint},
+                             {"publishedRevision",
+                              static_cast<std::int64_t>(result->graph_hypotheses->published_revision.value)}})
+                      : JsonValue{}}});
+        } catch (...) {
+            span.fail("Candidate decompilation retrieval failed");
+            throw;
+        }
+    }
+
     /// Returns the requested Full SSA or backend-simplified graph with bounded mode and result telemetry.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue high_pcode_get(const JsonValue& params) const {
@@ -477,6 +1933,8 @@ public:
                 {"operations", artifact.high_pcode_operations},
                 {"values", artifact.high_pcode_values},
                 {"instructions", artifact.high_pcode_instructions},
+                {"highControlFlowBlocks", artifact.high_control_flow_blocks},
+                {"highControlFlowEdges", artifact.high_control_flow_edges},
                 {"mode", "full"},
             });
             const auto original_operation_count = graph.at("operations").array().size();
@@ -531,6 +1989,1129 @@ public:
     }
 
 private:
+    /// Encodes arbitrary UTF-8 filter bytes as lowercase hexadecimal for an unambiguous opaque cursor.
+    /// @param value Subject, kind, or scope string carried by the query.
+    /// @return Two lowercase hexadecimal digits for every input byte.
+    [[nodiscard]] static std::string cursor_hex_encode(std::string_view value) {
+        constexpr std::string_view digits = "0123456789abcdef";
+        std::string encoded;
+        encoded.reserve(value.size() * 2U);
+        for (const unsigned char byte : value) {
+            encoded.push_back(digits[byte >> 4U]);
+            encoded.push_back(digits[byte & 0x0fU]);
+        }
+        return encoded;
+    }
+
+    /// Decodes one lowercase or uppercase hexadecimal cursor component.
+    /// @param encoded Hexadecimal component from a candidate cursor.
+    /// @return Original bytes, or no value for odd-length/non-hex input.
+    [[nodiscard]] static std::optional<std::string> cursor_hex_decode(std::string_view encoded) {
+        if (encoded.size() % 2U != 0U)
+            return std::nullopt;
+        const auto nibble = [](char character) -> std::optional<unsigned char> {
+            if (character >= '0' && character <= '9')
+                return static_cast<unsigned char>(character - '0');
+            if (character >= 'a' && character <= 'f')
+                return static_cast<unsigned char>(character - 'a' + 10);
+            if (character >= 'A' && character <= 'F')
+                return static_cast<unsigned char>(character - 'A' + 10);
+            return std::nullopt;
+        };
+        std::string decoded;
+        decoded.reserve(encoded.size() / 2U);
+        for (std::size_t index = 0U; index < encoded.size(); index += 2U) {
+            const auto high = nibble(encoded[index]);
+            const auto low = nibble(encoded[index + 1U]);
+            if (!high || !low)
+                return std::nullopt;
+            decoded.push_back(static_cast<char>((*high << 4U) | *low));
+        }
+        return decoded;
+    }
+
+    /// Reads the snapshot envelope used by current cursors while keeping pre-lease cursor bodies parseable.
+    /// @param encoded Full cursor returned by a hypothesis endpoint.
+    /// @return Lease ID and inner cursor, or no value when the current envelope is malformed.
+    [[nodiscard]] static std::optional<HypothesisCursorEnvelope>
+    parse_hypothesis_cursor_envelope(std::string_view encoded) {
+        constexpr std::string_view prefix{"hys1."};
+        if (!encoded.starts_with(prefix))
+            return HypothesisCursorEnvelope{{}, std::string{encoded}};
+        const auto lease_end = encoded.find('.', prefix.size());
+        if (lease_end == std::string_view::npos || lease_end + 1U == encoded.size())
+            return std::nullopt;
+        const auto snapshot_id = cursor_hex_decode(encoded.substr(prefix.size(), lease_end - prefix.size()));
+        const auto inner_cursor = cursor_hex_decode(encoded.substr(lease_end + 1U));
+        if (!snapshot_id || snapshot_id->empty() || !inner_cursor || inner_cursor->empty())
+            return std::nullopt;
+        return HypothesisCursorEnvelope{*snapshot_id, *inner_cursor};
+    }
+
+    /// Wraps one endpoint cursor so continuation resolves the same retained immutable query epoch.
+    /// @param snapshot_id Snapshot lease token returned alongside the first response page.
+    /// @param inner_cursor Versioned endpoint cursor containing its own identity and continuation state.
+    /// @return Versioned opaque envelope that binds the cursor to the snapshot lease.
+    [[nodiscard]] static std::string make_hypothesis_cursor_envelope(std::string_view snapshot_id,
+                                                                     std::string_view inner_cursor) {
+        return "hys1." + cursor_hex_encode(snapshot_id) + "." + cursor_hex_encode(inner_cursor);
+    }
+
+    /// Resolves an explicit/cursor snapshot or captures and leases the current immutable hypothesis epoch.
+    /// @param params Request object that may contain a public `snapshot` token.
+    /// @param cursor_snapshot_id Lease identity embedded in a continuation cursor, when it is a current cursor.
+    /// @return Token and query object for exactly one revision; current requests create or reuse a bounded lease.
+    /// @throws RpcError when a token is malformed/expired, conflicts with its cursor, or the project is unavailable.
+    [[nodiscard]] ResolvedHypothesisSnapshot
+    resolve_hypothesis_snapshot(const JsonValue& params,
+                                std::optional<std::string_view> cursor_snapshot_id = std::nullopt) const {
+        if (!context_.facade)
+            throw RpcError{-32001, "No project is open"};
+        if (!context_.hypothesis_snapshot_leases)
+            throw RpcError{-32001, "Hypothesis snapshot lease service is unavailable"};
+
+        std::optional<std::string> requested_snapshot;
+        if (const auto* requested = params.find("snapshot"); requested != nullptr) {
+            if (!requested->is_string() || requested->string().empty())
+                throw RpcError{-32602, "snapshot must be a lease token returned by a hypothesis query"};
+            requested_snapshot = requested->string();
+        }
+        if (cursor_snapshot_id && !cursor_snapshot_id->empty() && requested_snapshot &&
+            *requested_snapshot != *cursor_snapshot_id)
+            throw RpcError{-32602, "cursor and snapshot refer to different query epochs"};
+
+        const auto snapshot_id =
+            requested_snapshot ? *requested_snapshot
+                               : (cursor_snapshot_id && !cursor_snapshot_id->empty() ? std::string{*cursor_snapshot_id}
+                                                                                     : std::string{});
+        if (!snapshot_id.empty()) {
+            auto query = context_.hypothesis_snapshot_leases->resolve(snapshot_id);
+            if (!query)
+                throw RpcError{-32009,
+                               "Snapshot lease is unknown or expired; refresh the query from the current project"};
+            return ResolvedHypothesisSnapshot{snapshot_id, std::move(query)};
+        }
+
+        auto query = context_.facade->query()->hypothesis_query();
+        auto lease_id = context_.hypothesis_snapshot_leases->retain(query);
+        return ResolvedHypothesisSnapshot{std::move(lease_id), std::move(query)};
+    }
+
+    /// Converts one public dependency relation spelling into the native relation enum.
+    /// @param mode JSON-RPC dependency selector.
+    /// @return Supported dependency mode, or no value for an unknown spelling.
+    [[nodiscard]] static std::optional<core::HypothesisDependencyMode>
+    parse_hypothesis_dependency_mode(std::string_view mode) {
+        if (mode == "ownership")
+            return core::HypothesisDependencyMode::ownership;
+        if (mode == "premises")
+            return core::HypothesisDependencyMode::premises;
+        if (mode == "dependents")
+            return core::HypothesisDependencyMode::dependents;
+        return std::nullopt;
+    }
+
+    /// Converts one public section spelling into the portable native graph section enum.
+    /// @param section JSON-RPC section selector.
+    /// @return Supported graph section, or no value for an unknown spelling.
+    [[nodiscard]] static std::optional<core::HighPcodeGraphSection> parse_graph_section(std::string_view section) {
+        if (section == "values")
+            return core::HighPcodeGraphSection::values;
+        if (section == "rawLowPcode")
+            return core::HighPcodeGraphSection::raw_low_pcode;
+        if (section == "prototypeAssumptions")
+            return core::HighPcodeGraphSection::prototype_assumptions;
+        if (section == "abiRegisterInputs")
+            return core::HighPcodeGraphSection::abi_register_inputs;
+        if (section == "abiCallBoundaries")
+            return core::HighPcodeGraphSection::abi_call_boundaries;
+        if (section == "abiRegisterSlots")
+            return core::HighPcodeGraphSection::abi_register_slots;
+        if (section == "abiHighValueCandidates")
+            return core::HighPcodeGraphSection::abi_high_value_candidates;
+        if (section == "abiHighCallTargets")
+            return core::HighPcodeGraphSection::abi_high_call_targets;
+        if (section == "operations")
+            return core::HighPcodeGraphSection::operations;
+        if (section == "instructionProvenance")
+            return core::HighPcodeGraphSection::instruction_provenance;
+        if (section == "controlFlowBlocks")
+            return core::HighPcodeGraphSection::control_flow_blocks;
+        if (section == "controlFlowEdges")
+            return core::HighPcodeGraphSection::control_flow_edges;
+        if (section == "dataFlowEdges")
+            return core::HighPcodeGraphSection::data_flow_edges;
+        if (section == "memoryAccesses")
+            return core::HighPcodeGraphSection::memory_accesses;
+        if (section == "memoryFlow")
+            return core::HighPcodeGraphSection::memory_flow;
+        return std::nullopt;
+    }
+
+    /// Converts a 32-bit graph identity or ordinal to the JSON-RPC integer representation.
+    /// @param value Bounded graph-local value that is exactly representable as a JSON integer.
+    /// @return Signed JSON integer.
+    [[nodiscard]] static JsonValue graph_u32(std::uint32_t value) {
+        return static_cast<std::int64_t>(value);
+    }
+
+    /// Preserves a full 64-bit graph identity without JavaScript's unsafe-number rounding.
+    /// @param value Native graph identity or address value.
+    /// @return Decimal string with no precision loss.
+    [[nodiscard]] static JsonValue graph_u64(std::uint64_t value) {
+        return std::to_string(value);
+    }
+
+    /// Converts one optional graph-local 32-bit reference into an integer or JSON null.
+    /// @param value Optional block/value reference.
+    /// @return Integer when present, otherwise JSON null.
+    [[nodiscard]] static JsonValue optional_graph_u32(std::optional<std::uint32_t> value) {
+        return value ? graph_u32(*value) : JsonValue{};
+    }
+
+    /// Converts one optional 64-bit graph identity into a precision-safe string or JSON null.
+    /// @param value Optional operation identity.
+    /// @return Decimal string when present, otherwise JSON null.
+    [[nodiscard]] static JsonValue optional_graph_u64(std::optional<std::uint64_t> value) {
+        return value ? graph_u64(*value) : JsonValue{};
+    }
+
+public:
+    /// Serializes one typed native graph record with a discriminator for section-aware clients.
+    /// This seam also lets focused tests verify graph-row encoding without constructing a project runtime.
+    /// @param item Raw operation, prototype/ABI evidence, value, High operation, provenance, or derived DFG edge.
+    /// @return Stable JSON-RPC object that preserves source storage and native operand order.
+    [[nodiscard]] static JsonValue graph_page_item_json(const core::HighPcodeGraphPageItem& item) {
+        return std::visit(
+            [](const auto& value) -> JsonValue {
+                using Item = std::remove_cvref_t<decltype(value)>;
+                if constexpr (std::is_same_v<Item, core::RawLowPcodeOperationObservation>) {
+                    const core::PcodeOp& operation = value.operation;
+                    const auto storage_json = [](const core::StorageLocation& storage) {
+                        return object({{"addressSpace", storage.space.name()},
+                                       {"offset", graph_u64(storage.offset)},
+                                       {"sizeBytes", graph_u32(storage.size)}});
+                    };
+                    JsonValue::Array inputs;
+                    inputs.reserve(operation.inputs.size());
+                    for (const auto& input : operation.inputs)
+                        inputs.push_back(storage_json(input));
+                    const auto semantics = core::pcode_operation_semantics(operation.opcode);
+                    const auto normalized_effects =
+                        object({{"readsMemory", semantics.effects.reads_memory},
+                                {"writesMemory", semantics.effects.writes_memory},
+                                {"mayCall", semantics.effects.may_call},
+                                {"changesControlFlow", semantics.effects.changes_control_flow},
+                                {"mayTrap", semantics.effects.may_trap},
+                                {"unknownEffect", semantics.effects.unknown_effect}});
+                    const auto normalized_semantics =
+                        object({{"version", std::string{core::pcode_semantics_version}},
+                                {"kind", std::string{core::pcode_semantic_kind_name(semantics.kind)}},
+                                {"comparisonDomain",
+                                 std::string{core::pcode_comparison_domain_name(semantics.comparison_domain)}},
+                                {"effects", JsonValue{normalized_effects}}});
+                    return object(
+                        {{"recordType", "rawLowPcodeOperation"},
+                         {"instructionAddressSpace", value.instruction_address.space.name()},
+                         {"instructionAddress", graph_u64(value.instruction_address.offset)},
+                         {"operationOrdinal", graph_u32(value.operation_ordinal)},
+                         {"sequenceIndex", graph_u64(operation.sequence_index)},
+                         {"opcode", std::string{core::pcode_opcode_name(operation.opcode)}},
+                         {"opcodeValue", graph_u32(std::to_underlying(operation.opcode))},
+                         {"semantics", JsonValue{normalized_semantics}},
+                         {"output", operation.output ? storage_json(*operation.output) : JsonValue{}},
+                         {"inputs", JsonValue{std::move(inputs)}},
+                         {"memorySpace",
+                          operation.memory_space ? JsonValue{operation.memory_space->name()} : JsonValue{}},
+                         {"sourceOperandOrdinal", operation.source_operand
+                                                      ? graph_u64(static_cast<std::uint64_t>(*operation.source_operand))
+                                                      : JsonValue{}}});
+                } else if constexpr (std::is_same_v<Item, core::DecompilationPrototypeQuery>) {
+                    const auto storage_json = [](const core::StorageLocation& storage) {
+                        return object({{"addressSpace", storage.space.name()},
+                                       {"offset", graph_u64(storage.offset)},
+                                       {"sizeBytes", graph_u32(storage.size)}});
+                    };
+                    JsonValue prototype;
+                    if (value.prototype) {
+                        const auto& assumption = *value.prototype;
+                        JsonValue::Array return_pieces;
+                        for (const auto& piece : assumption.return_storage_pieces)
+                            return_pieces.push_back(storage_json(piece));
+                        JsonValue::Array parameters;
+                        for (const auto& parameter : assumption.parameters) {
+                            JsonValue::Array parameter_pieces;
+                            for (const auto& piece : parameter.storage_pieces)
+                                parameter_pieces.push_back(storage_json(piece));
+                            parameters.push_back(
+                                object({{"name", parameter.name},
+                                        {"typeName", parameter.type_name},
+                                        {"storage", parameter.storage ? storage_json(*parameter.storage) : JsonValue{}},
+                                        {"storagePieces", JsonValue{std::move(parameter_pieces)}},
+                                        {"indirectStorage", parameter.indirect_storage}}));
+                        }
+                        prototype = object(
+                            {{"callingConvention", assumption.calling_convention},
+                             {"returnType", assumption.return_type},
+                             {"returnStorage",
+                              assumption.return_storage ? storage_json(*assumption.return_storage) : JsonValue{}},
+                             {"returnStoragePieces", JsonValue{std::move(return_pieces)}},
+                             {"parameters", JsonValue{std::move(parameters)}},
+                             {"noReturn", assumption.no_return},
+                             {"inlineFunction", assumption.inline_function},
+                             {"variadic", assumption.variadic},
+                             {"callFixup", assumption.call_fixup ? JsonValue{*assumption.call_fixup} : JsonValue{}},
+                             {"hiddenReturnStorage", assumption.hidden_return_storage
+                                                         ? storage_json(*assumption.hidden_return_storage)
+                                                         : JsonValue{}}});
+                    }
+                    return object({{"recordType", "prototypeAssumption"},
+                                   {"functionAddressSpace", value.function_address.space.name()},
+                                   {"functionAddress", graph_u64(value.function_address.offset)},
+                                   {"prototype", std::move(prototype)}});
+                } else if constexpr (std::is_same_v<Item, core::AbiRegisterInputObservation>) {
+                    const auto storage_json = [](const core::StorageLocation& storage) {
+                        return object({{"addressSpace", storage.space.name()},
+                                       {"offset", graph_u64(storage.offset)},
+                                       {"sizeBytes", graph_u32(storage.size)}});
+                    };
+                    JsonValue::Array entry_backed_pieces;
+                    entry_backed_pieces.reserve(value.entry_backed_pieces.size());
+                    for (const auto& piece : value.entry_backed_pieces)
+                        entry_backed_pieces.push_back(storage_json(piece));
+                    return object({{"recordType", "abiRegisterInput"},
+                                   {"instructionAddressSpace", value.instruction_address.space.name()},
+                                   {"instructionAddress", graph_u64(value.instruction_address.offset)},
+                                   {"operationOrdinal", graph_u32(value.operation_ordinal)},
+                                   {"inputOrdinal", graph_u32(value.input_ordinal)},
+                                   {"inputStorage", storage_json(value.input_storage)},
+                                   {"entryBackedPieces", JsonValue{std::move(entry_backed_pieces)}},
+                                   {"controlFlowOverapproximated", value.control_flow_overapproximated}});
+                } else if constexpr (std::is_same_v<Item, core::AbiCallBoundaryObservation>) {
+                    const auto storage_json = [](const core::StorageLocation& storage) {
+                        return object({{"addressSpace", storage.space.name()},
+                                       {"offset", graph_u64(storage.offset)},
+                                       {"sizeBytes", graph_u32(storage.size)}});
+                    };
+                    JsonValue::Array entry_backed_pieces;
+                    entry_backed_pieces.reserve(value.entry_backed_pieces.size());
+                    for (const auto& piece : value.entry_backed_pieces)
+                        entry_backed_pieces.push_back(storage_json(piece));
+                    return object({{"recordType", "abiCallBoundary"},
+                                   {"instructionAddressSpace", value.instruction_address.space.name()},
+                                   {"instructionAddress", graph_u64(value.instruction_address.offset)},
+                                   {"operationOrdinal", graph_u32(value.operation_ordinal)},
+                                   {"entryBackedPieces", JsonValue{std::move(entry_backed_pieces)}},
+                                   {"controlFlowOverapproximated", value.control_flow_overapproximated}});
+                } else if constexpr (std::is_same_v<Item, core::AbiRegisterSlotObservation>) {
+                    // Keep the profile match bound to its exact storage and raw provenance for clients that build
+                    // endpoint candidates; the value class is a convention alternative, not a recovered source type.
+                    /// @param storage Exact profile or raw-evidence register byte range.
+                    /// @return Stable JSON storage object with decimal text for the full 64-bit byte offset.
+                    const auto storage_json = [](const core::StorageLocation& storage) {
+                        return object({{"addressSpace", storage.space.name()},
+                                       {"offset", graph_u64(storage.offset)},
+                                       {"sizeBytes", graph_u32(storage.size)}});
+                    };
+                    JsonValue::Array entry_backed_pieces;
+                    entry_backed_pieces.reserve(value.entry_backed_pieces.size());
+                    for (const auto& piece : value.entry_backed_pieces)
+                        entry_backed_pieces.push_back(storage_json(piece));
+                    const std::string_view site =
+                        value.site == core::AbiRegisterSlotObservationSite::function_entry_input ? "functionEntryInput"
+                                                                                                 : "callArgument";
+                    const std::string_view value_class =
+                        value.value_class == core::AbiValueClass::integer_or_pointer ? "integerOrPointer"
+                        : value.value_class == core::AbiValueClass::floating_point   ? "floatingPoint"
+                                                                                     : "vector";
+                    return object(
+                        {{"recordType", "abiRegisterSlot"},
+                         {"site", std::string{site}},
+                         {"profileId", value.profile_id},
+                         {"ordinal", graph_u32(value.ordinal)},
+                         {"valueClass", std::string{value_class}},
+                         {"slotStorage", storage_json(value.slot_storage)},
+                         {"instructionAddressSpace", value.instruction_address.space.name()},
+                         {"instructionAddress", graph_u64(value.instruction_address.offset)},
+                         {"operationOrdinal", graph_u32(value.operation_ordinal)},
+                         {"inputOrdinal", value.input_ordinal ? graph_u32(*value.input_ordinal) : JsonValue{}},
+                         {"inputStorage", value.input_storage ? storage_json(*value.input_storage) : JsonValue{}},
+                         {"entryBackedPieces", JsonValue{std::move(entry_backed_pieces)}},
+                         {"controlFlowOverapproximated", value.control_flow_overapproximated}});
+                } else if constexpr (std::is_same_v<Item, core::AbiHighValueCandidate>) {
+                    JsonValue::Array matched_storage_pieces;
+                    matched_storage_pieces.reserve(value.matched_storage_pieces.size());
+                    for (const auto& storage : value.matched_storage_pieces)
+                        matched_storage_pieces.push_back(object({{"addressSpace", storage.space.name()},
+                                                                 {"offset", graph_u64(storage.offset)},
+                                                                 {"sizeBytes", graph_u32(storage.size)}}));
+                    return object({{"recordType", "abiHighValueCandidate"},
+                                   {"slotObservationIndex", graph_u32(value.slot_observation_index)},
+                                   {"highOperationId", graph_u64(value.high_operation_id)},
+                                   {"inputOrdinal", graph_u32(value.input_ordinal)},
+                                   {"highValueId", graph_u32(value.high_value_id)},
+                                   {"matchedStoragePieces", JsonValue{std::move(matched_storage_pieces)}},
+                                   {"controlFlowOverapproximated", value.control_flow_overapproximated}});
+                } else if constexpr (std::is_same_v<Item, core::AbiHighCallTargetCandidate>) {
+                    JsonValue::Array matched_storage_pieces;
+                    matched_storage_pieces.reserve(value.matched_storage_pieces.size());
+                    for (const auto& storage : value.matched_storage_pieces)
+                        matched_storage_pieces.push_back(object({{"addressSpace", storage.space.name()},
+                                                                 {"offset", graph_u64(storage.offset)},
+                                                                 {"sizeBytes", graph_u32(storage.size)}}));
+                    return object(
+                        {{"recordType", "abiHighCallTargetCandidate"},
+                         {"rawCallObservationIndex", graph_u32(value.raw_call_observation_index)},
+                         {"highOperationId", graph_u64(value.high_operation_id)},
+                         {"highTargetValueId", graph_u32(value.high_target_value_id)},
+                         {"evidenceKind", value.evidence_kind == core::AbiHighCallTargetEvidenceKind::storage_overlap
+                                              ? "storageOverlap"
+                                              : "nativeFunctionSpec"},
+                         {"matchedStoragePieces", JsonValue{std::move(matched_storage_pieces)}}});
+                } else if constexpr (std::is_same_v<Item, core::HighPcodeValue>) {
+                    return object({{"recordType", "value"},
+                                   {"id", graph_u32(value.id)},
+                                   {"addressSpace", value.address_space},
+                                   {"offset", graph_u64(value.offset)},
+                                   {"widthBytes", graph_u32(value.width_bytes)},
+                                   {"definingOperation", optional_graph_u64(value.defining_operation)},
+                                   {"highVariableName", value.high_variable_name}});
+                } else if constexpr (std::is_same_v<Item, core::HighPcodeOperation>) {
+                    JsonValue::Array inputs;
+                    inputs.reserve(value.input_values.size());
+                    for (const auto input : value.input_values)
+                        inputs.push_back(graph_u32(input));
+                    JsonValue::Array phi_inputs;
+                    phi_inputs.reserve(value.phi_inputs.size());
+                    for (const auto& phi : value.phi_inputs)
+                        phi_inputs.push_back(object(
+                            {{"operandOrdinal", graph_u32(phi.operand_ordinal)},
+                             {"predecessorBlock", optional_graph_u32(phi.predecessor_block)},
+                             {"predecessorOutgoingOrdinal", optional_graph_u32(phi.predecessor_outgoing_ordinal)},
+                             {"incomingOrdinal", optional_graph_u32(phi.incoming_ordinal)}}));
+                    JsonValue::Array source_nodes;
+                    source_nodes.reserve(value.source_nodes.size());
+                    for (const auto source_node : value.source_nodes)
+                        source_nodes.push_back(graph_u64(source_node));
+                    const auto semantics = core::pcode_operation_semantics(value.opcode);
+                    const auto normalized_effects =
+                        object({{"readsMemory", semantics.effects.reads_memory},
+                                {"writesMemory", semantics.effects.writes_memory},
+                                {"mayCall", semantics.effects.may_call},
+                                {"changesControlFlow", semantics.effects.changes_control_flow},
+                                {"mayTrap", semantics.effects.may_trap},
+                                {"unknownEffect", semantics.effects.unknown_effect}});
+                    const auto normalized_semantics =
+                        object({{"version", std::string{core::pcode_semantics_version}},
+                                {"kind", std::string{core::pcode_semantic_kind_name(semantics.kind)}},
+                                {"comparisonDomain",
+                                 std::string{core::pcode_comparison_domain_name(semantics.comparison_domain)}},
+                                {"effects", JsonValue{normalized_effects}}});
+                    return object({{"recordType", "operation"},
+                                   {"id", graph_u64(value.id)},
+                                   {"opcode", value.opcode},
+                                   {"opcodeValue", graph_u32(value.opcode_value)},
+                                   {"semantics", JsonValue{normalized_semantics}},
+                                   {"addressSpace", value.address_space},
+                                   {"address", graph_u64(value.address)},
+                                   {"outputValue", optional_graph_u32(value.output_value)},
+                                   {"inputValues", JsonValue{std::move(inputs)}},
+                                   {"parentBlock", optional_graph_u32(value.parent_block)},
+                                   {"phiInputs", JsonValue{std::move(phi_inputs)}},
+                                   {"sourceNodes", JsonValue{std::move(source_nodes)}},
+                                   {"memorySpace",
+                                    value.memory_space ? JsonValue{value.memory_space->name()} : JsonValue{nullptr}}});
+                } else if constexpr (std::is_same_v<Item, core::DecompilationInstructionProvenance>) {
+                    JsonValue::Array operations;
+                    operations.reserve(value.pcode_operations.size());
+                    for (const auto operation : value.pcode_operations)
+                        operations.push_back(graph_u64(operation));
+                    JsonValue::Array source_nodes;
+                    source_nodes.reserve(value.clang_node_ids.size());
+                    for (const auto source_node : value.clang_node_ids)
+                        source_nodes.push_back(graph_u64(source_node));
+                    return object({{"recordType", "instructionProvenance"},
+                                   {"addressSpace", value.address_space},
+                                   {"address", graph_u64(value.address)},
+                                   {"length", graph_u32(value.length)},
+                                   {"pcodeOperations", JsonValue{std::move(operations)}},
+                                   {"clangNodeIds", JsonValue{std::move(source_nodes)}}});
+                } else if constexpr (std::is_same_v<Item, core::DecompilationHighControlFlowBlock>) {
+                    return object({{"recordType", "controlFlowBlock"},
+                                   {"id", graph_u32(value.id)},
+                                   {"addressSpace", value.address_space},
+                                   {"entryAddress", optional_graph_u64(value.entry_address)}});
+                } else if constexpr (std::is_same_v<Item, core::DecompilationHighControlFlowEdge>) {
+                    return object(
+                        {{"recordType", "controlFlowEdge"},
+                         {"sourceBlock", graph_u32(value.source_block)},
+                         {"targetBlock", graph_u32(value.target_block)},
+                         {"outgoingOrdinal", graph_u32(value.outgoing_ordinal)},
+                         {"incomingOrdinal", graph_u32(value.incoming_ordinal)},
+                         {"backEdge", value.back_edge},
+                         {"loopEdge", value.loop_edge},
+                         {"irreducible", value.irreducible},
+                         {"gotoEdge", value.goto_edge},
+                         {"loopExit", value.loop_exit},
+                         {"defaultSwitch", value.default_switch},
+                         {"conditionState",
+                          std::string{core::high_control_flow_condition_state_name(value.condition_state)}},
+                         {"branchConditionValue", optional_graph_u32(value.branch_condition_value)},
+                         {"nativeTrueEdge", value.native_true_edge ? JsonValue{*value.native_true_edge} : JsonValue{}},
+                         {"conditionBooleanFlip",
+                          value.condition_boolean_flip ? JsonValue{*value.condition_boolean_flip} : JsonValue{}},
+                         {"fallthroughWhenTrue",
+                          value.fallthrough_when_true ? JsonValue{*value.fallthrough_when_true} : JsonValue{}}});
+                } else if constexpr (std::is_same_v<Item, core::MemoryAccessObservation>) {
+                    JsonValue address_expression;
+                    if (value.address_expression) {
+                        JsonValue::Array terms;
+                        terms.reserve(value.address_expression->terms.size());
+                        for (const auto& term : value.address_expression->terms)
+                            terms.push_back(object(
+                                {{"valueId", graph_u32(term.value_id)},
+                                 {"coefficient", graph_u64(term.coefficient)},
+                                 {"atomKind",
+                                  term.atom_kind == core::MemoryExpressionAtomKind::value ? "value" : "residual"}}));
+                        address_expression =
+                            object({{"graphScope", value.address_expression->graph_scope},
+                                    {"memorySpace", value.address_expression->memory_space
+                                                        ? JsonValue{value.address_expression->memory_space->name()}
+                                                        : JsonValue{}},
+                                    {"pointerWidthBytes", graph_u32(value.address_expression->pointer_width_bytes)},
+                                    {"displacementBits", graph_u64(value.address_expression->displacement_bits)},
+                                    {"terms", JsonValue{std::move(terms)}}});
+                    }
+                    return object(
+                        {{"recordType", "memoryAccess"},
+                         {"graphScope", value.graph_scope},
+                         {"operationId", graph_u64(value.operation_id)},
+                         {"opcode", value.opcode},
+                         {"instructionAddressSpace", value.instruction_address_space},
+                         {"instructionAddress", graph_u64(value.instruction_address)},
+                         {"direction", std::string{core::memory_access_direction_name(value.direction)}},
+                         {"memorySpace", value.memory_space ? JsonValue{value.memory_space->name()} : JsonValue{}},
+                         {"addressValueId", optional_graph_u32(value.address_value_id)},
+                         {"addressExpression", std::move(address_expression)},
+                         {"accessWidthBytes", optional_graph_u32(value.access_width_bytes)},
+                         {"valueId", optional_graph_u32(value.value_id)},
+                         {"expressionUnknownReason", value.expression_unknown_reason
+                                                         ? JsonValue{*value.expression_unknown_reason}
+                                                         : JsonValue{}}});
+                } else if constexpr (std::is_same_v<Item, core::MemoryFlowObservation>) {
+                    JsonValue::Array candidate_store_ids;
+                    candidate_store_ids.reserve(value.may_reaching_store_ids.size());
+                    for (const auto store_id : value.may_reaching_store_ids)
+                        candidate_store_ids.push_back(graph_u64(store_id));
+                    return object(
+                        {{"recordType", "memoryFlow"},
+                         {"analysisVersion", std::string{core::memory_flow_analysis_version}},
+                         {"graphScope", value.graph_scope},
+                         {"loadOperationId", graph_u64(value.load_operation_id)},
+                         {"memorySpace", value.memory_space ? JsonValue{value.memory_space->name()} : JsonValue{}},
+                         {"accessWidthBytes", optional_graph_u32(value.access_width_bytes)},
+                         {"certainty", std::string{core::memory_flow_certainty_name(value.certainty)}},
+                         {"mustReachingStoreId", optional_graph_u64(value.must_reaching_store_id)},
+                         {"mayReachingStoreIds", JsonValue{std::move(candidate_store_ids)}},
+                         {"effectBarrierAfterCandidate", value.effect_barrier_after_candidate},
+                         {"reason", value.reason ? JsonValue{*value.reason} : JsonValue{}}});
+                } else {
+                    const auto endpoint_name = [](core::HighPcodeGraphEndpointKind kind) {
+                        return kind == core::HighPcodeGraphEndpointKind::value ? "value" : "operation";
+                    };
+                    const auto edge_name = [](core::HighPcodeGraphEdgeKind kind) {
+                        switch (kind) {
+                            case core::HighPcodeGraphEdgeKind::use:
+                                return "use";
+                            case core::HighPcodeGraphEdgeKind::definition:
+                                return "definition";
+                            case core::HighPcodeGraphEdgeKind::phi_input:
+                                return "phiInput";
+                        }
+                        return "unknown";
+                    };
+                    return object(
+                        {{"recordType", "dataFlowEdge"},
+                         {"sourceKind", endpoint_name(value.source_kind)},
+                         {"sourceId", graph_u64(value.source_id)},
+                         {"targetKind", endpoint_name(value.target_kind)},
+                         {"targetId", graph_u64(value.target_id)},
+                         {"kind", edge_name(value.kind)},
+                         {"operandOrdinal", optional_graph_u32(value.operand_ordinal)},
+                         {"predecessorBlock", optional_graph_u32(value.predecessor_block)},
+                         {"predecessorOutgoingOrdinal", optional_graph_u32(value.predecessor_outgoing_ordinal)},
+                         {"incomingOrdinal", optional_graph_u32(value.incoming_ordinal)}});
+                }
+            },
+            item);
+    }
+
+    /// Serializes one endpoint-rooted access without treating its byte span as a declared source member.
+    /// @param access Exact ABI endpoint, DFG, High access operation, and normalized address observation.
+    /// @return JSON preserving graph-local IDs, fixed-offset eligibility, and all affine address terms.
+    [[nodiscard]] static JsonValue abi_endpoint_field_access_json(const core::AbiCallEndpointFieldAccess& access) {
+        JsonValue::Array terms;
+        terms.reserve(access.address_expression.terms.size());
+        for (const auto& term : access.address_expression.terms)
+            terms.push_back(
+                object({{"valueId", graph_u32(term.value_id)},
+                        {"coefficient", graph_u64(term.coefficient)},
+                        {"atomKind", term.atom_kind == core::MemoryExpressionAtomKind::value ? "value" : "residual"}}));
+        const auto expression = object({{"graphScope", access.address_expression.graph_scope},
+                                        {"memorySpace", access.address_expression.memory_space
+                                                            ? JsonValue{access.address_expression.memory_space->name()}
+                                                            : JsonValue{}},
+                                        {"pointerWidthBytes", graph_u32(access.address_expression.pointer_width_bytes)},
+                                        {"displacementBits", graph_u64(access.address_expression.displacement_bits)},
+                                        {"terms", JsonValue{std::move(terms)}}});
+        return object({{"recordType", "abiEndpointFieldAccess"},
+                       {"endpointId", access.endpoint_hypothesis_id.value()},
+                       {"calleeDataFlowId", access.callee_data_flow_id.value()},
+                       {"operationId", graph_u64(access.access_operation_id)},
+                       {"opcode", access.opcode},
+                       {"instructionAddressSpace", access.instruction_address_space},
+                       {"instructionAddress", graph_u64(access.instruction_address)},
+                       {"direction", std::string{core::memory_access_direction_name(access.direction)}},
+                       {"endpointValueId", graph_u32(access.endpoint_value_id)},
+                       {"addressExpression", JsonValue{expression}},
+                       {"fixedFieldOffsetBytes", access.fixed_field_offset_bytes
+                                                     ? JsonValue{std::to_string(*access.fixed_field_offset_bytes)}
+                                                     : JsonValue{}},
+                       {"accessWidthBytes", optional_graph_u32(access.access_width_bytes)},
+                       {"accessedValueId", optional_graph_u32(access.accessed_value_id)},
+                       {"controlFlowOverapproximated", access.control_flow_overapproximated}});
+    }
+
+private:
+    /// Parses a graph-page continuation cursor without treating its opaque hypothesis ID as structured text.
+    /// @param encoded Cursor returned by an earlier `hypothesis/graph/page` response.
+    /// @return Revision, next offset, graph identity, and section when the token is well formed.
+    [[nodiscard]] static std::optional<HypothesisGraphPageCursor>
+    parse_hypothesis_graph_cursor(std::string_view encoded) {
+        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
+        if (!envelope)
+            return std::nullopt;
+        encoded = envelope->inner_cursor;
+        constexpr std::string_view prefix{"hgp1."};
+        if (!encoded.starts_with(prefix))
+            return std::nullopt;
+        const auto revision_end = encoded.find('.', prefix.size());
+        if (revision_end == std::string_view::npos)
+            return std::nullopt;
+        const auto offset_end = encoded.find('.', revision_end + 1U);
+        if (offset_end == std::string_view::npos)
+            return std::nullopt;
+        const auto section_end = encoded.find('.', offset_end + 1U);
+        if (section_end == std::string_view::npos || section_end + 1U == encoded.size())
+            return std::nullopt;
+        std::uint64_t revision = 0U;
+        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
+        const auto revision_parse =
+            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
+        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
+            revision_parse.ptr != revision_text.data() + revision_text.size())
+            return std::nullopt;
+        std::size_t offset = 0U;
+        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
+        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
+        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
+            offset_parse.ptr != offset_text.data() + offset_text.size())
+            return std::nullopt;
+        const auto section_text = encoded.substr(offset_end + 1U, section_end - offset_end - 1U);
+        if (!parse_graph_section(section_text))
+            return std::nullopt;
+        return HypothesisGraphPageCursor{revision, offset, std::string{encoded.substr(section_end + 1U)},
+                                         std::string{section_text}, envelope->snapshot_id};
+    }
+
+    /// Parses a continuation token without interpreting the opaque endpoint identity as source text.
+    /// @param encoded Cursor returned by an earlier `hypothesis/endpoint/field-accesses` response.
+    /// @return Snapshot revision, next item offset, endpoint identity, and snapshot lease when well formed.
+    [[nodiscard]] static std::optional<HypothesisEndpointFieldAccessCursor>
+    parse_hypothesis_endpoint_field_access_cursor(std::string_view encoded) {
+        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
+        if (!envelope)
+            return std::nullopt;
+        encoded = envelope->inner_cursor;
+        constexpr std::string_view prefix{"hfa1."};
+        if (!encoded.starts_with(prefix))
+            return std::nullopt;
+        const auto revision_end = encoded.find('.', prefix.size());
+        if (revision_end == std::string_view::npos)
+            return std::nullopt;
+        const auto offset_end = encoded.find('.', revision_end + 1U);
+        if (offset_end == std::string_view::npos || offset_end + 1U == encoded.size())
+            return std::nullopt;
+        std::uint64_t revision = 0U;
+        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
+        const auto revision_parse =
+            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
+        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
+            revision_parse.ptr != revision_text.data() + revision_text.size())
+            return std::nullopt;
+        std::size_t offset = 0U;
+        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
+        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
+        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
+            offset_parse.ptr != offset_text.data() + offset_text.size())
+            return std::nullopt;
+        return HypothesisEndpointFieldAccessCursor{revision, offset, std::string{encoded.substr(offset_end + 1U)},
+                                                   envelope->snapshot_id};
+    }
+
+    /// Parses a revision-bound direct support cursor while preserving opaque hypothesis identities.
+    /// @param encoded Cursor returned by a previous `hypothesis/explain` page.
+    /// @return Snapshot revision, next recipe offset, and hypothesis identity when well formed.
+    [[nodiscard]] static std::optional<HypothesisExplainCursor>
+    parse_hypothesis_explain_cursor(std::string_view encoded) {
+        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
+        if (!envelope)
+            return std::nullopt;
+        encoded = envelope->inner_cursor;
+        constexpr std::string_view prefix{"hxe1."};
+        if (!encoded.starts_with(prefix))
+            return std::nullopt;
+        const auto revision_end = encoded.find('.', prefix.size());
+        if (revision_end == std::string_view::npos)
+            return std::nullopt;
+        const auto offset_end = encoded.find('.', revision_end + 1U);
+        if (offset_end == std::string_view::npos || offset_end + 1U == encoded.size())
+            return std::nullopt;
+
+        std::uint64_t revision = 0U;
+        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
+        const auto revision_parse =
+            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
+        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
+            revision_parse.ptr != revision_text.data() + revision_text.size())
+            return std::nullopt;
+
+        std::size_t offset = 0U;
+        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
+        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
+        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
+            offset_parse.ptr != offset_text.data() + offset_text.size())
+            return std::nullopt;
+        return HypothesisExplainCursor{revision, offset, std::string{encoded.substr(offset_end + 1U)},
+                                       envelope->snapshot_id};
+    }
+
+    /// Parses a bounded recursive explanation cursor and validates its compact depth-first frame stack.
+    /// @param encoded Continuation token returned by a recursive `hypothesis/explain` page.
+    /// @return Snapshot, depth cap, item offset, root, and resumable frames when every field is valid.
+    [[nodiscard]] static std::optional<HypothesisExpansionCursor>
+    parse_hypothesis_expansion_cursor(std::string_view encoded) {
+        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
+        if (!envelope)
+            return std::nullopt;
+        encoded = envelope->inner_cursor;
+        constexpr std::string_view prefix{"hxt1."};
+        if (!encoded.starts_with(prefix))
+            return std::nullopt;
+        const auto revision_end = encoded.find('.', prefix.size());
+        if (revision_end == std::string_view::npos)
+            return std::nullopt;
+        const auto depth_end = encoded.find('.', revision_end + 1U);
+        if (depth_end == std::string_view::npos)
+            return std::nullopt;
+        const auto offset_end = encoded.find('.', depth_end + 1U);
+        if (offset_end == std::string_view::npos)
+            return std::nullopt;
+        const auto truncated_end = encoded.find('.', offset_end + 1U);
+        if (truncated_end == std::string_view::npos)
+            return std::nullopt;
+        const auto root_end = encoded.find('.', truncated_end + 1U);
+        if (root_end == std::string_view::npos || root_end + 1U == encoded.size())
+            return std::nullopt;
+
+        /// Parses one complete unsigned cursor field without accepting signs or trailing characters.
+        /// @param text Encoded decimal field from the opaque cursor.
+        /// @param value Destination integer whose type supplies the field's permitted range.
+        /// @return Whether the whole field parsed without overflow or trailing data.
+        const auto parse_unsigned = [](std::string_view text, auto& value) {
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+            return !text.empty() && parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+        };
+        std::uint64_t revision = 0U;
+        std::size_t max_depth = 0U;
+        std::size_t offset = 0U;
+        if (!parse_unsigned(encoded.substr(prefix.size(), revision_end - prefix.size()), revision) ||
+            !parse_unsigned(encoded.substr(revision_end + 1U, depth_end - revision_end - 1U), max_depth) ||
+            !parse_unsigned(encoded.substr(depth_end + 1U, offset_end - depth_end - 1U), offset) || max_depth > 16U ||
+            offset == 0U || offset > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::nullopt;
+
+        const auto truncated_text = encoded.substr(offset_end + 1U, truncated_end - offset_end - 1U);
+        if (truncated_text != "0" && truncated_text != "1")
+            return std::nullopt;
+        const auto root = cursor_hex_decode(encoded.substr(truncated_end + 1U, root_end - truncated_end - 1U));
+        const auto frame_text = encoded.substr(root_end + 1U);
+        if (!root || root->empty() || frame_text.empty())
+            return std::nullopt;
+
+        std::vector<HypothesisExpansionFrame> frames;
+        std::size_t frame_start = 0U;
+        while (frame_start < frame_text.size()) {
+            const auto frame_end = frame_text.find(';', frame_start);
+            const auto frame =
+                frame_text.substr(frame_start, frame_end == std::string_view::npos ? frame_text.size() - frame_start
+                                                                                   : frame_end - frame_start);
+            if (frame.empty() || frames.size() >= max_depth + 1U)
+                return std::nullopt;
+            std::array<std::string_view, 5U> fields{};
+            std::size_t field_start = 0U;
+            for (std::size_t index = 0U; index < fields.size(); ++index) {
+                const auto field_end = frame.find(',', field_start);
+                if (index + 1U == fields.size()) {
+                    if (field_end != std::string_view::npos)
+                        return std::nullopt;
+                    fields[index] = frame.substr(field_start);
+                } else {
+                    if (field_end == std::string_view::npos)
+                        return std::nullopt;
+                    fields[index] = frame.substr(field_start, field_end - field_start);
+                    field_start = field_end + 1U;
+                }
+            }
+            const auto id = cursor_hex_decode(fields[0]);
+            std::size_t depth = 0U;
+            std::size_t next_recipe = 0U;
+            std::size_t next_premise = 0U;
+            if (!id || id->empty() || !parse_unsigned(fields[1], depth) || !parse_unsigned(fields[3], next_recipe) ||
+                !parse_unsigned(fields[4], next_premise) || depth != frames.size() || depth > max_depth)
+                return std::nullopt;
+            HypothesisExpansionPhase phase{};
+            if (fields[2] == "h")
+                phase = HypothesisExpansionPhase::hypothesis;
+            else if (fields[2] == "r")
+                phase = HypothesisExpansionPhase::recipe;
+            else if (fields[2] == "p")
+                phase = HypothesisExpansionPhase::premise;
+            else
+                return std::nullopt;
+            if ((phase == HypothesisExpansionPhase::hypothesis && (next_recipe != 0U || next_premise != 0U)) ||
+                (phase == HypothesisExpansionPhase::recipe && next_premise != 0U) ||
+                (phase == HypothesisExpansionPhase::premise && next_recipe == 0U))
+                return std::nullopt;
+            frames.push_back(HypothesisExpansionFrame{*id, depth, next_recipe, next_premise, phase});
+            if (frame_end == std::string_view::npos)
+                break;
+            frame_start = frame_end + 1U;
+            if (frame_start == frame_text.size())
+                return std::nullopt;
+        }
+        if (frames.empty() || frames.front().hypothesis_id != *root || frames.front().depth != 0U)
+            return std::nullopt;
+        return HypothesisExpansionCursor{
+            revision, max_depth, offset, truncated_text == "1", *root, std::move(frames), envelope->snapshot_id};
+    }
+
+    /// Parses a revision-bound dependency cursor while preserving relation mode and opaque identity.
+    /// @param encoded Cursor returned by a previous `hypothesis/dependencies` page.
+    /// @return Snapshot revision, next row offset, mode, and identity when all cursor fields are valid.
+    [[nodiscard]] static std::optional<HypothesisDependencyCursor>
+    parse_hypothesis_dependency_cursor(std::string_view encoded) {
+        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
+        if (!envelope)
+            return std::nullopt;
+        encoded = envelope->inner_cursor;
+        constexpr std::string_view prefix{"hxd1."};
+        if (!encoded.starts_with(prefix))
+            return std::nullopt;
+        const auto revision_end = encoded.find('.', prefix.size());
+        if (revision_end == std::string_view::npos)
+            return std::nullopt;
+        const auto offset_end = encoded.find('.', revision_end + 1U);
+        if (offset_end == std::string_view::npos)
+            return std::nullopt;
+        const auto mode_end = encoded.find('.', offset_end + 1U);
+        if (mode_end == std::string_view::npos || mode_end + 1U == encoded.size())
+            return std::nullopt;
+
+        std::uint64_t revision = 0U;
+        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
+        const auto revision_parse =
+            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
+        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
+            revision_parse.ptr != revision_text.data() + revision_text.size())
+            return std::nullopt;
+
+        std::size_t offset = 0U;
+        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
+        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
+        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
+            offset_parse.ptr != offset_text.data() + offset_text.size())
+            return std::nullopt;
+
+        const auto mode_text = encoded.substr(offset_end + 1U, mode_end - offset_end - 1U);
+        if (!parse_hypothesis_dependency_mode(mode_text))
+            return std::nullopt;
+        return HypothesisDependencyCursor{revision, offset, std::string{mode_text},
+                                          std::string{encoded.substr(mode_end + 1U)}, envelope->snapshot_id};
+    }
+
+    /// Parses a revision-bound candidate cursor whose filter strings are independently hex-framed.
+    /// @param encoded Cursor returned by an earlier `hypothesis/candidates` page.
+    /// @return Snapshot, next filtered offset, subject, and optional exact filters when well formed.
+    [[nodiscard]] static std::optional<HypothesisCandidatesCursor>
+    parse_hypothesis_candidates_cursor(std::string_view encoded) {
+        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
+        if (!envelope)
+            return std::nullopt;
+        encoded = envelope->inner_cursor;
+        constexpr std::string_view prefix{"hxc1."};
+        if (!encoded.starts_with(prefix))
+            return std::nullopt;
+        const auto revision_end = encoded.find('.', prefix.size());
+        if (revision_end == std::string_view::npos)
+            return std::nullopt;
+        const auto offset_end = encoded.find('.', revision_end + 1U);
+        if (offset_end == std::string_view::npos)
+            return std::nullopt;
+        const auto kind_end = encoded.find('.', offset_end + 1U);
+        if (kind_end == std::string_view::npos)
+            return std::nullopt;
+        const auto scope_end = encoded.find('.', kind_end + 1U);
+        if (scope_end == std::string_view::npos || scope_end + 1U == encoded.size())
+            return std::nullopt;
+
+        std::uint64_t revision = 0U;
+        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
+        const auto revision_parse =
+            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
+        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
+            revision_parse.ptr != revision_text.data() + revision_text.size())
+            return std::nullopt;
+
+        std::size_t offset = 0U;
+        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
+        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
+        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
+            offset_parse.ptr != offset_text.data() + offset_text.size())
+            return std::nullopt;
+
+        const auto kind_hex = encoded.substr(offset_end + 1U, kind_end - offset_end - 1U);
+        const auto scope_hex = encoded.substr(kind_end + 1U, scope_end - kind_end - 1U);
+        const auto kind = cursor_hex_decode(kind_hex);
+        const auto scope = cursor_hex_decode(scope_hex);
+        const auto subject = cursor_hex_decode(encoded.substr(scope_end + 1U));
+        if (!kind || !scope || !subject || subject->empty())
+            return std::nullopt;
+        return HypothesisCandidatesCursor{revision,
+                                          offset,
+                                          *subject,
+                                          kind_hex.empty() ? std::nullopt : std::optional<std::string>{*kind},
+                                          scope_hex.empty() ? std::nullopt : std::optional<std::string>{*scope},
+                                          envelope->snapshot_id};
+    }
+
+    /// Creates an opaque explanation cursor bound to one immutable hypothesis and project revision.
+    /// @param hypothesis_id Proposition whose direct support alternatives are being paged.
+    /// @param revision Snapshot revision represented by the first explanation page.
+    /// @param offset Next stable recipe position to return.
+    /// @return Cursor that a client must echo unchanged to continue the explanation.
+    [[nodiscard]] static std::string make_hypothesis_explain_cursor(std::string_view hypothesis_id,
+                                                                    std::uint64_t revision, std::size_t offset) {
+        return "hxe1." + std::to_string(revision) + "." + std::to_string(offset) + "." + std::string{hypothesis_id};
+    }
+
+    /// Serializes a bounded depth-first continuation without embedding payloads or the traversed proof graph.
+    /// @param root_id Exact requested root hypothesis, which binds the cursor to one explanation.
+    /// @param revision Project snapshot represented by the current and earlier item pages.
+    /// @param max_depth Premise depth cap selected for the explanation.
+    /// @param offset Number of explanation items already emitted before the next page.
+    /// @param truncated_by_depth Whether an earlier branch reached the configured depth boundary.
+    /// @param frames Pending hypothesis/recipe/premise positions from the root to the next item.
+    /// @return A versioned opaque continuation with hex-framed identities and bounded stack depth.
+    [[nodiscard]] static std::string
+    make_hypothesis_expansion_cursor(std::string_view root_id, std::uint64_t revision, std::size_t max_depth,
+                                     std::size_t offset, bool truncated_by_depth,
+                                     const std::vector<HypothesisExpansionFrame>& frames) {
+        std::string encoded = "hxt1." + std::to_string(revision) + "." + std::to_string(max_depth) + "." +
+                              std::to_string(offset) + "." + (truncated_by_depth ? "1" : "0") + "." +
+                              cursor_hex_encode(root_id) + ".";
+        for (std::size_t index = 0U; index < frames.size(); ++index) {
+            if (index != 0U)
+                encoded.push_back(';');
+            const auto& frame = frames[index];
+            const auto phase = frame.phase == HypothesisExpansionPhase::hypothesis
+                                   ? "h"
+                                   : (frame.phase == HypothesisExpansionPhase::recipe ? "r" : "p");
+            encoded += cursor_hex_encode(frame.hypothesis_id) + "," + std::to_string(frame.depth) + "," + phase + "," +
+                       std::to_string(frame.next_recipe_offset) + "," + std::to_string(frame.next_premise_offset);
+        }
+        return encoded;
+    }
+
+    /// Creates an opaque dependency cursor bound to one relation, identity, offset, and project revision.
+    /// @param hypothesis_id Owner, conclusion, or premise whose direct references are being paged.
+    /// @param mode Relation selector returned with the first page.
+    /// @param revision Snapshot revision represented by the first dependency page.
+    /// @param offset Next stable dependency position to return.
+    /// @return Cursor that a client must echo unchanged to continue the same relation query.
+    [[nodiscard]] static std::string make_hypothesis_dependency_cursor(std::string_view hypothesis_id,
+                                                                       std::string_view mode, std::uint64_t revision,
+                                                                       std::size_t offset) {
+        return "hxd1." + std::to_string(revision) + "." + std::to_string(offset) + "." + std::string{mode} + "." +
+               std::string{hypothesis_id};
+    }
+
+    /// Creates an opaque candidate continuation bound to subject, optional filters, offset, and project revision.
+    /// @param subject Semantic subject whose alternatives are being paged.
+    /// @param kind Optional exact proposition-kind filter.
+    /// @param scope Optional exact applicability-scope filter.
+    /// @param revision Snapshot revision represented by the first candidate page.
+    /// @param offset Next stable filtered candidate position to return.
+    /// @return Cursor whose hex-framed filters cannot collide with delimiter characters in user identities.
+    [[nodiscard]] static std::string make_hypothesis_candidates_cursor(std::string_view subject,
+                                                                       const std::optional<std::string>& kind,
+                                                                       const std::optional<std::string>& scope,
+                                                                       std::uint64_t revision, std::size_t offset) {
+        return "hxc1." + std::to_string(revision) + "." + std::to_string(offset) + "." +
+               cursor_hex_encode(kind ? std::string_view{*kind} : std::string_view{}) + "." +
+               cursor_hex_encode(scope ? std::string_view{*scope} : std::string_view{}) + "." +
+               cursor_hex_encode(subject);
+    }
+
+    /// Creates a continuation token that binds graph identity, section, and item offset to one project revision.
+    /// @param hypothesis_id Immutable graph identity being paged.
+    /// @param section Exact graph section name.
+    /// @param revision Pinned event-log revision represented by the first page.
+    /// @param offset Next item index to return.
+    /// @return Opaque token that clients must echo unchanged on the next page request.
+    [[nodiscard]] static std::string make_hypothesis_graph_cursor(std::string_view hypothesis_id,
+                                                                  std::string_view section, std::uint64_t revision,
+                                                                  std::size_t offset) {
+        return "hgp1." + std::to_string(revision) + "." + std::to_string(offset) + "." + std::string{section} + "." +
+               std::string{hypothesis_id};
+    }
+
+    /// Creates a continuation token bound to one endpoint, offset, and immutable query revision.
+    /// @param endpoint_id Exact ABI endpoint whose callee graph produced the page.
+    /// @param revision Snapshot revision retained by the continuation lease.
+    /// @param offset Next stable endpoint-access candidate position.
+    /// @return Opaque token that must be echoed with the same endpoint identity.
+    [[nodiscard]] static std::string make_hypothesis_endpoint_field_access_cursor(std::string_view endpoint_id,
+                                                                                  std::uint64_t revision,
+                                                                                  std::size_t offset) {
+        return "hfa1." + std::to_string(revision) + "." + std::to_string(offset) + "." + std::string{endpoint_id};
+    }
+
+    /// Parses a cursor whose delimiters keep arbitrary opaque hypothesis IDs intact.
+    /// @param encoded Cursor returned by a previous `hypothesis/get` page.
+    /// @return Snapshot, byte offset, and identity when all cursor fields are valid.
+    [[nodiscard]] static std::optional<HypothesisPayloadCursor>
+    parse_hypothesis_payload_cursor(std::string_view encoded) {
+        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
+        if (!envelope)
+            return std::nullopt;
+        encoded = envelope->inner_cursor;
+        constexpr std::string_view prefix{"hyp1."};
+        if (!encoded.starts_with(prefix))
+            return std::nullopt;
+        const auto revision_end = encoded.find('.', prefix.size());
+        if (revision_end == std::string_view::npos)
+            return std::nullopt;
+        const auto offset_end = encoded.find('.', revision_end + 1U);
+        if (offset_end == std::string_view::npos || offset_end + 1U == encoded.size())
+            return std::nullopt;
+
+        std::uint64_t revision = 0U;
+        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
+        const auto revision_parse =
+            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
+        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
+            revision_parse.ptr != revision_text.data() + revision_text.size())
+            return std::nullopt;
+
+        std::size_t offset = 0U;
+        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
+        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
+        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
+            offset_parse.ptr != offset_text.data() + offset_text.size())
+            return std::nullopt;
+        return HypothesisPayloadCursor{revision, offset, std::string{encoded.substr(offset_end + 1U)},
+                                       envelope->snapshot_id};
+    }
+
+    /// Encodes a cursor without exposing dense handles or changing the identity it resumes.
+    /// @param id Immutable hypothesis whose payload is being retrieved.
+    /// @param revision Snapshot revision that must remain current for the continuation.
+    /// @param offset Next byte offset in the exact stored payload.
+    /// @return Opaque revision- and identity-bound continuation token.
+    [[nodiscard]] static std::string make_hypothesis_payload_cursor(const core::HypothesisId& id,
+                                                                    core::Revision revision, std::size_t offset) {
+        return "hyp1." + std::to_string(revision.value) + "." + std::to_string(offset) + "." + id.value();
+    }
+
+    /// Encodes one already bounded payload byte range so JSON-RPC never assumes its bytes are UTF-8 text.
+    /// @param bytes Exact payload byte range copied from the immutable hypothesis store.
+    /// @return Standard padded Base64 using the RFC 4648 alphabet.
+    [[nodiscard]] static std::string base64_encode(std::string_view bytes) {
+        constexpr std::string_view alphabet{"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"};
+        std::string encoded;
+        encoded.reserve(((bytes.size() + 2U) / 3U) * 4U);
+        for (std::size_t index = 0U; index < bytes.size(); index += 3U) {
+            const auto first = static_cast<unsigned char>(bytes[index]);
+            const auto has_second = index + 1U < bytes.size();
+            const auto has_third = index + 2U < bytes.size();
+            const auto second = has_second ? static_cast<unsigned char>(bytes[index + 1U]) : 0U;
+            const auto third = has_third ? static_cast<unsigned char>(bytes[index + 2U]) : 0U;
+            const auto packed = (static_cast<std::uint32_t>(first) << 16U) |
+                                (static_cast<std::uint32_t>(second) << 8U) | static_cast<std::uint32_t>(third);
+            encoded.push_back(alphabet[(packed >> 18U) & 0x3fU]);
+            encoded.push_back(alphabet[(packed >> 12U) & 0x3fU]);
+            // Padding marks missing input bytes so concatenated pages decode to their exact source ranges.
+            encoded.push_back(has_second ? alphabet[(packed >> 6U) & 0x3fU] : '=');
+            encoded.push_back(has_third ? alphabet[packed & 0x3fU] : '=');
+        }
+        return encoded;
+    }
+
+    /// Maps domain errors into the stable RPC classifications used by typed project edits.
+    /// @param error Domain error returned by the project command or candidate decompiler.
+    [[noreturn]] static void throw_project_error(const core::Error& error) {
+        std::int64_t code = -32000;
+        if (error.code == core::DiagnosticCode::invalid_argument)
+            code = -32602;
+        else if (error.code == core::DiagnosticCode::conflict)
+            code = -32009;
+        else if (error.code == core::DiagnosticCode::unsupported ||
+                 error.code == core::DiagnosticCode::resource_unavailable)
+            code = -32002;
+        throw RpcError{code, error.message};
+    }
+
+    /// Reads an optional non-negative optimistic revision from a candidate-selection request.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @return The requested project revision, or no value when callers accept the current revision.
+    /// @throws RpcError when a supplied value is not a non-negative integer.
+    [[nodiscard]] static std::optional<core::Revision> expected_revision(const JsonValue& params) {
+        const auto* value = params.find("expectedRevision");
+        if (value == nullptr)
+            return std::nullopt;
+        if (!value->is_number() || value->integer() < 0)
+            throw RpcError{-32602, "expectedRevision must be a non-negative integer"};
+        return core::Revision{static_cast<std::uint64_t>(value->integer())};
+    }
+
+    /// Encodes the bounded lifecycle value for one native decompilation result.
+    /// @param status Lifecycle status produced by the native decompiler pipeline.
+    /// @return Stable lowercase status spelling consumed by frontend RPC DTOs.
+    [[nodiscard]] static std::string_view decompilation_status(core::DecompilationStatus status) noexcept {
+        switch (status) {
+            case core::DecompilationStatus::complete:
+                return "complete";
+            case core::DecompilationStatus::timeout:
+                return "timeout";
+            case core::DecompilationStatus::cancelled:
+                return "cancelled";
+            case core::DecompilationStatus::failed:
+                return "failed";
+        }
+        return "failed";
+    }
+
     /// Project callbacks and services used by function-related RPC methods.
     FunctionRpcContext context_;
 

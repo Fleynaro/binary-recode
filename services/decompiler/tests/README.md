@@ -82,6 +82,12 @@ provider-only p-code body. It verifies recursive typedef, array, structure, unio
 materialization, a namespaced address-tied data symbol with a forced hexadecimal display format, and
 an offcut load through that mapped data object.
 
+[`decompiler_service_provider_tests.cppm`](decompiler_service_provider_tests.cppm) checks the production
+`QueryPrototypeProvider` adapter directly. It verifies root-signature behavior without requiring a project query,
+ordered split parameter and return storage, scalar parameter storage, calling convention, no-return, inline and
+variadic and indirect-storage flags, and an explicit miss for a different function address; a native datatest verifies that the indirect-storage flag reaches native parameter modeling. The shared `decompiler_tests` target links
+[`ReCode::DecompilerService`](../CMakeLists.txt) for this service-boundary coverage.
+
 [`provider_contract_tests.cppm`](provider_contract_tests.cppm) covers production-boundary regressions:
 fixed p-code arity is rejected before native operand indexing, and a non-default address space survives
 the backward-compatible `MemoryProvider` API and `ProviderLoadImage` path.
@@ -110,3 +116,16 @@ patterns from `heapstring.xml` cases #1 and #6, plus the narrow and native UTF-3
 patterns from `stackstring.xml` cases #2 and #6. Each case feeds compact x86-64 bytes through
 `SleighPcodeProvider` and checks the real `StringManager`/`HeapSequence` result, including
 `builtin_strncpy`, `builtin_memcpy`, or `builtin_wcsncpy`, the recovered literal, and its count.
+
+[`provider_contract_tests.cppm`](provider_contract_tests.cppm) also verifies that a candidate
+with two disjoint body intervals is decoded only at its recorded instruction starts. The test
+asserts both the native instruction snapshot and every provider request, so an accidental decode
+from the gap fails even if native flow recovery later discards that instruction.
+
+`Example2BsearchEndToEnd` checks the transformed native High CFG, paired edge slots, and each
+`MULTIEQUAL` operand's predecessor against the captured graph edges. Its complete Markdown golden
+reports this High CFG separately from the decoded machine CFG and lists phi input ordinals with
+their predecessor edge slots. This guards against reconstructing SSA routes from display order or
+conflating decoded and optimized block identities. The same native case verifies that CBRANCH edges
+retain their exact condition Varnode, Ghidra true-output classification, Boolean-flip flag, and
+fall-through flag while tolerating terminators omitted from the alive PcodeOp stream.

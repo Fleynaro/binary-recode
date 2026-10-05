@@ -1,4 +1,5 @@
-// Module purpose: This module exposes project operations through a narrow facade, hiding session composition from RPC and command callers.
+// Module purpose: This module exposes project operations through a narrow facade, hiding session composition from RPC
+// and command callers.
 export module recode.runtime.api.project;
 
 import std;
@@ -49,6 +50,35 @@ public:
     /// Returns the read-only current query view.
     [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> query() const {
         return session_->query();
+    }
+
+    /// Returns body alternatives and their durable selection without exposing the artifact-scoped subject key.
+    /// @param entry Space-aware function entry whose candidate bodies are requested.
+    /// @return Complete candidate listing pinned to one project revision.
+    [[nodiscard]] core::contracts::FunctionBodyCandidateListing
+    function_body_candidates_at(const core::Address& entry) const {
+        return session_->function_body_candidates_at(entry);
+    }
+
+    /// Publishes one ordered hypothesis batch through the durable project commit lane.
+    /// @param events Typed hypothesis records, recipes, activations, and withdrawals in dependency order.
+    /// @param expected Expected current project revision for optimistic concurrency.
+    /// @return Revision committed for the complete batch, or an error without publishing a prefix.
+    [[nodiscard]] core::Result<core::Revision>
+    publish_hypothesis_events(std::span<const core::events::HypothesisEvent> events,
+                              std::optional<core::Revision> expected = std::nullopt) {
+        return session_->publish_hypothesis_events(events, expected);
+    }
+
+    /// Publishes one candidate's matching native High CFG and DFG with exact owners and support recipes.
+    /// @param candidate_id Supported FunctionBodyHypothesis.v1 owning all graph-local identifiers.
+    /// @param decompilation Complete candidate decompilation carrying native topology and SSA provenance.
+    /// @param expected Expected project revision for optimistic concurrency.
+    /// @return Graph hypothesis IDs, shared export fingerprint, and committed revision.
+    [[nodiscard]] core::Result<project::FunctionGraphPublication>
+    publish_candidate_graph_hypotheses(const core::HypothesisId& candidate_id, const core::Decompilation& decompilation,
+                                       std::optional<core::Revision> expected = std::nullopt) {
+        return session_->publish_candidate_graph_hypotheses(candidate_id, decompilation, expected);
     }
 
     /// Decodes one bounded instruction through the project-scoped Sleigh service.
@@ -113,6 +143,14 @@ public:
     /// @param function Function identity or snapshot to process.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>> decompile(core::FunctionKey function) {
         return session_->decompile(std::move(function));
+    }
+
+    /// Queues decompilation of one supported body hypothesis and keeps its stable ID on the result.
+    /// @param candidate_id Durable identity of the body interpretation to decompile.
+    /// @return Task tagged with the requested candidate, or an error if it is stale, unsupported, or foreign.
+    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
+    decompile_candidate(core::HypothesisId candidate_id) {
+        return session_->decompile_candidate(std::move(candidate_id));
     }
 
     /// Decompiles functions in bounded waves and consumes each result span before releasing its storage.

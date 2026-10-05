@@ -1,5 +1,6 @@
-// Module purpose: This module verifies JSON-RPC parsing, framing, and method-dispatch contracts shared by stdio and
-// HTTP transports.
+// Module purpose: This module verifies JSON-RPC parsing, framing, method dispatch, and structured High P-Code
+// projection contracts shared by stdio and HTTP transports. Its focused graph fixture checks that native High CFG and
+// phi edge identities survive DTO serialization and conservative graph simplification.
 module;
 
 #include <gtest/gtest.h>
@@ -16,6 +17,8 @@ import recode.runtime.rpc.protocol.methods;
 import recode.runtime.rpc.service.source.type_rendering;
 import recode.runtime.rpc.service.source.artifact_change_set;
 import recode.runtime.rpc.service.source.generated_source_repository;
+import recode.runtime.rpc.service.source.generated_function_artifact;
+import recode.runtime.rpc.service.functions;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.debugger.dto;
 import recode.core;
@@ -29,6 +32,7 @@ namespace source = recode::runtime::rpc::service::source;
 namespace debugger_dto = recode::runtime::rpc::debugger::dto;
 namespace debugger_model = recode::core::debugger;
 namespace http = recode::runtime::rpc::http;
+namespace rpc_service = recode::runtime::rpc::service;
 
 /// Verifies HTTP header parsing normalizes lookup data and accepts an exact bounded request body length.
 TEST(RuntimeRpcHttp, ParsesAndNormalizesRequestHeaders) {
@@ -77,13 +81,17 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"cfg/get"},
         std::string_view{"debug/attach"},
         std::string_view{"debug/launch"},
+        std::string_view{"decompiler/candidateGet"},
         std::string_view{"decompiler/get"},
+        std::string_view{"function/candidate/select"},
+        std::string_view{"function/candidates"},
         std::string_view{"function/dependencies"},
         std::string_view{"function/get"},
         std::string_view{"function/prototype/search"},
         std::string_view{"function/prototype/set"},
         std::string_view{"function/resolveAddress"},
         std::string_view{"highPcode/get"},
+        std::string_view{"hypothesis/endpoint/field-accesses"},
         std::string_view{"instruction/delete"},
         std::string_view{"instructions/get"},
         std::string_view{"listing/bookmark/create"},
@@ -597,6 +605,7 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
         std::string_view{"project/close"},
         std::string_view{"analysis/start"},
         std::string_view{"instruction/delete"},
+        std::string_view{"function/candidate/select"},
         std::string_view{"listing/bookmark/create"},
         std::string_view{"listing/bookmark/update"},
         std::string_view{"listing/bookmark/delete"},
@@ -623,6 +632,8 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
     EXPECT_FALSE(Server::is_write_method("project/status"));
     EXPECT_FALSE(Server::is_write_method("listing/bookmarks"));
     EXPECT_FALSE(Server::is_write_method("search/global"));
+    EXPECT_FALSE(Server::is_write_method("function/candidates"));
+    EXPECT_FALSE(Server::is_write_method("decompiler/candidateGet"));
 }
 
 /// Verifies every generated-source mutation has the detailed invalidation event in addition to write completion.
@@ -635,6 +646,7 @@ TEST(RuntimeRpcServer, ClassifiesAllSourceChangeMethods) {
         std::string_view{"source/setBitFieldSize"},
         std::string_view{"source/setComment"},
         std::string_view{"source/refreshEntity"},
+        std::string_view{"function/candidate/select"},
         std::string_view{"type/create"},
         std::string_view{"type/update"},
         std::string_view{"type/delete"},
@@ -723,6 +735,416 @@ TEST(RuntimeRpcListing, PresentationFieldsUseSpacedBytesAndOperands) {
     EXPECT_EQ(body.at("bytes").string(), "48 8B 41 10");
     EXPECT_EQ(body.at("operands").string(), "RAX, [RCX+10h]");
     EXPECT_EQ(body.at("kind").string(), "instruction");
+}
+
+/// Verifies native High CFG slots and phi input ordinals survive the RPC graph projection and simplification.
+TEST(RuntimeRpcHighPcode, PhiRoutesSurviveTheJsonProjectionAndSimplification) {
+    core::FunctionSnapshot function{
+        .key = core::FunctionKey{core::EntityId{"fn.phi"}, core::Address{core::AddressSpaceId{"ram"}, 0x1000}},
+        .name = "phi_fixture",
+    };
+    std::vector<core::FunctionSnapshot> functions{function};
+    std::vector<core::Instruction> instructions;
+    std::map<core::Address, std::size_t> instruction_positions;
+    const std::string image_id = "image.phi";
+    std::uint64_t listing_version = 1U;
+    const std::string project_id = "project.phi";
+    std::map<std::string, std::pair<std::string, std::string>> variable_renames;
+    std::map<std::string, std::string> parameter_symbol_names;
+    std::uint64_t source_revision = 7U;
+
+    source::GeneratedFunctionArtifact artifact;
+    artifact.high_pcode = "phi = MULTIEQUAL(left, right)";
+    artifact.high_pcode_values = {
+        object({{"id", "vn.left"},
+                {"label", "left"},
+                {"kind", "register"},
+                {"space", "register"},
+                {"offset", "0x8"},
+                {"size", std::int64_t{8}},
+                {"uses", JsonValue::Array{JsonValue{"op.phi"}}}}),
+        object({{"id", "vn.right"},
+                {"label", "right"},
+                {"kind", "register"},
+                {"space", "register"},
+                {"offset", "0x10"},
+                {"size", std::int64_t{8}},
+                {"uses", JsonValue::Array{JsonValue{"op.phi"}}}}),
+        object({{"id", "vn.merge"},
+                {"label", "phi"},
+                {"kind", "temporary"},
+                {"space", "unique"},
+                {"offset", "0x20"},
+                {"size", std::int64_t{8}},
+                {"uses", JsonValue::Array{}},
+                {"definingOperationId", "op.phi"}}),
+    };
+    artifact.high_pcode_operations = {
+        object({{"id", "op.phi"},
+                {"opcode", "MULTIEQUAL"},
+                {"opcodeValue", std::int64_t{60}},
+                {"address", "0x1000"},
+                {"addressSpace", "ram"},
+                {"category", "merge"},
+                {"inputs", JsonValue::Array{JsonValue{"vn.left"}, JsonValue{"vn.right"}}},
+                {"output", "vn.merge"},
+                {"display", "phi = MULTIEQUAL(left, right)"},
+                {"clangNodeIds", JsonValue::Array{}},
+                {"parentBlock", std::int64_t{2}},
+                {"phiInputs",
+                 JsonValue::Array{
+                     object({{"operandOrdinal", std::int64_t{0}},
+                             {"predecessorBlock", std::int64_t{0}},
+                             {"predecessorOutgoingOrdinal", std::int64_t{0}},
+                             {"incomingOrdinal", std::int64_t{0}}}),
+                     object({{"operandOrdinal", std::int64_t{1}},
+                             {"predecessorBlock", std::int64_t{1}},
+                             {"predecessorOutgoingOrdinal", std::int64_t{0}},
+                             {"incomingOrdinal", std::int64_t{1}}}),
+                 }}}),
+    };
+    artifact.high_pcode_instructions = {
+        object({{"address", "0x1000"},
+                {"length", std::int64_t{1}},
+                {"operations", JsonValue::Array{JsonValue{"op.phi"}}}}),
+    };
+    artifact.high_control_flow_blocks = {
+        object({{"id", std::int64_t{0}}, {"addressSpace", "ram"}, {"entryAddress", "0x1000"}}),
+        object({{"id", std::int64_t{1}}, {"addressSpace", "ram"}, {"entryAddress", "0x1001"}}),
+        object({{"id", std::int64_t{2}}, {"addressSpace", "ram"}, {"entryAddress", "0x1002"}}),
+    };
+    artifact.high_control_flow_edges = {
+        object({{"sourceBlock", std::int64_t{0}},
+                {"targetBlock", std::int64_t{2}},
+                {"outgoingOrdinal", std::int64_t{0}},
+                {"incomingOrdinal", std::int64_t{0}},
+                {"backEdge", false},
+                {"loopEdge", false},
+                {"irreducible", false},
+                {"gotoEdge", false},
+                {"loopExit", false},
+                {"defaultSwitch", false},
+                {"conditionState", "noCondition"},
+                {"branchConditionValue", JsonValue{}},
+                {"nativeTrueEdge", JsonValue{}},
+                {"conditionBooleanFlip", JsonValue{}},
+                {"fallthroughWhenTrue", JsonValue{}}}),
+        object({{"sourceBlock", std::int64_t{1}},
+                {"targetBlock", std::int64_t{2}},
+                {"outgoingOrdinal", std::int64_t{0}},
+                {"incomingOrdinal", std::int64_t{1}},
+                {"backEdge", false},
+                {"loopEdge", false},
+                {"irreducible", false},
+                {"gotoEdge", false},
+                {"loopExit", false},
+                {"defaultSwitch", false},
+                {"conditionState", "noCondition"},
+                {"branchConditionValue", JsonValue{}},
+                {"nativeTrueEdge", JsonValue{}},
+                {"conditionBooleanFlip", JsonValue{}},
+                {"fallthroughWhenTrue", JsonValue{}}}),
+    };
+
+    /// @param requested_id Function identity requested by the graph endpoint.
+    /// @return The stable fixture snapshot whose artifact is below.
+    const auto find_fixture_function = [&functions](std::string_view requested_id) -> const core::FunctionSnapshot& {
+        EXPECT_EQ(requested_id, functions.front().key.entity.value());
+        return functions.front();
+    };
+    /// @return The current deterministic artifact version used by the fixture.
+    const auto current_source_version = [&source_revision] { return source_revision; };
+    /// @param requested_function Function snapshot whose artifact was requested; this fixture has one function.
+    /// @return The High P-Code artifact with exact CFG and phi provenance.
+    const auto high_pcode_artifact =
+        [&artifact](const core::FunctionSnapshot& requested_function) -> const source::GeneratedFunctionArtifact& {
+        static_cast<void>(requested_function);
+        return artifact;
+    };
+    rpc_service::FunctionRpcContext context{
+        .functions = functions,
+        .instructions = instructions,
+        .instruction_index_by_address = instruction_positions,
+        .image_id = image_id,
+        .listing_version = listing_version,
+        .find_function = find_fixture_function,
+        .project_id = project_id,
+        .variable_renames = variable_renames,
+        .parameter_symbol_names = parameter_symbol_names,
+        .source_revision = source_revision,
+        .source_version = current_source_version,
+        .high_pcode_artifact = high_pcode_artifact,
+    };
+    rpc_service::FunctionRpcService endpoint{std::move(context)};
+
+    const auto full = endpoint.high_pcode_get(object({{"functionId", "fn.phi"}}));
+    ASSERT_EQ(full.at("highControlFlowBlocks").array().size(), 3U);
+    ASSERT_EQ(full.at("highControlFlowEdges").array().size(), 2U);
+    EXPECT_EQ(full.at("highControlFlowEdges").array()[0].at("conditionState").string(), "noCondition");
+    EXPECT_TRUE(full.at("highControlFlowEdges").array()[0].at("branchConditionValue").is_null());
+    const auto& operation = full.at("operations").array().front();
+    EXPECT_EQ(operation.at("opcode").string(), "MULTIEQUAL");
+    EXPECT_EQ(operation.at("parentBlock").integer(), 2);
+    ASSERT_EQ(operation.at("phiInputs").array().size(), 2U);
+    EXPECT_EQ(operation.at("phiInputs").array()[0].at("operandOrdinal").integer(), 0);
+    EXPECT_EQ(operation.at("phiInputs").array()[0].at("predecessorBlock").integer(), 0);
+    EXPECT_EQ(operation.at("phiInputs").array()[0].at("incomingOrdinal").integer(), 0);
+    EXPECT_EQ(operation.at("phiInputs").array()[1].at("operandOrdinal").integer(), 1);
+    EXPECT_EQ(operation.at("phiInputs").array()[1].at("predecessorBlock").integer(), 1);
+    EXPECT_EQ(operation.at("phiInputs").array()[1].at("incomingOrdinal").integer(), 1);
+
+    // Simplification may contract transparent copies but must retain merge operations and their exact topology.
+    const auto simplified = endpoint.high_pcode_get(object({{"functionId", "fn.phi"}, {"mode", "simplified"}}));
+    ASSERT_EQ(simplified.at("highControlFlowBlocks").array().size(), 3U);
+    ASSERT_EQ(simplified.at("highControlFlowEdges").array().size(), 2U);
+    ASSERT_EQ(simplified.at("operations").array().size(), 1U);
+    const auto& simplified_phi = simplified.at("operations").array().front();
+    EXPECT_EQ(simplified_phi.at("opcode").string(), "MULTIEQUAL");
+    ASSERT_EQ(simplified_phi.at("phiInputs").array().size(), 2U);
+    EXPECT_EQ(simplified_phi.at("phiInputs").array()[0].at("operandOrdinal").integer(), 0);
+    EXPECT_EQ(simplified_phi.at("phiInputs").array()[0].at("predecessorBlock").integer(), 0);
+    EXPECT_EQ(simplified_phi.at("phiInputs").array()[0].at("incomingOrdinal").integer(), 0);
+    EXPECT_EQ(simplified_phi.at("phiInputs").array()[1].at("operandOrdinal").integer(), 1);
+    EXPECT_EQ(simplified_phi.at("phiInputs").array()[1].at("predecessorBlock").integer(), 1);
+    EXPECT_EQ(simplified_phi.at("phiInputs").array()[1].at("incomingOrdinal").integer(), 1);
+}
+
+/// Verifies a nonempty synthetic memory row preserves graph scope, exact IDs, expression terms, and access width.
+TEST(RuntimeRpcHighPcode, MemoryAccessPageSerializerPreservesScopedExpressionAndRange) {
+    const core::MemoryExpression expression{
+        .graph_scope = "hyp_graph.synthetic",
+        .memory_space = core::AddressSpaceId{"ram"},
+        .pointer_width_bytes = 8U,
+        .displacement_bits = std::numeric_limits<std::uint64_t>::max(),
+        .terms = {{9U, 2U, core::MemoryExpressionAtomKind::residual}},
+    };
+    const core::MemoryAccessObservation observation{
+        .graph_scope = "hyp_graph.synthetic",
+        .operation_id = std::numeric_limits<std::uint64_t>::max(),
+        .opcode = "store",
+        .instruction_address_space = "ram",
+        .instruction_address = std::numeric_limits<std::uint64_t>::max(),
+        .direction = core::MemoryAccessDirection::write,
+        .memory_space = core::AddressSpaceId{"ram"},
+        .address_value_id = 7U,
+        .address_expression = expression,
+        .access_width_bytes = 4U,
+        .value_id = 10U,
+    };
+
+    const auto json = rpc_service::FunctionRpcService::graph_page_item_json(core::HighPcodeGraphPageItem{observation});
+
+    EXPECT_EQ(json.at("recordType").string(), "memoryAccess");
+    EXPECT_EQ(json.at("graphScope").string(), "hyp_graph.synthetic");
+    EXPECT_EQ(json.at("operationId").string(), "18446744073709551615");
+    EXPECT_EQ(json.at("instructionAddress").string(), "18446744073709551615");
+    EXPECT_EQ(json.at("direction").string(), "write");
+    EXPECT_EQ(json.at("memorySpace").string(), "ram");
+    EXPECT_EQ(json.at("addressValueId").integer(), 7);
+    EXPECT_EQ(json.at("accessWidthBytes").integer(), 4);
+    EXPECT_EQ(json.at("valueId").integer(), 10);
+    ASSERT_TRUE(json.at("addressExpression").is_object());
+    const auto& address = json.at("addressExpression");
+    EXPECT_EQ(address.at("graphScope").string(), "hyp_graph.synthetic");
+    EXPECT_EQ(address.at("memorySpace").string(), "ram");
+    EXPECT_EQ(address.at("pointerWidthBytes").integer(), 8);
+    EXPECT_EQ(address.at("displacementBits").string(), "18446744073709551615");
+    ASSERT_EQ(address.at("terms").array().size(), 1U);
+    EXPECT_EQ(address.at("terms").array().front().at("valueId").integer(), 9);
+    EXPECT_EQ(address.at("terms").array().front().at("coefficient").string(), "2");
+    EXPECT_EQ(address.at("terms").array().front().at("atomKind").string(), "residual");
+    EXPECT_TRUE(json.at("expressionUnknownReason").is_null());
+}
+
+/// Verifies ABI slot rows retain their convention ordinal, physical value class, and distinct entry/callsite source
+/// shapes in the JSON-RPC contract.
+TEST(RuntimeRpcHighPcode, AbiRegisterSlotSerializerPreservesConditionalSourceIdentity) {
+    const core::AbiRegisterSlotObservation entry_use{
+        .site = core::AbiRegisterSlotObservationSite::function_entry_input,
+        .profile_id = "microsoft-x64.windows.v1",
+        .ordinal = 0U,
+        .value_class = core::AbiValueClass::integer_or_pointer,
+        .slot_storage = core::StorageLocation{"register", 8U, 8U},
+        .instruction_address = core::Address{core::AddressSpaceId{"ram"}, std::numeric_limits<std::uint64_t>::max()},
+        .operation_ordinal = 3U,
+        .input_ordinal = 1U,
+        .input_storage = core::StorageLocation{"register", 8U, 4U},
+        .entry_backed_pieces = {core::StorageLocation{"register", 8U, 4U}},
+        .control_flow_overapproximated = false,
+    };
+    const auto entry_json =
+        rpc_service::FunctionRpcService::graph_page_item_json(core::HighPcodeGraphPageItem{entry_use});
+
+    EXPECT_EQ(entry_json.at("recordType").string(), "abiRegisterSlot");
+    EXPECT_EQ(entry_json.at("site").string(), "functionEntryInput");
+    EXPECT_EQ(entry_json.at("profileId").string(), "microsoft-x64.windows.v1");
+    EXPECT_EQ(entry_json.at("ordinal").integer(), 0);
+    EXPECT_EQ(entry_json.at("valueClass").string(), "integerOrPointer");
+    EXPECT_EQ(entry_json.at("instructionAddress").string(), "18446744073709551615");
+    EXPECT_EQ(entry_json.at("inputOrdinal").integer(), 1);
+    EXPECT_EQ(entry_json.at("inputStorage").at("sizeBytes").integer(), 4);
+    ASSERT_EQ(entry_json.at("entryBackedPieces").array().size(), 1U);
+    EXPECT_FALSE(entry_json.at("controlFlowOverapproximated").boolean());
+
+    auto callsite = entry_use;
+    callsite.site = core::AbiRegisterSlotObservationSite::call_argument;
+    callsite.ordinal = 2U;
+    callsite.value_class = core::AbiValueClass::floating_point;
+    callsite.slot_storage = core::StorageLocation{"register", 0x50U, 8U};
+    callsite.instruction_address = core::Address{core::AddressSpaceId{"ram"}, 0x1400U};
+    callsite.operation_ordinal = 4U;
+    callsite.input_ordinal.reset();
+    callsite.input_storage.reset();
+    callsite.entry_backed_pieces = {core::StorageLocation{"register", 0x50U, 8U}};
+    callsite.control_flow_overapproximated = true;
+    const auto call_json =
+        rpc_service::FunctionRpcService::graph_page_item_json(core::HighPcodeGraphPageItem{callsite});
+
+    EXPECT_EQ(call_json.at("site").string(), "callArgument");
+    EXPECT_EQ(call_json.at("ordinal").integer(), 2);
+    EXPECT_EQ(call_json.at("valueClass").string(), "floatingPoint");
+    EXPECT_TRUE(call_json.at("inputOrdinal").is_null());
+    EXPECT_TRUE(call_json.at("inputStorage").is_null());
+    EXPECT_TRUE(call_json.at("controlFlowOverapproximated").boolean());
+}
+
+/// Verifies candidate rows preserve the exact slot index, 64-bit High operation identity, operand, and byte overlap.
+TEST(RuntimeRpcHighPcode, AbiHighValueCandidateSerializerPreservesExactUseIdentity) {
+    const core::AbiHighValueCandidate candidate{
+        .slot_observation_index = 3U,
+        .high_operation_id = std::numeric_limits<std::uint64_t>::max(),
+        .input_ordinal = 2U,
+        .high_value_id = 17U,
+        .matched_storage_pieces = {core::StorageLocation{"register", 0x28U, 4U}},
+        .control_flow_overapproximated = true,
+    };
+
+    const auto json = rpc_service::FunctionRpcService::graph_page_item_json(core::HighPcodeGraphPageItem{candidate});
+
+    EXPECT_EQ(json.at("recordType").string(), "abiHighValueCandidate");
+    EXPECT_EQ(json.at("slotObservationIndex").integer(), 3);
+    EXPECT_EQ(json.at("highOperationId").string(), "18446744073709551615");
+    EXPECT_EQ(json.at("inputOrdinal").integer(), 2);
+    EXPECT_EQ(json.at("highValueId").integer(), 17);
+    ASSERT_EQ(json.at("matchedStoragePieces").array().size(), 1U);
+    EXPECT_EQ(json.at("matchedStoragePieces").array().front().at("offset").string(), "40");
+    EXPECT_EQ(json.at("matchedStoragePieces").array().front().at("sizeBytes").integer(), 4);
+    EXPECT_TRUE(json.at("controlFlowOverapproximated").boolean());
+}
+
+/// Verifies target candidates keep raw call index and decimal-safe High target-use identities in their page row.
+TEST(RuntimeRpcHighPcode, AbiHighCallTargetSerializerPreservesTargetOperandIdentity) {
+    const core::AbiHighCallTargetCandidate candidate{
+        .raw_call_observation_index = 7U,
+        .high_operation_id = std::numeric_limits<std::uint64_t>::max(),
+        .high_target_value_id = 19U,
+        .matched_storage_pieces = {core::StorageLocation{"register", 0x40U, 8U}},
+    };
+
+    const auto json = rpc_service::FunctionRpcService::graph_page_item_json(core::HighPcodeGraphPageItem{candidate});
+
+    EXPECT_EQ(json.at("recordType").string(), "abiHighCallTargetCandidate");
+    EXPECT_EQ(json.at("rawCallObservationIndex").integer(), 7);
+    EXPECT_EQ(json.at("highOperationId").string(), "18446744073709551615");
+    EXPECT_EQ(json.at("highTargetValueId").integer(), 19);
+    EXPECT_EQ(json.at("evidenceKind").string(), "storageOverlap");
+    ASSERT_EQ(json.at("matchedStoragePieces").array().size(), 1U);
+    EXPECT_EQ(json.at("matchedStoragePieces").array().front().at("offset").string(), "64");
+    EXPECT_EQ(json.at("matchedStoragePieces").array().front().at("sizeBytes").integer(), 8);
+
+    // A no-prototype High CALL may replace the address varnode with an fspec token; the empty byte list is then
+    // explicit and remains distinguishable from the exact-storage association above.
+    auto function_spec_candidate = candidate;
+    function_spec_candidate.evidence_kind = core::AbiHighCallTargetEvidenceKind::native_function_spec;
+    function_spec_candidate.matched_storage_pieces.clear();
+    const auto function_spec_json =
+        rpc_service::FunctionRpcService::graph_page_item_json(core::HighPcodeGraphPageItem{function_spec_candidate});
+    EXPECT_EQ(function_spec_json.at("evidenceKind").string(), "nativeFunctionSpec");
+    EXPECT_TRUE(function_spec_json.at("matchedStoragePieces").array().empty());
+}
+
+/// Verifies may-flow rows retain candidate writers and barriers with decimal-safe graph-local IDs.
+TEST(RuntimeRpcHighPcode, MemoryFlowSerializerPreservesCandidatesAndUncertainty) {
+    const core::MemoryFlowObservation observation{
+        .graph_scope = "hyp_graph.synthetic",
+        .load_operation_id = std::numeric_limits<std::uint64_t>::max(),
+        .memory_space = core::AddressSpaceId{"ram"},
+        .access_width_bytes = 4U,
+        .certainty = core::MemoryFlowCertainty::may,
+        .may_reaching_store_ids = {std::numeric_limits<std::uint64_t>::max(), 17U},
+        .effect_barrier_after_candidate = true,
+        .reason = "an unknown memory effect may clobber the candidate before the LOAD",
+    };
+
+    const auto json = rpc_service::FunctionRpcService::graph_page_item_json(core::HighPcodeGraphPageItem{observation});
+
+    EXPECT_EQ(json.at("recordType").string(), "memoryFlow");
+    EXPECT_EQ(json.at("analysisVersion").string(), core::memory_flow_analysis_version);
+    EXPECT_EQ(json.at("graphScope").string(), "hyp_graph.synthetic");
+    EXPECT_EQ(json.at("loadOperationId").string(), "18446744073709551615");
+    EXPECT_EQ(json.at("memorySpace").string(), "ram");
+    EXPECT_EQ(json.at("accessWidthBytes").integer(), 4);
+    EXPECT_EQ(json.at("certainty").string(), "may");
+    EXPECT_TRUE(json.at("mustReachingStoreId").is_null());
+    ASSERT_EQ(json.at("mayReachingStoreIds").array().size(), 2U);
+    EXPECT_EQ(json.at("mayReachingStoreIds").array()[0].string(), "18446744073709551615");
+    EXPECT_EQ(json.at("mayReachingStoreIds").array()[1].string(), "17");
+    EXPECT_TRUE(json.at("effectBarrierAfterCandidate").boolean());
+    EXPECT_EQ(json.at("reason").string(), "an unknown memory effect may clobber the candidate before the LOAD");
+}
+
+/// Verifies endpoint-rooted access DTOs preserve graph identities, exact offsets, and uncertainty without declaring a
+/// source field.
+TEST(RuntimeRpcHypothesis, EndpointFieldAccessSerializerPreservesScopedEvidence) {
+    const core::AbiCallEndpointFieldAccess access{
+        .endpoint_hypothesis_id = core::HypothesisId{"hyp_endpoint"},
+        .callee_data_flow_id = core::HypothesisId{"hyp_dfg"},
+        .access_operation_id = (std::numeric_limits<std::uint64_t>::max)(),
+        .opcode = "LOAD",
+        .instruction_address_space = "ram",
+        .instruction_address = (std::numeric_limits<std::uint64_t>::max)(),
+        .direction = core::MemoryAccessDirection::read,
+        .endpoint_value_id = 7U,
+        .address_expression =
+            core::MemoryExpression{
+                "hyp_dfg", core::AddressSpaceId{"ram"}, 8U, 0x20U, {{7U, 1U, core::MemoryExpressionAtomKind::value}}},
+        .fixed_field_offset_bytes = 0x20,
+        .access_width_bytes = 4U,
+        .accessed_value_id = 11U,
+        .control_flow_overapproximated = true,
+    };
+
+    const auto json = rpc_service::FunctionRpcService::abi_endpoint_field_access_json(access);
+
+    EXPECT_EQ(json.at("recordType").string(), "abiEndpointFieldAccess");
+    EXPECT_EQ(json.at("endpointId").string(), "hyp_endpoint");
+    EXPECT_EQ(json.at("calleeDataFlowId").string(), "hyp_dfg");
+    EXPECT_EQ(json.at("operationId").string(), "18446744073709551615");
+    EXPECT_EQ(json.at("instructionAddress").string(), "18446744073709551615");
+    EXPECT_EQ(json.at("direction").string(), "read");
+    EXPECT_EQ(json.at("endpointValueId").integer(), 7);
+    EXPECT_EQ(json.at("fixedFieldOffsetBytes").string(), "32");
+    EXPECT_EQ(json.at("accessWidthBytes").integer(), 4);
+    EXPECT_EQ(json.at("accessedValueId").integer(), 11);
+    EXPECT_TRUE(json.at("controlFlowOverapproximated").boolean());
+
+    const auto& expression = json.at("addressExpression");
+    EXPECT_EQ(expression.at("graphScope").string(), "hyp_dfg");
+    EXPECT_EQ(expression.at("memorySpace").string(), "ram");
+    EXPECT_EQ(expression.at("displacementBits").string(), "32");
+    ASSERT_EQ(expression.at("terms").array().size(), 1U);
+    EXPECT_EQ(expression.at("terms").array()[0].at("valueId").integer(), 7);
+    EXPECT_EQ(expression.at("terms").array()[0].at("coefficient").string(), "1");
+
+    // Ambiguous affine addresses retain residual atoms and never acquire a fabricated fixed displacement.
+    auto ambiguous_access = access;
+    ambiguous_access.address_expression.terms.push_back(
+        core::MemoryExpressionTerm{9U, 2U, core::MemoryExpressionAtomKind::residual});
+    ambiguous_access.fixed_field_offset_bytes.reset();
+    const auto ambiguous_json = rpc_service::FunctionRpcService::abi_endpoint_field_access_json(ambiguous_access);
+    EXPECT_TRUE(ambiguous_json.at("fixedFieldOffsetBytes").is_null());
+    ASSERT_EQ(ambiguous_json.at("addressExpression").at("terms").array().size(), 2U);
+    EXPECT_EQ(ambiguous_json.at("addressExpression").at("terms").array()[1].at("atomKind").string(), "residual");
 }
 
 } // namespace recode::runtime::rpc::tests

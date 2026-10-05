@@ -1,3 +1,6 @@
+// Module purpose: This test module exercises legacy analyzer function-body discovery at its semantic boundaries,
+// including flow filtering, duplicate entries, overlap carving, and exact instruction evidence needed by candidate
+// publication.
 module;
 
 #include <gtest/gtest.h>
@@ -100,9 +103,11 @@ TEST(AnalyzerPipelineTest, PreservesSharedFunctionBodies) {
     sleigh_runtime::Instruction first_instruction;
     first_instruction.address = first;
     first_instruction.length = 1;
+    first_instruction.bytes = {0x90U};
     sleigh_runtime::Instruction shared_instruction;
     shared_instruction.address = shared;
     shared_instruction.length = 1;
+    shared_instruction.bytes = {0xc3U};
     shared_instruction.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
     ASSERT_TRUE(context.define_instruction(std::move(first_instruction)));
     ASSERT_TRUE(context.define_instruction(std::move(shared_instruction)));
@@ -128,10 +133,12 @@ TEST(AnalyzerPipelineTest, CarvesOverlappingFunctionBodyByDefault) {
     sleigh_runtime::Instruction first_instruction;
     first_instruction.address = first;
     first_instruction.length = 1;
+    first_instruction.bytes = {0x90U};
     first_instruction.flow = {sleigh_runtime::FlowKind::none, std::nullopt, true, false};
     sleigh_runtime::Instruction shared_instruction;
     shared_instruction.address = shared;
     shared_instruction.length = 1;
+    shared_instruction.bytes = {0xc3U};
     shared_instruction.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
     ASSERT_TRUE(context.define_instruction(std::move(first_instruction)));
     ASSERT_TRUE(context.define_instruction(std::move(shared_instruction)));
@@ -140,6 +147,81 @@ TEST(AnalyzerPipelineTest, CarvesOverlappingFunctionBodyByDefault) {
     ASSERT_TRUE(context.create_function(shared));
     EXPECT_FALSE(context.functions().at(first).body.contains(shared));
     EXPECT_TRUE(context.functions().at(shared).body.contains(shared));
+    // The runtime migration adapter needs the first complete proposal even though the selected map carved its tail.
+    const auto& proposals = context.function_candidate_proposals();
+    ASSERT_EQ(proposals.size(), 2U);
+    EXPECT_EQ(proposals.front().entry, first);
+    EXPECT_TRUE(
+        std::ranges::any_of(proposals.front().body_ranges, [&](const auto& range) { return range.contains(shared); }));
+    EXPECT_EQ(proposals.front().instruction_evidence.size(), proposals.front().instruction_starts.size());
+    EXPECT_EQ(proposals.front().instruction_evidence.back().bytes, (std::vector<std::uint8_t>{0xc3U}));
+    EXPECT_FALSE(std::ranges::any_of(context.functions().at(first).body_ranges,
+                                     [&](const auto& range) { return range.contains(shared); }));
+}
+
+/// Verifies legacy function creation still works when a decoder omitted bytes, while incomplete evidence is not
+/// promoted into a candidate that consumers could not reproduce from durable history.
+TEST(AnalyzerPipelineTest, OmitsCandidateWhenInstructionBytesAreUnavailable) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    const Address entry = executable->start;
+    sleigh_runtime::Instruction instruction;
+    instruction.address = entry;
+    instruction.length = 1U;
+    instruction.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+    ASSERT_TRUE(context.create_function(entry, "legacy_only"));
+
+    ASSERT_TRUE(context.functions().contains(entry));
+    EXPECT_TRUE(context.function_candidate_proposals().empty());
+}
+
+/// Verifies two discovery producers retain one entry as separate evidence while the legacy map keeps its first row.
+TEST(AnalyzerPipelineTest, DuplicateEntryProposalsSurviveLegacySelection) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    const Address entry = executable->start;
+    sleigh_runtime::Instruction instruction;
+    instruction.address = entry;
+    instruction.length = 1;
+    instruction.bytes = {0x90U};
+    const Address second_candidate_instruction = entry + 0x10U;
+    instruction.flow = {sleigh_runtime::FlowKind::none, std::nullopt, false, false};
+    sleigh_runtime::Instruction target;
+    target.address = second_candidate_instruction;
+    target.length = 1;
+    target.bytes = {0xc3U};
+    target.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+    ASSERT_TRUE(context.define_instruction(std::move(target)));
+
+    ASSERT_TRUE(context.create_function(entry, "first_name", "producer-a"));
+    ASSERT_TRUE(context.add_reference(Reference{entry, second_candidate_instruction, ReferenceKind::conditional_jump,
+                                                std::nullopt, std::nullopt, FlowOverride::none, false}));
+    EXPECT_FALSE(context.create_function(entry, "second_name", "producer-b"));
+    ASSERT_EQ(context.function_candidate_proposals().size(), 2U);
+    EXPECT_EQ(context.function_candidate_proposals()[0].producer, "producer-a");
+    EXPECT_EQ(context.function_candidate_proposals()[1].producer, "producer-b");
+    EXPECT_TRUE(context.function_candidate_proposals()[0].decoder_identity.starts_with("sleigh-sla-sha256-v1:"));
+    EXPECT_EQ(context.function_candidate_proposals()[0].decoder_identity,
+              context.function_candidate_proposals()[1].decoder_identity);
+    EXPECT_EQ(context.function_candidate_proposals()[0].instruction_starts, std::vector<Address>{entry});
+    EXPECT_EQ(context.function_candidate_proposals()[1].instruction_starts,
+              (std::vector<Address>{entry, second_candidate_instruction}));
+    EXPECT_EQ(context.function_candidate_proposals()[1].instruction_evidence,
+              (std::vector<recode::core::FunctionInstructionEvidence>{{entry, {0x90U}},
+                                                                      {second_candidate_instruction, {0xc3U}}}));
+    ASSERT_EQ(context.functions().size(), 1U);
+    EXPECT_EQ(context.functions().at(entry).name, "first_name");
 }
 
 /// Verifies that overlap carving remains authoritative when an existing

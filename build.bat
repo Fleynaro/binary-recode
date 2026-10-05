@@ -115,8 +115,8 @@ if /I "%MODE%"=="sleigh" (
     goto mode_selected
 )
 if /I "%MODE%"=="pe" (
-    set "BUILD_TARGET=pe_loader_tests"
-    set "TEST_FILTER=^pe_loader_tests$"
+    set "BUILD_TARGET=pe_loader_tests pe_loader_service_tests"
+    set "TEST_FILTER=^(pe_loader_tests|pe_loader_service_tests)$"
     goto mode_selected
 )
 if /I "%MODE%"=="function_id" (

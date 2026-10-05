@@ -57,6 +57,14 @@ public:
         return decoder_->register_name(space_name, offset, size);
     }
 
+    /// Resolves a named register through the loaded SLA and returns canonical core storage.
+    /// @param name Exact processor register name declared by the loaded language.
+    /// @return Register byte storage, or no value when the name is unsupported by this SLA.
+    [[nodiscard]] std::optional<core::StorageLocation> register_storage(std::string_view name) const {
+        std::scoped_lock lock(mutex_);
+        return decoder_->register_storage(name);
+    }
+
     /// Queues deterministic address-ordered decoding through the shared worker pool.
     [[nodiscard]] core::contracts::Task<core::Result<core::contracts::DecodeBatchResult>>
     decode_batch(const core::contracts::DecodeBatchRequest& request,

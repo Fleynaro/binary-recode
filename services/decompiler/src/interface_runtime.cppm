@@ -1,4 +1,6 @@
-// Native decompiler runtime interface declarations and implementations.
+// Module purpose: This module implements the native decompiler runtime primitives that own address spaces, flow blocks,
+// graph edges, basic blocks, and function data. Provider adapters and analysis capture depend on these classes for
+// stable control-flow and SSA relationships.
 export module recode.decompiler:runtime;
 import std;
 import :foundation;
@@ -453,6 +455,12 @@ public:
     bool isLoopOut(int4 i) const {
         return ((outofthis[i].label & f_loop_edge) != 0);
     } ///< Is the i-th outgoing edge a \e loop edge
+    /// Reports whether the selected outgoing edge exits its loop body.
+    /// @param i Zero-based outgoing-edge ordinal on this block.
+    /// @return True when the native graph marks that edge as a loop exit.
+    bool isLoopExitOut(int4 i) const {
+        return ((outofthis[i].label & f_loop_exit_edge) != 0);
+    }
     int4 getInIndex(const FlowBlock* bl) const;  ///< Get the incoming edge index for the given FlowBlock
     int4 getOutIndex(const FlowBlock* bl) const; ///< Get the outgoing edge index for the given FlowBlock
     bool isDefaultBranch(int4 i) const {

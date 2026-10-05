@@ -1,4 +1,5 @@
-// Module purpose: This module provides the RPC JSON value and serialization boundary, including strict parsing, so protocol handlers consume validated values rather than transport text.
+// Module purpose: This module provides the RPC JSON value and serialization boundary, including strict parsing, so
+// protocol handlers consume validated values rather than transport text.
 module;
 
 #include <nlohmann/json.hpp>

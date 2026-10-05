@@ -1,0 +1,2038 @@
+// Module purpose: This module derives candidate argument and return-value bindings for one exact caller callsite and
+// callee body from ABI profiles and native High SSA values. Results preserve alternatives and byte provenance while
+// keeping physical endpoint association separate from source parameters. A separate scoped rule can transfer a
+// pointee interpretation only after complete ABI bytes and independent callee address use have both been validated.
+module;
+
+#include <nlohmann/json.hpp>
+
+export module recode.core.abi_call_endpoints;
+
+import std;
+import recode.core.abi_calling_convention;
+import recode.core.call_target;
+import recode.core.diagnostics;
+import recode.core.function_candidates;
+import recode.core.high_pcode_graph;
+import recode.core.hypothesis;
+import recode.core.identifiers;
+import recode.core.memory_expression;
+import recode.core.pcode_opcode;
+import recode.core.storage_location;
+import recode.core.struct_field;
+import recode.core.type_relations;
+
+export namespace recode::core {
+
+/// Bounds pairwise endpoint comparisons and retained caller/callee alternatives.
+struct AbiCallEndpointBindingLimits final {
+    /// Maximum caller-to-callee High-use pairs considered before all partial rows are discarded.
+    std::size_t maximum_endpoint_comparisons{16'000'000U};
+    /// Maximum matched endpoint rows retained before all partial rows are discarded.
+    std::size_t maximum_candidate_rows{100'000U};
+};
+
+/// Identifies whether the caller endpoint comes from a High SSA argument use or a raw pre-clobber slot snapshot.
+enum class AbiCallEndpointCallerEvidenceKind : std::uint8_t {
+    /// High CALL exposes the argument as an ordered SSA operand associated with an ABI register slot.
+    high_call_argument_use,
+    /// A no-prototype High CALL exposes no argument operand, so only a raw ABI boundary snapshot is available.
+    raw_call_boundary,
+};
+
+/// Connects one caller ABI boundary observation to one callee entry High use without inventing a source parameter.
+struct AbiCallEndpointBindingCandidate final {
+    /// Selects the exact caller evidence form whose identities below are populated.
+    AbiCallEndpointCallerEvidenceKind caller_evidence_kind{AbiCallEndpointCallerEvidenceKind::high_call_argument_use};
+    /// Index of the caller High-use row; absent when a no-prototype call has no High argument operand.
+    std::optional<std::uint32_t> caller_high_value_candidate_index;
+    /// Index of the caller call-argument ABI slot row; present only for raw boundary evidence.
+    std::optional<std::uint32_t> caller_register_slot_observation_index;
+    /// Index of the callee-side row in `callee_graph.abi_high_value_candidates`.
+    std::uint32_t callee_high_value_candidate_index{};
+    /// Convention identity that assigns both endpoint observations to a logical argument position.
+    std::string profile_id;
+    /// Zero-based ABI position shared by caller and callee endpoints.
+    std::uint32_t ordinal{};
+    /// Physical register class used to distinguish same-position alternatives without inferring a source type.
+    AbiValueClass value_class{AbiValueClass::integer_or_pointer};
+    /// Exact caller High operation when its ordered argument use is available; absent for raw boundary evidence.
+    std::optional<std::uint64_t> caller_operation_id;
+    /// Caller argument operand ordinal; absent when only the pre-clobber slot snapshot is retained.
+    std::optional<std::uint32_t> caller_input_ordinal;
+    /// Caller High value carried at the argument use; absent when the High CALL omitted no-prototype arguments.
+    std::optional<std::uint32_t> caller_value_id;
+    /// Exact High operation and ordered use consuming the callee entry value.
+    std::uint64_t callee_operation_id{};
+    /// Ordered callee operand that consumes the entry-backed High value.
+    std::uint32_t callee_input_ordinal{};
+    /// Callee High value whose entry register bytes are associated with the ABI slot.
+    std::uint32_t callee_value_id{};
+    /// Byte ranges jointly supported by both graph-local endpoint candidates and the convention slot.
+    std::vector<StorageLocation> matched_storage_pieces;
+    /// Whether either graph's endpoint provenance includes widened control-flow paths.
+    bool control_flow_overapproximated{};
+
+    /// Compares both graph-local uses, ABI interpretation, exact bytes, and precision.
+    friend bool operator==(const AbiCallEndpointBindingCandidate&, const AbiCallEndpointBindingCandidate&) = default;
+};
+
+/// Reports bounded endpoint matches and preserves inconclusive candidate counts.
+struct AbiCallEndpointBindingResult final {
+    /// Sorted High-use and raw-boundary caller/callee alternatives; empty rows never prove a parameter is absent.
+    std::vector<AbiCallEndpointBindingCandidate> candidates;
+    /// Number of distinct caller High argument-use candidates with no callee entry counterpart.
+    std::uint32_t unmatched_caller_argument_count{};
+    /// Number of raw call-boundary ABI slot observations with no callee entry counterpart.
+    std::uint32_t unmatched_raw_call_boundary_slot_count{};
+    /// Whether the all-or-nothing pair or output limit suppressed every candidate row.
+    bool budget_exceeded{};
+    /// Whether both exact graphs completed the versioned ABI-to-High-use analysis for this query.
+    bool evidence_complete{};
+};
+
+/// Identifies one memory-access observation whose normalized address uses an exact ABI endpoint value.
+struct AbiCallEndpointFieldAccess final {
+    /// Stable immutable call endpoint whose callee input supplies the observed address value.
+    HypothesisId endpoint_hypothesis_id;
+    /// Exact callee graph scope required to interpret the access operation and base value IDs.
+    HypothesisId callee_data_flow_id;
+    /// Graph-local High LOAD or STORE operation identity.
+    std::uint64_t access_operation_id{};
+    /// Original native LOAD or STORE spelling retained by the graph.
+    std::string opcode;
+    /// Machine instruction address space supplying operation provenance.
+    std::string instruction_address_space;
+    /// Machine instruction address that owns this access observation.
+    std::uint64_t instruction_address{};
+    /// Whether the access reads or writes the target memory space.
+    MemoryAccessDirection direction{MemoryAccessDirection::read};
+    /// ABI endpoint High value used by the canonical address expression.
+    std::uint32_t endpoint_value_id{};
+    /// Canonical address expression retaining additional index or residual terms.
+    MemoryExpression address_expression;
+    /// Exact byte displacement only when this is a single-base fixed-offset access.
+    std::optional<std::int64_t> fixed_field_offset_bytes;
+    /// Width of the memory access; this describes touched storage and does not infer a declared member type.
+    std::optional<std::uint32_t> access_width_bytes;
+    /// Loaded or stored graph-local value, when retained by the access operation.
+    std::optional<std::uint32_t> accessed_value_id;
+    /// Whether the ABI-to-High association traversed an overapproximated control-flow route.
+    bool control_flow_overapproximated{};
+
+    /// Compares the endpoint, exact graph access, normalized address, and preserved precision.
+    friend bool operator==(const AbiCallEndpointFieldAccess&, const AbiCallEndpointFieldAccess&) = default;
+};
+
+/// Holds bounded access-only candidates for one exact callee ABI endpoint query.
+struct AbiCallEndpointFieldAccessResult final {
+    /// Exact endpoint-related memory accesses ordered by graph operation identity.
+    std::vector<AbiCallEndpointFieldAccess> candidates;
+    /// Access rows without a usable normalized address that could still consume the queried endpoint.
+    std::uint32_t unresolved_address_access_count{};
+    /// Whether graph and ABI evidence were complete enough to enumerate exact address uses.
+    bool evidence_complete{true};
+    /// Whether the result ceiling discarded all partial candidates.
+    bool budget_exceeded{};
+};
+
+/// Holds one stable page of endpoint-rooted accesses and the completeness state of its exact graph query.
+struct AbiCallEndpointFieldAccessPage final {
+    /// ABI endpoint whose callee graph is the page source.
+    HypothesisId endpoint_hypothesis_id;
+    /// First candidate position represented by this page.
+    std::size_t offset{};
+    /// Total exact endpoint-related accesses when the scan completed; zero when it exhausted its budget.
+    std::size_t total_items{};
+    /// Bounded access-only candidate rows in deterministic graph-operation order.
+    std::vector<AbiCallEndpointFieldAccess> candidates;
+    /// Access rows without a usable normalized address that could still consume the queried endpoint.
+    std::uint32_t unresolved_address_access_count{};
+    /// Whether graph and ABI evidence were complete enough to enumerate exact address uses.
+    bool evidence_complete{true};
+    /// Whether the result ceiling discarded all partial candidates.
+    bool budget_exceeded{};
+};
+
+/// Groups one candidate member with independent immutable recipes from exact endpoint-rooted accesses.
+struct AbiCallEndpointStructFieldCandidate final {
+    /// Stable field proposition owned by the callee endpoint's nominated pointee subject.
+    HypothesisRecord hypothesis;
+    /// Separate sufficient recipes; identical offset/width candidates can have several source access sites.
+    std::vector<DerivationRecord> derivations;
+    /// Exact High operation IDs that supplied each recipe, ordered by their stable graph-local identity.
+    std::vector<std::uint64_t> access_operation_ids;
+
+    /// Compares full proposition identity and every independent access-site proof retained for it.
+    friend bool operator==(const AbiCallEndpointStructFieldCandidate& left,
+                           const AbiCallEndpointStructFieldCandidate& right) {
+        return left.hypothesis.id == right.hypothesis.id &&
+               left.hypothesis.canonical_key == right.hypothesis.canonical_key &&
+               left.hypothesis.identity == right.hypothesis.identity && left.derivations == right.derivations &&
+               left.access_operation_ids == right.access_operation_ids;
+    }
+};
+
+/// Reports endpoint-derived fields separately from access observations and query incompleteness.
+struct AbiCallEndpointStructFieldInference final {
+    /// Distinct width-known, nonnegative fixed-offset hypotheses in deterministic first-access order.
+    std::vector<AbiCallEndpointStructFieldCandidate> candidates;
+    /// Number of exact endpoint-rooted accesses considered before field eligibility rules were applied.
+    std::size_t access_observation_count{};
+    /// Whether unresolved addresses prevented a complete inventory of potential accesses.
+    bool evidence_complete{true};
+    /// Whether the access cap suppressed the entire candidate result.
+    bool budget_exceeded{};
+};
+
+/// Holds a call-scoped SameType candidate derived from one exact ABI boundary and an observed callee pointer use.
+struct AbiCallEndpointPointeeSameType final {
+    /// Immutable relation whose endpoints identify the callsite value and stable callee ABI input type subjects.
+    HypothesisRecord hypothesis;
+    /// Sufficient recipe requiring the exact ABI binding and callee graph containing the pointer use.
+    DerivationRecord derivation;
+    /// Exact memory operation that provides the independent pointer-use evidence for the relation.
+    std::uint64_t pointer_use_operation_id{};
+
+    /// Compares the generated relation, its exact support, and the retained pointer-use witness.
+    friend bool operator==(const AbiCallEndpointPointeeSameType&, const AbiCallEndpointPointeeSameType&) = default;
+};
+
+/// Stable kind for one ABI-supported relation between a caller argument use and a callee entry use.
+inline constexpr std::string_view abi_call_endpoint_hypothesis_kind{"AbiCallEndpointBindingHypothesis.v1"};
+/// Version of the conservative rule that transfers a callee pointee interpretation through an exact ABI boundary.
+inline constexpr std::string_view abi_call_endpoint_pointee_same_type_rule_version{
+    "abi-call-endpoint-pointee-preservation.v1"};
+/// Context namespace reserved for type relations derived from one exact ABI call endpoint.
+inline constexpr std::string_view abi_call_endpoint_pointee_same_type_context_prefix{"abi-call-endpoint-pointee.v1:"};
+/// Identifies the bounded rule that proposes type-unknown members from exact ABI-rooted memory accesses.
+inline constexpr std::string_view abi_call_endpoint_struct_field_rule_version{
+    "abi-call-endpoint-struct-field-observation.v1"};
+/// Identifies the bounded rule that intersects two graph-local endpoint candidates through one exact ABI slot.
+inline constexpr std::string_view abi_call_endpoint_rule_version{"abi-call-endpoint-binding.v1"};
+/// Identifies endpoint rows backed by raw pre-clobber slots when a no-prototype High CALL has no argument operands.
+inline constexpr std::string_view abi_call_endpoint_raw_boundary_rule_version{"abi-call-endpoint-binding.v2"};
+/// Selects the payload rule that canonically represents one caller-side endpoint evidence form.
+[[nodiscard]] inline constexpr std::string_view
+abi_call_endpoint_rule_version_for(AbiCallEndpointCallerEvidenceKind kind) noexcept {
+    return kind == AbiCallEndpointCallerEvidenceKind::raw_call_boundary ? abi_call_endpoint_raw_boundary_rule_version
+                                                                        : abi_call_endpoint_rule_version;
+}
+/// Caps one persisted endpoint candidate and its byte-piece provenance.
+inline constexpr std::size_t abi_call_endpoint_payload_max_bytes{64U * 1024U};
+
+/// Stores one immutable ABI endpoint association while keeping physical binding distinct from semantic type equality.
+struct AbiCallEndpointBindingHypothesisPayload final {
+    /// Exact direct call-to-target-body hypothesis that defines this interprocedural boundary.
+    HypothesisId call_target_hypothesis_id;
+    /// Exact function body owning the caller-side call operation.
+    HypothesisId caller_body_id;
+    /// Exact caller DFG containing the target and ABI call-argument candidate rows.
+    HypothesisId caller_data_flow_id;
+    /// Exact target function-body candidate selected by the call relation.
+    HypothesisId callee_body_id;
+    /// Exact callee DFG containing the entry-backed ABI High-use row.
+    HypothesisId callee_data_flow_id;
+    /// One bounded may-binding candidate, including both use identities and their jointly supported bytes.
+    AbiCallEndpointBindingCandidate candidate;
+    /// Version of the ABI endpoint derivation rule used to create the immutable proposition.
+    std::string rule_version;
+
+    /// Compares the exact target, graph versions, SSA uses, ABI interpretation, bytes, and precision.
+    friend bool operator==(const AbiCallEndpointBindingHypothesisPayload&,
+                           const AbiCallEndpointBindingHypothesisPayload&) = default;
+};
+
+/// Bounds comparisons and output rows while matching one call result to callee return operands.
+struct AbiCallReturnEndpointBindingLimits final {
+    /// Maximum caller-output to callee-return-value pairs considered before all rows are discarded.
+    std::size_t maximum_endpoint_comparisons{1'000'000U};
+    /// Maximum matched call-result/return-use rows retained before all rows are discarded.
+    std::size_t maximum_candidate_rows{100'000U};
+};
+
+/// Associates one High CALL result with one High RETURN value through exact convention return-register bytes.
+struct AbiCallReturnEndpointBindingCandidate final {
+    /// Stable convention identity assigning the physical return slot and value class.
+    std::string profile_id;
+    /// Logical return position; current compiler profiles define only scalar position zero.
+    std::uint32_t ordinal{};
+    /// Physical register class, not a recovered source-language type.
+    AbiValueClass value_class{AbiValueClass::integer_or_pointer};
+    /// Exact High CALL operation selected by the call-target hypothesis.
+    std::uint64_t caller_operation_id{};
+    /// DFG-local result value defined by the exact CALL operation.
+    std::uint32_t caller_output_value_id{};
+    /// Index of the exact raw Low-Pcode RETURN instruction in the callee DFG.
+    std::uint32_t callee_raw_return_observation_index{};
+    /// Exact High RETURN operation associated with that raw instruction address.
+    std::uint64_t callee_return_operation_id{};
+    /// Ordered returned value operand; input zero is the RETURN target, not the returned value.
+    std::uint32_t callee_return_input_ordinal{};
+    /// DFG-local SSA value carried by the exact RETURN operand.
+    std::uint32_t callee_return_value_id{};
+    /// Physical return-register bytes shared by the CALL output and RETURN operand.
+    std::vector<StorageLocation> matched_storage_pieces;
+
+    /// Compares exact operation/value identities, convention interpretation, and returned byte evidence.
+    friend bool operator==(const AbiCallReturnEndpointBindingCandidate&,
+                           const AbiCallReturnEndpointBindingCandidate&) = default;
+};
+
+/// Reports bounded return matches without treating absent output evidence as a void/no-return conclusion.
+struct AbiCallReturnEndpointBindingResult final {
+    /// Sorted may-associations from the selected call's output to each matching callee return use.
+    std::vector<AbiCallReturnEndpointBindingCandidate> candidates;
+    /// True only when exact caller/callee graph overlays and the selected call output support the complete scan.
+    bool evidence_complete{};
+    /// Whether pair or row exhaustion suppressed every candidate row.
+    bool budget_exceeded{};
+};
+
+/// Stable durable kind for an ABI return-register association at one exact callsite.
+inline constexpr std::string_view abi_call_return_endpoint_hypothesis_kind{"AbiCallReturnEndpointBindingHypothesis.v1"};
+/// Versioned rule that intersects call outputs and callee RETURN values through captured return-register slots.
+inline constexpr std::string_view abi_call_return_endpoint_rule_version{"abi-call-return-endpoint.v1"};
+/// Hard cap for the immutable return-endpoint proposition payload.
+inline constexpr std::size_t abi_call_return_endpoint_payload_max_bytes{64U * 1024U};
+
+/// Stores one immutable return association with the exact target, bodies, graphs, and High/raw operation identities.
+struct AbiCallReturnEndpointBindingHypothesisPayload final {
+    /// Exact direct call-to-target-body relation that scopes this return occurrence.
+    HypothesisId call_target_hypothesis_id;
+    /// Caller function body containing the exact callsite.
+    HypothesisId caller_body_id;
+    /// Caller DFG containing the High CALL output and ABI profile.
+    HypothesisId caller_data_flow_id;
+    /// Exact callee function body selected by the target relation.
+    HypothesisId callee_body_id;
+    /// Callee DFG containing the captured raw RETURN and High returned value.
+    HypothesisId callee_data_flow_id;
+    /// One bounded physical return-register association.
+    AbiCallReturnEndpointBindingCandidate candidate;
+    /// Version of the algorithm that derives the immutable endpoint row.
+    std::string rule_version;
+
+    /// Compares complete callsite, graph, value, profile, and raw RETURN identities.
+    friend bool operator==(const AbiCallReturnEndpointBindingHypothesisPayload&,
+                           const AbiCallReturnEndpointBindingHypothesisPayload&) = default;
+};
+
+/// Derives ABI-only call argument links between a direct call and the exact target body's entry uses.
+/// @param call_target Supported direct relation selecting the caller callsite and exact target body alternative.
+/// @param caller_body_id Stable caller body identity owning `caller_body` and `caller_graph`.
+/// @param caller_body Exact caller body extent used to validate callsite ownership.
+/// @param caller_graph DFG carrying the raw-to-High target row and pre-clobber argument-slot candidates.
+/// @param callee_body_id Stable target body identity named by `call_target.target_body_id`.
+/// @param callee_body Exact target body whose entry defines the ABI input boundary.
+/// @param callee_graph DFG carrying the target's entry-backed ABI-slot-to-High-use candidates.
+/// @param limits Hard-bounded pair and output budgets, which may be lowered for deterministic tests.
+/// @return Sorted may-binding candidates, an explicit unmatched count, or incomplete/budget uncertainty with no rows.
+/// @errors Returns a resource-mismatch diagnostic when any identity, direct target, or exact body boundary disagrees.
+[[nodiscard]] Result<AbiCallEndpointBindingResult> derive_abi_call_endpoint_bindings(
+    const CallTargetHypothesisPayload& call_target, const HypothesisId& caller_body_id,
+    const FunctionBodyHypothesisPayload& caller_body, const FunctionDataFlowGraphPayload& caller_graph,
+    const HypothesisId& callee_body_id, const FunctionBodyHypothesisPayload& callee_body,
+    const FunctionDataFlowGraphPayload& callee_graph, AbiCallEndpointBindingLimits limits = {});
+
+/// Finds exact callee LOAD/STORE addresses rooted at one ABI endpoint without claiming a C member type or SameType.
+/// @param endpoint_hypothesis_id Stable persisted identity of the exact caller-to-callee ABI binding.
+/// @param endpoint Immutable endpoint payload whose callee High value and graph owner constrain the query.
+/// @param callee_graph Exact retained DFG named by the endpoint; its ABI row and native operations are rechecked.
+/// @param maximum_candidates Maximum access rows returned, capped at 100,000 and rejectable only downward.
+/// @return Graph-scoped access observations and explicit unsupported-address or budget uncertainty.
+/// @errors Returns a resource-mismatch diagnostic for a forged endpoint/value/use identity and an invalid-argument
+/// diagnostic for malformed bounds.
+[[nodiscard]] Result<AbiCallEndpointFieldAccessResult> derive_abi_call_endpoint_field_accesses(
+    const HypothesisId& endpoint_hypothesis_id, const AbiCallEndpointBindingHypothesisPayload& endpoint,
+    const FunctionDataFlowGraphPayload& callee_graph, std::size_t maximum_candidates = 4096U);
+
+/// Turns exact endpoint accesses into context-scoped, width-known field candidates without guessing member types.
+/// @param endpoint_hypothesis_id Stable persisted identity of the exact caller-to-callee ABI binding.
+/// @param endpoint Immutable endpoint payload whose callee High value and DFG owner constrain the derivation.
+/// @param callee_graph Exact retained DFG named by the endpoint and rechecked against its ABI slot.
+/// @param scope Resource scope inherited by the field proposition and every support recipe.
+/// @param maximum_accesses Access enumeration bound, capped at 100,000.
+/// @return Distinct nonnegative fixed-offset hypotheses with one separate recipe per qualifying access site; unresolved
+/// observations are reported independently and never become speculative members.
+/// @errors Returns a resource mismatch for forged endpoint evidence and an invalid argument for malformed limits.
+[[nodiscard]] Result<AbiCallEndpointStructFieldInference> derive_abi_call_endpoint_struct_fields(
+    const HypothesisId& endpoint_hypothesis_id, const AbiCallEndpointBindingHypothesisPayload& endpoint,
+    const FunctionDataFlowGraphPayload& callee_graph, ScopeRef scope, std::size_t maximum_accesses = 4096U);
+
+/// Re-derives one reserved field candidate from its exact endpoint, complete graph, and nominated scope.
+/// @param field_record Typed immutable proposition to verify against the source graph evidence.
+/// @param endpoint_hypothesis_id Exact ABI endpoint named by the field's reserved condition context.
+/// @param endpoint Decoded immutable binding that supplies the callee entry value.
+/// @param callee_graph Exact retained graph named by the endpoint payload.
+/// @param scope Expected resource scope for the proposition and its support recipes.
+/// @return Success only when a complete derivation reproduces the record's canonical identity.
+/// @errors Returns a mismatch/corruption diagnostic when identity, graph evidence, context, or scope differ.
+[[nodiscard]] Result<void> validate_abi_call_endpoint_struct_field_hypothesis_against_graph(
+    const HypothesisRecord& field_record, const HypothesisId& endpoint_hypothesis_id,
+    const AbiCallEndpointBindingHypothesisPayload& endpoint, const FunctionDataFlowGraphPayload& callee_graph,
+    const ScopeRef& scope);
+
+/// Re-derives one field proof recipe and checks its conclusion, access site, premises, scope, and producer key.
+/// @param field_record Typed field proposition concluded by `derivation`.
+/// @param derivation Immutable sufficient recipe to validate.
+/// @param endpoint_hypothesis_id Exact ABI endpoint named by the field's reserved condition context.
+/// @param endpoint Decoded immutable binding that supplies the callee entry value.
+/// @param callee_graph Exact retained graph named by the endpoint payload.
+/// @param scope Expected resource scope for the proposition and its support recipes.
+/// @return Success only when the expected access derivation exactly equals the persisted recipe.
+/// @errors Returns a mismatch/corruption diagnostic for any non-reproducible support claim.
+[[nodiscard]] Result<void> validate_abi_call_endpoint_struct_field_derivation_against_graph(
+    const HypothesisRecord& field_record, const DerivationRecord& derivation,
+    const HypothesisId& endpoint_hypothesis_id, const AbiCallEndpointBindingHypothesisPayload& endpoint,
+    const FunctionDataFlowGraphPayload& callee_graph, const ScopeRef& scope);
+
+/// Derives call-scoped pointee SameType only when the exact ABI-bound callee value is used as a pointer base.
+/// @param endpoint_hypothesis_id Stable active relation joining this callsite slot to one callee entry value.
+/// @param endpoint Decoded endpoint payload whose body/DFG identities and ABI row must remain exact.
+/// @param callee_graph Retained callee DFG whose one fixed-offset access provides independent pointer-use evidence.
+/// @param scope Project scope copied to the immutable SameType candidate and its sufficient recipe.
+/// @return A supported-recipe candidate, or an empty value when evidence is incomplete or not pointer-specific.
+/// @errors Returns a resource mismatch for forged endpoint uses and malformed bounds/graph data.
+[[nodiscard]] Result<std::optional<AbiCallEndpointPointeeSameType>>
+derive_abi_call_endpoint_pointee_same_type(const HypothesisId& endpoint_hypothesis_id,
+                                           const AbiCallEndpointBindingHypothesisPayload& endpoint,
+                                           const FunctionDataFlowGraphPayload& callee_graph, ScopeRef scope);
+
+/// Derives ABI-only return links from the selected CALL output to values passed by exact callee RETURN operations.
+/// @param call_target Supported direct target relation fixing one callsite and one exact callee alternative.
+/// @param caller_body_id Stable caller body identity owning `caller_body` and `caller_graph`.
+/// @param caller_body Exact caller body extent used to validate that the callsite belongs to this candidate.
+/// @param caller_graph DFG containing the selected High CALL output and the caller's captured ABI profile.
+/// @param callee_body_id Stable callee body identity named by `call_target.target_body_id`.
+/// @param callee_body Exact callee body whose raw and High RETURN operations are inspected.
+/// @param callee_graph DFG containing raw RETURN observations, High RETURN operands, and the callee ABI profile.
+/// @param limits Hard-bounded pair and row budgets, which may be lowered for deterministic tests.
+/// @return Exact may-bindings or incomplete/budget state; no empty result proves a void or no-return function.
+/// @errors Returns a resource-mismatch diagnostic when target, call operation, or exact body boundaries disagree.
+[[nodiscard]] Result<AbiCallReturnEndpointBindingResult> derive_abi_call_return_endpoint_bindings(
+    const CallTargetHypothesisPayload& call_target, const HypothesisId& caller_body_id,
+    const FunctionBodyHypothesisPayload& caller_body, const FunctionDataFlowGraphPayload& caller_graph,
+    const HypothesisId& callee_body_id, const FunctionBodyHypothesisPayload& callee_body,
+    const FunctionDataFlowGraphPayload& callee_graph, AbiCallReturnEndpointBindingLimits limits = {});
+
+/// Creates the canonical subject shared by alternative value/use bindings for one call and ABI position.
+/// @param call_target_hypothesis_id Stable relation that identifies the exact call-to-body alternative.
+/// @param profile_id Exact convention profile interpreting the physical register position.
+/// @param ordinal Zero-based ABI argument position shared by the endpoint candidates.
+/// @param value_class Physical register class; it does not name a source-language type.
+/// @return Length-framed subject anchor that leaves both High SSA use alternatives in the proposition payload.
+[[nodiscard]] SubjectRef abi_call_endpoint_subject(const HypothesisId& call_target_hypothesis_id,
+                                                   std::string_view profile_id, std::uint32_t ordinal,
+                                                   AbiValueClass value_class);
+
+/// Creates the stable pointee interpretation anchor for one exact callee body and ABI argument slot.
+/// @param callee_body_id Immutable body hypothesis whose parameter-like endpoint is interpreted.
+/// @param profile_id Exact convention profile assigning the ABI slot.
+/// @param ordinal Zero-based argument position in that profile.
+/// @param value_class Physical endpoint class, kept separate from source-language type.
+/// @return Length-framed subject shared by graph versions of this body/slot interpretation.
+[[nodiscard]] SubjectRef abi_call_endpoint_callee_type_subject(const HypothesisId& callee_body_id,
+                                                               std::string_view profile_id, std::uint32_t ordinal,
+                                                               AbiValueClass value_class);
+
+/// Lists the exact caller/callee owners and call-target relation required by one endpoint proposition.
+/// @param payload Immutable binding whose graph versions and call boundary must remain applicable.
+/// @return Sorted unique required-reference identities.
+[[nodiscard]] std::vector<HypothesisId>
+abi_call_endpoint_required_references(const AbiCallEndpointBindingHypothesisPayload& payload);
+
+/// Encodes one bounded endpoint proposition as canonical JSON.
+/// @param payload Exact endpoint relation and graph-local candidate identity to preserve.
+/// @return Canonical bytes, or an error when IDs, ABI class, storage pieces, rule, or payload bounds are invalid.
+[[nodiscard]] Result<std::string>
+encode_abi_call_endpoint_hypothesis_payload(const AbiCallEndpointBindingHypothesisPayload& payload);
+
+/// Decodes and canonically verifies one persisted ABI endpoint proposition.
+/// @param encoded JSON bytes stored under `AbiCallEndpointBindingHypothesis.v1`.
+/// @return Exact payload or an event-corruption error for malformed, unsupported, or noncanonical bytes.
+[[nodiscard]] Result<AbiCallEndpointBindingHypothesisPayload>
+decode_abi_call_endpoint_hypothesis_payload(std::string_view encoded);
+
+/// Creates the immutable identity record and canonical payload for one ABI endpoint candidate.
+/// @param payload Exact call-target, body, DFG, use-candidate, and storage identities.
+/// @param scope Applicability scope shared by all five required endpoint owners.
+/// @return Content-derived hypothesis record, or a diagnostic when its payload is malformed.
+[[nodiscard]] Result<HypothesisRecord>
+create_abi_call_endpoint_hypothesis_record(AbiCallEndpointBindingHypothesisPayload payload, ScopeRef scope);
+
+/// Verifies one persisted endpoint hypothesis is reproducible from its exact target and graph evidence.
+/// @param payload Persisted ABI endpoint proposition to validate.
+/// @param call_target Exact target relation named by `payload.call_target_hypothesis_id`.
+/// @param caller_body_id Stable caller body identity that owns the caller graph.
+/// @param caller_body Exact caller body payload used for callsite extent validation.
+/// @param caller_graph Exact caller DFG containing the call-argument use.
+/// @param callee_body_id Stable target body identity selected by the call relation.
+/// @param callee_body Exact callee body payload defining the function entry.
+/// @param callee_graph Exact callee DFG containing the entry-backed value use.
+/// @return Success only when rerunning bounded derivation emits the exact persisted candidate.
+[[nodiscard]] Result<void> validate_abi_call_endpoint_hypothesis_against_graphs(
+    const AbiCallEndpointBindingHypothesisPayload& payload, const HypothesisId& call_target_hypothesis_id,
+    const CallTargetHypothesisPayload& call_target, const HypothesisId& caller_body_id,
+    const HypothesisId& caller_data_flow_id, const FunctionBodyHypothesisPayload& caller_body,
+    const FunctionDataFlowGraphPayload& caller_graph, const HypothesisId& callee_body_id,
+    const HypothesisId& callee_data_flow_id, const FunctionBodyHypothesisPayload& callee_body,
+    const FunctionDataFlowGraphPayload& callee_graph);
+
+/// Creates the canonical subject for one exact callsite, target alternative, profile, and return-use occurrence.
+/// @param call_target_hypothesis_id Stable direct call-to-body relation ID.
+/// @param candidate Return association retaining the caller output and callee RETURN use.
+/// @return Length-framed subject separating profile-class and return-operation alternatives.
+[[nodiscard]] SubjectRef abi_call_return_endpoint_subject(const HypothesisId& call_target_hypothesis_id,
+                                                          const AbiCallReturnEndpointBindingCandidate& candidate);
+
+/// Lists every mandatory call-target, body, and DFG owner for one return endpoint proposition.
+/// @param payload Immutable return association whose exact graph versions define applicability.
+/// @return Sorted and unique owner identities.
+[[nodiscard]] std::vector<HypothesisId>
+abi_call_return_endpoint_required_references(const AbiCallReturnEndpointBindingHypothesisPayload& payload);
+
+/// Encodes a bounded canonical return endpoint proposition.
+/// @param payload Exact call, graph, return-use, and byte-overlap identity.
+/// @return Canonical JSON bytes or a diagnostic for malformed or over-limit content.
+[[nodiscard]] Result<std::string>
+encode_abi_call_return_endpoint_hypothesis_payload(const AbiCallReturnEndpointBindingHypothesisPayload& payload);
+
+/// Decodes and canonically verifies one persisted return endpoint proposition.
+/// @param encoded JSON bytes stored under `AbiCallReturnEndpointBindingHypothesis.v1`.
+/// @return Exact proposition or an event-corruption diagnostic.
+[[nodiscard]] Result<AbiCallReturnEndpointBindingHypothesisPayload>
+decode_abi_call_return_endpoint_hypothesis_payload(std::string_view encoded);
+
+/// Creates one content-addressed return endpoint hypothesis with exact owner closure.
+/// @param payload ABI return association to encode as immutable proposition content.
+/// @param scope Applicability scope shared by all referenced call/body/graph owners.
+/// @return Stable record or a payload validation error.
+[[nodiscard]] Result<HypothesisRecord>
+create_abi_call_return_endpoint_hypothesis_record(AbiCallReturnEndpointBindingHypothesisPayload payload,
+                                                  ScopeRef scope);
+
+/// Re-derives a persisted return association from its exact direct-call relation and both graph payloads.
+/// @param payload Immutable return endpoint proposition to verify.
+/// @param call_target_hypothesis_id Stable ID of the target relation named by the payload.
+/// @param call_target Exact target relation selecting the caller operation and callee candidate.
+/// @param caller_body_id Stable caller body owner identity.
+/// @param caller_data_flow_id Stable caller DFG owner identity.
+/// @param caller_body Exact caller body payload used to validate the callsite.
+/// @param caller_graph Exact caller DFG named by `caller_data_flow_id`.
+/// @param callee_body_id Stable callee body owner identity.
+/// @param callee_data_flow_id Stable callee DFG owner identity.
+/// @param callee_body Exact callee body payload containing each considered RETURN.
+/// @param callee_graph Exact callee DFG named by `callee_data_flow_id`.
+/// @return Success only when a complete deterministic scan reproduces the stored row.
+[[nodiscard]] Result<void> validate_abi_call_return_endpoint_hypothesis_against_graphs(
+    const AbiCallReturnEndpointBindingHypothesisPayload& payload, const HypothesisId& call_target_hypothesis_id,
+    const CallTargetHypothesisPayload& call_target, const HypothesisId& caller_body_id,
+    const HypothesisId& caller_data_flow_id, const FunctionBodyHypothesisPayload& caller_body,
+    const FunctionDataFlowGraphPayload& caller_graph, const HypothesisId& callee_body_id,
+    const HypothesisId& callee_data_flow_id, const FunctionBodyHypothesisPayload& callee_body,
+    const FunctionDataFlowGraphPayload& callee_graph);
+
+} // namespace recode::core
+
+namespace recode::core::abi_call_endpoints_detail {
+
+/// Converts one exact storage range into a validated half-open byte interval for payload checks.
+/// @param storage Address-space-qualified byte range to verify.
+/// @return Space name and interval, or no value when the range is empty or overflows.
+[[nodiscard]] std::optional<std::tuple<std::string_view, std::uint64_t, std::uint64_t>>
+checked_interval(const StorageLocation& storage);
+
+/// Maps the declared ABI physical class to the stable JSON integer carried by endpoint payloads.
+/// @param value_class Physical register class whose value must be persisted without type reinterpretation.
+/// @return Its stable numeric representation, or no value for an unsupported enum.
+[[nodiscard]] std::optional<std::uint8_t> encoded_class(AbiValueClass value_class) {
+    switch (value_class) {
+        case AbiValueClass::integer_or_pointer:
+        case AbiValueClass::floating_point:
+        case AbiValueClass::vector:
+            return std::to_underlying(value_class);
+    }
+    return std::nullopt;
+}
+
+/// Verifies all required IDs, use ordinals, bounded byte pieces, and the rule version before serialization.
+/// @param payload Endpoint identity and candidate provenance to validate.
+/// @return Success for one bounded canonical proposition, or an argument diagnostic.
+[[nodiscard]] Result<void> validate_endpoint_payload(const AbiCallEndpointBindingHypothesisPayload& payload) {
+    const auto& candidate = payload.candidate;
+    const auto encoded_value_class = encoded_class(payload.candidate.value_class);
+    const bool caller_evidence_valid =
+        candidate.caller_evidence_kind == AbiCallEndpointCallerEvidenceKind::high_call_argument_use
+            ? payload.rule_version == abi_call_endpoint_rule_version &&
+                  candidate.caller_high_value_candidate_index.has_value() &&
+                  !candidate.caller_register_slot_observation_index && candidate.caller_operation_id &&
+                  candidate.caller_input_ordinal && *candidate.caller_input_ordinal > 0U && candidate.caller_value_id
+            : candidate.caller_evidence_kind == AbiCallEndpointCallerEvidenceKind::raw_call_boundary &&
+                  payload.rule_version == abi_call_endpoint_raw_boundary_rule_version &&
+                  !candidate.caller_high_value_candidate_index && candidate.caller_register_slot_observation_index &&
+                  !candidate.caller_operation_id && !candidate.caller_input_ordinal && !candidate.caller_value_id;
+    if (payload.call_target_hypothesis_id.empty() || payload.caller_body_id.empty() ||
+        payload.caller_data_flow_id.empty() || payload.callee_body_id.empty() || payload.callee_data_flow_id.empty() ||
+        !caller_evidence_valid || candidate.profile_id.empty() || candidate.matched_storage_pieces.empty() ||
+        candidate.matched_storage_pieces.size() > 256U || !encoded_value_class)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "An ABI endpoint payload is incomplete or exceeds its row bounds"));
+
+    std::optional<std::string> storage_space;
+    std::uint64_t previous_end{};
+    for (const auto& piece : payload.candidate.matched_storage_pieces) {
+        const auto range = checked_interval(piece);
+        if (!range || (storage_space && *storage_space != std::get<0>(*range)) ||
+            (!storage_space && piece.offset < previous_end) || (storage_space && piece.offset <= previous_end))
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "ABI endpoint bytes must be nonempty, sorted, disjoint, coalesced, and in one register space"));
+        storage_space = std::string{std::get<0>(*range)};
+        previous_end = std::get<2>(*range);
+    }
+    return {};
+}
+
+/// Converts the ABI value class to a durable identifier component for stable endpoint subject construction.
+/// @param value_class Physical slot class that separates same-position integer and floating alternatives.
+/// @return Stable English token, or an explicit invalid marker for malformed enum values.
+[[nodiscard]] std::string_view class_token(AbiValueClass value_class) {
+    switch (value_class) {
+        case AbiValueClass::integer_or_pointer:
+            return "integer-or-pointer";
+        case AbiValueClass::floating_point:
+            return "floating-point";
+        case AbiValueClass::vector:
+            return "vector";
+    }
+    return "invalid";
+}
+
+/// Encodes one storage piece with explicit address-space and byte-range fields.
+/// @param piece Exact matched register bytes to place in the canonical payload.
+/// @return JSON object preserving space identity, offset, and width.
+[[nodiscard]] nlohmann::json encode_storage_piece(const StorageLocation& piece) {
+    return {{"space", piece.space.name()}, {"offset", piece.offset}, {"size", piece.size}};
+}
+
+/// Decodes one address-space-qualified register byte range.
+/// @param value JSON object carrying the space name, offset, and byte size.
+/// @return Storage location whose shape is checked by the enclosing canonical decoder.
+[[nodiscard]] StorageLocation decode_storage_piece(const nlohmann::json& value) {
+    return StorageLocation{value.at("space").get<std::string>(), value.at("offset").get<std::uint64_t>(),
+                           value.at("size").get<std::uint32_t>()};
+}
+
+} // namespace recode::core::abi_call_endpoints_detail
+
+namespace recode::core {
+
+/// Creates the stable question anchor for one call-target and ABI argument position.
+/// @param call_target_hypothesis_id Stable call-to-body alternative.
+/// @param profile_id Exact convention profile interpreting this position.
+/// @param ordinal Zero-based ABI argument position.
+/// @param value_class Physical value class, not a source-language type.
+/// @return Length-framed subject shared by caller/callee SSA-use alternatives for this boundary slot.
+SubjectRef abi_call_endpoint_subject(const HypothesisId& call_target_hypothesis_id, std::string_view profile_id,
+                                     std::uint32_t ordinal, AbiValueClass value_class) {
+    const auto call_target_id = call_target_hypothesis_id.value();
+    const auto token = abi_call_endpoints_detail::class_token(value_class);
+    return SubjectRef{"abi-call-endpoint.v1:" + std::to_string(call_target_id.size()) + ":" + call_target_id + ":" +
+                      std::to_string(profile_id.size()) + ":" + std::string{profile_id} + ":" +
+                      std::to_string(ordinal) + ":" + std::to_string(token.size()) + ":" + std::string{token}};
+}
+
+/// Creates a body-stable subject anchor for the pointee interpretation of one ABI argument slot.
+/// @param callee_body_id Immutable body hypothesis whose entry value is interpreted.
+/// @param profile_id Exact convention profile assigning the argument slot.
+/// @param ordinal Zero-based argument position.
+/// @param value_class Physical endpoint class, independent of a source-level type.
+/// @return Length-framed stable subject reused across DFG revisions of this body/slot.
+SubjectRef abi_call_endpoint_callee_type_subject(const HypothesisId& callee_body_id, std::string_view profile_id,
+                                                 std::uint32_t ordinal, AbiValueClass value_class) {
+    const auto body_id = callee_body_id.value();
+    const auto token = abi_call_endpoints_detail::class_token(value_class);
+    return SubjectRef{"abi-callee-endpoint-type.v1:" + std::to_string(body_id.size()) + ":" + body_id + ":" +
+                      std::to_string(profile_id.size()) + ":" + std::string{profile_id} + ":" +
+                      std::to_string(ordinal) + ":" + std::string{token}};
+}
+
+/// Returns the canonical mandatory owner set for a call argument endpoint relation.
+/// @param payload Immutable endpoint proposition whose target/body/graphs jointly define its lifetime.
+/// @return Sorted unique call-target, caller-body/DFG, and callee-body/DFG identities.
+std::vector<HypothesisId>
+abi_call_endpoint_required_references(const AbiCallEndpointBindingHypothesisPayload& payload) {
+    std::vector<HypothesisId> references{payload.call_target_hypothesis_id, payload.caller_body_id,
+                                         payload.caller_data_flow_id, payload.callee_body_id,
+                                         payload.callee_data_flow_id};
+    std::ranges::sort(references);
+    references.erase(std::unique(references.begin(), references.end()), references.end());
+    return references;
+}
+
+/// Encodes one ABI endpoint proposition into canonical bounded JSON.
+/// @param payload Exact immutable target, graph, use, and byte association.
+/// @return Canonical bytes, or an error for malformed identities or excessive payload size.
+Result<std::string>
+encode_abi_call_endpoint_hypothesis_payload(const AbiCallEndpointBindingHypothesisPayload& payload) {
+    if (const auto valid = abi_call_endpoints_detail::validate_endpoint_payload(payload); !valid)
+        return std::unexpected(valid.error());
+    nlohmann::json pieces = nlohmann::json::array();
+    for (const auto& piece : payload.candidate.matched_storage_pieces)
+        pieces.push_back(abi_call_endpoints_detail::encode_storage_piece(piece));
+    const auto& candidate = payload.candidate;
+    const auto value_class = abi_call_endpoints_detail::encoded_class(candidate.value_class);
+    nlohmann::json candidate_json{
+        {"callerHighValueCandidateIndex", candidate.caller_high_value_candidate_index
+                                              ? nlohmann::json(*candidate.caller_high_value_candidate_index)
+                                              : nlohmann::json{}},
+        {"calleeHighValueCandidateIndex", candidate.callee_high_value_candidate_index},
+        {"profileId", candidate.profile_id},
+        {"ordinal", candidate.ordinal},
+        {"valueClass", *value_class},
+        {"callerOperationId",
+         candidate.caller_operation_id ? nlohmann::json(*candidate.caller_operation_id) : nlohmann::json{}},
+        {"callerInputOrdinal",
+         candidate.caller_input_ordinal ? nlohmann::json(*candidate.caller_input_ordinal) : nlohmann::json{}},
+        {"callerValueId", candidate.caller_value_id ? nlohmann::json(*candidate.caller_value_id) : nlohmann::json{}},
+        {"calleeOperationId", candidate.callee_operation_id},
+        {"calleeInputOrdinal", candidate.callee_input_ordinal},
+        {"calleeValueId", candidate.callee_value_id},
+        {"matchedStoragePieces", std::move(pieces)},
+        {"controlFlowOverapproximated", candidate.control_flow_overapproximated}};
+    if (candidate.caller_evidence_kind == AbiCallEndpointCallerEvidenceKind::raw_call_boundary) {
+        // Keep legacy High-use bytes unchanged; the new keys distinguish a raw register snapshot from a missing SSA
+        // use.
+        candidate_json["callerEvidenceKind"] = "rawCallBoundary";
+        candidate_json["callerRegisterSlotObservationIndex"] = *candidate.caller_register_slot_observation_index;
+    }
+    nlohmann::json value{{"schema", abi_call_endpoint_hypothesis_kind},
+                         {"ruleVersion", payload.rule_version},
+                         {"callTargetHypothesisId", payload.call_target_hypothesis_id.value()},
+                         {"callerBodyId", payload.caller_body_id.value()},
+                         {"callerDataFlowId", payload.caller_data_flow_id.value()},
+                         {"calleeBodyId", payload.callee_body_id.value()},
+                         {"calleeDataFlowId", payload.callee_data_flow_id.value()},
+                         {"candidate", std::move(candidate_json)}};
+    auto encoded = value.dump();
+    if (encoded.size() > abi_call_endpoint_payload_max_bytes)
+        return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                           "An ABI endpoint payload exceeds its configured byte limit"));
+    return encoded;
+}
+
+/// Decodes and verifies one canonical immutable ABI endpoint proposition.
+/// @param encoded Persisted JSON bytes whose schema is `AbiCallEndpointBindingHypothesis.v1`.
+/// @return Exact payload, or an event-corruption error for malformed, unsupported, or noncanonical content.
+Result<AbiCallEndpointBindingHypothesisPayload> decode_abi_call_endpoint_hypothesis_payload(std::string_view encoded) {
+    if (encoded.empty() || encoded.size() > abi_call_endpoint_payload_max_bytes)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "An ABI endpoint payload is empty or exceeds its configured byte limit"));
+    try {
+        const auto value = nlohmann::json::parse(encoded);
+        if (!value.is_object() || value.at("schema").get<std::string>() != abi_call_endpoint_hypothesis_kind)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "An ABI endpoint payload has an unsupported schema or rule version"));
+        const auto rule_version = value.at("ruleVersion").get<std::string>();
+        const bool raw_boundary_rule = rule_version == abi_call_endpoint_raw_boundary_rule_version;
+        if (!raw_boundary_rule && rule_version != abi_call_endpoint_rule_version)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "An ABI endpoint payload has an unsupported schema or rule version"));
+        const auto& candidate_value = value.at("candidate");
+        if (!candidate_value.is_object() || !candidate_value.at("matchedStoragePieces").is_array())
+            return std::unexpected(
+                Error::make(DiagnosticCode::event_corrupt, "An ABI endpoint payload has a malformed candidate row"));
+        const auto encoded_class = candidate_value.at("valueClass").get<std::uint8_t>();
+        if (encoded_class > std::to_underlying(AbiValueClass::vector))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "An ABI endpoint payload contains an unknown physical value class"));
+        AbiCallEndpointBindingCandidate candidate;
+        if (raw_boundary_rule) {
+            if (candidate_value.at("callerEvidenceKind").get<std::string>() != "rawCallBoundary")
+                return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                                   "A raw-boundary ABI endpoint has a mismatched evidence kind"));
+            candidate.caller_evidence_kind = AbiCallEndpointCallerEvidenceKind::raw_call_boundary;
+            candidate.caller_register_slot_observation_index =
+                candidate_value.at("callerRegisterSlotObservationIndex").get<std::uint32_t>();
+        } else if (candidate_value.contains("callerEvidenceKind") ||
+                   candidate_value.contains("callerRegisterSlotObservationIndex")) {
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A legacy High-use ABI endpoint carries unsupported caller evidence"));
+        }
+        if (!candidate_value.at("callerHighValueCandidateIndex").is_null())
+            candidate.caller_high_value_candidate_index =
+                candidate_value.at("callerHighValueCandidateIndex").get<std::uint32_t>();
+        candidate.callee_high_value_candidate_index =
+            candidate_value.at("calleeHighValueCandidateIndex").get<std::uint32_t>();
+        candidate.profile_id = candidate_value.at("profileId").get<std::string>();
+        candidate.ordinal = candidate_value.at("ordinal").get<std::uint32_t>();
+        candidate.value_class = static_cast<AbiValueClass>(encoded_class);
+        if (!candidate_value.at("callerOperationId").is_null())
+            candidate.caller_operation_id = candidate_value.at("callerOperationId").get<std::uint64_t>();
+        if (!candidate_value.at("callerInputOrdinal").is_null())
+            candidate.caller_input_ordinal = candidate_value.at("callerInputOrdinal").get<std::uint32_t>();
+        if (!candidate_value.at("callerValueId").is_null())
+            candidate.caller_value_id = candidate_value.at("callerValueId").get<std::uint32_t>();
+        candidate.callee_operation_id = candidate_value.at("calleeOperationId").get<std::uint64_t>();
+        candidate.callee_input_ordinal = candidate_value.at("calleeInputOrdinal").get<std::uint32_t>();
+        candidate.callee_value_id = candidate_value.at("calleeValueId").get<std::uint32_t>();
+        for (const auto& piece : candidate_value.at("matchedStoragePieces"))
+            candidate.matched_storage_pieces.push_back(abi_call_endpoints_detail::decode_storage_piece(piece));
+        candidate.control_flow_overapproximated = candidate_value.at("controlFlowOverapproximated").get<bool>();
+
+        AbiCallEndpointBindingHypothesisPayload result{
+            HypothesisId{value.at("callTargetHypothesisId").get<std::string>()},
+            HypothesisId{value.at("callerBodyId").get<std::string>()},
+            HypothesisId{value.at("callerDataFlowId").get<std::string>()},
+            HypothesisId{value.at("calleeBodyId").get<std::string>()},
+            HypothesisId{value.at("calleeDataFlowId").get<std::string>()},
+            std::move(candidate),
+            rule_version};
+        const auto canonical = encode_abi_call_endpoint_hypothesis_payload(result);
+        if (!canonical || *canonical != encoded)
+            return std::unexpected(
+                Error::make(DiagnosticCode::event_corrupt,
+                            "An ABI endpoint payload is noncanonical or fails structural validation"));
+        return result;
+    } catch (const std::exception&) {
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "An ABI endpoint payload is truncated or contains malformed fields"));
+    }
+}
+
+/// Creates one content-addressed endpoint hypothesis with exact required references and scope.
+/// @param payload ABI endpoint interpretation to encode as immutable proposition content.
+/// @param scope Applicability scope that must match every referenced target/body/graph owner.
+/// @return Stable hypothesis record or a payload validation error.
+Result<HypothesisRecord> create_abi_call_endpoint_hypothesis_record(AbiCallEndpointBindingHypothesisPayload payload,
+                                                                    ScopeRef scope) {
+    const auto encoded = encode_abi_call_endpoint_hypothesis_payload(payload);
+    if (!encoded)
+        return std::unexpected(encoded.error());
+    const auto subject = abi_call_endpoint_subject(payload.call_target_hypothesis_id, payload.candidate.profile_id,
+                                                   payload.candidate.ordinal, payload.candidate.value_class);
+    return HypothesisRecord::create(HypothesisIdentity{std::string{abi_call_endpoint_hypothesis_kind}, subject,
+                                                       *encoded, std::move(scope),
+                                                       abi_call_endpoint_required_references(payload)});
+}
+
+/// Re-derives an immutable endpoint candidate from both exact graphs and the selected call-target relation.
+/// @param payload Persisted endpoint proposition to verify.
+/// @param call_target_hypothesis_id Stable ID of the exact call-target proposition named by the payload.
+/// @param call_target Decoded call-target proposition that selects the callee body alternative.
+/// @param caller_body_id Stable caller body ID owning the caller graph.
+/// @param caller_data_flow_id Stable caller DFG ID that captured the callsite and argument use.
+/// @param caller_body Exact caller body payload used for callsite-range verification.
+/// @param caller_graph Exact caller graph named by `caller_data_flow_id`.
+/// @param callee_body_id Stable callee body ID selected by the call-target proposition.
+/// @param callee_data_flow_id Stable callee DFG ID that captured the entry input use.
+/// @param callee_body Exact target body payload used for entry-range verification.
+/// @param callee_graph Exact callee graph named by `callee_data_flow_id`.
+/// @return Success only if one deterministic complete derivation reproduces the stored candidate exactly.
+Result<void> validate_abi_call_endpoint_hypothesis_against_graphs(
+    const AbiCallEndpointBindingHypothesisPayload& payload, const HypothesisId& call_target_hypothesis_id,
+    const CallTargetHypothesisPayload& call_target, const HypothesisId& caller_body_id,
+    const HypothesisId& caller_data_flow_id, const FunctionBodyHypothesisPayload& caller_body,
+    const FunctionDataFlowGraphPayload& caller_graph, const HypothesisId& callee_body_id,
+    const HypothesisId& callee_data_flow_id, const FunctionBodyHypothesisPayload& callee_body,
+    const FunctionDataFlowGraphPayload& callee_graph) {
+    if (payload.call_target_hypothesis_id != call_target_hypothesis_id || payload.caller_body_id != caller_body_id ||
+        payload.caller_data_flow_id != caller_data_flow_id || payload.callee_body_id != callee_body_id ||
+        payload.callee_data_flow_id != callee_data_flow_id || call_target.caller_body_id != caller_body_id ||
+        call_target.caller_data_flow_id != caller_data_flow_id || call_target.target_body_id != callee_body_id ||
+        payload.rule_version != abi_call_endpoint_rule_version_for(payload.candidate.caller_evidence_kind))
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "An ABI endpoint proposition names different call, body, or graph owners"));
+    const auto derived = derive_abi_call_endpoint_bindings(call_target, caller_body_id, caller_body, caller_graph,
+                                                           callee_body_id, callee_body, callee_graph);
+    if (!derived)
+        return std::unexpected(derived.error());
+    if (!derived->evidence_complete || derived->budget_exceeded ||
+        std::ranges::find(derived->candidates, payload.candidate) == derived->candidates.end())
+        return std::unexpected(
+            Error::make(DiagnosticCode::resource_mismatch,
+                        "An ABI endpoint proposition is not reproduced by complete caller/callee ABI graph evidence"));
+    return {};
+}
+
+} // namespace recode::core
+
+namespace recode::core::abi_call_endpoints_detail {
+
+/// Converts a register storage description to a checked half-open byte interval.
+/// @param storage Register bytes whose address and length must be representable.
+/// @return Space name and byte interval, or no value for empty/overflowing storage.
+[[nodiscard]] std::optional<std::tuple<std::string_view, std::uint64_t, std::uint64_t>>
+checked_interval(const StorageLocation& storage) {
+    if (storage.space.empty() || storage.size == 0U ||
+        storage.size > std::numeric_limits<std::uint64_t>::max() - storage.offset)
+        return std::nullopt;
+    return std::tuple{storage.space.name(), storage.offset, storage.offset + storage.size};
+}
+
+/// Intersects two validated byte-piece sets and restricts them to their shared convention slot.
+/// @param caller Pieces retained by the caller's call-argument value/use row.
+/// @param callee Pieces retained by the callee's entry-value use row.
+/// @param slot Full physical byte range assigned to the shared ABI position.
+/// @return Sorted, coalesced byte intersections that are simultaneously justified by both sides and the slot.
+[[nodiscard]] std::vector<StorageLocation>
+intersect_endpoint_pieces(std::span<const StorageLocation> caller, std::span<const StorageLocation> callee,
+                          const StorageLocation& slot, std::size_t& comparisons, std::size_t comparison_limit,
+                          bool& budget_exceeded) {
+    const auto slot_range = checked_interval(slot);
+    if (!slot_range)
+        return {};
+    const auto [slot_space, slot_begin, slot_end] = *slot_range;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> intersections;
+    for (const auto& caller_piece : caller) {
+        const auto caller_range = checked_interval(caller_piece);
+        if (!caller_range || std::get<0>(*caller_range) != slot_space)
+            continue;
+        for (const auto& callee_piece : callee) {
+            if (++comparisons > comparison_limit) {
+                budget_exceeded = true;
+                return {};
+            }
+            const auto callee_range = checked_interval(callee_piece);
+            if (!callee_range || std::get<0>(*callee_range) != slot_space)
+                continue;
+            const auto begin = std::max({slot_begin, std::get<1>(*caller_range), std::get<1>(*callee_range)});
+            const auto end = std::min({slot_end, std::get<2>(*caller_range), std::get<2>(*callee_range)});
+            if (begin < end)
+                intersections.emplace_back(begin, end);
+        }
+    }
+    std::ranges::sort(intersections);
+    std::vector<StorageLocation> result;
+    for (const auto& [begin, end] : intersections) {
+        if (!result.empty() && result.back().offset + result.back().size >= begin) {
+            const auto merged_end = std::max(result.back().offset + result.back().size, end);
+            result.back().size = static_cast<std::uint32_t>(merged_end - result.back().offset);
+        } else if (end - begin <= std::numeric_limits<std::uint32_t>::max()) {
+            result.emplace_back(slot.space, begin, static_cast<std::uint32_t>(end - begin));
+        }
+    }
+    return result;
+}
+
+/// Finds a convention profile by stable ID in one graph's captured ABI interpretation.
+/// @param graph DFG whose profile alternatives define its ABI slot rows.
+/// @param profile_id Stable profile key carried by a slot observation.
+/// @return Exact profile value, or no value when the graph has no such captured interpretation.
+[[nodiscard]] std::optional<AbiCallingConventionProfile> profile_for(const FunctionDataFlowGraphPayload& graph,
+                                                                     std::string_view profile_id) {
+    const auto profile =
+        std::ranges::find(graph.abi_register_inputs.convention_profiles, profile_id, &AbiCallingConventionProfile::id);
+    return profile == graph.abi_register_inputs.convention_profiles.end()
+               ? std::nullopt
+               : std::optional<AbiCallingConventionProfile>{*profile};
+}
+
+} // namespace recode::core::abi_call_endpoints_detail
+
+namespace recode::core {
+
+/// Derives bounded call-argument-to-entry associations without promoting machine storage to source-level equality.
+/// @param call_target Supported direct relation selecting the caller callsite and exact target body alternative.
+/// @param caller_body_id Stable caller body identity owning `caller_body` and `caller_graph`.
+/// @param caller_body Exact caller body extent used to validate callsite ownership.
+/// @param caller_graph DFG carrying the raw-to-High target row and pre-clobber argument-slot candidates.
+/// @param callee_body_id Stable target body identity named by `call_target.target_body_id`.
+/// @param callee_body Exact target body whose entry defines the ABI input boundary.
+/// @param callee_graph DFG carrying the target's entry-backed ABI-slot-to-High-use candidates.
+/// @param limits Hard-bounded pair and output budgets, which may be lowered for deterministic tests.
+/// @return Sorted may-binding candidates, an explicit unmatched count, or budget uncertainty with no partial rows.
+/// @errors Returns a resource-mismatch diagnostic when any identity, direct target, or exact body boundary disagrees.
+[[nodiscard]] Result<AbiCallEndpointBindingResult> derive_abi_call_endpoint_bindings(
+    const CallTargetHypothesisPayload& call_target, const HypothesisId& caller_body_id,
+    const FunctionBodyHypothesisPayload& caller_body, const FunctionDataFlowGraphPayload& caller_graph,
+    const HypothesisId& callee_body_id, const FunctionBodyHypothesisPayload& callee_body,
+    const FunctionDataFlowGraphPayload& callee_graph, AbiCallEndpointBindingLimits limits) {
+    using namespace abi_call_endpoints_detail;
+    if (limits.maximum_endpoint_comparisons == 0U || limits.maximum_candidate_rows == 0U ||
+        limits.maximum_endpoint_comparisons > 16'000'000U || limits.maximum_candidate_rows > 100'000U)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "ABI endpoint binding limits are zero or exceed implementation bounds"));
+    if (caller_body_id.empty() || caller_body_id != call_target.caller_body_id || callee_body_id.empty() ||
+        callee_body_id != call_target.target_body_id || call_target.call_kind != CallTargetKind::direct ||
+        !is_supported_direct_call_target_rule_version(call_target.rule_version) ||
+        caller_body.entry.space != call_target.call_site.space || caller_body.entry.space != callee_body.entry.space ||
+        callee_body.entry != call_target.target_entry ||
+        !std::ranges::any_of(caller_body.body_ranges, [&](const auto& range) {
+            return range.start <= call_target.call_site.offset && call_target.call_site.offset < range.end_exclusive;
+        }))
+        return std::unexpected(Error::make(
+            DiagnosticCode::resource_mismatch,
+            "ABI endpoint binding requires one direct call inside its exact caller body and target entry body"));
+    if (!std::ranges::any_of(callee_body.body_ranges, [&](const auto& range) {
+            return range.start <= callee_body.entry.offset && callee_body.entry.offset < range.end_exclusive;
+        }))
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "ABI endpoint binding callee entry is outside its exact body ranges"));
+
+    const auto target_candidate =
+        std::ranges::find_if(caller_graph.abi_high_call_target_candidates, [&](const auto& row) {
+            return row.raw_call_observation_index == call_target.raw_call_observation_index &&
+                   row.high_operation_id == call_target.high_operation_id &&
+                   row.high_target_value_id == call_target.high_target_value_id;
+        });
+    if (target_candidate == caller_graph.abi_high_call_target_candidates.end())
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "ABI endpoint binding lacks the exact raw-to-High call-target candidate"));
+    if (!is_supported_abi_high_call_target_rule_version(caller_graph.abi_high_call_target_binding_rule_version))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "The caller graph target row has no supported derivation version"));
+    const auto interpreted_entry = direct_call_target_entry(caller_graph, *target_candidate);
+    if (!interpreted_entry || !*interpreted_entry || **interpreted_entry != call_target.target_entry)
+        return std::unexpected(interpreted_entry
+                                   ? Error::make(DiagnosticCode::resource_mismatch,
+                                                 "ABI endpoint binding target bytes disagree with the selected callee")
+                                   : interpreted_entry.error());
+
+    const auto call_operation =
+        std::ranges::find(caller_graph.operations, call_target.high_operation_id, &HighPcodeOperation::id);
+    const bool high_operation_is_direct_call = call_operation != caller_graph.operations.end() &&
+                                               (call_operation->opcode == "CALL" || call_operation->opcode == "call");
+    if (!high_operation_is_direct_call || call_operation->opcode_value != std::to_underlying(PcodeOpcode::call) ||
+        call_operation->address_space != call_target.call_site.space.name() ||
+        call_operation->address != call_target.call_site.offset || call_operation->input_values.empty() ||
+        call_operation->input_values.front() != call_target.high_target_value_id ||
+        call_target.raw_call_observation_index >= caller_graph.raw_low_pcode.size())
+        return std::unexpected(
+            Error::make(DiagnosticCode::resource_mismatch,
+                        "ABI endpoint binding call operation does not match the exact direct call target and site"));
+    const auto& raw_call = caller_graph.raw_low_pcode[call_target.raw_call_observation_index];
+    if (raw_call.instruction_address != call_target.call_site || raw_call.operation.opcode != PcodeOpcode::call)
+        return std::unexpected(Error::make(
+            DiagnosticCode::resource_mismatch,
+            "ABI endpoint binding raw call row is not the exact direct call selected by its target relation"));
+
+    /// Missing or budget-truncated base overlays stay unknown instead of looking like an empty argument set.
+    /// @param graph One exact function DFG whose ABI register and High-use overlays must both be complete.
+    /// @return Whether this graph can contribute complete High-use and raw-boundary evidence for the query.
+    const auto graph_pass_complete = [](const FunctionDataFlowGraphPayload& graph) {
+        return graph.abi_high_value_binding_rule_version == abi_high_value_candidate_rule_version &&
+               !graph.abi_high_value_binding_budget_exceeded &&
+               !graph.abi_register_inputs.convention_mapping_budget_exceeded &&
+               graph.abi_register_inputs.body_instructions_complete &&
+               !graph.abi_register_inputs.analysis_budget_exceeded &&
+               !graph.abi_register_inputs.convention_profiles.empty();
+    };
+    if (!graph_pass_complete(caller_graph) || !graph_pass_complete(callee_graph)) {
+        AbiCallEndpointBindingResult incomplete;
+        incomplete.budget_exceeded = caller_graph.abi_high_value_binding_budget_exceeded ||
+                                     callee_graph.abi_high_value_binding_budget_exceeded ||
+                                     caller_graph.abi_register_inputs.convention_mapping_budget_exceeded ||
+                                     callee_graph.abi_register_inputs.convention_mapping_budget_exceeded ||
+                                     caller_graph.abi_register_inputs.analysis_budget_exceeded ||
+                                     callee_graph.abi_register_inputs.analysis_budget_exceeded;
+        return incomplete;
+    }
+
+    std::vector<std::pair<std::uint32_t, const AbiHighValueCandidate*>> caller_arguments;
+    for (std::size_t index = 0; index < caller_graph.abi_high_value_candidates.size(); ++index) {
+        const auto& candidate = caller_graph.abi_high_value_candidates[index];
+        if (candidate.high_operation_id != call_operation->id || candidate.input_ordinal == 0U)
+            continue;
+        if (candidate.input_ordinal >= call_operation->input_values.size() ||
+            call_operation->input_values[candidate.input_ordinal] != candidate.high_value_id)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A caller ABI candidate does not name the ordered High call operand"));
+        if (candidate.slot_observation_index >= caller_graph.abi_register_inputs.register_slot_observations.size())
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A caller ABI High-use candidate names a missing slot observation"));
+        const auto& slot =
+            caller_graph.abi_register_inputs.register_slot_observations[candidate.slot_observation_index];
+        if (slot.site != AbiRegisterSlotObservationSite::call_argument ||
+            slot.instruction_address != call_target.call_site || index > std::numeric_limits<std::uint32_t>::max())
+            continue;
+        caller_arguments.emplace_back(static_cast<std::uint32_t>(index), &candidate);
+    }
+
+    std::vector<std::pair<std::uint32_t, const AbiRegisterSlotObservation*>> caller_boundary_slots;
+    if (caller_arguments.empty()) {
+        // Use raw pre-clobber slots as a fallback only when High omitted every argument operand at this callsite.
+        for (std::size_t index = 0; index < caller_graph.abi_register_inputs.register_slot_observations.size();
+             ++index) {
+            const auto& slot = caller_graph.abi_register_inputs.register_slot_observations[index];
+            if (slot.site != AbiRegisterSlotObservationSite::call_argument ||
+                slot.instruction_address != call_target.call_site)
+                continue;
+            if (slot.input_ordinal || slot.input_storage)
+                return std::unexpected(
+                    Error::make(DiagnosticCode::event_corrupt,
+                                "A raw call-boundary ABI slot must not claim a High-call argument input identity"));
+            if (!slot.entry_backed_pieces.empty() && index <= std::numeric_limits<std::uint32_t>::max())
+                caller_boundary_slots.emplace_back(static_cast<std::uint32_t>(index), &slot);
+        }
+    }
+
+    std::vector<std::pair<std::uint32_t, const AbiHighValueCandidate*>> callee_entry_uses;
+    for (std::size_t index = 0; index < callee_graph.abi_high_value_candidates.size(); ++index) {
+        const auto& candidate = callee_graph.abi_high_value_candidates[index];
+        if (candidate.slot_observation_index >= callee_graph.abi_register_inputs.register_slot_observations.size())
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A callee ABI High-use candidate names a missing slot observation"));
+        const auto& slot =
+            callee_graph.abi_register_inputs.register_slot_observations[candidate.slot_observation_index];
+        const auto value = std::ranges::find(callee_graph.values, candidate.high_value_id, &HighPcodeValue::id);
+        const auto operation =
+            std::ranges::find(callee_graph.operations, candidate.high_operation_id, &HighPcodeOperation::id);
+        // One entry-origin value may be consumed at several instructions; each use must match its own slot address
+        // and remain inside the selected body, while the slot's entry-origin bytes provide the ABI binding premise.
+        if (operation == callee_graph.operations.end() || candidate.input_ordinal >= operation->input_values.size() ||
+            operation->input_values[candidate.input_ordinal] != candidate.high_value_id ||
+            operation->address_space != slot.instruction_address.space.name() ||
+            operation->address != slot.instruction_address.offset ||
+            !std::ranges::any_of(callee_body.body_ranges, [&](const auto& range) {
+                return range.start <= operation->address && operation->address < range.end_exclusive;
+            }))
+            return std::unexpected(
+                Error::make(DiagnosticCode::event_corrupt,
+                            "A callee ABI candidate does not name its exact in-body High value use"));
+        if (slot.site == AbiRegisterSlotObservationSite::function_entry_input &&
+            slot.instruction_address.space == callee_body.entry.space && value != callee_graph.values.end() &&
+            !value->defining_operation && index <= std::numeric_limits<std::uint32_t>::max())
+            callee_entry_uses.emplace_back(static_cast<std::uint32_t>(index), &candidate);
+    }
+
+    AbiCallEndpointBindingResult result;
+    std::size_t comparisons{};
+    std::set<std::uint32_t> matched_caller_arguments;
+    std::set<std::uint32_t> matched_caller_boundary_slots;
+    for (const auto& [caller_index, caller_candidate] : caller_arguments) {
+        const auto& caller_slot =
+            caller_graph.abi_register_inputs.register_slot_observations[caller_candidate->slot_observation_index];
+        const auto caller_profile = profile_for(caller_graph, caller_slot.profile_id);
+        if (!caller_profile)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A caller ABI slot observation has no captured convention profile"));
+        for (const auto& [callee_index, callee_candidate] : callee_entry_uses) {
+            if (++comparisons > limits.maximum_endpoint_comparisons) {
+                result.candidates.clear();
+                result.unmatched_caller_argument_count = 0U;
+                result.budget_exceeded = true;
+                return result;
+            }
+            const auto& callee_slot =
+                callee_graph.abi_register_inputs.register_slot_observations[callee_candidate->slot_observation_index];
+            if (caller_slot.profile_id != callee_slot.profile_id || caller_slot.ordinal != callee_slot.ordinal ||
+                caller_slot.value_class != callee_slot.value_class ||
+                caller_slot.slot_storage != callee_slot.slot_storage)
+                continue;
+            const auto callee_profile = profile_for(callee_graph, callee_slot.profile_id);
+            if (!callee_profile || *callee_profile != *caller_profile)
+                continue;
+            auto matched_pieces = intersect_endpoint_pieces(
+                caller_candidate->matched_storage_pieces, callee_candidate->matched_storage_pieces,
+                caller_slot.slot_storage, comparisons, limits.maximum_endpoint_comparisons, result.budget_exceeded);
+            if (result.budget_exceeded) {
+                result.candidates.clear();
+                result.unmatched_caller_argument_count = 0U;
+                return result;
+            }
+            if (matched_pieces.empty())
+                continue;
+            if (result.candidates.size() >= limits.maximum_candidate_rows) {
+                result.candidates.clear();
+                result.unmatched_caller_argument_count = 0U;
+                result.budget_exceeded = true;
+                return result;
+            }
+            AbiCallEndpointBindingCandidate binding;
+            binding.caller_evidence_kind = AbiCallEndpointCallerEvidenceKind::high_call_argument_use;
+            binding.caller_high_value_candidate_index = caller_index;
+            binding.callee_high_value_candidate_index = callee_index;
+            binding.profile_id = caller_slot.profile_id;
+            binding.ordinal = caller_slot.ordinal;
+            binding.value_class = caller_slot.value_class;
+            binding.caller_operation_id = caller_candidate->high_operation_id;
+            binding.caller_input_ordinal = caller_candidate->input_ordinal;
+            binding.caller_value_id = caller_candidate->high_value_id;
+            binding.callee_operation_id = callee_candidate->high_operation_id;
+            binding.callee_input_ordinal = callee_candidate->input_ordinal;
+            binding.callee_value_id = callee_candidate->high_value_id;
+            binding.matched_storage_pieces = std::move(matched_pieces);
+            binding.control_flow_overapproximated =
+                caller_candidate->control_flow_overapproximated || callee_candidate->control_flow_overapproximated;
+            result.candidates.push_back(std::move(binding));
+            matched_caller_arguments.insert(caller_index);
+        }
+    }
+    for (const auto& [caller_slot_index, caller_slot_pointer] : caller_boundary_slots) {
+        const auto& caller_slot = *caller_slot_pointer;
+        const auto caller_profile = profile_for(caller_graph, caller_slot.profile_id);
+        if (!caller_profile)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A raw call-boundary ABI slot has no captured convention profile"));
+        for (const auto& [callee_index, callee_candidate] : callee_entry_uses) {
+            if (++comparisons > limits.maximum_endpoint_comparisons) {
+                result.candidates.clear();
+                result.unmatched_caller_argument_count = 0U;
+                result.unmatched_raw_call_boundary_slot_count = 0U;
+                result.budget_exceeded = true;
+                return result;
+            }
+            const auto& callee_slot =
+                callee_graph.abi_register_inputs.register_slot_observations[callee_candidate->slot_observation_index];
+            if (caller_slot.profile_id != callee_slot.profile_id || caller_slot.ordinal != callee_slot.ordinal ||
+                caller_slot.value_class != callee_slot.value_class ||
+                caller_slot.slot_storage != callee_slot.slot_storage)
+                continue;
+            const auto callee_profile = profile_for(callee_graph, callee_slot.profile_id);
+            if (!callee_profile || *callee_profile != *caller_profile)
+                continue;
+            auto matched_pieces = intersect_endpoint_pieces(
+                caller_slot.entry_backed_pieces, callee_candidate->matched_storage_pieces, caller_slot.slot_storage,
+                comparisons, limits.maximum_endpoint_comparisons, result.budget_exceeded);
+            if (result.budget_exceeded) {
+                result.candidates.clear();
+                result.unmatched_caller_argument_count = 0U;
+                result.unmatched_raw_call_boundary_slot_count = 0U;
+                return result;
+            }
+            if (matched_pieces.empty())
+                continue;
+            if (result.candidates.size() >= limits.maximum_candidate_rows) {
+                result.candidates.clear();
+                result.unmatched_caller_argument_count = 0U;
+                result.unmatched_raw_call_boundary_slot_count = 0U;
+                result.budget_exceeded = true;
+                return result;
+            }
+            AbiCallEndpointBindingCandidate binding;
+            binding.caller_evidence_kind = AbiCallEndpointCallerEvidenceKind::raw_call_boundary;
+            binding.caller_register_slot_observation_index = caller_slot_index;
+            binding.callee_high_value_candidate_index = callee_index;
+            binding.profile_id = caller_slot.profile_id;
+            binding.ordinal = caller_slot.ordinal;
+            binding.value_class = caller_slot.value_class;
+            binding.callee_operation_id = callee_candidate->high_operation_id;
+            binding.callee_input_ordinal = callee_candidate->input_ordinal;
+            binding.callee_value_id = callee_candidate->high_value_id;
+            binding.matched_storage_pieces = std::move(matched_pieces);
+            binding.control_flow_overapproximated =
+                caller_slot.control_flow_overapproximated || callee_candidate->control_flow_overapproximated;
+            result.candidates.push_back(std::move(binding));
+            matched_caller_boundary_slots.insert(caller_slot_index);
+        }
+    }
+    std::ranges::sort(result.candidates, [](const auto& left, const auto& right) {
+        return std::tie(left.caller_evidence_kind, left.caller_high_value_candidate_index,
+                        left.caller_register_slot_observation_index, left.callee_high_value_candidate_index,
+                        left.profile_id, left.ordinal, left.value_class) <
+               std::tie(right.caller_evidence_kind, right.caller_high_value_candidate_index,
+                        right.caller_register_slot_observation_index, right.callee_high_value_candidate_index,
+                        right.profile_id, right.ordinal, right.value_class);
+    });
+    const auto unmatched = caller_arguments.size() - matched_caller_arguments.size();
+    result.unmatched_caller_argument_count = static_cast<std::uint32_t>(
+        std::min(unmatched, static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())));
+    const auto unmatched_raw_boundary_slots = caller_boundary_slots.size() - matched_caller_boundary_slots.size();
+    result.unmatched_raw_call_boundary_slot_count = static_cast<std::uint32_t>(
+        std::min(unmatched_raw_boundary_slots, static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())));
+    result.evidence_complete = true;
+    return result;
+}
+
+/// Finds normalized memory accesses whose graph-local address consumes the exact callee value from one ABI endpoint.
+/// @param endpoint_hypothesis_id Stable immutable identity of the endpoint being queried.
+/// @param endpoint Endpoint payload carrying the exact callee input value and DFG owner.
+/// @param callee_graph Exact DFG payload named by the endpoint and rechecked against its captured entry ABI row.
+/// @param maximum_candidates Maximum exact endpoint-related accesses retained, from one through 100,000.
+/// @return Access observations with an optional fixed byte offset; extra address terms remain explicit and no member
+/// type is inferred.
+/// @errors Returns a mismatch when the endpoint's ABI row, High use, or value is forged, and an argument error for
+/// invalid bounds.
+[[nodiscard]] Result<AbiCallEndpointFieldAccessResult> derive_abi_call_endpoint_field_accesses(
+    const HypothesisId& endpoint_hypothesis_id, const AbiCallEndpointBindingHypothesisPayload& endpoint,
+    const FunctionDataFlowGraphPayload& callee_graph, std::size_t maximum_candidates) {
+    constexpr std::size_t hard_candidate_limit = 100'000U;
+    if (endpoint_hypothesis_id.empty() || maximum_candidates == 0U || maximum_candidates > hard_candidate_limit)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "An endpoint field query requires an ID and a bound from one to 100,000"));
+    if (endpoint.callee_data_flow_id.empty() ||
+        endpoint.candidate.callee_high_value_candidate_index >= callee_graph.abi_high_value_candidates.size())
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "An endpoint field query does not name a callee graph value candidate"));
+
+    const auto& high_candidate =
+        callee_graph.abi_high_value_candidates[endpoint.candidate.callee_high_value_candidate_index];
+    if (high_candidate.high_value_id != endpoint.candidate.callee_value_id ||
+        high_candidate.high_operation_id != endpoint.candidate.callee_operation_id ||
+        high_candidate.input_ordinal != endpoint.candidate.callee_input_ordinal ||
+        high_candidate.matched_storage_pieces != endpoint.candidate.matched_storage_pieces ||
+        high_candidate.slot_observation_index >= callee_graph.abi_register_inputs.register_slot_observations.size())
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "An endpoint field query disagrees with its exact callee High-use row"));
+    const auto& slot =
+        callee_graph.abi_register_inputs.register_slot_observations[high_candidate.slot_observation_index];
+    if (slot.site != AbiRegisterSlotObservationSite::function_entry_input ||
+        slot.profile_id != endpoint.candidate.profile_id || slot.ordinal != endpoint.candidate.ordinal ||
+        slot.value_class != endpoint.candidate.value_class || slot.entry_backed_pieces.empty() ||
+        abi_call_endpoints_detail::profile_for(callee_graph, slot.profile_id) == std::nullopt)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "An endpoint field query lacks the exact captured callee ABI input slot"));
+    const auto value = std::ranges::find(callee_graph.values, high_candidate.high_value_id, &HighPcodeValue::id);
+    const auto operation =
+        std::ranges::find(callee_graph.operations, high_candidate.high_operation_id, &HighPcodeOperation::id);
+    if (value == callee_graph.values.end() || value->defining_operation || operation == callee_graph.operations.end() ||
+        high_candidate.input_ordinal >= operation->input_values.size() ||
+        operation->input_values[high_candidate.input_ordinal] != high_candidate.high_value_id ||
+        operation->address_space != slot.instruction_address.space.name() ||
+        operation->address != slot.instruction_address.offset)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "An endpoint field query value is not the exact entry-backed High use"));
+
+    AbiCallEndpointFieldAccessResult result;
+    if (callee_graph.abi_high_value_binding_rule_version != abi_high_value_candidate_rule_version ||
+        callee_graph.abi_high_value_binding_budget_exceeded ||
+        callee_graph.abi_register_inputs.convention_mapping_budget_exceeded ||
+        !callee_graph.abi_register_inputs.body_instructions_complete ||
+        callee_graph.abi_register_inputs.analysis_budget_exceeded ||
+        callee_graph.abi_register_inputs.convention_profiles.empty()) {
+        result.evidence_complete = false;
+        result.budget_exceeded = callee_graph.abi_high_value_binding_budget_exceeded ||
+                                 callee_graph.abi_register_inputs.convention_mapping_budget_exceeded ||
+                                 callee_graph.abi_register_inputs.analysis_budget_exceeded;
+        return result;
+    }
+
+    const auto accesses = derive_memory_access_observations(endpoint.callee_data_flow_id.value(), callee_graph.values,
+                                                            callee_graph.operations);
+    if (!accesses)
+        return std::unexpected(accesses.error());
+    for (const auto& access : *accesses) {
+        if (!access.address_expression) {
+            if (result.unresolved_address_access_count < std::numeric_limits<std::uint32_t>::max())
+                ++result.unresolved_address_access_count;
+            result.evidence_complete = false;
+            continue;
+        }
+        const auto& expression = *access.address_expression;
+        if (expression.graph_scope != endpoint.callee_data_flow_id.value())
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A memory access expression escaped the endpoint's exact DFG scope"));
+        const auto endpoint_term =
+            std::ranges::find(expression.terms, high_candidate.high_value_id, &MemoryExpressionTerm::value_id);
+        if (endpoint_term == expression.terms.end())
+            continue;
+
+        std::optional<std::int64_t> fixed_offset;
+        if (expression.memory_space && expression.pointer_width_bytes == value->width_bytes &&
+            expression.terms.size() == 1U && endpoint_term->coefficient == 1U &&
+            endpoint_term->atom_kind == MemoryExpressionAtomKind::value)
+            fixed_offset = memory_expression_signed_displacement(expression);
+        result.candidates.push_back(AbiCallEndpointFieldAccess{
+            endpoint_hypothesis_id, endpoint.callee_data_flow_id, access.operation_id, access.opcode,
+            access.instruction_address_space, access.instruction_address, access.direction,
+            high_candidate.high_value_id, expression, fixed_offset, access.access_width_bytes, access.value_id,
+            endpoint.candidate.control_flow_overapproximated});
+        if (result.candidates.size() > maximum_candidates) {
+            result.candidates.clear();
+            result.evidence_complete = false;
+            result.budget_exceeded = true;
+            return result;
+        }
+    }
+    std::ranges::sort(result.candidates, [](const auto& left, const auto& right) {
+        return std::tie(left.access_operation_id, left.direction, left.fixed_field_offset_bytes) <
+               std::tie(right.access_operation_id, right.direction, right.fixed_field_offset_bytes);
+    });
+    return result;
+}
+
+/// Derives width-known field candidates from complete, exact-context ABI endpoint evidence.
+/// @param endpoint_hypothesis_id Stable relation selecting the caller, callee body, and argument slot.
+/// @param endpoint Exact caller-to-callee binding whose entry value roots the observed memory addresses.
+/// @param callee_graph Exact retained DFG carrying the endpoint slot, address uses, and memory operations.
+/// @param scope Resource scope shared by the candidate propositions and their sufficient recipes.
+/// @param maximum_accesses Upper bound for the preliminary access scan, from one through 100,000.
+/// @return Distinct candidates grouped by subject/offset/width/context, each with one recipe per qualifying access;
+/// unknown value types remain null and additional address terms do not become fixed fields.
+/// @errors Returns evidence mismatch for forged graph identities and invalid-argument for unsupported bounds.
+[[nodiscard]] Result<AbiCallEndpointStructFieldInference> derive_abi_call_endpoint_struct_fields(
+    const HypothesisId& endpoint_hypothesis_id, const AbiCallEndpointBindingHypothesisPayload& endpoint,
+    const FunctionDataFlowGraphPayload& callee_graph, ScopeRef scope, std::size_t maximum_accesses) {
+    if (maximum_accesses == 0U || maximum_accesses > 100'000U)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "A struct-field inference bound must be from one through 100,000"));
+
+    const auto accesses =
+        derive_abi_call_endpoint_field_accesses(endpoint_hypothesis_id, endpoint, callee_graph, maximum_accesses);
+    if (!accesses)
+        return std::unexpected(accesses.error());
+
+    AbiCallEndpointStructFieldInference inference;
+    inference.access_observation_count = accesses->candidates.size();
+    inference.evidence_complete = accesses->evidence_complete;
+    inference.budget_exceeded = accesses->budget_exceeded;
+    // A partial or widened inventory cannot establish which exact access sites support durable field recipes.
+    if (!inference.evidence_complete || inference.budget_exceeded || endpoint.candidate.control_flow_overapproximated)
+        return inference;
+
+    const auto pointee_relation =
+        derive_abi_call_endpoint_pointee_same_type(endpoint_hypothesis_id, endpoint, callee_graph, scope);
+    if (!pointee_relation)
+        return std::unexpected(pointee_relation.error());
+    if (!pointee_relation->has_value())
+        return inference;
+
+    const auto type_subject =
+        abi_call_endpoint_callee_type_subject(endpoint.callee_body_id, endpoint.candidate.profile_id,
+                                              endpoint.candidate.ordinal, endpoint.candidate.value_class);
+    const ConditionContextRef context{std::string{abi_call_endpoint_pointee_same_type_context_prefix} +
+                                      endpoint_hypothesis_id.value()};
+    for (const auto& access : accesses->candidates) {
+        // Indexed, negative, or unknown-width observations are retained by the access API but need another rule
+        // before they can be represented as one ordinary nonnegative byte-range field.
+        if (!access.fixed_field_offset_bytes || *access.fixed_field_offset_bytes < 0 || !access.access_width_bytes ||
+            *access.access_width_bytes == 0U || access.control_flow_overapproximated)
+            continue;
+
+        StructFieldHypothesisPayload payload{type_subject,
+                                             static_cast<std::uint64_t>(*access.fixed_field_offset_bytes),
+                                             *access.access_width_bytes,
+                                             std::nullopt,
+                                             std::nullopt,
+                                             GuardPrecision::exact,
+                                             context};
+        auto field_record = create_struct_field_hypothesis_record(payload, scope);
+        if (!field_record)
+            return std::unexpected(field_record.error());
+        auto candidate = std::ranges::find(inference.candidates, field_record->id,
+                                           [](const auto& row) { return row.hypothesis.id; });
+        if (candidate == inference.candidates.end()) {
+            inference.candidates.push_back(AbiCallEndpointStructFieldCandidate{std::move(*field_record), {}, {}});
+            candidate = std::prev(inference.candidates.end());
+        } else if (candidate->hypothesis.canonical_key != field_record->canonical_key) {
+            return std::unexpected(
+                Error::make(DiagnosticCode::conflict, "Distinct field payloads share one truncated hypothesis ID"));
+        }
+
+        // Each operation is its own sufficient access proof; equal field propositions share identity, not support.
+        const std::string recipe_key = std::string{abi_call_endpoint_struct_field_rule_version} + ":" +
+                                       endpoint_hypothesis_id.value() + ":" + endpoint.callee_data_flow_id.value() +
+                                       ":" + callee_graph.export_fingerprint + ":" +
+                                       std::to_string(access.access_operation_id) + ":" +
+                                       std::string{memory_access_direction_name(access.direction)};
+        auto derivation = DerivationRecord::create(
+            candidate->hypothesis.id, recipe_key,
+            {endpoint_hypothesis_id, endpoint.callee_data_flow_id, pointee_relation->value().hypothesis.id}, scope);
+        if (std::ranges::find(candidate->derivations, derivation.id, &DerivationRecord::id) ==
+            candidate->derivations.end())
+            candidate->derivations.push_back(std::move(derivation));
+        candidate->access_operation_ids.push_back(access.access_operation_id);
+    }
+    for (auto& candidate : inference.candidates) {
+        std::ranges::sort(candidate.derivations, {}, &DerivationRecord::id);
+        std::ranges::sort(candidate.access_operation_ids);
+        candidate.access_operation_ids.erase(
+            std::unique(candidate.access_operation_ids.begin(), candidate.access_operation_ids.end()),
+            candidate.access_operation_ids.end());
+    }
+    return inference;
+}
+
+/// Re-derives a typed field proposition so a reserved endpoint context cannot name a forged type or offset.
+/// @param field_record Typed immutable proposition to compare with the deterministic access pass.
+/// @param endpoint_hypothesis_id Exact ABI endpoint that scopes this field candidate.
+/// @param endpoint Decoded endpoint proposition whose graph-local input anchors the memory address.
+/// @param callee_graph Retained DFG that must reproduce the same access and pointer-use evidence.
+/// @param scope Expected resource applicability inherited from the endpoint owner.
+/// @return Success only when typed payload, stable type subject, endpoint context, and scope all match.
+Result<void> validate_abi_call_endpoint_struct_field_hypothesis_against_graph(
+    const HypothesisRecord& field_record, const HypothesisId& endpoint_hypothesis_id,
+    const AbiCallEndpointBindingHypothesisPayload& endpoint, const FunctionDataFlowGraphPayload& callee_graph,
+    const ScopeRef& scope) {
+    if (field_record.identity.scope != scope)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "A field candidate is attached to a different endpoint resource scope"));
+    if (const auto valid = validate_struct_field_hypothesis_record(field_record); !valid)
+        return std::unexpected(valid.error());
+    const auto inferred = derive_abi_call_endpoint_struct_fields(endpoint_hypothesis_id, endpoint, callee_graph, scope);
+    if (!inferred)
+        return std::unexpected(inferred.error());
+    if (!inferred->evidence_complete || inferred->budget_exceeded)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "Incomplete endpoint evidence cannot validate a durable field candidate"));
+    const auto expected = std::ranges::find(inferred->candidates, field_record.id,
+                                            [](const auto& candidate) { return candidate.hypothesis.id; });
+    if (expected == inferred->candidates.end() || expected->hypothesis.canonical_key != field_record.canonical_key ||
+        expected->hypothesis.identity != field_record.identity)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "A field candidate differs from the exact endpoint graph derivation"));
+    return {};
+}
+
+/// Re-derives an endpoint field recipe so a changed access site or producer cannot borrow another proof identity.
+/// @param field_record Typed proposition concluded by the recipe.
+/// @param derivation Immutable sufficient recipe to compare with exact access evidence.
+/// @param endpoint_hypothesis_id Exact ABI endpoint that scopes this field candidate.
+/// @param endpoint Decoded endpoint proposition whose graph-local input anchors the memory address.
+/// @param callee_graph Retained DFG that must reproduce the same access and pointer-use evidence.
+/// @param scope Expected resource applicability inherited from the endpoint owner.
+/// @return Success only when the exact candidate and one of its access-specific recipes are reproduced.
+Result<void> validate_abi_call_endpoint_struct_field_derivation_against_graph(
+    const HypothesisRecord& field_record, const DerivationRecord& derivation,
+    const HypothesisId& endpoint_hypothesis_id, const AbiCallEndpointBindingHypothesisPayload& endpoint,
+    const FunctionDataFlowGraphPayload& callee_graph, const ScopeRef& scope) {
+    if (field_record.identity.scope != scope || derivation.scope != scope || derivation.conclusion != field_record.id)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "A field support recipe has a different conclusion or resource scope"));
+    if (const auto valid = validate_struct_field_hypothesis_record(field_record); !valid)
+        return std::unexpected(valid.error());
+    const auto inferred = derive_abi_call_endpoint_struct_fields(endpoint_hypothesis_id, endpoint, callee_graph, scope);
+    if (!inferred)
+        return std::unexpected(inferred.error());
+    if (!inferred->evidence_complete || inferred->budget_exceeded)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "Incomplete endpoint evidence cannot validate a field support recipe"));
+    const auto expected_candidate = std::ranges::find(inferred->candidates, field_record.id,
+                                                      [](const auto& candidate) { return candidate.hypothesis.id; });
+    if (expected_candidate == inferred->candidates.end() ||
+        expected_candidate->hypothesis.canonical_key != field_record.canonical_key ||
+        expected_candidate->hypothesis.identity != field_record.identity)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "A field recipe conclusion differs from its exact graph derivation"));
+    const auto expected_derivation =
+        std::ranges::find(expected_candidate->derivations, derivation.id, &DerivationRecord::id);
+    if (expected_derivation == expected_candidate->derivations.end() || *expected_derivation != derivation)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "A field support recipe differs from its exact access-site proof"));
+    return {};
+}
+
+/// Derives a call-scoped pointee equality from one exact ABI transfer plus an independent callee address use.
+/// @param endpoint_hypothesis_id Stable relation selecting this one callsite and target-body alternative.
+/// @param endpoint Exact binding whose callee entry value is inspected for address-specific memory use.
+/// @param callee_graph DFG retaining both ABI slot evidence and the access operation that consumes the value as an
+/// address base.
+/// @param scope Applicability scope inherited by the SameType proposition and support recipe.
+/// @return The immutable SameType proposition and exact support recipe, or no candidate for incomplete/non-pointer
+/// evidence.
+/// @errors Returns a diagnostic when graph-local IDs are forged or canonical hypothesis encoding fails.
+[[nodiscard]] Result<std::optional<AbiCallEndpointPointeeSameType>>
+derive_abi_call_endpoint_pointee_same_type(const HypothesisId& endpoint_hypothesis_id,
+                                           const AbiCallEndpointBindingHypothesisPayload& endpoint,
+                                           const FunctionDataFlowGraphPayload& callee_graph, ScopeRef scope) {
+    const auto accesses = derive_abi_call_endpoint_field_accesses(endpoint_hypothesis_id, endpoint, callee_graph);
+    if (!accesses)
+        return std::unexpected(accesses.error());
+    // Incomplete may evidence cannot turn an unenumerated or widened use into an exact type-equality candidate.
+    if (!accesses->evidence_complete || accesses->budget_exceeded || endpoint.candidate.control_flow_overapproximated ||
+        endpoint.candidate.callee_high_value_candidate_index >= callee_graph.abi_high_value_candidates.size())
+        return std::optional<AbiCallEndpointPointeeSameType>{};
+
+    const auto& high_candidate =
+        callee_graph.abi_high_value_candidates[endpoint.candidate.callee_high_value_candidate_index];
+    if (high_candidate.slot_observation_index >= callee_graph.abi_register_inputs.register_slot_observations.size())
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "Pointee inference lost the exact callee ABI slot observation"));
+    const auto& slot =
+        callee_graph.abi_register_inputs.register_slot_observations[high_candidate.slot_observation_index];
+    const auto value = std::ranges::find(callee_graph.values, endpoint.candidate.callee_value_id, &HighPcodeValue::id);
+    if (slot.profile_id != endpoint.candidate.profile_id || slot.ordinal != endpoint.candidate.ordinal ||
+        slot.value_class != endpoint.candidate.value_class ||
+        slot.site != AbiRegisterSlotObservationSite::function_entry_input || value == callee_graph.values.end() ||
+        slot.slot_storage.size != value->width_bytes || slot.slot_storage.size == 0U ||
+        !abi_call_endpoints_detail::profile_for(callee_graph, slot.profile_id))
+        return std::optional<AbiCallEndpointPointeeSameType>{};
+
+    // Full contiguous byte coverage protects this equality from partial register values and split-slot ambiguity.
+    auto pieces = endpoint.candidate.matched_storage_pieces;
+    std::ranges::sort(pieces, [](const auto& left, const auto& right) {
+        return std::tie(left.space, left.offset, left.size) < std::tie(right.space, right.offset, right.size);
+    });
+    if (slot.slot_storage.size > std::numeric_limits<std::uint64_t>::max() - slot.slot_storage.offset)
+        return std::optional<AbiCallEndpointPointeeSameType>{};
+    auto covered_end = slot.slot_storage.offset;
+    for (const auto& piece : pieces) {
+        if (piece.space != slot.slot_storage.space || piece.size == 0U || piece.offset != covered_end ||
+            piece.size > slot.slot_storage.offset + slot.slot_storage.size - covered_end)
+            return std::optional<AbiCallEndpointPointeeSameType>{};
+        covered_end += piece.size;
+    }
+    if (covered_end != slot.slot_storage.offset + slot.slot_storage.size)
+        return std::optional<AbiCallEndpointPointeeSameType>{};
+
+    // Additional affine terms are allowed, but the queried ABI value must remain one unscaled value base.
+    /// Selects one non-widened access with the ABI value as an unscaled full-width address base.
+    /// @param access Endpoint-rooted memory observation whose normalized terms are inspected.
+    /// @return True when the exact entry value has a pointer-width address use.
+    const auto pointer_use = std::ranges::find_if(accesses->candidates, [&](const auto& access) {
+        const auto base = std::ranges::find(access.address_expression.terms, endpoint.candidate.callee_value_id,
+                                            &MemoryExpressionTerm::value_id);
+        return !access.control_flow_overapproximated &&
+               access.endpoint_value_id == endpoint.candidate.callee_value_id &&
+               access.address_expression.pointer_width_bytes == slot.slot_storage.size &&
+               base != access.address_expression.terms.end() && base->coefficient == 1U &&
+               base->atom_kind == MemoryExpressionAtomKind::value;
+    });
+    if (pointer_use == accesses->candidates.end())
+        return std::optional<AbiCallEndpointPointeeSameType>{};
+
+    // These subjects describe two type interpretations, not the identity of any pointed-to object. The callee side
+    // stays stable across graph revisions, while the caller side is specific to this direct-call alternative.
+    const auto call_boundary_subject =
+        abi_call_endpoint_subject(endpoint.call_target_hypothesis_id, endpoint.candidate.profile_id,
+                                  endpoint.candidate.ordinal, endpoint.candidate.value_class);
+    const auto callee_subject =
+        abi_call_endpoint_callee_type_subject(endpoint.callee_body_id, endpoint.candidate.profile_id,
+                                              endpoint.candidate.ordinal, endpoint.candidate.value_class);
+    // A nonempty analysis context without a Boolean guard scopes the relation to this callsite without inventing a
+    // branch predicate or making the equality visible to context-insensitive component queries.
+    const ConditionContextRef condition_context{std::string{abi_call_endpoint_pointee_same_type_context_prefix} +
+                                                endpoint_hypothesis_id.value()};
+    SameTypeHypothesisPayload relation{TypeOccurrenceRef{call_boundary_subject, TypeInterpretationLevel::pointee},
+                                       TypeOccurrenceRef{callee_subject, TypeInterpretationLevel::pointee},
+                                       std::nullopt, GuardPrecision::exact, condition_context};
+    if (const auto valid = validate_same_type_hypothesis_payload(relation); !valid)
+        return std::unexpected(valid.error());
+    const auto record = create_same_type_hypothesis_record(relation, scope);
+    if (!record)
+        return std::unexpected(record.error());
+
+    // The recipe requires both the exact ABI binding and the callee DFG containing the independent address use.
+    const auto derivation = DerivationRecord::create(
+        record->id,
+        std::string{abi_call_endpoint_pointee_same_type_rule_version} + ":" + endpoint_hypothesis_id.value() + ":" +
+            callee_graph.export_fingerprint + ":" + std::to_string(pointer_use->access_operation_id) + ":" +
+            (pointer_use->fixed_field_offset_bytes ? "fixed:" + std::to_string(*pointer_use->fixed_field_offset_bytes)
+                                                   : "affine"),
+        {endpoint_hypothesis_id, endpoint.callee_data_flow_id}, std::move(scope));
+    return std::optional<AbiCallEndpointPointeeSameType>{
+        AbiCallEndpointPointeeSameType{*record, derivation, pointer_use->access_operation_id}};
+}
+
+namespace abi_call_endpoints_detail {
+
+/// Intersects a High value's physical storage with one exact profile return slot.
+/// @param value Captured CALL output or RETURN operand whose storage is inspected.
+/// @param slot Exact ABI return-register range.
+/// @return The nonempty byte intersection, or no value for malformed/nonoverlapping storage.
+[[nodiscard]] std::optional<StorageLocation> intersect_return_value(const HighPcodeValue& value,
+                                                                    const StorageLocation& slot) {
+    if (value.address_space != slot.space.name() || value.width_bytes == 0U ||
+        value.width_bytes > std::numeric_limits<std::uint64_t>::max() - value.offset)
+        return std::nullopt;
+    const auto interval = checked_interval(slot);
+    if (!interval)
+        return std::nullopt;
+    const auto begin = std::max(value.offset, std::get<1>(*interval));
+    const auto end = std::min(value.offset + value.width_bytes, std::get<2>(*interval));
+    if (begin >= end || end - begin > std::numeric_limits<std::uint32_t>::max())
+        return std::nullopt;
+    return StorageLocation{slot.space, begin, static_cast<std::uint32_t>(end - begin)};
+}
+
+/// Checks that a raw or High operation address belongs to one exact candidate body's half-open ranges.
+/// @param body Candidate function body owning a captured operation.
+/// @param address Address of the raw or High operation.
+/// @return True only when the address space and offset lie inside a declared body range.
+[[nodiscard]] bool contains_return_site(const FunctionBodyHypothesisPayload& body, const Address& address) {
+    return address.space == body.entry.space && std::ranges::any_of(body.body_ranges, [&](const auto& range) {
+               return range.start <= address.offset && address.offset < range.end_exclusive;
+           });
+}
+
+/// Requires complete raw register propagation and compiler-profile mapping before interpreting return slots.
+/// @param graph Exact DFG that captured one ABI profile set.
+/// @return True when the profile set is nonempty and both bounded source stages are complete.
+[[nodiscard]] bool return_profile_evidence_complete(const FunctionDataFlowGraphPayload& graph) {
+    return !graph.abi_register_inputs.convention_profiles.empty() &&
+           !graph.abi_register_inputs.convention_mapping_budget_exceeded &&
+           graph.abi_register_inputs.body_instructions_complete && !graph.abi_register_inputs.analysis_budget_exceeded;
+}
+
+/// Verifies IDs, ABI class, return ordinal, and byte-piece shape before content addressing.
+/// @param payload Immutable return endpoint to validate.
+/// @return Success or a diagnostic for missing fields, invalid ranges, or unsupported limits.
+[[nodiscard]] Result<void> validate_call_return_payload(const AbiCallReturnEndpointBindingHypothesisPayload& payload) {
+    const auto value_class = encoded_class(payload.candidate.value_class);
+    const auto& candidate = payload.candidate;
+    if (payload.call_target_hypothesis_id.empty() || payload.caller_body_id.empty() ||
+        payload.caller_data_flow_id.empty() || payload.callee_body_id.empty() || payload.callee_data_flow_id.empty() ||
+        payload.rule_version != abi_call_return_endpoint_rule_version || candidate.profile_id.empty() ||
+        candidate.ordinal != 0U || candidate.callee_return_input_ordinal == 0U ||
+        candidate.matched_storage_pieces.empty() || candidate.matched_storage_pieces.size() > 256U || !value_class)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "An ABI call-return endpoint is incomplete or exceeds its row bounds"));
+    std::optional<std::string> previous_space;
+    std::uint64_t previous_end{};
+    for (const auto& piece : candidate.matched_storage_pieces) {
+        const auto range = checked_interval(piece);
+        if (!range || (previous_space && *previous_space != std::get<0>(*range)) ||
+            (previous_space && piece.offset <= previous_end))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Call-return bytes must be valid, ordered, disjoint register ranges"));
+        previous_space = std::string{std::get<0>(*range)};
+        previous_end = std::get<2>(*range);
+    }
+    return {};
+}
+
+} // namespace abi_call_endpoints_detail
+
+/// Derives call-result may-bindings only when exact CALL/RETURN High values overlap a shared profile return slot.
+/// @param call_target Supported direct relation selecting the exact callsite and callee body alternative.
+/// @param caller_body_id Stable caller body identity owning `caller_body` and `caller_graph`.
+/// @param caller_body Exact caller body extent used to validate the callsite.
+/// @param caller_graph DFG with the selected CALL output and captured ABI profile.
+/// @param callee_body_id Stable callee body identity selected by the call-target relation.
+/// @param callee_body Exact callee extent whose raw RETURN sites bound the High return uses.
+/// @param callee_graph DFG with captured raw RETURN operations, High operands, and ABI profile.
+/// @param limits Hard pair/output bounds; tests may lower them, but zero or excessive bounds are invalid.
+/// @return Sorted byte-backed may-bindings or incomplete/budget state, never a void/no-return conclusion.
+/// @errors Returns a resource-mismatch diagnostic when the relation and its exact graph boundaries disagree.
+Result<AbiCallReturnEndpointBindingResult> derive_abi_call_return_endpoint_bindings(
+    const CallTargetHypothesisPayload& call_target, const HypothesisId& caller_body_id,
+    const FunctionBodyHypothesisPayload& caller_body, const FunctionDataFlowGraphPayload& caller_graph,
+    const HypothesisId& callee_body_id, const FunctionBodyHypothesisPayload& callee_body,
+    const FunctionDataFlowGraphPayload& callee_graph, AbiCallReturnEndpointBindingLimits limits) {
+    using namespace abi_call_endpoints_detail;
+    if (limits.maximum_endpoint_comparisons == 0U || limits.maximum_candidate_rows == 0U ||
+        limits.maximum_endpoint_comparisons > 16'000'000U || limits.maximum_candidate_rows > 100'000U)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "ABI call-return limits are zero or exceed implementation bounds"));
+    if (caller_body_id.empty() || caller_body_id != call_target.caller_body_id || callee_body_id.empty() ||
+        callee_body_id != call_target.target_body_id || call_target.call_kind != CallTargetKind::direct ||
+        !is_supported_direct_call_target_rule_version(call_target.rule_version) ||
+        caller_body.entry.space != call_target.call_site.space || caller_body.entry.space != callee_body.entry.space ||
+        callee_body.entry != call_target.target_entry || !contains_return_site(caller_body, call_target.call_site) ||
+        !contains_return_site(callee_body, callee_body.entry))
+        return std::unexpected(
+            Error::make(DiagnosticCode::resource_mismatch,
+                        "ABI call-return binding requires one direct call inside its exact caller and callee bodies"));
+
+    const auto target_candidate =
+        std::ranges::find_if(caller_graph.abi_high_call_target_candidates, [&](const auto& row) {
+            return row.raw_call_observation_index == call_target.raw_call_observation_index &&
+                   row.high_operation_id == call_target.high_operation_id &&
+                   row.high_target_value_id == call_target.high_target_value_id;
+        });
+    if (target_candidate == caller_graph.abi_high_call_target_candidates.end() ||
+        !is_supported_abi_high_call_target_rule_version(caller_graph.abi_high_call_target_binding_rule_version) ||
+        call_target.raw_call_observation_index >= caller_graph.raw_low_pcode.size())
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "ABI call-return binding lacks the exact raw-to-High target evidence"));
+    const auto& raw_call = caller_graph.raw_low_pcode[call_target.raw_call_observation_index];
+    if (raw_call.instruction_address != call_target.call_site || raw_call.operation.opcode != PcodeOpcode::call)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "ABI call-return binding target row is not the selected raw direct call"));
+    const auto interpreted_entry = direct_call_target_entry(caller_graph, *target_candidate);
+    if (!interpreted_entry || !*interpreted_entry || **interpreted_entry != call_target.target_entry)
+        return std::unexpected(interpreted_entry
+                                   ? Error::make(DiagnosticCode::resource_mismatch,
+                                                 "ABI call-return target bytes disagree with the selected body")
+                                   : interpreted_entry.error());
+    const auto call_operation =
+        std::ranges::find(caller_graph.operations, call_target.high_operation_id, &HighPcodeOperation::id);
+    const bool high_operation_is_direct_call = call_operation != caller_graph.operations.end() &&
+                                               (call_operation->opcode == "CALL" || call_operation->opcode == "call");
+    if (!high_operation_is_direct_call || call_operation->opcode_value != std::to_underlying(PcodeOpcode::call) ||
+        call_operation->address_space != call_target.call_site.space.name() ||
+        call_operation->address != call_target.call_site.offset || call_operation->input_values.empty() ||
+        call_operation->input_values.front() != call_target.high_target_value_id)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "ABI call-return binding does not identify the selected direct High CALL"));
+
+    AbiCallReturnEndpointBindingResult result;
+    if (!call_operation->output_value || !return_profile_evidence_complete(caller_graph) ||
+        !return_profile_evidence_complete(callee_graph))
+        return result;
+    const auto caller_output =
+        std::ranges::find(caller_graph.values, *call_operation->output_value, &HighPcodeValue::id);
+    if (caller_output == caller_graph.values.end() || caller_output->defining_operation != call_operation->id)
+        return std::unexpected(
+            Error::make(DiagnosticCode::event_corrupt, "A High CALL output lacks its exact DFG value definition"));
+
+    using ReturnSiteKey = std::pair<std::string, std::uint64_t>;
+    std::map<ReturnSiteKey, std::vector<const HighPcodeOperation*>> high_returns_by_site;
+    for (const auto& operation : callee_graph.operations) {
+        if (operation.opcode != "RETURN" && operation.opcode != "return")
+            continue;
+        if (operation.opcode_value != std::to_underlying(PcodeOpcode::return_op))
+            return std::unexpected(
+                Error::make(DiagnosticCode::event_corrupt, "A High RETURN operation has a mismatched numeric opcode"));
+        if (contains_return_site(callee_body, Address{AddressSpaceId{operation.address_space}, operation.address}))
+            high_returns_by_site[{operation.address_space, operation.address}].push_back(&operation);
+    }
+    std::map<std::uint32_t, const HighPcodeValue*> callee_values_by_id;
+    for (const auto& value : callee_graph.values)
+        if (!callee_values_by_id.emplace(value.id, &value).second)
+            return std::unexpected(
+                Error::make(DiagnosticCode::event_corrupt, "A callee DFG contains duplicate value identities"));
+
+    std::vector<std::uint32_t> raw_return_indices;
+    std::map<std::pair<std::string, std::uint64_t>, std::size_t> raw_return_counts_by_site;
+    for (std::size_t index = 0U; index < callee_graph.raw_low_pcode.size(); ++index) {
+        const auto& raw = callee_graph.raw_low_pcode[index];
+        if (raw.operation.opcode != PcodeOpcode::return_op ||
+            !contains_return_site(callee_body, raw.instruction_address))
+            continue;
+        const auto site_key =
+            std::pair{std::string{raw.instruction_address.space.name()}, raw.instruction_address.offset};
+        ++raw_return_counts_by_site[site_key];
+        if (!raw.operation.inputs.empty() && index <= std::numeric_limits<std::uint32_t>::max())
+            raw_return_indices.push_back(static_cast<std::uint32_t>(index));
+    }
+
+    std::size_t comparisons{};
+    for (const auto& caller_profile : caller_graph.abi_register_inputs.convention_profiles) {
+        const auto callee_profile = profile_for(callee_graph, caller_profile.id);
+        if (!callee_profile || *callee_profile != caller_profile)
+            continue;
+        for (const auto& return_slot : caller_profile.return_register_slots) {
+            if (return_slot.ordinal != 0U)
+                continue;
+            const auto caller_piece = intersect_return_value(*caller_output, return_slot.storage);
+            if (!caller_piece)
+                continue;
+            for (const auto raw_index : raw_return_indices) {
+                const auto& raw = callee_graph.raw_low_pcode[raw_index];
+                // High RETURN is linked by instruction site here; multiple raw RETURN ops at one site need a
+                // stronger operation-level provenance link, so this rule leaves that case unresolved.
+                const auto site_key =
+                    std::pair{std::string{raw.instruction_address.space.name()}, raw.instruction_address.offset};
+                if (raw_return_counts_by_site[site_key] != 1U)
+                    continue;
+                if (++comparisons > limits.maximum_endpoint_comparisons) {
+                    result.candidates.clear();
+                    result.budget_exceeded = true;
+                    return result;
+                }
+                const auto high_returns = high_returns_by_site.find(site_key);
+                if (high_returns == high_returns_by_site.end())
+                    continue;
+                for (const auto* return_operation : high_returns->second) {
+                    for (std::size_t input_index = 1U; input_index < return_operation->input_values.size();
+                         ++input_index) {
+                        if (++comparisons > limits.maximum_endpoint_comparisons) {
+                            result.candidates.clear();
+                            result.budget_exceeded = true;
+                            return result;
+                        }
+                        const auto return_value = callee_values_by_id.find(return_operation->input_values[input_index]);
+                        if (return_value == callee_values_by_id.end())
+                            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                                               "A High RETURN operand references a missing DFG value"));
+                        const auto callee_piece = intersect_return_value(*return_value->second, return_slot.storage);
+                        if (!callee_piece || caller_piece->space != callee_piece->space)
+                            continue;
+                        const auto begin = std::max(caller_piece->offset, callee_piece->offset);
+                        const auto end = std::min(caller_piece->offset + caller_piece->size,
+                                                  callee_piece->offset + callee_piece->size);
+                        if (begin >= end)
+                            continue;
+                        if (result.candidates.size() >= limits.maximum_candidate_rows) {
+                            result.candidates.clear();
+                            result.budget_exceeded = true;
+                            return result;
+                        }
+                        result.candidates.push_back(AbiCallReturnEndpointBindingCandidate{
+                            caller_profile.id,
+                            return_slot.ordinal,
+                            return_slot.value_class,
+                            call_operation->id,
+                            caller_output->id,
+                            raw_index,
+                            return_operation->id,
+                            static_cast<std::uint32_t>(input_index),
+                            return_value->second->id,
+                            {StorageLocation{return_slot.storage.space, begin,
+                                             static_cast<std::uint32_t>(end - begin)}}});
+                    }
+                }
+            }
+        }
+    }
+    std::ranges::sort(result.candidates, [](const auto& left, const auto& right) {
+        return std::tie(left.profile_id, left.value_class, left.callee_raw_return_observation_index,
+                        left.callee_return_operation_id, left.callee_return_input_ordinal, left.caller_output_value_id,
+                        left.callee_return_value_id) <
+               std::tie(right.profile_id, right.value_class, right.callee_raw_return_observation_index,
+                        right.callee_return_operation_id, right.callee_return_input_ordinal,
+                        right.caller_output_value_id, right.callee_return_value_id);
+    });
+    result.evidence_complete = true;
+    return result;
+}
+
+/// Creates the stable question anchor for one direct call and exact callee return-use alternative.
+/// @param call_target_hypothesis_id Stable target relation that defines the static call occurrence.
+/// @param candidate Return row containing the ABI profile and graph-local return use.
+/// @return Length-framed subject that distinguishes return value/class/use alternatives.
+SubjectRef abi_call_return_endpoint_subject(const HypothesisId& call_target_hypothesis_id,
+                                            const AbiCallReturnEndpointBindingCandidate& candidate) {
+    const auto call_target_id = call_target_hypothesis_id.value();
+    const auto token = abi_call_endpoints_detail::class_token(candidate.value_class);
+    return SubjectRef{"abi-call-return-endpoint.v1:" + std::to_string(call_target_id.size()) + ":" + call_target_id +
+                      ":" + std::to_string(candidate.profile_id.size()) + ":" + candidate.profile_id + ":" +
+                      std::to_string(candidate.ordinal) + ":" + std::to_string(token.size()) + ":" +
+                      std::string{token} + ":" + std::to_string(candidate.callee_return_operation_id) + ":" +
+                      std::to_string(candidate.callee_return_input_ordinal) + ":" +
+                      std::to_string(candidate.caller_output_value_id) + ":" +
+                      std::to_string(candidate.callee_return_value_id)};
+}
+
+/// Returns the exact mandatory owners for one interprocedural return association.
+/// @param payload Return proposition naming its direct target, bodies, and graph versions.
+/// @return Sorted unique hypothesis IDs required for applicability and retention.
+std::vector<HypothesisId>
+abi_call_return_endpoint_required_references(const AbiCallReturnEndpointBindingHypothesisPayload& payload) {
+    std::vector<HypothesisId> references{payload.call_target_hypothesis_id, payload.caller_body_id,
+                                         payload.caller_data_flow_id, payload.callee_body_id,
+                                         payload.callee_data_flow_id};
+    std::ranges::sort(references);
+    references.erase(std::unique(references.begin(), references.end()), references.end());
+    return references;
+}
+
+/// Encodes one ABI return endpoint into canonical bounded JSON.
+/// @param payload Exact call, graph, return-use, and byte-overlap identity.
+/// @return Canonical JSON bytes or a diagnostic for malformed or excessive content.
+Result<std::string>
+encode_abi_call_return_endpoint_hypothesis_payload(const AbiCallReturnEndpointBindingHypothesisPayload& payload) {
+    if (const auto valid = abi_call_endpoints_detail::validate_call_return_payload(payload); !valid)
+        return std::unexpected(valid.error());
+    nlohmann::json pieces = nlohmann::json::array();
+    for (const auto& piece : payload.candidate.matched_storage_pieces)
+        pieces.push_back(abi_call_endpoints_detail::encode_storage_piece(piece));
+    const auto& candidate = payload.candidate;
+    const auto value_class = abi_call_endpoints_detail::encoded_class(candidate.value_class);
+    nlohmann::json value{{"schema", abi_call_return_endpoint_hypothesis_kind},
+                         {"ruleVersion", payload.rule_version},
+                         {"callTargetHypothesisId", payload.call_target_hypothesis_id.value()},
+                         {"callerBodyId", payload.caller_body_id.value()},
+                         {"callerDataFlowId", payload.caller_data_flow_id.value()},
+                         {"calleeBodyId", payload.callee_body_id.value()},
+                         {"calleeDataFlowId", payload.callee_data_flow_id.value()},
+                         {"candidate",
+                          {{"profileId", candidate.profile_id},
+                           {"ordinal", candidate.ordinal},
+                           {"valueClass", *value_class},
+                           {"callerOperationId", candidate.caller_operation_id},
+                           {"callerOutputValueId", candidate.caller_output_value_id},
+                           {"calleeRawReturnObservationIndex", candidate.callee_raw_return_observation_index},
+                           {"calleeReturnOperationId", candidate.callee_return_operation_id},
+                           {"calleeReturnInputOrdinal", candidate.callee_return_input_ordinal},
+                           {"calleeReturnValueId", candidate.callee_return_value_id},
+                           {"matchedStoragePieces", std::move(pieces)}}}};
+    auto encoded = value.dump();
+    if (encoded.size() > abi_call_return_endpoint_payload_max_bytes)
+        return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                           "An ABI call-return endpoint payload exceeds its byte limit"));
+    return encoded;
+}
+
+/// Decodes and canonically verifies one persisted ABI call-return endpoint.
+/// @param encoded JSON bytes stored under `AbiCallReturnEndpointBindingHypothesis.v1`.
+/// @return Exact proposition or an event-corruption diagnostic for invalid bytes or schema.
+Result<AbiCallReturnEndpointBindingHypothesisPayload>
+decode_abi_call_return_endpoint_hypothesis_payload(std::string_view encoded) {
+    if (encoded.empty() || encoded.size() > abi_call_return_endpoint_payload_max_bytes)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "An ABI call-return endpoint payload is empty or exceeds its byte limit"));
+    try {
+        const auto value = nlohmann::json::parse(encoded);
+        if (!value.is_object() || value.at("schema").get<std::string>() != abi_call_return_endpoint_hypothesis_kind ||
+            value.at("ruleVersion").get<std::string>() != abi_call_return_endpoint_rule_version)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A call-return endpoint has an unsupported schema or rule version"));
+        const auto& row = value.at("candidate");
+        if (!row.is_object() || !row.at("matchedStoragePieces").is_array())
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A call-return endpoint contains a malformed candidate row"));
+        const auto encoded_class = row.at("valueClass").get<std::uint8_t>();
+        if (encoded_class > std::to_underlying(AbiValueClass::vector))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A call-return endpoint contains an unknown physical class"));
+        AbiCallReturnEndpointBindingCandidate candidate;
+        candidate.profile_id = row.at("profileId").get<std::string>();
+        candidate.ordinal = row.at("ordinal").get<std::uint32_t>();
+        candidate.value_class = static_cast<AbiValueClass>(encoded_class);
+        candidate.caller_operation_id = row.at("callerOperationId").get<std::uint64_t>();
+        candidate.caller_output_value_id = row.at("callerOutputValueId").get<std::uint32_t>();
+        candidate.callee_raw_return_observation_index = row.at("calleeRawReturnObservationIndex").get<std::uint32_t>();
+        candidate.callee_return_operation_id = row.at("calleeReturnOperationId").get<std::uint64_t>();
+        candidate.callee_return_input_ordinal = row.at("calleeReturnInputOrdinal").get<std::uint32_t>();
+        candidate.callee_return_value_id = row.at("calleeReturnValueId").get<std::uint32_t>();
+        for (const auto& piece : row.at("matchedStoragePieces"))
+            candidate.matched_storage_pieces.push_back(abi_call_endpoints_detail::decode_storage_piece(piece));
+        AbiCallReturnEndpointBindingHypothesisPayload result{
+            HypothesisId{value.at("callTargetHypothesisId").get<std::string>()},
+            HypothesisId{value.at("callerBodyId").get<std::string>()},
+            HypothesisId{value.at("callerDataFlowId").get<std::string>()},
+            HypothesisId{value.at("calleeBodyId").get<std::string>()},
+            HypothesisId{value.at("calleeDataFlowId").get<std::string>()},
+            std::move(candidate),
+            value.at("ruleVersion").get<std::string>()};
+        const auto canonical = encode_abi_call_return_endpoint_hypothesis_payload(result);
+        if (!canonical || *canonical != encoded)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "A call-return endpoint is noncanonical or structurally invalid"));
+        return result;
+    } catch (const std::exception&) {
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "A call-return endpoint is truncated or contains invalid fields"));
+    }
+}
+
+/// Creates a content-addressed return endpoint record with all exact mandatory references.
+/// @param payload ABI return association to encode as immutable proposition content.
+/// @param scope Applicability scope shared by the target, bodies, and exact graph versions.
+/// @return Stable record or an error from typed payload validation.
+Result<HypothesisRecord>
+create_abi_call_return_endpoint_hypothesis_record(AbiCallReturnEndpointBindingHypothesisPayload payload,
+                                                  ScopeRef scope) {
+    const auto encoded = encode_abi_call_return_endpoint_hypothesis_payload(payload);
+    if (!encoded)
+        return std::unexpected(encoded.error());
+    const auto subject = abi_call_return_endpoint_subject(payload.call_target_hypothesis_id, payload.candidate);
+    return HypothesisRecord::create(HypothesisIdentity{std::string{abi_call_return_endpoint_hypothesis_kind}, subject,
+                                                       *encoded, std::move(scope),
+                                                       abi_call_return_endpoint_required_references(payload)});
+}
+
+/// Re-derives one persisted return endpoint from the exact selected target and both graph snapshots.
+/// @param payload Immutable return endpoint to validate.
+/// @param call_target_hypothesis_id Stable target proposition identity named by the payload.
+/// @param call_target Exact direct target relation selecting the call and callee.
+/// @param caller_body_id Stable caller body owner ID.
+/// @param caller_data_flow_id Stable caller DFG owner ID.
+/// @param caller_body Exact caller body payload.
+/// @param caller_graph Exact caller DFG payload.
+/// @param callee_body_id Stable target body owner ID.
+/// @param callee_data_flow_id Stable target DFG owner ID.
+/// @param callee_body Exact callee body payload.
+/// @param callee_graph Exact callee DFG payload.
+/// @return Success only when a complete deterministic derivation reproduces the candidate.
+Result<void> validate_abi_call_return_endpoint_hypothesis_against_graphs(
+    const AbiCallReturnEndpointBindingHypothesisPayload& payload, const HypothesisId& call_target_hypothesis_id,
+    const CallTargetHypothesisPayload& call_target, const HypothesisId& caller_body_id,
+    const HypothesisId& caller_data_flow_id, const FunctionBodyHypothesisPayload& caller_body,
+    const FunctionDataFlowGraphPayload& caller_graph, const HypothesisId& callee_body_id,
+    const HypothesisId& callee_data_flow_id, const FunctionBodyHypothesisPayload& callee_body,
+    const FunctionDataFlowGraphPayload& callee_graph) {
+    if (payload.call_target_hypothesis_id != call_target_hypothesis_id || payload.caller_body_id != caller_body_id ||
+        payload.caller_data_flow_id != caller_data_flow_id || payload.callee_body_id != callee_body_id ||
+        payload.callee_data_flow_id != callee_data_flow_id || call_target.caller_body_id != caller_body_id ||
+        call_target.caller_data_flow_id != caller_data_flow_id || call_target.target_body_id != callee_body_id ||
+        payload.rule_version != abi_call_return_endpoint_rule_version)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "A call-return endpoint names different target/body/graph owners"));
+    const auto derived = derive_abi_call_return_endpoint_bindings(
+        call_target, caller_body_id, caller_body, caller_graph, callee_body_id, callee_body, callee_graph);
+    if (!derived)
+        return std::unexpected(derived.error());
+    if (!derived->evidence_complete || derived->budget_exceeded ||
+        std::ranges::find(derived->candidates, payload.candidate) == derived->candidates.end())
+        return std::unexpected(
+            Error::make(DiagnosticCode::resource_mismatch,
+                        "A call-return endpoint is not reproduced by complete exact call and return graph evidence"));
+    return {};
+}
+
+} // namespace recode::core

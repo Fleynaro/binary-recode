@@ -209,9 +209,22 @@ private:
                 result.relocations.push_back(
                     core::Relocation{core::Address{core::AddressSpaceId{"ram"}, entry.target_va}, relocation_width,
                                      "IMAGE_REL_BASED_" + std::to_string(entry.type), 0, "pe_loader"});
-        result.architecture.language_id = result.details.machine == "x86-64" ? "x86:LE:64:default"
-                                          : result.details.machine == "x86"  ? "x86:LE:32:default"
-                                                                             : "unknown:LE:default";
+        // The display label is intentionally human-readable (`AMD64 / x86-64`), so select the SLA language from
+        // the stable COFF machine enum rather than comparing display text to a canonical architecture token.
+        switch (image.coff_header().machine) {
+            case pe::Machine::amd64:
+                // AMD64 PE images use the little-endian 64-bit x86 Sleigh language used by the loaded decoder.
+                result.architecture.language_id = "x86:LE:64:default";
+                break;
+            case pe::Machine::i386:
+                // i386 PE images use the corresponding little-endian 32-bit x86 language.
+                result.architecture.language_id = "x86:LE:32:default";
+                break;
+            default:
+                // Unsupported PE machine families retain explicit unknown language metadata for later consumers.
+                result.architecture.language_id = "unknown:LE:default";
+                break;
+        }
         result.architecture.compiler_spec_id = "windows";
         result.architecture.architecture_id = result.details.machine;
         result.architecture.pointer_size = image.optional_header().pe32_plus ? 8 : 4;

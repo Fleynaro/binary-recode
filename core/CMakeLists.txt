@@ -9,6 +9,7 @@ set(RECODE_CORE_MODULES
     domain/address_range.cppm
     domain/address_factory.cppm
     domain/binary.cppm
+    domain/abi_calling_convention.cppm
     domain/relocation.cppm
     domain/storage_location.cppm
     domain/register.cppm
@@ -23,6 +24,17 @@ set(RECODE_CORE_MODULES
     domain/basic_block.cppm
     domain/function_signature.cppm
     domain/function.cppm
+    domain/hypothesis.cppm
+    domain/condition_expression.cppm
+    domain/call_target.cppm
+    domain/abi_call_endpoints.cppm
+    domain/type_relations.cppm
+    domain/struct_field.cppm
+    domain/function_candidates.cppm
+    domain/abi_register_evidence.cppm
+    domain/memory_expression.cppm
+    domain/memory_flow.cppm
+    domain/high_pcode_graph.cppm
     domain/memory_region.cppm
     domain/symbol.cppm
     domain/reference.cppm
@@ -70,7 +82,10 @@ set(RECODE_CORE_MODULES
     events/symbol_events.cppm
     events/type_events.cppm
     events/analysis_events.cppm
+    events/hypothesis_events.cppm
 )
+
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 if(MSVC)
     get_filename_component(CORE_MSVC_ARCH_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -96,6 +111,8 @@ add_library(ReCode::Std ALIAS recode_std)
 target_compile_features(recode_std PUBLIC cxx_std_23)
 
 add_library(recode_core STATIC)
+target_sources(recode_core PRIVATE domain/struct_field_validation.cpp)
+set_property(TARGET recode_core PROPERTY CXX_SCAN_FOR_MODULES ON)
 target_sources(recode_core
     PUBLIC
         FILE_SET cxx_modules TYPE CXX_MODULES
@@ -104,7 +121,8 @@ target_sources(recode_core
 )
 add_library(ReCode::Core ALIAS recode_core)
 target_compile_features(recode_core PUBLIC cxx_std_23)
-target_link_libraries(recode_core PUBLIC ReCode::Std)
+find_package(nlohmann_json CONFIG REQUIRED)
+target_link_libraries(recode_core PUBLIC ReCode::Std OpenSSL::Crypto nlohmann_json::nlohmann_json)
 
 if(MSVC)
     target_compile_options(recode_core PRIVATE /W3)

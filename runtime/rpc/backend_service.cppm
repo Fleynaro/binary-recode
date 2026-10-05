@@ -1,4 +1,4 @@
-﻿// Module Purpose: Routes JSON-RPC requests into project, analysis, debugger, and trace-recording services.
+// Module Purpose: Routes JSON-RPC requests into project, analysis, debugger, and trace-recording services.
 // It owns transport-to-domain validation and serialization while coordinators and providers own runtime behavior.
 export module recode.runtime.rpc.backend_service;
 
@@ -48,6 +48,7 @@ using recode::runtime::rpc::TraceRecordingCoordinator;
 using recode::runtime::rpc::service::AnalysisRpcService;
 using recode::runtime::rpc::service::FunctionRpcContext;
 using recode::runtime::rpc::service::FunctionRpcService;
+using recode::runtime::rpc::service::HypothesisSnapshotLeaseRegistry;
 using recode::runtime::rpc::service::listing_row_address;
 using recode::runtime::rpc::service::ListingRow;
 using recode::runtime::rpc::service::ListingRpcContext;
@@ -80,7 +81,8 @@ public:
     /// @param debugger_hosting Worker-hosting mode used to create debugger sessions.
     explicit BackendService(DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers)
         : runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting),
-          trace_recording_(create_trace_recorder()) {}
+          trace_recording_(create_trace_recorder()),
+          hypothesis_snapshot_leases_(std::make_shared<HypothesisSnapshotLeaseRegistry>()) {}
 
     /// Closes the active project before the runtime worker pool is destroyed.
     ~BackendService() {
@@ -153,6 +155,10 @@ public:
             return analysis_start(params);
         if (method == "function/get")
             return function_rpc_service().function_get(params);
+        if (method == "function/candidates")
+            return function_rpc_service().function_candidates(params);
+        if (method == "function/candidate/select")
+            return function_rpc_service().function_candidate_select(params);
         if (method == "function/prototype/search")
             return function_rpc_service().function_prototype_search(params);
         if (method == "function/prototype/set")
@@ -163,10 +169,24 @@ public:
             return function_rpc_service().cfg_get(params);
         if (method == "highPcode/get")
             return function_rpc_service().high_pcode_get(params);
+        if (method == "hypothesis/get")
+            return function_rpc_service().hypothesis_get(params);
+        if (method == "hypothesis/graph/page")
+            return function_rpc_service().hypothesis_graph_page(params);
+        if (method == "hypothesis/endpoint/field-accesses")
+            return function_rpc_service().hypothesis_endpoint_field_accesses(params);
+        if (method == "hypothesis/explain")
+            return function_rpc_service().hypothesis_explain(params);
+        if (method == "hypothesis/dependencies")
+            return function_rpc_service().hypothesis_dependencies(params);
+        if (method == "hypothesis/candidates")
+            return function_rpc_service().hypothesis_candidates(params);
         if (method == "instructions/get")
             return function_rpc_service().instructions_get(params);
         if (method == "decompiler/get")
             return function_rpc_service().decompiler_get(params);
+        if (method == "decompiler/candidateGet")
+            return function_rpc_service().candidate_decompiler_get(params);
         if (method == "instruction/delete")
             return function_rpc_service().instruction_delete(params);
         if (method == "listing/info")
@@ -1349,6 +1369,7 @@ private:
     /// Closes the active facade and clears every project-scoped process-local value.
     void close_project() noexcept {
         const auto previous_root = project_state_.descriptor.rootPath;
+        hypothesis_snapshot_leases_->clear();
         clear_listing_breakpoints_from_debug_sessions();
         if (project_state_.facade)
             project_state_.facade->close();
@@ -1821,7 +1842,8 @@ private:
             .type_mutation_result =
                 [this](std::string id, std::uint64_t revision, std::string affected_type_id) {
                     return type_mutation_result(std::move(id), revision, std::move(affected_type_id));
-                }}};
+                },
+            .hypothesis_snapshot_leases = hypothesis_snapshot_leases_}};
     }
 
     /// Converts a native instruction to an instruction DTO with an owner.
@@ -3120,6 +3142,8 @@ private:
     DebugSessionRegistry debug_sessions_;
     /// Coordinator that owns the active or most recent trace-recording session.
     TraceRecordingCoordinator trace_recording_;
+    /// Process-local read-epoch leases shared across temporary per-request RPC service values.
+    std::shared_ptr<HypothesisSnapshotLeaseRegistry> hypothesis_snapshot_leases_;
     /// Current project lifecycle and facade state.
     ProjectLifecycleState project_state_;
     /// Canonical function, instruction, symbol, and address indexes for RPC queries.

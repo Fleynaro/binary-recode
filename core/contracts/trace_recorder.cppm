@@ -1,4 +1,6 @@
-﻿// Module purpose: Declares the provider-neutral contract that lets the trace-recording coordinator query recorder capabilities, validate requests, enumerate attachable processes, and control capture without depending on a specific recorder implementation.
+﻿// Module purpose: Declares the provider-neutral contract that lets the trace-recording coordinator query recorder
+// capabilities, validate requests, enumerate attachable processes, and control capture without depending on a specific
+// recorder implementation.
 export module recode.core.contracts.trace_recorder;
 
 import std;

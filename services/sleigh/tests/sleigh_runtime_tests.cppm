@@ -74,6 +74,25 @@ TEST(SleighRuntime, DecodesRegisterMove) {
     expect_varnode(result->pcode[0].inputs[0], "register", 0x8U, 8U);
 }
 
+/// Verifies convention setup resolves named aliases through the loaded SLA and reports unsupported names cleanly.
+TEST(SleighRuntime, ResolvesNamedRegisterStorage) {
+    auto decoder = make_decoder();
+    const auto rcx = decoder.register_storage("RCX");
+    const auto xmm0_low = decoder.register_storage("XMM0_Qa");
+
+    ASSERT_TRUE(rcx.has_value());
+    EXPECT_EQ(*rcx, (sleigh_runtime::Varnode{"register", 0x8U, 8U}));
+    ASSERT_TRUE(xmm0_low.has_value());
+    EXPECT_EQ(xmm0_low->space, "register");
+    EXPECT_EQ(xmm0_low->size, 8U);
+    // A complete Windows x64 profile is usable only when every position and return alias resolves in this exact SLA.
+    const std::array<std::string_view, 10U> microsoft_x64_aliases{"RCX",     "RDX",     "R8",      "R9",  "XMM0_Qa",
+                                                                  "XMM1_Qa", "XMM2_Qa", "XMM3_Qa", "RAX", "XMM0"};
+    for (const auto alias : microsoft_x64_aliases)
+        EXPECT_TRUE(decoder.register_storage(alias).has_value()) << alias;
+    EXPECT_FALSE(decoder.register_storage("NOT_A_REAL_REGISTER").has_value());
+}
+
 /// Verifies an immediate arithmetic instruction and every emitted flag operation.
 TEST(SleighRuntime, DecodesStackAdjustment) {
     auto decoder = make_decoder();

@@ -1,4 +1,5 @@
-// Module purpose: This module resolves generated-source cursors and static addresses to canonical symbols for navigation.
+// Module purpose: This module resolves generated-source cursors and static addresses to canonical symbols for
+// navigation.
 export module recode.runtime.rpc.service.source.resolution;
 
 import recode.core;

@@ -1,4 +1,5 @@
-// Module purpose: This module configures and exposes telemetry providers, W3C context handling, operation identity, structured logs, and async context snapshots through one public facade.
+// Module purpose: This module configures and exposes telemetry providers, W3C context handling, operation identity,
+// structured logs, and async context snapshots through one public facade.
 module;
 
 #include <opentelemetry/common/attribute_value.h>

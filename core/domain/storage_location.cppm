@@ -1,4 +1,6 @@
-// Module purpose: This module defines ABI storage locations for parameters, locals, and return values. Keeping this vocabulary in core lets services and persistence exchange the same meaning without coupling values to project lifecycle or native implementations.
+// Module purpose: This module defines ABI storage locations for parameters, locals, and return values. Keeping this
+// vocabulary in core lets services and persistence exchange the same meaning without coupling values to project
+// lifecycle or native implementations.
 export module recode.core.storage_location;
 
 import std;

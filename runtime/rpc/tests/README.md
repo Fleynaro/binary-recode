@@ -1,5 +1,9 @@
 # Runtime RPC Tests
 
+The real function/decompiler facts case requests the typed `abiCallBoundaries` and `abiRegisterSlots` pages from its retained DFG, checks their counts against the serialized graph payload, verifies the exact Microsoft x64 profile and validates each call/entry slot row. Nonempty and legacy-empty call-boundary/profile encoding, exact raw-operation validation, positional GP/SIMD alternatives, and pre-clobber path precision are tested in [`../../../core/tests/high_pcode_graph_tests.cppm`](../../../core/tests/high_pcode_graph_tests.cppm).
+
+CandidateGet reports counts of durable direct `CallTargetHypothesis.v1`, argument `AbiCallEndpointBindingHypothesis.v1`, and return `AbiCallReturnEndpointBindingHypothesis.v1` rows, plus incomplete graph-pair state; the real function/decompiler integration checks the counts against `hypothesis/dependencies` ownership paging from the DFG. Generic hypothesis payload and dependency endpoints expose each typed record. Endpoint rows require exact captured caller/callee DFGs and complete matching ABI evidence; publishing a target graph later revisits supported call-target dependents without forcing decompilation. The project regressions cover incomplete ABI evidence and exact argument/return endpoints. Return rows bind only the CALL output and callee RETURN operand selected by the complete ABI return slot; they do not model matched invocation context or return types. A zero count does not establish that a source parameter or return value is absent. Indirect/computed calls are not counted as resolved body relations.
+
 These GoogleTest cases validate the real process adapter independently from
 the VS Code extension. They cover standards-compliant JSON values,
 `Content-Length` framing, response correlation, malformed input errors,
@@ -11,6 +15,8 @@ splits its conditional `JZ` into target and fallthrough blocks, reports both
 edges, and maps each returned instruction to its owning block.
 
 Recorded-trace integration coverage is enabled by `TTD_TEST_TRACE`; it exercises the trace JSON-RPC path against the same real `.run` used by the native TTD contract suite. TTD-specific Step Over/Step Out behavior is validated directly in [`../../../services/debugger/win_ttd/tests/replay_contract_tests.cppm`](../../../services/debugger/win_ttd/tests/replay_contract_tests.cppm).
+
+[`trace_recording_tests.cppm`](trace_recording_tests.cppm) uses a controlled asynchronous recorder to verify coordinator-owned duration stops, user stops, idempotent stop races, provider startup failures, and shutdown while provider startup is blocked. The shutdown case waits for the coordinator to publish a rejected pre-start stop before releasing the provider, keeping its retry assertion deterministic under concurrent test load.
 
 The tests are built by the `rpc` mode of [`../../../build.bat`](../../../build.bat).
 The checked-in analyzer PE is a link dependency of the RPC test executable, so
@@ -28,9 +34,31 @@ fixture.
 
 The real-backend fixture also covers the extracted function, listing, type, and
 search endpoint groups, including CFG and instruction DTOs, High P-Code and
-decompiler responses, bookmarks and breakpoints, settings normalization, type/file
-mutations, stable global-search paging, function dependencies, and generated-source
-symbol references. It also inspects the generated `.cpp` and `.h` for the real
+decompiler responses, body-candidate enumeration, candidate-pinned decompilation,
+optimistic durable body selection and stale-revision rejection, bookmarks and
+breakpoints, settings normalization, type/file mutations, stable global-search
+paging, function dependencies, and generated-source symbol references. It also
+retrieves immutable hypothesis metadata and reconstructs large canonical graph
+payloads through revision-bound, byte-bounded Base64 RPC pages. Snapshot leases
+let returned cursors and explicit `snapshotId` values continue reads from their
+original epoch across a later commit, while unknown/expired and conflicting
+leases are rejected. Structured graph-page tests
+walk value and derived use/definition/phi-edge sections and reject cursors reused for another graph or section. The
+same real-backend test explains a candidate DFG with distinct mandatory owners, AND-premises, and active support tags,
+checks direct recipe bounds and foreign/malformed cursors plus legacy stale-cursor rejection, then walks its recursive proof tree through one-item
+depth-first pages. It verifies explicit depth truncation, response-wide byte limits, and malformed, foreign, depth-mismatched,
+and malformed/foreign expansion cursors. The test also lists body/CFG/DFG alternatives by their shared semantic subject and pages
+ownership, recipe, and reverse evidence links through distinct mode-bound cursors. The runtime
+registry tests verify filtered stable candidate summaries, grounded support/owner fields, and bounded direct-reference
+pages across multiple alternate recipes and their shared evidence premise.
+The real function/decompiler query additionally pages raw Low-Pcode and
+prototype-provider outcomes from the candidate DFG. It checks that native
+storage, opcode/effect metadata, the root provider query, and its possible
+result survive the service adapter. These rows preserve inputs to analysis;
+they do not classify register storage as a parameter or call argument. Typed
+frontend validation is covered by [`../../../re-vscode/extension/tests/backendClient.test.ts`](../../../re-vscode/extension/tests/backendClient.test.ts).
+
+The suite also inspects the generated `.cpp` and `.h` for the real
 `FUN_140001B00` fixture to ensure an unspecified calling convention is not emitted
 and its direct call to `FUN_140001AF0` remains present. Their existing contract assertions remain in
 [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm)
@@ -49,3 +77,11 @@ their fixture targets. `RuntimePatchPdbDebuggingCrossesTheInjectedModuleBoundary
 resolves a DLL source breakpoint, verifies the DLL and executable coexist in
 the native stack, reads arguments and locals, steps into the original EXE
 function, expands a nested PDB value, and evaluates a frame expression.
+
+The real candidate graph integration checks both `memoryAccesses` and `memoryFlow` against exact retained operation counts, including valid empty pages. Synthetic serializer tests retain full-width IDs, graph scope, optional address expressions, candidate writer IDs, certainty, effect-barrier reasons, and the `memory-flow.v1` analysis version. The portable affine and same-block may/must cases are owned by [`../../../core/tests/memory_expression_tests.cppm`](../../../core/tests/memory_expression_tests.cppm); RPC projection coverage is in [`rpc_tests.cppm`](rpc_tests.cppm) and the real backend contract remains in [`backend_service_integration_tests.cppm`](backend_service_integration_tests.cppm).
+
+The real function/decompiler facts case also requests `abiHighValueCandidates`, checks its count against both `candidateGet.graphHypotheses` and the serialized DFG summary, and validates every row's source slot and exact High-use fields. Core tests exercise ambiguity, exact split-byte intersections, call-target exclusion, malformed candidate rejection, legacy absence, no-match uncertainty, and budget rollback. `RuntimeRpcHighPcode.AbiHighValueCandidateSerializerPreservesExactUseIdentity` covers decimal-safe operation IDs and byte-piece serialization.
+
+The same real PE case requests `abiHighCallTargets` and cross-checks its rows against the DFG and CandidateGet summary. `RuntimeRpcHighPcode.AbiHighCallTargetSerializerPreservesTargetOperandIdentity` verifies raw operation indices, decimal-safe High operation IDs, target value IDs, and exact storage pieces; the core target-binding tests verify direct/indirect call-kind separation, exact target operand zero, legacy compatibility, mutation rejection, no-match status, and all-or-nothing budgets.
+
+Endpoint-rooted field-access transport has a focused serializer case in [`rpc_tests.cppm`](rpc_tests.cppm) and invalid-identity, malformed-cursor, and page-bound route checks in the real `FunctionAndDecompilerQueriesExposeNativeFacts` service integration. The project F10 test supplies the positive no-PDB query result. DTO serialization keeps 64-bit IDs and signed displacements as decimal text and preserves ambiguous affine terms without labeling them as source fields or types; the VS Code contract and malformed-response tests live in [`../../../re-vscode/contracts/src/index.ts`](../../../re-vscode/contracts/src/index.ts) and [`../../../re-vscode/extension/tests/backendClient.test.ts`](../../../re-vscode/extension/tests/backendClient.test.ts).

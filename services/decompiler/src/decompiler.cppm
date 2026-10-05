@@ -1,3 +1,6 @@
+// Module purpose: This module defines the portable provider contracts and value records consumed and produced by the
+// standalone native decompiler. It keeps architecture, instruction, function-body, and provenance boundaries
+// independent of project storage and RPC rendering.
 export module decompiler;
 
 import std;
@@ -248,14 +251,19 @@ public:
 
 /// Describes one externally supplied parameter and its native storage.
 struct PrototypeParameterDescription {
+    /// Source-level name retained for native parameter and generated declaration output.
     std::string name;
+    /// Native type spelling used to render the logical parameter value.
     std::string type_name;
+    /// One ABI storage location for a directly represented parameter, when present.
     std::optional<Storage> storage;
     /// Optional ordered storage pieces for an ABI-split parameter. Pieces are
     /// listed most-significant first, matching `JoinRecord` and
     /// `ParameterPieces::assignAddressFromPieces` in the native decompiler.
     /// An empty vector preserves the single-location `storage` contract.
     std::vector<Storage> storage_pieces;
+    /// Marks storage as a pointer to the logical value, matching Ghidra's `ParameterPieces::indirectstorage`.
+    bool indirect_storage{};
 };
 
 /// Describes a function prototype independently of compiler-spec XML.
@@ -273,6 +281,8 @@ struct PrototypeDescription {
     bool no_return = false;
     /// Inline the full function body when no call-fixup is supplied.
     bool inline_function = false;
+    /// Mark all declared parameters as fixed and any later call arguments as variadic.
+    bool variadic = false;
     /// Associates a provider-registered call-fixup with this function.
     std::optional<std::string> call_fixup;
     /// Supplies the ABI register or memory location for a hidden structure return pointer.
@@ -530,10 +540,21 @@ struct ArchitectureProviderContext {
     std::vector<std::pair<std::string, std::uint64_t>> processor_context;
 };
 
+/// Defines one half-open code interval admitted by a candidate function body.
+struct FunctionCodeRange {
+    /// First byte address included in this range.
+    std::uint64_t start{};
+    /// First byte address excluded from this range.
+    std::uint64_t end_exclusive{};
+};
+
 /// Supplies the function identity and bounded code range for one decompilation.
 struct FunctionDescription {
+    /// Display name attached to the function's native symbol.
     std::string name = "function";
+    /// Entry point used to seed native flow recovery for the function.
     std::uint64_t entry = 0;
+    /// Exclusive upper bound used by the native function symbol and legacy contiguous bodies.
     std::uint64_t end = 0;
     /// Requests Clang markup, stable node IDs, and reverse provenance indexes.
     /// Disabled by default so callers that only need legacy artifacts avoid the
@@ -549,6 +570,10 @@ struct FunctionDescription {
     std::int32_t signature_max_block_iterations = 1;
     /// Limits native Varnode overlays when non-zero.
     std::uint32_t signature_max_varnodes = 0;
+    /// Optional ordered, non-overlapping half-open body intervals; empty means the legacy contiguous body.
+    std::vector<FunctionCodeRange> body_ranges;
+    /// Optional ordered instruction starts; when present, decoding is limited to these exact evidence locations.
+    std::vector<std::uint64_t> instruction_starts;
 };
 
 /// Captures one native Varnode identity used by high-level Clang markup.
@@ -567,6 +592,63 @@ struct VarnodeProvenance {
     std::vector<std::uint64_t> clang_node_ids;
 };
 
+/// Captures one block in the native basic-block graph used by High P-Code.
+struct HighControlFlowBlockProvenance {
+    /// Function-local block identity used by operation and edge references.
+    std::uint32_t id{};
+    /// Address space of the first original instruction, when the block has one.
+    std::string address_space;
+    /// Entry instruction address retained as a hint; an empty value means no exact entry is known.
+    std::optional<std::uint64_t> entry_address;
+};
+
+/// Captures one ordered native control-flow edge and both endpoint slots.
+struct HighControlFlowEdgeProvenance {
+    /// Source block identity in the owning decompilation result.
+    std::uint32_t source_block{};
+    /// Target block identity in the owning decompilation result.
+    std::uint32_t target_block{};
+    /// Outgoing edge ordinal on the source block, preserving parallel edges.
+    std::uint32_t outgoing_ordinal{};
+    /// Matching incoming edge ordinal on the target block.
+    std::uint32_t incoming_ordinal{};
+    /// Whether the native graph marks this edge as a loop back edge.
+    bool back_edge{};
+    /// Whether the native graph marks this edge as part of a loop.
+    bool loop_edge{};
+    /// Whether the native graph marks this edge as irreducible.
+    bool irreducible{};
+    /// Whether the native graph marks this edge as an unstructured goto.
+    bool goto_edge{};
+    /// Whether the native graph marks this edge as a loop exit.
+    bool loop_exit{};
+    /// Whether the native graph marks this edge as a switch default.
+    bool default_switch{};
+    /// Native CBRANCH classification, preserving uncertainty rather than guessing from slot order.
+    recode::core::DecompilationHighControlFlowConditionState condition_state{
+        recode::core::DecompilationHighControlFlowConditionState::unknown};
+    /// Native CBRANCH input-one Varnode creation index, when the operation exposes one.
+    std::optional<std::uint32_t> branch_condition_value;
+    /// Whether the edge is the native true output, absent when the output cannot be identified uniquely.
+    std::optional<bool> native_true_edge;
+    /// Native PcodeOp Boolean-flip flag retained without polarity normalization.
+    std::optional<bool> condition_boolean_flip;
+    /// Native PcodeOp fall-through polarity flag, independent of output slot identity.
+    std::optional<bool> fallthrough_when_true;
+};
+
+/// Associates one MULTIEQUAL operand with its native incoming CFG edge when available.
+struct PhiInputProvenance {
+    /// Operand ordinal in the original MULTIEQUAL operation.
+    std::uint32_t operand_ordinal{};
+    /// Incoming block identity for this operand, absent when native correspondence is unavailable.
+    std::optional<std::uint32_t> predecessor_block;
+    /// Outgoing slot on the predecessor that reaches the phi block, absent when unknown.
+    std::optional<std::uint32_t> predecessor_outgoing_ordinal;
+    /// Incoming slot on the phi block represented by this operand, absent when unknown.
+    std::optional<std::uint32_t> incoming_ordinal;
+};
+
 /// Captures one analyzed native PcodeOp and its Varnode edges.
 ///
 /// `sequence` is the native `SeqNum::uniq` value emitted as `ATTRIB_OPREF` by
@@ -581,6 +663,12 @@ struct PcodeOpProvenance {
     std::optional<std::uint32_t> output_varnode;
     std::vector<std::uint32_t> input_varnodes;
     std::vector<std::uint64_t> clang_node_ids;
+    /// Basic block owning this operation in the graph used by High P-Code, when known.
+    std::optional<std::uint32_t> parent_block;
+    /// Per-operand predecessor edge mapping for MULTIEQUAL; other opcodes leave this empty.
+    std::vector<PhiInputProvenance> phi_inputs;
+    /// Target address space selected by native LOAD/STORE input zero, when it is resolvable.
+    std::optional<std::string> memory_space;
 };
 
 /// Captures one stable, selectable or structural node in the native Clang markup tree.
@@ -642,6 +730,10 @@ struct DecompilationResult {
     std::vector<PcodeOpProvenance> pcode_provenance;
     /// Native Varnodes keyed by the markup `varref` creation index.
     std::vector<VarnodeProvenance> varnode_provenance;
+    /// Basic blocks from the native graph that owns the captured High P-Code operations.
+    std::vector<HighControlFlowBlockProvenance> high_control_flow_blocks;
+    /// Ordered edges from that graph, including the matching incoming slot for parallel edges.
+    std::vector<HighControlFlowEdgeProvenance> high_control_flow_edges;
     /// Direct reverse index from originating ASM addresses to PcodeOps and nodes.
     std::vector<InstructionProvenance> instruction_provenance;
     /// One debugger source-statement association per decoded instruction; unlike

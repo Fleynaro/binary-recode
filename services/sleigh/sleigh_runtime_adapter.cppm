@@ -900,6 +900,24 @@ public:
         return runtime_->translator_->getRegisterName(space, offset, static_cast<ghidra::int4>(size));
     }
 
+    /// Resolves a symbolic register through the same translator that materializes instruction storage.
+    /// @param name Processor register name as declared by the loaded SLA.
+    /// @return Exact register byte storage, or no value when this language lacks the name.
+    std::optional<Varnode> register_storage(std::string_view name) {
+        if (name.empty())
+            return std::nullopt;
+        std::scoped_lock runtime_lock(runtime_->mutex);
+        try {
+            const auto& storage = runtime_->translator_->getRegister(std::string{name});
+            if (storage.space == nullptr || storage.size == 0U)
+                return std::nullopt;
+            return Varnode{storage.space->getName(), storage.offset, storage.size};
+        } catch (const ghidra::LowlevelError&) {
+            // A missing name means this SLA cannot supply the complete ABI profile; the caller keeps it unknown.
+            return std::nullopt;
+        }
+    }
+
 private:
     std::filesystem::path sla_path_;
     ByteLoadImage image_;
@@ -934,6 +952,15 @@ std::string Decoder::register_name(std::string_view space_name, std::uint64_t of
     if (!implementation_)
         return {};
     return implementation_->register_name(space_name, offset, size);
+}
+
+/// Resolves a named register through the loaded SLA and preserves its exact byte storage.
+/// @param name Processor register name as declared by the loaded SLA.
+/// @return Exact register byte storage, or no value when this language lacks the name or the decoder was moved from.
+std::optional<Varnode> Decoder::register_storage(std::string_view name) {
+    if (!implementation_)
+        return std::nullopt;
+    return implementation_->register_storage(name);
 }
 
 /// Converts a public opcode into the same names used by Ghidra's p-code text.

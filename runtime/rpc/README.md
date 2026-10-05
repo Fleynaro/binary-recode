@@ -26,10 +26,27 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
   catalog, selected options, and result lifecycle around the native project
   callback.
 - [`service/functions.cppm`](service/functions.cppm) owns function metadata and
-  prototype endpoints, prototype search and assignment, CFG and instruction
-  queries, decompiler and High P-Code responses, address resolution, and deletion
-  diagnostics. The backend provides borrowed snapshots and callbacks for its
-  project, source, and generated-artifact owners.
+  prototype endpoints, prototype search and assignment, exact body-candidate
+  listing and durable selection, CFG and instruction queries, candidate-pinned
+  and compatibility decompiler responses, High P-Code, bounded hypothesis
+  payload and typed graph-section paging, endpoint-rooted access-only ABI
+  field observations, direct and depth-bounded recursive support explanations,
+  filtered subject-candidate summaries, indexed
+  ownership/premise/dependent pages, address resolution, and deletion
+  diagnostics. Raw Low-Pcode page records retain provider storage and order
+  before optimization; prototype-assumption pages retain exact provider query
+  outcomes, including misses. Both raw and High operation-page records retain
+  opcode identity and expose normalized families with conservative effects.
+  These inputs do not independently establish ABI parameters.
+  The backend provides borrowed snapshots and callbacks
+  for its project, source, and generated-artifact owners.
+
+`BackendService` shares a `HypothesisSnapshotLeaseRegistry` with each temporary
+`FunctionRpcService` instance. It retains at most eight immutable query epochs
+with a ten-minute sliding idle lifetime, allowing paged payload, graph,
+explanation, dependency, and candidate reads to finish across later commits.
+Closing the project clears these process-local leases; durable historical
+reconstruction remains part of event/history storage.
 - [`service/search.cppm`](service/search.cppm) owns global search and deletion,
   direct function dependencies, and generated-source symbol reference queries. It
   uses bounded callbacks for source navigation, generated artifacts, marker updates,
@@ -155,8 +172,9 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
 - Successful write requests publish `rpc/writeCompleted` to the frontend stdio
   connection regardless of whether stdio or HTTP initiated the write. The
   extension uses this event to refresh visible UI state and show the same native
-  VS Code completion toast; generated source/type and function-prototype
-  mutations additionally retain the detailed `source/changed` invalidation event.
+  VS Code completion toast; generated source/type, function-prototype, and
+  function-body selection mutations additionally retain the detailed
+  `source/changed` invalidation event.
 - [`backend_service.cppm`](backend_service.cppm) materializes readonly function
   sources under `recode/functions/FUN_<ENTRY>/FUN_<ENTRY>.cpp` and the matching
   `.h`, where `<ENTRY>` is the uppercase hexadecimal entry offset without the
@@ -184,6 +202,12 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
   requests these ranges to identify the selected C expression's High P-Code node
   before opening its data-flow subgraph; ordinary source-map requests avoid the
   additional mapping payload.
+- `highPcode/get` also returns the transformed native High CFG that owns SSA
+  operations, with paired outgoing/incoming edge slots. Each operation reports
+  its parent block, and `MULTIEQUAL` inputs retain operand-ordered predecessor
+  blocks and reciprocal edge slots when known. This graph is separate from the
+  decoded machine CFG exposed through `cfg/get`; RPC shape and compatibility
+  details are documented in [`API.md`](API.md).
 - [`API.md`](API.md) documents all runtime methods and the ordinary-function
   prototype get/set/search contract. Prototype template search is bounded and
   performed server-side; shared DTOs are defined in frontend contracts.

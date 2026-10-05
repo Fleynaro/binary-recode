@@ -1,4 +1,5 @@
-// Module purpose: This module indexes event-to-analyzer trigger relationships so scheduling can select affected analyzers without scanning unrelated registrations.
+// Module purpose: This module indexes event-to-analyzer trigger relationships so scheduling can select affected
+// analyzers without scanning unrelated registrations.
 export module recode.runtime.analysis.trigger_index;
 
 import std;
