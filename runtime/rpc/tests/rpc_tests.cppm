@@ -92,6 +92,7 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"function/resolveAddress"},
         std::string_view{"highPcode/get"},
         std::string_view{"hypothesis/endpoint/field-accesses"},
+        std::string_view{"hypothesis/graph/neighborhood"},
         std::string_view{"instruction/delete"},
         std::string_view{"instructions/get"},
         std::string_view{"listing/bookmark/create"},
@@ -634,6 +635,7 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
     EXPECT_FALSE(Server::is_write_method("search/global"));
     EXPECT_FALSE(Server::is_write_method("function/candidates"));
     EXPECT_FALSE(Server::is_write_method("decompiler/candidateGet"));
+    EXPECT_FALSE(Server::is_write_method("hypothesis/graph/neighborhood"));
 }
 
 /// Verifies every generated-source mutation has the detailed invalidation event in addition to write completion.

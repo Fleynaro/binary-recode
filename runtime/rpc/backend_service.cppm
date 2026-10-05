@@ -173,6 +173,8 @@ public:
             return function_rpc_service().hypothesis_get(params);
         if (method == "hypothesis/graph/page")
             return function_rpc_service().hypothesis_graph_page(params);
+        if (method == "hypothesis/graph/neighborhood")
+            return function_rpc_service().hypothesis_graph_neighborhood(params);
         if (method == "hypothesis/endpoint/field-accesses")
             return function_rpc_service().hypothesis_endpoint_field_accesses(params);
         if (method == "hypothesis/explain")

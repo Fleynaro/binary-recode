@@ -1144,6 +1144,91 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     // Payload pages carry exact identities and one leased revision; decoding each bounded Base64 page must recover
     // the same canonical DFG JSON, while a cursor cannot be reused for another record.
     const auto graph_id = graph_hypotheses.at("dataFlowId").string();
+    // One bundled neighborhood keeps the root and all three first-hop relation pages on one retained revision.
+    const auto graph_neighborhood =
+        service().handle("hypothesis/graph/neighborhood",
+                         object({{"focusType", "hypothesis"}, {"focusId", graph_id}, {"relation", "all"}}));
+    EXPECT_EQ(graph_neighborhood.at("focusId").string(), graph_id);
+    EXPECT_EQ(graph_neighborhood.at("focusType").string(), "hypothesis");
+    EXPECT_FALSE(graph_neighborhood.at("snapshotId").string().empty());
+    EXPECT_EQ(graph_neighborhood.at("relationPages").array().size(), 3U);
+    EXPECT_TRUE(std::ranges::any_of(graph_neighborhood.at("nodes").array(), [&](const auto& node) {
+        return node.at("nodeType").string() == "hypothesis" && node.at("hypothesisId").string() == graph_id;
+    }));
+    // Malformed bounds are rejected by the graph endpoint itself instead of being clipped silently.
+    expect_rpc_error(
+        [&] {
+            return service().handle("hypothesis/graph/neighborhood", object({{"focusType", "hypothesis"},
+                                                                             {"focusId", graph_id},
+                                                                             {"relation", "supports"},
+                                                                             {"pageSize", std::int64_t{25}}}));
+        },
+        -32602, "pageSize");
+    // Support pages expose derivations and their conclusion direction without recursively materializing premises.
+    const auto graph_supports = service().handle("hypothesis/graph/neighborhood",
+                                                 object({{"focusType", "hypothesis"},
+                                                         {"focusId", graph_id},
+                                                         {"relation", "supports"},
+                                                         {"snapshot", graph_neighborhood.at("snapshotId").string()}}));
+    EXPECT_TRUE(std::ranges::any_of(graph_supports.at("nodes").array(),
+                                    [](const auto& node) { return node.at("nodeType").string() == "derivation"; }));
+    EXPECT_TRUE(std::ranges::all_of(graph_supports.at("edges").array(), [&](const auto& edge) {
+        return edge.at("relation").string() == "conclusion" && edge.at("targetId").string() == graph_id;
+    }));
+    const auto support_node = std::ranges::find_if(graph_supports.at("nodes").array(), [](const auto& node) {
+        return node.at("nodeType").string() == "derivation";
+    });
+    ASSERT_NE(support_node, graph_supports.at("nodes").array().end());
+    // Expanding a derivation is a separate bounded request and reveals its premise-to-recipe direction.
+    const auto derivation_premises = service().handle(
+        "hypothesis/graph/neighborhood", object({{"focusType", "derivation"},
+                                                 {"focusId", support_node->at("derivationId").string()},
+                                                 {"relation", "premises"},
+                                                 {"snapshot", graph_neighborhood.at("snapshotId").string()},
+                                                 {"pageSize", std::int64_t{1}}}));
+    const auto& premise_page = derivation_premises.at("relationPages").array().front();
+    EXPECT_EQ(premise_page.at("offset").integer(), 0);
+    EXPECT_EQ(premise_page.at("totalItems").integer(), support_node->at("premiseCount").integer());
+    EXPECT_TRUE(std::ranges::any_of(derivation_premises.at("edges").array(), [&](const auto& edge) {
+        return edge.at("relation").string() == "premise" &&
+               edge.at("targetId").string() == support_node->at("derivationId").string();
+    }));
+    // When the selected proof has multiple premises, its continuation must return the next premise under the same
+    // lease.
+    if (support_node->at("premiseCount").integer() > 1) {
+        ASSERT_FALSE(premise_page.at("nextCursor").is_null());
+        const auto second_premise_page = service().handle(
+            "hypothesis/graph/neighborhood", object({{"focusType", "derivation"},
+                                                     {"focusId", support_node->at("derivationId").string()},
+                                                     {"relation", "premises"},
+                                                     {"snapshot", graph_neighborhood.at("snapshotId").string()},
+                                                     {"cursor", premise_page.at("nextCursor").string()},
+                                                     {"pageSize", std::int64_t{1}}}));
+        EXPECT_EQ(second_premise_page.at("relationPages").array().front().at("offset").integer(), 1);
+        EXPECT_TRUE(std::ranges::any_of(second_premise_page.at("edges").array(), [&](const auto& edge) {
+            return edge.at("relation").string() == "premise" &&
+                   edge.at("targetId").string() == support_node->at("derivationId").string();
+        }));
+    } else {
+        EXPECT_TRUE(premise_page.at("nextCursor").is_null());
+    }
+    // The dependent direction returns one bounded page and its opaque cursor cannot be reused at another focus.
+    const auto dependent_neighborhood =
+        service().handle("hypothesis/graph/neighborhood", object({{"focusType", "hypothesis"},
+                                                                  {"focusId", candidate_id},
+                                                                  {"relation", "dependents"},
+                                                                  {"pageSize", std::int64_t{1}}}));
+    EXPECT_EQ(dependent_neighborhood.at("focusId").string(), candidate_id);
+    if (!dependent_neighborhood.at("relationPages").array().front().at("nextCursor").is_null()) {
+        const auto neighborhood_cursor =
+            dependent_neighborhood.at("relationPages").array().front().at("nextCursor").string();
+        EXPECT_THROW(static_cast<void>(
+                         service().handle("hypothesis/graph/neighborhood", object({{"focusType", "hypothesis"},
+                                                                                   {"focusId", graph_id},
+                                                                                   {"relation", "dependents"},
+                                                                                   {"cursor", neighborhood_cursor}}))),
+                     RpcError);
+    }
     auto condition_page =
         service().handle("hypothesis/dependencies",
                          object({{"hypothesisId", graph_id}, {"mode", "ownership"}, {"pageSize", std::int64_t{64}}}));

@@ -269,6 +269,22 @@ class FunctionRpcService final {
         std::string snapshot_id;
     };
 
+    /// Binds one graph-neighborhood relation page to its stable focus and immutable project snapshot.
+    struct HypothesisGraphNeighborhoodCursor final {
+        /// Project revision represented by the neighborhood page sequence.
+        std::uint64_t revision{};
+        /// Stable offset within the selected direct relation index.
+        std::size_t offset{};
+        /// Kind of stable public record being expanded.
+        std::string focus_type;
+        /// Exact relation stream being paged for the focus record.
+        std::string relation;
+        /// Stable hypothesis or derivation identity used as the expansion center.
+        std::string focus_id;
+        /// Lease that pins the immutable hypothesis query epoch.
+        std::string snapshot_id;
+    };
+
     /// Binds a subject candidate page to its exact optional filters and project revision.
     struct HypothesisCandidatesCursor final {
         /// Snapshot revision represented by the first candidate page.
@@ -1200,6 +1216,244 @@ public:
             return response;
         } catch (...) {
             span.fail("Hypothesis dependency page retrieval failed");
+            throw;
+        }
+    }
+
+    /// Returns a bounded one-hop provenance neighborhood from one immutable hypothesis snapshot.
+    /// @param params JSON-RPC object containing `focusType`, `focusId`, `relation`, and optional page controls.
+    /// @return Deduplicated stable hypothesis/derivation nodes, typed edges, and relation-specific cursors.
+    /// @throws RpcError when the focus, relation, snapshot, cursor, or requested bounds are invalid.
+    [[nodiscard]] JsonValue hypothesis_graph_neighborhood(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.graph.neighborhood", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        try {
+            const auto focus_type = required_string(params, "focusType");
+            const auto focus_id = required_string(params, "focusId");
+            const auto relation = required_string(params, "relation");
+            const bool hypothesis_focus = focus_type == "hypothesis";
+            const bool derivation_focus = focus_type == "derivation";
+            if ((!hypothesis_focus && !derivation_focus) || focus_id.empty())
+                throw RpcError{-32602, "focusType must be hypothesis or derivation and focusId must be non-empty"};
+            if ((hypothesis_focus && relation != "all" && relation != "supports" && relation != "dependents" &&
+                 relation != "ownership") ||
+                (derivation_focus && relation != "premises"))
+                throw RpcError{-32602, "relation is not available for this focus type"};
+
+            constexpr std::size_t default_page_size = 8U;
+            constexpr std::size_t maximum_page_size = 24U;
+            std::size_t page_size = default_page_size;
+            if (const auto* requested = params.find("pageSize"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_size)
+                    throw RpcError{-32602, "pageSize must be an integer from 1 through 24"};
+                page_size = static_cast<std::size_t>(*integer);
+            }
+
+            std::optional<HypothesisGraphNeighborhoodCursor> cursor;
+            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
+                if (!cursor_value->is_string())
+                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/graph/neighborhood"};
+                cursor = parse_hypothesis_graph_neighborhood_cursor(cursor_value->string());
+                if (!cursor)
+                    throw RpcError{-32602, "cursor is malformed; restart this neighborhood relation"};
+                if (cursor->focus_type != focus_type || cursor->focus_id != focus_id || cursor->relation != relation)
+                    throw RpcError{-32602, "cursor belongs to a different focus or relation"};
+            }
+            if (relation == "all" && cursor)
+                throw RpcError{-32602, "the all relation is an initial bundle; continue its relation pages separately"};
+
+            const auto snapshot = resolve_hypothesis_snapshot(
+                params, cursor ? std::optional<std::string_view>{cursor->snapshot_id} : std::nullopt);
+            const auto& query = snapshot.query;
+            const auto revision = query->revision();
+            if (cursor && cursor->revision != revision.value)
+                throw RpcError{-32009, "Cursor revision does not match its retained snapshot; restart neighborhood"};
+            const std::size_t offset = cursor ? cursor->offset : 0U;
+
+            JsonValue::Array nodes;
+            JsonValue::Array edges;
+            JsonValue::Array relation_pages;
+            std::map<std::string, bool> emitted_nodes;
+            std::map<std::string, bool> emitted_edges;
+            /// Adds one hypothesis's identity-only view; payload bytes remain on the existing bounded get endpoint.
+            /// @param id Stable public hypothesis identity resolved inside the retained query epoch.
+            /// @return Whether the hypothesis could be resolved and was emitted or had already been emitted.
+            const auto add_hypothesis = [&](const core::HypothesisId& id) {
+                const auto public_id = id.value();
+                const auto node_key = "hypothesis:" + public_id;
+                if (emitted_nodes.contains(node_key))
+                    return true;
+                const auto record = query->hypothesis(id);
+                const auto payload = query->hypothesis_payload_slice(id, 0U, 1U);
+                if (!record || !payload)
+                    return false;
+                JsonValue::Array required_references;
+                required_references.reserve(record->identity.required_references.size());
+                for (const auto& required : record->identity.required_references)
+                    required_references.emplace_back(required.value());
+                nodes.push_back(object({{"nodeType", "hypothesis"},
+                                        {"hypothesisId", public_id},
+                                        {"kind", record->identity.kind},
+                                        {"subject", record->identity.subject.value()},
+                                        {"scope", record->identity.scope.value()},
+                                        {"requiredReferences", JsonValue{std::move(required_references)}},
+                                        {"payloadBytes", static_cast<std::int64_t>(payload->payload_byte_count)},
+                                        {"eligibility", "unknown"}}));
+                emitted_nodes.emplace(node_key, true);
+                return true;
+            };
+            /// Adds a derivation summary without copying its full premise collection into each graph response.
+            /// @param id Stable public derivation identity resolved from the same immutable epoch.
+            /// @return Whether the derivation was resolved and emitted or had already been emitted.
+            const auto add_derivation = [&](const core::DerivationId& id) {
+                const auto public_id = id.value();
+                const auto node_key = "derivation:" + public_id;
+                if (emitted_nodes.contains(node_key))
+                    return true;
+                const auto record = query->derivation(id);
+                if (!record)
+                    return false;
+                const auto active_count = query->active_activations_of(id).size();
+                nodes.push_back(object({{"nodeType", "derivation"},
+                                        {"derivationId", public_id},
+                                        {"conclusionHypothesisId", record->conclusion.value()},
+                                        {"recipeKey", record->recipe_key},
+                                        {"scope", record->scope.value()},
+                                        {"premiseCount", static_cast<std::int64_t>(record->premises.size())},
+                                        {"activeActivationCount", static_cast<std::int64_t>(active_count)},
+                                        {"state", active_count == 0U ? "inactive" : "active"}}));
+                emitted_nodes.emplace(node_key, true);
+                return true;
+            };
+            /// Emits each typed relationship once even when records occur in several returned relation pages.
+            /// @param sourceType Type discriminator for the directed edge's source.
+            /// @param sourceId Stable source identity.
+            /// @param targetType Type discriminator for the directed edge's target.
+            /// @param targetId Stable target identity.
+            /// @param edgeRelation Meaning carried by the backend relationship.
+            const auto add_edge = [&](std::string_view source_type, std::string_view source_id,
+                                      std::string_view target_type, std::string_view target_id,
+                                      std::string_view edge_relation) {
+                const std::string edge_key = std::string{source_type} + ":" + std::string{source_id} + ">" +
+                                             std::string{target_type} + ":" + std::string{target_id} + ":" +
+                                             std::string{edge_relation};
+                if (!emitted_edges.emplace(edge_key, true).second)
+                    return;
+                edges.push_back(object({{"sourceType", std::string{source_type}},
+                                        {"sourceId", std::string{source_id}},
+                                        {"targetType", std::string{target_type}},
+                                        {"targetId", std::string{target_id}},
+                                        {"relation", std::string{edge_relation}}}));
+            };
+            /// Records the count and continuation token for a paged direct relation.
+            /// @param relation_name Direct index being represented by this result row.
+            /// @param total Number of available items in the retained relation index.
+            /// @param item_count Number of items returned at the current offset.
+            const auto add_relation_page = [&](std::string_view relation_name, std::size_t total,
+                                               std::size_t item_count) {
+                const auto next_offset = offset + item_count;
+                const bool has_more = next_offset < total;
+                JsonValue next_cursor;
+                if (has_more) {
+                    const auto inner = make_hypothesis_graph_neighborhood_cursor(focus_type, relation_name, focus_id,
+                                                                                 revision.value, next_offset);
+                    next_cursor = JsonValue{make_hypothesis_cursor_envelope(snapshot.snapshot_id, inner)};
+                }
+                relation_pages.push_back(object({{"relation", std::string{relation_name}},
+                                                 {"offset", static_cast<std::int64_t>(offset)},
+                                                 {"totalItems", static_cast<std::int64_t>(total)},
+                                                 {"nextCursor", next_cursor}}));
+            };
+
+            if (hypothesis_focus) {
+                const auto focus = core::HypothesisId{focus_id};
+                if (!add_hypothesis(focus))
+                    throw RpcError{-32602, "Unknown hypothesis ID"};
+                const auto emit_hypothesis_relation = [&](std::string_view relation_name) {
+                    if (relation_name == "supports") {
+                        const auto page = query->supporting_derivations(focus, offset, page_size);
+                        if (!page)
+                            throw RpcError{-32602, page.error().message};
+                        for (const auto& derivation_id : page->derivation_ids) {
+                            if (!add_derivation(derivation_id))
+                                throw RpcError{-32000, "A support recipe could not be resolved in its snapshot"};
+                            add_edge("derivation", derivation_id.value(), "hypothesis", focus_id, "conclusion");
+                        }
+                        add_relation_page(relation_name, page->total_items, page->derivation_ids.size());
+                    } else {
+                        const auto mode = relation_name == "ownership" ? core::HypothesisDependencyMode::ownership
+                                                                       : core::HypothesisDependencyMode::dependents;
+                        const auto page = query->hypothesis_dependencies(focus, mode, offset, page_size);
+                        if (!page)
+                            throw RpcError{-32602, page.error().message};
+                        for (const auto& item : page->items) {
+                            if (const auto* owned = std::get_if<core::OwnedHypothesisDependency>(&item)) {
+                                if (!add_hypothesis(owned->child_id))
+                                    throw RpcError{-32000, "An owned hypothesis could not be resolved in its snapshot"};
+                                add_edge("hypothesis", focus_id, "hypothesis", owned->child_id.value(), "owner");
+                            } else if (const auto* dependent = std::get_if<core::PremiseDependentDependency>(&item)) {
+                                if (!add_derivation(dependent->derivation_id) ||
+                                    !add_hypothesis(dependent->conclusion_id))
+                                    throw RpcError{-32000, "A dependent recipe could not be resolved in its snapshot"};
+                                add_edge("hypothesis", focus_id, "derivation", dependent->derivation_id.value(),
+                                         "premise");
+                                add_edge("derivation", dependent->derivation_id.value(), "hypothesis",
+                                         dependent->conclusion_id.value(), "conclusion");
+                            }
+                        }
+                        add_relation_page(relation_name, page->total_items, page->items.size());
+                    }
+                };
+                if (relation == "all") {
+                    emit_hypothesis_relation("supports");
+                    emit_hypothesis_relation("dependents");
+                    emit_hypothesis_relation("ownership");
+                } else {
+                    emit_hypothesis_relation(relation);
+                }
+            } else {
+                const auto derivation_id = core::DerivationId{focus_id};
+                if (!add_derivation(derivation_id))
+                    throw RpcError{-32602, "Unknown derivation ID"};
+                const auto record = query->derivation(derivation_id);
+                if (!record || !add_hypothesis(record->conclusion))
+                    throw RpcError{-32000, "The derivation conclusion could not be resolved in its snapshot"};
+                if (offset > record->premises.size())
+                    throw RpcError{-32602, "cursor offset exceeds the derivation's premise count"};
+                add_edge("derivation", focus_id, "hypothesis", record->conclusion.value(), "conclusion");
+                const auto end = offset + std::min(page_size, record->premises.size() - offset);
+                for (std::size_t index = offset; index < end; ++index) {
+                    const auto& premise = record->premises[index];
+                    if (!add_hypothesis(premise))
+                        throw RpcError{-32000, "A derivation premise could not be resolved in its snapshot"};
+                    add_edge("hypothesis", premise.value(), "derivation", focus_id, "premise");
+                }
+                add_relation_page("premises", record->premises.size(), end - offset);
+            }
+
+            const auto graph_node_count = nodes.size();
+            const auto graph_edge_count = edges.size();
+            auto response = object({{"focusType", focus_type},
+                                    {"focusId", focus_id},
+                                    {"relation", relation},
+                                    {"revision", static_cast<std::int64_t>(revision.value)},
+                                    {"snapshotId", snapshot.snapshot_id},
+                                    {"nodes", JsonValue{std::move(nodes)}},
+                                    {"edges", JsonValue{std::move(edges)}},
+                                    {"relationPages", JsonValue{std::move(relation_pages)}}});
+            constexpr std::size_t maximum_response_bytes = 1024U * 1024U;
+            const auto response_bytes = response.stringify().size();
+            if (response_bytes > maximum_response_bytes)
+                throw RpcError{-32002, "Hypothesis graph neighborhood exceeds the 1 MiB response limit"};
+            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
+            span.attribute("recode.hypothesis.graph_node_count", static_cast<std::int64_t>(graph_node_count));
+            span.attribute("recode.hypothesis.graph_edge_count", static_cast<std::int64_t>(graph_edge_count));
+            span.attribute("recode.hypothesis.graph_page_bytes", static_cast<std::int64_t>(response_bytes));
+            span.result("completed");
+            return response;
+        } catch (...) {
+            span.fail("Hypothesis graph neighborhood retrieval failed");
             throw;
         }
     }
@@ -2954,6 +3208,69 @@ private:
                                                                        std::size_t offset) {
         return "hxd1." + std::to_string(revision) + "." + std::to_string(offset) + "." + std::string{mode} + "." +
                std::string{hypothesis_id};
+    }
+
+    /// Encodes an opaque continuation for one focus, relation, and retained graph snapshot.
+    /// @param focus_type Stable node kind used to validate the next request.
+    /// @param relation Direct relation stream being paged.
+    /// @param focus_id Stable public hypothesis or derivation identity.
+    /// @param revision Immutable project revision represented by the page sequence.
+    /// @param offset Next item position in the selected relation.
+    /// @return Versioned cursor body wrapped separately with its process-local snapshot lease.
+    [[nodiscard]] static std::string
+    make_hypothesis_graph_neighborhood_cursor(std::string_view focus_type, std::string_view relation,
+                                              std::string_view focus_id, std::uint64_t revision, std::size_t offset) {
+        return "hgn1." + std::to_string(revision) + "." + std::to_string(offset) + "." + std::string{focus_type} + "." +
+               std::string{relation} + "." + cursor_hex_encode(focus_id);
+    }
+
+    /// Parses a neighborhood cursor while preserving opaque public identities and its snapshot envelope.
+    /// @param encoded Cursor returned by an earlier `hypothesis/graph/neighborhood` page.
+    /// @return Snapshot revision, offset, focus kind, relation, and ID when every field is valid.
+    [[nodiscard]] static std::optional<HypothesisGraphNeighborhoodCursor>
+    parse_hypothesis_graph_neighborhood_cursor(std::string_view encoded) {
+        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
+        if (!envelope)
+            return std::nullopt;
+        encoded = envelope->inner_cursor;
+        constexpr std::string_view prefix{"hgn1."};
+        if (!encoded.starts_with(prefix))
+            return std::nullopt;
+        const auto revision_end = encoded.find('.', prefix.size());
+        if (revision_end == std::string_view::npos)
+            return std::nullopt;
+        const auto offset_end = encoded.find('.', revision_end + 1U);
+        if (offset_end == std::string_view::npos)
+            return std::nullopt;
+        const auto focus_type_end = encoded.find('.', offset_end + 1U);
+        if (focus_type_end == std::string_view::npos)
+            return std::nullopt;
+        const auto relation_end = encoded.find('.', focus_type_end + 1U);
+        if (relation_end == std::string_view::npos || relation_end + 1U == encoded.size())
+            return std::nullopt;
+
+        std::uint64_t revision = 0U;
+        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
+        const auto revision_parse =
+            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
+        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
+            revision_parse.ptr != revision_text.data() + revision_text.size())
+            return std::nullopt;
+        std::size_t offset = 0U;
+        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
+        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
+        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
+            offset_parse.ptr != offset_text.data() + offset_text.size())
+            return std::nullopt;
+        const auto focus_type = encoded.substr(offset_end + 1U, focus_type_end - offset_end - 1U);
+        const auto relation = encoded.substr(focus_type_end + 1U, relation_end - focus_type_end - 1U);
+        if ((focus_type != "hypothesis" && focus_type != "derivation") || relation.empty())
+            return std::nullopt;
+        const auto focus_id = cursor_hex_decode(encoded.substr(relation_end + 1U));
+        if (!focus_id || focus_id->empty())
+            return std::nullopt;
+        return HypothesisGraphNeighborhoodCursor{
+            revision, offset, std::string{focus_type}, std::string{relation}, *focus_id, envelope->snapshot_id};
     }
 
     /// Creates an opaque candidate continuation bound to subject, optional filters, offset, and project revision.

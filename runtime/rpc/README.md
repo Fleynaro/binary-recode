@@ -30,7 +30,8 @@ and [`../../../re-vscode/BACKEND_INTEGRATION.md`](../../../re-vscode/BACKEND_INT
   listing and durable selection, CFG and instruction queries, candidate-pinned
   and compatibility decompiler responses, High P-Code, bounded hypothesis
   payload and typed graph-section paging, endpoint-rooted access-only ABI
-  field observations, direct and depth-bounded recursive support explanations,
+  field observations, bounded snapshot-pinned hypothesis/derivation graph
+  neighborhoods, direct and depth-bounded recursive support explanations,
   filtered subject-candidate summaries, indexed
   ownership/premise/dependent pages, address resolution, and deletion
   diagnostics. Raw Low-Pcode page records retain provider storage and order
