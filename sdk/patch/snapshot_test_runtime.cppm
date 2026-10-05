@@ -517,7 +517,7 @@ private:
 
     /// Resolves a portable memory path root and ordered relative steps into test-arena storage.
     /// @param path Canonical path from an argument, module global, or active mock pointer argument.
-    /// @param mock_arguments Actual synchronous call arguments used by mock-only roots.
+    /// @param mock_arguments Actual call arguments, or an empty span for a lifted zero-argument call.
     /// @return Resolved path address, proven to be inside a known arena allocation.
     /// @throws std::runtime_error When the root is unsupported, missing, or escapes bounded memory.
     [[nodiscard]] std::byte* resolve_path(const snapshot_runtime_detail::Json& path,
@@ -552,12 +552,39 @@ private:
         } else if (root_kind == "mock_argument") {
             const auto ordinal = snapshot_runtime_detail::unsigned_field(root, "callOrdinal");
             const auto index = snapshot_runtime_detail::unsigned_field(root, "callArgumentIndex");
-            if (ordinal != active_mock_ordinal_ || index >= mock_arguments.size())
-                throw std::runtime_error{"Snapshot mock effect refers to another call or a missing pointer argument."};
-            const auto& argument = mock_arguments[static_cast<std::size_t>(index)];
-            if (!argument.is_pointer_value || argument.pointer_value == nullptr)
-                throw std::runtime_error{"Snapshot mock effect requires a non-null object-pointer argument."};
-            base = const_cast<std::byte*>(static_cast<const std::byte*>(argument.pointer_value));
+            if (ordinal != active_mock_ordinal_)
+                throw std::runtime_error{
+                    std::format("Snapshot mock effect belongs to call ordinal {}, but active call ordinal is {}.",
+                                ordinal, active_mock_ordinal_)};
+            if (index < mock_arguments.size()) {
+                const auto& argument = mock_arguments[static_cast<std::size_t>(index)];
+                if (!argument.is_pointer_value || argument.pointer_value == nullptr)
+                    throw std::runtime_error{std::format(
+                        "Snapshot mock effect call {} argument {} requires a non-null edited object pointer.", ordinal,
+                        index)};
+                base = const_cast<std::byte*>(static_cast<const std::byte*>(argument.pointer_value));
+            } else if (mock_arguments.empty()) {
+                // Decompiled call syntax can omit ABI arguments; the trace's normalized object reference still
+                // identifies the isolated arena root needed to apply this observed callee effect safely.
+                const auto& calls = snapshot_.at("mockCalls");
+                const auto expected_call = std::ranges::find_if(calls, [ordinal](const auto& candidate) {
+                    return snapshot_runtime_detail::unsigned_field(candidate, "callOrdinal") == ordinal;
+                });
+                if (expected_call == calls.end())
+                    throw std::runtime_error{
+                        std::format("Snapshot mock effect call ordinal {} has no recorded mock-call entry.", ordinal)};
+                const auto& expected_arguments = expected_call->at("arguments");
+                if (index >= expected_arguments.size() || expected_arguments.at(index).at("kind") != "object_pointer")
+                    throw std::runtime_error{std::format(
+                        "Snapshot mock effect call {} argument {} has no recorded normalized object pointer.", ordinal,
+                        index)};
+                base = static_cast<std::byte*>(value_pointer(expected_arguments.at(index)));
+            } else {
+                throw std::runtime_error{
+                    std::format("Snapshot mock effect call {} argument {} is absent from the edited call's {} supplied "
+                                "arguments.",
+                                ordinal, index, mock_arguments.size())};
+            }
         } else {
             throw std::runtime_error{"Snapshot TLS or unknown memory roots are unsupported by this runtime."};
         }

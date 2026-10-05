@@ -29,6 +29,11 @@ struct PointerOrigin {
     std::optional<SnapshotDynamicOffsetPlan> dynamic_offset;
 };
 
+/// Returns a stable name for one analyzed data-type category used in actionable proof diagnostics.
+/// @param kind Canonical type category carried by a target or direct-callee prototype.
+/// @return English category name independent of the enum's numeric representation.
+[[nodiscard]] inline std::string snapshot_type_kind_name(core::DataTypeKind kind);
+
 /// Distinguishes fixed nested objects from one invocation-specific array element route.
 struct SnapshotPointerRoute {
     /// Constant pointer-field offsets followed from the root object.
@@ -330,18 +335,38 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 if (callee == target.call_targets.end())
                     return unsupported("A direct memory-target callee has no matching analyzed prototype.");
                 for (std::size_t argument = 0U; argument < callee->parameter_types.size(); ++argument) {
-                    if (callee->parameter_types[argument].kind != core::DataTypeKind::pointer)
+                    const auto& type = callee->parameter_types[argument];
+                    const bool typed_pointer = type.kind == core::DataTypeKind::pointer;
+                    const bool address_candidate =
+                        type.size == sizeof(std::uint64_t) &&
+                        (type.kind == core::DataTypeKind::unknown || type.kind == core::DataTypeKind::signed_integer ||
+                         type.kind == core::DataTypeKind::unsigned_integer);
+                    if (!typed_pointer && !address_candidate)
                         continue;
                     if (argument >= callee->signature.parameters.size() ||
-                        callee->signature.parameters[argument].storage.size() != 1U)
-                        return unsupported("A pointer mock argument has no single analyzed ABI storage location.");
+                        callee->signature.parameters[argument].storage.size() != 1U) {
+                        if (typed_pointer)
+                            return unsupported("A pointer mock argument has no single analyzed ABI storage location.");
+                        continue;
+                    }
                     const auto origin = origin_for(callee->signature.parameters[argument].storage.front());
-                    if (origin)
-                        prior_mock_pointer_origins.push_back(MockPointerOrigin{
-                            .call_plan_index = call_plan_index,
-                            .argument_index = static_cast<std::uint32_t>(argument),
-                            .origin = *origin,
-                        });
+                    if (!origin)
+                        continue;
+                    if (address_candidate) {
+                        // Width alone is ambiguous; only this exact call's value-flow into a proven caller root
+                        // promotes an integer-shaped callee parameter to a pointer-backed mock argument.
+                        const auto ordinal = static_cast<std::uint32_t>(argument);
+                        if (std::ranges::find(call_plan->pcode_proven_pointer_arguments, ordinal) ==
+                            call_plan->pcode_proven_pointer_arguments.end()) {
+                            call_plan->pcode_proven_pointer_arguments.push_back(ordinal);
+                            ++plan.inferred_pcode_mock_pointer_argument_count;
+                        }
+                    }
+                    prior_mock_pointer_origins.push_back(MockPointerOrigin{
+                        .call_plan_index = call_plan_index,
+                        .argument_index = static_cast<std::uint32_t>(argument),
+                        .origin = *origin,
+                    });
                 }
                 // The direct call is ABI-validated above, so only full-width Windows x64 nonvolatile GPR facts
                 // survive; volatile and partial-register origins may have been replaced by the callee.
@@ -448,8 +473,58 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                             mock_global_effect_bytes[*latest_call_plan_index][origin->global_relative_address]
                                                     [effect_route][offset] = ByteState{.input = false, .output = true};
                         } else if (latest_call_plan_index && !target_redefined_after_latest_call && !state.written) {
-                            return unsupported("A caller read follows an external call that cannot be tied to a "
-                                               "modeled pointer argument; its memory effect is ambiguous.");
+                            // Preserve fail-closed behavior, but expose the precise missing alias proof instead of
+                            // making an uninitialized post-call read look like a generic unsupported memory access.
+                            const auto& call = plan.mock_calls[*latest_call_plan_index];
+                            const auto callee = std::ranges::find_if(target.call_targets, [&](const auto& candidate) {
+                                return candidate.identity == call.callee;
+                            });
+                            const auto call_address = preferred_image_base + call.call_site_rva;
+                            std::string parameter_details = "unavailable";
+                            if (callee != target.call_targets.end()) {
+                                parameter_details = "[";
+                                const auto parameter_count = std::min<std::size_t>(callee->parameter_types.size(), 4U);
+                                for (std::size_t ordinal = 0U; ordinal < parameter_count; ++ordinal) {
+                                    if (ordinal != 0U)
+                                        parameter_details += ",";
+                                    const auto& parameter = callee->signature.parameters[ordinal];
+                                    const auto type_name = parameter.type.empty() ? "missing" : parameter.type.value();
+                                    parameter_details +=
+                                        std::format("#{}{{kind={},width={}B,type='{}',storage=", ordinal,
+                                                    snapshot_type_kind_name(callee->parameter_types[ordinal].kind),
+                                                    callee->parameter_types[ordinal].size, type_name);
+                                    if (parameter.storage.empty()) {
+                                        parameter_details += "none";
+                                    } else {
+                                        for (std::size_t storage_index = 0U; storage_index < parameter.storage.size();
+                                             ++storage_index) {
+                                            if (storage_index != 0U)
+                                                parameter_details += ",";
+                                            const auto& storage = parameter.storage[storage_index];
+                                            parameter_details += std::format("{}[0x{:x}]/{}B", storage.space.name(),
+                                                                             storage.offset, storage.size);
+                                        }
+                                    }
+                                    parameter_details += "}";
+                                }
+                                if (parameter_count < callee->parameter_types.size())
+                                    parameter_details += ",...";
+                                parameter_details += "]";
+                            }
+                            const auto root_details =
+                                origin->module_global
+                                    ? std::format("module-global RVA 0x{:x}", origin->global_relative_address)
+                                    : std::format("function argument #{}", origin->argument_index);
+                            return unsupported(std::format(
+                                "Caller LOAD at 0x{:x} reads {}B from p-code address {}[0x{:x}]/{}B rooted at {} "
+                                "+0x{:x} after CALL 0x{:x}/RVA 0x{:x} to '{}' (RVA 0x{:x}); no callee argument "
+                                "was proven to alias that root. Callee parameter ABI: {}. The read is ambiguous "
+                                "because the snapshot cannot assign the observed bytes to this call's mock effect.",
+                                instruction->key.address.offset, width, operation.inputs.front().space.name(),
+                                operation.inputs.front().offset, operation.inputs.front().size, root_details,
+                                origin->offset, call_address, call.call_site_rva,
+                                callee == target.call_targets.end() ? "unknown" : callee->identity.module,
+                                call.callee.relative_entry, parameter_details));
                         } else if (!state.written) {
                             state.input = true;
                         }
@@ -1064,6 +1139,94 @@ normalize_snapshot_proof_instructions(std::span<const core::Instruction> source_
     return normalized;
 }
 
+/// Reports whether a p-code operation consumes its operands as integer values rather than floating-point values.
+/// @param opcode P-code operation immediately following the direct call.
+/// @return True for an operation whose register input establishes integer-result use.
+[[nodiscard]] inline bool is_integer_scalar_result_use(core::PcodeOpcode opcode) {
+    using enum core::PcodeOpcode;
+    switch (opcode) {
+        case int_equal:
+        case int_not_equal:
+        case int_sless:
+        case int_sless_equal:
+        case int_less:
+        case int_less_equal:
+        case int_zext:
+        case int_sext:
+        case int_add:
+        case int_sub:
+        case int_carry:
+        case int_scarry:
+        case int_sborrow:
+        case int_two_comp:
+        case int_negate:
+        case int_xor:
+        case int_and:
+        case int_or:
+        case int_left:
+        case int_right:
+        case int_sright:
+        case int_mult:
+        case int_div:
+        case int_sdiv:
+        case int_rem:
+        case int_srem:
+        case bool_negate:
+        case bool_xor:
+        case bool_and:
+        case bool_or:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// Proves that a direct call's unknown-width return is consumed as an integer in its immediate fallthrough.
+/// @param target Caller prototype and ordered p-code body containing the direct callsite.
+/// @param callee Same-image callee whose return is being classified.
+/// @param return_size Bounded callee return width that must fit in the caller's integer RAX/EAX read.
+/// @return True only when the contiguous next instruction consumes those low result bits in integer p-code.
+/// @pre The caller and callee identities use the same image-relative address base.
+[[nodiscard]] inline bool
+proves_immediate_integer_return_use(const core::contracts::TraceTestSnapshotTarget& target,
+                                    const core::contracts::TraceTestSnapshotCallTarget& callee,
+                                    std::uint32_t return_size) {
+    if (return_size == 0U || return_size > sizeof(std::uint32_t) ||
+        target.function.key.entry.offset < target.identity.relative_entry)
+        return false;
+    const auto image_base = target.function.key.entry.offset - target.identity.relative_entry;
+    for (const auto& callsite : target.instructions) {
+        if (callsite.flow.kind != core::FlowKind::call || !callsite.flow.target || callsite.length == 0U ||
+            callsite.flow.target->offset < image_base ||
+            callsite.flow.target->offset - image_base != callee.identity.relative_entry ||
+            callsite.key.address.offset > std::numeric_limits<std::uint64_t>::max() - callsite.length)
+            continue;
+
+        // The use must be at the machine-level fallthrough, before any later control-flow path can obscure its origin.
+        const auto fallthrough = callsite.key.address.offset + callsite.length;
+        const auto next_instruction =
+            std::ranges::find(target.instructions, fallthrough,
+                              [](const core::Instruction& instruction) { return instruction.key.address.offset; });
+        if (next_instruction == target.instructions.end())
+            continue;
+        for (const auto& operation : next_instruction->pcode.operations) {
+            const bool reads_return_register =
+                std::ranges::any_of(operation.inputs, [return_size](const core::StorageLocation& input) {
+                    return input.space.name() == "register" && input.offset == 0U && input.size >= return_size &&
+                           input.size <= sizeof(std::uint32_t);
+                });
+            if (reads_return_register && is_integer_scalar_result_use(operation.opcode))
+                return true;
+
+            // A write before an integer read destroys the call result and cannot establish its return class.
+            if (operation.output && operation.output->space.name() == "register" && operation.output->offset == 0U &&
+                operation.output->size == return_size)
+                break;
+        }
+    }
+    return false;
+}
+
 /// Fills only absent direct-callee locations when the containing target proves the Windows x64 default ABI.
 /// @param target Parent target that establishes the same-image Windows x64 execution contract.
 /// @param callee Direct-call metadata whose missing convention or positional register locations may be recovered.
@@ -1117,9 +1280,12 @@ inline void infer_default_windows_x64_callee_storage(const core::contracts::Trac
     if (!signature.return_storage.empty() || signature.return_type.empty())
         return;
     const auto& return_type = callee.return_type;
-    const bool integer_return =
-        return_type.kind == core::DataTypeKind::boolean || return_type.kind == core::DataTypeKind::signed_integer ||
-        return_type.kind == core::DataTypeKind::unsigned_integer || return_type.kind == core::DataTypeKind::enumeration;
+    const bool integer_return = return_type.kind == core::DataTypeKind::boolean ||
+                                return_type.kind == core::DataTypeKind::signed_integer ||
+                                return_type.kind == core::DataTypeKind::unsigned_integer ||
+                                return_type.kind == core::DataTypeKind::enumeration ||
+                                (return_type.kind == core::DataTypeKind::unknown &&
+                                 proves_immediate_integer_return_use(target, callee, return_type.size));
     const bool floating_return = return_type.kind == core::DataTypeKind::floating_point &&
                                  (return_type.size == sizeof(float) || return_type.size == sizeof(double));
     const bool pointer_return =
@@ -1211,10 +1377,12 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
         plan.returns_void = true;
         return plan;
     }
+    const bool unknown_integer_return = callee.return_type.kind == core::DataTypeKind::unknown &&
+                                        proves_immediate_integer_return_use(target, callee, callee.return_type.size);
     const bool integer_return = callee.return_type.kind == core::DataTypeKind::boolean ||
                                 callee.return_type.kind == core::DataTypeKind::signed_integer ||
                                 callee.return_type.kind == core::DataTypeKind::unsigned_integer ||
-                                callee.return_type.kind == core::DataTypeKind::enumeration;
+                                callee.return_type.kind == core::DataTypeKind::enumeration || unknown_integer_return;
     const bool floating_return =
         callee.return_type.kind == core::DataTypeKind::floating_point &&
         (callee.return_type.size == sizeof(float) || callee.return_type.size == sizeof(double));
@@ -1232,14 +1400,176 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
         signature.return_storage.front().space.name() != "register" ||
         signature.return_storage.front().offset != return_register_offset ||
         signature.return_storage.front().size != return_size)
-        return unsupported("The direct callee return is neither a supported integer/XMM scalar nor a normalized "
-                           "object pointer in the Windows x64 return register.");
+        return unsupported(unknown_integer_return
+                               ? "The direct callee return's inferred integer register does not match its bounded "
+                                 "return width and analyzed return storage."
+                               : "The direct callee return is neither a supported integer/XMM scalar nor a "
+                                 "normalized object pointer in the Windows x64 return register. If its analyzed "
+                                 "kind is unknown, the caller must immediately consume the returned low bits from "
+                                 "RAX/EAX in an integer p-code operation to prove the return class.");
     plan.return_fingerprint = signature.return_type.value();
     plan.return_size = return_size;
     plan.returns_pointer = pointer_return;
     plan.returns_float = floating_return;
     plan.return_pointee_size = pointer_return ? callee.return_type.pointee_size : 0U;
     return plan;
+}
+
+/// Names a canonical type category in user-facing ABI diagnostics.
+/// @param kind Type category reported by the analyzed ABI descriptor.
+/// @return Stable lowercase category name that does not depend on enum numeric values.
+[[nodiscard]] inline std::string snapshot_type_kind_name(core::DataTypeKind kind) {
+    switch (kind) {
+        case core::DataTypeKind::void_type:
+            return "void";
+        case core::DataTypeKind::boolean:
+            return "boolean";
+        case core::DataTypeKind::signed_integer:
+            return "signed_integer";
+        case core::DataTypeKind::unsigned_integer:
+            return "unsigned_integer";
+        case core::DataTypeKind::floating_point:
+            return "floating_point";
+        case core::DataTypeKind::pointer:
+            return "pointer";
+        case core::DataTypeKind::array:
+            return "array";
+        case core::DataTypeKind::structure:
+            return "structure";
+        case core::DataTypeKind::union_type:
+            return "union";
+        case core::DataTypeKind::typedef_type:
+            return "typedef";
+        case core::DataTypeKind::enumeration:
+            return "enumeration";
+        case core::DataTypeKind::function_definition:
+            return "function_definition";
+        case core::DataTypeKind::unknown:
+            return "unknown";
+    }
+    return "invalid";
+}
+
+/// Adds the precise callsite and analyzed return facts to a direct-callee ABI rejection.
+/// @param target Caller whose direct call failed mock ABI validation.
+/// @param instruction Decoded CALL instruction associated with the rejection.
+/// @param callee Same-image callee metadata that supplied the rejected ABI.
+/// @param reason Nested ABI failure explaining the failed constraint.
+/// @return Bounded diagnostic text with addresses, type/storage facts, and the specific rejection reason.
+[[nodiscard]] inline std::string describe_direct_callee_abi_failure(
+    const core::contracts::TraceTestSnapshotTarget& target, const core::Instruction& instruction,
+    const core::contracts::TraceTestSnapshotCallTarget& callee, std::string_view reason) {
+    const auto address = std::format("0x{:x}", instruction.key.address.offset);
+    std::string relative_address = "unavailable";
+    if (target.function.key.entry.offset >= target.identity.relative_entry) {
+        const auto image_base = target.function.key.entry.offset - target.identity.relative_entry;
+        if (instruction.key.address.offset >= image_base)
+            relative_address = std::format("0x{:x}", instruction.key.address.offset - image_base);
+    }
+    const auto target_address =
+        instruction.flow.target ? std::format("0x{:x}", instruction.flow.target->offset) : std::string{"unavailable"};
+    const auto callee_module = std::filesystem::path{callee.identity.module}.filename().string();
+    // One shared spelling keeps declared ABI storage and fallthrough p-code facts directly comparable.
+    const auto describe_storage = [](const core::StorageLocation& location) {
+        return std::format("{}[0x{:x}]/{}B", location.space.name(), location.offset, location.size);
+    };
+    const auto bounded_metadata = [](std::string_view value) {
+        constexpr std::size_t maximum_metadata_length = 96U;
+        if (value.size() <= maximum_metadata_length)
+            return std::string{value};
+        return std::string{value.substr(0U, maximum_metadata_length)} + "...";
+    };
+    const auto describe_pcode = [&describe_storage](const core::Instruction& candidate) {
+        if (candidate.pcode.operations.empty())
+            return std::string{"missing"};
+        std::string detail;
+        // Keep the error useful for a faulty provider without allowing a malformed operation to bloat diagnostics.
+        const auto operation_count = std::min<std::size_t>(candidate.pcode.operations.size(), 3U);
+        for (std::size_t index = 0U; index < operation_count; ++index) {
+            if (index != 0U)
+                detail += ";";
+            const auto& operation = candidate.pcode.operations[index];
+            detail += core::pcode_opcode_name(operation.opcode);
+            if (operation.output)
+                detail += std::format(" out={}", describe_storage(*operation.output));
+            if (!operation.inputs.empty()) {
+                detail += " in=[";
+                const auto input_count = std::min<std::size_t>(operation.inputs.size(), 4U);
+                for (std::size_t input = 0U; input < input_count; ++input) {
+                    if (input != 0U)
+                        detail += ",";
+                    detail += describe_storage(operation.inputs[input]);
+                }
+                if (input_count < operation.inputs.size())
+                    detail += ",...";
+                detail += "]";
+            }
+        }
+        if (operation_count < candidate.pcode.operations.size())
+            detail += ";...";
+        return detail;
+    };
+    std::string return_storage = "none";
+    if (!callee.signature.return_storage.empty()) {
+        return_storage.clear();
+        for (std::size_t index = 0U; index < callee.signature.return_storage.size(); ++index) {
+            if (index != 0U)
+                return_storage += ",";
+            return_storage += describe_storage(callee.signature.return_storage[index]);
+        }
+    }
+    std::string fallthrough_detail = "unavailable";
+    const auto call_pcode = describe_pcode(instruction);
+    if (instruction.length != 0U &&
+        instruction.key.address.offset <= std::numeric_limits<std::uint64_t>::max() - instruction.length) {
+        const auto fallthrough_address = instruction.key.address.offset + instruction.length;
+        const auto fallthrough_instruction =
+            std::ranges::find(target.instructions, fallthrough_address,
+                              [](const core::Instruction& candidate) { return candidate.key.address.offset; });
+        if (fallthrough_instruction != target.instructions.end())
+            fallthrough_detail =
+                std::format("0x{:x}:p-code={}", fallthrough_address, describe_pcode(*fallthrough_instruction));
+    }
+    std::string parameter_details = "[";
+    const auto parameter_count = std::min<std::size_t>(
+        {callee.parameter_types.size(), callee.signature.parameters.size(), static_cast<std::size_t>(4U)});
+    for (std::size_t ordinal = 0U; ordinal < parameter_count; ++ordinal) {
+        if (ordinal != 0U)
+            parameter_details += ",";
+        const auto& parameter = callee.signature.parameters[ordinal];
+        parameter_details += std::format("#{}{{kind={},width={}B,type='{}',indirect={},storage=", ordinal,
+                                         snapshot_type_kind_name(callee.parameter_types[ordinal].kind),
+                                         callee.parameter_types[ordinal].size,
+                                         parameter.type.empty() ? "missing" : bounded_metadata(parameter.type.value()),
+                                         parameter.indirect ? "true" : "false");
+        if (parameter.storage.empty()) {
+            parameter_details += "none";
+        } else {
+            for (std::size_t index = 0U; index < parameter.storage.size(); ++index) {
+                if (index != 0U)
+                    parameter_details += ",";
+                parameter_details += describe_storage(parameter.storage[index]);
+            }
+        }
+        parameter_details += "}";
+    }
+    if (parameter_count < callee.parameter_types.size() || parameter_count < callee.signature.parameters.size())
+        parameter_details += parameter_count == 0U ? "..." : ",...";
+    parameter_details += "]";
+    const auto return_fingerprint = callee.signature.return_type.empty()
+                                        ? std::string{"missing"}
+                                        : bounded_metadata(callee.signature.return_type.value());
+    return std::format(
+        "Direct callee ABI rejected at CALL instruction {}/RVA {} (length {}, p-code={}, fallthrough={}): "
+        "caller='{}', targetAddress={}, callee='{}'+RVA 0x{:x}, architecture='{}', pointerWidth={}, "
+        "callingConvention='{}', argumentCount={}, parameterABI={}, "
+        "return={{kind={}, width={}B, type='{}', declaredStorage={}}}; reason: {}",
+        address, relative_address, instruction.length, call_pcode, fallthrough_detail,
+        bounded_metadata(target.function.name), target_address, bounded_metadata(callee_module),
+        callee.identity.relative_entry, bounded_metadata(target.architecture), target.pointer_width,
+        callee.signature.calling_convention.name.empty() ? "unknown" : callee.signature.calling_convention.name,
+        callee.parameter_types.size(), parameter_details, snapshot_type_kind_name(callee.return_type.kind),
+        callee.return_type.size, return_fingerprint, return_storage, reason);
 }
 
 /// Builds the supported ABI plan after canonicalizing native p-code memory encodings.
@@ -1444,8 +1774,8 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
             if (callee == target.call_targets.end())
                 return unsupported("A direct callee has no analyzed same-image prototype for typed mock replay.");
             if (auto callee_abi = validate_scalar_callee_abi(target, *callee); !callee_abi)
-                return unsupported("A direct callee is outside the supported scalar mock ABI: " +
-                                   callee_abi.error().message);
+                return unsupported(
+                    describe_direct_callee_abi_failure(target, instruction, *callee, callee_abi.error().message));
             if (instruction.length == 0U || instruction.key.address.offset < preferred_image_base)
                 return unsupported("A direct callsite has no bounded instruction length or image-relative address.");
             const auto call_site_rva = instruction.key.address.offset - preferred_image_base;

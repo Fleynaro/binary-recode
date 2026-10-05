@@ -1616,6 +1616,49 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
                item.message.find("not proven as an object root") != std::string::npos;
     }));
     EXPECT_FALSE(std::filesystem::exists(output_root / "snapshot_unproven_indirect_value"));
+
+    // An aggregate return remains outside the mock ABI; the diagnostic must identify the exact CALL and rejected
+    // callee descriptor so the analysis failure can be distinguished from trace or replay failures.
+    auto unsupported_callee_return =
+        make_direct_call_target(executable, output_root / "snapshot_unsupported_callee_return", caller_rva, callee_rva);
+    auto& unsupported_callee = unsupported_callee_return.call_targets.front();
+    unsupported_callee.signature.parameters.clear();
+    unsupported_callee.parameter_types.clear();
+    unsupported_callee.signature.return_type = core::DataTypeId{"snapshot_unsupported_return"};
+    unsupported_callee.return_type =
+        core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::structure, 16U, false};
+    core::contracts::TraceTestSnapshotRequest unsupported_callee_return_request;
+    unsupported_callee_return_request.trace_path = trace;
+    unsupported_callee_return_request.targets.push_back(std::move(unsupported_callee_return));
+    core::contracts::OperationContext unsupported_callee_return_context;
+    unsupported_callee_return_context.operation_id = core::OperationId{"snapshot-unsupported-callee-return"};
+    const auto unsupported_callee_return_result =
+        (*service)
+            ->create_function_test_snapshots(std::move(unsupported_callee_return_request),
+                                             std::move(unsupported_callee_return_context))
+            .get();
+    ASSERT_TRUE(unsupported_callee_return_result) << unsupported_callee_return_result.error().message;
+    ASSERT_EQ(unsupported_callee_return_result->targets.size(), 1U);
+    const auto& rejected_callee_target = unsupported_callee_return_result->targets.front();
+    ASSERT_EQ(rejected_callee_target.status, core::contracts::TraceTestSnapshotTargetStatus::unsupported);
+    ASSERT_FALSE(rejected_callee_target.diagnostics.empty());
+    const auto& callee_diagnostic = rejected_callee_target.diagnostics.front().message;
+    EXPECT_NE(callee_diagnostic.find(std::format("CALL instruction 0x{:x}", caller_rva)), std::string::npos)
+        << callee_diagnostic;
+    EXPECT_NE(callee_diagnostic.find("p-code=CALL, fallthrough="), std::string::npos) << callee_diagnostic;
+    EXPECT_NE(callee_diagnostic.find(std::format("fallthrough=0x{:x}:p-code=CALL", caller_rva + 1U)), std::string::npos)
+        << callee_diagnostic;
+    EXPECT_NE(callee_diagnostic.find(std::format("callee='{}'+RVA 0x{:x}", executable.filename().string(), callee_rva)),
+              std::string::npos)
+        << callee_diagnostic;
+    EXPECT_NE(callee_diagnostic.find("architecture='x86:LE:64:default', pointerWidth=64"), std::string::npos)
+        << callee_diagnostic;
+    EXPECT_NE(callee_diagnostic.find("argumentCount=0, parameterABI=[]"), std::string::npos) << callee_diagnostic;
+    EXPECT_NE(callee_diagnostic.find("return={kind=structure, width=16B, type='snapshot_unsupported_return', "
+                                     "declaredStorage=none}"),
+              std::string::npos)
+        << callee_diagnostic;
+    EXPECT_NE(callee_diagnostic.find("reason:"), std::string::npos) << callee_diagnostic;
     std::filesystem::remove_all(output_root, ignored);
 #endif
 }

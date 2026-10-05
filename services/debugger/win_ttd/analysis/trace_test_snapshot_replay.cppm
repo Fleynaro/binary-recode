@@ -768,6 +768,7 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
             }));
         const auto return_rva = return_address >= owner_target.module_base ? return_address - owner_target.module_base
                                                                            : std::numeric_limits<std::uint64_t>::max();
+        const SnapshotMockCallPlan* matched_call_site{};
         if (owner_target.abi_plan) {
             auto call_site =
                 std::ranges::find_if(owner_target.abi_plan->mock_calls, [&](const SnapshotMockCallPlan& candidate) {
@@ -789,6 +790,7 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
                     call_site = first_for_callee;
             }
             if (call_site != owner_target.abi_plan->mock_calls.end()) {
+                matched_call_site = std::addressof(*call_site);
                 frame.call_site_rva = call_site->call_site_rva;
                 frame.effect_ranges_by_argument = call_site->effects_by_argument;
                 frame.effect_ranges_by_global = call_site->effects_by_global;
@@ -808,9 +810,18 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
         for (std::size_t ordinal = 0U; ordinal < callee->second.abi.parameter_sizes.size(); ++ordinal) {
             const auto value = argument_register_value(context.Amd64Context, ordinal,
                                                        callee->second.abi.parameter_floating_point[ordinal]);
-            const auto pointee_size = ordinal < callee->second.abi.pointer_pointee_sizes.size()
-                                          ? callee->second.abi.pointer_pointee_sizes[ordinal]
-                                          : 0U;
+            auto pointee_size = ordinal < callee->second.abi.pointer_pointee_sizes.size()
+                                    ? callee->second.abi.pointer_pointee_sizes[ordinal]
+                                    : 0U;
+            const bool pcode_proven_pointer =
+                matched_call_site && std::ranges::find(matched_call_site->pcode_proven_pointer_arguments,
+                                                       static_cast<std::uint32_t>(ordinal)) !=
+                                         matched_call_site->pcode_proven_pointer_arguments.end();
+            if (pointee_size == 0U && pcode_proven_pointer) {
+                // The callee prototype may call an address-shaped parameter an integer; callsite provenance proves
+                // that this dynamic register value aliases a captured root, so normalize one byte to that object.
+                pointee_size = 1U;
+            }
             if (pointee_size == 0U) {
                 frame.call.arguments.push_back(core::SnapshotValue{
                     .kind = core::SnapshotValueKind::scalar,
@@ -1281,6 +1292,7 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
             target.abi_plan = std::move(*plan);
             if (target.abi_plan->inferred_parameter_storage_count > 0U || target.abi_plan->inferred_return_storage ||
                 target.abi_plan->inferred_pcode_pointer_root_count > 0U ||
+                target.abi_plan->inferred_pcode_mock_pointer_argument_count > 0U ||
                 target.abi_plan->inferred_opaque_pointer_return) {
                 // This bounded debug record shows inferred ABI locations and p-code-proven address roots/returns
                 // without exporting target identity, source text, or invocation argument values.
@@ -1296,6 +1308,9 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
                         recode::runtime::telemetry::Field{
                             "recode.trace_test_snapshot.inferred_pcode_pointer_root_count",
                             static_cast<std::int64_t>(target.abi_plan->inferred_pcode_pointer_root_count)},
+                        recode::runtime::telemetry::Field{
+                            "recode.trace_test_snapshot.inferred_pcode_mock_pointer_argument_count",
+                            static_cast<std::int64_t>(target.abi_plan->inferred_pcode_mock_pointer_argument_count)},
                         recode::runtime::telemetry::Field{"recode.trace_test_snapshot.inferred_opaque_pointer_return",
                                                           target.abi_plan->inferred_opaque_pointer_return}});
             }

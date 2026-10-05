@@ -124,6 +124,8 @@ struct SnapshotMockCallPlan {
     std::uint64_t return_rva{};
     /// Stable callee identity used by function_reference in the generated test.
     core::SnapshotFunctionIdentity callee;
+    /// Parameter ordinals whose eight-byte values caller p-code proves alias a captured object/global root.
+    std::vector<std::uint32_t> pcode_proven_pointer_arguments;
     /// Caller-observed byte ranges keyed by the callee's pointer-argument ordinal.
     std::map<std::uint32_t, std::vector<SnapshotMemoryRangePlan>> effects_by_argument;
     /// Caller-observed module-global bytes keyed by their stable image-relative root RVA.
@@ -148,6 +150,8 @@ struct ScalarAbiPlan {
     std::vector<bool> opaque_pointer_root_arguments;
     /// Counts positional scalar values promoted to object roots after fixed-offset p-code proves address use.
     std::uint32_t inferred_pcode_pointer_root_count{};
+    /// Counts direct-callee arguments promoted to pointers only after callsite p-code proves a caller-root alias.
+    std::uint32_t inferred_pcode_mock_pointer_argument_count{};
     /// Canonical pointee type identities paired with pointer arguments.
     std::vector<std::string> pointer_pointee_fingerprints;
     /// Minimum allocation alignments for pointee objects, bounded by analyzed type metadata.

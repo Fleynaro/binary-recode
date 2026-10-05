@@ -158,6 +158,18 @@ std::int32_t snapshot_zero_argument_mock_function(std::int32_t input, SnapshotOu
     output->value = mock();
     return output->value;
 }
+
+/// Calls a recovered pointer-taking callee with no edited arguments and consumes its recorded object effect.
+/// @param input Entry value materialized from the snapshot and unused by this omitted-argument call fixture.
+/// @param output Arena-backed object whose value is restored from the recorded mock effect.
+/// @return The effect-written object value, proving the runtime resolves a trace-only pointer into its arena.
+std::int32_t snapshot_zero_argument_mock_effect_function(std::int32_t input, SnapshotOutput* output) {
+    static_cast<void>(input);
+    const auto mock =
+        function_reference<std::int32_t (*)(SnapshotOutput*)>(TargetAddress::main_executable(snapshot_mock_rva));
+    static_cast<void>(mock());
+    return output->value;
+}
 /// Skips a recorded callee while writing the expected result directly to isolate call-consumption validation.
 /// @param input Entry value materialized from the snapshot and unused by this intentional omission fixture.
 /// @param output Arena-backed output object written to the expected boundary value without invoking its mock.
@@ -771,6 +783,21 @@ TEST(PatchSdkSnapshotRuntimeTests, ReplaysZeroArgumentCallAgainstRecoveredCallee
     auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
 
     EXPECT_EQ(runtime->run(&snapshot_zero_argument_mock_function), 47);
+}
+
+/// Verifies recorded pointer-backed effects still reach the isolated object when decompiled call syntax omits args.
+TEST(PatchSdkSnapshotRuntimeTests, AppliesRecordedPointerEffectToZeroArgumentCallObject) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        document["mockCalls"][0]["result"] = nlohmann::ordered_json{
+            {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {7U, 0U, 0U, 0U}}, {"object", nullptr}};
+        document["mockCalls"][0]["effects"][0]["bytes"] = {40U, 0U, 0U, 0U};
+        document["expectedOutputs"][0]["bytes"] = {40U, 0U, 0U, 0U};
+        document["expectedReturn"]["bytes"] = {40U, 0U, 0U, 0U};
+    });
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+
+    EXPECT_EQ(runtime->run(&snapshot_zero_argument_mock_effect_function), 40);
 }
 /// Verifies repeated calls to one function identity consume their corresponding effects by ordinal.
 TEST(PatchSdkSnapshotRuntimeTests, ReplaysRepeatedMockCallsInRecordedOrder) {
