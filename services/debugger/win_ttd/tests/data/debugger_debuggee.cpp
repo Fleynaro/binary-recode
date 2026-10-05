@@ -104,6 +104,8 @@ extern "C" void snapshot_offset_subtract(unsigned long long address_bits, unsign
 extern "C" unsigned int snapshot_callback_mask(unsigned int value) noexcept;
 /// Links an optimized wrapper that tail-jumps indirectly to the scalar callback body.
 extern "C" unsigned int snapshot_callback_tail_jump(unsigned int value) noexcept;
+/// Links the exported target whose direct terminal JMP is modeled as an isolated same-image mock.
+extern "C" void snapshot_direct_tail_jump(unsigned int* value) noexcept;
 /// Links the recursive scalar target from the separately compiled snapshot fixture.
 extern "C" unsigned int snapshot_recursive_sum(unsigned int value) noexcept;
 /// Links the XMM-register fixture used to validate binary64 argument and return capture.
@@ -284,6 +286,9 @@ extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) 
     g_snapshot_callback_sink = mask_callback(0x12345678U);
     // The optimized wrapper replaces its own return boundary with an indirect jump to the same callback target.
     g_snapshot_callback_tail_jump_sink = snapshot_callback_tail_jump(0x2468ACE0U);
+    std::uint32_t snapshot_direct_tail_value = 5U;
+    snapshot_direct_tail_jump(&snapshot_direct_tail_value);
+    g_snapshot_sink = snapshot_direct_tail_value;
     g_snapshot_recursive_sink = snapshot_recursive_sum(3U);
     g_snapshot_float_sink = snapshot_add_float(2.0, 1.0);
     unsigned int snapshot_indexed_values[4]{6U, 9U, 12U, 15U};

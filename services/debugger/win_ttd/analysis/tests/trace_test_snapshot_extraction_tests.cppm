@@ -959,6 +959,91 @@ make_call_effect_target(const std::filesystem::path& executable, const std::file
     };
 }
 
+/// Builds a memory-writing target whose final direct JMP transfers to a same-image void helper.
+/// The caller and callee use the same pointer register so replay can capture the callee input at target entry.
+/// @param executable Fixture image used to derive stable caller and callee identities.
+/// @param output_directory Isolated destination for the target invocation snapshot.
+/// @param function_rva Exported target function entry in the fixture image.
+/// @param callee_rva Exported helper reached by the target's terminal direct JMP.
+/// @return A pointer-backed target whose terminal tail mock owns the final object bytes.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_terminal_tail_jump_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                               std::uint64_t function_rva, std::uint64_t callee_rva) {
+    namespace core = recode::core;
+    const core::Address entry{core::AddressSpaceId{"ram"}, function_rva};
+    const auto pointer_type = core::contracts::TraceTestSnapshotAbiType{
+        .kind = core::DataTypeKind::pointer,
+        .size = 8U,
+        .pointee_kind = core::DataTypeKind::unsigned_integer,
+        .pointee_size = 4U,
+        .pointee_alignment = 4U,
+        .pointee_fingerprint = "u32",
+    };
+    const core::FunctionSignature callee_signature{
+        .parameters = {core::FunctionParameter{.name = "value",
+                                               .type = core::DataTypeId{"u32*"},
+                                               .storage = {core::StorageLocation{"register", 8U, 8U}},
+                                               .ordinal = 0U}},
+        .return_type = core::DataTypeId{"void"},
+        .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+    };
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-direct-tail-jump"}, entry};
+    function.name = "snapshot_direct_tail_jump";
+    function.signature = core::FunctionSignature{
+        .parameters = callee_signature.parameters,
+        .return_type = core::DataTypeId{"void"},
+        .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+    };
+
+    const core::StorageLocation pointer_register{"register", 8U, 8U};
+    const core::StorageLocation initial_value{"const", 31U, 4U};
+    core::Instruction initialize;
+    initialize.key = {core::EntityId{"snapshot-direct-tail-jump-store"}, entry};
+    initialize.length = 1U;
+    initialize.architecture = "x86:LE:64:default";
+    initialize.provenance = "sleigh-fixture-contract";
+    initialize.pcode.instruction = entry;
+    initialize.pcode.operations = {
+        core::PcodeOp{
+            core::PcodeOpcode::store, std::nullopt, {pointer_register, initial_value}, core::AddressSpaceId{"ram"}},
+    };
+
+    core::Instruction tail_jump;
+    tail_jump.key = {core::EntityId{"snapshot-direct-tail-jump-transfer"},
+                     core::Address{core::AddressSpaceId{"ram"}, function_rva + 6U}};
+    tail_jump.length = 5U;
+    tail_jump.architecture = "x86:LE:64:default";
+    tail_jump.provenance = "sleigh-fixture-contract";
+    tail_jump.pcode.instruction = tail_jump.key.address;
+    tail_jump.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", callee_rva, 8U}}},
+    };
+    tail_jump.flow.kind = core::FlowKind::branch;
+    tail_jump.flow.target = core::Address{core::AddressSpaceId{"ram"}, callee_rva};
+    tail_jump.flow.has_fallthrough = false;
+    tail_jump.flow.terminal = true;
+
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), function_rva},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_direct_tail_jump(u32*)->void-v1",
+        .parameter_types = {pointer_type},
+        .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::void_type, 0U, false},
+        .call_targets = {core::contracts::TraceTestSnapshotCallTarget{
+            .identity = {executable.filename().string(), callee_rva},
+            .signature = callee_signature,
+            .parameter_types = {pointer_type},
+            .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::void_type, 0U, false},
+        }},
+        .instructions = {std::move(initialize), std::move(tail_jump)},
+        .snapshot_directory = output_directory,
+    };
+}
 /// Describes a two-call scalar target so real TTD replay proves call ordinals and returns are captured at boundaries.
 /// @param executable Fixture PE image used to derive stable caller and callee identities.
 /// @param output_directory Isolated destination for the caller's invocation snapshots.
@@ -1158,6 +1243,8 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     const auto concurrent_helper_rva = snapshot_fixture_rva(executable, "snapshot_concurrent_wait");
     const auto effect_target_rva = snapshot_fixture_rva(executable, "snapshot_observe_external_effect");
     const auto effect_callee_rva = snapshot_fixture_rva(executable, "snapshot_external_mutate");
+    const auto direct_tail_target_rva = snapshot_fixture_rva(executable, "snapshot_direct_tail_jump");
+    const auto direct_tail_callee_rva = snapshot_fixture_rva(executable, "snapshot_direct_tail_effect");
     ASSERT_NE(scalar_rva, 0U);
     ASSERT_NE(integer_address_rva, 0U);
     ASSERT_NE(callback_mask_rva, 0U);
@@ -1178,6 +1265,8 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     ASSERT_NE(concurrent_helper_rva, 0U);
     ASSERT_NE(effect_target_rva, 0U);
     ASSERT_NE(effect_callee_rva, 0U);
+    ASSERT_NE(direct_tail_target_rva, 0U);
+    ASSERT_NE(direct_tail_callee_rva, 0U);
 
     const auto unique_suffix = std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64());
     const auto output_root = std::filesystem::temp_directory_path() / ("recode-snapshot-test-" + unique_suffix);
@@ -1210,23 +1299,25 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
         make_opaque_integer_address_target(executable, output_root / "snapshot_offset_subtract", integer_address_rva);
     auto callback_mask =
         make_callback_mask_target(executable, output_root / "snapshot_callback_mask", callback_mask_rva);
+    auto direct_tail_jump = make_terminal_tail_jump_target(executable, output_root / "snapshot_direct_tail_jump",
+                                                           direct_tail_target_rva, direct_tail_callee_rva);
     core::contracts::TraceTestSnapshotRequest request{
         .trace_path = trace,
         .targets = {std::move(scalar), std::move(recursive), std::move(caller), std::move(callee),
                     std::move(unsupported), std::move(pointer), std::move(write_before_read), std::move(global),
                     std::move(call_effect), std::move(nested_pointer), std::move(pointer_return), std::move(floating),
                     std::move(indexed), std::move(concurrent_global), std::move(integer_address),
-                    std::move(callback_mask)}};
+                    std::move(callback_mask), std::move(direct_tail_jump)}};
     core::contracts::OperationContext context;
     context.operation_id = core::OperationId{"snapshot-extraction-test"};
     const auto service = create_win_ttd_function_test_snapshot_service();
     ASSERT_TRUE(service) << service.error().message;
     const auto result = (*service)->create_function_test_snapshots(std::move(request), std::move(context)).get();
     ASSERT_TRUE(result) << result.error().message;
-    ASSERT_EQ(result->targets.size(), 16U);
-    EXPECT_EQ(result->targets_processed, 16U);
-    EXPECT_EQ(result->invocations_scanned, 22U);
-    EXPECT_EQ(result->snapshots_created, 17U);
+    ASSERT_EQ(result->targets.size(), 17U);
+    EXPECT_EQ(result->targets_processed, 17U);
+    EXPECT_EQ(result->invocations_scanned, 23U);
+    EXPECT_EQ(result->snapshots_created, 18U);
     EXPECT_EQ(result->invocations_unsupported, 5U);
 
     const auto& scalar_result = result->targets[0];
@@ -1310,6 +1401,36 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
             EXPECT_EQ(return_bytes[byte], (expected_return >> (byte * 8U)) & 0xffU);
         }
     }
+
+    // The target is entered through a real CALL, then its final JMP has no TTD call event. The synthetic mock must
+    // still capture the unchanged pointer argument and final callee effect at the target's original return PC.
+    const auto& direct_tail_result = result->targets[16];
+    ASSERT_EQ(direct_tail_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (direct_tail_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                                   : direct_tail_result.diagnostics.front().message);
+    ASSERT_EQ(direct_tail_result.invocations_scanned, 1U);
+    ASSERT_EQ(direct_tail_result.snapshots_created, 1U);
+    ASSERT_EQ(direct_tail_result.snapshot_files.size(), 1U);
+    std::ifstream direct_tail_stream{
+        output_root / "snapshot_direct_tail_jump" / direct_tail_result.snapshot_files.front(), std::ios::binary};
+    ASSERT_TRUE(direct_tail_stream.good());
+    const auto direct_tail_snapshot = nlohmann::json::parse(
+        std::string{std::istreambuf_iterator<char>{direct_tail_stream}, std::istreambuf_iterator<char>{}});
+    ASSERT_EQ(direct_tail_snapshot.at("mockCalls").size(), 1U);
+    const auto& tail_mock = direct_tail_snapshot.at("mockCalls")[0];
+    EXPECT_EQ(tail_mock.at("callee").at("relativeEntry"), direct_tail_callee_rva);
+    EXPECT_EQ(tail_mock.at("callOrdinal"), 0U);
+    ASSERT_EQ(tail_mock.at("arguments").size(), 1U);
+    EXPECT_EQ(tail_mock.at("arguments")[0].at("kind"), "object_pointer");
+    EXPECT_EQ(tail_mock.at("arguments")[0].at("object").at("objectId"), 1U);
+    ASSERT_EQ(tail_mock.at("effects").size(), 1U);
+    EXPECT_EQ(tail_mock.at("effects")[0].at("path").at("root").at("kind"), "mock_argument");
+    EXPECT_EQ(tail_mock.at("effects")[0].at("path").at("root").at("callOrdinal"), 0U);
+    EXPECT_EQ(tail_mock.at("effects")[0].at("path").at("root").at("callArgumentIndex"), 0U);
+    EXPECT_EQ(tail_mock.at("effects")[0].at("bytes")[0], 73U);
+    ASSERT_EQ(direct_tail_snapshot.at("expectedOutputs").size(), 1U);
+    EXPECT_EQ(direct_tail_snapshot.at("expectedOutputs")[0].at("bytes")[0], 73U);
+    EXPECT_TRUE(direct_tail_snapshot.at("expectedReturn").is_null());
 
     const auto& recursive_result = result->targets[1];
     ASSERT_EQ(recursive_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)

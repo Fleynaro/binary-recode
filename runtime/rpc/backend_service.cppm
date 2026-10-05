@@ -512,10 +512,20 @@ private:
         auto return_type = type_for(signature.return_type.value());
         std::vector<core::contracts::TraceTestSnapshotCallTarget> call_targets;
         std::set<std::uint64_t> included_callees;
+        const auto terminal_instruction = std::ranges::max_element(
+            instructions, {}, [](const core::Instruction& instruction) { return instruction.key.address.offset; });
         for (const auto& instruction : instructions) {
-            if ((instruction.flow.kind != core::FlowKind::call &&
-                 instruction.flow.kind != core::FlowKind::conditional_call) ||
-                !instruction.flow.target)
+            const bool is_direct_call = instruction.flow.kind == core::FlowKind::call ||
+                                        instruction.flow.kind == core::FlowKind::conditional_call;
+            // Only the final unconditional same-image branch can be a tail dependency; internal branches remain
+            // control flow and must not be mistaken for calls while collecting analyzed callee prototypes.
+            const bool is_terminal_tail_jump = terminal_instruction != instructions.end() &&
+                                               std::addressof(instruction) == std::addressof(*terminal_instruction) &&
+                                               instruction.flow.kind == core::FlowKind::branch &&
+                                               instruction.flow.terminal && !instruction.flow.has_fallthrough &&
+                                               instruction.flow.target &&
+                                               instruction.flow.target->space == function.key.entry.space;
+            if ((!is_direct_call && !is_terminal_tail_jump) || !instruction.flow.target)
                 continue;
             const auto callee = query->function_at(*instruction.flow.target);
             if (!callee || callee->key.entry.offset < query_state_.preferred_image_base)

@@ -75,7 +75,7 @@ The extractor first makes a conservative static plan from the analyzed function 
 - Where are the function's parameters and return value stored under the ABI?
 - Does a value passed in a register actually flow into a memory address?
 - Which pointer and global paths can be named without storing a process-specific address?
-- Which direct calls can be represented as ordered mocks?
+- Which direct CALLs and proven terminal tail JMPs can be represented as ordered mocks?
 - Which byte ranges are inputs, outputs, or mock effects?
 
 TTD supplies dynamic values. Low P-code supplies static evidence about data flow and effective addresses. The extractor does not execute p-code as a substitute program, and it does not build High P-code or a decompiler-generated replacement for the function. It uses a bounded proof over p-code for the machine instructions. An eight-byte value is not assumed to be a pointer just because its width is eight bytes or its displayed type is **undefined8**, **int8**, or **uint8**. A pointer-like root must be proven to reach a memory address in a supported form.
@@ -84,7 +84,7 @@ The production snapshot adapter currently targets little-endian Windows x64 with
 
 When a recovered prototype omits storage annotations or marks the convention unknown, the proof can derive the normal positional Windows x64 storage from type and parameter order. Explicit storage is authoritative and must agree with the ABI. Some unknown or integer-typed parameters become object roots only when p-code proves that their positional value is used as an address. The SDK can then pass an arena address as integer bits while retaining the edited source's integer type.
 
-The proof is narrower for functions with memory accesses. Such functions must have a supported straight-line memory path. Fixed field offsets, nested pointer paths, direct module-global addresses, and bounded affine array offsets can be represented. An affine array offset is derived from one integer argument multiplied by a positive stride and adjusted by a constant displacement; the actual index must be nonnegative and stay inside the bounded object. Arbitrary dynamic pointer tables or unbounded address arithmetic cannot safely become a portable object graph and are rejected.
+The proof is narrower for functions with memory accesses. Such functions must have a supported straight-line memory path, except for one verified terminal direct tail JMP to a same-image callee. Fixed field offsets, nested pointer paths, direct module-global addresses, and bounded affine array offsets can be represented. An affine array offset is derived from one integer argument multiplied by a positive stride and adjusted by a constant displacement; the actual index must be nonnegative and stay inside the bounded object. Arbitrary dynamic pointer tables or unbounded address arithmetic cannot safely become a portable object graph and are rejected.
 
 ### 3. Find each invocation and pair its entry with the right return
 
@@ -116,17 +116,17 @@ Direct module globals can be roots when an instruction's address directly resolv
 
 ### 5. Turn supported direct callees into ordered mocks
 
-The tested function's own logic remains the function that will run in the SDK test. A direct call from that function to another analyzed function in the same image is treated as an external boundary: the original callee is not called in the test. Instead, the trace records:
+The tested function's own logic remains the function that will run in the SDK test. A direct CALL from that function to another analyzed function in the same image is treated as an external boundary: the original callee is not called in the test. A proven terminal direct tail JMP to an analyzed same-image function uses the same mock record, even though TTD reports no call event for the JMP. Instead, the trace records:
 
 - the callee's stable module/RVA identity;
 - the call ordinal within the tested invocation and its occurrence among calls to that callee;
-- the callee arguments observed at the call boundary;
+- the callee arguments observed at the call boundary. For a terminal direct tail JMP, static proof requires these arguments to occupy unchanged Windows x64 positional registers from the tested function entry; replay captures them before the target body runs;
 - the immediate return value;
-- memory bytes that the caller later observes as effects of that call.
+- memory bytes that the caller later observes as effects of that call. For a terminal tail JMP, the target's proven output ranges are recorded at the shared return boundary as the tail mock effects.
 
 The test routes the edited call through **function_reference** and supplies the recorded result. Calls are matched by stable identity and recorded order, not by loaded address or source line. A callsite address can appear as diagnostic provenance, but it is not the replay key.
 
-A mock effect is not a dump of every byte the callee happened to write. It contains only bytes the caller later reads, and only when the extractor can prove that those bytes belong to a pointer argument or supported global at that call boundary. The test applies those bytes immediately before the mock returns. The caller then sees the same state it saw after the real callee returned.
+A direct-CALL mock effect is not a dump of every byte the callee happened to write. It contains only bytes the caller later reads, and only when the extractor can prove that those bytes belong to a pointer argument or supported global at that call boundary. A terminal tail-JMP has no separate caller instructions after the callee, so its mock effects cover the target's already-proven output ranges and carry the final bytes observed at the shared target/callee return. The test applies those bytes when the edited function reaches its function_reference call. The caller then sees the same state it saw after the real callee returned.
 
 The trace may show ABI arguments to a callee even when the edited C++ call has no explicit arguments, for example because the decompiler omitted a callee prototype. In that case:
 
@@ -281,7 +281,7 @@ Each file describes exactly one target invocation. Schema version 1.0 is the cur
 | **objects** | Arena allocation descriptions: invocation-local object ID, byte size, alignment, and stable aliases. |
 | **pointerEdges** | Pointer fields connecting objects, including explicit null edges. They preserve shared aliases without saving original pointer bits. |
 | **inputs** | Read-before-write bytes that must be present at function entry. Each item is a normalized path plus bytes. |
-| **mockCalls** | Ordered same-image direct calls to replace. Each has callee identity, call order, captured callee arguments, result, completion, and modeled effects. |
+| **mockCalls** | Ordered same-image direct CALLs and proven terminal tail JMPs to replace. Each has callee identity, call order, captured callee arguments, result, completion, and modeled effects. |
 | **expectedOutputs** | Final target-owned memory bytes. These are compared after execution and are never injected at entry. |
 | **expectedReturn** | Expected scalar, null pointer, or normalized object pointer. It is null for a void return. |
 | **diagnostics** | Stable error code, message, and remediation for unsupported or non-hermetic records. Runnable records have no diagnostics. |
@@ -589,6 +589,28 @@ A static return PC can occur at several recursive depths. Matching only by addre
 
 An indirect tail jump may enter a selected function without an ordinary CALL event. On the supported Windows x64 stack shape, the extractor uses the return PC already on the stack. If the slot cannot be read or does not identify a valid boundary, the extractor rejects the invocation instead of fabricating an interval.
 
+### Terminal direct tail JMPs
+
+A function can finish with a direct JMP to another same-image function. TTD reports callbacks for CALL, RET, and indirect jumps, but a direct JMP is not a call event. The extractor therefore cannot wait for a dynamic call-entry callback to learn the tail callee arguments.
+
+For the narrow supported case, the proof establishes that the function is a straight-line body ending in one unconditional direct JMP, the destination has an analyzed same-image prototype, the target and callee return ABIs match, and every callee argument uses the same positional register as an unchanged target-entry argument. The extractor opens a pending tail mock when the tested function is entered, before those arguments can be overwritten. The callee RET reaches the original caller return PC, which closes both the mock and the tested function interval.
+
+~~~mermaid
+sequenceDiagram
+    participant Caller as Original caller
+    participant Target as Tested function
+    participant Callee as Tail-JMP callee
+    participant TTD as Snapshot replay
+    Caller->>Target: CALL (ordinary entry boundary)
+    TTD->>TTD: Capture target inputs and prepare tail mock
+    Target->>Target: Run proven straight-line prefix
+    Target->>Callee: JMP (no TTD call callback)
+    Callee->>Callee: Run original callee in the recorded trace
+    Callee-->>Caller: RET to original caller's return PC
+    TTD->>TTD: Capture mock result/effects and finish target outputs
+~~~
+
+Because there is no code in the caller after a terminal tail transfer, the tail mock effect plan uses the target's statically proven output ranges and captures their final trace bytes at the shared return boundary. The SDK still dispatches the edited source's function_reference and applies those effects in isolation. Conditional branches, indirect terminal jumps, self tail-recursion, a changed or computed callee argument register, mismatched return ABIs, and bodies with ambiguous control-flow exits remain unsupported.
 ### Unknown and integer-shaped pointers
 
 Decompiler output can use **undefined8**, **int8**, **uint8**, or an unresolved **indirect** marker for an address. Width and name do not establish pointer identity. Fixed-offset p-code must show that the exact positional value reaches an effective address. If it does, the JSON can store an object reference and the test substitutes an arena address without changing the edited signature. If the value is used only as an integer, it remains scalar bytes.
@@ -628,7 +650,7 @@ Current production extraction/runtime does not claim general symbolic execution.
 - function-pointer arguments, unsupported return shapes, non-returning functions, exceptions, or incomplete/ambiguous trace intervals;
 - indirect or external-module calls, unsupported callee ABI, and unmodeled call side effects;
 - stack locals, TLS, indirect global pointers, arbitrary escaping pointers, or memory not rooted in a proven argument/object or direct module global;
-- branches in memory-bearing targets, arbitrary dynamic pointer arithmetic, dynamically indexed pointer tables, overflowing/negative/out-of-bounds indexes, and recursive memory effects;
+- conditional or internal branches in memory-bearing targets (apart from one proven terminal direct tail JMP), arbitrary dynamic pointer arithmetic, dynamically indexed pointer tables, overflowing/negative/out-of-bounds indexes, and recursive memory effects;
 - trace gaps, unreadable bytes, ambiguous object overlaps, or unexplained cross-thread mutation.
 
 These are limits of the current portable snapshot contract and adapter, not claims that the source function itself is invalid. A diagnostic means the extractor cannot yet prove a faithful isolated record for that invocation.

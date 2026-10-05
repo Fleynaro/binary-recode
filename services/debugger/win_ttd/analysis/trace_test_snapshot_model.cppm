@@ -118,10 +118,12 @@ struct SnapshotGlobalMemoryPlan {
 
 /// Maps one analyzed direct callsite to memory that its pointer arguments must reconcile before caller reads.
 struct SnapshotMockCallPlan {
-    /// Module-relative instruction address used only to pair the static caller site with TTD's fallthrough.
+    /// Module-relative CALL or terminal tail-JMP instruction address used to identify this static dependency.
     std::uint64_t call_site_rva{};
-    /// Module-relative address immediately after the direct call instruction.
+    /// Module-relative address immediately after a direct CALL; zero when a tail JMP reuses its caller's return PC.
     std::uint64_t return_rva{};
+    /// Whether the dependency transfers control with a terminal JMP and returns through the owning target's caller.
+    bool tail_call{};
     /// Stable callee identity used by function_reference in the generated test.
     core::SnapshotFunctionIdentity callee;
     /// Parameter ordinals whose eight-byte values caller p-code proves alias a captured object/global root.
@@ -304,6 +306,8 @@ struct ActiveMockCall {
     std::map<std::uint32_t, std::vector<SnapshotMemoryRangePlan>> effect_ranges_by_argument;
     /// Caller-observed image-global ranges captured after this call returns and applied at this mock boundary.
     std::map<std::uint64_t, std::vector<SnapshotMemoryRangePlan>> effect_ranges_by_global;
+    /// True when this frame was prepared from a statically proven terminal tail JMP without a TTD call event.
+    bool tail_call{};
     /// Module-relative callsite selected by the exact return fallthrough, when analyzed metadata is available.
     std::optional<std::uint64_t> call_site_rva;
     /// False for an unrecognized call whose nested body must still be skipped as one opaque boundary.

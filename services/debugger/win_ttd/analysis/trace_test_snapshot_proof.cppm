@@ -306,27 +306,41 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
     };
 
     for (const auto* instruction : ordered_instructions) {
+        const auto instruction_rva = instruction->key.address.offset >= preferred_image_base
+                                         ? instruction->key.address.offset - preferred_image_base
+                                         : std::numeric_limits<std::uint64_t>::max();
+        const auto tail_call_plan = std::ranges::find_if(plan.mock_calls, [&](const SnapshotMockCallPlan& candidate) {
+            return candidate.tail_call && candidate.call_site_rva == instruction_rva;
+        });
+        const bool is_terminal_tail_boundary = instruction->flow.kind == core::FlowKind::branch &&
+                                               instruction->flow.terminal && !instruction->flow.has_fallthrough &&
+                                               tail_call_plan != plan.mock_calls.end();
         for (const auto& operation : instruction->pcode.operations) {
             const bool is_load = operation.opcode == core::PcodeOpcode::load;
             const bool is_store = operation.opcode == core::PcodeOpcode::store;
-            if (operation.opcode == core::PcodeOpcode::branch || operation.opcode == core::PcodeOpcode::cbranch ||
-                operation.opcode == core::PcodeOpcode::branch_ind || operation.opcode == core::PcodeOpcode::call_ind ||
-                operation.opcode == core::PcodeOpcode::call_other)
+            const bool is_proven_tail_branch =
+                operation.opcode == core::PcodeOpcode::branch && is_terminal_tail_boundary;
+            if ((operation.opcode == core::PcodeOpcode::branch || operation.opcode == core::PcodeOpcode::cbranch ||
+                 operation.opcode == core::PcodeOpcode::branch_ind || operation.opcode == core::PcodeOpcode::call_ind ||
+                 operation.opcode == core::PcodeOpcode::call_other) &&
+                !is_proven_tail_branch)
                 return unsupported("Memory-access targets with control-flow branches or indirect calls cannot be "
                                    "reduced to a sound straight-line memory boundary.");
 
-            if (operation.opcode == core::PcodeOpcode::call) {
+            if (operation.opcode == core::PcodeOpcode::call || is_proven_tail_branch) {
                 if (!instruction->flow.target || instruction->key.address.offset < preferred_image_base)
-                    return unsupported("A memory target has an unresolved direct-call boundary.");
+                    return unsupported("A memory target has an unresolved direct-call or terminal tail-JMP boundary.");
                 const auto call_site_rva = instruction->key.address.offset - preferred_image_base;
                 if (instruction->flow.target->offset >= preferred_image_base &&
                     instruction->flow.target->offset - preferred_image_base == target.identity.relative_entry)
                     return unsupported("Recursive targets with memory effects cannot yet separate recursive local "
                                        "definitions from external mock effects.");
-                const auto call_plan =
-                    std::ranges::find(plan.mock_calls, call_site_rva, &SnapshotMockCallPlan::call_site_rva);
-                if (call_plan == plan.mock_calls.end())
-                    return unsupported("A direct call in a memory target has no verified callsite plan.");
+                const auto call_plan = is_proven_tail_branch ? tail_call_plan
+                                                             : std::ranges::find(plan.mock_calls, call_site_rva,
+                                                                                 &SnapshotMockCallPlan::call_site_rva);
+                if (call_plan == plan.mock_calls.end() || call_plan->tail_call != is_proven_tail_branch)
+                    return unsupported("A direct call or terminal tail JMP in a memory target has no verified "
+                                       "callsite plan.");
                 const auto call_plan_index = static_cast<std::size_t>(call_plan - plan.mock_calls.begin());
                 latest_call_plan_index = call_plan_index;
                 const auto callee = std::ranges::find_if(target.call_targets, [&](const auto& candidate) {
@@ -792,6 +806,41 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
             }
             plan.mock_calls[call].effects_by_global.emplace(relative_address, std::move(ranges));
         }
+    for (std::size_t call_index = 0U; call_index < plan.mock_calls.size(); ++call_index) {
+        auto& call = plan.mock_calls[call_index];
+        if (!call.tail_call)
+            continue;
+        // A direct JMP has no return callback of its own. The callee owns the final externally visible bytes, so
+        // replay stores the target's proven output ranges as effects on the tail mock boundary.
+        for (const auto& origin : prior_mock_pointer_origins) {
+            if (origin.call_plan_index != call_index || origin.origin.module_global)
+                continue;
+            if (origin.origin.dynamic_offset)
+                return unsupported("A terminal tail-JMP pointer argument uses a dynamic displacement that cannot be "
+                                   "reconstructed from target-entry registers.");
+            if (origin.argument_index >= plan.output_memory_ranges.size())
+                continue;
+            for (const auto& output : plan.output_memory_ranges[origin.argument_index]) {
+                if (output.pointer_path.size() < origin.origin.pointer_path.size() ||
+                    !std::ranges::equal(
+                        origin.origin.pointer_path,
+                        std::ranges::subrange(output.pointer_path.begin(),
+                                              output.pointer_path.begin() +
+                                                  static_cast<std::ptrdiff_t>(origin.origin.pointer_path.size()))) ||
+                    output.offset < origin.origin.offset)
+                    continue;
+                auto effect = output;
+                effect.pointer_path.erase(effect.pointer_path.begin(),
+                                          effect.pointer_path.begin() +
+                                              static_cast<std::ptrdiff_t>(origin.origin.pointer_path.size()));
+                effect.offset -= origin.origin.offset;
+                call.effects_by_argument[origin.argument_index].push_back(std::move(effect));
+            }
+        }
+        for (const auto& global : plan.global_memory)
+            if (!global.output_ranges.empty())
+                call.effects_by_global.emplace(global.relative_address, global.output_ranges);
+    }
     return {};
 }
 
@@ -1732,6 +1781,38 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
     if (target.function.key.entry.offset < target.identity.relative_entry)
         return unsupported("The target entry cannot be normalized to the analyzed image base.");
     const auto preferred_image_base = target.function.key.entry.offset - target.identity.relative_entry;
+    const auto terminal_instruction = std::ranges::max_element(
+        target.instructions, {}, [](const core::Instruction& instruction) { return instruction.key.address.offset; });
+    const bool has_explicit_pcode_return =
+        std::ranges::any_of(target.instructions, [](const core::Instruction& instruction) {
+            return std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                return operation.opcode == core::PcodeOpcode::return_op;
+            });
+        });
+    const bool has_control_transfer_before_terminal =
+        terminal_instruction != target.instructions.end() &&
+        std::ranges::any_of(target.instructions, [&](const core::Instruction& instruction) {
+            if (std::addressof(instruction) == std::addressof(*terminal_instruction))
+                return false;
+            return instruction.flow.kind != core::FlowKind::none ||
+                   std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                       return operation.opcode == core::PcodeOpcode::branch ||
+                              operation.opcode == core::PcodeOpcode::cbranch ||
+                              operation.opcode == core::PcodeOpcode::branch_ind ||
+                              operation.opcode == core::PcodeOpcode::call ||
+                              operation.opcode == core::PcodeOpcode::call_ind ||
+                              operation.opcode == core::PcodeOpcode::call_other ||
+                              operation.opcode == core::PcodeOpcode::return_op;
+                   });
+        });
+    // TTD has no direct-JMP call event, so only a straight-line body with one terminal same-image branch can be
+    // paired statically with the owning function's existing caller return address.
+    const bool terminal_tail_call_candidate =
+        terminal_instruction != target.instructions.end() && !has_explicit_pcode_return &&
+        !has_control_transfer_before_terminal && terminal_instruction->flow.kind == core::FlowKind::branch &&
+        terminal_instruction->flow.target && terminal_instruction->flow.terminal &&
+        !terminal_instruction->flow.has_fallthrough;
+    bool has_tail_call_boundary = false;
     for (const auto& instruction : target.instructions) {
         const bool unnormalized_direct_ram_copy =
             std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
@@ -1757,13 +1838,39 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
             std::ranges::count_if(instruction.pcode.operations, [](const core::PcodeOp& operation) {
                 return operation.opcode == core::PcodeOpcode::call;
             });
-        if (instruction.flow.kind == core::FlowKind::call) {
-            if (!instruction.flow.target || call_operation_count != 1U ||
+        const bool is_tail_call =
+            terminal_tail_call_candidate && std::addressof(instruction) == std::addressof(*terminal_instruction);
+        if (instruction.flow.kind == core::FlowKind::call || is_tail_call) {
+            const auto branch_operation =
+                std::ranges::find_if(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                    return operation.opcode == core::PcodeOpcode::branch;
+                });
+            const auto branch_operation_count =
+                std::ranges::count_if(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                    return operation.opcode == core::PcodeOpcode::branch;
+                });
+            const bool has_single_branch_target =
+                branch_operation != instruction.pcode.operations.end() && branch_operation->inputs.size() == 1U;
+            const bool branch_operand_uses_static_code_space =
+                has_single_branch_target && (branch_operation->inputs.front().space.name() == "const" ||
+                                             branch_operation->inputs.front().space == instruction.key.address.space);
+            const bool malformed_tail_branch =
+                call_operation_count != 0U || branch_operation_count != 1U || !has_single_branch_target ||
+                !branch_operand_uses_static_code_space || !instruction.flow.target ||
+                branch_operation->inputs.front().offset != instruction.flow.target->offset;
+            const bool malformed_direct_call =
+                call_operation_count != 1U || branch_operation_count != 0U ||
                 std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
                     return operation.opcode == core::PcodeOpcode::call_ind ||
                            operation.opcode == core::PcodeOpcode::call_other;
-                }))
-                return unsupported("Only one decoded direct CALL with an analyzed same-image callee is supported.");
+                });
+            if (!instruction.flow.target || (is_tail_call ? malformed_tail_branch : malformed_direct_call))
+                return unsupported(
+                    is_tail_call ? "The terminal JMP has no matching single direct p-code branch target."
+                                 : "Only one decoded direct CALL with an analyzed same-image callee is supported.");
+            if (is_tail_call && (instruction.flow.target->space != instruction.key.address.space ||
+                                 instruction.flow.target->space != target.function.key.entry.space))
+                return unsupported("A terminal direct JMP target is outside the analyzed function code address space.");
             if (instruction.flow.target->offset < preferred_image_base)
                 return unsupported("A direct callee target cannot be normalized to the analyzed image base.");
             const auto callee_rva = instruction.flow.target->offset - preferred_image_base;
@@ -1773,21 +1880,71 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
             });
             if (callee == target.call_targets.end())
                 return unsupported("A direct callee has no analyzed same-image prototype for typed mock replay.");
-            if (auto callee_abi = validate_scalar_callee_abi(target, *callee); !callee_abi)
+            const auto callee_abi = validate_scalar_callee_abi(target, *callee);
+            if (!callee_abi)
                 return unsupported(
                     describe_direct_callee_abi_failure(target, instruction, *callee, callee_abi.error().message));
             if (instruction.length == 0U || instruction.key.address.offset < preferred_image_base)
-                return unsupported("A direct callsite has no bounded instruction length or image-relative address.");
+                return unsupported(
+                    is_tail_call ? "A terminal tail-JMP site has no bounded instruction length or image-relative "
+                                   "address."
+                                 : "A direct callsite has no bounded instruction length or image-relative address.");
             const auto call_site_rva = instruction.key.address.offset - preferred_image_base;
             if (call_site_rva > module_size || instruction.length > module_size - call_site_rva)
                 return unsupported("A direct callsite extends beyond the analyzed image boundary.");
+            if (is_tail_call) {
+                if (callee->identity == target.identity)
+                    return unsupported(
+                        "A self tail-JMP cannot be separated from replacement recursion as an external mock.");
+                if (callee->signature.parameters.size() > signature.parameters.size() ||
+                    callee_abi->parameter_sizes.size() > plan.parameter_sizes.size())
+                    return unsupported("A terminal tail-JMP requires every callee argument to come from an existing "
+                                       "target-entry ABI register.");
+                for (std::size_t ordinal = 0U; ordinal < callee_abi->parameter_sizes.size(); ++ordinal) {
+                    const auto& caller_parameter = signature.parameters[ordinal];
+                    const auto& callee_parameter = callee->signature.parameters[ordinal];
+                    if (caller_parameter.storage.size() != 1U || callee_parameter.storage.size() != 1U ||
+                        caller_parameter.storage.front().space != callee_parameter.storage.front().space ||
+                        caller_parameter.storage.front().offset != callee_parameter.storage.front().offset ||
+                        caller_parameter.storage.front().size != callee_parameter.storage.front().size ||
+                        plan.parameter_sizes[ordinal] != callee_abi->parameter_sizes[ordinal] ||
+                        plan.parameter_floating_point[ordinal] != callee_abi->parameter_floating_point[ordinal])
+                        return unsupported("A terminal tail-JMP callee argument is not in the same positional ABI "
+                                           "register as the corresponding target-entry argument.");
+                    const auto& source_storage = caller_parameter.storage.front();
+                    const auto register_is_rewritten = [&](const core::Instruction& prior_instruction) {
+                        return std::ranges::any_of(
+                            prior_instruction.pcode.operations, [&](const core::PcodeOp& operation) {
+                                if (!operation.output || operation.output->space != source_storage.space)
+                                    return false;
+                                const auto output_end = operation.output->offset + operation.output->size;
+                                const auto storage_end = source_storage.offset + source_storage.size;
+                                return operation.output->offset < storage_end && source_storage.offset < output_end;
+                            });
+                    };
+                    if (std::ranges::any_of(target.instructions, [&](const core::Instruction& prior_instruction) {
+                            return prior_instruction.key.address.offset < instruction.key.address.offset &&
+                                   register_is_rewritten(prior_instruction);
+                        }))
+                        return unsupported("A terminal tail-JMP argument register is overwritten before the JMP; "
+                                           "its callee value cannot be recovered at target entry.");
+                }
+                if (plan.returns_void != callee_abi->returns_void ||
+                    (!plan.returns_void &&
+                     (plan.return_size != callee_abi->return_size || plan.returns_float != callee_abi->returns_float ||
+                      plan.returns_pointer != callee_abi->returns_pointer)))
+                    return unsupported("A terminal tail-JMP callee return ABI does not match the target return ABI.");
+            }
             // Direct self-recursion executes in the replacement itself; only other function references become mocks.
-            if (callee->identity != target.identity)
+            if (callee->identity != target.identity) {
                 plan.mock_calls.push_back(SnapshotMockCallPlan{
                     .call_site_rva = call_site_rva,
-                    .return_rva = call_site_rva + instruction.length,
+                    .return_rva = is_tail_call ? 0U : call_site_rva + instruction.length,
+                    .tail_call = is_tail_call,
                     .callee = callee->identity,
                 });
+                has_tail_call_boundary |= is_tail_call;
+            }
         } else if (instruction.flow.kind == core::FlowKind::conditional_call ||
                    instruction.flow.kind == core::FlowKind::indirect_call ||
                    instruction.flow.kind == core::FlowKind::indirect_branch || call_operation_count != 0U) {
@@ -1797,8 +1954,10 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
             return operation.opcode == core::PcodeOpcode::return_op;
         });
     }
-    if (!has_return)
-        return unsupported("The decoded body has no normal p-code return boundary.");
+    if (!has_return && !has_tail_call_boundary)
+        return unsupported(terminal_tail_call_candidate
+                               ? "The terminal direct JMP was not proven as an analyzed same-image tail-call boundary."
+                               : "The decoded body has no normal p-code return boundary.");
     if (has_memory_access) {
         if (const auto memory_plan = analyze_pointer_memory_accesses(target, plan, module_size); !memory_plan)
             return std::unexpected(memory_plan.error());

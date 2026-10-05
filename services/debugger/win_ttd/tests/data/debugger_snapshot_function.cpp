@@ -52,6 +52,20 @@ snapshot_callback_tail_jump(unsigned int value) noexcept {
     return callback(value);
 }
 
+/// Replaces one scalar through a same-image helper so the target's final direct JMP has a caller-visible mock effect.
+/// @param value Pointer to the integer field written first by the target and then by this terminal callee.
+/// @return No value; extraction records the tail mock's final object bytes at the original target return boundary.
+extern "C" __declspec(dllexport) __declspec(noinline) void snapshot_direct_tail_effect(unsigned int* value) noexcept {
+    *value = 73U;
+}
+
+/// Writes an initial value and tail-calls a separately addressable helper through a direct same-image JMP.
+/// @param value Caller-owned integer storage passed in RCX and retained unchanged through the target body.
+/// @return No value; TTD must pair the helper's final effect with the original caller return address.
+extern "C" __declspec(dllexport) __declspec(noinline) void snapshot_direct_tail_jump(unsigned int* value) noexcept {
+    *value = 31U;
+    snapshot_direct_tail_effect(value);
+}
 /// Computes a stable value while ignoring an opaque first register argument and storing the sum in a module global,
 /// matching the decompiler-recovered `add` implementation whose signature has no explicit ABI storage annotations.
 /// @param opaque First eight-byte value passed in RCX and intentionally unused by the target body.

@@ -739,11 +739,14 @@ bool __fastcall concurrent_memory_write_callback(std::uintptr_t context,
 /// Starts a typed direct-callee mock for the currently active parent invocation, or a fail-closed opaque frame.
 /// @param run Ordered replay state containing resolved same-image callee ABIs.
 /// @param thread_identity TTD's stable identity for the callback thread.
-/// @param callee_entry Loaded entry address reported by the TTD call callback.
+/// @param callee_entry Loaded entry address reported by a TTD call callback or resolved from a tail-JMP plan.
 /// @param return_address Exact caller fallthrough used to match this dynamic return.
-/// @param thread_view Callback-scoped entry registers containing scalar callee arguments.
+/// @param thread_view Callback-scoped registers containing scalar callee arguments.
+/// @param planned_tail_call Static tail-JMP site whose arguments were proven unchanged from target entry, or null for
+/// an ordinary dynamic CALL.
 void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_t callee_entry,
-                     std::uint64_t return_address, const TTD::Replay::IThreadView& thread_view) {
+                     std::uint64_t return_address, const TTD::Replay::IThreadView& thread_view,
+                     const SnapshotMockCallPlan* planned_tail_call = nullptr) {
     const auto active_thread = run.active_by_thread.find(thread_identity);
     if (active_thread == run.active_by_thread.end() || active_thread->second.empty())
         return;
@@ -751,7 +754,8 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
     const auto& owner_target = run.targets[owner.target_runtime_index];
     ActiveMockCall frame{.owner_invocation_id = owner.invocation_id,
                          .owner_target_runtime_index = owner.target_runtime_index,
-                         .return_address = return_address};
+                         .return_address = return_address,
+                         .tail_call = planned_tail_call != nullptr};
     if (return_address == 0U) {
         mark_invocation_unsupported(
             owner, diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
@@ -769,34 +773,45 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
         const auto return_rva = return_address >= owner_target.module_base ? return_address - owner_target.module_base
                                                                            : std::numeric_limits<std::uint64_t>::max();
         const SnapshotMockCallPlan* matched_call_site{};
-        if (owner_target.abi_plan) {
+        if (planned_tail_call != nullptr) {
+            if (planned_tail_call->tail_call && planned_tail_call->callee == callee->second.identity)
+                matched_call_site = planned_tail_call;
+            else {
+                mark_invocation_unsupported(
+                    owner, diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
+                                      "A prepared tail-JMP mock does not match its analyzed same-image callee.",
+                                      "Refresh the tail-JMP target identity and regenerate the function snapshot."));
+                frame.supported = false;
+            }
+        } else if (owner_target.abi_plan) {
             auto call_site =
                 std::ranges::find_if(owner_target.abi_plan->mock_calls, [&](const SnapshotMockCallPlan& candidate) {
-                    return candidate.return_rva == return_rva && candidate.callee == callee->second.identity;
+                    return !candidate.tail_call && candidate.return_rva == return_rva &&
+                           candidate.callee == callee->second.identity;
                 });
             if (call_site == owner_target.abi_plan->mock_calls.end()) {
-                const auto first_for_callee = std::ranges::find(owner_target.abi_plan->mock_calls,
-                                                                callee->second.identity, &SnapshotMockCallPlan::callee);
+                const auto first_for_callee =
+                    std::ranges::find_if(owner_target.abi_plan->mock_calls, [&](const SnapshotMockCallPlan& candidate) {
+                        return !candidate.tail_call && candidate.callee == callee->second.identity;
+                    });
                 const auto another_for_callee =
                     first_for_callee == owner_target.abi_plan->mock_calls.end()
                         ? owner_target.abi_plan->mock_calls.end()
-                        : std::ranges::find_if(
-                              std::next(first_for_callee), owner_target.abi_plan->mock_calls.end(),
-                              [&](const SnapshotMockCallPlan& item) { return item.callee == callee->second.identity; });
-                // One same-callee callsite is identified by its observed callee entry; repeated sites still require
-                // exact fallthrough pairing so their effects cannot be assigned to the wrong occurrence.
+                        : std::ranges::find_if(std::next(first_for_callee), owner_target.abi_plan->mock_calls.end(),
+                                               [&](const SnapshotMockCallPlan& item) {
+                                                   return !item.tail_call && item.callee == callee->second.identity;
+                                               });
+                // One same-callee direct CALL can be identified by its observed entry; repeated sites still require
+                // exact fallthrough pairing so effects cannot be assigned to the wrong dynamic occurrence.
                 if (first_for_callee != owner_target.abi_plan->mock_calls.end() &&
                     another_for_callee == owner_target.abi_plan->mock_calls.end())
                     call_site = first_for_callee;
             }
-            if (call_site != owner_target.abi_plan->mock_calls.end()) {
+            if (call_site != owner_target.abi_plan->mock_calls.end())
                 matched_call_site = std::addressof(*call_site);
-                frame.call_site_rva = call_site->call_site_rva;
-                frame.effect_ranges_by_argument = call_site->effects_by_argument;
-                frame.effect_ranges_by_global = call_site->effects_by_global;
-            } else if (!owner_target.abi_plan->global_memory.empty() ||
-                       std::ranges::any_of(owner_target.abi_plan->pointer_object_sizes,
-                                           [](std::uint64_t size) { return size != 0U; })) {
+            else if (!owner_target.abi_plan->global_memory.empty() ||
+                     std::ranges::any_of(owner_target.abi_plan->pointer_object_sizes,
+                                         [](std::uint64_t size) { return size != 0U; })) {
                 mark_invocation_unsupported(
                     owner, diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
                                       "A memory-target call did not match a unique analyzed callsite fallthrough.",
@@ -804,6 +819,11 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
                                       "return positions."));
                 frame.supported = false;
             }
+        }
+        if (matched_call_site != nullptr) {
+            frame.call_site_rva = matched_call_site->call_site_rva;
+            frame.effect_ranges_by_argument = matched_call_site->effects_by_argument;
+            frame.effect_ranges_by_global = matched_call_site->effects_by_global;
         }
         frame.call.arguments.reserve(callee->second.abi.parameter_sizes.size());
         frame.pointer_argument_addresses.resize(callee->second.abi.parameter_sizes.size());
@@ -882,6 +902,41 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
     run.mock_calls_by_thread[thread_identity].push_back(std::move(frame));
 }
 
+/// Prepares a terminal tail-JMP mock from the owning target's entry registers before TTD loses the callee arguments.
+/// @param run Ordered replay state containing validated tail-JMP plans and active target frames.
+/// @param target_runtime_index Runtime target whose terminal transfer is represented by this mock.
+/// @param thread_identity TTD's stable trace thread identity for the active target.
+/// @param thread_view Callback-local entry register state; proof requires the tail callee's positional inputs to match
+/// the target's unchanged entry registers.
+/// @post Adds one pending mock frame that is completed at the owning target's original caller return boundary.
+void begin_terminal_tail_mock(ReplayRun& run, std::size_t target_runtime_index, std::uint32_t thread_identity,
+                              const TTD::Replay::IThreadView& thread_view) {
+    const auto active_thread = run.active_by_thread.find(thread_identity);
+    if (active_thread == run.active_by_thread.end() || active_thread->second.empty())
+        return;
+    auto& owner = active_thread->second.back();
+    if (owner.target_runtime_index != target_runtime_index)
+        return;
+    const auto& target = run.targets[target_runtime_index];
+    if (!target.abi_plan)
+        return;
+    const auto tail_call = std::ranges::find_if(
+        target.abi_plan->mock_calls, [](const SnapshotMockCallPlan& candidate) { return candidate.tail_call; });
+    if (tail_call == target.abi_plan->mock_calls.end())
+        return;
+    if (tail_call->callee.relative_entry >= target.module_size ||
+        tail_call->callee.relative_entry > std::numeric_limits<std::uint64_t>::max() - target.module_base) {
+        mark_invocation_unsupported(
+            owner, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                              "A terminal tail-JMP callee entry lies outside the loaded target module.",
+                              "Refresh the analyzed same-image callee identity and regenerate the snapshot."));
+        return;
+    }
+    // Direct JMP has no TTD call event, so the tail mock shares the target's verified caller return PC.
+    begin_mock_call(run, thread_identity, target.module_base + tail_call->callee.relative_entry, owner.return_address,
+                    thread_view, std::addressof(*tail_call));
+}
+
 /// Counts a TTD call as a descendant of every target and mock frame already open on the current thread.
 /// @param run Ordered replay state containing active target frames, pending mocks, and their owners.
 /// @param thread_identity TTD's stable identity for the thread reporting this call.
@@ -931,21 +986,35 @@ void observe_nested_call(ReplayRun& run, std::uint32_t thread_identity) {
 /// @param return_address Address reported by the TTD return event.
 /// @param thread_view Callback-scoped return register state for the finished callee.
 /// @param memory_view Independent process-wide memory cursor at the callee return boundary.
+/// @param required_tail_owner Invocation identity when finishing a terminal tail-JMP before its target frame closes;
+/// null preserves ordinary dynamic CALL return handling.
 /// @post A matching direct-frame return is attached to its owner; child returns only reduce pending nesting depth.
 void finish_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_t return_address,
-                      const TTD::Replay::IThreadView& thread_view, const SnapshotCallbackMemoryView& memory_view) {
+                      const TTD::Replay::IThreadView& thread_view, const SnapshotCallbackMemoryView& memory_view,
+                      std::optional<std::uint64_t> required_tail_owner = std::nullopt) {
     const auto thread = run.mock_calls_by_thread.find(thread_identity);
     if (thread == run.mock_calls_by_thread.end() || thread->second.empty())
         return;
     auto& pending_calls = thread->second;
-    const bool top_frame_owns_this_return =
-        !pending_calls.back().nested_call_depth_overflowed && pending_calls.back().nested_call_depth == 0U;
-    for (auto& pending : pending_calls)
-        if (!pending.nested_call_depth_overflowed && pending.nested_call_depth != 0U)
-            --pending.nested_call_depth;
-    // Recursive frames can return to the same static PC. Only a frame already at depth zero before this RET owns it.
-    if (!top_frame_owns_this_return || pending_calls.back().return_address != return_address)
-        return;
+    if (required_tail_owner) {
+        const auto& tail_frame = pending_calls.back();
+        // The terminal callee and tested target share one RET address; finish only that proven tail mock before
+        // completing its owner, without consuming depth owed by enclosing ordinary CALL frames.
+        if (!tail_frame.tail_call || tail_frame.owner_invocation_id != *required_tail_owner ||
+            tail_frame.nested_call_depth_overflowed || tail_frame.nested_call_depth != 0U ||
+            tail_frame.return_address != return_address)
+            return;
+    } else {
+        const bool top_frame_owns_this_return =
+            !pending_calls.back().nested_call_depth_overflowed && pending_calls.back().nested_call_depth == 0U;
+        for (auto& pending : pending_calls)
+            if (!pending.nested_call_depth_overflowed && pending.nested_call_depth != 0U)
+                --pending.nested_call_depth;
+        // Recursive frames can return to the same static PC. Only a frame already at depth zero before this RET owns
+        // it.
+        if (!top_frame_owns_this_return || pending_calls.back().return_address != return_address)
+            return;
+    }
     auto frame = std::move(thread->second.back());
     thread->second.pop_back();
     if (thread->second.empty())
@@ -1165,6 +1234,7 @@ void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress g
             begin_target_invocation(run, entry->second, thread_identity,
                                     static_cast<std::uint64_t>(guest_fallthrough_instruction_address), false,
                                     *thread_view, memory_view);
+            begin_terminal_tail_mock(run, entry->second, thread_identity, *thread_view);
             return;
         }
 
@@ -1182,8 +1252,11 @@ void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress g
                 if (!completing_index && owns_direct_return && invocation.return_address == address)
                     completing_index = index - 1U;
             }
-            if (completing_index)
+            if (completing_index) {
+                const auto owner_invocation_id = invocations[*completing_index].invocation_id;
+                finish_mock_call(run, thread_identity, address, *thread_view, memory_view, owner_invocation_id);
                 complete_invocation(run, thread_identity, *completing_index, *thread_view, memory_view);
+            }
         }
         // A tested target called by another target closes both nested records at the same caller fallthrough.
         finish_mock_call(run, thread_identity, address, *thread_view, memory_view);
@@ -1230,6 +1303,7 @@ void __fastcall indirect_jump_callback(std::uintptr_t context, TTD::GuestAddress
         SnapshotCallbackMemoryView memory_view{*run.memory_cursor, *thread_view};
         begin_target_invocation(run, entry->second, thread_identity, read_tail_jump_return_address(*thread_view), true,
                                 *thread_view, memory_view);
+        begin_terminal_tail_mock(run, entry->second, thread_identity, *thread_view);
     } catch (...) {
         reinterpret_cast<ReplayRun*>(context)->callback_failed.store(true, std::memory_order_release);
     }
