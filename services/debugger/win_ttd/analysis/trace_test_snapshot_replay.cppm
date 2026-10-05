@@ -608,6 +608,19 @@ void __fastcall audit_call_return_callback(std::uintptr_t context, TTD::GuestAdd
         const auto thread_identity = static_cast<std::uint32_t>(thread_view->GetThreadInfo().UniqueId);
         const auto address = static_cast<std::uint64_t>(guest_instruction_address);
         if (guest_fallthrough_instruction_address != TTD::GuestAddress::Null) {
+            if (const auto active_thread = run.audit_active_by_thread.find(thread_identity);
+                active_thread != run.audit_active_by_thread.end()) {
+                for (auto& active : active_thread->second) {
+                    if (active.nested_call_depth_overflowed)
+                        continue;
+                    if (active.nested_call_depth == std::numeric_limits<std::size_t>::max()) {
+                        active.nested_call_depth_overflowed = true;
+                        continue;
+                    }
+                    // The audit must preserve target ancestry so equal recursive PCs do not shorten its time range.
+                    ++active.nested_call_depth;
+                }
+            }
             const auto entry = run.entries.find(address);
             if (entry != run.entries.end())
                 begin_audit_target_invocation(run, entry->second, thread_identity,
@@ -618,12 +631,17 @@ void __fastcall audit_call_return_callback(std::uintptr_t context, TTD::GuestAdd
         if (thread == run.audit_active_by_thread.end())
             return;
         auto& stack = thread->second;
+        std::optional<std::size_t> returning_index;
         for (std::size_t index = stack.size(); index > 0U; --index) {
-            if (stack[index - 1U].return_address != address)
-                continue;
-            stack.resize(index - 1U);
-            break;
+            auto& active = stack[index - 1U];
+            const bool owns_direct_return = !active.nested_call_depth_overflowed && active.nested_call_depth == 0U;
+            if (!active.nested_call_depth_overflowed && active.nested_call_depth != 0U)
+                --active.nested_call_depth;
+            if (!returning_index && owns_direct_return && active.return_address == address)
+                returning_index = index - 1U;
         }
+        if (returning_index)
+            stack.resize(*returning_index);
         if (stack.empty())
             run.audit_active_by_thread.erase(thread);
     } catch (...) {
@@ -853,17 +871,69 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
     run.mock_calls_by_thread[thread_identity].push_back(std::move(frame));
 }
 
-/// Completes the top external call only at its own return-to address and attaches its scalar result to the owner.
+/// Counts a TTD call as a descendant of every target and mock frame already open on the current thread.
+/// @param run Ordered replay state containing active target frames, pending mocks, and their owners.
+/// @param thread_identity TTD's stable identity for the thread reporting this call.
+/// @post Advances every open descendant depth; an unrepresentable depth marks its owner unsupported and fail-closed.
+void observe_nested_call(ReplayRun& run, std::uint32_t thread_identity) {
+    if (const auto active = run.active_by_thread.find(thread_identity); active != run.active_by_thread.end()) {
+        for (auto& invocation : active->second) {
+            if (invocation.nested_call_depth_overflowed)
+                continue;
+            if (invocation.nested_call_depth == std::numeric_limits<std::size_t>::max()) {
+                invocation.nested_call_depth_overflowed = true;
+                mark_invocation_unsupported(
+                    invocation,
+                    diagnostic(core::SnapshotDiagnosticCode::incomplete_interval,
+                               "The nested TTD call depth exceeded the replay counter's representable range.",
+                               "Reduce pathological call nesting or regenerate from a trace with bounded recursion."));
+                continue;
+            }
+            // A target remains an ancestor while any synchronous call beneath it is still executing.
+            ++invocation.nested_call_depth;
+        }
+    }
+    const auto thread = run.mock_calls_by_thread.find(thread_identity);
+    if (thread == run.mock_calls_by_thread.end())
+        return;
+    for (auto& frame : thread->second) {
+        if (frame.nested_call_depth_overflowed)
+            continue;
+        if (frame.nested_call_depth == std::numeric_limits<std::size_t>::max()) {
+            frame.nested_call_depth_overflowed = true;
+            if (auto* owner = find_active_invocation(run, thread_identity, frame.owner_invocation_id); owner != nullptr)
+                mark_invocation_unsupported(
+                    *owner,
+                    diagnostic(core::SnapshotDiagnosticCode::incomplete_interval,
+                               "The nested TTD call depth exceeded the replay counter's representable range.",
+                               "Reduce pathological call nesting or regenerate from a trace with bounded recursion."));
+            continue;
+        }
+        // Count calls before callback routing can classify their bodies as opaque or recursive and return early.
+        ++frame.nested_call_depth;
+    }
+}
+
+/// Completes a mock only when its own RET arrives with no descendant calls still open.
 /// @param run Ordered replay state containing active mock and function invocation stacks.
 /// @param thread_identity TTD's stable identity for the callback thread.
 /// @param return_address Address reported by the TTD return event.
 /// @param thread_view Callback-scoped return register state for the finished callee.
 /// @param memory_view Independent process-wide memory cursor at the callee return boundary.
+/// @post A matching direct-frame return is attached to its owner; child returns only reduce pending nesting depth.
 void finish_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_t return_address,
                       const TTD::Replay::IThreadView& thread_view, const SnapshotCallbackMemoryView& memory_view) {
     const auto thread = run.mock_calls_by_thread.find(thread_identity);
-    if (thread == run.mock_calls_by_thread.end() || thread->second.empty() ||
-        thread->second.back().return_address != return_address)
+    if (thread == run.mock_calls_by_thread.end() || thread->second.empty())
+        return;
+    auto& pending_calls = thread->second;
+    const bool top_frame_owns_this_return =
+        !pending_calls.back().nested_call_depth_overflowed && pending_calls.back().nested_call_depth == 0U;
+    for (auto& pending : pending_calls)
+        if (!pending.nested_call_depth_overflowed && pending.nested_call_depth != 0U)
+            --pending.nested_call_depth;
+    // Recursive frames can return to the same static PC. Only a frame already at depth zero before this RET owns it.
+    if (!top_frame_owns_this_return || pending_calls.back().return_address != return_address)
         return;
     auto frame = std::move(thread->second.back());
     thread->second.pop_back();
@@ -1050,6 +1120,8 @@ void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress g
         const auto thread_identity = static_cast<std::uint32_t>(thread_view->GetThreadInfo().UniqueId);
         const auto address = static_cast<std::uint64_t>(guest_instruction_address);
         if (guest_fallthrough_instruction_address != TTD::GuestAddress::Null) {
+            // Update the dynamic ancestry before recursive-target and opaque-callee paths can return early.
+            observe_nested_call(run, thread_identity);
             const auto entry = run.entries.find(address);
             const auto active_thread = run.active_by_thread.find(thread_identity);
             const bool has_active_target =
@@ -1086,12 +1158,22 @@ void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress g
         }
 
         const auto active_thread = run.active_by_thread.find(thread_identity);
-        if (active_thread != run.active_by_thread.end())
-            for (std::size_t index = active_thread->second.size(); index > 0U; --index)
-                if (active_thread->second[index - 1U].return_address == address) {
-                    complete_invocation(run, thread_identity, index - 1U, *thread_view, memory_view);
-                    break;
-                }
+        if (active_thread != run.active_by_thread.end()) {
+            auto& invocations = active_thread->second;
+            std::optional<std::size_t> completing_index;
+            for (std::size_t index = invocations.size(); index > 0U; --index) {
+                auto& invocation = invocations[index - 1U];
+                const bool owns_direct_return =
+                    !invocation.nested_call_depth_overflowed && invocation.nested_call_depth == 0U;
+                if (!invocation.nested_call_depth_overflowed && invocation.nested_call_depth != 0U)
+                    --invocation.nested_call_depth;
+                // Keep unwinding every ancestor's depth even when a nested target owns this return address.
+                if (!completing_index && owns_direct_return && invocation.return_address == address)
+                    completing_index = index - 1U;
+            }
+            if (completing_index)
+                complete_invocation(run, thread_identity, *completing_index, *thread_view, memory_view);
+        }
         // A tested target called by another target closes both nested records at the same caller fallthrough.
         finish_mock_call(run, thread_identity, address, *thread_view, memory_view);
     } catch (...) {

@@ -216,7 +216,7 @@ struct TargetRuntime {
     std::uint64_t unsupported_invocations{};
 };
 
-/// Carries one active target interval for a trace thread until a matching return instruction is seen.
+/// Carries one active target interval for a trace thread until its matching dynamic return instruction is seen.
 struct ActiveInvocation {
     /// Unique replay-local token used to attach nested mock results to this exact invocation.
     std::uint64_t invocation_id{};
@@ -224,6 +224,10 @@ struct ActiveInvocation {
     std::size_t target_runtime_index{};
     /// CALL fallthrough or tail-jump caller return address used transiently to pair the target's return callback.
     std::uint64_t return_address{};
+    /// Descendant CALL events still open beneath this target; disambiguates recursive frames sharing a return PC.
+    std::size_t nested_call_depth{};
+    /// True when nested depth overflowed, requiring this invocation to fail closed instead of guessing its return.
+    bool nested_call_depth_overflowed{};
     /// Portable snapshot populated at the matching CALL or indirect tail-jump boundary.
     core::FunctionTestSnapshot snapshot;
     /// Callback-local pointer root addresses used to query input/output bytes; never serialized.
@@ -266,11 +270,15 @@ struct ActiveAuditInvocation {
     std::size_t target_runtime_index{};
     /// Exact CALL fallthrough or tail-jump stack return PC used to close the frame.
     std::uint64_t return_address{};
+    /// Descendant CALL events still open beneath this target while the mutation audit replays.
+    std::size_t nested_call_depth{};
+    /// True when the depth counter overflowed, preventing address-only audit frame completion.
+    bool nested_call_depth_overflowed{};
     /// Completed snapshot range set for this entry, absent when the first pass rejected its behavior.
     std::optional<std::size_t> observation_index;
 };
 
-/// Tracks one direct external call until its call-specific fallthrough is reached.
+/// Tracks one direct external call until its matching dynamic return reaches the call-specific fallthrough.
 struct ActiveMockCall {
     /// Replay-local invocation token owning the expected mock record.
     std::uint64_t owner_invocation_id{};
@@ -278,6 +286,10 @@ struct ActiveMockCall {
     std::size_t owner_target_runtime_index{};
     /// Call instruction's fallthrough address used to pair only this dynamic call with its return.
     std::uint64_t return_address{};
+    /// Descendant CALL events still open beneath this call; separates recursive activations with the same return PC.
+    std::size_t nested_call_depth{};
+    /// True when nested depth overflowed, requiring this invocation to fail closed instead of guessing its return.
+    bool nested_call_depth_overflowed{};
     /// Stable callee identity and scalar input values captured at the callee boundary.
     core::SnapshotMockCall call;
     /// Verified direct-callee ABI used to capture its immediate return register.

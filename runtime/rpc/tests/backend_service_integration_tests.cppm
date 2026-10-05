@@ -1097,8 +1097,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesUnknownPointerObje
 #endif
 }
 
-/// Verifies the production snapshot RPC derives missing ABI locations for a recovered mutually recursive callee.
-TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsRecoveredMutualRecursionCalleeAbi) {
+/// Verifies the production snapshot RPC preserves beta(2)'s frame across a nested beta(0) return to the same PC.
+TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturnWithItsDynamicFrame) {
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
@@ -1149,7 +1149,56 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsRecoveredMutualRec
     const auto snapshot = JsonValue::parse(snapshot_text);
     ASSERT_TRUE(snapshot.is_object()) << snapshot.stringify();
     ASSERT_NE(snapshot.find("mockCalls"), nullptr) << snapshot.stringify();
-    EXPECT_FALSE(snapshot.at("mockCalls").array().empty()) << snapshot.stringify();
+    ASSERT_EQ(snapshot.at("arguments").array().size(), 1U) << snapshot.stringify();
+    ASSERT_EQ(snapshot.at("arguments").array()[0].at("bytes").array().size(), 4U) << snapshot.stringify();
+    EXPECT_EQ(snapshot.at("arguments").array()[0].at("bytes").array()[0].integer(), 3);
+    ASSERT_EQ(snapshot.at("mockCalls").array().size(), 1U) << snapshot.stringify();
+    const auto& recursive_callee_call = snapshot.at("mockCalls").array()[0];
+    ASSERT_EQ(recursive_callee_call.at("arguments").array().size(), 1U) << snapshot.stringify();
+    EXPECT_EQ(recursive_callee_call.at("arguments").array()[0].at("bytes").array()[0].integer(), 2);
+    ASSERT_EQ(recursive_callee_call.at("result").at("bytes").array().size(), 4U) << snapshot.stringify();
+    ASSERT_EQ(snapshot.at("expectedReturn").at("bytes").array().size(), 4U) << snapshot.stringify();
+    // beta(0) also returns to this static callsite with value 3; beta(2) must remain pending until it returns 6.
+    EXPECT_EQ(recursive_callee_call.at("result").at("bytes").array()[0].integer(), 6);
+    EXPECT_EQ(snapshot.at("expectedReturn").at("bytes").array()[0].integer(), 7);
+
+    const auto beta_function_id = function_id_at_entry("0x1400011B0");
+    const auto beta_function = service().handle("function/get", object({{"functionId", beta_function_id}}));
+    ASSERT_EQ(beta_function.at("name").string(), "FUN_1400011B0") << beta_function.stringify();
+    const auto beta_test_directory = project_root_ / "recode" / "functions" / "FUN_1400011B0" / "build" / "tests";
+    std::filesystem::create_directories(beta_test_directory, error);
+    ASSERT_FALSE(error) << error.message();
+    JsonValue beta_result;
+    try {
+        beta_result =
+            service().handle("traceTestSnapshot/create",
+                             object({{"tracePath", project_trace.string()}, {"functionId", beta_function_id}}));
+    } catch (const std::exception& error_exception) {
+        FAIL() << "traceTestSnapshot/create for FUN_1400011B0 threw: " << error_exception.what();
+    }
+    ASSERT_EQ(beta_result.at("targets").array().size(), 1U) << beta_result.stringify();
+    const auto& beta_target = beta_result.at("targets").array().front();
+    ASSERT_EQ(beta_target.at("status").string(), "created") << beta_target.at("diagnostics").stringify();
+    bool observed_recursive_beta_return = false;
+    for (const auto& beta_snapshot_name : beta_target.at("snapshotFiles").array()) {
+        auto beta_snapshot_path = std::filesystem::path{beta_snapshot_name.string()};
+        if (!beta_snapshot_path.is_absolute())
+            beta_snapshot_path = beta_test_directory / "snapshots" / beta_snapshot_path;
+        std::ifstream beta_snapshot_stream{beta_snapshot_path, std::ios::binary};
+        ASSERT_TRUE(beta_snapshot_stream.good()) << beta_snapshot_path.string();
+        const std::string beta_snapshot_text{std::istreambuf_iterator<char>{beta_snapshot_stream},
+                                             std::istreambuf_iterator<char>{}};
+        const auto beta_snapshot = JsonValue::parse(beta_snapshot_text);
+        ASSERT_EQ(beta_snapshot.at("arguments").array().size(), 1U) << beta_snapshot.stringify();
+        if (beta_snapshot.at("arguments").array()[0].at("bytes").array()[0].integer() != 2)
+            continue;
+        ASSERT_EQ(beta_snapshot.at("expectedReturn").at("bytes").array().size(), 4U) << beta_snapshot.stringify();
+        // The inner beta(0) base frame returns 3 at this same PC; the selected beta(2) frame must finish at 6.
+        EXPECT_EQ(beta_snapshot.at("expectedReturn").at("bytes").array()[0].integer(), 6);
+        observed_recursive_beta_return = true;
+        break;
+    }
+    EXPECT_TRUE(observed_recursive_beta_return) << beta_target.stringify();
 #endif
 }
 
