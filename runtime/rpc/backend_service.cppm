@@ -183,6 +183,8 @@ public:
             return function_rpc_service().hypothesis_dependencies(params);
         if (method == "hypothesis/candidates")
             return function_rpc_service().hypothesis_candidates(params);
+        if (method == "hypothesis/list")
+            return function_rpc_service().hypothesis_list(params);
         if (method == "instructions/get")
             return function_rpc_service().instructions_get(params);
         if (method == "decompiler/get")

@@ -85,6 +85,7 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"decompiler/get"},
         std::string_view{"function/candidate/select"},
         std::string_view{"function/candidates"},
+        std::string_view{"hypothesis/list"},
         std::string_view{"function/dependencies"},
         std::string_view{"function/get"},
         std::string_view{"function/prototype/search"},
@@ -634,6 +635,7 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
     EXPECT_FALSE(Server::is_write_method("listing/bookmarks"));
     EXPECT_FALSE(Server::is_write_method("search/global"));
     EXPECT_FALSE(Server::is_write_method("function/candidates"));
+    EXPECT_FALSE(Server::is_write_method("hypothesis/list"));
     EXPECT_FALSE(Server::is_write_method("decompiler/candidateGet"));
     EXPECT_FALSE(Server::is_write_method("hypothesis/graph/neighborhood"));
 }

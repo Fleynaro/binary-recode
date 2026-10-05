@@ -36,6 +36,7 @@ struct MethodMetadata final {
         MethodMetadata{"highPcode/get"},
         MethodMetadata{"hypothesis/endpoint/field-accesses"},
         MethodMetadata{"hypothesis/graph/neighborhood"},
+        MethodMetadata{"hypothesis/list"},
         MethodMetadata{"instruction/delete", true},
         MethodMetadata{"instructions/get"},
         MethodMetadata{"listing/bookmark/create", true},

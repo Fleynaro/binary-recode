@@ -1384,6 +1384,60 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     ASSERT_EQ(dfg_candidates.at("totalItems").integer(), std::int64_t{1});
     ASSERT_EQ(dfg_candidates.at("candidates").array().size(), 1U);
     EXPECT_EQ(dfg_candidates.at("candidates").array().front().at("hypothesisId").string(), graph_id);
+
+    // The dedicated list query traverses exact owners from one selected function body and emits only
+    // propositions, keeping support recipes nested and continuation pages pinned to the same snapshot.
+    const auto first_hypothesis_list = service().handle(
+        "hypothesis/list", object({{"scope", object({{"type", "function"}, {"functionHypothesisId", candidate_id}})},
+                                   {"pageSize", std::int64_t{1}}}));
+    EXPECT_EQ(first_hypothesis_list.at("scope").at("functionHypothesisId").string(), candidate_id);
+    EXPECT_EQ(first_hypothesis_list.at("offset").integer(), std::int64_t{0});
+    EXPECT_FALSE(first_hypothesis_list.at("snapshotId").string().empty());
+    ASSERT_EQ(first_hypothesis_list.at("items").array().size(), 1U);
+    EXPECT_TRUE(first_hypothesis_list.at("items").array().front().at("payloadPreviewBase64").is_string());
+    EXPECT_EQ(first_hypothesis_list.at("items").array().front().find("derivationId"), nullptr);
+    ASSERT_FALSE(first_hypothesis_list.at("nextCursor").is_null());
+    const auto hypothesis_list_snapshot = first_hypothesis_list.at("snapshotId").string();
+    auto next_list_cursor = first_hypothesis_list.at("nextCursor").string();
+    std::vector<std::string> listed_hypothesis_ids{
+        first_hypothesis_list.at("items").array().front().at("hypothesisId").string()};
+    while (!next_list_cursor.empty()) {
+        const auto list_page =
+            service().handle("hypothesis/list",
+                             object({{"scope", object({{"type", "function"}, {"functionHypothesisId", candidate_id}})},
+                                     {"cursor", next_list_cursor},
+                                     {"pageSize", std::int64_t{1}}}));
+        EXPECT_EQ(list_page.at("snapshotId").string(), hypothesis_list_snapshot);
+        EXPECT_EQ(list_page.at("revision").integer(), first_hypothesis_list.at("revision").integer());
+        ASSERT_EQ(list_page.at("items").array().size(), 1U);
+        const auto& item = list_page.at("items").array().front();
+        EXPECT_EQ(item.find("derivationId"), nullptr);
+        listed_hypothesis_ids.push_back(item.at("hypothesisId").string());
+        next_list_cursor = list_page.at("nextCursor").is_null() ? std::string{} : list_page.at("nextCursor").string();
+    }
+    EXPECT_TRUE(std::ranges::is_sorted(listed_hypothesis_ids));
+    EXPECT_NE(std::ranges::find(listed_hypothesis_ids, graph_id), listed_hypothesis_ids.end());
+    EXPECT_NE(std::ranges::find(listed_hypothesis_ids, graph_hypotheses.at("highCfgId").string()),
+              listed_hypothesis_ids.end());
+    const auto subject_list = service().handle(
+        "hypothesis/list", object({{"scope", object({{"type", "subject"}, {"subject", candidate_subject}})},
+                                   {"pageSize", std::int64_t{48}}}));
+    EXPECT_GE(subject_list.at("totalItems").integer(), std::int64_t{2});
+    EXPECT_TRUE(std::ranges::all_of(subject_list.at("items").array(), [&](const auto& item) {
+        return item.at("subject").string() == candidate_subject;
+    }));
+    expect_rpc_error(
+        [&] { return service().handle("hypothesis/list", object({{"scope", object({{"type", "global"}})}})); }, -32602,
+        "Global hypothesis browsing is not supported yet");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "hypothesis/list",
+                object({{"scope", object({{"type", "function"}, {"functionHypothesisId", candidate_id}})},
+                        {"pageSize", std::int64_t{49}}}));
+        },
+        -32602, "pageSize");
+
     // Preserve the page's exact subject/filter encoding while moving its offset beyond the indexed alternatives.
     const auto invalid_candidate_offset = [&] {
         auto [snapshot_id, inner_cursor] = decode_hypothesis_cursor(candidates_cursor);

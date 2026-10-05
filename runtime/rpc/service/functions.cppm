@@ -301,6 +301,20 @@ class FunctionRpcService final {
         std::string snapshot_id;
     };
 
+    /// Binds a hypothesis-list continuation to one exact scope, page offset, and snapshot lease.
+    struct HypothesisListCursor final {
+        /// Project event revision represented by this page sequence.
+        std::uint64_t revision{};
+        /// Next stable hypothesis row offset.
+        std::size_t offset{};
+        /// Scope discriminator included in the initial request.
+        std::string scope_type;
+        /// Exact function hypothesis or semantic subject for this list.
+        std::string scope_value;
+        /// Lease that keeps every row and relationship at the same project epoch.
+        std::string snapshot_id;
+    };
+
     /// Couples a response token to the immutable query view it names.
     struct ResolvedHypothesisSnapshot final {
         /// Client-visible lease token echoed across hypothesis endpoints.
@@ -1626,6 +1640,244 @@ public:
             return response;
         } catch (...) {
             span.fail("Hypothesis candidate page retrieval failed");
+            throw;
+        }
+    }
+
+    /// Lists semantic proposition rows in one bounded, snapshot-pinned owner scope.
+    /// @param params JSON-RPC object containing a function/subject `scope` and optional `snapshot`, `cursor`, and
+    /// `pageSize`.
+    /// @return Semantic identities, bounded payload previews, support counts, and available graph dimensions.
+    /// @throws RpcError when the scope, cursor, page bound, retained snapshot, or response budget is invalid.
+    [[nodiscard]] JsonValue hypothesis_list(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.list", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "hypothesis"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto* scope = params.find("scope");
+            if (scope == nullptr || !scope->is_object())
+                throw RpcError{-32602, "scope must be a function, subject, or global object"};
+            const auto* scope_type_value = scope->find("type");
+            if (scope_type_value == nullptr || !scope_type_value->is_string())
+                throw RpcError{-32602, "scope.type must be function, subject, or global"};
+            const auto scope_type = scope_type_value->string();
+            std::string scope_value;
+            if (scope_type == "function") {
+                const auto* function_id = scope->find("functionHypothesisId");
+                if (function_id == nullptr || !function_id->is_string() || function_id->string().empty())
+                    throw RpcError{-32602, "function scope requires functionHypothesisId"};
+                scope_value = function_id->string();
+            } else if (scope_type == "subject") {
+                const auto* subject = scope->find("subject");
+                if (subject == nullptr || !subject->is_string() || subject->string().empty())
+                    throw RpcError{-32602, "subject scope requires a non-empty subject"};
+                scope_value = subject->string();
+            } else if (scope_type == "global") {
+                throw RpcError{-32602, "Global hypothesis browsing is not supported yet"};
+            } else {
+                throw RpcError{-32602, "scope.type must be function, subject, or global"};
+            }
+
+            std::optional<HypothesisListCursor> cursor;
+            std::size_t offset = 0U;
+            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
+                if (!cursor_value->is_string())
+                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/list"};
+                cursor = parse_hypothesis_list_cursor(cursor_value->string());
+                if (!cursor)
+                    throw RpcError{-32602, "cursor is malformed; restart the hypothesis list"};
+                if (cursor->scope_type != scope_type || cursor->scope_value != scope_value)
+                    throw RpcError{-32602, "cursor belongs to a different hypothesis-list scope"};
+                offset = cursor->offset;
+            }
+            const auto snapshot = resolve_hypothesis_snapshot(
+                params, cursor && !cursor->snapshot_id.empty() ? std::optional<std::string_view>{cursor->snapshot_id}
+                                                               : std::nullopt);
+            const auto& query = snapshot.query;
+            const auto revision = query->revision();
+            if (cursor && cursor->revision != revision.value)
+                throw RpcError{-32009, "Cursor revision does not match its retained snapshot; restart the list"};
+
+            constexpr std::size_t default_page_size = 32U;
+            constexpr std::size_t maximum_page_size = 48U;
+            constexpr std::size_t maximum_scope_rows = 256U;
+            constexpr std::size_t maximum_owner_depth = 4U;
+            constexpr std::size_t ownership_page_size = 64U;
+            constexpr std::size_t payload_preview_bytes = 4096U;
+            std::size_t page_size = default_page_size;
+            if (const auto* requested = params.find("pageSize"); requested != nullptr) {
+                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
+                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_size)
+                    throw RpcError{-32602, "pageSize must be an integer from 1 through 48"};
+                page_size = static_cast<std::size_t>(*integer);
+            }
+
+            std::map<std::string, std::size_t> row_depths;
+            bool scope_truncated = false;
+            if (scope_type == "function") {
+                const core::HypothesisId root_id{scope_value};
+                const auto root = query->hypothesis(root_id);
+                if (!root || !root->identity.kind.starts_with("FunctionBodyHypothesis"))
+                    throw RpcError{-32602, "functionHypothesisId must identify a Function Body hypothesis"};
+
+                std::deque<std::pair<core::HypothesisId, std::size_t>> owners;
+                row_depths.emplace(root_id.value(), 0U);
+                owners.emplace_back(root_id, 0U);
+                while (!owners.empty() && !scope_truncated) {
+                    const auto [owner_id, owner_depth] = owners.front();
+                    owners.pop_front();
+                    if (owner_depth >= maximum_owner_depth) {
+                        // Report a truncated owner closure only when the cap actually hides descendants.
+                        const auto boundary =
+                            query->hypothesis_dependencies(owner_id, core::HypothesisDependencyMode::ownership, 0U, 1U);
+                        if (!boundary)
+                            throw RpcError{-32000, boundary.error().message};
+                        scope_truncated = boundary->total_items > 0U;
+                        continue;
+                    }
+
+                    std::size_t relation_offset = 0U;
+                    for (;;) {
+                        const auto dependencies = query->hypothesis_dependencies(
+                            owner_id, core::HypothesisDependencyMode::ownership, relation_offset, ownership_page_size);
+                        if (!dependencies)
+                            throw RpcError{-32000, dependencies.error().message};
+                        for (const auto& item : dependencies->items) {
+                            const auto* child = std::get_if<core::OwnedHypothesisDependency>(&item);
+                            if (child == nullptr)
+                                throw RpcError{-32000, "Ownership query returned a non-owner dependency"};
+                            if (row_depths.contains(child->child_id.value()))
+                                continue;
+                            if (row_depths.size() >= maximum_scope_rows) {
+                                scope_truncated = true;
+                                break;
+                            }
+                            const auto child_depth = owner_depth + 1U;
+                            row_depths.emplace(child->child_id.value(), child_depth);
+                            owners.emplace_back(child->child_id, child_depth);
+                        }
+                        if (scope_truncated || dependencies->items.empty())
+                            break;
+                        relation_offset += dependencies->items.size();
+                        if (relation_offset >= dependencies->total_items)
+                            break;
+                    }
+                }
+            } else {
+                std::size_t subject_offset = 0U;
+                for (;;) {
+                    const auto candidates = query->hypothesis_candidates(
+                        core::SubjectRef{scope_value}, std::nullopt, std::nullopt, subject_offset,
+                        std::min(ownership_page_size, maximum_scope_rows - row_depths.size()));
+                    if (!candidates)
+                        throw RpcError{-32602, candidates.error().message};
+                    if (candidates->candidates.empty() && subject_offset < candidates->total_items)
+                        throw RpcError{-32000, "Subject index returned an empty page before its reported end"};
+                    for (const auto& candidate : candidates->candidates)
+                        row_depths.emplace(candidate.id.value(), 0U);
+                    subject_offset += candidates->candidates.size();
+                    if (subject_offset >= candidates->total_items || row_depths.size() >= maximum_scope_rows) {
+                        scope_truncated = subject_offset < candidates->total_items;
+                        break;
+                    }
+                }
+            }
+
+            std::vector<std::pair<std::string, std::size_t>> ordered_rows(row_depths.begin(), row_depths.end());
+            std::sort(ordered_rows.begin(), ordered_rows.end(),
+                      [](const auto& left, const auto& right) { return left.first < right.first; });
+            if (offset > ordered_rows.size())
+                throw RpcError{-32602, "cursor offset exceeds the bounded hypothesis-list size"};
+
+            // The query exposes a pinned grounded closure; materializing it once avoids a per-row state RPC.
+            const auto eligible_ids = query->eligible_hypotheses();
+            std::set<std::string> eligible;
+            for (const auto& id : eligible_ids)
+                eligible.emplace(id.value());
+            const auto end = offset + std::min(page_size, ordered_rows.size() - offset);
+            JsonValue::Array items;
+            items.reserve(end - offset);
+            for (std::size_t index = offset; index < end; ++index) {
+                const auto& [hypothesis_id, owner_depth] = ordered_rows[index];
+                const core::HypothesisId id{hypothesis_id};
+                const auto record = query->hypothesis(id);
+                const auto payload = query->hypothesis_payload_slice(id, 0U, payload_preview_bytes);
+                const auto supports = query->supporting_derivations(id, 0U, 1U);
+                if (!record || !payload || !supports)
+                    throw RpcError{-32000, "A hypothesis-list row could not be resolved in its snapshot"};
+
+                JsonValue::Object graph_stats;
+                const auto add_graph_count = [&](core::HighPcodeGraphSection section, std::string_view field) {
+                    const auto graph_page = query->hypothesis_graph_page(id, section, 0U, 1U);
+                    if (graph_page)
+                        graph_stats.insert_or_assign(std::string{field},
+                                                     JsonValue{static_cast<std::int64_t>(graph_page->total_items)});
+                };
+                if (record->identity.kind.starts_with("HighControlFlowGraphHypothesis")) {
+                    add_graph_count(core::HighPcodeGraphSection::control_flow_blocks, "blockCount");
+                    add_graph_count(core::HighPcodeGraphSection::control_flow_edges, "edgeCount");
+                } else if (record->identity.kind.starts_with("FunctionDataFlowGraphHypothesis")) {
+                    add_graph_count(core::HighPcodeGraphSection::values, "valueCount");
+                    add_graph_count(core::HighPcodeGraphSection::operations, "operationCount");
+                }
+
+                JsonValue::Array owners_json;
+                owners_json.reserve(record->identity.required_references.size());
+                for (const auto& owner : record->identity.required_references)
+                    owners_json.emplace_back(owner.value());
+                JsonValue::Object item{
+                    {"hypothesisId", id.value()},
+                    {"kind", record->identity.kind},
+                    {"subject", record->identity.subject.value()},
+                    {"scope", record->identity.scope.value()},
+                    {"ownerReferences", JsonValue{std::move(owners_json)}},
+                    {"payloadBytes", static_cast<std::int64_t>(payload->payload_byte_count)},
+                    {"payloadPreviewBase64", base64_encode(payload->chunk_bytes)},
+                    {"payloadPreviewComplete", !payload->has_more},
+                    {"eligible", eligible.contains(id.value())},
+                    {"supportRecipeCount", static_cast<std::int64_t>(supports->total_items)},
+                    {"ownerDepth", static_cast<std::int64_t>(owner_depth)},
+                };
+                if (!graph_stats.empty())
+                    item.insert_or_assign("graphStats", JsonValue{std::move(graph_stats)});
+                items.emplace_back(std::move(item));
+            }
+
+            const auto next_offset = end;
+            const bool has_more = next_offset < ordered_rows.size();
+            const JsonValue next_cursor =
+                has_more ? JsonValue{make_hypothesis_cursor_envelope(
+                               snapshot.snapshot_id,
+                               make_hypothesis_list_cursor(scope_type, scope_value, revision.value, next_offset))}
+                         : JsonValue{};
+            JsonValue::Object scope_json{{"type", scope_type}};
+            if (scope_type == "function")
+                scope_json.insert_or_assign("functionHypothesisId", JsonValue{scope_value});
+            else
+                scope_json.insert_or_assign("subject", JsonValue{scope_value});
+            auto response = object({{"scope", JsonValue{std::move(scope_json)}},
+                                    {"revision", static_cast<std::int64_t>(revision.value)},
+                                    {"snapshotId", snapshot.snapshot_id},
+                                    {"offset", static_cast<std::int64_t>(offset)},
+                                    {"totalItems", static_cast<std::int64_t>(ordered_rows.size())},
+                                    {"items", JsonValue{std::move(items)}},
+                                    {"nextCursor", next_cursor},
+                                    {"scopeTruncated", scope_truncated}});
+            constexpr std::size_t maximum_response_bytes = 1024U * 1024U;
+            const auto response_bytes = response.stringify().size();
+            if (response_bytes > maximum_response_bytes)
+                throw RpcError{-32002, "Hypothesis-list page exceeds the 1 MiB response limit"};
+            span.attribute("recode.hypothesis.scope_type", scope_type);
+            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
+            span.attribute("recode.hypothesis.list_row_count", static_cast<std::int64_t>(end - offset));
+            span.attribute("recode.hypothesis.list_total_count", static_cast<std::int64_t>(ordered_rows.size()));
+            span.attribute("recode.hypothesis.list_scope_truncated", scope_truncated);
+            span.attribute("recode.hypothesis.list_page_bytes", static_cast<std::int64_t>(response_bytes));
+            span.result(scope_truncated ? "bounded_scope" : (has_more ? "page" : "complete"));
+            return response;
+        } catch (...) {
+            span.fail("Hypothesis list retrieval failed");
             throw;
         }
     }
@@ -3157,6 +3409,61 @@ private:
                                           kind_hex.empty() ? std::nullopt : std::optional<std::string>{*kind},
                                           scope_hex.empty() ? std::nullopt : std::optional<std::string>{*scope},
                                           envelope->snapshot_id};
+    }
+
+    /// Parses one function/subject-list cursor without exposing raw scope values in delimiter positions.
+    /// @param encoded Cursor returned by an earlier `hypothesis/list` page.
+    /// @return Exact scope, pinned revision, next row offset, and snapshot lease when well formed.
+    [[nodiscard]] static std::optional<HypothesisListCursor> parse_hypothesis_list_cursor(std::string_view encoded) {
+        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
+        if (!envelope)
+            return std::nullopt;
+        encoded = envelope->inner_cursor;
+        constexpr std::string_view prefix{"hxl1."};
+        if (!encoded.starts_with(prefix))
+            return std::nullopt;
+        const auto revision_end = encoded.find('.', prefix.size());
+        if (revision_end == std::string_view::npos)
+            return std::nullopt;
+        const auto offset_end = encoded.find('.', revision_end + 1U);
+        if (offset_end == std::string_view::npos)
+            return std::nullopt;
+        const auto type_end = encoded.find('.', offset_end + 1U);
+        if (type_end == std::string_view::npos || type_end + 1U == encoded.size())
+            return std::nullopt;
+        const auto type = cursor_hex_decode(encoded.substr(offset_end + 1U, type_end - offset_end - 1U));
+        const auto value = cursor_hex_decode(encoded.substr(type_end + 1U));
+        if (!type || (*type != "function" && *type != "subject") || !value || value->empty())
+            return std::nullopt;
+
+        std::uint64_t revision = 0U;
+        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
+        const auto revision_parse =
+            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
+        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
+            revision_parse.ptr != revision_text.data() + revision_text.size())
+            return std::nullopt;
+
+        std::size_t offset = 0U;
+        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
+        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
+        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
+            offset_parse.ptr != offset_text.data() + offset_text.size())
+            return std::nullopt;
+        return HypothesisListCursor{revision, offset, *type, *value, envelope->snapshot_id};
+    }
+
+    /// Encodes the next semantic list page without exposing scope values in cursor delimiters.
+    /// @param scope_type Function-owner or exact-subject scope discriminator.
+    /// @param scope_value Exact root hypothesis ID or semantic subject string.
+    /// @param revision Immutable project revision represented by the cursor.
+    /// @param offset Next row offset in stable hypothesis-ID order.
+    /// @return Versioned cursor body to wrap with the active snapshot lease.
+    [[nodiscard]] static std::string make_hypothesis_list_cursor(std::string_view scope_type,
+                                                                 std::string_view scope_value, std::uint64_t revision,
+                                                                 std::size_t offset) {
+        return "hxl1." + std::to_string(revision) + "." + std::to_string(offset) + "." + cursor_hex_encode(scope_type) +
+               "." + cursor_hex_encode(scope_value);
     }
 
     /// Creates an opaque explanation cursor bound to one immutable hypothesis and project revision.
