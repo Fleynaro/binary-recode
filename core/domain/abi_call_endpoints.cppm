@@ -208,6 +208,8 @@ inline constexpr std::string_view abi_call_endpoint_pointee_same_type_context_pr
 /// Identifies the bounded rule that proposes type-unknown members from exact ABI-rooted memory accesses.
 inline constexpr std::string_view abi_call_endpoint_struct_field_rule_version{
     "abi-call-endpoint-struct-field-observation.v1"};
+/// Identifies fixed-width field candidates derived from one exact function-entry ABI input and High DFG.
+inline constexpr std::string_view function_entry_struct_field_rule_version{"native-function-entry-struct-field.v1"};
 /// Identifies the bounded rule that intersects two graph-local endpoint candidates through one exact ABI slot.
 inline constexpr std::string_view abi_call_endpoint_rule_version{"abi-call-endpoint-binding.v1"};
 /// Identifies endpoint rows backed by raw pre-clobber slots when a no-prototype High CALL has no argument operands.
@@ -386,6 +388,38 @@ struct AbiCallReturnEndpointBindingHypothesisPayload final {
     const HypothesisRecord& field_record, const DerivationRecord& derivation,
     const HypothesisId& endpoint_hypothesis_id, const AbiCallEndpointBindingHypothesisPayload& endpoint,
     const FunctionDataFlowGraphPayload& callee_graph, const ScopeRef& scope);
+
+/// Derives unconditional fields from exact pointer-width ABI inputs in one function's entry block.
+/// @param body_hypothesis_id Stable body candidate anchoring each ABI-slot type subject.
+/// @param body Decoded function body selecting the exact entry block.
+/// @param data_flow_hypothesis_id DFG identity scoping all graph-local values and access operations.
+/// @param control_flow_graph Exact paired CFG used to exclude path-dependent later blocks.
+/// @param data_flow_graph DFG carrying function-entry ABI input/value-binding evidence.
+/// @param scope Resource scope copied to each field and support recipe.
+/// @param maximum_accesses Upper bound for function-entry memory observations.
+/// @return Fixed-width type-unknown member hypotheses with independent access support recipes.
+/// @errors Returns mismatch/corruption diagnostics for inconsistent owners and invalid evidence bounds.
+[[nodiscard]] Result<AbiCallEndpointStructFieldInference> derive_function_entry_struct_fields(
+    const HypothesisId& body_hypothesis_id, const FunctionBodyHypothesisPayload& body,
+    const HypothesisId& data_flow_hypothesis_id, const HighControlFlowGraphPayload& control_flow_graph,
+    const FunctionDataFlowGraphPayload& data_flow_graph, ScopeRef scope, std::size_t maximum_accesses = 100'000U);
+
+/// Re-derives a function-entry field recipe to prevent forged field offsets or access-operation supports.
+/// @param field_record Typed field conclusion to validate.
+/// @param derivation Candidate AND-premise support recipe to reproduce.
+/// @param body_hypothesis_id Exact owner of the function-entry input subject.
+/// @param body Decoded body payload selecting the entry block.
+/// @param data_flow_hypothesis_id Exact supporting DFG identity.
+/// @param control_flow_graph CFG paired to the DFG.
+/// @param data_flow_graph DFG payload to re-scan for the exact access operation.
+/// @param scope Resource scope that both propositions must preserve.
+/// @return Success only when the field and recipe are deterministically re-derived.
+/// @errors Returns a resource-mismatch diagnostic for forged producers, premises, payloads, or scope.
+[[nodiscard]] Result<void> validate_function_entry_struct_field_derivation_against_graph(
+    const HypothesisRecord& field_record, const DerivationRecord& derivation, const HypothesisId& body_hypothesis_id,
+    const FunctionBodyHypothesisPayload& body, const HypothesisId& data_flow_hypothesis_id,
+    const HighControlFlowGraphPayload& control_flow_graph, const FunctionDataFlowGraphPayload& data_flow_graph,
+    const ScopeRef& scope);
 
 /// Derives call-scoped pointee SameType only when the exact ABI-bound callee value is used as a pointer base.
 /// @param endpoint_hypothesis_id Stable active relation joining this callsite slot to one callee entry value.
@@ -1433,6 +1467,400 @@ namespace recode::core {
             candidate.access_operation_ids.end());
     }
     return inference;
+}
+
+/// Derives unguarded fixed-width field candidates from direct uses of exact pointer-width function-entry inputs.
+/// @param body_hypothesis_id Exact immutable body candidate that anchors stable ABI-slot type subjects.
+/// @param body Exact function body payload whose entry address selects the unconditional CFG block.
+/// @param data_flow_hypothesis_id Exact DFG identity that scopes all captured value and operation IDs.
+/// @param control_flow_graph Exact High CFG used to keep only accesses executed in its function-entry block.
+/// @param data_flow_graph Retained High DFG containing ABI slot/use rows and normalized memory operations.
+/// @param scope Resource applicability inherited from the body/graph pair.
+/// @param maximum_accesses Maximum memory observations examined, bounded to 100,000.
+/// @return Type-unknown fixed fields with one independent DFG recipe per exact entry-block LOAD/STORE.
+/// @errors Returns a mismatch for forged slot/graph evidence, malformed graph provenance, or an invalid bound.
+[[nodiscard]] Result<AbiCallEndpointStructFieldInference> derive_function_entry_struct_fields(
+    const HypothesisId& body_hypothesis_id, const FunctionBodyHypothesisPayload& body,
+    const HypothesisId& data_flow_hypothesis_id, const HighControlFlowGraphPayload& control_flow_graph,
+    const FunctionDataFlowGraphPayload& data_flow_graph, ScopeRef scope, std::size_t maximum_accesses) {
+    if (body_hypothesis_id.empty() || data_flow_hypothesis_id.empty() || maximum_accesses == 0U ||
+        maximum_accesses > 100'000U)
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument,
+                        "Function-entry field inference needs exact owners and a valid access bound"));
+    if (data_flow_graph.high_cfg_digest.empty() ||
+        data_flow_graph.export_fingerprint != control_flow_graph.export_fingerprint)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "Function-entry field inference requires a matching CFG/DFG export"));
+
+    const auto entry_block = std::ranges::find_if(control_flow_graph.blocks, [&](const auto& block) {
+        return block.entry_address && *block.entry_address == body.entry.offset &&
+               block.address_space == body.entry.space.name();
+    });
+    if (entry_block == control_flow_graph.blocks.end())
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "The retained High CFG has no block at the exact body entry"));
+
+    const auto accesses = derive_memory_access_observations(data_flow_hypothesis_id.value(), data_flow_graph.values,
+                                                            data_flow_graph.operations);
+    if (!accesses)
+        return std::unexpected(accesses.error());
+    AbiCallEndpointStructFieldInference inference;
+    inference.access_observation_count = accesses->size();
+    if (accesses->size() > maximum_accesses) {
+        inference.evidence_complete = false;
+        inference.budget_exceeded = true;
+        return inference;
+    }
+    if (data_flow_graph.abi_high_value_binding_budget_exceeded ||
+        data_flow_graph.abi_register_inputs.convention_mapping_budget_exceeded ||
+        data_flow_graph.abi_register_inputs.analysis_budget_exceeded ||
+        !data_flow_graph.abi_register_inputs.body_instructions_complete ||
+        data_flow_graph.abi_register_inputs.convention_profiles.empty()) {
+        inference.evidence_complete = false;
+        inference.budget_exceeded = data_flow_graph.abi_high_value_binding_budget_exceeded ||
+                                    data_flow_graph.abi_register_inputs.convention_mapping_budget_exceeded ||
+                                    data_flow_graph.abi_register_inputs.analysis_budget_exceeded;
+        return inference;
+    }
+
+    for (const auto& input : data_flow_graph.abi_high_value_candidates) {
+        if (input.slot_observation_index >= data_flow_graph.abi_register_inputs.register_slot_observations.size())
+            return std::unexpected(
+                Error::make(DiagnosticCode::event_corrupt, "A DFG ABI-use row names a missing entry-slot observation"));
+        const auto& slot = data_flow_graph.abi_register_inputs.register_slot_observations[input.slot_observation_index];
+        if (slot.site != AbiRegisterSlotObservationSite::function_entry_input)
+            continue;
+        if (input.control_flow_overapproximated || slot.control_flow_overapproximated ||
+            slot.value_class != AbiValueClass::integer_or_pointer || slot.entry_backed_pieces.empty())
+            continue;
+        const auto profile = abi_call_endpoints_detail::profile_for(data_flow_graph, slot.profile_id);
+        const auto value = std::ranges::find(data_flow_graph.values, input.high_value_id, &HighPcodeValue::id);
+        const auto use =
+            std::ranges::find(data_flow_graph.operations, input.high_operation_id, &HighPcodeOperation::id);
+        if (!profile)
+            return std::unexpected(
+                Error::make(DiagnosticCode::resource_mismatch,
+                            "A function-entry ABI slot references an unavailable convention profile"));
+        if (value == data_flow_graph.values.end() || use == data_flow_graph.operations.end() ||
+            input.input_ordinal >= use->input_values.size() ||
+            use->input_values[input.input_ordinal] != input.high_value_id)
+            return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                               "An entry ABI-use row is not backed by its exact High operation input"));
+        if (slot.slot_storage.size == 0U || slot.slot_storage.size != value->width_bytes)
+            continue;
+
+        const auto covers_complete_slot = [&](std::vector<StorageLocation> pieces) {
+            if (slot.slot_storage.size > std::numeric_limits<std::uint64_t>::max() - slot.slot_storage.offset)
+                return false;
+            std::ranges::sort(pieces, [](const auto& left, const auto& right) {
+                return std::tie(left.space, left.offset, left.size) < std::tie(right.space, right.offset, right.size);
+            });
+            auto next = slot.slot_storage.offset;
+            for (const auto& piece : pieces) {
+                if (piece.space != slot.slot_storage.space || piece.size == 0U || piece.offset != next ||
+                    piece.size > slot.slot_storage.offset + slot.slot_storage.size - next)
+                    return false;
+                next += piece.size;
+            }
+            return next == slot.slot_storage.offset + slot.slot_storage.size;
+        };
+        if (!covers_complete_slot(slot.entry_backed_pieces) || !covers_complete_slot(input.matched_storage_pieces))
+            continue;
+
+        const auto type_subject =
+            abi_call_endpoint_callee_type_subject(body_hypothesis_id, slot.profile_id, slot.ordinal, slot.value_class);
+        for (const auto& access : *accesses) {
+            if (!access.address_expression) {
+                if (access.address_value_id == input.high_value_id) {
+                    inference.evidence_complete = false;
+                    inference.candidates.clear();
+                    return inference;
+                }
+                continue;
+            }
+            const auto& expression = *access.address_expression;
+            if (expression.graph_scope != data_flow_hypothesis_id.value())
+                return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                                   "An entry memory access escaped its exact DFG identity"));
+            const auto root_term =
+                std::ranges::find(expression.terms, input.high_value_id, &MemoryExpressionTerm::value_id);
+            if (root_term == expression.terms.end() || !access.access_width_bytes || *access.access_width_bytes == 0U ||
+                !expression.memory_space || expression.pointer_width_bytes != value->width_bytes ||
+                expression.terms.size() != 1U || root_term->coefficient != 1U ||
+                root_term->atom_kind != MemoryExpressionAtomKind::value)
+                continue;
+            const auto operation =
+                std::ranges::find(data_flow_graph.operations, access.operation_id, &HighPcodeOperation::id);
+            if (operation == data_flow_graph.operations.end() || !operation->parent_block ||
+                *operation->parent_block != entry_block->id)
+                continue;
+            const auto displacement = memory_expression_signed_displacement(expression);
+            if (!displacement || *displacement < 0)
+                continue;
+
+            auto field_record = create_struct_field_hypothesis_record(
+                StructFieldHypothesisPayload{type_subject,
+                                             static_cast<std::uint64_t>(*displacement),
+                                             *access.access_width_bytes,
+                                             std::nullopt,
+                                             std::nullopt,
+                                             GuardPrecision::exact,
+                                             {}},
+                scope);
+            if (!field_record)
+                return std::unexpected(field_record.error());
+            auto candidate = std::ranges::find(inference.candidates, field_record->id,
+                                               [](const auto& row) { return row.hypothesis.id; });
+            if (candidate == inference.candidates.end()) {
+                inference.candidates.push_back(AbiCallEndpointStructFieldCandidate{std::move(*field_record), {}, {}});
+                candidate = std::prev(inference.candidates.end());
+            } else if (candidate->hypothesis.canonical_key != field_record->canonical_key) {
+                return std::unexpected(Error::make(DiagnosticCode::conflict,
+                                                   "Distinct entry field payloads share one field hypothesis ID"));
+            }
+            const std::string recipe_key =
+                std::string{function_entry_struct_field_rule_version} + ":" + body_hypothesis_id.value() + ":" +
+                data_flow_hypothesis_id.value() + ":" + data_flow_graph.export_fingerprint + ":" + slot.profile_id +
+                ":" + std::to_string(slot.ordinal) + ":" +
+                std::string{abi_call_endpoints_detail::class_token(slot.value_class)} + ":" +
+                std::to_string(access.operation_id) + ":" + std::string{memory_access_direction_name(access.direction)};
+            auto derivation = DerivationRecord::create(candidate->hypothesis.id, recipe_key,
+                                                       {body_hypothesis_id, data_flow_hypothesis_id}, scope);
+            if (std::ranges::find(candidate->derivations, derivation.id, &DerivationRecord::id) ==
+                candidate->derivations.end())
+                candidate->derivations.push_back(std::move(derivation));
+            candidate->access_operation_ids.push_back(access.operation_id);
+        }
+    }
+    for (auto& candidate : inference.candidates) {
+        std::ranges::sort(candidate.derivations, {}, &DerivationRecord::id);
+        std::ranges::sort(candidate.access_operation_ids);
+        candidate.access_operation_ids.erase(
+            std::unique(candidate.access_operation_ids.begin(), candidate.access_operation_ids.end()),
+            candidate.access_operation_ids.end());
+    }
+    if (!inference.evidence_complete)
+        inference.candidates.clear();
+    return inference;
+}
+
+/// Derives unguarded fixed-width fields from exact pointer-width function-entry uses in the entry CFG block.
+/// @param body_hypothesis_id Stable body candidate that anchors the field type subject.
+/// @param body Decoded function body whose entry address identifies the function-entry block.
+/// @param data_flow_hypothesis_id Exact DFG identity scoping the SSA values and access operations.
+/// @param control_flow_graph Exact paired CFG used to reject path-dependent non-entry accesses.
+/// @param data_flow_graph Captured High graph containing register-slot observations and memory operations.
+/// @param scope Resource scope shared by each field proposition and supporting recipe.
+/// @param maximum_accesses Upper bound on LOAD/STORE observations, from one through 100,000.
+/// @return Type-unknown fixed fields on stable ABI input subjects, with one independent proof per access site.
+/// @errors Returns a mismatch for malformed body/CFG/DFG evidence or invalid bounds.
+[[nodiscard]] Result<AbiCallEndpointStructFieldInference> rederive_function_entry_struct_fields(
+    const HypothesisId& body_hypothesis_id, const FunctionBodyHypothesisPayload& body,
+    const HypothesisId& data_flow_hypothesis_id, const HighControlFlowGraphPayload& control_flow_graph,
+    const FunctionDataFlowGraphPayload& data_flow_graph, ScopeRef scope, std::size_t maximum_accesses = 100'000U) {
+    if (body_hypothesis_id.empty() || data_flow_hypothesis_id.empty() || maximum_accesses == 0U ||
+        maximum_accesses > 100'000U)
+        return std::unexpected(
+            Error::make(DiagnosticCode::invalid_argument,
+                        "Function-entry field inference needs exact owners and a valid access bound"));
+    if (data_flow_graph.high_cfg_digest.empty() ||
+        data_flow_graph.export_fingerprint != control_flow_graph.export_fingerprint)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "Function-entry field inference requires a matching CFG/DFG export"));
+
+    const auto entry_block = std::ranges::find_if(control_flow_graph.blocks, [&](const auto& block) {
+        return block.entry_address && *block.entry_address == body.entry.offset &&
+               block.address_space == body.entry.space.name();
+    });
+    if (entry_block == control_flow_graph.blocks.end())
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "The retained High CFG has no block at the exact body entry"));
+
+    const auto accesses = derive_memory_access_observations(data_flow_hypothesis_id.value(), data_flow_graph.values,
+                                                            data_flow_graph.operations);
+    if (!accesses)
+        return std::unexpected(accesses.error());
+    AbiCallEndpointStructFieldInference inference;
+    inference.access_observation_count = accesses->size();
+    if (accesses->size() > maximum_accesses) {
+        inference.evidence_complete = false;
+        inference.budget_exceeded = true;
+        return inference;
+    }
+    if (data_flow_graph.abi_high_value_binding_budget_exceeded ||
+        data_flow_graph.abi_register_inputs.convention_mapping_budget_exceeded ||
+        data_flow_graph.abi_register_inputs.analysis_budget_exceeded ||
+        !data_flow_graph.abi_register_inputs.body_instructions_complete ||
+        data_flow_graph.abi_register_inputs.convention_profiles.empty()) {
+        inference.evidence_complete = false;
+        inference.budget_exceeded = data_flow_graph.abi_high_value_binding_budget_exceeded ||
+                                    data_flow_graph.abi_register_inputs.convention_mapping_budget_exceeded ||
+                                    data_flow_graph.abi_register_inputs.analysis_budget_exceeded;
+        return inference;
+    }
+
+    for (const auto& input : data_flow_graph.abi_high_value_candidates) {
+        if (input.slot_observation_index >= data_flow_graph.abi_register_inputs.register_slot_observations.size())
+            return std::unexpected(
+                Error::make(DiagnosticCode::event_corrupt, "A DFG ABI-use row names a missing entry-slot observation"));
+        const auto& slot = data_flow_graph.abi_register_inputs.register_slot_observations[input.slot_observation_index];
+        if (slot.site != AbiRegisterSlotObservationSite::function_entry_input)
+            continue;
+        if (input.control_flow_overapproximated || slot.control_flow_overapproximated ||
+            slot.value_class != AbiValueClass::integer_or_pointer || slot.entry_backed_pieces.empty())
+            continue;
+        const auto profile = abi_call_endpoints_detail::profile_for(data_flow_graph, slot.profile_id);
+        const auto value = std::ranges::find(data_flow_graph.values, input.high_value_id, &HighPcodeValue::id);
+        const auto use =
+            std::ranges::find(data_flow_graph.operations, input.high_operation_id, &HighPcodeOperation::id);
+        if (!profile)
+            return std::unexpected(
+                Error::make(DiagnosticCode::resource_mismatch,
+                            "A function-entry ABI slot references an unavailable convention profile"));
+        if (value == data_flow_graph.values.end() || use == data_flow_graph.operations.end() ||
+            input.input_ordinal >= use->input_values.size() ||
+            use->input_values[input.input_ordinal] != input.high_value_id)
+            return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                               "An entry ABI-use row is not backed by its exact High operation input"));
+        if (slot.slot_storage.size == 0U || slot.slot_storage.size != value->width_bytes)
+            continue;
+
+        const auto covers_complete_slot = [&](std::vector<StorageLocation> pieces) {
+            if (slot.slot_storage.size > std::numeric_limits<std::uint64_t>::max() - slot.slot_storage.offset)
+                return false;
+            std::ranges::sort(pieces, [](const auto& left, const auto& right) {
+                return std::tie(left.space, left.offset, left.size) < std::tie(right.space, right.offset, right.size);
+            });
+            auto next = slot.slot_storage.offset;
+            for (const auto& piece : pieces) {
+                if (piece.space != slot.slot_storage.space || piece.size == 0U || piece.offset != next ||
+                    piece.size > slot.slot_storage.offset + slot.slot_storage.size - next)
+                    return false;
+                next += piece.size;
+            }
+            return next == slot.slot_storage.offset + slot.slot_storage.size;
+        };
+        if (!covers_complete_slot(slot.entry_backed_pieces) || !covers_complete_slot(input.matched_storage_pieces))
+            continue;
+
+        const auto type_subject =
+            abi_call_endpoint_callee_type_subject(body_hypothesis_id, slot.profile_id, slot.ordinal, slot.value_class);
+        for (const auto& access : *accesses) {
+            const auto operation =
+                std::ranges::find(data_flow_graph.operations, access.operation_id, &HighPcodeOperation::id);
+            if (operation == data_flow_graph.operations.end())
+                return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                                   "A memory observation has no exact High operation owner"));
+            if (!operation->parent_block || *operation->parent_block != entry_block->id)
+                continue;
+            if (!access.address_expression) {
+                if (access.address_value_id == input.high_value_id) {
+                    inference.evidence_complete = false;
+                    inference.candidates.clear();
+                    return inference;
+                }
+                continue;
+            }
+            const auto& expression = *access.address_expression;
+            if (expression.graph_scope != data_flow_hypothesis_id.value())
+                return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                                   "An entry memory access escaped its exact DFG identity"));
+            const auto root_term =
+                std::ranges::find(expression.terms, input.high_value_id, &MemoryExpressionTerm::value_id);
+            if (root_term == expression.terms.end() || !access.access_width_bytes || *access.access_width_bytes == 0U ||
+                !expression.memory_space || expression.pointer_width_bytes != value->width_bytes ||
+                expression.terms.size() != 1U || root_term->coefficient != 1U ||
+                root_term->atom_kind != MemoryExpressionAtomKind::value)
+                continue;
+            const auto displacement = memory_expression_signed_displacement(expression);
+            if (!displacement || *displacement < 0)
+                continue;
+
+            auto field_record = create_struct_field_hypothesis_record(
+                StructFieldHypothesisPayload{type_subject,
+                                             static_cast<std::uint64_t>(*displacement),
+                                             *access.access_width_bytes,
+                                             std::nullopt,
+                                             std::nullopt,
+                                             GuardPrecision::exact,
+                                             {}},
+                scope);
+            if (!field_record)
+                return std::unexpected(field_record.error());
+            auto candidate = std::ranges::find(inference.candidates, field_record->id,
+                                               [](const auto& row) { return row.hypothesis.id; });
+            if (candidate == inference.candidates.end()) {
+                inference.candidates.push_back(AbiCallEndpointStructFieldCandidate{std::move(*field_record), {}, {}});
+                candidate = std::prev(inference.candidates.end());
+            } else if (candidate->hypothesis.canonical_key != field_record->canonical_key) {
+                return std::unexpected(Error::make(DiagnosticCode::conflict,
+                                                   "Distinct entry field payloads share one field hypothesis ID"));
+            }
+            const std::string recipe_key =
+                std::string{function_entry_struct_field_rule_version} + ":" + body_hypothesis_id.value() + ":" +
+                data_flow_hypothesis_id.value() + ":" + data_flow_graph.export_fingerprint + ":" + slot.profile_id +
+                ":" + std::to_string(slot.ordinal) + ":" +
+                std::string{abi_call_endpoints_detail::class_token(slot.value_class)} + ":" +
+                std::to_string(access.operation_id) + ":" + std::string{memory_access_direction_name(access.direction)};
+            auto derivation = DerivationRecord::create(candidate->hypothesis.id, recipe_key,
+                                                       {body_hypothesis_id, data_flow_hypothesis_id}, scope);
+            if (std::ranges::find(candidate->derivations, derivation.id, &DerivationRecord::id) ==
+                candidate->derivations.end())
+                candidate->derivations.push_back(std::move(derivation));
+            candidate->access_operation_ids.push_back(access.operation_id);
+        }
+    }
+    for (auto& candidate : inference.candidates) {
+        std::ranges::sort(candidate.derivations, {}, &DerivationRecord::id);
+        std::ranges::sort(candidate.access_operation_ids);
+        candidate.access_operation_ids.erase(
+            std::unique(candidate.access_operation_ids.begin(), candidate.access_operation_ids.end()),
+            candidate.access_operation_ids.end());
+    }
+    if (!inference.evidence_complete)
+        inference.candidates.clear();
+    return inference;
+}
+
+/// Re-derives one function-entry field recipe against its exact body, CFG, and DFG witnesses.
+/// @param field_record Immutable field conclusion carried by the event being validated.
+/// @param derivation Support recipe whose premises and producer key must match one real access operation.
+/// @param body_hypothesis_id Exact function body candidate that defines the stable ABI-slot subject.
+/// @param body Decoded body payload naming the exact function-entry address.
+/// @param data_flow_hypothesis_id Exact DFG hypothesis owning the access and ABI-input observations.
+/// @param control_flow_graph Decoded High CFG paired to this DFG.
+/// @param data_flow_graph Decoded High DFG that must reproduce the field and access operation.
+/// @param scope Resource scope expected for both field and recipe.
+/// @return Success only when the exact field and one independent entry-access derivation are re-produced.
+Result<void> validate_function_entry_struct_field_derivation_against_graph(
+    const HypothesisRecord& field_record, const DerivationRecord& derivation, const HypothesisId& body_hypothesis_id,
+    const FunctionBodyHypothesisPayload& body, const HypothesisId& data_flow_hypothesis_id,
+    const HighControlFlowGraphPayload& control_flow_graph, const FunctionDataFlowGraphPayload& data_flow_graph,
+    const ScopeRef& scope) {
+    if (field_record.identity.scope != scope || derivation.conclusion != field_record.id || derivation.scope != scope)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "A function-entry field recipe has the wrong conclusion or scope"));
+    const auto inferred = rederive_function_entry_struct_fields(body_hypothesis_id, body, data_flow_hypothesis_id,
+                                                                control_flow_graph, data_flow_graph, scope);
+    if (!inferred)
+        return std::unexpected(inferred.error());
+    if (!inferred->evidence_complete || inferred->budget_exceeded)
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                           "Incomplete function-entry memory evidence cannot support a field"));
+    const auto field = std::ranges::find(inferred->candidates, field_record.id,
+                                         [](const auto& candidate) { return candidate.hypothesis.id; });
+    if (field == inferred->candidates.end() || field->hypothesis.canonical_key != field_record.canonical_key ||
+        field->hypothesis.identity != field_record.identity)
+        return std::unexpected(Error::make(
+            DiagnosticCode::resource_mismatch,
+            "A function-entry field recipe differs from exact pointer-width input and entry-block memory evidence"));
+    const auto expected_derivation = std::ranges::find(field->derivations, derivation.id, &DerivationRecord::id);
+    if (expected_derivation == field->derivations.end() || *expected_derivation != derivation)
+        return std::unexpected(
+            Error::make(DiagnosticCode::resource_mismatch,
+                        "A function-entry field recipe differs from its exact graph/access-site derivation"));
+    return {};
 }
 
 /// Re-derives a typed field proposition so a reserved endpoint context cannot name a forged type or offset.

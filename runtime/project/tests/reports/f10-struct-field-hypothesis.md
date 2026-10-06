@@ -1,12 +1,13 @@
 # Native no-prototype F10 structure-field candidate
 
-The source-built PE passes from a direct RCX argument endpoint through a retained callee graph to two volatile reads and one write at the same exact fixed displacement. No source prototype, field declaration, or member type is seeded.
+The source-built PE has a function-entry counter update at `+0x18` plus a call-context field with two volatile reads and one write at `+0x20`. No source prototype, field declaration, or member type is seeded.
 
 ## Before
 
 - Supported pointee interpretation: exact to this call endpoint.
-- Exact endpoint-rooted memory: two LOADs and one STORE at one fixed byte displacement.
-- Field candidate: absent until endpoint and address-use evidence are both available.
+- Exact endpoint-rooted memory: two LOADs and one STORE at fixed byte displacement `+0x20`.
+- Function-entry field: derived from the exact formal ABI slot and entry-block memory access.
+- Call-context field: absent until endpoint and pointer-use evidence are both available.
 
 ## After
 
@@ -22,6 +23,14 @@ The source-built PE passes from a direct RCX argument endpoint through a retaine
 | Required support premises (endpoint, callee DFG, pointee SameType) | yes |
 | Candidate eligible | yes |
 | Candidate and recipe IDs stable on rerun | yes |
+
+## Direct function-entry field
+
+| Property | Derived result |
+|---|---|
+| Unconditional field at the function's ABI pointer input | yes |
+| Direct entry byte displacement | `0x18` |
+| Independent entry DFG recipes for the fixed byte range | 2 |
 
 ## Independent support withdrawal
 

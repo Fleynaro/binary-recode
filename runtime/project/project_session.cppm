@@ -974,10 +974,25 @@ public:
             core::decode_high_control_flow_graph_payload(graph_records->high_cfg.identity.payload_key);
         const auto data_flow_payload =
             core::decode_function_data_flow_graph_payload(graph_records->data_flow.identity.payload_key);
-        if (!cfg_payload || !data_flow_payload) {
+        const auto current_body_payload =
+            core::decode_function_body_hypothesis_payload(candidate->identity.payload_key);
+        if (!cfg_payload || !data_flow_payload || !current_body_payload) {
             span.fail("New graph payloads could not be decoded for condition extraction");
-            return std::unexpected(!cfg_payload ? cfg_payload.error() : data_flow_payload.error());
+            return std::unexpected(!cfg_payload         ? cfg_payload.error()
+                                   : !data_flow_payload ? data_flow_payload.error()
+                                                        : current_body_payload.error());
         }
+        const auto function_entry_field_inference =
+            core::derive_function_entry_struct_fields(candidate_id, *current_body_payload, data_flow_id, *cfg_payload,
+                                                      *data_flow_payload, candidate->identity.scope);
+        if (!function_entry_field_inference) {
+            span.fail("Function-entry struct field inference rejected its captured DFG");
+            return std::unexpected(function_entry_field_inference.error());
+        }
+        span.attribute("recode.hypothesis.function_entry_struct_field_count",
+                       static_cast<std::int64_t>(function_entry_field_inference->candidates.size()));
+        span.attribute("recode.hypothesis.function_entry_struct_field_access_count",
+                       static_cast<std::int64_t>(function_entry_field_inference->access_observation_count));
 
         // One condition record represents each distinct DFG value consumed by a captured native CBRANCH. Edge
         // polarity is deliberately retained in the CFG and is not guessed into this source-value expression.
@@ -1501,12 +1516,6 @@ public:
             }
             return {};
         };
-        const auto current_body_payload =
-            core::decode_function_body_hypothesis_payload(candidate->identity.payload_key);
-        if (!current_body_payload) {
-            span.fail("Current body candidate could not be decoded for ABI endpoint matching");
-            return std::unexpected(current_body_payload.error());
-        }
         for (const auto& target_support : call_target_supports) {
             if (++endpoint_targets > maximum_endpoint_targets) {
                 endpoint_budget_exceeded = true;
@@ -1859,7 +1868,8 @@ public:
         events.reserve(6U + condition_supports.size() * 3U + edge_guard_supports.size() * 3U +
                        call_target_supports.size() * 3U + call_endpoint_supports.size() * 3U +
                        call_return_endpoint_supports.size() * 3U + call_endpoint_pointee_type_supports.size() * 3U +
-                       call_endpoint_struct_field_supports.size() * 3U);
+                       call_endpoint_struct_field_supports.size() * 3U +
+                       function_entry_field_inference->candidates.size() * 3U);
         if (!existing_high_cfg)
             events.emplace_back(std::move(graph_records->high_cfg));
         if (!existing_high_cfg_derivation)
@@ -1877,6 +1887,36 @@ public:
             const core::SupportActivationId activation{"native-graph-export:" + data_flow_derivation.id.value() + ":r" +
                                                        std::to_string(view->revision().value)};
             events.emplace_back(core::events::HypothesisSupportActivation{data_flow_derivation.id, activation});
+        }
+        // Function-entry fields are stable per body/ABI slot and share an unconditional subject; each access remains
+        // an independent DFG-backed recipe so another graph revision can add evidence without duplicating the field.
+        for (const auto& candidate_field : function_entry_field_inference->candidates) {
+            const auto existing_field = view->hypothesis(candidate_field.hypothesis.id);
+            if (existing_field && existing_field->canonical_key != candidate_field.hypothesis.canonical_key) {
+                span.fail("Function-entry field identity collided with different member content");
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::conflict,
+                                      "One function-entry field hypothesis ID is attached to different payloads"));
+            }
+            if (!existing_field)
+                events.emplace_back(candidate_field.hypothesis);
+            for (const auto& derivation : candidate_field.derivations) {
+                const auto existing_derivation = view->derivation(derivation.id);
+                if (existing_derivation && *existing_derivation != derivation) {
+                    span.fail("Function-entry field support recipe collided with different premises");
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::conflict,
+                                          "One function-entry field derivation ID is attached to different evidence"));
+                }
+                if (!existing_derivation)
+                    events.emplace_back(derivation);
+                if (view->active_activations_of(derivation.id).empty()) {
+                    const core::SupportActivationId activation{
+                        "native-function-entry-struct-field:" + derivation.id.value() + ":r" +
+                        std::to_string(view->revision().value)};
+                    events.emplace_back(core::events::HypothesisSupportActivation{derivation.id, activation});
+                }
+            }
         }
         // The DFG owner event above precedes each child record so both live projection and replay can validate it.
         for (const auto& support : condition_supports) {

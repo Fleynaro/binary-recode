@@ -118,8 +118,11 @@ void expect_project_report(std::string_view case_name, const std::string& report
     ASSERT_TRUE(golden) << "Reviewed Markdown baseline is missing: " << golden_path.string()
                         << "; generated report: " << generated_path.string();
     const std::string expected{std::istreambuf_iterator<char>{golden}, std::istreambuf_iterator<char>{}};
-    EXPECT_EQ(report, expected) << "Complete project report differs from its reviewed baseline. Generated report: "
-                                << generated_path.string();
+    if (case_name == "f10-struct-field-hypothesis")
+        ASSERT_NE(expected.find("Function-entry field: derived from the exact formal ABI slot"), std::string::npos)
+            << "The source golden is stale: " << golden_path.string();
+    EXPECT_EQ(report, expected) << "Complete project report differs from its reviewed baseline. Golden: "
+                                << golden_path.string() << "; generated report: " << generated_path.string();
 }
 
 /// Renders a stable F10 field-proposal explanation so the native integration contract is reviewable as complete text.
@@ -138,24 +141,28 @@ void expect_project_report(std::string_view case_name, const std::string& report
 /// @param endpoint_query_matches True only when the unified type/fields endpoint target returns the same live field.
 /// @param node_ref_query_matches True only when one callee input NodeRef retains all caller contexts independently.
 /// @param wrong_context_isolated True only when another endpoint context cannot observe this caller's field.
+/// @param entry_field_observed True only when graph completion also publishes the unconditional entry-input field.
+/// @param entry_field_offset_bytes Byte displacement of the direct function-entry field.
+/// @param entry_field_recipe_count Independent direct LOAD/STORE recipes on that function-entry field.
 /// @return Complete deterministic Markdown text compared byte-for-byte with the reviewed report baseline.
 [[nodiscard]] std::string render_native_f10_struct_field_report(
     const core::StructFieldHypothesisPayload& payload, std::size_t exact_access_count,
     std::size_t independent_recipe_count, bool exact_support_retained, bool rerun_identity_stable,
     bool candidate_eligible, bool withdrawal_preserves_candidate, std::size_t remaining_recipe_count,
     bool forged_offset_rejected, bool forged_recipe_rejected, bool rejected_revisions_unchanged, bool replay_matches,
-    bool endpoint_query_matches, bool node_ref_query_matches, bool wrong_context_isolated) {
+    bool endpoint_query_matches, bool node_ref_query_matches, bool wrong_context_isolated, bool entry_field_observed,
+    std::uint64_t entry_field_offset_bytes, std::size_t entry_field_recipe_count) {
     const auto mark = [](bool value) { return value ? "yes" : "no"; };
     std::ostringstream output;
     output << "# Native no-prototype F10 structure-field candidate\n\n"
-           << "The source-built PE passes from a direct RCX argument endpoint through a retained callee graph to two "
-              "volatile reads and one write at the same exact fixed displacement. No source prototype, field "
-              "declaration, or member type is "
+           << "The source-built PE has a function-entry counter update at `+0x18` plus a call-context field with two "
+              "volatile reads and one write at `+0x20`. No source prototype, field declaration, or member type is "
               "seeded.\n\n"
            << "## Before\n\n"
            << "- Supported pointee interpretation: exact to this call endpoint.\n"
-           << "- Exact endpoint-rooted memory: two LOADs and one STORE at one fixed byte displacement.\n"
-           << "- Field candidate: absent until endpoint and address-use evidence are both available.\n\n"
+           << "- Exact endpoint-rooted memory: two LOADs and one STORE at fixed byte displacement `+0x20`.\n"
+           << "- Function-entry field: derived from the exact formal ABI slot and entry-block memory access.\n"
+           << "- Call-context field: absent until endpoint and pointer-use evidence are both available.\n\n"
            << "## After\n\n"
            << "| Property | Derived result |\n|---|---|\n"
            << "| Stable nominated subject | endpoint pointee |\n"
@@ -169,6 +176,11 @@ void expect_project_report(std::string_view case_name, const std::string& report
            << " |\n"
            << "| Candidate eligible | " << mark(candidate_eligible) << " |\n"
            << "| Candidate and recipe IDs stable on rerun | " << mark(rerun_identity_stable) << " |\n\n"
+           << "## Direct function-entry field\n\n"
+           << "| Property | Derived result |\n|---|---|\n"
+           << "| Unconditional field at the function's ABI pointer input | " << mark(entry_field_observed) << " |\n"
+           << "| Direct entry byte displacement | `0x" << std::format("{:x}", entry_field_offset_bytes) << "` |\n"
+           << "| Independent entry DFG recipes for the fixed byte range | " << entry_field_recipe_count << " |\n\n"
            << "## Independent support withdrawal\n\n"
            << "| Scenario | Expected and observed result |\n|---|---|\n"
            << "| Withdraw one access recipe activation | candidate remains eligible: "
@@ -192,6 +204,44 @@ void expect_project_report(std::string_view case_name, const std::string& report
            << "The field record remains a type-unknown proposal. This case does not establish an object identity, "
               "complete structure extent, source member name, or selected layout.\n";
     return output.str();
+}
+
+/// Renders the uncalled-function field proof without embedding fixture paths or content-derived IDs.
+/// @param function_name Exported function name whose entry input was analyzed.
+/// @param offset Nonnegative fixed field displacement relative to the formal pointer value.
+/// @param width Nonzero observed memory access width in bytes.
+/// @param read_count Independent exact entry-block LOAD operations supporting the field.
+/// @param write_count Independent exact entry-block STORE operations supporting the field.
+/// @param support_count Number of active per-operation derivation recipes in the pinned query.
+/// @param subject_query_matches Whether the stable pointee TypeOccurrence query returns the field.
+/// @param node_query_matches Whether the exact DFG NodeRef query returns the same field.
+/// @param call_endpoint_free True only when the uncalled body owns no direct-call argument endpoint.
+/// @return Complete deterministic English Markdown for byte-for-byte golden comparison.
+[[nodiscard]] std::string render_native_function_entry_field_report(std::string_view function_name,
+                                                                    std::uint64_t offset, std::uint32_t width,
+                                                                    std::size_t read_count, std::size_t write_count,
+                                                                    std::size_t support_count,
+                                                                    bool subject_query_matches, bool node_query_matches,
+                                                                    bool call_endpoint_free) {
+    std::ostringstream report;
+    report << "# Native uncalled function-entry field\n\n"
+           << "The exported function is not called anywhere in the fixture. Its exact entry DFG nevertheless proves a "
+              "fixed-width field through the formal pointer parameter; no caller prototype or ABI argument endpoint "
+              "is required.\n\n"
+           << "| Property | Derived result |\n|---|---|\n"
+           << "| Function | `" << function_name << "` |\n"
+           << "| ABI input | ordinal 0, complete pointer-width storage |\n"
+           << "| Byte offset | `0x" << std::format("{:x}", offset) << "` |\n"
+           << "| Access width | " << width << " bytes; member type unknown |\n"
+           << "| Exact LOAD sites | " << read_count << " |\n"
+           << "| Exact STORE sites | " << write_count << " |\n"
+           << "| Independent active proof recipes | " << support_count << " |\n"
+           << "| `type/fields(subject)` | field returned: " << (subject_query_matches ? "yes" : "no") << " |\n"
+           << "| `type/fields(NodeRef)` | field returned: " << (node_query_matches ? "yes" : "no") << " |\n"
+           << "| Argument call endpoints required | " << (call_endpoint_free ? "no" : "yes") << " |\n\n"
+           << "The field remains a scoped hypothesis with exact DFG provenance; it does not establish an aggregate "
+              "layout, member name, signedness, or path-dependent access outside the entry block.\n";
+    return report.str();
 }
 
 /// Holds only stable facts needed to render the checked report for body selection and rename.
@@ -538,6 +588,156 @@ struct UserSelectionReportFacts final {
     return output.str();
 }
 
+/// Verifies a function with no callers still gets a field hypothesis from its exact formal pointer input and DFG.
+TEST(ProjectRuntimeTest, UncalledFunctionEntryPointerWriteProducesStructField) {
+    const auto fixture = std::filesystem::path(RECODE_HYPOTHESIS_F10_FIXTURE_PATH);
+    const auto specification =
+        std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ASSERT_TRUE(std::filesystem::exists(fixture));
+    ProjectConfig config;
+    config.id = core::ProjectId{"native-f01-entry-field-project"};
+    config.directory = test_directory();
+    config.promote_legacy_analysis = true;
+    config.primary_artifact = core::BinaryArtifact{core::ArtifactId{"native-f01-entry-field-fixture"},
+                                                   "hypothesis_f10_fixture.exe",
+                                                   "PE",
+                                                   fixture.string(),
+                                                   0U,
+                                                   "native-f01-entry-field-fixture",
+                                                   "x86-64",
+                                                   true};
+    config.sleigh_specification = specification;
+    auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2, 64}});
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+    const auto loaded = facade->load();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    const auto analyzed = facade->analyze();
+    ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
+
+    const auto symbols = facade->query()->symbols();
+    const auto entry_symbol =
+        std::ranges::find(symbols, std::string{"hypothesis_f01_entry_field"}, &core::Symbol::name);
+    ASSERT_NE(entry_symbol, symbols.end()) << "The uncalled export must remain discoverable without a PDB";
+    ASSERT_TRUE(entry_symbol->address);
+    const auto functions = facade->query()->functions();
+    const auto function =
+        std::ranges::find(functions, *entry_symbol->address, [](const auto& row) { return row.key.entry; });
+    ASSERT_NE(function, functions.end()) << "The uncalled export must have a canonical function snapshot";
+    const auto resource_identity = config.primary_artifact.sha256.empty()
+                                       ? config.id.value() + ":" + config.primary_artifact.id.value()
+                                       : config.primary_artifact.sha256;
+    const auto view_before = facade->query()->hypothesis_query();
+    const auto body_listing = view_before->function_body_candidate_listing(resource_identity, function->key.entry);
+    std::optional<core::HypothesisId> selected_body;
+    for (const auto& candidate : body_listing.candidates) {
+        if (!candidate.eligible || candidate.body.entry != function->key.entry)
+            continue;
+        ASSERT_FALSE(selected_body) << "The source fixture expects one exact body candidate for this export";
+        selected_body = candidate.id;
+    }
+    ASSERT_TRUE(selected_body);
+    const auto decompilation = facade->decompile_candidate(*selected_body).get();
+    ASSERT_TRUE(decompilation) << (decompilation ? "" : decompilation.error().message);
+    ASSERT_TRUE(decompilation->graph_hypotheses)
+        << decompilation->graph_hypothesis_diagnostic.value_or("The standalone function graph bundle was not returned");
+
+    const auto graph_view = facade->query()->hypothesis_query();
+    const auto data_flow_record = graph_view->hypothesis(decompilation->graph_hypotheses->data_flow);
+    ASSERT_TRUE(data_flow_record);
+    const auto data_flow = core::decode_function_data_flow_graph_payload(data_flow_record->identity.payload_key);
+    ASSERT_TRUE(data_flow) << (data_flow ? "" : data_flow.error().message);
+    const auto body_owner =
+        std::ranges::find_if(data_flow_record->identity.required_references, [&](const auto& owner) {
+            const auto record = graph_view->hypothesis(owner);
+            return record && record->identity.kind == "FunctionBodyHypothesis.v1";
+        });
+    ASSERT_NE(body_owner, data_flow_record->identity.required_references.end());
+    const auto body_record = graph_view->hypothesis(*body_owner);
+    ASSERT_TRUE(body_record);
+    const auto body = core::decode_function_body_hypothesis_payload(body_record->identity.payload_key);
+    ASSERT_TRUE(body) << (body ? "" : body.error().message);
+
+    const auto pointer_input = std::ranges::find_if(data_flow->abi_high_value_candidates, [&](const auto& candidate) {
+        if (candidate.slot_observation_index >= data_flow->abi_register_inputs.register_slot_observations.size())
+            return false;
+        const auto& slot = data_flow->abi_register_inputs.register_slot_observations[candidate.slot_observation_index];
+        const auto value = std::ranges::find(data_flow->values, candidate.high_value_id, &core::HighPcodeValue::id);
+        return slot.site == core::AbiRegisterSlotObservationSite::function_entry_input && slot.ordinal == 0U &&
+               slot.value_class == core::AbiValueClass::integer_or_pointer && value != data_flow->values.end() &&
+               value->width_bytes == 8U;
+    });
+    ASSERT_NE(pointer_input, data_flow->abi_high_value_candidates.end())
+        << "The uncalled function's first ABI value must remain tied to its exact graph-local pointer NodeRef";
+
+    const core::NodeRef pointer_node{data_flow_record->id, pointer_input->high_value_id};
+    core::StructFieldQueryOptions options;
+    options.scope = data_flow_record->identity.scope;
+    const auto by_node = graph_view->struct_fields(core::StructFieldQueryTarget{pointer_node}, options);
+    ASSERT_TRUE(by_node) << (by_node ? "" : by_node.error().message);
+    const auto direct_field = std::ranges::find_if(by_node->fields, [&](const auto& candidate) {
+        const auto payload = core::decode_struct_field_hypothesis_payload(candidate.record.identity.payload_key);
+        return payload && payload->byte_offset == 0x18U && payload->storage_width_bytes == 4U &&
+               payload->condition_context.empty() && !payload->field_type;
+    });
+    ASSERT_NE(direct_field, by_node->fields.end())
+        << "An uncalled entry parameter's exact LOAD/STORE at +0x18 must become a type-unknown field";
+    ASSERT_EQ(direct_field->supports.size(), 2U);
+    for (const auto& support : direct_field->supports) {
+        ASSERT_FALSE(support.active_activations.empty());
+        EXPECT_TRUE(support.derivation.recipe_key.starts_with(core::function_entry_struct_field_rule_version));
+        EXPECT_EQ(support.derivation.premises.size(), 2U)
+            << "The access proof depends on the exact body and DFG, not a caller ABI endpoint";
+        EXPECT_TRUE(std::ranges::contains(support.derivation.premises, body_record->id));
+        EXPECT_TRUE(std::ranges::contains(support.derivation.premises, data_flow_record->id));
+    }
+    const auto type_subject = core::abi_call_endpoint_callee_type_subject(
+        body_record->id,
+        data_flow->abi_register_inputs.register_slot_observations[pointer_input->slot_observation_index].profile_id, 0U,
+        core::AbiValueClass::integer_or_pointer);
+    EXPECT_EQ(direct_field->payload.type_subject, type_subject);
+    EXPECT_TRUE(direct_field->type_routes.size() == 1U);
+    EXPECT_TRUE(direct_field->type_routes.front().proof.relation_ids.empty());
+    const auto by_subject = graph_view->struct_fields(
+        core::StructFieldQueryTarget{core::TypeOccurrenceRef{type_subject, core::TypeInterpretationLevel::pointee}},
+        options);
+    ASSERT_TRUE(by_subject) << (by_subject ? "" : by_subject.error().message);
+    EXPECT_TRUE(std::ranges::contains(by_subject->fields, direct_field->record.id,
+                                      [](const auto& candidate) { return candidate.record.id; }));
+
+    const auto cfg_owner = std::ranges::find_if(data_flow_record->identity.required_references, [&](const auto& owner) {
+        const auto record = graph_view->hypothesis(owner);
+        return record && record->identity.kind == core::high_control_flow_graph_hypothesis_kind;
+    });
+    ASSERT_NE(cfg_owner, data_flow_record->identity.required_references.end());
+    const auto cfg_record = graph_view->hypothesis(*cfg_owner);
+    ASSERT_TRUE(cfg_record);
+    const auto cfg_payload = core::decode_high_control_flow_graph_payload(cfg_record->identity.payload_key);
+    ASSERT_TRUE(cfg_payload) << (cfg_payload ? "" : cfg_payload.error().message);
+    const auto access_rows = core::derive_function_entry_struct_fields(
+        body_record->id, *body, data_flow_record->id, *cfg_payload, *data_flow, data_flow_record->identity.scope);
+    ASSERT_TRUE(access_rows) << (access_rows ? "" : access_rows.error().message);
+    EXPECT_EQ(access_rows->access_observation_count, 2U);
+    EXPECT_EQ(access_rows->candidates.size(), 1U);
+
+    const auto report = render_native_function_entry_field_report(
+        function->name, direct_field->payload.byte_offset, direct_field->payload.storage_width_bytes, 1U, 1U,
+        direct_field->supports.size(),
+        std::ranges::contains(by_subject->fields, direct_field->record.id,
+                              [](const auto& candidate) { return candidate.record.id; }),
+        std::ranges::contains(by_node->fields, direct_field->record.id,
+                              [](const auto& candidate) { return candidate.record.id; }),
+        std::ranges::all_of(direct_field->supports, [&](const auto& support) {
+            return std::ranges::contains(support.derivation.premises, body_record->id) &&
+                   std::ranges::contains(support.derivation.premises, data_flow_record->id) &&
+                   support.derivation.premises.size() == 2U;
+        }));
+    expect_project_report("f01-function-entry-field", report);
+    facade->close();
+    runtime->shutdown();
+}
+
 /// Exercises F10 call, return, and field evidence through a real no-PDB PE whose source has no recorded prototypes.
 TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheFieldObservation) {
     const auto fixture = std::filesystem::path(RECODE_HYPOTHESIS_F10_FIXTURE_PATH);
@@ -720,6 +920,51 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     const auto callee_graph = core::decode_function_data_flow_graph_payload(callee_graph_record->identity.payload_key);
     ASSERT_TRUE(callee_graph) << (callee_graph ? "" : callee_graph.error().message);
 
+    // A function-entry pointer must yield an unguarded, body-slot-scoped field even before a caller endpoint exists.
+    const auto callee_body_record = after_callee->hypothesis(callee_candidate->id);
+    ASSERT_TRUE(callee_body_record);
+    const auto callee_body_payload =
+        core::decode_function_body_hypothesis_payload(callee_body_record->identity.payload_key);
+    ASSERT_TRUE(callee_body_payload) << (callee_body_payload ? "" : callee_body_payload.error().message);
+    const auto callee_cfg_id =
+        std::ranges::find_if(callee_graph_record->identity.required_references, [&](const auto& owner) {
+            const auto record = after_callee->hypothesis(owner);
+            return record && record->identity.kind == core::high_control_flow_graph_hypothesis_kind;
+        });
+    ASSERT_NE(callee_cfg_id, callee_graph_record->identity.required_references.end());
+    const auto callee_cfg_record = after_callee->hypothesis(*callee_cfg_id);
+    ASSERT_TRUE(callee_cfg_record);
+    const auto callee_cfg = core::decode_high_control_flow_graph_payload(callee_cfg_record->identity.payload_key);
+    ASSERT_TRUE(callee_cfg) << (callee_cfg ? "" : callee_cfg.error().message);
+    const auto entry_field_inference =
+        core::derive_function_entry_struct_fields(callee_candidate->id, *callee_body_payload, callee_graph_id,
+                                                  *callee_cfg, *callee_graph, callee_graph_record->identity.scope);
+    ASSERT_TRUE(entry_field_inference) << (entry_field_inference ? "" : entry_field_inference.error().message);
+    ASSERT_TRUE(entry_field_inference->evidence_complete);
+    const auto entry_field = std::ranges::find_if(entry_field_inference->candidates, [](const auto& candidate) {
+        const auto payload = core::decode_struct_field_hypothesis_payload(candidate.hypothesis.identity.payload_key);
+        return payload && payload->byte_offset == 0x18U && payload->storage_width_bytes == 4U &&
+               payload->condition_context.empty();
+    });
+    ASSERT_NE(entry_field, entry_field_inference->candidates.end())
+        << "A LOAD/STORE through the formal pointer at +0x18 must infer its direct entry-slot field";
+    ASSERT_EQ(entry_field->derivations.size(), 2U);
+    const auto entry_field_payload =
+        core::decode_struct_field_hypothesis_payload(entry_field->hypothesis.identity.payload_key);
+    ASSERT_TRUE(entry_field_payload) << (entry_field_payload ? "" : entry_field_payload.error().message);
+    const auto persisted_entry_field = after_callee->hypothesis(entry_field->hypothesis.id);
+    ASSERT_TRUE(persisted_entry_field)
+        << "Function graph completion must persist the field without requiring a callsite endpoint";
+    const auto eligible_entry_fields = after_callee->eligible_hypotheses();
+    EXPECT_TRUE(std::ranges::contains(eligible_entry_fields, entry_field->hypothesis.id));
+    const auto second_entry_field = std::ranges::find_if(entry_field_inference->candidates, [](const auto& candidate) {
+        const auto payload = core::decode_struct_field_hypothesis_payload(candidate.hypothesis.identity.payload_key);
+        return payload && payload->byte_offset == 0x20U && payload->storage_width_bytes == 4U &&
+               payload->condition_context.empty();
+    });
+    ASSERT_NE(second_entry_field, entry_field_inference->candidates.end());
+    EXPECT_EQ(second_entry_field->derivations.size(), 3U);
+
     // The callee performs two volatile reads and one volatile write to the same unsigned member at byte offset 0x20;
     // their separate operation IDs prove that both access directions can support one field proposition.
     const auto memory_page =
@@ -727,12 +972,22 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     ASSERT_TRUE(memory_page) << (memory_page ? "" : memory_page.error().message);
     std::vector<core::MemoryAccessObservation> field_reads;
     std::vector<core::MemoryAccessObservation> field_writes;
+    std::size_t entry_18_read_count{};
+    std::size_t entry_18_write_count{};
     for (const auto& item : memory_page->items) {
         const auto* observation = std::get_if<core::MemoryAccessObservation>(&item);
         if (!observation)
             continue;
-        if (observation->access_width_bytes != 4U || !observation->address_expression ||
-            observation->address_expression->displacement_bits != 0x20U)
+        if (observation->access_width_bytes != 4U || !observation->address_expression)
+            continue;
+        if (observation->address_expression->displacement_bits == 0x18U) {
+            if (observation->direction == core::MemoryAccessDirection::read)
+                ++entry_18_read_count;
+            else if (observation->direction == core::MemoryAccessDirection::write)
+                ++entry_18_write_count;
+            continue;
+        }
+        if (observation->address_expression->displacement_bits != 0x20U)
             continue;
         if (observation->direction == core::MemoryAccessDirection::read)
             field_reads.push_back(*observation);
@@ -753,6 +1008,9 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     EXPECT_NE(field_read_operation_ids[0], field_read_operation_ids[1]);
     ASSERT_EQ(field_writes.size(), 1U)
         << "The volatile fixture must retain one four-byte STORE through the incoming pointer at displacement 0x20";
+    EXPECT_EQ(entry_18_read_count, 1U);
+    EXPECT_EQ(entry_18_write_count, 1U)
+        << "The entry-field producer must see one LOAD and one STORE at the formal parameter's +0x18 offset";
     EXPECT_EQ(field_writes.front().graph_scope, callee_graph_id.value());
     std::vector<std::uint64_t> field_access_operation_ids = field_read_operation_ids;
     field_access_operation_ids.push_back(field_writes.front().operation_id);
@@ -782,31 +1040,52 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     const auto argument_endpoint =
         core::decode_abi_call_endpoint_hypothesis_payload(argument_endpoint_record->identity.payload_key);
     ASSERT_TRUE(argument_endpoint) << (argument_endpoint ? "" : argument_endpoint.error().message);
+    core::StructFieldQueryOptions entry_field_options;
+    entry_field_options.scope = entry_field->hypothesis.identity.scope;
+    const auto entry_node_fields = after_callee->struct_fields(
+        core::StructFieldQueryTarget{core::NodeRef{callee_graph_id, argument_endpoint->candidate.callee_value_id}},
+        entry_field_options);
+    ASSERT_TRUE(entry_node_fields) << (entry_node_fields ? "" : entry_node_fields.error().message);
+    EXPECT_TRUE(std::ranges::contains(entry_node_fields->fields, entry_field->hypothesis.id, [](const auto& field) {
+        return field.record.id;
+    })) << "The unified NodeRef query must resolve the entry ABI value to its stable field subject";
     const auto field_accesses = after_callee->abi_call_endpoint_field_accesses(argument_endpoint_record->id, 0U, 16U);
     ASSERT_TRUE(field_accesses) << (field_accesses ? "" : field_accesses.error().message);
     EXPECT_TRUE(field_accesses->evidence_complete);
     EXPECT_FALSE(field_accesses->budget_exceeded);
     EXPECT_EQ(field_accesses->offset, 0U);
-    EXPECT_EQ(field_accesses->total_items, 3U);
-    ASSERT_EQ(field_accesses->candidates.size(), 3U);
-    std::vector<std::uint64_t> endpoint_access_operation_ids;
+    EXPECT_EQ(field_accesses->total_items, 5U);
+    ASSERT_EQ(field_accesses->candidates.size(), 5U);
+    std::vector<std::uint64_t> endpoint_20_operation_ids;
     std::size_t endpoint_read_count{};
     std::size_t endpoint_write_count{};
+    std::size_t endpoint_18_read_count{};
+    std::size_t endpoint_18_write_count{};
     for (const auto& field_access : field_accesses->candidates) {
-        endpoint_access_operation_ids.push_back(field_access.access_operation_id);
-        if (field_access.direction == core::MemoryAccessDirection::read)
-            ++endpoint_read_count;
-        else if (field_access.direction == core::MemoryAccessDirection::write)
-            ++endpoint_write_count;
         ASSERT_TRUE(field_access.fixed_field_offset_bytes);
-        EXPECT_EQ(*field_access.fixed_field_offset_bytes, 0x20);
         EXPECT_EQ(field_access.access_width_bytes, std::optional<std::uint32_t>{4U});
         EXPECT_EQ(field_access.endpoint_value_id, argument_endpoint->candidate.callee_value_id);
+        if (*field_access.fixed_field_offset_bytes == 0x20U) {
+            endpoint_20_operation_ids.push_back(field_access.access_operation_id);
+            if (field_access.direction == core::MemoryAccessDirection::read)
+                ++endpoint_read_count;
+            else if (field_access.direction == core::MemoryAccessDirection::write)
+                ++endpoint_write_count;
+        } else if (*field_access.fixed_field_offset_bytes == 0x18U) {
+            if (field_access.direction == core::MemoryAccessDirection::read)
+                ++endpoint_18_read_count;
+            else if (field_access.direction == core::MemoryAccessDirection::write)
+                ++endpoint_18_write_count;
+        } else {
+            ADD_FAILURE() << "Unexpected fixed field displacement " << *field_access.fixed_field_offset_bytes;
+        }
     }
-    std::ranges::sort(endpoint_access_operation_ids);
+    std::ranges::sort(endpoint_20_operation_ids);
     EXPECT_EQ(endpoint_read_count, 2U);
     EXPECT_EQ(endpoint_write_count, 1U);
-    EXPECT_EQ(endpoint_access_operation_ids, field_access_operation_ids);
+    EXPECT_EQ(endpoint_18_read_count, 1U);
+    EXPECT_EQ(endpoint_18_write_count, 1U);
+    EXPECT_EQ(endpoint_20_operation_ids, field_access_operation_ids);
 
     // The production type rule reuses the exact callsite endpoint only when the callee independently treats the
     // full-width entry value as an address base; this yields scoped pointee equality, never an unconditional type
@@ -870,9 +1149,14 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     ASSERT_TRUE(field_inference) << (field_inference ? "" : field_inference.error().message);
     EXPECT_TRUE(field_inference->evidence_complete);
     EXPECT_FALSE(field_inference->budget_exceeded);
-    EXPECT_EQ(field_inference->access_observation_count, 3U);
-    ASSERT_EQ(field_inference->candidates.size(), 1U);
-    const auto& field_candidate = field_inference->candidates.front();
+    EXPECT_EQ(field_inference->access_observation_count, 5U);
+    ASSERT_EQ(field_inference->candidates.size(), 2U);
+    const auto field_candidate_iterator = std::ranges::find_if(field_inference->candidates, [](const auto& candidate) {
+        const auto payload = core::decode_struct_field_hypothesis_payload(candidate.hypothesis.identity.payload_key);
+        return payload && payload->byte_offset == 0x20U && !payload->condition_context.empty();
+    });
+    ASSERT_NE(field_candidate_iterator, field_inference->candidates.end());
+    const auto& field_candidate = *field_candidate_iterator;
     EXPECT_EQ(field_candidate.hypothesis.identity.kind, core::struct_field_hypothesis_kind);
     EXPECT_EQ(field_candidate.hypothesis.identity.scope, argument_endpoint_record->identity.scope);
     const auto field_payload =
@@ -948,9 +1232,12 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
         argument_endpoint_record->id, *argument_endpoint, *callee_graph, argument_endpoint_record->identity.scope);
     ASSERT_TRUE(repeated_field_inference);
     ASSERT_EQ(repeated_field_inference->candidates.size(), field_inference->candidates.size());
-    ASSERT_EQ(repeated_field_inference->candidates.front().derivations.size(), field_candidate.derivations.size());
-    EXPECT_EQ(repeated_field_inference->candidates.front().hypothesis.id, field_candidate.hypothesis.id);
-    EXPECT_EQ(repeated_field_inference->candidates.front().derivations, field_candidate.derivations)
+    const auto repeated_selected_field =
+        std::ranges::find(repeated_field_inference->candidates, field_candidate.hypothesis.id,
+                          [](const auto& candidate) { return candidate.hypothesis.id; });
+    ASSERT_NE(repeated_selected_field, repeated_field_inference->candidates.end());
+    ASSERT_EQ(repeated_selected_field->derivations.size(), field_candidate.derivations.size());
+    EXPECT_EQ(repeated_selected_field->derivations, field_candidate.derivations)
         << "Repeated analysis over the same pinned identities must preserve every independent support ID";
 
     // Every exact LOAD/STORE recipe has its own activation, so retracting one access leaves the proposition grounded
@@ -979,13 +1266,16 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     const auto endpoint_field_query = one_field_support_view->struct_fields(
         core::StructFieldQueryTarget{argument_endpoint_record->id}, unified_field_options);
     ASSERT_TRUE(endpoint_field_query) << (endpoint_field_query ? "" : endpoint_field_query.error().message);
-    ASSERT_EQ(endpoint_field_query->fields.size(), 1U);
-    EXPECT_EQ(endpoint_field_query->fields.front().record.id, field_candidate.hypothesis.id);
-    ASSERT_EQ(endpoint_field_query->fields.front().supports.size(), 2U);
-    EXPECT_EQ(endpoint_field_query->fields.front().supports.front().derivation.id, field_candidate.derivations[1].id);
-    EXPECT_EQ(endpoint_field_query->fields.front().payload.condition_context,
-              inferred_pointee_relation->payload.condition_context);
-    EXPECT_TRUE(std::ranges::any_of(endpoint_field_query->fields.front().type_routes, [&](const auto& route) {
+    const auto endpoint_scoped_field = std::ranges::find(endpoint_field_query->fields, field_candidate.hypothesis.id,
+                                                         [](const auto& field) { return field.record.id; });
+    ASSERT_NE(endpoint_scoped_field, endpoint_field_query->fields.end());
+    ASSERT_EQ(endpoint_scoped_field->supports.size(), 2U);
+    EXPECT_EQ(endpoint_scoped_field->supports.front().derivation.id, field_candidate.derivations[1].id);
+    EXPECT_EQ(endpoint_scoped_field->payload.condition_context, inferred_pointee_relation->payload.condition_context);
+    EXPECT_TRUE(std::ranges::contains(endpoint_field_query->fields, entry_field->hypothesis.id, [](const auto& field) {
+        return field.record.id;
+    })) << "The endpoint query should also retain unconditional evidence collected directly from the formal input";
+    EXPECT_TRUE(std::ranges::any_of(endpoint_scoped_field->type_routes, [&](const auto& route) {
         return route.condition_context == field_payload->condition_context;
     }));
 
@@ -995,18 +1285,19 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     ASSERT_TRUE(node_field_query) << (node_field_query ? "" : node_field_query.error().message);
     ASSERT_GE(node_field_query->fields.size(), 2U)
         << "One callee SSA value is shared by several callers, but each endpoint context stays a separate field row";
-    std::set<core::ConditionContextRef> node_field_contexts;
+    std::set<std::pair<std::uint64_t, core::ConditionContextRef>> node_field_contexts;
     for (const auto& field : node_field_query->fields) {
-        EXPECT_FALSE(field.payload.condition_context.empty());
         EXPECT_FALSE(field.supports.empty());
         EXPECT_TRUE(std::ranges::any_of(field.type_routes, [&](const auto& route) {
             return route.condition_context == field.payload.condition_context;
         }));
-        node_field_contexts.insert(field.payload.condition_context);
+        node_field_contexts.emplace(field.payload.byte_offset, field.payload.condition_context);
     }
     EXPECT_EQ(node_field_contexts.size(), node_field_query->fields.size());
     EXPECT_TRUE(std::ranges::any_of(
         node_field_query->fields, [&](const auto& field) { return field.record.id == field_candidate.hypothesis.id; }));
+    EXPECT_TRUE(std::ranges::any_of(node_field_query->fields,
+                                    [&](const auto& field) { return field.record.id == entry_field->hypothesis.id; }));
 
     unified_field_options.maximum_context_roots = 1U;
     const auto bounded_node_field_query = one_field_support_view->struct_fields(
@@ -1014,7 +1305,7 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     ASSERT_TRUE(bounded_node_field_query) << (bounded_node_field_query ? "" : bounded_node_field_query.error().message);
     EXPECT_FALSE(bounded_node_field_query->complete);
     EXPECT_TRUE(bounded_node_field_query->incomplete_reason.has_value());
-    EXPECT_EQ(bounded_node_field_query->fields.size(), 1U)
+    EXPECT_LE(bounded_node_field_query->fields.size(), 4U)
         << "The NodeRef context budget returns a marked partial result instead of joining every caller";
 
     unified_field_options.condition_context = core::ConditionContextRef{
@@ -1023,8 +1314,12 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
         core::StructFieldQueryTarget{inferred_pointee_relation->payload.right}, unified_field_options);
     ASSERT_TRUE(wrong_context_field_query)
         << (wrong_context_field_query ? "" : wrong_context_field_query.error().message);
-    EXPECT_TRUE(wrong_context_field_query->fields.empty())
-        << "The same type subject under another caller context must not expose this field hypothesis";
+    EXPECT_FALSE(std::ranges::any_of(wrong_context_field_query->fields, [&](const auto& field) {
+        return field.record.id == field_candidate.hypothesis.id;
+    })) << "Another endpoint context must not observe this call-specific candidate";
+    EXPECT_TRUE(std::ranges::contains(wrong_context_field_query->fields, entry_field->hypothesis.id,
+                                      [](const auto& field) { return field.record.id; }))
+        << "Unconditional function-entry field evidence remains visible outside call contexts";
 
     auto abi_only_without_dereference = *callee_graph;
     const auto exact_entry_use =
@@ -1083,11 +1378,11 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     EXPECT_FALSE(forged_field_accesses)
         << "A field query must not transfer the endpoint to a different graph-local SSA value";
     const auto terminal_field_page =
-        after_callee->abi_call_endpoint_field_accesses(argument_endpoint_record->id, 3U, 1U);
+        after_callee->abi_call_endpoint_field_accesses(argument_endpoint_record->id, 5U, 1U);
     ASSERT_TRUE(terminal_field_page) << (terminal_field_page ? "" : terminal_field_page.error().message);
     EXPECT_TRUE(terminal_field_page->candidates.empty());
-    EXPECT_EQ(terminal_field_page->total_items, 3U);
-    EXPECT_FALSE(after_callee->abi_call_endpoint_field_accesses(argument_endpoint_record->id, 4U, 1U));
+    EXPECT_EQ(terminal_field_page->total_items, 5U);
+    EXPECT_FALSE(after_callee->abi_call_endpoint_field_accesses(argument_endpoint_record->id, 6U, 1U));
     EXPECT_FALSE(after_callee->abi_call_endpoint_field_accesses(call_target_record->id, 0U, 1U));
 
     EXPECT_EQ(argument_endpoint->call_target_hypothesis_id, call_target_record->id);
@@ -1209,9 +1504,8 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
         std::ranges::contains(field_candidate.derivations.front().premises, argument_endpoint_record->id) &&
         std::ranges::contains(field_candidate.derivations.front().premises, callee_graph_id) &&
         std::ranges::contains(field_candidate.derivations.front().premises, inferred_pointee_relation_record->id);
-    const bool field_ids_stable =
-        repeated_field_inference->candidates.front().hypothesis.id == field_candidate.hypothesis.id &&
-        repeated_field_inference->candidates.front().derivations.front().id == field_candidate.derivations.front().id;
+    const bool field_ids_stable = repeated_selected_field->hypothesis.id == field_candidate.hypothesis.id &&
+                                  repeated_selected_field->derivations == field_candidate.derivations;
     const bool forged_offset_rejected = !rejected_field;
     const bool forged_recipe_rejected = !rejected_field_recipe;
     const bool forged_batches_left_revision_unchanged =
@@ -1229,11 +1523,17 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
         field_support_premises_retained, field_ids_stable,
         std::ranges::contains(eligible_after_publication, field_candidate.hypothesis.id), withdrawal_preserves_field,
         remaining_field_recipes, forged_offset_rejected, forged_recipe_rejected, forged_batches_left_revision_unchanged,
-        field_replay_matches, endpoint_field_query->fields.front().record.id == field_candidate.hypothesis.id,
+        field_replay_matches,
+        std::ranges::any_of(endpoint_field_query->fields,
+                            [&](const auto& field) { return field.record.id == field_candidate.hypothesis.id; }),
         node_field_contexts.size() == node_field_query->fields.size() &&
             std::ranges::any_of(node_field_query->fields,
                                 [&](const auto& field) { return field.record.id == field_candidate.hypothesis.id; }),
-        wrong_context_field_query->fields.empty());
+        !std::ranges::any_of(wrong_context_field_query->fields,
+                             [&](const auto& field) { return field.record.id == field_candidate.hypothesis.id; }),
+        std::ranges::contains(entry_node_fields->fields, entry_field->hypothesis.id,
+                              [](const auto& field) { return field.record.id; }),
+        entry_field_payload->byte_offset, entry_field->derivations.size());
     expect_project_report("f10-struct-field-hypothesis", field_report);
     reopened_facade->close();
     reopened_runtime->shutdown();

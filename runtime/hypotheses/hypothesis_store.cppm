@@ -58,6 +58,7 @@ public:
         result->by_kind_ = by_kind_;
         result->same_type_by_occurrence_ = same_type_by_occurrence_;
         result->abi_endpoints_by_node_ = abi_endpoints_by_node_;
+        result->function_entry_types_by_node_ = function_entry_types_by_node_;
         result->function_body_intervals_ = function_body_intervals_;
         result->required_users_ = required_users_;
         result->derivations_ = derivations_;
@@ -770,6 +771,35 @@ public:
                     incident.insert(insertion, id);
             }
         }
+        if (data_flow_payload) {
+            const auto& stored_graph = hypotheses_[slot];
+            const auto body_owner =
+                std::ranges::find_if(stored_graph.identity.required_references, [&](const auto& reference) {
+                    const auto owner = slots_by_id_.find(reference);
+                    return owner != slots_by_id_.end() &&
+                           hypotheses_[owner->second].identity.kind == "FunctionBodyHypothesis.v1";
+                });
+            if (body_owner != stored_graph.identity.required_references.end()) {
+                for (const auto& candidate : data_flow_payload->abi_high_value_candidates) {
+                    if (candidate.slot_observation_index >=
+                        data_flow_payload->abi_register_inputs.register_slot_observations.size())
+                        continue;
+                    const auto& slot = data_flow_payload->abi_register_inputs
+                                           .register_slot_observations[candidate.slot_observation_index];
+                    if (slot.site != core::AbiRegisterSlotObservationSite::function_entry_input)
+                        continue;
+                    const core::NodeRef node{stored_graph.id, candidate.high_value_id};
+                    const core::TypeOccurrenceRef occurrence{
+                        core::abi_call_endpoint_callee_type_subject(*body_owner, slot.profile_id, slot.ordinal,
+                                                                    slot.value_class),
+                        core::TypeInterpretationLevel::pointee};
+                    auto& occurrences = function_entry_types_by_node_[node];
+                    const auto insertion = std::ranges::lower_bound(occurrences, occurrence);
+                    if (insertion == occurrences.end() || *insertion != occurrence)
+                        occurrences.insert(insertion, occurrence);
+                }
+            }
+        }
         if (call_endpoint_payload) {
             std::vector<core::NodeRef> endpoint_nodes{core::NodeRef{call_endpoint_payload->callee_data_flow_id,
                                                                     call_endpoint_payload->candidate.callee_value_id}};
@@ -956,6 +986,71 @@ public:
                     span.fail("Call-scoped StructField recipe failed exact access-site validation");
                     return std::unexpected(reproduced.error());
                 }
+            } else if (record.recipe_key.starts_with(core::function_entry_struct_field_rule_version)) {
+                if (!context.empty() || record.premises.size() != 2U) {
+                    span.fail("Function-entry StructField recipe has invalid context or owner premises");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "A function-entry field recipe requires an unconditional subject and exact body/DFG evidence"));
+                }
+                const auto body_owner = std::ranges::find_if(record.premises, [&](const auto& premise) {
+                    const auto slot = slots_by_id_.find(premise);
+                    return slot != slots_by_id_.end() &&
+                           hypotheses_[slot->second].identity.kind == "FunctionBodyHypothesis.v1";
+                });
+                const auto graph_owner = std::ranges::find_if(record.premises, [&](const auto& premise) {
+                    const auto slot = slots_by_id_.find(premise);
+                    return slot != slots_by_id_.end() &&
+                           hypotheses_[slot->second].identity.kind == core::function_data_flow_graph_hypothesis_kind;
+                });
+                if (body_owner == record.premises.end() || graph_owner == record.premises.end()) {
+                    span.fail("Function-entry StructField recipe does not name its exact body and DFG owners");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "A function-entry field recipe must cite one body and its exact data-flow graph"));
+                }
+                const auto& body_record = hypotheses_[slots_by_id_.at(*body_owner)];
+                const auto& graph_record = hypotheses_[slots_by_id_.at(*graph_owner)];
+                if (body_record.identity.scope != conclusion_record.identity.scope ||
+                    graph_record.identity.scope != conclusion_record.identity.scope ||
+                    graph_record.identity.subject != body_record.identity.subject ||
+                    !std::ranges::contains(graph_record.identity.required_references, body_record.id)) {
+                    span.fail("Function-entry field owner scope or graph/body relation is inconsistent");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "A function-entry field must use the exact same-scope body that owns its DFG"));
+                }
+                const auto body_payload =
+                    core::decode_function_body_hypothesis_payload(body_record.identity.payload_key);
+                const auto graph_payload =
+                    core::decode_function_data_flow_graph_payload(graph_record.identity.payload_key);
+                const auto cfg_owner =
+                    std::ranges::find_if(graph_record.identity.required_references, [&](const auto& owner) {
+                        const auto slot = slots_by_id_.find(owner);
+                        return slot != slots_by_id_.end() &&
+                               hypotheses_[slot->second].identity.kind == core::high_control_flow_graph_hypothesis_kind;
+                    });
+                if (!body_payload || !graph_payload || cfg_owner == graph_record.identity.required_references.end()) {
+                    span.fail("Function-entry field body, DFG, or exact CFG payload is unavailable");
+                    return std::unexpected(!body_payload ? body_payload.error()
+                                           : !graph_payload
+                                               ? graph_payload.error()
+                                               : core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                                   "The field DFG has no exact CFG owner"));
+                }
+                const auto& cfg_record = hypotheses_[slots_by_id_.at(*cfg_owner)];
+                const auto cfg_payload = core::decode_high_control_flow_graph_payload(cfg_record.identity.payload_key);
+                if (!cfg_payload) {
+                    span.fail("Function-entry field CFG payload failed typed decoding");
+                    return std::unexpected(cfg_payload.error());
+                }
+                if (const auto reproduced = core::validate_function_entry_struct_field_derivation_against_graph(
+                        conclusion_record, record, body_record.id, *body_payload, graph_record.id, *cfg_payload,
+                        *graph_payload, conclusion_record.identity.scope);
+                    !reproduced) {
+                    span.fail("Function-entry StructField recipe failed exact access-site validation");
+                    return std::unexpected(reproduced.error());
+                }
             } else if (record.recipe_key.starts_with(core::abi_call_endpoint_struct_field_rule_version)) {
                 span.fail("ABI StructField producer was used outside its reserved endpoint context");
                 return std::unexpected(
@@ -967,6 +1062,11 @@ public:
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::resource_mismatch,
                                   "The ABI field producer rule can conclude only a StructFieldHypothesis proposition"));
+        } else if (record.recipe_key.starts_with(core::function_entry_struct_field_rule_version)) {
+            span.fail("Function-entry StructField producer does not conclude a field hypothesis");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "The function-entry field producer can conclude only a StructFieldHypothesis proposition"));
         }
 
         const auto dependencies = dependencies_for_locked(record);
@@ -1532,6 +1632,8 @@ private:
     std::map<core::TypeOccurrenceRef, std::vector<core::HypothesisId>> same_type_by_occurrence_;
     /// ABI endpoint propositions indexed by exact caller/callee DFG value pairs for NodeRef field queries.
     std::map<core::NodeRef, std::vector<core::HypothesisId>> abi_endpoints_by_node_;
+    /// Stable pointee type occurrences indexed from exact function-entry ABI values in each DFG.
+    std::map<core::NodeRef, std::vector<core::TypeOccurrenceRef>> function_entry_types_by_node_;
     /// Half-open function-body postings partitioned by resource and address space with backward-query pruning.
     std::map<FunctionBodyIntervalPartition, std::vector<FunctionBodyIntervalIndexEntry>> function_body_intervals_;
     /// Proposition IDs indexed by versioned kind name.
@@ -1979,6 +2081,16 @@ public:
                                                endpoint->candidate.caller_value_id == node.value_id;
                         if (const auto added = add_endpoint_root(*endpoint_record, is_caller); !added)
                             return std::unexpected(added.error());
+                    }
+                }
+                const auto entry_type_index = store_->function_entry_types_by_node_.find(node);
+                if (entry_type_index != store_->function_entry_types_by_node_.end()) {
+                    for (const auto& occurrence : entry_type_index->second) {
+                        if (roots.size() >= options.maximum_context_roots) {
+                            root_contexts_truncated = true;
+                            break;
+                        }
+                        roots.push_back(QueryRoot{occurrence, options.condition_context});
                     }
                 }
                 if (roots.empty())

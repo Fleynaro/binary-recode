@@ -1124,6 +1124,20 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     // The earlier decompiler/get request now publishes this exact graph bundle from its same completion callback.
     // CandidateGet may therefore be an idempotent read at the candidates revision rather than a new commit.
     EXPECT_GE(graph_hypotheses.at("publishedRevision").integer(), candidates.at("revision").integer());
+    const auto list_exact_body_graphs = [&] {
+        return service().handle(
+            "hypothesis/list",
+            object({{"scope", object({{"type", "function"}, {"functionHypothesisId", candidate_id}})},
+                    {"pageSize", std::int64_t{48}}}));
+    };
+    const auto exact_body_graphs = list_exact_body_graphs();
+    const auto count_kind = [](const auto& page, std::string_view kind) {
+        return std::ranges::count_if(page.at("items").array(),
+                                     [&](const auto& row) { return row.at("kind").string() == kind; });
+    };
+    EXPECT_EQ(count_kind(exact_body_graphs, core::high_control_flow_graph_hypothesis_kind), 1);
+    EXPECT_EQ(count_kind(exact_body_graphs, core::function_data_flow_graph_hypothesis_kind), 1)
+        << "One exact body/export must own one stable DFG row, even after both decompiler RPC paths";
 
     // Repeating the same exact export returns the same durable graph identities without appending redundant support.
     const auto repeated_candidate_decompiler =
@@ -1132,6 +1146,9 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
               graph_hypotheses.at("highCfgId").string());
     EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses").at("dataFlowId").string(),
               graph_hypotheses.at("dataFlowId").string());
+    const auto repeated_exact_body_graphs = list_exact_body_graphs();
+    EXPECT_EQ(count_kind(repeated_exact_body_graphs, core::high_control_flow_graph_hypothesis_kind), 1);
+    EXPECT_EQ(count_kind(repeated_exact_body_graphs, core::function_data_flow_graph_hypothesis_kind), 1);
     EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses").at("publishedRevision").integer(),
               graph_hypotheses.at("publishedRevision").integer());
     EXPECT_EQ(repeated_candidate_decompiler.at("graphHypotheses").at("callTargetHypothesisCount").integer(),
