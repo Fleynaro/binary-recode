@@ -776,6 +776,7 @@ public:
                     varnode.defining_op,
                     varnode.high_variable_name,
                     varnode.clang_node_ids,
+                    varnode.referenced_operation,
                 });
             }
             for (const auto& operation : result.pcode_provenance) {

@@ -66,6 +66,8 @@ struct DecompilationVarnodeProvenance {
     std::string high_variable_name;
     /// Clang AST node identities associated with this varnode provenance.
     std::vector<std::uint64_t> clang_node_ids;
+    /// Stable graph-local operation referenced by an `iop` pseudo-value, when the native pointer resolves.
+    std::optional<std::uint64_t> referenced_operation;
 };
 
 /// Provides a direct reverse relation from one machine instruction to native

@@ -123,6 +123,8 @@ struct HighPcodeValue final {
     std::optional<std::uint64_t> defining_operation;
     /// High-level name assigned by the decompiler, when available.
     std::string high_variable_name;
+    /// Stable target for an `iop` pseudo-value; the native pointer offset is deliberately not persisted.
+    std::optional<std::uint64_t> referenced_operation;
 
     /// Compares graph-local identity and captured native description.
     friend bool operator==(const HighPcodeValue&, const HighPcodeValue&) = default;
@@ -536,7 +538,8 @@ encode_legacy_high_control_flow_graph_payload(const HighControlFlowGraphPayload&
                           {"widthBytes", value.width_bytes},
                           {"definingOperation", value.defining_operation ? nlohmann::json(*value.defining_operation)
                                                                          : nlohmann::json(nullptr)},
-                          {"highVariableName", value.high_variable_name}};
+                          {"highVariableName", value.high_variable_name},
+                          {"referencedOperation", optional_json(value.referenced_operation)}};
 }
 
 /// Converts a phi predecessor slot record into a nullable, operand-ordered JSON object.
@@ -1525,6 +1528,12 @@ encode_legacy_high_control_flow_graph_payload(const HighControlFlowGraphPayload&
             return std::unexpected(
                 Error::make(DiagnosticCode::conflict, "A DFG output definition is missing from its value record"));
         }
+        // A persisted iop relation must remain inside this exact DFG after the transient native pointer is removed.
+        if (value.referenced_operation &&
+            (value.address_space != "iop" || !operations.contains(*value.referenced_operation)))
+            return std::unexpected(
+                Error::make(DiagnosticCode::resource_mismatch,
+                            "An internal operation-reference value must identify an operation in the same DFG"));
     }
     for (const auto& instruction : payload.instruction_provenance) {
         if (instruction.length == 0U ||
@@ -2461,11 +2470,13 @@ Result<FunctionDataFlowGraphPayload> decode_function_data_flow_graph_payload(std
                 result.abi_high_call_target_candidates.push_back(decode_abi_high_call_target_candidate(candidate));
         }
         for (const auto& item : value.at("values"))
-            result.values.push_back(
-                HighPcodeValue{item.at("id").get<std::uint32_t>(), item.at("addressSpace").get<std::string>(),
-                               item.at("offset").get<std::uint64_t>(), item.at("widthBytes").get<std::uint32_t>(),
-                               optional_number<std::uint64_t>(item.at("definingOperation")),
-                               item.at("highVariableName").get<std::string>()});
+            result.values.push_back(HighPcodeValue{
+                item.at("id").get<std::uint32_t>(), item.at("addressSpace").get<std::string>(),
+                item.at("offset").get<std::uint64_t>(), item.at("widthBytes").get<std::uint32_t>(),
+                optional_number<std::uint64_t>(item.at("definingOperation")),
+                item.at("highVariableName").get<std::string>(),
+                item.contains("referencedOperation") ? optional_number<std::uint64_t>(item.at("referencedOperation"))
+                                                     : std::nullopt});
         for (const auto& item : value.at("operations")) {
             if (!item.at("inputValues").is_array() || !item.at("phiInputs").is_array() ||
                 !item.at("sourceNodes").is_array() || item.at("inputValues").size() > maximum_graph_records ||
@@ -2706,7 +2717,7 @@ create_function_graph_hypothesis_records(const HypothesisRecord& function_body, 
     dfg.values.reserve(decompilation.varnode_provenance.size());
     for (const auto& value : decompilation.varnode_provenance)
         dfg.values.push_back(HighPcodeValue{value.create_index, value.space, value.offset, value.size,
-                                            value.defining_op, value.high_variable_name});
+                                            value.defining_op, value.high_variable_name, value.referenced_operation});
     dfg.operations.reserve(decompilation.pcode_provenance.size());
     for (const auto& operation : decompilation.pcode_provenance)
         dfg.operations.push_back(HighPcodeOperation{
@@ -2715,6 +2726,29 @@ create_function_graph_hypothesis_records(const HypothesisRecord& function_body, 
             operation.clang_node_ids,
             operation.memory_space ? std::optional<AddressSpaceId>{AddressSpaceId{*operation.memory_space}}
                                    : std::nullopt});
+    // Native iop/fspec offsets are raw C++ object pointers, and LOAD/STORE input zero is an encoded AddrSpace pointer.
+    // The graph edges, stable operation IDs, and memory_space field already retain their semantic relationships.
+    std::set<std::uint32_t> memory_space_selector_values;
+    for (const auto& operation : dfg.operations) {
+        if (operation.memory_space && (operation.opcode == "LOAD" || operation.opcode == "STORE") &&
+            !operation.input_values.empty())
+            memory_space_selector_values.insert(operation.input_values.front());
+    }
+    for (auto& value : dfg.values) {
+        if (value.address_space == "iop") {
+            // Unlike the address bits, this resolved sequence number preserves which operation INDIRECT refers to.
+            if (!value.referenced_operation)
+                return std::unexpected(
+                    Error::make(DiagnosticCode::resource_mismatch,
+                                "A native iop value could not be resolved to its stable graph-local operation"));
+            value.offset = 0U;
+        } else if (value.address_space == "fspec" ||
+                   (value.address_space == "const" && memory_space_selector_values.contains(value.id))) {
+            // CALL edges and direct-target evidence identify fspec values; memory_space identifies LOAD/STORE
+            // selectors.
+            value.offset = 0U;
+        }
+    }
     if (const auto bound = derive_abi_high_value_candidates(dfg); !bound)
         return std::unexpected(bound.error());
     if (const auto bound = derive_abi_high_call_target_candidates(dfg); !bound)

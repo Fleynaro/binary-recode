@@ -590,6 +590,8 @@ struct VarnodeProvenance {
     std::optional<std::uint64_t> defining_op;
     std::string high_variable_name;
     std::vector<std::uint64_t> clang_node_ids;
+    /// Stable sequence of the PcodeOp encoded by this Varnode when its address space is `iop`.
+    std::optional<std::uint64_t> referenced_operation;
 };
 
 /// Captures one block in the native basic-block graph used by High P-Code.

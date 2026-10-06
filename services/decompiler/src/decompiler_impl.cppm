@@ -385,6 +385,13 @@ static void capture_native_provenance(const ghidra::Funcdata& data, Decompilatio
         snapshot.space = varnode->getSpace() == nullptr ? std::string{} : varnode->getSpace()->getName();
         snapshot.offset = varnode->getOffset();
         snapshot.size = static_cast<std::uint32_t>(varnode->getSize());
+        if (snapshot.space == "iop") {
+            // iop stores a native PcodeOp pointer; resolve it while the Funcdata graph is alive so persistence can use
+            // the operation's stable sequence number instead of process-specific address bits.
+            if (const ghidra::PcodeOp* referenced = ghidra::PcodeOp::getOpFromConst(varnode->getAddr());
+                referenced != nullptr)
+                snapshot.referenced_operation = referenced->getTime();
+        }
         if (const ghidra::PcodeOp* definition = varnode->getDef(); definition != nullptr) {
             snapshot.defining_op = definition->getTime();
         }

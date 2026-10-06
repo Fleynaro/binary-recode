@@ -3332,6 +3332,30 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchEntryFieldAppearsInFunctionHyp
     ASSERT_TRUE(graph_hypotheses.is_object()) << decompiled.stringify();
     const auto dfg_id = graph_hypotheses.at("dataFlowId").string();
 
+    // Native `iop` offsets are process-local pointers, so the durable value row must instead expose the exact
+    // operation sequence that it references. This also proves the RPC page preserves the backend's identity fix.
+    const auto graph_values_page =
+        service().handle("hypothesis/graph/page",
+                         object({{"hypothesisId", dfg_id}, {"section", "values"}, {"pageSize", std::int64_t{256}}}));
+    const auto graph_operations_page = service().handle(
+        "hypothesis/graph/page",
+        object({{"hypothesisId", dfg_id}, {"section", "operations"}, {"pageSize", std::int64_t{256}}}));
+    const auto iop_value = std::ranges::find_if(graph_values_page.at("items").array(), [](const auto& value) {
+        return value.at("addressSpace").string() == "iop";
+    });
+    ASSERT_NE(iop_value, graph_values_page.at("items").array().end());
+    ASSERT_FALSE(iop_value->at("referencedOperation").is_null());
+    const auto referenced_operation_id = iop_value->at("referencedOperation").string();
+    EXPECT_TRUE(std::ranges::any_of(graph_operations_page.at("items").array(), [&](const auto& operation) {
+        return operation.at("id").string() == referenced_operation_id;
+    }));
+
+    // A second complete native export of the same candidate must reuse its exact graph identity.
+    const auto repeated_decompiled = service().handle(
+        "decompiler/candidateGet", object({{"candidateId", selected_candidate->at("candidateId").string()}}));
+    ASSERT_EQ(repeated_decompiled.at("status").string(), "complete");
+    EXPECT_EQ(repeated_decompiled.at("graphHypotheses").at("dataFlowId").string(), dfg_id);
+
     // Page the bounded closure for this exact field; other valid entry accesses may sort before it by stable ID.
     const auto request_list_page = [&](std::optional<std::string_view> cursor) {
         JsonValue::Object request{
@@ -3344,8 +3368,12 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchEntryFieldAppearsInFunctionHyp
     };
     auto list_page = request_list_page(std::nullopt);
     std::optional<JsonValue> field_row;
+    std::size_t owned_dfg_count = 0U;
     for (;;) {
         for (const auto& row : list_page.at("items").array()) {
+            if (row.at("kind").string() == core::function_data_flow_graph_hypothesis_kind &&
+                row.at("scopeRelation").string() == "owned")
+                ++owned_dfg_count;
             if (!row.at("kind").string().starts_with("StructFieldHypothesis"))
                 continue;
             const auto candidate_payload = core::decode_struct_field_hypothesis_payload(
@@ -3360,6 +3388,8 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchEntryFieldAppearsInFunctionHyp
             break;
         list_page = request_list_page(list_page.at("nextCursor").string());
     }
+    EXPECT_EQ(owned_dfg_count, 1U)
+        << "Repeated native exports must not create multiple DFG rows owned by this exact function body";
     if (!field_row) {
         // Preserve the exact evidence surfaces in failure output to distinguish a missed producer from a list bug.
         // @param hypothesis_id Graph proposition ID whose retained rows will be printed for diagnosis.

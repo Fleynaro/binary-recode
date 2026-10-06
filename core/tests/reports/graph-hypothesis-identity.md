@@ -8,6 +8,7 @@ The same function body can be exported by different native producer configuratio
 |---|---|---|
 | Repeat one exact body, CFG, DFG, and producer | Both proposition IDs remain stable | PASS |
 | Change producer configuration only | CFG and DFG IDs remain stable; export provenance changes | PASS |
+| Change native iop/fspec/memory-space pointer bits only | DFG ID and export provenance remain stable; iop target is retained by stable operation ID | PASS |
 | Change only raw/DFG evidence | CFG ID remains stable and DFG ID changes | PASS |
 
 ## Compatibility and corruption checks
@@ -19,4 +20,4 @@ The same function body can be exported by different native producer configuratio
 
 ## Interpretation
 
-Graph IDs distinguish changed graph propositions while ignoring producer-only variation. The producer-qualified export fingerprint remains distinct so independent supporting analyses remain visible. Historical records are read through their shared fingerprint and are not rewritten or deleted by this identity change.
+Graph IDs distinguish changed graph propositions while ignoring producer-only variation and native process-pointer noise. The producer-qualified export fingerprint remains distinct so independent supporting analyses remain visible. Historical records are read through their shared fingerprint and are not rewritten or deleted by this identity change.

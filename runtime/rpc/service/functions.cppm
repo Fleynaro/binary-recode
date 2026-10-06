@@ -2964,7 +2964,8 @@ public:
                                    {"offset", graph_u64(value.offset)},
                                    {"widthBytes", graph_u32(value.width_bytes)},
                                    {"definingOperation", optional_graph_u64(value.defining_operation)},
-                                   {"highVariableName", value.high_variable_name}});
+                                   {"highVariableName", value.high_variable_name},
+                                   {"referencedOperation", optional_graph_u64(value.referenced_operation)}});
                 } else if constexpr (std::is_same_v<Item, core::HighPcodeOperation>) {
                     JsonValue::Array inputs;
                     inputs.reserve(value.input_values.size());

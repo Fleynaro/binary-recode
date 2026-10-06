@@ -1443,12 +1443,54 @@ TEST(HighPcodeGraph, RetainsPrototypeProviderAssumptionsInPagesAndFingerprint) {
     EXPECT_TRUE(ordered_queries_match_provider) << rendered_report;
 }
 
-/// Verifies proposition IDs hash graph content independently of producer provenance while preserving exact owners,
-/// raw ABI evidence, and convention-position rows through codec round-trips and section paging.
+/// Verifies proposition IDs hash graph content independently of producer provenance and native process pointers,
+/// while preserving exact owners, raw ABI evidence, and convention-position rows through durable round-trips.
 TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     const auto body = make_body_record();
     const auto cfg = make_merge_cfg();
-    const auto dfg = make_merge_dfg(cfg);
+    auto dfg = make_merge_dfg(cfg);
+    // The native export embeds three unstable pointer values here: a memory-space selector, one call spec, and one
+    // INDIRECT target. Their surrounding graph relations remain stable across separate native decompilations.
+    dfg.values.push_back(HighPcodeValue{5U, "const", 0x1FDC8585040U, 8U, std::nullopt, {}});
+    dfg.values.push_back(HighPcodeValue{6U, "fspec", 0x1FDA0388C90U, 8U, std::nullopt, {}});
+    dfg.values.push_back(HighPcodeValue{7U, "iop", 0x1FDC19BFA60U, 8U, std::nullopt, {}, 41U});
+    dfg.values.push_back(HighPcodeValue{8U, "unique", 0x30U, 4U, 42U, {}});
+    dfg.values.push_back(HighPcodeValue{9U, "unique", 0x38U, 8U, 44U, {}});
+    dfg.operations.push_back(HighPcodeOperation{42U,
+                                                "LOAD",
+                                                std::to_underlying(PcodeOpcode::load),
+                                                "ram",
+                                                0x1000U,
+                                                8U,
+                                                {5U, 4U},
+                                                0U,
+                                                {},
+                                                {},
+                                                AddressSpaceId{"ram"}});
+    dfg.operations.push_back(HighPcodeOperation{43U,
+                                                "CALL",
+                                                std::to_underlying(PcodeOpcode::call),
+                                                "ram",
+                                                0x1000U,
+                                                std::nullopt,
+                                                {6U},
+                                                0U,
+                                                {},
+                                                {},
+                                                std::nullopt});
+    dfg.operations.push_back(HighPcodeOperation{44U,
+                                                "INDIRECT",
+                                                std::to_underlying(PcodeOpcode::indirect),
+                                                "ram",
+                                                0x1000U,
+                                                9U,
+                                                {2U, 7U},
+                                                0U,
+                                                {},
+                                                {},
+                                                std::nullopt});
+    dfg.instruction_provenance.front().pcode_operations.insert(
+        dfg.instruction_provenance.front().pcode_operations.end(), {42U, 43U, 44U});
     Decompilation decompilation;
     decompilation.function = FunctionKey{EntityId{"graph-test-function"}, Address{AddressSpaceId{"ram"}, 0x1000U}};
     decompilation.body_hypothesis = body.id;
@@ -1484,12 +1526,14 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
                                                                                   value.width_bytes,
                                                                                   value.defining_operation,
                                                                                   value.high_variable_name,
-                                                                                  {}});
+                                                                                  {},
+                                                                                  value.referenced_operation});
     for (const auto& operation : dfg.operations)
         decompilation.pcode_provenance.push_back(DecompilationPcodeOperationProvenance{
             operation.id, operation.opcode, operation.opcode_value, operation.address_space, operation.address,
             operation.output_value, operation.input_values, operation.source_nodes, operation.parent_block,
-            operation.phi_inputs});
+            operation.phi_inputs,
+            operation.memory_space ? std::optional<std::string>{operation.memory_space->name()} : std::nullopt});
     decompilation.instruction_provenance = dfg.instruction_provenance;
 
     const std::array abi_spaces{make_abi_test_space("register", 1U, AddressSpaceKind::reg)};
@@ -1517,6 +1561,47 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     EXPECT_NE(first->export_fingerprint, changed_producer->export_fingerprint);
     EXPECT_EQ(first->high_cfg.id, changed_producer->high_cfg.id);
     EXPECT_EQ(first->data_flow.id, changed_producer->data_flow.id);
+
+    // Repeated decompiles allocate new native addresses for these pseudo-values, but the same semantic DFG must reuse
+    // the exact immutable proposition. A changed iop target remains a real graph change and therefore changes ID.
+    auto changed_internal_pointer_offsets = decompilation;
+    for (auto& value : changed_internal_pointer_offsets.varnode_provenance)
+        if (value.create_index == 5U || value.create_index == 6U || value.create_index == 7U)
+            value.offset += 0x100000U;
+    const auto transient_pointer_export = create_function_graph_hypothesis_records(
+        body, changed_internal_pointer_offsets, "native-x64-test-config-v1", abi_spaces, convention_profiles);
+    ASSERT_TRUE(transient_pointer_export) << (transient_pointer_export ? "" : transient_pointer_export.error().message);
+    EXPECT_EQ(first->data_flow.id, transient_pointer_export->data_flow.id);
+    EXPECT_EQ(first->export_fingerprint, transient_pointer_export->export_fingerprint);
+    const auto normalized_dfg = decode_function_data_flow_graph_payload(first->data_flow.identity.payload_key);
+    ASSERT_TRUE(normalized_dfg);
+    for (const auto id : {5U, 6U, 7U}) {
+        const auto value = std::ranges::find(normalized_dfg->values, id, &HighPcodeValue::id);
+        ASSERT_NE(value, normalized_dfg->values.end());
+        EXPECT_EQ(value->offset, 0U);
+    }
+    const auto indirect_reference = std::ranges::find(normalized_dfg->values, 7U, &HighPcodeValue::id);
+    ASSERT_NE(indirect_reference, normalized_dfg->values.end());
+    EXPECT_EQ(indirect_reference->referenced_operation, 41U);
+    auto changed_indirect_target = decompilation;
+    auto indirect_value = std::ranges::find(changed_indirect_target.varnode_provenance, 7U,
+                                            &DecompilationVarnodeProvenance::create_index);
+    ASSERT_NE(indirect_value, changed_indirect_target.varnode_provenance.end());
+    indirect_value->referenced_operation = 40U;
+    const auto changed_iop_target_export = create_function_graph_hypothesis_records(
+        body, changed_indirect_target, "native-x64-test-config-v1", abi_spaces, convention_profiles);
+    ASSERT_TRUE(changed_iop_target_export)
+        << (changed_iop_target_export ? "" : changed_iop_target_export.error().message);
+    EXPECT_NE(first->data_flow.id, changed_iop_target_export->data_flow.id);
+    auto changed_true_constant = decompilation;
+    auto constant_value =
+        std::ranges::find(changed_true_constant.varnode_provenance, 0U, &DecompilationVarnodeProvenance::create_index);
+    ASSERT_NE(constant_value, changed_true_constant.varnode_provenance.end());
+    ++constant_value->offset;
+    const auto changed_constant_export = create_function_graph_hypothesis_records(
+        body, changed_true_constant, "native-x64-test-config-v1", abi_spaces, convention_profiles);
+    ASSERT_TRUE(changed_constant_export) << (changed_constant_export ? "" : changed_constant_export.error().message);
+    EXPECT_NE(first->data_flow.id, changed_constant_export->data_flow.id);
     EXPECT_EQ(first->high_cfg.identity.subject, body.identity.subject);
     EXPECT_EQ(first->data_flow.identity.subject, body.identity.subject);
     EXPECT_EQ(first->high_cfg.identity.required_references, (std::vector<HypothesisId>{body.id}));
@@ -1677,6 +1762,12 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
         << "| Change producer configuration only | CFG and DFG IDs remain stable; export provenance changes | "
         << mark(producer_change_reuses_both_ids && first->export_fingerprint != changed_producer->export_fingerprint)
         << " |\n"
+        << "| Change native iop/fspec/memory-space pointer bits only | DFG ID and export provenance remain stable; iop "
+           "target is retained by stable operation ID | "
+        << mark(first->data_flow.id == transient_pointer_export->data_flow.id &&
+                first->export_fingerprint == transient_pointer_export->export_fingerprint &&
+                indirect_reference->referenced_operation == 41U)
+        << " |\n"
         << "| Change only raw/DFG evidence | CFG ID remains stable and DFG ID changes | "
         << mark(raw_evidence_change_keeps_cfg_and_changes_dfg) << " |\n\n"
         << "## Compatibility and corruption checks\n\n"
@@ -1686,7 +1777,8 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
         << "| Forged CFG or DFG content fingerprint | Rejected against canonical rows | "
         << mark(corrupted_content_ids_rejected) << " |\n\n"
         << "## Interpretation\n\n"
-        << "Graph IDs distinguish changed graph propositions while ignoring producer-only variation. The "
+        << "Graph IDs distinguish changed graph propositions while ignoring producer-only variation and native "
+           "process-pointer noise. The "
            "producer-qualified export fingerprint remains distinct so independent supporting analyses remain visible. "
            "Historical records are read through their shared fingerprint and are not rewritten or deleted by this "
            "identity change.\n";
