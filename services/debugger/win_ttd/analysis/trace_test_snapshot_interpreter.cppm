@@ -16,6 +16,33 @@ enum class SnapshotPcodeAccessKind : std::uint8_t {
     write = 2,
 };
 
+/// Computes a bounded root-relative pointer offset without allowing wraparound to manufacture a valid object path.
+/// @param base_offset Proven byte offset already associated with an argument-root object.
+/// @param amount Unsigned constant displacement or PTRADD index.
+/// @param scale Element scale applied to amount; one for byte arithmetic and a positive constant for PTRADD.
+/// @param subtract True for subtraction; false for addition.
+/// @param maximum_offset Maximum representable object-relative offset for this proof.
+/// @return The checked object-relative offset, or an error for multiplication, addition, subtraction, or bound failure.
+[[nodiscard]] inline std::expected<std::uint64_t, std::string>
+checked_snapshot_pointer_offset(std::uint64_t base_offset, std::uint64_t amount, std::uint64_t scale, bool subtract,
+                                std::uint64_t maximum_offset) {
+    if (scale == 0U || amount > (std::numeric_limits<std::uint64_t>::max)() / scale)
+        return std::unexpected(std::string{"Pointer displacement multiplication overflows or has a zero scale."});
+    const auto displacement = amount * scale;
+    if (subtract) {
+        if (displacement > base_offset)
+            return std::unexpected(std::string{"Pointer subtraction underflows its proven object root."});
+        base_offset -= displacement;
+    } else {
+        if (displacement > (std::numeric_limits<std::uint64_t>::max)() - base_offset)
+            return std::unexpected(std::string{"Pointer addition overflows its proven object root."});
+        base_offset += displacement;
+    }
+    if (base_offset > maximum_offset)
+        return std::unexpected(std::string{"Pointer displacement exceeds the bounded object extent."});
+    return base_offset;
+}
+
 /// Stores one concrete effective address and its value observed while evaluating an instruction's P-code.
 struct SnapshotPcodeMemoryAccess final {
     /// Whether the P-code operation reads or writes the addressed memory.

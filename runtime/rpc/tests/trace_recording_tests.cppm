@@ -124,9 +124,13 @@ public:
             std::unique_lock lock(mutex_);
             if (completed_)
                 return {};
-            if (!promise_)
+            if (!promise_) {
+                // Signal the rejected pre-start stop before the test releases record(), removing scheduler timing.
+                stop_rejected_before_start_ = true;
+                stop_changed_.notify_all();
                 return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                          "The controlled recorder has not accepted a recording yet."));
+            }
             ++stop_calls_;
             stop_entered_ = true;
             stop_changed_.notify_all();
@@ -177,11 +181,12 @@ public:
         return stop_changed_.wait_for(lock, timeout, [this] { return stop_entered_; });
     }
 
-    /// Waits for at least one stop request, including a request rejected before task startup.
-    [[nodiscard]] bool wait_for_stop_attempt(std::chrono::milliseconds timeout) const {
+    /// Waits until a stop has definitely observed provider startup still pending.
+    /// @param timeout Maximum duration to await the explicit pre-start rejection signal.
+    /// @return True only after stop() rejected because record() had not installed its task.
+    [[nodiscard]] bool wait_for_stop_rejection(std::chrono::milliseconds timeout) const {
         std::unique_lock lock(mutex_);
-        return stop_changed_.wait_for(lock, timeout,
-                                      [this] { return stop_attempts_.load(std::memory_order_acquire) > 0; });
+        return stop_changed_.wait_for(lock, timeout, [this] { return stop_rejected_before_start_; });
     }
 
     /// Keeps a pending stop open long enough for the coordinator's duration timer to contend with it.
@@ -230,6 +235,8 @@ private:
     bool recording_started_{};
     bool record_entered_{};
     bool release_record_start_{};
+    /// Records that shutdown's first stop ran before record() installed its asynchronous result.
+    bool stop_rejected_before_start_{};
     bool stop_entered_{};
     bool release_stop_{};
     bool completed_{};
@@ -372,12 +379,12 @@ TEST(TraceRecordingCoordinator, StopsAndJoinsWhenShutdownRacesProviderStartup) {
     ASSERT_TRUE(started);
     const bool entered_record = recorder->wait_for_record_entry(std::chrono::seconds(1));
     std::jthread shutdown([&] { coordinator.shutdown(); });
-    const bool first_stop_attempt = recorder->wait_for_stop_attempt(std::chrono::seconds(1));
+    const bool first_stop_rejected = recorder->wait_for_stop_rejection(std::chrono::seconds(1));
     recorder->release_record_start();
     shutdown.join();
 
     ASSERT_TRUE(entered_record);
-    ASSERT_TRUE(first_stop_attempt);
+    ASSERT_TRUE(first_stop_rejected);
     EXPECT_GE(recorder->stop_attempts(), 2U);
     EXPECT_EQ(recorder->stop_calls(), 1U);
     const auto completed = coordinator.snapshot();

@@ -208,17 +208,29 @@ snapshot_loop_increment(volatile unsigned int* value, unsigned int count) noexce
     return *value;
 }
 
-/// Runs nested volatile loops over the same scalar to preserve both outer and inner back edges in the trace.
-/// @param value Pointer to one caller-owned scalar updated in every inner-loop iteration.
+/// Loads a nested scalar pointer once, then carries that proven pointer through both observed loop back edges.
+/// @param state Caller-owned root object whose node field points to the nested scalar holder.
 /// @param outer_count Number of outer-loop passes, including zero as a no-update boundary case.
 /// @param inner_count Number of inner-loop passes performed for each outer iteration.
 /// @return The final scalar after outer_count multiplied by inner_count visible updates.
 extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
-snapshot_nested_loop_increment(volatile unsigned int* value, unsigned int outer_count,
+snapshot_nested_loop_increment(SnapshotPointerChaseState* state, unsigned int outer_count,
                                unsigned int inner_count) noexcept {
+    auto* node = state->node;
     for (unsigned int outer = 0U; outer < outer_count; ++outer)
         for (unsigned int inner = 0U; inner < inner_count; ++inner)
-            *value += 1U;
+            node->value += 1U;
+    return node->value;
+}
+
+/// Dereferences a valid pointer only after XOR decoding, providing a concrete address that lacks rooted p-code lineage.
+/// @param encoded Address bits XORed with mask by the caller before this function begins.
+/// @param mask Reversible mask whose XOR restores the process-local address.
+/// @return The pointed-to scalar; extraction must reject it because XOR is not a supported root-preserving operation.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_unrooted_address(unsigned long long encoded, unsigned long long mask) noexcept {
+    const auto address = encoded ^ mask;
+    const auto* value = reinterpret_cast<volatile unsigned int*>(address);
     return *value;
 }
 

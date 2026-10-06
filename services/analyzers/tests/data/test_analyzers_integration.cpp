@@ -554,9 +554,9 @@ extern "C" __declspec(dllexport) __declspec(noinline) void filler_engine_d() {
 /// @param seventh Seventh positional scalar, passed in the next stack slot.
 /// @param eighth Eighth positional scalar, passed in the next stack slot.
 /// @return The unsigned sum of all eight received values.
-extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_eight_argument_callee(
-    unsigned int first, unsigned int second, unsigned int third, unsigned int fourth, unsigned int fifth,
-    unsigned int sixth, unsigned int seventh, unsigned int eighth);
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_eight_argument_callee(unsigned int first, unsigned int second, unsigned int third, unsigned int fourth,
+                               unsigned int fifth, unsigned int sixth, unsigned int seventh, unsigned int eighth);
 
 /// Declares the eight-argument caller before fixture_entry while keeping its emitted code after existing fixtures.
 /// @param first First positional scalar forwarded to the helper.
@@ -568,9 +568,9 @@ extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_eigh
 /// @param seventh Seventh positional scalar forwarded through the ABI stack area.
 /// @param eighth Eighth positional scalar forwarded through the ABI stack area.
 /// @return The helper result plus the caller-owned increment of one.
-extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_eight_argument_caller(
-    unsigned int first, unsigned int second, unsigned int third, unsigned int fourth, unsigned int fifth,
-    unsigned int sixth, unsigned int seventh, unsigned int eighth);
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_eight_argument_caller(unsigned int first, unsigned int second, unsigned int third, unsigned int fourth,
+                               unsigned int fifth, unsigned int sixth, unsigned int seventh, unsigned int eighth);
 
 /// Calls every major fixture path so normal flow discovery reaches the graph.
 extern "C" __declspec(dllexport) __declspec(noinline) void fixture_entry() {
@@ -603,6 +603,11 @@ extern "C" __declspec(dllexport) __declspec(noinline) void fixture_entry() {
     }
     // Keep the full-width ABI fixture reachable in the TTD recording without affecting its arguments.
     engine_state ^= snapshot_eight_argument_caller(1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U);
+    // Record both sides of snapshot_damage's null guard so the standalone replacement must preserve the branch and
+    // the non-null object's health output rather than merely matching one observed return value.
+    engine::Ped snapshot_damage_target{33, engine_banner, 50};
+    engine_state ^= static_cast<unsigned int>(snapshot_damage(&snapshot_damage_target, 7));
+    engine_state ^= static_cast<unsigned int>(snapshot_damage(nullptr, 7));
     engine_global_ticks ^= engine_table_sentinel;
     engine_global_ticks ^= reinterpret_cast<unsigned long long>(engine_pointer_data[0]);
 }
@@ -617,9 +622,9 @@ extern "C" __declspec(dllexport) __declspec(noinline) void fixture_entry() {
 /// @param seventh Seventh positional scalar, passed in the next stack slot.
 /// @param eighth Eighth positional scalar, passed in the next stack slot.
 /// @return The unsigned sum of all eight received values.
-extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_eight_argument_callee(
-    unsigned int first, unsigned int second, unsigned int third, unsigned int fourth, unsigned int fifth,
-    unsigned int sixth, unsigned int seventh, unsigned int eighth) {
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_eight_argument_callee(unsigned int first, unsigned int second, unsigned int third, unsigned int fourth,
+                               unsigned int fifth, unsigned int sixth, unsigned int seventh, unsigned int eighth) {
     return first + second + third + fourth + fifth + sixth + seventh + eighth;
 }
 
@@ -633,8 +638,8 @@ extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_eigh
 /// @param seventh Seventh positional scalar forwarded through the ABI stack area.
 /// @param eighth Eighth positional scalar forwarded through the ABI stack area.
 /// @return The helper result plus the caller-owned increment of one.
-extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_eight_argument_caller(
-    unsigned int first, unsigned int second, unsigned int third, unsigned int fourth, unsigned int fifth,
-    unsigned int sixth, unsigned int seventh, unsigned int eighth) {
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_eight_argument_caller(unsigned int first, unsigned int second, unsigned int third, unsigned int fourth,
+                               unsigned int fifth, unsigned int sixth, unsigned int seventh, unsigned int eighth) {
     return snapshot_eight_argument_callee(first, second, third, fourth, fifth, sixth, seventh, eighth) + 1U;
 }

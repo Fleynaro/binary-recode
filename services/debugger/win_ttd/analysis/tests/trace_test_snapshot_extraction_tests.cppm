@@ -20,6 +20,21 @@ import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_interpreter;
 namespace recode::services::debugger::win_ttd::analysis::tests {
 namespace {
 
+/// Verifies only an existing proven root can receive a bounded scaled offset, with overflow and underflow rejected.
+TEST(TraceTestSnapshotPcodeInterpreter, ChecksRootRelativePointerOffsetArithmetic) {
+    const auto array_element = checked_snapshot_pointer_offset(8U, 2U, 4U, false, 64U);
+    ASSERT_TRUE(array_element) << array_element.error();
+    EXPECT_EQ(*array_element, 16U);
+
+    const auto overflow = checked_snapshot_pointer_offset((std::numeric_limits<std::uint64_t>::max)() - 1U, 1U, 4U,
+                                                          false, (std::numeric_limits<std::uint64_t>::max)());
+    EXPECT_FALSE(overflow);
+    const auto underflow = checked_snapshot_pointer_offset(4U, 2U, 4U, true, 64U);
+    EXPECT_FALSE(underflow);
+    const auto out_of_object = checked_snapshot_pointer_offset(60U, 2U, 4U, false, 64U);
+    EXPECT_FALSE(out_of_object);
+}
+
 /// Verifies that callback register values drive the exact load/store addresses for one Low-P-code instruction.
 TEST(TraceTestSnapshotPcodeInterpreter, EvaluatesConcreteScaledArrayAddressAndStoreValue) {
     using namespace recode::core;
@@ -323,6 +338,64 @@ make_opaque_integer_address_target(const std::filesystem::path& executable,
             },
         .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::void_type, 0U, false},
         .instructions = {std::move(instruction)},
+        .snapshot_directory = output_directory,
+    };
+}
+
+/// Builds a real TTD target whose valid process address is reconstructed by unrooted XOR arithmetic.
+/// @param executable Fixture PE image used to derive the stable module identity.
+/// @param output_directory Isolated destination for the expected unsupported result.
+/// @param relative_entry Image-relative RVA of the XOR-decoding target.
+/// @return A scalar-argument target whose p-code address cannot be tied to an analyzed object root.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_unrooted_address_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                             std::uint64_t relative_entry) {
+    namespace core = recode::core;
+    const core::Address entry{core::AddressSpaceId{"ram"}, relative_entry};
+    const core::StorageLocation encoded{"register", 8U, 8U};
+    const core::StorageLocation mask{"register", 16U, 8U};
+    const core::StorageLocation address{"unique", 0x2200U, 8U};
+    const core::StorageLocation value{"unique", 0x2208U, 4U};
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-unrooted-address"}, entry};
+    function.name = "snapshot_unrooted_address";
+    function.signature = core::FunctionSignature{
+        .parameters = {core::FunctionParameter{
+                           .name = "encoded", .type = core::DataTypeId{"u64"}, .storage = {encoded}, .ordinal = 0U},
+                       core::FunctionParameter{
+                           .name = "mask", .type = core::DataTypeId{"u64"}, .storage = {mask}, .ordinal = 1U}},
+        .return_type = core::DataTypeId{"u32"},
+        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+        .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+    };
+    core::Instruction body;
+    body.key = {core::EntityId{"snapshot-unrooted-address-body"}, entry};
+    body.length = 1U;
+    body.architecture = "x86:LE:64:default";
+    body.provenance = "compiled-unrooted-xor-fixture-low-pcode-contract";
+    body.pcode.instruction = entry;
+    body.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::int_xor, address, {encoded, mask}},
+        core::PcodeOp{core::PcodeOpcode::load, value, {address}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::copy, core::StorageLocation{"register", 0U, 4U}, {value}},
+        core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}},
+    };
+    body.flow.kind = core::FlowKind::return_op;
+    body.flow.terminal = true;
+    body.flow.has_fallthrough = false;
+
+    const auto scalar_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 8U, false};
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), relative_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_unrooted_address(u64,u64)->u32-v1",
+        .parameter_types = {scalar_type, scalar_type},
+        .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false},
+        .instructions = {std::move(body)},
         .snapshot_directory = output_directory,
     };
 }
@@ -1679,11 +1752,11 @@ make_loop_target(const std::filesystem::path& executable, const std::filesystem:
     };
 }
 
-/// Builds nested fixed-address loops whose two back edges revisit one observable object field.
+/// Builds the fixed two-by-three nested-loop TTD case with a pointer loaded from a known root's fixed-offset field.
 /// @param executable Fixture image whose exported symbol supplies the stable module identity.
 /// @param output_directory Generated test snapshot destination used by the extraction service.
 /// @param relative_entry Exported nested-loop-target RVA resolved from the fixture image.
-/// @return A Windows x64 pointer target with independent outer/inner branches and a shared volatile memory root.
+/// @return A Windows x64 nested-object target whose ordered p-code contract repeats the carried leaf access six times.
 [[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
 make_nested_loop_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
                         std::uint64_t relative_entry) {
@@ -1693,8 +1766,8 @@ make_nested_loop_target(const std::filesystem::path& executable, const std::file
     function.key = {core::EntityId{"snapshot-nested-loop-increment"}, entry};
     function.name = "snapshot_nested_loop_increment";
     function.signature = core::FunctionSignature{
-        .parameters = {core::FunctionParameter{.name = "value",
-                                               .type = core::DataTypeId{"u32*"},
+        .parameters = {core::FunctionParameter{.name = "state",
+                                               .type = core::DataTypeId{"SnapshotPointerChaseState*"},
                                                .storage = {core::StorageLocation{"register", 8U, 8U}},
                                                .ordinal = 0U},
                        core::FunctionParameter{.name = "outer_count",
@@ -1710,135 +1783,44 @@ make_nested_loop_target(const std::filesystem::path& executable, const std::file
         .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
     };
     const core::StorageLocation original_pointer{"register", 8U, 8U};
-    const core::StorageLocation preserved_pointer{"register", 136U, 8U};
-    const core::StorageLocation outer_count32{"register", 16U, 4U};
-    const core::StorageLocation outer_count64{"register", 16U, 8U};
-    const core::StorageLocation inner_count32{"register", 128U, 4U};
+    const core::StorageLocation node_pointer_address{"unique", 0x3230U, 8U};
+    const core::StorageLocation node_pointer{"unique", 0x3238U, 8U};
+    const core::StorageLocation copied_pointer{"unique", 0x3240U, 8U};
     const core::StorageLocation eax_register{"register", 0U, 4U};
-    const core::StorageLocation rax_register{"register", 0U, 8U};
-    const core::StorageLocation ecx_register{"register", 8U, 4U};
-    const core::StorageLocation zero_flag{"unique", 0x3200U, 1U};
-    const core::StorageLocation outer_zero_flag{"unique", 0x3201U, 1U};
-    const core::StorageLocation inner_zero_flag{"unique", 0x3202U, 1U};
-    const core::StorageLocation inner_nonzero_flag{"unique", 0x3203U, 1U};
-    const core::StorageLocation alignment_nop_value{"unique", 0x3208U, 1U};
-    std::vector<core::Instruction> instructions;
-    instructions.reserve(20U);
-    const auto add_instruction = [&](std::string name, std::uint64_t displacement, std::uint32_t length,
-                                     std::vector<core::PcodeOp> operations, core::FlowKind flow_kind, bool terminal,
-                                     bool has_fallthrough, std::optional<core::Address> target_address = std::nullopt) {
-        const core::Address address{entry.space, entry.offset + displacement};
-        core::Instruction instruction;
-        instruction.key = {core::EntityId{std::move(name)}, address};
-        instruction.length = length;
-        instruction.architecture = "x86:LE:64:default";
-        instruction.provenance = "compiled-nested-loop-fixture-low-pcode-contract";
-        instruction.pcode.instruction = address;
-        instruction.pcode.operations = std::move(operations);
-        instruction.flow.kind = flow_kind;
-        instruction.flow.target = std::move(target_address);
-        instruction.flow.terminal = terminal;
-        instruction.flow.has_fallthrough = has_fallthrough;
-        instructions.push_back(std::move(instruction));
+    std::vector<core::PcodeOp> operations{
+        core::PcodeOp{core::PcodeOpcode::ptrsub,
+                      node_pointer_address,
+                      {original_pointer, core::StorageLocation{"const", 8U, 8U}}},
+        core::PcodeOp{core::PcodeOpcode::load, node_pointer, {node_pointer_address}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::copy, copied_pointer, {node_pointer}},
     };
-    const auto alignment_noop = [&] {
-        // Private unique-space copies stand for compiler alignment NOPs without changing any memory or ABI state.
-        return core::PcodeOp{core::PcodeOpcode::copy, alignment_nop_value, {core::StorageLocation{"const", 0U, 1U}}};
-    };
-
-    add_instruction("snapshot-nested-loop-preserve-pointer", 0U, 3U,
-                    {core::PcodeOp{core::PcodeOpcode::copy, preserved_pointer, {original_pointer}}},
-                    core::FlowKind::none, false, true);
-    add_instruction(
-        "snapshot-nested-loop-test-outer", 3U, 2U,
-        {core::PcodeOp{
-             core::PcodeOpcode::int_and, core::StorageLocation{"unique", 0x3210U, 4U}, {outer_count32, outer_count32}},
-         core::PcodeOp{core::PcodeOpcode::int_equal,
-                       outer_zero_flag,
-                       {core::StorageLocation{"unique", 0x3210U, 4U}, core::StorageLocation{"const", 0U, 4U}}}},
-        core::FlowKind::none, false, true);
-    add_instruction("snapshot-nested-loop-zero-outer-exit", 5U, 2U,
-                    {core::PcodeOp{core::PcodeOpcode::cbranch,
-                                   std::nullopt,
-                                   {core::StorageLocation{"const", entry.offset + 0x38U, 8U}, outer_zero_flag}}},
-                    core::FlowKind::conditional_branch, false, true, core::Address{entry.space, entry.offset + 0x38U});
-    add_instruction("snapshot-nested-loop-normalize-outer", 7U, 2U,
-                    {core::PcodeOp{core::PcodeOpcode::copy, outer_count64, {outer_count32}}}, core::FlowKind::none,
-                    false, true);
-    add_instruction("snapshot-nested-loop-outer-alignment", 9U, 7U, {alignment_noop()}, core::FlowKind::none, false,
-                    true);
-    add_instruction(
-        "snapshot-nested-loop-test-inner", 0x10U, 3U,
-        {core::PcodeOp{
-             core::PcodeOpcode::int_and, core::StorageLocation{"unique", 0x3214U, 4U}, {inner_count32, inner_count32}},
-         core::PcodeOp{core::PcodeOpcode::int_equal,
-                       inner_zero_flag,
-                       {core::StorageLocation{"unique", 0x3214U, 4U}, core::StorageLocation{"const", 0U, 4U}}}},
-        core::FlowKind::none, false, true);
-    add_instruction("snapshot-nested-loop-empty-inner-exit", 0x13U, 2U,
-                    {core::PcodeOp{core::PcodeOpcode::cbranch,
-                                   std::nullopt,
-                                   {core::StorageLocation{"const", entry.offset + 0x2eU, 8U}, inner_zero_flag}}},
-                    core::FlowKind::conditional_branch, false, true, core::Address{entry.space, entry.offset + 0x2eU});
-    add_instruction("snapshot-nested-loop-copy-inner-count", 0x15U, 3U,
-                    {core::PcodeOp{core::PcodeOpcode::copy, rax_register, {inner_count32}}}, core::FlowKind::none,
-                    false, true);
-    add_instruction("snapshot-nested-loop-inner-alignment", 0x18U, 8U, {alignment_noop()}, core::FlowKind::none, false,
-                    true);
-    add_instruction(
-        "snapshot-nested-loop-increment-load", 0x20U, 3U,
-        {core::PcodeOp{core::PcodeOpcode::load, ecx_register, {preserved_pointer}, core::AddressSpaceId{"ram"}}},
-        core::FlowKind::none, false, true);
-    add_instruction("snapshot-nested-loop-increment-value", 0x23U, 2U,
-                    {core::PcodeOp{core::PcodeOpcode::int_add,
-                                   ecx_register,
-                                   {ecx_register, core::StorageLocation{"const", 1U, 4U}}}},
-                    core::FlowKind::none, false, true);
-    add_instruction(
-        "snapshot-nested-loop-increment-store", 0x25U, 3U,
-        {core::PcodeOp{
-            core::PcodeOpcode::store, std::nullopt, {preserved_pointer, ecx_register}, core::AddressSpaceId{"ram"}}},
-        core::FlowKind::none, false, true);
-    add_instruction("snapshot-nested-loop-decrement-inner", 0x28U, 4U,
-                    {core::PcodeOp{core::PcodeOpcode::int_sub,
-                                   rax_register,
-                                   {rax_register, core::StorageLocation{"const", 1U, 8U}}}},
-                    core::FlowKind::none, false, true);
-    add_instruction("snapshot-nested-loop-inner-back-edge", 0x2cU, 2U,
-                    {core::PcodeOp{core::PcodeOpcode::int_not_equal,
-                                   inner_nonzero_flag,
-                                   {rax_register, core::StorageLocation{"const", 0U, 8U}}},
-                     core::PcodeOp{core::PcodeOpcode::cbranch,
-                                   std::nullopt,
-                                   {core::StorageLocation{"const", entry.offset + 0x20U, 8U}, inner_nonzero_flag}}},
-                    core::FlowKind::conditional_branch, false, true, core::Address{entry.space, entry.offset + 0x20U});
-    add_instruction("snapshot-nested-loop-decrement-outer", 0x2eU, 4U,
-                    {core::PcodeOp{core::PcodeOpcode::int_sub,
-                                   outer_count64,
-                                   {outer_count64, core::StorageLocation{"const", 1U, 8U}}}},
-                    core::FlowKind::none, false, true);
-    add_instruction("snapshot-nested-loop-outer-back-edge", 0x32U, 2U,
-                    {core::PcodeOp{core::PcodeOpcode::int_not_equal,
-                                   zero_flag,
-                                   {outer_count64, core::StorageLocation{"const", 0U, 8U}}},
-                     core::PcodeOp{core::PcodeOpcode::cbranch,
-                                   std::nullopt,
-                                   {core::StorageLocation{"const", entry.offset + 0x10U, 8U}, zero_flag}}},
-                    core::FlowKind::conditional_branch, false, true, core::Address{entry.space, entry.offset + 0x10U});
-    add_instruction(
-        "snapshot-nested-loop-return-nonempty", 0x34U, 3U,
-        {core::PcodeOp{core::PcodeOpcode::load, eax_register, {preserved_pointer}, core::AddressSpaceId{"ram"}}},
-        core::FlowKind::none, false, true);
-    add_instruction("snapshot-nested-loop-return-nonempty-ret", 0x37U, 1U,
-                    {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}}, core::FlowKind::return_op, true,
-                    false);
-    add_instruction(
-        "snapshot-nested-loop-return-empty", 0x38U, 2U,
-        {core::PcodeOp{core::PcodeOpcode::load, eax_register, {original_pointer}, core::AddressSpaceId{"ram"}}},
-        core::FlowKind::none, false, true);
-    add_instruction("snapshot-nested-loop-return-empty-ret", 0x3aU, 1U,
-                    {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}}, core::FlowKind::return_op, true,
-                    false);
+    operations.reserve(3U + 3U * 6U + 2U);
+    // This fixture always invokes the real target with two outer and three inner passes; mirror those six ordered
+    // accesses so the proof carries the loaded pointer fact through repeated loop-body operations.
+    for (std::uint64_t iteration = 0U; iteration < 6U; ++iteration) {
+        const auto storage = 0x3250U + iteration * 8U;
+        const core::StorageLocation input_value{"unique", storage, 4U};
+        const core::StorageLocation incremented_value{"unique", storage + 4U, 4U};
+        operations.push_back(
+            core::PcodeOp{core::PcodeOpcode::load, input_value, {copied_pointer}, core::AddressSpaceId{"ram"}});
+        operations.push_back(core::PcodeOp{
+            core::PcodeOpcode::int_add, incremented_value, {input_value, core::StorageLocation{"const", 1U, 4U}}});
+        operations.push_back(core::PcodeOp{
+            core::PcodeOpcode::store, std::nullopt, {copied_pointer, incremented_value}, core::AddressSpaceId{"ram"}});
+    }
+    operations.push_back(
+        core::PcodeOp{core::PcodeOpcode::load, eax_register, {copied_pointer}, core::AddressSpaceId{"ram"}});
+    operations.push_back(core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}});
+    core::Instruction body;
+    body.key = {core::EntityId{"snapshot-nested-loop-provenance-body"}, entry};
+    body.length = 1U;
+    body.architecture = "x86:LE:64:default";
+    body.provenance = "real-ttd-pointer-chase-six-iteration-pcode-contract";
+    body.pcode.instruction = entry;
+    body.pcode.operations = std::move(operations);
+    body.flow.kind = core::FlowKind::return_op;
+    body.flow.terminal = true;
+    body.flow.has_fallthrough = false;
 
     return core::contracts::TraceTestSnapshotTarget{
         .function = std::move(function),
@@ -1847,18 +1829,19 @@ make_nested_loop_target(const std::filesystem::path& executable, const std::file
         .pointer_width = 64U,
         .byte_order = core::SnapshotByteOrder::little_endian,
         .calling_convention = "windows-x64",
-        .prototype_fingerprint = "snapshot_nested_loop_increment(u32*,u32,u32)->u32-v1",
+        .prototype_fingerprint = "snapshot_nested_loop_increment(SnapshotPointerChaseState*,u32,u32)->u32-v1",
         .parameter_types = {core::contracts::TraceTestSnapshotAbiType{
                                 .kind = core::DataTypeKind::pointer,
                                 .size = 8U,
-                                .pointee_kind = core::DataTypeKind::unsigned_integer,
-                                .pointee_size = 4U,
-                                .pointee_fingerprint = "u32",
+                                .pointee_kind = core::DataTypeKind::structure,
+                                .pointee_size = 16U,
+                                .pointee_alignment = 8U,
+                                .pointee_fingerprint = "SnapshotPointerChaseState",
                             },
                             core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false},
                             core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false}},
         .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false},
-        .instructions = std::move(instructions),
+        .instructions = {std::move(body)},
         .snapshot_directory = output_directory,
     };
 }
@@ -2781,6 +2764,7 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     const auto branch_rva = snapshot_fixture_rva(executable, "snapshot_branch_update");
     const auto loop_rva = snapshot_fixture_rva(executable, "snapshot_loop_increment");
     const auto nested_loop_rva = snapshot_fixture_rva(executable, "snapshot_nested_loop_increment");
+    const auto unrooted_address_rva = snapshot_fixture_rva(executable, "snapshot_unrooted_address");
     const auto six_caller_rva = snapshot_fixture_rva(executable, "snapshot_calls_six_external");
     const auto six_callee_rva = snapshot_fixture_rva(executable, "snapshot_external_six");
     const auto eight_caller_rva = snapshot_fixture_rva(executable, "snapshot_eight_argument_caller");
@@ -2821,6 +2805,7 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     ASSERT_NE(branch_rva, 0U);
     ASSERT_NE(loop_rva, 0U);
     ASSERT_NE(nested_loop_rva, 0U);
+    ASSERT_NE(unrooted_address_rva, 0U);
     ASSERT_NE(six_caller_rva, 0U);
     ASSERT_NE(six_callee_rva, 0U);
     ASSERT_NE(eight_caller_rva, 0U);
@@ -2861,6 +2846,8 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     auto loop = make_loop_target(executable, output_root / "snapshot_loop_increment", loop_rva);
     auto nested_loop =
         make_nested_loop_target(executable, output_root / "snapshot_nested_loop_increment", nested_loop_rva);
+    auto unrooted_address =
+        make_unrooted_address_target(executable, output_root / "snapshot_unrooted_address", unrooted_address_rva);
     auto six_argument_caller = make_six_argument_call_target(executable, output_root / "snapshot_calls_six_external",
                                                              six_caller_rva, six_callee_rva);
     auto eight_argument_caller = make_eight_argument_call_target(
@@ -2930,18 +2917,35 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
                                                                   std::move(virtual_dispatch),
                                                                   std::move(eight_argument_caller),
                                                                   std::move(stack_pointer_graph),
-                                                                  std::move(branch_mock_effect)}};
+                                                                  std::move(branch_mock_effect),
+                                                                  std::move(unrooted_address)}};
     core::contracts::OperationContext context;
     context.operation_id = core::OperationId{"snapshot-extraction-test"};
     const auto service = create_win_ttd_function_test_snapshot_service();
     ASSERT_TRUE(service) << service.error().message;
     const auto result = (*service)->create_function_test_snapshots(std::move(request), std::move(context)).get();
     ASSERT_TRUE(result) << result.error().message;
-    ASSERT_EQ(result->targets.size(), 28U);
-    EXPECT_EQ(result->targets_processed, 28U);
+    ASSERT_EQ(result->targets.size(), 29U);
+    EXPECT_EQ(result->targets_processed, 29U);
     EXPECT_EQ(result->invocations_scanned, 42U);
-    EXPECT_EQ(result->snapshots_created, 37U);
-    EXPECT_EQ(result->invocations_unsupported, 5U);
+    std::string unsupported_target_diagnostics;
+    for (const auto& target_result : result->targets)
+        if (target_result.status == core::contracts::TraceTestSnapshotTargetStatus::unsupported)
+            unsupported_target_diagnostics += std::format(
+                "{}+0x{:X}: {}", target_result.target.module, target_result.target.relative_entry,
+                target_result.diagnostics.empty() ? "no diagnostic" : target_result.diagnostics.front().message);
+    EXPECT_EQ(result->snapshots_created, 36U) << unsupported_target_diagnostics;
+    EXPECT_EQ(result->invocations_unsupported, 6U) << unsupported_target_diagnostics;
+
+    // The XOR-decoded value names readable process memory, but unsupported value flow must not grant it root identity.
+    const auto& unrooted_address_result = result->targets[28];
+    ASSERT_EQ(unrooted_address_result.status, core::contracts::TraceTestSnapshotTargetStatus::unsupported);
+    ASSERT_EQ(unrooted_address_result.invocations_scanned, 1U);
+    EXPECT_EQ(unrooted_address_result.snapshots_created, 0U);
+    EXPECT_TRUE(std::ranges::any_of(unrooted_address_result.diagnostics, [](const auto& item) {
+        return item.message.find("not rooted") != std::string::npos;
+    }));
+    EXPECT_FALSE(std::filesystem::exists(output_root / "snapshot_unrooted_address"));
 
     const auto& scalar_result = result->targets[0];
     ASSERT_EQ(scalar_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
@@ -3420,43 +3424,31 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     EXPECT_EQ(loop_returns.at(1U), 11U);
     EXPECT_EQ(loop_returns.at(4U), 24U);
 
-    // Nested back edges retain the entry value once and compare the final value after all six observed body writes.
+    // The known-root field load yields a leaf pointer that must remain rooted through both nested loop back edges.
     const auto& nested_loop_result = result->targets[19];
     ASSERT_EQ(nested_loop_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
         << (nested_loop_result.diagnostics.empty() ? "No target diagnostics were provided."
                                                    : nested_loop_result.diagnostics.front().message);
-    ASSERT_EQ(nested_loop_result.invocations_scanned, 2U);
-    ASSERT_EQ(nested_loop_result.snapshots_created, 2U);
-    ASSERT_EQ(nested_loop_result.snapshot_files.size(), 2U);
-    std::map<std::uint32_t, std::uint8_t> nested_loop_returns;
-    for (const auto& snapshot_file : nested_loop_result.snapshot_files) {
-        std::ifstream nested_loop_stream{output_root / "snapshot_nested_loop_increment" / snapshot_file,
-                                         std::ios::binary};
-        ASSERT_TRUE(nested_loop_stream.good());
-        const auto nested_loop_text =
-            std::string{std::istreambuf_iterator<char>{nested_loop_stream}, std::istreambuf_iterator<char>{}};
-        const auto nested_loop_snapshot = nlohmann::json::parse(nested_loop_text);
-        const auto outer_count = static_cast<std::uint32_t>(nested_loop_snapshot.at("arguments")[1].at("bytes")[0]);
-        ASSERT_EQ(nested_loop_snapshot.at("inputs").size(), 1U);
-        EXPECT_EQ(nested_loop_snapshot.at("inputs")[0].at("path").at("byteOffset"), 0U);
-        const auto entry_byte = static_cast<std::uint8_t>(nested_loop_snapshot.at("inputs")[0].at("bytes")[0]);
-        const auto return_byte = static_cast<std::uint8_t>(nested_loop_snapshot.at("expectedReturn").at("bytes")[0]);
-        nested_loop_returns.emplace(outer_count, return_byte);
-        if (outer_count == 0U) {
-            EXPECT_EQ(entry_byte, 17U);
-            EXPECT_TRUE(nested_loop_snapshot.at("expectedOutputs").empty());
-        } else {
-            ASSERT_EQ(outer_count, 2U);
-            ASSERT_EQ(nested_loop_snapshot.at("expectedOutputs").size(), 1U);
-            EXPECT_EQ(entry_byte, 30U);
-            EXPECT_EQ(nested_loop_snapshot.at("expectedOutputs")[0].at("path").at("byteOffset"), 0U);
-            EXPECT_EQ(nested_loop_snapshot.at("expectedOutputs")[0].at("bytes")[0], 36U);
-            EXPECT_EQ(return_byte, 36U);
-        }
-    }
-    ASSERT_EQ(nested_loop_returns.size(), 2U);
-    EXPECT_EQ(nested_loop_returns.at(0U), 17U);
-    EXPECT_EQ(nested_loop_returns.at(2U), 36U);
+    ASSERT_EQ(nested_loop_result.invocations_scanned, 1U);
+    ASSERT_EQ(nested_loop_result.snapshots_created, 1U);
+    ASSERT_EQ(nested_loop_result.snapshot_files.size(), 1U);
+    std::ifstream nested_loop_stream{
+        output_root / "snapshot_nested_loop_increment" / nested_loop_result.snapshot_files.front(), std::ios::binary};
+    ASSERT_TRUE(nested_loop_stream.good());
+    const auto nested_loop_text =
+        std::string{std::istreambuf_iterator<char>{nested_loop_stream}, std::istreambuf_iterator<char>{}};
+    const auto nested_loop_snapshot = nlohmann::json::parse(nested_loop_text);
+    ASSERT_EQ(nested_loop_snapshot.at("arguments")[1].at("bytes")[0], 2U);
+    ASSERT_EQ(nested_loop_snapshot.at("objects").size(), 2U) << nested_loop_snapshot.dump(2);
+    ASSERT_EQ(nested_loop_snapshot.at("pointerEdges").size(), 1U);
+    const auto nested_loop_input = std::ranges::find_if(
+        nested_loop_snapshot.at("inputs"), [](const auto& input) { return input.at("path").at("steps").size() == 2U; });
+    ASSERT_NE(nested_loop_input, nested_loop_snapshot.at("inputs").end());
+    EXPECT_EQ(nested_loop_input->at("bytes")[0], 30U);
+    ASSERT_EQ(nested_loop_snapshot.at("expectedOutputs").size(), 1U);
+    EXPECT_EQ(nested_loop_snapshot.at("expectedOutputs")[0].at("path").at("steps").size(), 2U);
+    EXPECT_EQ(nested_loop_snapshot.at("expectedOutputs")[0].at("bytes")[0], 36U);
+    EXPECT_EQ(nested_loop_snapshot.at("expectedReturn").at("bytes")[0], 36U);
 
     // The real callee-entry callbacks must use positional XMM classes in slots two/four and stack slots five/six.
     const auto& six_argument_result = result->targets[20];

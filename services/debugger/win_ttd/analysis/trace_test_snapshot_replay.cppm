@@ -637,8 +637,8 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
                 for (auto& edges : dynamic_abi_plan->pointer_edges_by_argument)
                     edges.clear();
                 dynamic_abi_plan->global_memory.clear();
-                std::ranges::fill(dynamic_abi_plan->opaque_pointer_root_arguments, false);
-                dynamic_abi_plan->inferred_pcode_pointer_root_count = 0U;
+                // Opaque root identity is proven from the complete static body and remains valid for each observed
+                // path.
                 const auto memory_proof =
                     analyze_pointer_memory_accesses(dynamic_target, *dynamic_abi_plan, target.module_size, true);
                 if (active.dynamic_pcode_failure) {

@@ -1,5 +1,6 @@
-// File purpose: Shares the small polymorphic object layout between the real debuggee and its separately optimized
-// snapshot functions so TTD records genuine MSVC virtual dispatch without making the vtable a portable test input.
+// File purpose: Shares the small polymorphic and pointer-chase object layouts between the real debuggee and separately
+// optimized snapshot functions. TTD records genuine MSVC dispatch and pointer edges while snapshots retain only
+// caller-root-relative object identities, never process vtable or heap addresses.
 
 /// Describes the receiver layout consumed by the virtual-call snapshot fixture.
 /// @details Its vtable is present only in the original TTD process; snapshot replay must mock the selected method.
@@ -27,6 +28,22 @@ struct SnapshotVirtualNpc final : SnapshotVirtualEntity {
     /// @param value Scalar input supplied at the virtual call boundary.
     /// @return State after subtraction, offset by eleven.
     __declspec(dllexport) unsigned int update(unsigned int value) noexcept override;
+};
+
+/// Represents the nested object whose scalar is mutated repeatedly through one carried pointer value.
+struct SnapshotPointerChaseNode {
+    /// Scalar at offset zero, reached through the known-root pointer field and retained across loop back edges.
+    volatile unsigned int value{};
+    /// Padding word keeps the pointed-to object size stable without changing the scalar access path.
+    unsigned int reserved{};
+};
+
+/// Provides a known argument-root field that points to the node reused across the observed dynamic loop.
+struct SnapshotPointerChaseState {
+    /// Non-pointer prefix that places the known-root pointer field at byte offset eight.
+    unsigned long long tag{};
+    /// Rooted edge to the nested node; TTD's numeric address is never used as independent identity evidence.
+    SnapshotPointerChaseNode* node{};
 };
 
 /// Links the exported caller whose concrete virtual destination varies with the receiver's dynamic class.

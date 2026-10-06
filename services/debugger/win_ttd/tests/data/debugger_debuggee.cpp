@@ -142,8 +142,17 @@ extern "C" unsigned int snapshot_branch_update(unsigned int* values, unsigned in
 /// Links a volatile loop target used to verify zero, single, and repeated observed body iterations.
 extern "C" unsigned int snapshot_loop_increment(volatile unsigned int* value, unsigned int count) noexcept;
 /// Links a nested-loop target used to verify multiple loop back edges in one target invocation.
-extern "C" unsigned int snapshot_nested_loop_increment(volatile unsigned int* value, unsigned int outer_count,
+/// @param state Root structure whose fixed-offset node pointer is carried through the nested loops.
+/// @param outer_count Number of outer-loop passes recorded by TTD.
+/// @param inner_count Number of inner-loop passes in each outer iteration.
+/// @return The nested scalar after all completed iterations.
+extern "C" unsigned int snapshot_nested_loop_increment(SnapshotPointerChaseState* state, unsigned int outer_count,
                                                        unsigned int inner_count) noexcept;
+/// Links the valid-but-unrooted XOR-decoded pointer fixture, which extraction must refuse to promote from address bits.
+/// @param encoded Pointer bits XORed with mask before the target entry.
+/// @param mask Value that reverses the caller's XOR encoding.
+/// @return The real process scalar, observed only to prove the target address was valid.
+extern "C" unsigned int snapshot_unrooted_address(unsigned long long encoded, unsigned long long mask) noexcept;
 // Links a two-call wrapper to the separately optimized scalar helper fixture.
 extern "C" unsigned int snapshot_calls_external(unsigned int value) noexcept;
 // Links the separately optimized one-scalar pointer target used to validate memory provenance.
@@ -407,10 +416,9 @@ extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) 
     g_snapshot_indexed_sink = snapshot_loop_increment(&snapshot_loop_zero_value, 0U);
     g_snapshot_indexed_sink = snapshot_loop_increment(&snapshot_loop_one_value, 1U);
     g_snapshot_indexed_sink = snapshot_loop_increment(&snapshot_loop_many_value, 4U);
-    volatile unsigned int snapshot_nested_loop_zero_value = 17U;
-    g_snapshot_indexed_sink = snapshot_nested_loop_increment(&snapshot_nested_loop_zero_value, 0U, 3U);
-    volatile unsigned int snapshot_nested_loop_value = 30U;
-    g_snapshot_indexed_sink = snapshot_nested_loop_increment(&snapshot_nested_loop_value, 2U, 3U);
+    SnapshotPointerChaseNode snapshot_nested_loop_node{30U, 0U};
+    SnapshotPointerChaseState snapshot_nested_loop_state{0x404U, &snapshot_nested_loop_node};
+    g_snapshot_indexed_sink = snapshot_nested_loop_increment(&snapshot_nested_loop_state, 2U, 3U);
     // The caller and its direct mock both consume the fifth and sixth ABI values from Windows x64 stack slots.
     g_snapshot_mock_sink = snapshot_calls_six_external(1U, 2.0, 3U, 4.0F, 5U, 6.0);
     g_snapshot_mock_sink = snapshot_calls_external(8U);
@@ -465,6 +473,12 @@ extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) 
     std::uint32_t snapshot_branch_mock_value = 22U;
     g_snapshot_branch_mock_sink = snapshot_branch_mock_effect(&snapshot_branch_mock_value, 0U);
     g_snapshot_branch_mock_sink = snapshot_branch_mock_effect(&snapshot_branch_mock_value, 1U);
+    std::uint32_t snapshot_unrooted_value = 0x87654321U;
+    constexpr std::uint64_t snapshot_unrooted_mask = 0xA5A5A5A5A5A5A5A5ULL;
+    const auto unrooted_address_bits = reinterpret_cast<std::uintptr_t>(&snapshot_unrooted_value);
+    g_snapshot_indexed_sink =
+        snapshot_unrooted_address(static_cast<unsigned long long>(unrooted_address_bits ^ snapshot_unrooted_mask),
+                                  static_cast<unsigned long long>(snapshot_unrooted_mask));
     if (g_debugger_trigger_exception == 1U)
         trigger_controlled_exception();
 

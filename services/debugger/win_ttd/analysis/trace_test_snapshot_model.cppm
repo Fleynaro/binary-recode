@@ -34,6 +34,9 @@ namespace api = recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
 namespace snapshot_detail {
 
+/// Orders replay-local provenance facts along the exact unrolled TTD instruction path for one invocation.
+using SnapshotPcodeExecutionIndex = std::uint64_t;
+
 /// Creates the stable explanation used when a function falls outside this extractor's provable ABI slice.
 [[nodiscard]] inline core::SnapshotDiagnostic diagnostic(core::SnapshotDiagnosticCode code, std::string message,
                                                          std::string remediation) {
@@ -283,7 +286,8 @@ struct ActiveInvocation {
     WindowsX64ArgumentBoundary argument_boundary{WindowsX64ArgumentBoundary::callee_entry};
     /// Target instruction addresses observed in replay order, retaining repeated loop iterations.
     std::vector<std::uint64_t> executed_instruction_addresses;
-    /// Exact execute-watchpoint positions and concrete Low-P-code memory operations, never persisted in JSON.
+    /// Exact execute-watchpoint positions and concrete Low-P-code memory operations, kept in replay order so proof
+    /// can carry only facts established by an earlier executed operation; never persisted in JSON.
     std::vector<SnapshotDynamicInstructionObservation> dynamic_instruction_observations;
     /// First concrete evaluator failure, retained until the path proof chooses whether the operation is relevant.
     std::optional<SnapshotPcodeInterpreterFailure> dynamic_pcode_failure;
