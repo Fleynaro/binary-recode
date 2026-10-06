@@ -44,6 +44,90 @@ namespace {
     return "\"" + path.string() + "\"";
 }
 
+/// Compares one serialized snapshot byte array with an expected little-endian byte sequence.
+/// @param value JSON value expected to contain the byte array.
+/// @param expected Ordered byte values expected in the snapshot schema.
+/// @return True when the value is an array with exactly the expected bytes.
+[[nodiscard]] bool snapshot_bytes_equal(const JsonValue& value, std::initializer_list<std::int64_t> expected) {
+    if (!value.is_array() || value.array().size() != expected.size())
+        return false;
+    auto expected_byte = expected.begin();
+    for (const auto& actual_byte : value.array()) {
+        if (!actual_byte.is_number() || actual_byte.integer() != *expected_byte)
+            return false;
+        ++expected_byte;
+    }
+    return true;
+}
+
+/// Compares two snapshot byte arrays without assuming that a trace used one particular scalar input.
+/// @param left First JSON byte array emitted by the snapshot serializer.
+/// @param right Second JSON byte array emitted by the snapshot serializer.
+/// @return True when both values contain the same ordered integer bytes.
+[[nodiscard]] bool snapshot_byte_arrays_equal(const JsonValue& left, const JsonValue& right) {
+    if (!left.is_array() || !right.is_array() || left.array().size() != right.array().size())
+        return false;
+    for (std::size_t index = 0U; index < left.array().size(); ++index)
+        if (!left.array()[index].is_number() || !right.array()[index].is_number() ||
+            left.array()[index].integer() != right.array()[index].integer())
+            return false;
+    return true;
+}
+
+/// Decodes a four-byte little-endian unsigned scalar from a snapshot value.
+/// @param value JSON value expected to hold exactly four byte-sized integers.
+/// @return The decoded scalar when the value is a valid four-byte array; otherwise an empty optional.
+[[nodiscard]] std::optional<std::uint32_t> snapshot_u32(const JsonValue& value) {
+    if (!value.is_array() || value.array().size() != 4U)
+        return std::nullopt;
+    std::uint32_t decoded{};
+    for (std::size_t index = 0U; index < value.array().size(); ++index) {
+        const auto& byte = value.array()[index];
+        if (!byte.is_number() || byte.integer() < 0 || byte.integer() > 0xff)
+            return std::nullopt;
+        decoded |= static_cast<std::uint32_t>(byte.integer()) << (index * 8U);
+    }
+    return decoded;
+}
+
+/// Finds one recorded input or output by its provenance root, offset, and exact bytes.
+/// @param snapshot Snapshot JSON object containing the memory record collection.
+/// @param collection Snapshot collection name, such as `inputs` or `expectedOutputs`.
+/// @param root_kind Provenance root kind identifying an argument or module global.
+/// @param argument_index Function argument index associated with the root, or zero for a module global.
+/// @param module Module name carried by a module-global provenance root, or an empty string for function arguments.
+/// @param relative_address Module-relative address carried by a module-global provenance root.
+/// @param byte_offset Byte offset from the resolved provenance root.
+/// @param expected_bytes Exact serialized bytes expected at the selected location.
+/// @return True when a record with all requested identity, offset, and byte fields exists.
+[[nodiscard]] bool snapshot_has_memory_record(const JsonValue& snapshot, std::string_view collection,
+                                              std::string_view root_kind, std::int64_t argument_index,
+                                              std::string_view module, std::int64_t relative_address,
+                                              std::int64_t byte_offset,
+                                              std::initializer_list<std::int64_t> expected_bytes) {
+    const auto* records_value = snapshot.find(collection);
+    if (records_value == nullptr || !records_value->is_array())
+        return false;
+    for (const auto& record : records_value->array()) {
+        const auto* path = record.find("path");
+        if (path == nullptr || !path->is_object())
+            continue;
+        const auto* root = path->find("root");
+        if (root == nullptr || !root->is_object())
+            continue;
+        const auto* steps = path->find("steps");
+        if (steps == nullptr || !steps->is_array() || !steps->array().empty())
+            continue;
+        if (root->at("kind").string() != root_kind || root->at("argumentIndex").integer() != argument_index ||
+            root->at("module").string() != module || root->at("relativeAddress").integer() != relative_address ||
+            path->at("byteOffset").integer() != byte_offset)
+            continue;
+        if (snapshot_bytes_equal(record.at("bytes"), expected_bytes))
+            return true;
+    }
+    return false;
+}
+
 /// Supplies the snapshot-selected helper identity to the compiled local reimplementation without a fixed fixture RVA.
 thread_local std::uint64_t snapshot_eight_argument_callee_rva{};
 
@@ -500,6 +584,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
 
     const auto snapshot_directory = function_test_directory / "snapshots";
     bool observed_tail_callee{};
+    bool observed_documented_invocation{};
+    bool observed_tail_return_provenance{};
     for (const auto& snapshot_file : target.at("snapshotFiles").array()) {
         auto snapshot_path = std::filesystem::path{snapshot_file.string()};
         if (!snapshot_path.is_absolute())
@@ -519,8 +605,29 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfter
         ASSERT_EQ(mock.at("arguments").array().size(), 1U) << snapshot.stringify();
         EXPECT_EQ(mock.at("arguments").array().front().at("kind").string(), "scalar") << snapshot.stringify();
         observed_tail_callee = true;
+
+        // The trace also contains a specific invocation whose ABI and scalar result are documented by the RPC sample.
+        const auto& target_arguments = snapshot.at("arguments").array();
+        if (target_arguments.size() == 2U && target_arguments[0].at("typeFingerprint").string() == "type.int8" &&
+            snapshot_bytes_equal(target_arguments[0].at("bytes"), {56, 250, 143, 197, 135, 0, 0, 0}) &&
+            target_arguments[1].at("typeFingerprint").string() == "type.int4" &&
+            snapshot_bytes_equal(target_arguments[1].at("bytes"), {3, 0, 0, 0}) &&
+            static_cast<std::uint64_t>(mock.at("callee").at("relativeEntry").integer()) == 0x12B0 &&
+            mock.at("result").at("typeFingerprint").string() == "type.uint8" &&
+            snapshot_bytes_equal(mock.at("result").at("bytes"), {180, 0, 0, 0, 0, 0, 0, 0}) &&
+            snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.undefined8" &&
+            snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {180, 0, 0, 0, 0, 0, 0, 0}))
+            observed_documented_invocation = true;
+        if (target_arguments.size() == 2U && target_arguments[0].at("typeFingerprint").string() == "type.int8" &&
+            target_arguments[1].at("typeFingerprint").string() == "type.int4" &&
+            static_cast<std::uint64_t>(mock.at("callee").at("relativeEntry").integer()) == 0x12B0 &&
+            snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.undefined8" &&
+            snapshot_byte_arrays_equal(mock.at("result").at("bytes"), snapshot.at("expectedReturn").at("bytes")))
+            observed_tail_return_provenance = true;
     }
     EXPECT_TRUE(observed_tail_callee);
+    EXPECT_TRUE(observed_documented_invocation || observed_tail_return_provenance)
+        << "No update_entity_pointer snapshot preserved the documented sample or the executed tail-callee result";
 #endif
 }
 
@@ -1583,6 +1690,192 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesUnknownScalarRetur
     };
     const auto expected_sum = read_u32(mock_call.at("result")) + read_u32(mock_effect);
     EXPECT_EQ(read_u32(snapshot.at("expectedReturn")), expected_sum) << snapshot.stringify();
+#endif
+}
+
+/// Creates snapshots for simple scalar, global-memory, and hidden-callee cases, then matches the supplied examples
+/// against every invocation file so a later invocation cannot hide the relevant recorded state.
+TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzerFunctionExamples) {
+#if !defined(RECODE_HAS_TTD_REPLAY)
+    GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
+#else
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
+    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
+        GTEST_SKIP() << "Set TTD_TEST_TRACE to the analyzer integration recording";
+
+    const auto trace_source = std::filesystem::path{recorded_trace_value};
+    ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
+    const auto trace_directory = project_root_ / "recode" / "traces";
+    std::error_code error;
+    std::filesystem::create_directories(trace_directory, error);
+    ASSERT_FALSE(error) << error.message();
+    const auto project_trace = trace_directory / "test_analyzers_integration.run";
+    std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
+    ASSERT_FALSE(error) << error.message();
+
+    const auto image = service().handle("workspace/load", object({})).at("image");
+    const auto preferred_image_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+    const auto fixture_module = fixture_path_.filename().string();
+    const std::array<std::pair<std::string_view, std::uint64_t>, 5> requested_targets{
+        std::pair{"FUN_140001C60", std::uint64_t{0x1C60}}, std::pair{"FUN_140001C10", std::uint64_t{0x1C10}},
+        std::pair{"callback_mask", std::uint64_t{0x1100}}, std::pair{"FUN_140001390", std::uint64_t{0x1390}},
+        std::pair{"FUN_140001C20", std::uint64_t{0x1C20}},
+    };
+    std::map<std::uint64_t, std::vector<JsonValue>> snapshots_by_entry;
+
+    for (const auto& [function_name, relative_entry] : requested_targets) {
+        // Entry lookup uses the analyzed image base, keeping the test independent of the fixture's preferred VA.
+        const auto function_entry = preferred_image_base + relative_entry;
+        const auto function_id = function_id_at_entry(std::format("0x{:X}", function_entry));
+        const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+        ASSERT_EQ(function.at("name").string(), function_name) << function.stringify();
+        ASSERT_EQ(std::stoull(function.at("entry").string(), nullptr, 0), function_entry) << function.stringify();
+
+        // The snapshot RPC writes under the canonical generated-function folder, so give each target its own test root.
+        const auto function_source_name = std::format("FUN_{:X}", function_entry);
+        const auto function_test_directory =
+            project_root_ / "recode" / "functions" / function_source_name / "build" / "tests";
+        std::filesystem::create_directories(function_test_directory, error);
+        ASSERT_FALSE(error) << error.message();
+        const auto snapshot_directory = function_test_directory / "snapshots";
+        std::filesystem::remove_all(snapshot_directory, error);
+        ASSERT_FALSE(error) << error.message();
+
+        JsonValue result;
+        try {
+            result = service().handle("traceTestSnapshot/create",
+                                      object({{"tracePath", project_trace.string()}, {"functionId", function_id}}));
+        } catch (const std::exception& error_exception) {
+            FAIL() << "traceTestSnapshot/create for " << function_name << " threw: " << error_exception.what();
+        }
+        ASSERT_TRUE(result.is_object()) << result.stringify();
+        ASSERT_TRUE(result.at("targets").is_array()) << result.stringify();
+        ASSERT_EQ(result.at("targets").array().size(), 1U) << result.stringify();
+        const auto& target = result.at("targets").array().front();
+        ASSERT_EQ(target.at("status").string(), "created")
+            << "No invocation snapshots were created for " << function_name << ": "
+            << target.at("diagnostics").stringify() << "; result=" << target.stringify();
+        ASSERT_GT(target.at("invocationsScanned").integer(), 0) << target.stringify();
+        ASSERT_GT(target.at("snapshotsCreated").integer(), 0) << target.stringify();
+        ASSERT_EQ(target.at("snapshotsCreated").integer(),
+                  static_cast<std::int64_t>(target.at("snapshotFiles").array().size()))
+            << target.stringify();
+
+        // Load every output path because the trace may produce multiple snapshots for the same function.
+        for (const auto& snapshot_file : target.at("snapshotFiles").array()) {
+            auto snapshot_path = std::filesystem::path{snapshot_file.string()};
+            if (!snapshot_path.is_absolute())
+                snapshot_path = snapshot_directory / snapshot_path;
+            std::ifstream snapshot_stream{snapshot_path, std::ios::binary};
+            ASSERT_TRUE(snapshot_stream.good()) << snapshot_path.string();
+            const std::string snapshot_text{std::istreambuf_iterator<char>{snapshot_stream},
+                                            std::istreambuf_iterator<char>{}};
+            auto snapshot = JsonValue::parse(snapshot_text);
+            ASSERT_EQ(static_cast<std::uint64_t>(snapshot.at("targetFunction").at("relativeEntry").integer()),
+                      relative_entry)
+                << snapshot.stringify();
+            snapshots_by_entry[relative_entry].push_back(std::move(snapshot));
+        }
+    }
+
+    // Match by expected data rather than file order; extra invocations may precede the sample invocation.
+    const auto has_matching_snapshot = [&](std::uint64_t relative_entry, auto&& predicate) {
+        const auto found = snapshots_by_entry.find(relative_entry);
+        if (found == snapshots_by_entry.end())
+            return false;
+        return std::ranges::any_of(found->second, std::forward<decltype(predicate)>(predicate));
+    };
+
+    EXPECT_TRUE(has_matching_snapshot(0x1C60, [&](const JsonValue& snapshot) {
+        const auto& arguments = snapshot.at("arguments").array();
+        return arguments.size() == 2U && arguments[0].at("kind").string() == "object_pointer" &&
+               arguments[0].at("object").at("offset").integer() == 0 &&
+               arguments[1].at("typeFingerprint").string() == "type.int4" &&
+               snapshot_bytes_equal(arguments[1].at("bytes"), {4, 0, 0, 0}) &&
+               snapshot_has_memory_record(snapshot, "inputs", "function_argument", 0, "", 0, 8, {22, 0, 0, 0}) &&
+               snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_module, 12332, 0,
+                                          {59, 0, 0, 0}) &&
+               snapshot_has_memory_record(snapshot, "expectedOutputs", "module_global", 0, fixture_module, 12332, 0,
+                                          {85, 0, 0, 0}) &&
+               snapshot.at("mockCalls").array().empty() &&
+               snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
+               snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {26, 0, 0, 0});
+    })) << "No FUN_140001C60 snapshot matched the object/global input, global output, and return example";
+
+    EXPECT_TRUE(has_matching_snapshot(0x1C10, [](const JsonValue& snapshot) {
+        const auto& arguments = snapshot.at("arguments").array();
+        return arguments.size() == 1U && arguments.front().at("kind").string() == "object_pointer" &&
+               arguments.front().at("object").at("offset").integer() == 0 &&
+               snapshot_has_memory_record(snapshot, "inputs", "function_argument", 0, "", 0, 8, {1}) &&
+               snapshot.at("mockCalls").array().empty() &&
+               snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.undefined1" &&
+               snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {1});
+    })) << "No FUN_140001C10 snapshot matched its one-byte input and undefined1 return";
+
+    const auto has_documented_callback_sample = has_matching_snapshot(0x1100, [](const JsonValue& snapshot) {
+        const auto& arguments = snapshot.at("arguments").array();
+        return arguments.size() == 1U && arguments.front().at("kind").string() == "scalar" &&
+               arguments.front().at("typeFingerprint").string() == "type.uint4" &&
+               snapshot_bytes_equal(arguments.front().at("bytes"), {153, 0, 0, 0}) &&
+               snapshot.at("inputs").array().empty() && snapshot.at("mockCalls").array().empty() &&
+               snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.uint4" &&
+               snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {60, 165, 165, 0});
+    });
+    // A recording may capture a different callback argument; its output must still prove the function's mask rule.
+    const auto has_semantically_matching_callback = has_matching_snapshot(0x1100, [](const JsonValue& snapshot) {
+        const auto& arguments = snapshot.at("arguments").array();
+        if (arguments.size() != 1U || arguments.front().at("kind").string() != "scalar" ||
+            arguments.front().at("typeFingerprint").string() != "type.uint4" ||
+            !snapshot.at("inputs").array().empty() || !snapshot.at("mockCalls").array().empty() ||
+            snapshot.at("expectedReturn").at("typeFingerprint").string() != "type.uint4")
+            return false;
+        const auto input = snapshot_u32(arguments.front().at("bytes"));
+        const auto output = snapshot_u32(snapshot.at("expectedReturn").at("bytes"));
+        return input.has_value() && output.has_value() && *output == ((*input ^ 0xffa5a5a5U) & 0x00ffffffU);
+    });
+    EXPECT_TRUE(has_documented_callback_sample || has_semantically_matching_callback)
+        << "No callback_mask snapshot matched the supplied input/result example or the function's mask rule";
+
+    EXPECT_TRUE(has_matching_snapshot(0x1390, [&](const JsonValue& snapshot) {
+        return snapshot.at("arguments").array().empty() && snapshot.at("expectedReturn").is_null() &&
+               snapshot.at("mockCalls").array().empty() &&
+               snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_module, 12288, 0,
+                                          {3, 0, 0, 0}) &&
+               snapshot_has_memory_record(snapshot, "inputs", "module_global", 0, fixture_module, 12332, 0,
+                                          {54, 0, 0, 0}) &&
+               snapshot_has_memory_record(snapshot, "expectedOutputs", "module_global", 0, fixture_module, 12332, 0,
+                                          {56, 0, 0, 0});
+    })) << "No FUN_140001390 snapshot matched its two global inputs and global output";
+
+    EXPECT_TRUE(has_matching_snapshot(0x1C20, [&](const JsonValue& snapshot) {
+        const auto& arguments = snapshot.at("arguments").array();
+        const auto& mock_calls = snapshot.at("mockCalls").array();
+        if (arguments.size() != 1U || arguments.front().at("kind").string() != "object_pointer" ||
+            !snapshot.at("inputs").array().empty() || mock_calls.size() != 1U)
+            return false;
+        const auto& mock = mock_calls.front();
+        const auto& effects = mock.at("effects").array();
+        const auto& mock_arguments = mock.at("arguments").array();
+        if (effects.size() != 1U || mock_arguments.size() != 1U ||
+            mock_arguments.front().at("kind").string() != "object_pointer")
+            return false;
+        const auto& effect_path = effects.front().at("path");
+        const auto& effect_root = effect_path.at("root");
+        return mock.at("callee").at("module").string() == fixture_module &&
+               mock.at("callee").at("relativeEntry").integer() == 7184 &&
+               mock_arguments.front().at("object").at("offset").integer() == 0 &&
+               effect_root.at("kind").string() == "mock_argument" && effect_root.at("argumentIndex").integer() == 0 &&
+               effect_root.at("callOrdinal").integer() == 0 && effect_root.at("callArgumentIndex").integer() == 0 &&
+               effect_root.at("module").string().empty() && effect_root.at("relativeAddress").integer() == 0 &&
+               effect_path.at("steps").is_array() && effect_path.at("steps").array().empty() &&
+               effects.front().at("path").at("byteOffset").integer() == 16 &&
+               snapshot_bytes_equal(effects.front().at("bytes"), {0, 16, 0, 0}) &&
+               mock.at("result").at("typeFingerprint").string() == "type.undefined1" &&
+               snapshot_bytes_equal(mock.at("result").at("bytes"), {2}) &&
+               snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
+               snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {2, 16, 0, 0});
+    })) << "No FUN_140001C20 snapshot matched its FUN_140001C10 mock result and object effect";
 #endif
 }
 
