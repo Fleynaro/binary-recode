@@ -1717,10 +1717,10 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
     const auto image = service().handle("workspace/load", object({})).at("image");
     const auto preferred_image_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
     const auto fixture_module = fixture_path_.filename().string();
-    const std::array<std::pair<std::string_view, std::uint64_t>, 5> requested_targets{
+    const std::array<std::pair<std::string_view, std::uint64_t>, 6> requested_targets{
         std::pair{"FUN_140001C60", std::uint64_t{0x1C60}}, std::pair{"FUN_140001C10", std::uint64_t{0x1C10}},
         std::pair{"callback_mask", std::uint64_t{0x1100}}, std::pair{"FUN_140001390", std::uint64_t{0x1390}},
-        std::pair{"FUN_140001C20", std::uint64_t{0x1C20}},
+        std::pair{"FUN_140001C20", std::uint64_t{0x1C20}}, std::pair{"FUN_140001180", std::uint64_t{0x1180}},
     };
     std::map<std::uint64_t, std::vector<JsonValue>> snapshots_by_entry;
 
@@ -1876,6 +1876,38 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesAdditionalAnalyzer
                snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
                snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {2, 16, 0, 0});
     })) << "No FUN_140001C20 snapshot matched its FUN_140001C10 mock result and object effect";
+
+    EXPECT_TRUE(has_matching_snapshot(0x1180, [&](const JsonValue& snapshot) {
+        const auto& arguments = snapshot.at("arguments").array();
+        const auto& mock_calls = snapshot.at("mockCalls").array();
+        if (arguments.size() != 1U || arguments.front().at("kind").string() != "scalar" ||
+            arguments.front().at("typeFingerprint").string() != "type.int4" ||
+            !snapshot_bytes_equal(arguments.front().at("bytes"), {3, 0, 0, 0}) || mock_calls.size() != 1U)
+            return false;
+        const auto& mock = mock_calls.front();
+        const auto& mock_arguments = mock.at("arguments").array();
+        return snapshot.at("abi").at("architecture").string() == "x86:LE:64:default" &&
+               snapshot.at("abi").at("pointerWidth").integer() == 64 &&
+               snapshot.at("abi").at("callingConvention").string() == "windows-x64" &&
+               snapshot.at("abi").at("prototypeFingerprint").string() == "fnv1a64:f8f9343f91e11d75" &&
+               snapshot.at("invocation").at("completion").string() == "normal_return" &&
+               snapshot.at("invocation").at("hermetic").boolean() &&
+               snapshot.at("invocation").at("exceptionType").string().empty() &&
+               snapshot.at("objects").array().empty() && snapshot.at("pointerEdges").array().empty() &&
+               snapshot.at("inputs").array().empty() && snapshot.at("expectedOutputs").array().empty() &&
+               mock.at("callee").at("module").string() == fixture_module &&
+               mock.at("callee").at("relativeEntry").integer() == 0x11B0 && mock.at("callOrdinal").integer() == 0 &&
+               mock.at("calleeOccurrence").integer() == 0 && mock_arguments.size() == 1U &&
+               mock_arguments.front().at("kind").string() == "scalar" &&
+               mock_arguments.front().at("typeFingerprint").string() == "type.int4" &&
+               snapshot_bytes_equal(mock_arguments.front().at("bytes"), {2, 0, 0, 0}) &&
+               mock.at("result").at("typeFingerprint").string() == "type.int4" &&
+               snapshot_bytes_equal(mock.at("result").at("bytes"), {6, 0, 0, 0}) &&
+               mock.at("completion").string() == "normal_return" && mock.at("exceptionType").string().empty() &&
+               mock.at("effects").array().empty() &&
+               snapshot.at("expectedReturn").at("typeFingerprint").string() == "type.int4" &&
+               snapshot_bytes_equal(snapshot.at("expectedReturn").at("bytes"), {7, 0, 0, 0});
+    })) << "No FUN_140001180 snapshot matched its recursive FUN_1400011B0 result and caller return";
 #endif
 }
 
