@@ -2495,6 +2495,69 @@ TEST(HypothesisEventProjection, CommitWithdrawalReplayAndAtomicFailure) {
     std::filesystem::remove_all(directory, error);
 }
 
+/// Verifies a retried append batch replays an older idempotent proposition before newer dependent events.
+TEST(HypothesisEventProjection, AppliesMixedSequenceEventsInGlobalOrder) {
+    const core::ProjectId project{"hypothesis-mixed-sequence-project"};
+    const core::CorrelationId correlation{"hypothesis-mixed-sequence-correlation"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+
+    /// Creates one committed envelope with a chosen sequence to model idempotent replay inside a later batch.
+    /// @param draft Valid event draft whose immutable payload should be retained.
+    /// @param sequence Durable global sequence previously assigned by the event store.
+    /// @param event_id Stable envelope identity that the projection tracks for duplicate delivery.
+    /// @return Envelope suitable for the projection replay API.
+    const auto make_envelope = [&](const core::events::EventDraft& draft, std::uint64_t sequence,
+                                   std::string event_id) {
+        return core::events::EventEnvelope{core::EventId{std::move(event_id)},
+                                           sequence,
+                                           draft.project,
+                                           draft.aggregate_kind,
+                                           draft.aggregate_id,
+                                           draft.event_type,
+                                           draft.schema_version,
+                                           sequence,
+                                           draft.correlation,
+                                           draft.causation,
+                                           draft.source_service,
+                                           draft.idempotency_key,
+                                           draft.payload.size(),
+                                           core::events::checksum(draft.payload),
+                                           draft.payload};
+    };
+
+    const auto project_event = core::events::project_created(project, correlation);
+    ASSERT_TRUE(projection->apply(make_envelope(project_event, 1U, "project-created")));
+
+    const auto proposition = core::HypothesisRecord::create(core::HypothesisIdentity{
+        "DurableFaultHypothesis.v1", core::SubjectRef{"durable:fault:subject"}, "candidate:body-A", {}, {}});
+    const auto interleaved =
+        core::HypothesisRecord::create(core::HypothesisIdentity{"ProjectionInterleavedHypothesis.v1",
+                                                                core::SubjectRef{"projection:sequence:interleaved"},
+                                                                "candidate:interleaved",
+                                                                {},
+                                                                {}});
+    const auto recipe = core::DerivationRecord::create(proposition.id, "test:body-discovery", {});
+    const auto proposition_event = core::events::hypothesis_recorded(project, proposition, correlation);
+    const auto interleaved_event = core::events::hypothesis_recorded(project, interleaved, correlation);
+    const auto recipe_event = core::events::derivation_recorded(project, recipe, correlation);
+    ASSERT_TRUE(proposition_event) << (proposition_event ? "" : proposition_event.error().message);
+    ASSERT_TRUE(interleaved_event) << (interleaved_event ? "" : interleaved_event.error().message);
+    ASSERT_TRUE(recipe_event) << (recipe_event ? "" : recipe_event.error().message);
+
+    // A retried append can return the sequence-2 proposition after a fresh sequence-3 event in draft order.
+    const std::array out_of_order_batch{make_envelope(*interleaved_event, 3U, "event-3"),
+                                        make_envelope(*proposition_event, 2U, "event-2"),
+                                        make_envelope(*recipe_event, 4U, "event-4")};
+    const auto applied = projection->apply_batch(out_of_order_batch);
+    ASSERT_TRUE(applied) << applied.error().message;
+    EXPECT_EQ(projection->checkpoint(), (core::Revision{4U}));
+
+    const auto query = projection->hypothesis_query();
+    EXPECT_TRUE(query->hypothesis(proposition.id));
+    EXPECT_TRUE(query->hypothesis(interleaved.id));
+    EXPECT_EQ(query->derivation(recipe.id), std::optional<core::DerivationRecord>{recipe});
+}
+
 /// Verifies the production pinned query traverses scoped supported relations and snapshots survive withdrawal.
 TEST(HypothesisEventProjection, SameTypeQueryUsesScopedSupportAndPreservesPinnedHistory) {
     const auto directory = temporary_project_path("same-type-snapshot");

@@ -48,8 +48,9 @@ resolve_register_map(const std::map<std::string, StorageLocation, std::less<>>& 
 /// Creates a deterministic x86 register-name map for Windows x64 profile tests.
 /// @return Resolver whose storage is unique, byte-addressable, and stable across test runs.
 [[nodiscard]] AbiRegisterStorageResolver complete_x64_register_map() {
-    constexpr std::array<std::string_view, 10U> names{"RCX",     "RDX",     "R8",      "R9",  "XMM0_Qa",
-                                                      "XMM1_Qa", "XMM2_Qa", "XMM3_Qa", "RAX", "XMM0"};
+    constexpr std::array<std::string_view, 19U> names{"RCX",     "RDX", "R8",   "R9",  "XMM0_Qa", "XMM1_Qa", "XMM2_Qa",
+                                                      "XMM3_Qa", "RAX", "XMM0", "RSP", "RBX",     "RBP",     "RSI",
+                                                      "RDI",     "R12", "R13",  "R14", "R15"};
     std::map<std::string, StorageLocation, std::less<>> registers;
     std::uint64_t offset = 0U;
     for (const auto name : names) {
@@ -72,6 +73,7 @@ TEST(AbiCallingConvention, KeepsRegisterClassesAtTheSameLogicalPosition) {
 
     ASSERT_EQ(profile.argument_register_slots.size(), 8U);
     ASSERT_EQ(profile.return_register_slots.size(), 3U);
+    ASSERT_EQ(profile.callee_preserved_registers.size(), 9U);
     const auto gp_first = std::ranges::find_if(
         profile.argument_register_slots, std::bind_front(is_position_class, 0U, AbiValueClass::integer_or_pointer));
     const auto fp_first = std::ranges::find_if(profile.argument_register_slots,
@@ -84,6 +86,10 @@ TEST(AbiCallingConvention, KeepsRegisterClassesAtTheSameLogicalPosition) {
     EXPECT_EQ(profile.shadow_space_bytes, 32U);
     EXPECT_EQ(profile.first_stack_argument_offset_from_entry_sp, 40U);
     EXPECT_TRUE(profile.variadic_float_register_mirror);
+    EXPECT_NE(
+        std::ranges::find_if(profile.callee_preserved_registers,
+                             [](const auto& storage) { return storage == StorageLocation{"register", 0x1c0U, 8U}; }),
+        profile.callee_preserved_registers.end());
     EXPECT_TRUE(validate_abi_calling_convention_profile(profile));
 }
 
@@ -111,6 +117,11 @@ TEST(AbiCallingConvention, RejectsDuplicatePositionAndClassAlternatives) {
         AbiRegisterSlot{0U, AbiValueClass::integer_or_pointer, StorageLocation{"register", 8U, 8U}},
     };
 
+    EXPECT_FALSE(validate_abi_calling_convention_profile(profile));
+
+    profile.argument_register_slots.clear();
+    profile.callee_preserved_registers = {StorageLocation{"register", 0x100U, 8U},
+                                          StorageLocation{"register", 0x100U, 8U}};
     EXPECT_FALSE(validate_abi_calling_convention_profile(profile));
 }
 

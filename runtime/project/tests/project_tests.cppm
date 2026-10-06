@@ -1781,7 +1781,8 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     ASSERT_TRUE(published_cfg_payload);
     ASSERT_TRUE(published_dfg_payload);
     EXPECT_TRUE(core::validate_high_pcode_graph_bundle(*published_cfg_payload, *published_dfg_payload));
-    EXPECT_EQ(published_cfg_payload->export_fingerprint, candidate_result->graph_hypotheses->export_fingerprint);
+    EXPECT_NE(published_cfg_payload->export_fingerprint, candidate_result->graph_hypotheses->export_fingerprint);
+    EXPECT_NE(published_cfg_payload->export_fingerprint, published_dfg_payload->export_fingerprint);
     EXPECT_EQ(candidate_result->graph_hypotheses->published_revision, graph_view->revision());
 
     const auto exact_payload = core::decode_function_body_hypothesis_payload(
@@ -2677,6 +2678,19 @@ TEST(ProjectRuntimeTest, HypothesisPublicationPinsAndReplaysAcrossReopen) {
     EXPECT_FALSE(initial_view->hypothesis(candidate.id));
     EXPECT_TRUE(initial_view->eligible_hypotheses().empty());
 
+    // A malformed order must be rejected before append; otherwise replay would encounter an orphan recipe even
+    // though the caller supplied its conclusion later in the same batch.
+    const auto late_conclusion = core::HypothesisRecord::create(
+        core::HypothesisIdentity{"function.body.v1", core::SubjectRef{"function:ram:0x1800"}, "late-body", {}, {}});
+    const auto early_recipe = core::DerivationRecord::create(late_conclusion.id, "fixture-ordering.v1", {});
+    const std::vector<core::events::HypothesisEvent> out_of_order_events{early_recipe, late_conclusion};
+    const auto rejected_order = facade->publish_hypothesis_events(out_of_order_events, *published);
+    ASSERT_FALSE(rejected_order);
+    EXPECT_EQ(rejected_order.error().code, core::DiagnosticCode::resource_mismatch);
+    EXPECT_NE(rejected_order.error().message.find("must follow its conclusion"), std::string::npos);
+    EXPECT_EQ(facade->state().revision, *published);
+    EXPECT_FALSE(facade->query()->hypothesis_query()->hypothesis(late_conclusion.id));
+
     // A forged persisted ID is rejected before the valid prefix can reach the commit lane.
     const auto valid_prefix = core::HypothesisRecord::create(
         core::HypothesisIdentity{"function.body.v1", core::SubjectRef{"function:ram:0x1800"}, "body-prefix", {}, {}});
@@ -2792,7 +2806,23 @@ TEST(ProjectRuntimeTest, CandidateHighPcodeGraphsAreOwnedAndReplayedWithExactPhi
 
     const auto before_graph = facade->query()->hypothesis_query();
     ASSERT_EQ(before_graph->revision(), *body_revision);
-    const auto published = facade->publish_candidate_graph_hypotheses(body.id, decompilation, *body_revision);
+    // An unrelated durable project write can finish while native decompilation is running. Explicitly pinned
+    // callers keep optimistic conflict behavior, while the normal unpinned completion path must revalidate and
+    // publish its graph against the latest project snapshot.
+    core::DataTypeDescriptor revision_marker;
+    revision_marker.id = "type.candidate_graph_revision_marker";
+    revision_marker.name = "CandidateGraphRevisionMarker";
+    revision_marker.kind = core::DataTypeKind::structure;
+    revision_marker.size = 1;
+    revision_marker.alignment = 1;
+    const auto marker_revision = facade->upsert_data_type(revision_marker);
+    ASSERT_TRUE(marker_revision) << (marker_revision ? "" : marker_revision.error().message);
+    auto stale_pinned_publication = facade->publish_candidate_graph_hypotheses(body.id, decompilation, *body_revision);
+    ASSERT_FALSE(stale_pinned_publication);
+    EXPECT_EQ(stale_pinned_publication.error().code, core::DiagnosticCode::conflict);
+    EXPECT_GT(marker_revision->value, body_revision->value);
+
+    const auto published = facade->publish_candidate_graph_hypotheses(body.id, decompilation);
     ASSERT_TRUE(published) << (published ? "" : published.error().message);
     ASSERT_EQ(published->condition_expressions.size(), 1U);
     ASSERT_EQ(published->edge_guards.size(), 3U);
@@ -2865,7 +2895,8 @@ TEST(ProjectRuntimeTest, CandidateHighPcodeGraphsAreOwnedAndReplayedWithExactPhi
     EXPECT_EQ(uncaptured_guard_payload->summary.precision, core::GuardPrecision::necessary_overapproximation);
     ASSERT_TRUE(uncaptured_guard_payload->summary.expression);
     EXPECT_FALSE(uncaptured_guard_payload->condition_hypothesis_id);
-    EXPECT_EQ(cfg->export_fingerprint, published->export_fingerprint);
+    EXPECT_NE(cfg->export_fingerprint, published->export_fingerprint);
+    EXPECT_NE(cfg->export_fingerprint, dfg->export_fingerprint);
     const auto phi_operation =
         std::ranges::find_if(dfg->operations, [](const auto& operation) { return operation.opcode == "MULTIEQUAL"; });
     ASSERT_NE(phi_operation, dfg->operations.end());
@@ -3029,7 +3060,7 @@ TEST(ProjectRuntimeTest, CandidateHighPcodeGraphsAreOwnedAndReplayedWithExactPhi
                        << "` | `" << activation.value() << "` |\n";
     report << "\n"
               "## Matching High CFG\n\n"
-              "Export fingerprint: `"
+              "CFG content fingerprint: `"
            << cfg->export_fingerprint << "`.\n\n| Block | Entry |\n|---:|---|\n";
     for (const auto& block : cfg->blocks) {
         const std::string entry_text =
@@ -3123,9 +3154,15 @@ TEST(ProjectRuntimeTest, CandidateHighPcodeGraphsAreOwnedAndReplayedWithExactPhi
               "| Edge-guard payload bytes | identical for each exact edge |\n"
               "| Condition's exact DFG owner and observation widths | validated before and after replay |\n"
               "| Edge guard's exact CFG/DFG/source owners and normalization | validated before and after replay |\n"
-              "| Export fingerprint | `"
+              "| CFG content fingerprint | `"
+           << cfg->export_fingerprint
+           << "` |\n"
+              "| DFG content fingerprint | `"
+           << dfg->export_fingerprint
+           << "` |\n"
+              "| Producer-qualified export provenance | `"
            << published->export_fingerprint
-           << "` in both records |\n"
+           << "` separate from proposition IDs |\n"
               "| Exact High CFG digest consumed by DFG | validated |\n"
               "| Phi operand 1 incoming edge ordinal | 1 before and after replay |\n";
 

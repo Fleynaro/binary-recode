@@ -852,7 +852,9 @@ public:
         record.premises.erase(std::unique(record.premises.begin(), record.premises.end()), record.premises.end());
         if (!slots_by_id_.contains(record.conclusion)) {
             const auto error =
-                core::Error::make(core::DiagnosticCode::resource_mismatch, "A derivation conclusion is not registered",
+                core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                  "Derivation " + record.id.value() + " cannot be registered because conclusion " +
+                                      record.conclusion.value() + " is not registered",
                                   "Register the immutable proposition before adding its support recipe.");
             span.fail("Derivation conclusion is missing");
             return std::unexpected(error);

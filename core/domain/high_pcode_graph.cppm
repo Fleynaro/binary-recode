@@ -98,14 +98,14 @@ struct AbiHighCallTargetCandidate final {
 
 /// Stores the transformed native High CFG topology used by one SSA interpretation.
 struct HighControlFlowGraphPayload final {
-    /// Digest shared with the matching DFG export and producer configuration.
+    /// Canonical CFG-content digest; historical rows used this field for shared export provenance instead.
     std::string export_fingerprint;
     /// Native basic blocks indexed by function-local block identity.
     std::vector<DecompilationHighControlFlowBlock> blocks;
     /// Native edges with paired endpoint ordinals, preserving parallel routes.
     std::vector<DecompilationHighControlFlowEdge> edges;
 
-    /// Compares the full topology and paired export identity.
+    /// Compares the full topology and semantic content identity.
     friend bool operator==(const HighControlFlowGraphPayload&, const HighControlFlowGraphPayload&) = default;
 };
 
@@ -172,7 +172,7 @@ struct RawLowPcodeOperationObservation final {
 
 /// Stores one DFG interpretation bound to the digest of its exact High CFG payload.
 struct FunctionDataFlowGraphPayload final {
-    /// Digest shared with the matching High CFG export and producer configuration.
+    /// Canonical DFG-content digest, including the exact CFG digest; historical rows stored shared export provenance.
     std::string export_fingerprint;
     /// Full SHA-256 of the exact encoded High CFG hypothesis payload.
     std::string high_cfg_digest;
@@ -215,7 +215,7 @@ struct FunctionGraphHypothesisRecords final {
     HypothesisRecord high_cfg;
     /// Immutable SSA graph owned by the same exact function candidate.
     HypothesisRecord data_flow;
-    /// Shared deterministic export identity used by both payloads and support recipes.
+    /// Producer-qualified export provenance used by graph support recipes, separate from proposition identities.
     std::string export_fingerprint;
     /// Number of entry-register input occurrences retained in the DFG payload.
     std::size_t abi_register_input_count{};
@@ -390,10 +390,11 @@ struct HighPcodeGraphPage final {
 /// @return Stable lower-camel spelling shared by graph codecs and RPC projections.
 [[nodiscard]] std::string_view high_control_flow_condition_state_name(DecompilationHighControlFlowConditionState state);
 
-/// Validates the exact shared export identity, High CFG digest, and every known phi route.
+/// Validates semantic graph fingerprints (or the historical shared export fingerprint), exact CFG digest, and phi
+/// routes.
 /// @param cfg High CFG payload referenced as the DFG's mandatory owner.
 /// @param dfg DFG payload whose CFG reference and phi inputs are being checked.
-/// @return Success only when the two payloads describe one consistent native export.
+/// @return Success only when the DFG references this exact CFG and every known graph relation is coherent.
 [[nodiscard]] Result<void> validate_high_pcode_graph_bundle(const HighControlFlowGraphPayload& cfg,
                                                             const FunctionDataFlowGraphPayload& dfg);
 
@@ -417,7 +418,7 @@ struct HighPcodeGraphPage final {
 /// @param producer_fingerprint Stable decompiler/compiler-spec/config identity supplied by the runtime.
 /// @param address_spaces Architecture register-space descriptors used by raw storage provenance.
 /// @param convention_profiles Complete optional ABI profiles resolved by the active language.
-/// @return Both graph records in dependency order and their shared export fingerprint.
+/// @return Both content-identified graph records in dependency order and producer-qualified export provenance.
 [[nodiscard]] Result<FunctionGraphHypothesisRecords>
 create_function_graph_hypothesis_records(const HypothesisRecord& function_body, const Decompilation& decompilation,
                                          std::string_view producer_fingerprint,
@@ -694,14 +695,18 @@ encode_legacy_high_control_flow_graph_payload(const HighControlFlowGraphPayload&
 [[nodiscard]] nlohmann::json encode_abi_calling_convention_profile(const AbiCallingConventionProfile& profile) {
     nlohmann::json arguments = nlohmann::json::array();
     nlohmann::json returns = nlohmann::json::array();
+    nlohmann::json preserved = nlohmann::json::array();
     for (const auto& slot : profile.argument_register_slots)
         arguments.push_back(encode_abi_register_slot(slot));
     for (const auto& slot : profile.return_register_slots)
         returns.push_back(encode_abi_register_slot(slot));
+    for (const auto& storage : profile.callee_preserved_registers)
+        preserved.push_back(encode_storage(storage));
     return nlohmann::json{{"id", profile.id},
                           {"compilerSpecId", profile.compiler_spec_id},
                           {"argumentRegisterSlots", std::move(arguments)},
                           {"returnRegisterSlots", std::move(returns)},
+                          {"calleePreservedRegisters", std::move(preserved)},
                           {"shadowSpaceBytes", profile.shadow_space_bytes},
                           {"firstStackArgumentOffsetFromEntrySp", profile.first_stack_argument_offset_from_entry_sp},
                           {"stackArgumentAlignment", profile.stack_argument_alignment},
@@ -713,8 +718,11 @@ encode_legacy_high_control_flow_graph_payload(const HighControlFlowGraphPayload&
 /// @return Complete profile data; profile invariants are checked by validate_dfg.
 [[nodiscard]] AbiCallingConventionProfile decode_abi_calling_convention_profile(const nlohmann::json& value) {
     if (!value.at("argumentRegisterSlots").is_array() || !value.at("returnRegisterSlots").is_array() ||
+        (value.contains("calleePreservedRegisters") && !value.at("calleePreservedRegisters").is_array()) ||
         value.at("argumentRegisterSlots").size() > maximum_abi_register_slots ||
-        value.at("returnRegisterSlots").size() > maximum_abi_register_slots)
+        value.at("returnRegisterSlots").size() > maximum_abi_register_slots ||
+        (value.contains("calleePreservedRegisters") &&
+         value.at("calleePreservedRegisters").size() > maximum_abi_register_slots))
         throw std::invalid_argument("An ABI profile register-slot collection exceeds its bound");
     AbiCallingConventionProfile profile;
     profile.id = value.at("id").get<std::string>();
@@ -723,6 +731,9 @@ encode_legacy_high_control_flow_graph_payload(const HighControlFlowGraphPayload&
         profile.argument_register_slots.push_back(decode_abi_register_slot(slot));
     for (const auto& slot : value.at("returnRegisterSlots"))
         profile.return_register_slots.push_back(decode_abi_register_slot(slot));
+    if (value.contains("calleePreservedRegisters"))
+        for (const auto& storage : value.at("calleePreservedRegisters"))
+            profile.callee_preserved_registers.push_back(decode_storage(storage));
     profile.shadow_space_bytes = value.at("shadowSpaceBytes").get<std::uint32_t>();
     profile.first_stack_argument_offset_from_entry_sp =
         value.at("firstStackArgumentOffsetFromEntrySp").get<std::uint32_t>();
@@ -1811,6 +1822,54 @@ template <typename T> [[nodiscard]] std::optional<T> optional_number(const nlohm
     return result;
 }
 
+/// Computes a producer-independent fingerprint for the complete CFG proposition content.
+/// @param payload CFG whose semantic topology is already valid; its current fingerprint is excluded from the hash.
+/// @return Stable digest for equal CFG contents, or the codec/hash diagnostic.
+[[nodiscard]] Result<std::string> cfg_content_fingerprint(const HighControlFlowGraphPayload& payload) {
+    auto canonical = payload;
+    canonical.export_fingerprint = std::string(64U, '0');
+    const auto encoded = encode_high_control_flow_graph_payload(canonical);
+    if (!encoded)
+        return std::unexpected(encoded.error());
+    std::string seed{"recode.high-cfg-content.v1"};
+    seed.push_back('\0');
+    seed.append(*encoded);
+    return sha256(seed);
+}
+
+/// Computes a producer-independent fingerprint for DFG semantics and its exact CFG proposition reference.
+/// @param payload DFG whose CFG digest is already fixed; its current fingerprint is excluded from the hash.
+/// @return Stable digest for equal DFG contents attached to equal CFG content, or a codec/hash diagnostic.
+[[nodiscard]] Result<std::string> dfg_content_fingerprint(const FunctionDataFlowGraphPayload& payload) {
+    auto canonical = payload;
+    canonical.export_fingerprint = std::string(64U, '0');
+    const auto encoded = encode_function_data_flow_graph_payload(canonical);
+    if (!encoded)
+        return std::unexpected(encoded.error());
+    std::string seed{"recode.high-dfg-content.v1"};
+    seed.push_back('\0');
+    seed.append(*encoded);
+    return sha256(seed);
+}
+
+/// Computes provenance for one producer/content pair without embedding it into either proposition payload.
+/// @param producer_fingerprint Stable producer/compiler configuration identity supplied by the runtime.
+/// @param cfg_fingerprint Producer-independent CFG proposition digest.
+/// @param dfg_fingerprint Producer-independent DFG proposition digest.
+/// @return Deterministic export provenance used to distinguish independent support derivations.
+[[nodiscard]] Result<std::string> graph_export_fingerprint(std::string_view producer_fingerprint,
+                                                           std::string_view cfg_fingerprint,
+                                                           std::string_view dfg_fingerprint) {
+    std::string seed{"recode.native-graph-export.v1"};
+    seed.push_back('\0');
+    seed.append(producer_fingerprint);
+    seed.push_back('\0');
+    seed.append(cfg_fingerprint);
+    seed.push_back('\0');
+    seed.append(dfg_fingerprint);
+    return sha256(seed);
+}
+
 } // namespace high_pcode_graph_detail
 
 /// Derives slot-to-High-use may-associations under hard comparison and output-row ceilings.
@@ -2079,7 +2138,8 @@ Result<std::string> graph_payload_sha256(std::string_view encoded) {
     return high_pcode_graph_detail::sha256(encoded);
 }
 
-/// Verifies the paired export fingerprint, exact CFG content digest, and phi edge correspondence.
+/// Verifies semantic graph fingerprints or a legacy shared export fingerprint, exact CFG content digest, and phi
+/// routes.
 /// @param cfg High CFG payload referenced by the DFG hypothesis.
 /// @param dfg DFG payload that consumes this exact CFG version.
 /// @return Success or a specific graph-coherence diagnostic.
@@ -2090,9 +2150,22 @@ Result<void> validate_high_pcode_graph_bundle(const HighControlFlowGraphPayload&
         return valid;
     if (const auto valid = validate_dfg(dfg); !valid)
         return valid;
-    if (cfg.export_fingerprint != dfg.export_fingerprint)
-        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
-                                           "High CFG and DFG were captured from different native exports"));
+    // Version-one rows used one producer-qualified digest in both payloads. New rows identify propositions by
+    // independent content digests and use the exact CFG digest below to bind their pair.
+    if (cfg.export_fingerprint != dfg.export_fingerprint) {
+        const auto expected_cfg_fingerprint = cfg_content_fingerprint(cfg);
+        if (!expected_cfg_fingerprint)
+            return std::unexpected(expected_cfg_fingerprint.error());
+        if (*expected_cfg_fingerprint != cfg.export_fingerprint)
+            return std::unexpected(
+                Error::make(DiagnosticCode::resource_mismatch, "High CFG content fingerprint does not match its rows"));
+        const auto expected_dfg_fingerprint = dfg_content_fingerprint(dfg);
+        if (!expected_dfg_fingerprint)
+            return std::unexpected(expected_dfg_fingerprint.error());
+        if (*expected_dfg_fingerprint != dfg.export_fingerprint)
+            return std::unexpected(
+                Error::make(DiagnosticCode::resource_mismatch, "DFG content fingerprint does not match its rows"));
+    }
     const auto encoded_cfg = encode_high_control_flow_graph_payload(cfg);
     if (!encoded_cfg)
         return std::unexpected(encoded_cfg.error());
@@ -2653,16 +2726,10 @@ create_function_graph_hypothesis_records(const HypothesisRecord& function_body, 
     if (const auto valid = validate_phi_routes(dfg, cfg); !valid)
         return std::unexpected(valid.error());
 
-    const auto cfg_seed = encode_high_control_flow_graph_payload(cfg);
-    const auto dfg_seed = encode_function_data_flow_graph_payload(dfg);
-    if (!cfg_seed || !dfg_seed)
-        return std::unexpected(!cfg_seed ? cfg_seed.error() : dfg_seed.error());
-    const auto export_seed = std::string{producer_fingerprint} + '\0' + *cfg_seed + '\0' + *dfg_seed;
-    const auto fingerprint = sha256(export_seed);
-    if (!fingerprint)
-        return std::unexpected(fingerprint.error());
-    cfg.export_fingerprint = *fingerprint;
-    dfg.export_fingerprint = *fingerprint;
+    const auto cfg_fingerprint = cfg_content_fingerprint(cfg);
+    if (!cfg_fingerprint)
+        return std::unexpected(cfg_fingerprint.error());
+    cfg.export_fingerprint = *cfg_fingerprint;
     auto cfg_bytes = encode_high_control_flow_graph_payload(cfg);
     if (!cfg_bytes)
         return std::unexpected(cfg_bytes.error());
@@ -2670,6 +2737,13 @@ create_function_graph_hypothesis_records(const HypothesisRecord& function_body, 
     if (!cfg_digest)
         return std::unexpected(cfg_digest.error());
     dfg.high_cfg_digest = *cfg_digest;
+    const auto dfg_fingerprint = dfg_content_fingerprint(dfg);
+    if (!dfg_fingerprint)
+        return std::unexpected(dfg_fingerprint.error());
+    dfg.export_fingerprint = *dfg_fingerprint;
+    const auto fingerprint = graph_export_fingerprint(producer_fingerprint, *cfg_fingerprint, *dfg_fingerprint);
+    if (!fingerprint)
+        return std::unexpected(fingerprint.error());
     if (const auto valid = validate_high_pcode_graph_bundle(cfg, dfg); !valid)
         return std::unexpected(valid.error());
     auto dfg_bytes = encode_function_data_flow_graph_payload(dfg);

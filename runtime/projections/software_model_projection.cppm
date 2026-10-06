@@ -149,22 +149,29 @@ public:
         const auto semantic_authorities = semantic_authorities_;
         const auto applied = applied_events_;
         const auto revision = revision_;
+        // Idempotent appends can splice older event identities into a new draft batch. Applying in caller order
+        // would advance the revision watermark past an older, still-unprojected event before that event is visited.
+        std::vector<const core::events::EventEnvelope*> ordered_events;
+        ordered_events.reserve(events.size());
+        for (const auto& event : events)
+            ordered_events.push_back(&event);
+        std::ranges::stable_sort(ordered_events, {}, [](const auto* event) { return event->global_sequence; });
         // Stage hypothesis mutations in a cloned registry so a later malformed event cannot expose a partial batch.
         auto staged_hypotheses = hypotheses_->clone();
         auto staged_revision = revision_.value;
         auto staged_event_ids = applied_events_;
-        for (const auto& event : events) {
-            if (event.project == project_ && !staged_event_ids.contains(event.event_id) &&
-                event.global_sequence > staged_revision) {
-                if (const auto applied_hypothesis = apply_hypothesis_event(*staged_hypotheses, event);
+        for (const auto* event : ordered_events) {
+            if (event->project == project_ && !staged_event_ids.contains(event->event_id) &&
+                event->global_sequence > staged_revision) {
+                if (const auto applied_hypothesis = apply_hypothesis_event(*staged_hypotheses, *event);
                     !applied_hypothesis)
                     return std::unexpected(applied_hypothesis.error());
-                staged_event_ids.insert(event.event_id);
-                staged_revision = event.global_sequence;
+                staged_event_ids.insert(event->event_id);
+                staged_revision = event->global_sequence;
             }
         }
-        for (const auto& event : events) {
-            if (const auto result = apply_locked(event); !result) {
+        for (const auto* event : ordered_events) {
+            if (const auto result = apply_locked(*event); !result) {
                 instructions_ = instructions;
                 functions_ = functions;
                 regions_ = regions;

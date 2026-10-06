@@ -1703,6 +1703,8 @@ public:
             constexpr std::size_t maximum_page_size = 48U;
             constexpr std::size_t maximum_scope_rows = 256U;
             constexpr std::size_t maximum_owner_depth = 4U;
+            constexpr std::size_t maximum_evidence_depth = 4U;
+            constexpr std::size_t maximum_evidence_links = 4096U;
             constexpr std::size_t ownership_page_size = 64U;
             constexpr std::size_t payload_preview_bytes = 4096U;
             std::size_t page_size = default_page_size;
@@ -1714,6 +1716,9 @@ public:
             }
 
             std::map<std::string, std::size_t> row_depths;
+            std::map<std::string, std::set<std::string>> evidence_sources;
+            std::set<std::string> evidence_rows;
+            std::size_t evidence_links_examined = 0U;
             bool scope_truncated = false;
             if (scope_type == "function") {
                 const core::HypothesisId root_id{scope_value};
@@ -1764,6 +1769,56 @@ public:
                             break;
                     }
                 }
+
+                // Ownership answers which records require this body/graph; proof dependents answer which other
+                // propositions use that owned evidence. Keep both paths explicit so evidence never becomes an owner.
+                std::deque<std::pair<core::HypothesisId, std::size_t>> evidence_work;
+                for (const auto& [owned_id, owner_depth] : row_depths) {
+                    static_cast<void>(owner_depth);
+                    evidence_work.emplace_back(core::HypothesisId{owned_id}, 0U);
+                }
+                std::set<std::string> processed_evidence;
+                while (!evidence_work.empty() && !scope_truncated) {
+                    const auto [evidence_id, evidence_depth] = evidence_work.front();
+                    evidence_work.pop_front();
+                    if (!processed_evidence.insert(evidence_id.value()).second)
+                        continue;
+
+                    std::size_t relation_offset = 0U;
+                    for (;;) {
+                        const auto dependents =
+                            query->hypothesis_dependencies(evidence_id, core::HypothesisDependencyMode::dependents,
+                                                           relation_offset, ownership_page_size);
+                        if (!dependents)
+                            throw RpcError{-32000, dependents.error().message};
+                        for (const auto& dependency : dependents->items) {
+                            if (evidence_links_examined >= maximum_evidence_links) {
+                                scope_truncated = true;
+                                break;
+                            }
+                            ++evidence_links_examined;
+                            const auto* dependent = std::get_if<core::PremiseDependentDependency>(&dependency);
+                            if (dependent == nullptr)
+                                throw RpcError{-32000, "Dependent query returned a non-premise dependency"};
+                            const auto& conclusion = dependent->conclusion_id;
+                            evidence_sources[conclusion.value()].insert(evidence_id.value());
+                            if (row_depths.contains(conclusion.value()) || evidence_rows.contains(conclusion.value()))
+                                continue;
+                            if (evidence_depth >= maximum_evidence_depth ||
+                                row_depths.size() + evidence_rows.size() >= maximum_scope_rows) {
+                                scope_truncated = true;
+                                break;
+                            }
+                            evidence_rows.emplace(conclusion.value());
+                            evidence_work.emplace_back(conclusion, evidence_depth + 1U);
+                        }
+                        if (scope_truncated || dependents->items.empty())
+                            break;
+                        relation_offset += dependents->items.size();
+                        if (relation_offset >= dependents->total_items)
+                            break;
+                    }
+                }
             } else {
                 std::size_t subject_offset = 0U;
                 for (;;) {
@@ -1784,9 +1839,14 @@ public:
                 }
             }
 
-            std::vector<std::pair<std::string, std::size_t>> ordered_rows(row_depths.begin(), row_depths.end());
-            std::sort(ordered_rows.begin(), ordered_rows.end(),
-                      [](const auto& left, const auto& right) { return left.first < right.first; });
+            std::vector<std::string> ordered_rows;
+            ordered_rows.reserve(row_depths.size() + evidence_rows.size());
+            for (const auto& [hypothesis_id, owner_depth] : row_depths) {
+                static_cast<void>(owner_depth);
+                ordered_rows.push_back(hypothesis_id);
+            }
+            ordered_rows.insert(ordered_rows.end(), evidence_rows.begin(), evidence_rows.end());
+            std::sort(ordered_rows.begin(), ordered_rows.end());
             if (offset > ordered_rows.size())
                 throw RpcError{-32602, "cursor offset exceeds the bounded hypothesis-list size"};
 
@@ -1799,8 +1859,9 @@ public:
             JsonValue::Array items;
             items.reserve(end - offset);
             for (std::size_t index = offset; index < end; ++index) {
-                const auto& [hypothesis_id, owner_depth] = ordered_rows[index];
+                const auto& hypothesis_id = ordered_rows[index];
                 const core::HypothesisId id{hypothesis_id};
+                const auto owner_depth = row_depths.find(hypothesis_id);
                 const auto record = query->hypothesis(id);
                 const auto payload = query->hypothesis_payload_slice(id, 0U, payload_preview_bytes);
                 const auto supports = query->supporting_derivations(id, 0U, 1U);
@@ -1826,18 +1887,32 @@ public:
                 owners_json.reserve(record->identity.required_references.size());
                 for (const auto& owner : record->identity.required_references)
                     owners_json.emplace_back(owner.value());
+                JsonValue::Array evidence_sources_json;
+                if (const auto evidence = evidence_sources.find(hypothesis_id); evidence != evidence_sources.end()) {
+                    evidence_sources_json.reserve(evidence->second.size());
+                    for (const auto& source_id : evidence->second)
+                        evidence_sources_json.emplace_back(source_id);
+                }
+                const auto scope_relation = scope_type == "subject"           ? std::string{"subject"}
+                                            : owner_depth == row_depths.end() ? std::string{"evidence"}
+                                            : owner_depth->second == 0U       ? std::string{"root"}
+                                                                              : std::string{"owned"};
                 JsonValue::Object item{
                     {"hypothesisId", id.value()},
                     {"kind", record->identity.kind},
                     {"subject", record->identity.subject.value()},
                     {"scope", record->identity.scope.value()},
                     {"ownerReferences", JsonValue{std::move(owners_json)}},
+                    {"scopeRelation", scope_relation},
+                    {"scopeEvidenceReferences", JsonValue{std::move(evidence_sources_json)}},
                     {"payloadBytes", static_cast<std::int64_t>(payload->payload_byte_count)},
                     {"payloadPreviewBase64", base64_encode(payload->chunk_bytes)},
                     {"payloadPreviewComplete", !payload->has_more},
                     {"eligible", eligible.contains(id.value())},
                     {"supportRecipeCount", static_cast<std::int64_t>(supports->total_items)},
-                    {"ownerDepth", static_cast<std::int64_t>(owner_depth)},
+                    {"ownerDepth", owner_depth == row_depths.end()
+                                       ? JsonValue{}
+                                       : JsonValue{static_cast<std::int64_t>(owner_depth->second)}},
                 };
                 if (!graph_stats.empty())
                     item.insert_or_assign("graphStats", JsonValue{std::move(graph_stats)});
@@ -1872,6 +1947,11 @@ public:
             span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
             span.attribute("recode.hypothesis.list_row_count", static_cast<std::int64_t>(end - offset));
             span.attribute("recode.hypothesis.list_total_count", static_cast<std::int64_t>(ordered_rows.size()));
+            span.attribute("recode.hypothesis.list_owner_row_count", static_cast<std::int64_t>(row_depths.size()));
+            span.attribute("recode.hypothesis.list_evidence_row_count",
+                           static_cast<std::int64_t>(evidence_rows.size()));
+            span.attribute("recode.hypothesis.list_evidence_link_count",
+                           static_cast<std::int64_t>(evidence_links_examined));
             span.attribute("recode.hypothesis.list_scope_truncated", scope_truncated);
             span.attribute("recode.hypothesis.list_page_bytes", static_cast<std::int64_t>(response_bytes));
             span.result(scope_truncated ? "bounded_scope" : (has_more ? "page" : "complete"));

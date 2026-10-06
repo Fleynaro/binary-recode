@@ -10,6 +10,9 @@ target_link_libraries(recode_runtime_rpc_tests PRIVATE ReCode::RuntimeRpc GTest:
 target_compile_features(recode_runtime_rpc_tests PRIVATE cxx_std_23)
 target_compile_definitions(recode_runtime_rpc_tests PRIVATE
     RECODE_RUNTIME_RPC_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/test_analyzers_integration.exe"
+    RECODE_RUNTIME_RPC_HYPOTHESIS_FIXTURE_PATH="${CMAKE_BINARY_DIR}/test-fixtures/hypothesis_f10_fixture.exe"
+    RECODE_RUNTIME_RPC_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    RECODE_RUNTIME_RPC_TEST_OUTPUT_DIR="${CMAKE_BINARY_DIR}/test-reports/hypothesis/rpc"
     RECODE_RUNTIME_RPC_BACKEND_PATH="$<TARGET_FILE:recode-backend>"
     RECODE_RUNTIME_RPC_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
 )
@@ -18,6 +21,7 @@ set_property(TARGET recode_runtime_rpc_tests APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_SOURCE_DIR}/services/analyzers/tests/data/test_analyzers_integration.exe"
 )
 add_dependencies(recode_runtime_rpc_tests recode-backend)
+add_dependencies(recode_runtime_rpc_tests recode_hypothesis_f10_fixture)
 add_dependencies(recode_runtime_rpc_tests recode-debugger-worker)
 add_custom_command(TARGET recode_runtime_rpc_tests POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -95,6 +99,8 @@ if(WIN32 AND TTD_RUNTIME_DIR AND EXISTS "${TTD_RUNTIME_DIR}/TTDReplay.dll" AND E
 endif()
 add_test(NAME recode_runtime_rpc_tests COMMAND recode_runtime_rpc_tests)
 set_tests_properties(recode_runtime_rpc_tests PROPERTIES
-    TIMEOUT 900
+    # This serial native integration executable exceeded 15 minutes while still progressing through source-generation
+    # cases; keep a finite 30-minute bound so a full run can finish without allowing an unbounded hang.
+    TIMEOUT 1800
     RESOURCE_LOCK win_debugger_runtime
 )

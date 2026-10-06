@@ -205,18 +205,17 @@ public:
                 if (!conclusion_record) {
                     const auto later_conclusion = std::ranges::find_if(events, [&](const auto& candidate_event) {
                         const auto* candidate = std::get_if<core::HypothesisRecord>(&candidate_event);
-                        return candidate != nullptr && candidate->id == derivation->conclusion &&
-                               (candidate->identity.kind == core::same_type_hypothesis_kind ||
-                                candidate->identity.kind == core::struct_field_hypothesis_kind);
+                        return candidate != nullptr && candidate->id == derivation->conclusion;
                     });
-                    if (later_conclusion != events.end() ||
-                        derivation->recipe_key.starts_with(core::abi_call_endpoint_pointee_same_type_rule_version) ||
-                        derivation->recipe_key.starts_with(core::abi_call_endpoint_struct_field_rule_version)) {
-                        span.fail("Typed proof recipe has no prior conclusion or uses an orphaned reserved rule");
-                        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
-                                                                 "A typed derivation must follow its proposition "
-                                                                 "and reserved rules need an exact context"));
-                    }
+                    const auto message =
+                        later_conclusion != events.end()
+                            ? "A derivation must follow its conclusion hypothesis: " + derivation->conclusion.value()
+                            : "A derivation conclusion is not registered in the project or earlier batch: " +
+                                  derivation->conclusion.value();
+                    span.fail("Hypothesis support recipe has no earlier registered conclusion");
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::resource_mismatch, message,
+                                          "Register the immutable proposition before adding its support recipe."));
                 }
 
                 if (conclusion_record && conclusion_record->identity.kind == core::same_type_hypothesis_kind) {
@@ -342,6 +341,84 @@ public:
                                     conclusion_record->identity.scope);
                             !reproduced) {
                             span.fail("StructField recipe differs from exact endpoint access evidence");
+                            return std::unexpected(reproduced.error());
+                        }
+                    } else if (derivation->recipe_key.starts_with(core::function_entry_struct_field_rule_version)) {
+                        if (!context.empty() || derivation->premises.size() != 2U) {
+                            span.fail("Function-entry StructField recipe lacks its unconditional body/DFG proof");
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_mismatch,
+                                "A function-entry field recipe requires an unconditional subject and exact body/DFG "
+                                "evidence"));
+                        }
+                        /// Resolves exact body and graph owners before an entry-field recipe is durably appended.
+                        /// @param id Stable hypothesis identity named by one of the recipe premises.
+                        /// @return Owner from this ordered batch prefix or the pinned project snapshot.
+                        const auto resolve_entry_owner =
+                            [&](const core::HypothesisId& id) -> std::optional<core::HypothesisRecord> {
+                            if (const auto found = prior_batch_hypotheses.find(id);
+                                found != prior_batch_hypotheses.end())
+                                return found->second;
+                            return existing_hypothesis_view->hypothesis(id);
+                        };
+                        const auto body_id = std::ranges::find_if(derivation->premises, [&](const auto& premise) {
+                            const auto owner = resolve_entry_owner(premise);
+                            return owner && owner->identity.kind == "FunctionBodyHypothesis.v1";
+                        });
+                        const auto graph_id = std::ranges::find_if(derivation->premises, [&](const auto& premise) {
+                            const auto owner = resolve_entry_owner(premise);
+                            return owner && owner->identity.kind == core::function_data_flow_graph_hypothesis_kind;
+                        });
+                        const auto body_record =
+                            body_id == derivation->premises.end() ? std::nullopt : resolve_entry_owner(*body_id);
+                        const auto graph_record =
+                            graph_id == derivation->premises.end() ? std::nullopt : resolve_entry_owner(*graph_id);
+                        if (!body_record || !graph_record ||
+                            body_record->identity.scope != conclusion_record->identity.scope ||
+                            graph_record->identity.scope != conclusion_record->identity.scope ||
+                            graph_record->identity.subject != body_record->identity.subject ||
+                            std::ranges::find(graph_record->identity.required_references, body_record->id) ==
+                                graph_record->identity.required_references.end()) {
+                            span.fail("Function-entry StructField recipe owners are missing or inconsistent");
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_mismatch,
+                                "A function-entry field recipe must cite its same-scope body and that body's DFG"));
+                        }
+                        const auto cfg_id = std::ranges::find_if(
+                            graph_record->identity.required_references, [&](const auto& reference) {
+                                const auto owner = resolve_entry_owner(reference);
+                                return owner && owner->identity.kind == core::high_control_flow_graph_hypothesis_kind;
+                            });
+                        const auto cfg_record = cfg_id == graph_record->identity.required_references.end()
+                                                    ? std::nullopt
+                                                    : resolve_entry_owner(*cfg_id);
+                        const auto body =
+                            core::decode_function_body_hypothesis_payload(body_record->identity.payload_key);
+                        const auto graph =
+                            core::decode_function_data_flow_graph_payload(graph_record->identity.payload_key);
+                        const auto cfg =
+                            cfg_record ? core::decode_high_control_flow_graph_payload(cfg_record->identity.payload_key)
+                                       : core::Result<core::HighControlFlowGraphPayload>{std::unexpected(
+                                             core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                               "The field DFG has no exact CFG owner"))};
+                        if (!body || !graph || !cfg || !cfg_record ||
+                            cfg_record->identity.scope != conclusion_record->identity.scope ||
+                            cfg_record->identity.subject != body_record->identity.subject) {
+                            span.fail(
+                                "Function-entry StructField evidence owners failed typed decoding or scope checks");
+                            return std::unexpected(
+                                !body    ? body.error()
+                                : !graph ? graph.error()
+                                : !cfg   ? cfg.error()
+                                         : core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                             "The field CFG is not the exact same-scope owner "
+                                                             "of the body and DFG"));
+                        }
+                        if (const auto reproduced = core::validate_function_entry_struct_field_derivation_against_graph(
+                                *conclusion_record, *derivation, body_record->id, *body, graph_record->id, *cfg, *graph,
+                                conclusion_record->identity.scope);
+                            !reproduced) {
+                            span.fail("Function-entry StructField recipe differs from its exact graph evidence");
                             return std::unexpected(reproduced.error());
                         }
                     } else if (derivation->recipe_key.starts_with(core::abi_call_endpoint_struct_field_rule_version)) {
@@ -826,12 +903,10 @@ public:
     /// @param candidate_id Supported function-body candidate that owns the graph-local node IDs.
     /// @param decompilation Completed native result carrying that exact candidate identity.
     /// @param expected Expected project revision for the atomic graph/support publication.
-    /// @param publication_retry_count Bounded count of graph publication re-derivations after concurrent commits.
     /// @return Graph IDs, extracted condition IDs, their shared export fingerprint, and committed revision.
     [[nodiscard]] core::Result<FunctionGraphPublication>
     publish_candidate_graph_hypotheses(const core::HypothesisId& candidate_id, const core::Decompilation& decompilation,
-                                       std::optional<core::Revision> expected = std::nullopt,
-                                       std::size_t publication_retry_count = 0U) {
+                                       std::optional<core::Revision> expected = std::nullopt) {
         telemetry::Span span{"project.hypothesis.graph_publish", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "project"};
         const auto publication_lock_started = std::chrono::steady_clock::now();
@@ -2037,23 +2112,42 @@ public:
                                             view->revision()};
         }
 
-        const auto revision = publish_hypothesis_events(events, expected.value_or(view->revision()));
+        // A caller that supplied an expected revision asks for optimistic concurrency. The normal candidate
+        // completion path is unpinned: publish_hypothesis_events validates this derived batch against the latest
+        // projection while holding the project commit lane, so unrelated writes during graph construction do not
+        // turn valid native output into a publication failure.
+        const auto revision = publish_hypothesis_events(events, expected);
         if (!revision) {
-            constexpr std::size_t maximum_publication_retries{8U};
-            const bool concurrent_revision_change =
-                revision.error().code == core::DiagnosticCode::conflict &&
-                revision.error().message.starts_with("Project revision changed before commit");
-            if (!expected && concurrent_revision_change && publication_retry_count < maximum_publication_retries) {
-                // Keep the already completed native result and rebase only bounded graph publication work onto the
-                // latest registry revision; parallel batch decompilations must not trigger another decompiler run.
-                span.attribute("recode.hypothesis.graph_publish_retry_count",
-                               static_cast<std::int64_t>(publication_retry_count + 1U));
-                span.result("rebase_after_concurrent_commit");
-                return publish_candidate_graph_hypotheses(candidate_id, decompilation, std::nullopt,
-                                                          publication_retry_count + 1U);
-            }
             span.fail("Durable graph hypothesis commit failed");
-            return std::unexpected(revision.error());
+            auto error = revision.error();
+            // Append-first projection failures must retain enough local order evidence to identify which staged
+            // proposition/recipe pair violated registry sequencing without logging graph payload contents.
+            constexpr std::string_view conclusion_marker{"because conclusion "};
+            constexpr std::string_view missing_suffix{" is not registered"};
+            const auto conclusion_start = error.message.find(conclusion_marker);
+            if (conclusion_start != std::string::npos) {
+                const auto id_start = conclusion_start + conclusion_marker.size();
+                const auto id_end = error.message.find(missing_suffix, id_start);
+                if (id_end != std::string::npos) {
+                    const core::HypothesisId missing_id{error.message.substr(id_start, id_end - id_start)};
+                    std::optional<std::size_t> proposition_position;
+                    std::optional<std::size_t> recipe_position;
+                    for (std::size_t index = 0U; index < events.size(); ++index) {
+                        if (const auto* proposition = std::get_if<core::HypothesisRecord>(&events[index]);
+                            proposition != nullptr && proposition->id == missing_id)
+                            proposition_position = index;
+                        if (const auto* recipe = std::get_if<core::DerivationRecord>(&events[index]);
+                            recipe != nullptr && recipe->conclusion == missing_id)
+                            recipe_position = index;
+                    }
+                    error.message +=
+                        " (planned proposition position=" +
+                        (proposition_position ? std::to_string(*proposition_position) : "absent") +
+                        ", recipe position=" + (recipe_position ? std::to_string(*recipe_position) : "absent") +
+                        ", proposition in starting snapshot=" + (view->hypothesis(missing_id) ? "yes" : "no") + ")";
+                }
+            }
+            return std::unexpected(std::move(error));
         }
         span.attribute(
             "recode.hypothesis.graph_node_count",

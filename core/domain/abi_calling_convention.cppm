@@ -42,6 +42,8 @@ struct AbiCallingConventionProfile final {
     std::vector<AbiRegisterSlot> argument_register_slots;
     /// Return-register alternatives keyed by the physical value class.
     std::vector<AbiRegisterSlot> return_register_slots;
+    /// Exact physical register ranges a conforming callee must preserve across a call under this profile.
+    std::vector<StorageLocation> callee_preserved_registers;
     /// Caller-reserved shadow-store size in bytes; this does not itself prove stack argument contents.
     std::uint32_t shadow_space_bytes{};
     /// First stack argument offset from callee-entry stack pointer, when known by the profile.
@@ -70,6 +72,7 @@ inline constexpr std::size_t maximum_abi_calling_convention_profiles{16U};
     if (profile.id.empty() || profile.compiler_spec_id.empty() ||
         profile.argument_register_slots.size() > maximum_abi_register_slots ||
         profile.return_register_slots.size() > maximum_abi_register_slots - profile.argument_register_slots.size() ||
+        profile.callee_preserved_registers.size() > maximum_abi_register_slots ||
         !std::has_single_bit(profile.stack_argument_alignment))
         return std::unexpected(
             Error::make(DiagnosticCode::invalid_argument, "An ABI convention profile has invalid identity or bounds"));
@@ -104,7 +107,21 @@ inline constexpr std::size_t maximum_abi_calling_convention_profiles{16U};
     };
     if (const auto valid = validate_slots(profile.argument_register_slots); !valid)
         return valid;
-    return validate_slots(profile.return_register_slots);
+    if (const auto valid = validate_slots(profile.return_register_slots); !valid)
+        return valid;
+
+    std::optional<std::tuple<std::string, std::uint64_t, std::uint32_t>> previous_preserved;
+    for (const auto& storage : profile.callee_preserved_registers) {
+        const auto current = std::tuple{storage.space.name(), storage.offset, storage.size};
+        if (storage.space.empty() || storage.size == 0U ||
+            storage.size > std::numeric_limits<std::uint64_t>::max() - storage.offset ||
+            (previous_preserved && *previous_preserved >= current))
+            return std::unexpected(
+                Error::make(DiagnosticCode::invalid_argument,
+                            "An ABI profile's callee-preserved register ranges must be valid and uniquely ordered"));
+        previous_preserved = current;
+    }
+    return {};
 }
 
 /// Resolves the Windows x64 register convention without depending on guessed register-space offsets.
@@ -167,6 +184,23 @@ make_microsoft_x64_abi_profile(const AbiRegisterStorageResolver& resolve_registe
         if (!*added)
             return std::optional<AbiCallingConventionProfile>{};
     }
+
+    // Preserve the ABI's nonvolatile GP set as exact language-resolved bytes so dataflow can cross calls safely.
+    constexpr std::array<std::string_view, 9U> preserved_registers{"RSP", "RBX", "RBP", "RSI", "RDI",
+                                                                   "R12", "R13", "R14", "R15"};
+    for (const auto register_name : preserved_registers) {
+        const auto storage = resolve_register(register_name);
+        if (!storage)
+            return std::optional<AbiCallingConventionProfile>{};
+        if (storage->space.empty() || storage->size == 0U)
+            return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                               "A callee-preserved ABI register resolved to empty storage"));
+        profile.callee_preserved_registers.push_back(*storage);
+    }
+    std::ranges::sort(profile.callee_preserved_registers, [](const auto& left, const auto& right) {
+        return std::tie(left.space.name(), left.offset, left.size) <
+               std::tie(right.space.name(), right.offset, right.size);
+    });
 
     if (const auto valid = validate_abi_calling_convention_profile(profile); !valid)
         return std::unexpected(valid.error());

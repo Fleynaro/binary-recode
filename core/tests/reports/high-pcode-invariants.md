@@ -30,7 +30,7 @@ A complete native graph bundle must preserve CFG endpoint/slot integrity, unique
 | `phi_route_not_in_cfg` | phi_route_not_in_cfg | rejects | PASS |
 | `non_phi_operation_has_routes` | non_phi_operation_has_routes, phi_route_not_in_cfg | rejects | PASS |
 | `instruction_references_missing_operation` | instruction_references_missing_operation | rejects | PASS |
-| `shared_export_fingerprint_mismatch` | shared_export_fingerprint_mismatch | rejects | PASS |
+| `legacy_shared_fingerprint_changed` | legacy_shared_fingerprint_changed | rejects | PASS |
 | `changed_cfg_content_under_old_digest` | None | rejects | PASS |
 | `wrong_cfg_digest` | None | rejects | PASS |
 

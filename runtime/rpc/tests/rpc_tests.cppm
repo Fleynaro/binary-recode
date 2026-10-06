@@ -123,6 +123,7 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"source/setEnumValue"},
         std::string_view{"source/setSymbolType"},
         std::string_view{"source/tree"},
+        std::string_view{"source/tree/status"},
         std::string_view{"symbol/references"},
         std::string_view{"traceRecorder/processes"},
         std::string_view{"traceRecorder/providers"},

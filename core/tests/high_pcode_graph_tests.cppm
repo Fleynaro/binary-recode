@@ -213,6 +213,174 @@ Result<FunctionGraphHypothesisRecords> make_abi_high_value_candidate_graph() {
                                                     profiles);
 }
 
+/// Builds a minimal native-like graph where an entry pointer is copied to a preserved register across a call.
+/// @param include_raw_copy Whether Low P-Code contains the exact entry-register to saved-register COPY.
+/// @param declare_saved_register_preserved Whether the captured calling-convention profile preserves that register.
+/// @param overwrite_saved_register Whether raw P-Code writes the saved register after the call and before the access.
+/// @param indirect_call Whether the call operation uses the CALLIND opcode instead of direct CALL.
+/// @return Exact body and graph records used to exercise fail-closed entry-field recovery.
+Result<std::tuple<HypothesisRecord, FunctionBodyHypothesisPayload, FunctionGraphHypothesisRecords>>
+make_entry_pointer_across_call_fixture(bool include_raw_copy, bool declare_saved_register_preserved,
+                                       bool overwrite_saved_register, bool indirect_call) {
+    constexpr std::uint64_t entry_address = 0x1000U;
+    constexpr std::uint64_t indirect_call_address = entry_address + 1U;
+    const Address entry{AddressSpaceId{"ram"}, entry_address};
+    FunctionBodyHypothesisPayload body;
+    body.entry = entry;
+    body.body_ranges.push_back(FunctionBodyAddressRange{entry_address, entry_address + 4U});
+    for (std::uint64_t offset = entry_address; offset < entry_address + 4U; ++offset) {
+        body.instruction_starts.push_back(offset);
+        body.instruction_evidence.push_back(FunctionInstructionEvidence{offset, {0x90U}});
+    }
+    const auto encoded_body = encode_function_body_hypothesis_payload(body);
+    if (!encoded_body)
+        return std::unexpected(encoded_body.error());
+    auto body_record = HypothesisRecord::create(HypothesisIdentity{"FunctionBodyHypothesis.v1",
+                                                                   function_body_subject("entry-field-fixture", entry),
+                                                                   *encoded_body,
+                                                                   ScopeRef{"resource:entry-field-fixture"},
+                                                                   {}});
+
+    Decompilation decompilation;
+    decompilation.function = FunctionKey{EntityId{"entry-field-fixture"}, entry};
+    decompilation.body_hypothesis = body_record.id;
+    decompilation.status = DecompilationStatus::complete;
+    decompilation.high_control_flow_blocks.push_back(DecompilationHighControlFlowBlock{0U, "ram", entry_address});
+    const auto call_opcode = indirect_call ? PcodeOpcode::call_ind : PcodeOpcode::call;
+    const auto call_opcode_name = indirect_call ? "CALLIND" : "CALL";
+    decompilation.varnode_provenance = {
+        {0U, "const", 0x3000U, 8U, std::nullopt, {}, {}},
+        {1U, "register", 8U, 8U, std::nullopt, "param_1", {}},
+        {2U, "iop", indirect_call_address, 8U, std::nullopt, {}, {}},
+        {3U, "register", 24U, 8U, 11U, "param_1", {}},
+        {4U, "const", 0x10U, 8U, std::nullopt, {}, {}},
+        {5U, "unique", 0x80U, 8U, 12U, "effective_address", {}},
+        {6U, "const", 1U, 4U, std::nullopt, {}, {}},
+        {7U, "unique", 0x88U, 4U, 13U, "loaded_field", {}},
+    };
+    decompilation.pcode_provenance = {
+        {10U,
+         call_opcode_name,
+         std::to_underlying(call_opcode),
+         "ram",
+         indirect_call_address,
+         std::nullopt,
+         {0U},
+         {},
+         0U,
+         {},
+         std::nullopt},
+        {11U,
+         "INDIRECT",
+         std::to_underlying(PcodeOpcode::indirect),
+         "ram",
+         indirect_call_address,
+         3U,
+         {1U, 2U},
+         {},
+         0U,
+         {},
+         std::nullopt},
+        {12U,
+         "INT_ADD",
+         std::to_underlying(PcodeOpcode::int_add),
+         "ram",
+         entry_address + 2U,
+         5U,
+         {3U, 4U},
+         {},
+         0U,
+         {},
+         std::nullopt},
+        {13U,
+         "LOAD",
+         std::to_underlying(PcodeOpcode::load),
+         "ram",
+         entry_address + 3U,
+         7U,
+         {6U, 5U},
+         {},
+         0U,
+         {},
+         "ram"},
+    };
+    decompilation.instruction_provenance = {
+        {"ram", indirect_call_address, 1U, {10U, 11U}, {}},
+        {"ram", entry_address + 2U, 1U, {12U}, {}},
+        {"ram", entry_address + 3U, 1U, {13U}, {}},
+    };
+
+    /// Creates one byte-addressed fixture instruction while preserving its raw P-Code order.
+    /// @param offset Machine instruction address inside the candidate body.
+    /// @param operations Original Low-P-Code operations supplied by this instruction.
+    /// @return Instruction snapshot consumed by the same production graph builder as native exports.
+    const auto make_instruction = [](std::uint64_t offset, std::vector<PcodeOp> operations) {
+        Instruction instruction;
+        instruction.key =
+            InstructionKey{EntityId{"entry-field-fixture-instruction"}, Address{AddressSpaceId{"ram"}, offset}};
+        instruction.length = 1U;
+        instruction.pcode.instruction = instruction.key.address;
+        instruction.pcode.operations = std::move(operations);
+        return instruction;
+    };
+    std::vector<PcodeOp> save_operations;
+    if (include_raw_copy)
+        save_operations.push_back(
+            PcodeOp{PcodeOpcode::copy, StorageLocation{"register", 24U, 8U}, {StorageLocation{"register", 8U, 8U}}});
+    decompilation.raw_instructions.push_back(make_instruction(entry_address, std::move(save_operations)));
+    std::vector<PcodeOp> call_operations{PcodeOp{call_opcode, std::nullopt, {StorageLocation{"const", 0x3000U, 8U}}}};
+    if (overwrite_saved_register)
+        call_operations.push_back(
+            PcodeOp{PcodeOpcode::copy, StorageLocation{"register", 24U, 8U}, {StorageLocation{"const", 0U, 8U}}});
+    decompilation.raw_instructions.push_back(make_instruction(indirect_call_address, std::move(call_operations)));
+    decompilation.raw_instructions.push_back(make_instruction(
+        entry_address + 2U, {PcodeOp{PcodeOpcode::int_add,
+                                     StorageLocation{"unique", 0x80U, 8U},
+                                     {StorageLocation{"register", 24U, 8U}, StorageLocation{"const", 0x10U, 8U}}}}));
+    decompilation.raw_instructions.push_back(make_instruction(
+        entry_address + 3U, {PcodeOp{PcodeOpcode::load,
+                                     StorageLocation{"unique", 0x88U, 4U},
+                                     {StorageLocation{"const", 1U, 4U}, StorageLocation{"unique", 0x80U, 8U}},
+                                     AddressSpaceId{"ram"}},
+                             // Duplicate reads model providers that restate one load while lowering processor flags.
+                             PcodeOp{PcodeOpcode::load,
+                                     StorageLocation{"unique", 0x88U, 4U},
+                                     {StorageLocation{"const", 1U, 4U}, StorageLocation{"unique", 0x80U, 8U}},
+                                     AddressSpaceId{"ram"}}}));
+
+    const std::array register_spaces{make_abi_test_space("register", 1U, AddressSpaceKind::reg)};
+    AbiCallingConventionProfile profile;
+    profile.id = "entry-field-fixture.v1";
+    profile.compiler_spec_id = "entry-field-fixture";
+    profile.argument_register_slots.push_back(
+        AbiRegisterSlot{0U, AbiValueClass::integer_or_pointer, StorageLocation{"register", 8U, 8U}});
+    if (declare_saved_register_preserved)
+        profile.callee_preserved_registers.push_back(StorageLocation{"register", 24U, 8U});
+    profile.stack_argument_alignment = 8U;
+    const std::array profiles{profile};
+    auto graph_records = create_function_graph_hypothesis_records(body_record, decompilation, "entry-field-producer-v1",
+                                                                  register_spaces, profiles);
+    if (!graph_records)
+        return std::unexpected(graph_records.error());
+    return std::tuple{std::move(body_record), std::move(body), std::move(*graph_records)};
+}
+
+/// Derives entry-field candidates from a reusable raw/High graph fixture using the production inference contract.
+/// @param fixture Body owner, decoded body payload, and immutable graph records produced from one fixture run.
+/// @return Field candidates justified by the exact graph pair, or the production validation diagnostic.
+Result<AbiCallEndpointStructFieldInference> derive_entry_pointer_fixture_fields(
+    const std::tuple<HypothesisRecord, FunctionBodyHypothesisPayload, FunctionGraphHypothesisRecords>& fixture) {
+    const auto& [body_record, body, graph_records] = fixture;
+    const auto cfg = decode_high_control_flow_graph_payload(graph_records.high_cfg.identity.payload_key);
+    const auto dfg = decode_function_data_flow_graph_payload(graph_records.data_flow.identity.payload_key);
+    if (!cfg)
+        return std::unexpected(cfg.error());
+    if (!dfg)
+        return std::unexpected(dfg.error());
+    return derive_function_entry_struct_fields(body_record.id, body, graph_records.data_flow.id, *cfg, *dfg,
+                                               body_record.identity.scope, 100U);
+}
+
 /// Names one deliberately damaged CFG/DFG pair for the graph-invariant mutation matrix.
 struct GraphInvariantMutation final {
     /// Stable report label describing the single invariant intentionally changed.
@@ -250,7 +418,7 @@ struct GraphInvariantMutation final {
             add_violation("reused_cfg_incoming_slot");
     }
     if (cfg.export_fingerprint != dfg.export_fingerprint)
-        add_violation("shared_export_fingerprint_mismatch");
+        add_violation("legacy_shared_fingerprint_changed");
 
     std::set<std::uint32_t> value_ids;
     for (const auto& value : dfg.values) {
@@ -364,7 +532,7 @@ struct GraphInvariantMutation final {
     });
     add("instruction_references_missing_operation",
         [](auto&, auto& dfg) { dfg.instruction_provenance.front().pcode_operations = {999U}; });
-    add("shared_export_fingerprint_mismatch", [](auto&, auto& dfg) { dfg.export_fingerprint = std::string(64U, 'b'); });
+    add("legacy_shared_fingerprint_changed", [](auto&, auto& dfg) { dfg.export_fingerprint = std::string(64U, 'b'); });
     add(
         "changed_cfg_content_under_old_digest", [](auto& cfg, auto&) { cfg.blocks.front().entry_address = 0x1001U; },
         false);
@@ -406,6 +574,35 @@ struct GraphInvariantMutation final {
 /// @return Exact fixed UTF-8 report bytes, or no value when the baseline is missing or unreadable.
 [[nodiscard]] std::optional<std::string> read_graph_invariant_report() {
     const auto path = std::filesystem::path{RECODE_CORE_TEST_SOURCE_DIR} / "reports" / "high-pcode-invariants.md";
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        return std::nullopt;
+    return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+}
+
+/// Writes graph-identity contract output to the build-owned report directory for full-text comparison.
+/// @param report Complete deterministic Markdown covering proposition IDs and producer provenance behavior.
+/// @return Error text when directory creation or file output fails; otherwise no value.
+[[nodiscard]] std::optional<std::string> write_graph_identity_report(std::string_view report) {
+    const auto path = std::filesystem::path{RECODE_HYPOTHESIS_CORE_REPORT_DIR} / "graph-hypothesis-identity.md";
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    if (error)
+        return "Unable to create the generated graph identity report directory: " + error.message();
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output)
+        return "Unable to open the generated graph identity report.";
+    output.write(report.data(), static_cast<std::streamsize>(report.size()));
+    output.flush();
+    if (!output)
+        return "Unable to write or flush the graph identity report.";
+    return std::nullopt;
+}
+
+/// Reads the reviewed source baseline for producer-independent CFG/DFG proposition identity.
+/// @return Exact fixed UTF-8 report bytes, or no value when the baseline is missing or unreadable.
+[[nodiscard]] std::optional<std::string> read_graph_identity_report() {
+    const auto path = std::filesystem::path{RECODE_CORE_TEST_SOURCE_DIR} / "reports" / "graph-hypothesis-identity.md";
     std::ifstream input(path, std::ios::binary);
     if (!input)
         return std::nullopt;
@@ -1246,8 +1443,8 @@ TEST(HighPcodeGraph, RetainsPrototypeProviderAssumptionsInPagesAndFingerprint) {
     EXPECT_TRUE(ordered_queries_match_provider) << rendered_report;
 }
 
-/// Verifies graph IDs bind exact candidate ownership and stable export content while preserving raw ABI and
-/// convention-position evidence through codec round-trips and section paging.
+/// Verifies proposition IDs hash graph content independently of producer provenance while preserving exact owners,
+/// raw ABI evidence, and convention-position rows through codec round-trips and section paging.
 TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     const auto body = make_body_record();
     const auto cfg = make_merge_cfg();
@@ -1302,6 +1499,7 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     fixture_profile.compiler_spec_id = "fixture";
     fixture_profile.argument_register_slots.push_back(
         AbiRegisterSlot{0U, AbiValueClass::integer_or_pointer, StorageLocation{"register", 8U, 8U}});
+    fixture_profile.callee_preserved_registers.push_back(StorageLocation{"register", 0x80U, 8U});
     fixture_profile.stack_argument_alignment = 8U;
     const std::array convention_profiles{fixture_profile};
     const auto first = create_function_graph_hypothesis_records(body, decompilation, "native-x64-test-config-v1",
@@ -1317,8 +1515,8 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     EXPECT_EQ(first->high_cfg.id, second->high_cfg.id);
     EXPECT_EQ(first->data_flow.id, second->data_flow.id);
     EXPECT_NE(first->export_fingerprint, changed_producer->export_fingerprint);
-    EXPECT_NE(first->high_cfg.id, changed_producer->high_cfg.id);
-    EXPECT_NE(first->data_flow.id, changed_producer->data_flow.id);
+    EXPECT_EQ(first->high_cfg.id, changed_producer->high_cfg.id);
+    EXPECT_EQ(first->data_flow.id, changed_producer->data_flow.id);
     EXPECT_EQ(first->high_cfg.identity.subject, body.identity.subject);
     EXPECT_EQ(first->data_flow.identity.subject, body.identity.subject);
     EXPECT_EQ(first->high_cfg.identity.required_references, (std::vector<HypothesisId>{body.id}));
@@ -1347,6 +1545,14 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     EXPECT_TRUE(restored_dfg->abi_register_inputs.body_instructions_complete);
     ASSERT_EQ(restored_dfg->abi_register_inputs.convention_profiles.size(), 1U);
     EXPECT_EQ(restored_dfg->abi_register_inputs.convention_profiles.front(), fixture_profile);
+    auto legacy_preserved_json = nlohmann::json::parse(first->data_flow.identity.payload_key);
+    auto& legacy_profiles = legacy_preserved_json["abiRegisterInputs"]["conventionProfiles"];
+    ASSERT_EQ(legacy_profiles.size(), 1U);
+    legacy_profiles.front().erase("calleePreservedRegisters");
+    const auto legacy_preserved = decode_function_data_flow_graph_payload(legacy_preserved_json.dump());
+    ASSERT_TRUE(legacy_preserved) << (legacy_preserved ? "" : legacy_preserved.error().message);
+    ASSERT_EQ(legacy_preserved->abi_register_inputs.convention_profiles.size(), 1U);
+    EXPECT_TRUE(legacy_preserved->abi_register_inputs.convention_profiles.front().callee_preserved_registers.empty());
     ASSERT_EQ(restored_dfg->abi_register_inputs.register_slot_observations.size(), 2U);
     EXPECT_EQ(restored_dfg->abi_register_inputs.register_slot_observations[0].site,
               AbiRegisterSlotObservationSite::function_entry_input);
@@ -1404,6 +1610,7 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     const auto changed_raw_export = create_function_graph_hypothesis_records(
         body, changed_raw_input, "native-x64-test-config-v1", abi_spaces, convention_profiles);
     ASSERT_TRUE(changed_raw_export);
+    EXPECT_EQ(first->high_cfg.id, changed_raw_export->high_cfg.id);
     EXPECT_NE(first->data_flow.id, changed_raw_export->data_flow.id);
     EXPECT_NE(first->export_fingerprint, changed_raw_export->export_fingerprint);
     auto changed_prototype_input = decompilation;
@@ -1411,6 +1618,7 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     const auto changed_prototype_export = create_function_graph_hypothesis_records(
         body, changed_prototype_input, "native-x64-test-config-v1", abi_spaces, convention_profiles);
     ASSERT_TRUE(changed_prototype_export);
+    EXPECT_EQ(first->high_cfg.id, changed_prototype_export->high_cfg.id);
     EXPECT_NE(first->data_flow.id, changed_prototype_export->data_flow.id);
     EXPECT_NE(first->export_fingerprint, changed_prototype_export->export_fingerprint);
     const auto changed_prototype_dfg =
@@ -1422,6 +1630,7 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     const auto changed_variadic_export = create_function_graph_hypothesis_records(
         body, changed_variadic_input, "native-x64-test-config-v1", abi_spaces, convention_profiles);
     ASSERT_TRUE(changed_variadic_export);
+    EXPECT_EQ(first->high_cfg.id, changed_variadic_export->high_cfg.id);
     EXPECT_NE(first->data_flow.id, changed_variadic_export->data_flow.id);
     EXPECT_NE(first->export_fingerprint, changed_variadic_export->export_fingerprint);
     auto changed_indirect_storage = decompilation;
@@ -1429,9 +1638,64 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     const auto changed_indirect_export = create_function_graph_hypothesis_records(
         body, changed_indirect_storage, "native-x64-test-config-v1", abi_spaces, convention_profiles);
     ASSERT_TRUE(changed_indirect_export);
+    EXPECT_EQ(first->high_cfg.id, changed_indirect_export->high_cfg.id);
     EXPECT_NE(first->data_flow.id, changed_indirect_export->data_flow.id);
     EXPECT_NE(first->export_fingerprint, changed_indirect_export->export_fingerprint);
     EXPECT_TRUE(validate_high_pcode_graph_bundle(*restored_cfg, *restored_dfg));
+
+    auto corrupted_cfg_fingerprint = *restored_cfg;
+    corrupted_cfg_fingerprint.export_fingerprint = std::string(64U, 'b');
+    EXPECT_FALSE(validate_high_pcode_graph_bundle(corrupted_cfg_fingerprint, *restored_dfg));
+    auto corrupted_dfg_fingerprint = *restored_dfg;
+    corrupted_dfg_fingerprint.export_fingerprint = std::string(64U, 'c');
+    EXPECT_FALSE(validate_high_pcode_graph_bundle(*restored_cfg, corrupted_dfg_fingerprint));
+
+    // The checked-in text keeps producer churn, real graph changes, and legacy compatibility reviewable together.
+    const auto legacy_cfg = make_merge_cfg();
+    const auto legacy_merge_dfg = make_merge_dfg(legacy_cfg);
+    const bool exact_rerun_reuses_both_ids =
+        first->high_cfg.id == second->high_cfg.id && first->data_flow.id == second->data_flow.id;
+    const bool producer_change_reuses_both_ids =
+        first->high_cfg.id == changed_producer->high_cfg.id && first->data_flow.id == changed_producer->data_flow.id;
+    const bool raw_evidence_change_keeps_cfg_and_changes_dfg = first->high_cfg.id == changed_raw_export->high_cfg.id &&
+                                                               first->data_flow.id != changed_raw_export->data_flow.id;
+    const bool legacy_shared_identity_remains_readable = production_accepts_graph_bundle(legacy_cfg, legacy_merge_dfg);
+    const bool corrupted_content_ids_rejected =
+        !validate_high_pcode_graph_bundle(corrupted_cfg_fingerprint, *restored_dfg) &&
+        !validate_high_pcode_graph_bundle(*restored_cfg, corrupted_dfg_fingerprint);
+    // Keep generated golden outcomes compact while making any failed invariant visible in the report diff.
+    const auto mark = [](bool passed) { return passed ? "PASS" : "FAIL"; };
+    std::ostringstream identity_report;
+    identity_report
+        << "# HYP-GRAPH-ID-01: semantic graph identity and producer provenance\n\n"
+        << "The same function body can be exported by different native producer configurations. A CFG or DFG "
+           "proposition is identified by its canonical graph content and exact mandatory owners; producer provenance "
+           "remains on the supporting export recipe.\n\n"
+        << "## Identity scenarios\n\n| Scenario | Observed contract | Result |\n|---|---|---|\n"
+        << "| Repeat one exact body, CFG, DFG, and producer | Both proposition IDs remain stable | "
+        << mark(exact_rerun_reuses_both_ids) << " |\n"
+        << "| Change producer configuration only | CFG and DFG IDs remain stable; export provenance changes | "
+        << mark(producer_change_reuses_both_ids && first->export_fingerprint != changed_producer->export_fingerprint)
+        << " |\n"
+        << "| Change only raw/DFG evidence | CFG ID remains stable and DFG ID changes | "
+        << mark(raw_evidence_change_keeps_cfg_and_changes_dfg) << " |\n\n"
+        << "## Compatibility and corruption checks\n\n"
+        << "| Check | Expected | Result |\n|---|---|---|\n"
+        << "| Historical shared CFG/DFG export fingerprint | Decodes and validates | "
+        << mark(legacy_shared_identity_remains_readable) << " |\n"
+        << "| Forged CFG or DFG content fingerprint | Rejected against canonical rows | "
+        << mark(corrupted_content_ids_rejected) << " |\n\n"
+        << "## Interpretation\n\n"
+        << "Graph IDs distinguish changed graph propositions while ignoring producer-only variation. The "
+           "producer-qualified export fingerprint remains distinct so independent supporting analyses remain visible. "
+           "Historical records are read through their shared fingerprint and are not rewritten or deleted by this "
+           "identity change.\n";
+    const std::string rendered_identity_report = identity_report.str();
+    const auto identity_write_error = write_graph_identity_report(rendered_identity_report);
+    ASSERT_FALSE(identity_write_error) << identity_write_error.value_or("");
+    const auto expected_identity_report = read_graph_identity_report();
+    ASSERT_TRUE(expected_identity_report) << "Missing reviewed core graph identity report baseline";
+    EXPECT_EQ(rendered_identity_report, *expected_identity_report);
 }
 
 /// Verifies byte intersections create multiple exact High uses without collapsing slot, operation, or operand identity.
@@ -2531,6 +2795,82 @@ TEST(AbiRegisterEvidence, RejectsCandidateBodiesAboveTheBoundWithoutPartialEvide
     EXPECT_TRUE(evidence->analysis_budget_exceeded);
     EXPECT_FALSE(evidence->body_instructions_complete);
     EXPECT_TRUE(evidence->observations.empty());
+}
+
+/// Verifies an entry pointer crossing CALL or CALLIND creates a field only with exact preserved-register proof.
+TEST(AbiCallEndpointStructField, RecoversEntryPointerFieldOnlyWithPreservedCopyProof) {
+    for (const bool indirect_call : {false, true}) {
+        SCOPED_TRACE(indirect_call ? "CALLIND" : "CALL");
+        const auto fixture = make_entry_pointer_across_call_fixture(true, true, false, indirect_call);
+        ASSERT_TRUE(fixture) << (fixture ? "" : fixture.error().message);
+        const auto debug_graph =
+            decode_function_data_flow_graph_payload(std::get<2>(*fixture).data_flow.identity.payload_key);
+        ASSERT_TRUE(debug_graph) << (debug_graph ? "" : debug_graph.error().message);
+        const auto entry_slot =
+            std::ranges::find(debug_graph->abi_register_inputs.register_slot_observations,
+                              AbiRegisterSlotObservationSite::function_entry_input, &AbiRegisterSlotObservation::site);
+        ASSERT_NE(entry_slot, debug_graph->abi_register_inputs.register_slot_observations.end());
+        EXPECT_EQ(entry_slot->instruction_address.offset, 0x1000U);
+        EXPECT_EQ(entry_slot->input_storage, (std::optional<StorageLocation>{StorageLocation{"register", 8U, 8U}}));
+        ASSERT_EQ(debug_graph->raw_low_pcode.size(), 5U);
+        const auto debug_accesses = derive_memory_access_observations(std::get<2>(*fixture).data_flow.id.value(),
+                                                                      debug_graph->values, debug_graph->operations);
+        ASSERT_TRUE(debug_accesses) << (debug_accesses ? "" : debug_accesses.error().message);
+        ASSERT_EQ(debug_accesses->size(), 1U);
+        ASSERT_TRUE(debug_accesses->front().address_expression.has_value());
+        ASSERT_EQ(debug_accesses->front().address_expression->terms.size(), 1U);
+
+        const auto inference = derive_entry_pointer_fixture_fields(*fixture);
+
+        ASSERT_TRUE(inference) << (inference ? "" : inference.error().message);
+        const auto cfg = decode_high_control_flow_graph_payload(std::get<2>(*fixture).high_cfg.identity.payload_key);
+        ASSERT_TRUE(cfg) << (cfg ? "" : cfg.error().message);
+        ASSERT_TRUE(inference->evidence_complete);
+        ASSERT_FALSE(inference->budget_exceeded);
+        ASSERT_EQ(inference->candidates.size(), 1U);
+        const auto& candidate = inference->candidates.front();
+        ASSERT_EQ(candidate.access_operation_ids, (std::vector<std::uint64_t>{13U}));
+        ASSERT_EQ(candidate.derivations.size(), 1U);
+        const auto& premises = candidate.derivations.front().premises;
+        EXPECT_EQ(premises.size(), 2U);
+        EXPECT_NE(std::ranges::find(premises, std::get<0>(*fixture).id), premises.end());
+        EXPECT_NE(std::ranges::find(premises, std::get<2>(*fixture).data_flow.id), premises.end());
+        const auto payload = decode_struct_field_hypothesis_payload(candidate.hypothesis.identity.payload_key);
+        ASSERT_TRUE(payload) << (payload ? "" : payload.error().message);
+        EXPECT_EQ(payload->byte_offset, 0x10U);
+        EXPECT_EQ(payload->storage_width_bytes, 4U);
+        EXPECT_FALSE(payload->field_type);
+        // Validation must share the producer's preserved-register alias proof or it would reject this stored recipe.
+        EXPECT_TRUE(validate_function_entry_struct_field_derivation_against_graph(
+            candidate.hypothesis, candidate.derivations.front(), std::get<0>(*fixture).id, std::get<1>(*fixture),
+            std::get<2>(*fixture).data_flow.id, *cfg, *debug_graph, std::get<0>(*fixture).identity.scope));
+    }
+
+    /// Rejects one exact proof premise at a time and requires complete, empty output instead of a guessed field.
+    /// @param include_raw_copy Whether the entry pointer is copied into the target register.
+    /// @param declare_saved_register_preserved Whether the active convention protects that register across calls.
+    /// @param overwrite_saved_register Whether raw P-Code clobbers the saved bytes before the memory access.
+    /// @param scenario Stable trace label identifying the failed premise under test.
+    const auto expect_no_field = [](bool include_raw_copy, bool declare_saved_register_preserved,
+                                    bool overwrite_saved_register, std::string_view scenario) {
+        SCOPED_TRACE(scenario);
+        const auto fixture = make_entry_pointer_across_call_fixture(include_raw_copy, declare_saved_register_preserved,
+                                                                    overwrite_saved_register, false);
+        EXPECT_TRUE(fixture) << (fixture ? "" : fixture.error().message);
+        if (!fixture)
+            return;
+        const auto inference = derive_entry_pointer_fixture_fields(*fixture);
+        EXPECT_TRUE(inference) << (inference ? "" : inference.error().message);
+        if (!inference)
+            return;
+        EXPECT_TRUE(inference->evidence_complete);
+        EXPECT_FALSE(inference->budget_exceeded);
+        EXPECT_TRUE(inference->candidates.empty());
+    };
+
+    expect_no_field(true, false, false, "the ABI profile does not preserve the target register");
+    expect_no_field(false, true, false, "the entry pointer has no exact raw register copy");
+    expect_no_field(true, true, true, "the target register is overwritten before the load");
 }
 
 } // namespace

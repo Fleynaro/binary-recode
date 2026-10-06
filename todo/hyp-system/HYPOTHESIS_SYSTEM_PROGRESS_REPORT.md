@@ -4,7 +4,7 @@
 
 **Overall status:** Implementation is active and incomplete.
 
-**Latest broad validation:** The last full `all --test` run before the 2026-10-06 field-query changes passed all 59 registered CTest entries. The current slice has focused runtime and project checks documented in the execution checkpoint below; the full suite has not been rerun for these changes.
+**Latest broad validation:** The clean current-source build completed. The final all-mode CTest run passed 58/59 entries in 1813.39 seconds. The RPC entry timed out at 1800.09 seconds: of 104 selected GoogleTests, 85 started, 81 passed, 3 failed, and one was active at timeout. The three failures were generated-source rename/prototype tests. Focused hypothesis, B00, projection, and frontend checks passed. See Section 5 and the task execution report for exact cases and limits.
 
 ## 1. What this report covers
 
@@ -102,7 +102,13 @@ This checks the project integration suite, including the native F10 scenario wit
 .\build.bat all --test
 ```
 
-The final run on the current implementation passed **59/59 registered CTest entries**. CTest took 497.67 seconds; the complete wrapper/build command took roughly eight minutes. The RPC test target is the main time cost. If you only want to begin reviewing the new field slice, start with Steps 1 and 2; use this full command when you want the broad repository check.
+The earlier 59/59 run is a baseline. The final clean current-source all-mode run passed 58/59 entries in 1813.39 seconds; the RPC test is the main time cost and timed out after 1800.09 seconds. See Section 5 for the three RPC assertions and exact scope of the partial result.
+
+### Step 5 — Explore the recovered field in the extension
+
+Start the frontend with `dev:extension:real:ready`, open `FUN_140001B00`, then open the Hypothesis List. Set **Kind** to **All kinds** or **StructField** and **State** to **Eligible**. The screenshot used **High Control Flow Graph**, which correctly filters out a StructField row. The recovered row should show offset `0x10`, width four bytes, unknown type, and a link to its exact DFG evidence. Open that evidence/graph to inspect why the field is proposed.
+
+To check graph duplication, decompile the same eligible function candidate again and compare the graph rows. A producer/configuration-only change should reuse the same semantic CFG/DFG IDs, so it must not add another row for either graph. Existing immutable rows created before this fix can remain in an existing project; their migration or UI grouping is still pending. To see a clean inventory without deleting history, use a fresh temporary project/workspace for the comparison.
 
 ## 4. What is not done yet, by importance
 
@@ -155,11 +161,11 @@ These gates matter before calling the system integrated: correctness on one PE p
 
 ## 5. Validation status and limitations
 
-- **Build and tests:** final `.\build.bat all --test` passed 59/59 CTest entries. The full project suite and focused core/project checks also passed.
+- **Build and tests:** The clean current-source all-mode build completed. The final all-mode CTest run passed 58/59 entries in 1813.39 seconds; the sole failed entry was the RPC target, which timed out at 1800.09 seconds. The RPC executable selected 104 GoogleTests; 85 started, 81 passed, 3 failed, and one was active at timeout. The four Windows/TTD entries queued behind it all passed. Focused core, project, runtime, RPC, and frontend checks for the hypothesis work passed.
 - **Formatting and diff checks:** the core, runtime, and analyzer format wrappers passed; runtime format was rerun after test edits. `git diff --check` and the cached diff check passed.
 - **Static analysis:** coverage is incomplete because the current clang-tidy wrapper cannot analyze many MSVC module consumers. The core tidy run failed to resolve an import from the StructField validation translation unit. Runtime tidy exited successfully after processing two ordinary translation units while skipping 200 module consumers. Analyzer tidy exited successfully but processed zero selected module/fixture files and skipped 172. These results must not be read as a full clean analysis of all modified C++.
-- **Transient full-run anomaly:** a full run first hit a Windows file-in-use linker error before tests began. A subsequent run had one RPC test process crash while 58/59 entries passed; that RPC case passed alone, and the final untouched full rerun passed 59/59. The cause of the one parallel-run crash is unknown and it did not reproduce in isolation or the final full run.
-- **Frontend:** contracts, typechecking, focused client tests, and formatting checks passed in the earlier RPC/frontend integration slices. The newest repeated-access change is in the C++ fixture, backend/domain logic, tests, and documentation; it does not add a UI for browsing StructField candidates.
+- **Current broad-run limitations:** The final current-source RPC target exceeded its 1800-second CTest timeout. It selected 104 GoogleTests; 85 started, 81 passed, 3 failed, and one was active at timeout, including the new function-scope StructField, B00 field, and graph idempotency cases. Three generated-source checks failed: `GeneratedFunctionParameterRenameUsesStableSourceMapIdentity`, `GeneratedGlobalRenamePropagatesAcrossFunctions`, and `GeneratedFunctionHeadersImportUsedPrimitiveAliases`. Their assertions concern symbol/source-map and generated-prototype behavior, not the new hypothesis-list/field contracts; no clean baseline comparison was run, so this work does not establish whether they predate these changes. The full current-source suite is therefore not green even though 58/59 CTest entries passed.
+- **Frontend:** contracts, typechecking, backend-client tests (29/29), and Hypothesis List Webview tests (4/4) passed. The new Webview case confirms a StructField returned through evidence scope is visible with offset/width/type and its DFG evidence reference opens the exact graph. Live extension verification was unavailable because runtime RPC discovery found no active backend; this remains an interactive check for the user. The explorer remains a basic list/graph tool, not a complete layout editor.
 
 ## 6. Source documents and implementation trail
 
@@ -168,6 +174,7 @@ These gates matter before calling the system integrated: correctness on one PE p
 - [Initial idea](IDEA.md) — original motivations and broader product direction.
 - [Active test ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md) — implemented test slices and their exact remaining gaps.
 - [Implementation journal](../../tasks/2026-10-03_14-54-24_hyp-system-integration.md) — commands, fixes, timings, retries, and validation history.
+- [Current task execution report](../../tasks/2026-10-06_17-17-01_hypothesis-dedupe-field-recovery.md) — detailed changes, test outcomes, observed failures, duration estimates, and process notes for the graph-identity/B00 recovery checkpoint.
 - [Current F10 project test](../../runtime/project/tests/project_tests.cppm) and [native fixture](../../services/analyzers/tests/data/hypothesis_f10_fixture.cpp).
 
 ## 7. Cross-function field execution checkpoint — 2026-10-06
@@ -204,3 +211,37 @@ Function graph completion now also derives an unguarded, type-unknown `StructFie
 The native F10 fixture covers the direct `+0x18` field and a separate caller-context field at `+0x20`; the F01 golden checks the uncalled function, two recipes, and both subject/NodeRef APIs. The RPC repeated-decompile test lists the exact body-owned closure after ordinary and candidate decompilation and verifies exactly one High CFG and one DFG remain. Hypothesis List graph cards now display the stable function entry and short owner IDs so same-sized graphs from different functions/versions are distinguishable.
 
 Focused validation: the uncalled entry-field project test, native F10 field/golden test, RPC graph-idempotency integration test, and Hypothesis List Vitest pass. Remaining planned semantics include nested pointer-versus-embedded fields, arrays/scaled indexes, bitfields, path-sensitive MULTIEQUAL/branch guards, automatic equality linking for unrelated entry-slot subjects, and complete layout inference.
+
+## 10. Semantic graph identity and B00 field recovery — 2026-10-06 UTC
+
+The repeated rows in the screenshot are a backend identity problem for newly exported graphs. The old CFG/DFG identity included one export fingerprint that also changed when producer configuration changed. Graph content is now hashed independently: CFG identity follows CFG content and body ownership; DFG identity follows its own content and the exact CFG digest. The export fingerprint continues to distinguish producer provenance on support recipes. Regression coverage changes the producer fingerprint without changing graph bytes and requires both proposition IDs to stay stable, while changes to raw/prototype evidence change the DFG ID but leave the CFG ID stable. Legacy shared-fingerprint rows continue to decode and corrupted content identities are rejected.
+
+The live project's existing immutable history is not migrated by this identity change. If that project already contains records written with producer-qualified graph IDs, those old rows can continue to appear. A dedicated history migration, a clean/recreated project, or an explicit UI grouping policy is still required to remove or visually consolidate those pre-existing records; this work prevents new duplicates caused solely by producer churn.
+
+`FUN_140001B00`'s `param_1 + 0x10` access crosses a CALL in native code. Optimized High P-Code can represent the post-call access through an INDIRECT alias, so field recovery previously lost the path from the entry pointer. Recovery now accepts that alias only when the Microsoft x64 profile marks its register callee-preserved, raw Low P-Code contains the exact copy from the complete pointer-width entry input before the call, and the exact fixed-width memory access remains in the entry block. Producer and durable rederivation now share one implementation; the earlier duplicate scans had drifted, allowing publication logic and replay validation to disagree. The B00 RPC golden verifies offset `0x10`, width four, unknown field type, exact DFG evidence, and list-page visibility.
+
+The function hypothesis list now includes evidence-linked field rows while keeping owner closure and proof evidence distinct. The attached screenshot selected the `HIGH CONTROL FLOW GRAPH` kind filter, which intentionally excludes `StructField`; choose `All kinds` or `StructField` to inspect the recovered field. The frontend also labels graph rows with function entry and shortened owner IDs so same-sized graphs from different functions or body candidates can be distinguished.
+
+The projection-order regression covers an additional persistence edge found while publishing this field: an idempotent append retry can mix an older unprojected proposition envelope into a batch with newer events. Projection now applies the batch in `global_sequence` order, preventing a later recipe from being processed before its proposition merely because a newer event advanced the revision watermark.
+
+Validation performed for this checkpoint: frontend Hypothesis List Vitest (4/4), typecheck, and backend-client tests (29/29) passed. The final current-source full CTest run passed 58/59 entries in 1813.39 seconds. The RPC target selected 104 GoogleTests; 85 started, 81 passed, 3 failed, and one was active when it timed out at 1800.09 seconds; its new field-list/B00/idempotency cases passed, while three generated-source rename/prototype cases failed. A clean current-source build completed after the documented transient DLL-copy retry. The earlier corrupt analyzer PDB (`LNK1285`) is gone. Static-analysis limits remain as described in Section 5.
+
+Remaining work follows the integration plan priorities:
+
+1. **Priority 1 — General field evidence:** keep the bounded query, but add stable subject nomination/normalization and native SameType linking across independent function graphs while preserving per-caller contexts.
+2. **Priority 2 — Call and field semantics:** complete invocation/return correlation and add conservative evidence for arrays, nested pointer versus embedded fields, bit slices, names/types, and path-sensitive memory/phi cases.
+3. **Priority 3 — Layouts and selected view:** infer incomplete/conflicting aggregate layouts, expose alternatives, and resolve user selections durably without treating one observed field as a complete structure.
+4. **Priority 4 — Remaining F17–F28 cases:** finish alternatives, indirect targets, recursion, globals/enums, type qualifiers, and other end-to-end ownership/replay contracts.
+5. **Priority 5 — History, UI, and scale:** complete migration and branch/history semantics, user edit invalidation, the exploratory graph/list UX, and large-project resource measurements. This also includes a migration or explicit grouping policy for graph IDs already persisted under the previous identity scheme.
+
+## 11. Evidence-only list DTO and repeated ABI-return graph cards — 2026-10-06 UTC
+
+The `FUN_140001B00` list error came from the WebView's second RPC validator, not the extension-host validator or the backend serializer. For an evidence-only function-list row, the backend correctly sends `scopeRelation: "evidence"`, nonempty `scopeEvidenceReferences`, and `ownerDepth: null`. The extension accepted this row, but [`webview/src/lib/rpcClient.ts`](../../re-vscode/webview/src/lib/rpcClient.ts) still required `ownerDepth` to be a number and rejected the whole page. Both validation boundaries now accept the current evidence shape and older rows with omitted association metadata; ambiguous null-depth rows without evidence references remain invalid. The shared DTO marks `ownerDepth` optional for older backend responses, and the list inspector omits the depth field when it is null or absent.
+
+The graph neighborhood path merges identical typed IDs, so separate visible cards have separate hypothesis IDs. An ABI return endpoint's immutable payload identifies its exact CallTarget plus caller and callee DFG versions, CALL output, callee RETURN operation/input, and value IDs. Different graph versions or return-use alternatives therefore receive different IDs. The graph API currently returns historical ownership rows and marks hypothesis eligibility unknown; it does not collapse history to the latest supported view. Existing repeated-candidate integration coverage requires one stable CFG/DFG identity and unchanged CallTarget/ABI endpoint counts when the exact same decompiler export is requested again. Earlier graph IDs already persisted in a user's project are not migrated by that idempotency fix.
+
+For usability, non-FunctionBody graph roots now fetch direct ownership automatically and leave sibling expansion behind a card action; opening a FunctionBody still completes its function-owned inventory. Cards show a short ID suffix, ABI return cards show their exact CALL/RETURN operation coordinates and return slot, and unloaded support is labeled “Not inspected” instead of “Unconfirmed.” These changes keep distinct provenance visible and reduce unrelated graph fan-out without discarding history.
+
+Validation for this follow-up: `pnpm --filter @recode/webview exec vitest run tests/rpcClient.test.ts tests/hypothesisGraphViewer.test.tsx tests/hypothesisGraphPresentation.test.ts tests/hypothesisListViewer.test.tsx --pool=forks --maxWorkers=1 --minWorkers=1` passed 38/38; `pnpm --filter recode-vscode exec tsx --test tests/backendClient.test.ts` passed 29/29; `pnpm typecheck`, targeted ESLint, Prettier checks, and backend/frontend `git diff --check` passed. No C++ source changed in this follow-up. Live verification against the user's current project remains pending because runtime RPC discovery found no active backend during investigation.
+
+Remaining high-priority follow-up: inspect exact repeated IDs/payloads in the user's live project and decide on a provenance-preserving migration or explicit history-grouping policy for old graph-version records. Do not merge rows only by kind/subject; exact owners, scopes, callsites, and return-use evidence are part of the current identity contract.

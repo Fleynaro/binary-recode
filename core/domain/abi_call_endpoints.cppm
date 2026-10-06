@@ -1474,10 +1474,11 @@ namespace recode::core {
 /// @param body Exact function body payload whose entry address selects the unconditional CFG block.
 /// @param data_flow_hypothesis_id Exact DFG identity that scopes all captured value and operation IDs.
 /// @param control_flow_graph Exact High CFG used to keep only accesses executed in its function-entry block.
-/// @param data_flow_graph Retained High DFG containing ABI slot/use rows and normalized memory operations.
+/// @param data_flow_graph Retained High DFG containing ABI slot/use rows, raw copies, and normalized memory operations.
 /// @param scope Resource applicability inherited from the body/graph pair.
 /// @param maximum_accesses Maximum memory observations examined, bounded to 100,000.
-/// @return Type-unknown fixed fields with one independent DFG recipe per exact entry-block LOAD/STORE.
+/// @return Type-unknown fixed fields with one independent DFG recipe per exact entry-block LOAD/STORE, including a
+/// register-preserved input only when raw P-Code and the ABI profile prove its path across a call.
 /// @errors Returns a mismatch for forged slot/graph evidence, malformed graph provenance, or an invalid bound.
 [[nodiscard]] Result<AbiCallEndpointStructFieldInference> derive_function_entry_struct_fields(
     const HypothesisId& body_hypothesis_id, const FunctionBodyHypothesisPayload& body,
@@ -1488,8 +1489,8 @@ namespace recode::core {
         return std::unexpected(
             Error::make(DiagnosticCode::invalid_argument,
                         "Function-entry field inference needs exact owners and a valid access bound"));
-    if (data_flow_graph.high_cfg_digest.empty() ||
-        data_flow_graph.export_fingerprint != control_flow_graph.export_fingerprint)
+    if (const auto matching_graph_bundle = validate_high_pcode_graph_bundle(control_flow_graph, data_flow_graph);
+        !matching_graph_bundle)
         return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
                                            "Function-entry field inference requires a matching CFG/DFG export"));
 
@@ -1524,7 +1525,167 @@ namespace recode::core {
         return inference;
     }
 
-    for (const auto& input : data_flow_graph.abi_high_value_candidates) {
+    // High P-Code can wrap an entry parameter in INDIRECT across a call after raw code saved it to a preserved
+    // register. Reconstruct only that exact path from the convention profile and pre-optimization register copy.
+    using EntryAliasKey = std::pair<std::uint32_t, std::uint32_t>;
+    using StorageKey = std::tuple<std::string, std::uint64_t, std::uint32_t>;
+    using PreservedAliasEvidence = std::tuple<const HighPcodeOperation*, const RawLowPcodeOperationObservation*,
+                                              const RawLowPcodeOperationObservation*>;
+    const auto storage_key = [](std::string_view space, std::uint64_t offset, std::uint32_t width) {
+        return StorageKey{std::string{space}, offset, width};
+    };
+    std::map<StorageKey, std::vector<const HighPcodeValue*>> entry_values_by_storage;
+    for (const auto& value : data_flow_graph.values)
+        if (!value.defining_operation && value.width_bytes != 0U)
+            entry_values_by_storage[storage_key(value.address_space, value.offset, value.width_bytes)].push_back(
+                &value);
+
+    std::map<std::uint32_t, std::vector<const HighPcodeOperation*>> indirect_uses_by_input;
+    std::map<std::pair<std::string, std::uint64_t>, std::vector<const HighPcodeOperation*>> calls_by_instruction;
+    for (const auto& operation : data_flow_graph.operations) {
+        if (operation.opcode_value == std::to_underlying(PcodeOpcode::indirect) && !operation.input_values.empty())
+            indirect_uses_by_input[operation.input_values.front()].push_back(&operation);
+        if (operation.opcode_value == std::to_underlying(PcodeOpcode::call) ||
+            operation.opcode_value == std::to_underlying(PcodeOpcode::call_ind))
+            calls_by_instruction[{operation.address_space, operation.address}].push_back(&operation);
+    }
+
+    std::map<std::pair<StorageKey, StorageKey>, std::vector<const RawLowPcodeOperationObservation*>> raw_copies;
+    std::map<std::pair<std::string, std::uint64_t>, std::vector<const RawLowPcodeOperationObservation*>>
+        raw_calls_by_instruction;
+    for (const auto& raw : data_flow_graph.raw_low_pcode) {
+        if (raw.operation.opcode == PcodeOpcode::call || raw.operation.opcode == PcodeOpcode::call_ind)
+            raw_calls_by_instruction[{raw.instruction_address.space.name(), raw.instruction_address.offset}].push_back(
+                &raw);
+        if (raw.operation.opcode != PcodeOpcode::copy || raw.operation.inputs.size() != 1U || !raw.operation.output)
+            continue;
+        const auto& source = raw.operation.inputs.front();
+        const auto& target = *raw.operation.output;
+        raw_copies[{storage_key(source.space.name(), source.offset, source.size),
+                    storage_key(target.space.name(), target.offset, target.size)}]
+            .push_back(&raw);
+    }
+
+    std::vector<AbiHighValueCandidate> entry_inputs = data_flow_graph.abi_high_value_candidates;
+    std::map<EntryAliasKey, PreservedAliasEvidence> preserved_indirect_aliases;
+    constexpr std::size_t maximum_entry_alias_candidates = 100'000U;
+    for (std::size_t slot_index = 0U;
+         slot_index < data_flow_graph.abi_register_inputs.register_slot_observations.size(); ++slot_index) {
+        const auto& slot = data_flow_graph.abi_register_inputs.register_slot_observations[slot_index];
+        if (slot.site != AbiRegisterSlotObservationSite::function_entry_input || slot.control_flow_overapproximated ||
+            slot.value_class != AbiValueClass::integer_or_pointer || slot.slot_storage.size == 0U ||
+            slot.entry_backed_pieces.size() != 1U || slot.entry_backed_pieces.front() != slot.slot_storage)
+            continue;
+        const auto profile = abi_call_endpoints_detail::profile_for(data_flow_graph, slot.profile_id);
+        if (!profile)
+            return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                               "A function-entry slot references an unavailable convention profile"));
+
+        const auto entry_value = entry_values_by_storage.find(
+            storage_key(slot.slot_storage.space.name(), slot.slot_storage.offset, slot.slot_storage.size));
+        if (entry_value == entry_values_by_storage.end() || entry_value->second.size() != 1U)
+            continue;
+        const auto input_value_id = entry_value->second.front()->id;
+        const auto indirect_uses = indirect_uses_by_input.find(input_value_id);
+        if (indirect_uses == indirect_uses_by_input.end())
+            continue;
+        for (const auto* indirect_pointer : indirect_uses->second) {
+            const auto& indirect = *indirect_pointer;
+            if (indirect.input_values.size() != 2U || !indirect.output_value || !indirect.parent_block ||
+                *indirect.parent_block != entry_block->id || indirect.address_space != body.entry.space.name() ||
+                !std::ranges::any_of(body.body_ranges, [&](const auto& range) {
+                    return range.start <= indirect.address && indirect.address < range.end_exclusive;
+                }))
+                continue;
+            const auto indirect_input = std::ranges::find(data_flow_graph.values, input_value_id, &HighPcodeValue::id);
+            const auto indirect_marker =
+                std::ranges::find(data_flow_graph.values, indirect.input_values[1U], &HighPcodeValue::id);
+            const auto indirect_output =
+                std::ranges::find(data_flow_graph.values, *indirect.output_value, &HighPcodeValue::id);
+            // INDIRECT is only a possible value version; matching the same named High variable alone is not proof.
+            // The exact raw register copy below and the compiler-spec preservation row supply that missing proof.
+            if (indirect_input == data_flow_graph.values.end() || indirect_marker == data_flow_graph.values.end() ||
+                indirect_output == data_flow_graph.values.end() || indirect_marker->address_space != "iop" ||
+                indirect_output->width_bytes != indirect_input->width_bytes ||
+                indirect_input->high_variable_name.empty() ||
+                indirect_input->high_variable_name != indirect_output->high_variable_name)
+                continue;
+            const StorageLocation source_storage{indirect_input->address_space, indirect_input->offset,
+                                                 indirect_input->width_bytes};
+            const StorageLocation target_storage{indirect_output->address_space, indirect_output->offset,
+                                                 indirect_output->width_bytes};
+            const auto target_is_preserved = std::ranges::binary_search(
+                profile->callee_preserved_registers, target_storage, [](const auto& left, const auto& right) {
+                    return std::tuple{left.space.name(), left.offset, left.size} <
+                           std::tuple{right.space.name(), right.offset, right.size};
+                });
+            if (!target_is_preserved)
+                continue;
+
+            const auto high_calls = calls_by_instruction.find({indirect.address_space, indirect.address});
+            const auto raw_calls = raw_calls_by_instruction.find({indirect.address_space, indirect.address});
+            if (high_calls == calls_by_instruction.end() || high_calls->second.size() != 1U ||
+                high_calls->second.front()->parent_block != indirect.parent_block ||
+                raw_calls == raw_calls_by_instruction.end() || raw_calls->second.size() != 1U)
+                continue;
+            const auto* raw_call = raw_calls->second.front();
+
+            const auto copies =
+                raw_copies.find({storage_key(source_storage.space.name(), source_storage.offset, source_storage.size),
+                                 storage_key(target_storage.space.name(), target_storage.offset, target_storage.size)});
+            if (copies == raw_copies.end())
+                continue;
+            const RawLowPcodeOperationObservation* raw_copy{};
+            for (const auto* copy : copies->second)
+                if (copy->instruction_address.space == raw_call->instruction_address.space &&
+                    std::ranges::any_of(body.body_ranges,
+                                        [&](const auto& range) {
+                                            return range.start <= copy->instruction_address.offset &&
+                                                   copy->instruction_address.offset < range.end_exclusive;
+                                        }) &&
+                    std::tie(copy->instruction_address.offset, copy->operation_ordinal) <
+                        std::tie(raw_call->instruction_address.offset, raw_call->operation_ordinal) &&
+                    (raw_copy == nullptr ||
+                     std::tie(raw_copy->instruction_address.offset, raw_copy->operation_ordinal) <
+                         std::tie(copy->instruction_address.offset, copy->operation_ordinal)))
+                    raw_copy = copy;
+            if (raw_copy == nullptr)
+                continue;
+
+            // The chosen Low-Pcode copy must itself be the complete entry-backed slot use, not merely share its
+            // register address with some other read elsewhere in the body.
+            const bool copy_is_entry_slot_observation = slot.instruction_address == raw_copy->instruction_address &&
+                                                        slot.operation_ordinal == raw_copy->operation_ordinal &&
+                                                        slot.input_ordinal == 0U && slot.input_storage &&
+                                                        *slot.input_storage == source_storage;
+            if (!copy_is_entry_slot_observation)
+                continue;
+
+            const EntryAliasKey alias_key{input_value_id, *indirect.output_value};
+            preserved_indirect_aliases.insert_or_assign(alias_key,
+                                                        PreservedAliasEvidence{&indirect, raw_call, raw_copy});
+            const AbiHighValueCandidate candidate{
+                static_cast<std::uint32_t>(slot_index), indirect.id, 0U, input_value_id, {slot.slot_storage}, false};
+            if (std::ranges::find(entry_inputs, candidate) == entry_inputs.end()) {
+                if (entry_inputs.size() >= maximum_entry_alias_candidates) {
+                    inference.evidence_complete = false;
+                    inference.candidates.clear();
+                    return inference;
+                }
+                entry_inputs.push_back(candidate);
+            }
+        }
+    }
+
+    std::ranges::sort(entry_inputs, [](const auto& left, const auto& right) {
+        return std::tie(left.slot_observation_index, left.high_operation_id, left.input_ordinal, left.high_value_id) <
+               std::tie(right.slot_observation_index, right.high_operation_id, right.input_ordinal,
+                        right.high_value_id);
+    });
+
+    std::size_t raw_alias_write_checks{};
+    constexpr std::size_t maximum_raw_alias_write_checks = 1'000'000U;
+    for (const auto& input : entry_inputs) {
         if (input.slot_observation_index >= data_flow_graph.abi_register_inputs.register_slot_observations.size())
             return std::unexpected(
                 Error::make(DiagnosticCode::event_corrupt, "A DFG ABI-use row names a missing entry-slot observation"));
@@ -1585,11 +1746,125 @@ namespace recode::core {
                                                    "An entry memory access escaped its exact DFG identity"));
             const auto root_term =
                 std::ranges::find(expression.terms, input.high_value_id, &MemoryExpressionTerm::value_id);
-            if (root_term == expression.terms.end() || !access.access_width_bytes || *access.access_width_bytes == 0U ||
-                !expression.memory_space || expression.pointer_width_bytes != value->width_bytes ||
-                expression.terms.size() != 1U || root_term->coefficient != 1U ||
-                root_term->atom_kind != MemoryExpressionAtomKind::value)
+            const auto indirect_term = std::ranges::find_if(expression.terms, [&](const auto& term) {
+                return preserved_indirect_aliases.contains(EntryAliasKey{input.high_value_id, term.value_id});
+            });
+            const bool direct_entry_value = root_term != expression.terms.end();
+            const auto effective_root = direct_entry_value ? root_term : indirect_term;
+            if (effective_root == expression.terms.end() || !access.access_width_bytes ||
+                *access.access_width_bytes == 0U || !expression.memory_space ||
+                expression.pointer_width_bytes != value->width_bytes || expression.terms.size() != 1U ||
+                effective_root->coefficient != 1U ||
+                (direct_entry_value && effective_root->atom_kind != MemoryExpressionAtomKind::value) ||
+                (!direct_entry_value && effective_root->atom_kind != MemoryExpressionAtomKind::residual))
                 continue;
+
+            if (!direct_entry_value) {
+                const auto alias_evidence =
+                    preserved_indirect_aliases.at(EntryAliasKey{input.high_value_id, effective_root->value_id});
+                const auto* alias_operation = std::get<0>(alias_evidence);
+                const auto* alias_call = std::get<1>(alias_evidence);
+                const auto* raw_copy = std::get<2>(alias_evidence);
+                const auto alias_value =
+                    std::ranges::find(data_flow_graph.values, effective_root->value_id, &HighPcodeValue::id);
+                if (alias_value == data_flow_graph.values.end() || !alias_operation->parent_block ||
+                    *alias_operation->parent_block != entry_block->id)
+                    continue;
+                const StorageLocation preserved_storage{alias_value->address_space, alias_value->offset,
+                                                        alias_value->width_bytes};
+                std::vector<const RawLowPcodeOperationObservation*> raw_accesses;
+                for (const auto& raw : data_flow_graph.raw_low_pcode)
+                    if (raw.instruction_address.space.name() == access.instruction_address_space &&
+                        raw.instruction_address.offset == access.instruction_address &&
+                        raw.operation.opcode ==
+                            (access.direction == MemoryAccessDirection::read ? PcodeOpcode::load : PcodeOpcode::store))
+                        raw_accesses.push_back(&raw);
+                if (raw_accesses.empty())
+                    continue;
+                const auto* raw_access = raw_accesses.front();
+                /// Reads the byte width from one Low-Pcode access without confusing the selector with its value.
+                /// @param operation Exact raw LOAD or STORE operation to inspect.
+                /// @return Load output or final store-input width, or no value for malformed operands.
+                const auto raw_access_width = [&](const PcodeOp& operation) -> std::optional<std::uint32_t> {
+                    if (access.direction == MemoryAccessDirection::read)
+                        return operation.output ? std::optional<std::uint32_t>{operation.output->size} : std::nullopt;
+                    return operation.inputs.size() >= 2U ? std::optional<std::uint32_t>{operation.inputs.back().size}
+                                                         : std::nullopt;
+                };
+                const auto expected_access_width = raw_access_width(raw_access->operation);
+                if (!expected_access_width || *expected_access_width != *access.access_width_bytes ||
+                    raw_access->operation.memory_space != expression.memory_space ||
+                    raw_access->operation.inputs.empty())
+                    continue;
+                // Some providers repeat one raw LOAD to model flag effects; accept repeats only when each names
+                // the exact same address storage, memory space, and byte width as the selected operation.
+                const bool all_raw_accesses_are_equivalent = std::ranges::all_of(raw_accesses, [&](const auto* raw) {
+                    const auto width = raw_access_width(raw->operation);
+                    return width && *width == *expected_access_width &&
+                           raw->operation.memory_space == raw_access->operation.memory_space &&
+                           !raw->operation.inputs.empty() &&
+                           raw->operation.inputs.front() == raw_access->operation.inputs.front();
+                });
+                if (!all_raw_accesses_are_equivalent)
+                    continue;
+                if (raw_copy->instruction_address.space != body.entry.space ||
+                    alias_call->instruction_address.space != body.entry.space ||
+                    raw_access->instruction_address.space != body.entry.space)
+                    continue;
+                const bool contains_control_transfer =
+                    std::ranges::any_of(data_flow_graph.raw_low_pcode, [&](const auto& raw) {
+                        if (raw.instruction_address.space != body.entry.space ||
+                            raw.instruction_address.offset < body.entry.offset ||
+                            std::tie(raw.instruction_address.offset, raw.operation_ordinal) >=
+                                std::tie(raw_access->instruction_address.offset, raw_access->operation_ordinal))
+                            return false;
+                        return raw.operation.opcode == PcodeOpcode::branch ||
+                               raw.operation.opcode == PcodeOpcode::cbranch ||
+                               raw.operation.opcode == PcodeOpcode::branch_ind ||
+                               raw.operation.opcode == PcodeOpcode::return_op;
+                    });
+                if (contains_control_transfer)
+                    continue;
+                if (!std::ranges::any_of(body.body_ranges,
+                                         [&](const auto& range) {
+                                             return range.start <= raw_access->instruction_address.offset &&
+                                                    raw_access->instruction_address.offset < range.end_exclusive;
+                                         }) ||
+                    std::tie(alias_call->instruction_address.offset, alias_call->operation_ordinal) >=
+                        std::tie(raw_access->instruction_address.offset, raw_access->operation_ordinal))
+                    continue;
+                // Do not let the ABI-preserved CALL contract hide an intervening raw write to the saved pointer.
+                bool alias_overwritten{};
+                for (const auto& raw : data_flow_graph.raw_low_pcode) {
+                    if (++raw_alias_write_checks > maximum_raw_alias_write_checks) {
+                        inference.evidence_complete = false;
+                        inference.budget_exceeded = true;
+                        inference.candidates.clear();
+                        return inference;
+                    }
+                    if (&raw == raw_copy || raw.instruction_address.space != raw_access->instruction_address.space ||
+                        std::tie(raw.instruction_address.offset, raw.operation_ordinal) <=
+                            std::tie(raw_copy->instruction_address.offset, raw_copy->operation_ordinal) ||
+                        std::tie(raw.instruction_address.offset, raw.operation_ordinal) >=
+                            std::tie(raw_access->instruction_address.offset, raw_access->operation_ordinal) ||
+                        !raw.operation.output)
+                        continue;
+                    const auto& written = *raw.operation.output;
+                    if (written.space != preserved_storage.space || written.size == 0U ||
+                        preserved_storage.size == 0U ||
+                        written.offset > std::numeric_limits<std::uint64_t>::max() - written.size ||
+                        preserved_storage.offset > std::numeric_limits<std::uint64_t>::max() - preserved_storage.size)
+                        continue;
+                    const auto written_end = written.offset + written.size;
+                    const auto preserved_end = preserved_storage.offset + preserved_storage.size;
+                    if (written.offset < preserved_end && preserved_storage.offset < written_end) {
+                        alias_overwritten = true;
+                        break;
+                    }
+                }
+                if (alias_overwritten)
+                    continue;
+            }
             const auto operation =
                 std::ranges::find(data_flow_graph.operations, access.operation_id, &HighPcodeOperation::id);
             if (operation == data_flow_graph.operations.end() || !operation->parent_block ||
@@ -1659,180 +1934,23 @@ namespace recode::core {
     const HypothesisId& body_hypothesis_id, const FunctionBodyHypothesisPayload& body,
     const HypothesisId& data_flow_hypothesis_id, const HighControlFlowGraphPayload& control_flow_graph,
     const FunctionDataFlowGraphPayload& data_flow_graph, ScopeRef scope, std::size_t maximum_accesses = 100'000U) {
-    if (body_hypothesis_id.empty() || data_flow_hypothesis_id.empty() || maximum_accesses == 0U ||
-        maximum_accesses > 100'000U)
-        return std::unexpected(
-            Error::make(DiagnosticCode::invalid_argument,
-                        "Function-entry field inference needs exact owners and a valid access bound"));
-    if (data_flow_graph.high_cfg_digest.empty() ||
-        data_flow_graph.export_fingerprint != control_flow_graph.export_fingerprint)
-        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
-                                           "Function-entry field inference requires a matching CFG/DFG export"));
-
-    const auto entry_block = std::ranges::find_if(control_flow_graph.blocks, [&](const auto& block) {
-        return block.entry_address && *block.entry_address == body.entry.offset &&
-               block.address_space == body.entry.space.name();
-    });
-    if (entry_block == control_flow_graph.blocks.end())
-        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
-                                           "The retained High CFG has no block at the exact body entry"));
-
-    const auto accesses = derive_memory_access_observations(data_flow_hypothesis_id.value(), data_flow_graph.values,
-                                                            data_flow_graph.operations);
-    if (!accesses)
-        return std::unexpected(accesses.error());
-    AbiCallEndpointStructFieldInference inference;
-    inference.access_observation_count = accesses->size();
-    if (accesses->size() > maximum_accesses) {
-        inference.evidence_complete = false;
-        inference.budget_exceeded = true;
-        return inference;
-    }
-    if (data_flow_graph.abi_high_value_binding_budget_exceeded ||
-        data_flow_graph.abi_register_inputs.convention_mapping_budget_exceeded ||
-        data_flow_graph.abi_register_inputs.analysis_budget_exceeded ||
-        !data_flow_graph.abi_register_inputs.body_instructions_complete ||
-        data_flow_graph.abi_register_inputs.convention_profiles.empty()) {
-        inference.evidence_complete = false;
-        inference.budget_exceeded = data_flow_graph.abi_high_value_binding_budget_exceeded ||
-                                    data_flow_graph.abi_register_inputs.convention_mapping_budget_exceeded ||
-                                    data_flow_graph.abi_register_inputs.analysis_budget_exceeded;
-        return inference;
-    }
-
-    for (const auto& input : data_flow_graph.abi_high_value_candidates) {
-        if (input.slot_observation_index >= data_flow_graph.abi_register_inputs.register_slot_observations.size())
-            return std::unexpected(
-                Error::make(DiagnosticCode::event_corrupt, "A DFG ABI-use row names a missing entry-slot observation"));
-        const auto& slot = data_flow_graph.abi_register_inputs.register_slot_observations[input.slot_observation_index];
-        if (slot.site != AbiRegisterSlotObservationSite::function_entry_input)
-            continue;
-        if (input.control_flow_overapproximated || slot.control_flow_overapproximated ||
-            slot.value_class != AbiValueClass::integer_or_pointer || slot.entry_backed_pieces.empty())
-            continue;
-        const auto profile = abi_call_endpoints_detail::profile_for(data_flow_graph, slot.profile_id);
-        const auto value = std::ranges::find(data_flow_graph.values, input.high_value_id, &HighPcodeValue::id);
-        const auto use =
-            std::ranges::find(data_flow_graph.operations, input.high_operation_id, &HighPcodeOperation::id);
-        if (!profile)
-            return std::unexpected(
-                Error::make(DiagnosticCode::resource_mismatch,
-                            "A function-entry ABI slot references an unavailable convention profile"));
-        if (value == data_flow_graph.values.end() || use == data_flow_graph.operations.end() ||
-            input.input_ordinal >= use->input_values.size() ||
-            use->input_values[input.input_ordinal] != input.high_value_id)
-            return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
-                                               "An entry ABI-use row is not backed by its exact High operation input"));
-        if (slot.slot_storage.size == 0U || slot.slot_storage.size != value->width_bytes)
-            continue;
-
-        const auto covers_complete_slot = [&](std::vector<StorageLocation> pieces) {
-            if (slot.slot_storage.size > std::numeric_limits<std::uint64_t>::max() - slot.slot_storage.offset)
-                return false;
-            std::ranges::sort(pieces, [](const auto& left, const auto& right) {
-                return std::tie(left.space, left.offset, left.size) < std::tie(right.space, right.offset, right.size);
-            });
-            auto next = slot.slot_storage.offset;
-            for (const auto& piece : pieces) {
-                if (piece.space != slot.slot_storage.space || piece.size == 0U || piece.offset != next ||
-                    piece.size > slot.slot_storage.offset + slot.slot_storage.size - next)
-                    return false;
-                next += piece.size;
-            }
-            return next == slot.slot_storage.offset + slot.slot_storage.size;
-        };
-        if (!covers_complete_slot(slot.entry_backed_pieces) || !covers_complete_slot(input.matched_storage_pieces))
-            continue;
-
-        const auto type_subject =
-            abi_call_endpoint_callee_type_subject(body_hypothesis_id, slot.profile_id, slot.ordinal, slot.value_class);
-        for (const auto& access : *accesses) {
-            const auto operation =
-                std::ranges::find(data_flow_graph.operations, access.operation_id, &HighPcodeOperation::id);
-            if (operation == data_flow_graph.operations.end())
-                return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
-                                                   "A memory observation has no exact High operation owner"));
-            if (!operation->parent_block || *operation->parent_block != entry_block->id)
-                continue;
-            if (!access.address_expression) {
-                if (access.address_value_id == input.high_value_id) {
-                    inference.evidence_complete = false;
-                    inference.candidates.clear();
-                    return inference;
-                }
-                continue;
-            }
-            const auto& expression = *access.address_expression;
-            if (expression.graph_scope != data_flow_hypothesis_id.value())
-                return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
-                                                   "An entry memory access escaped its exact DFG identity"));
-            const auto root_term =
-                std::ranges::find(expression.terms, input.high_value_id, &MemoryExpressionTerm::value_id);
-            if (root_term == expression.terms.end() || !access.access_width_bytes || *access.access_width_bytes == 0U ||
-                !expression.memory_space || expression.pointer_width_bytes != value->width_bytes ||
-                expression.terms.size() != 1U || root_term->coefficient != 1U ||
-                root_term->atom_kind != MemoryExpressionAtomKind::value)
-                continue;
-            const auto displacement = memory_expression_signed_displacement(expression);
-            if (!displacement || *displacement < 0)
-                continue;
-
-            auto field_record = create_struct_field_hypothesis_record(
-                StructFieldHypothesisPayload{type_subject,
-                                             static_cast<std::uint64_t>(*displacement),
-                                             *access.access_width_bytes,
-                                             std::nullopt,
-                                             std::nullopt,
-                                             GuardPrecision::exact,
-                                             {}},
-                scope);
-            if (!field_record)
-                return std::unexpected(field_record.error());
-            auto candidate = std::ranges::find(inference.candidates, field_record->id,
-                                               [](const auto& row) { return row.hypothesis.id; });
-            if (candidate == inference.candidates.end()) {
-                inference.candidates.push_back(AbiCallEndpointStructFieldCandidate{std::move(*field_record), {}, {}});
-                candidate = std::prev(inference.candidates.end());
-            } else if (candidate->hypothesis.canonical_key != field_record->canonical_key) {
-                return std::unexpected(Error::make(DiagnosticCode::conflict,
-                                                   "Distinct entry field payloads share one field hypothesis ID"));
-            }
-            const std::string recipe_key =
-                std::string{function_entry_struct_field_rule_version} + ":" + body_hypothesis_id.value() + ":" +
-                data_flow_hypothesis_id.value() + ":" + data_flow_graph.export_fingerprint + ":" + slot.profile_id +
-                ":" + std::to_string(slot.ordinal) + ":" +
-                std::string{abi_call_endpoints_detail::class_token(slot.value_class)} + ":" +
-                std::to_string(access.operation_id) + ":" + std::string{memory_access_direction_name(access.direction)};
-            auto derivation = DerivationRecord::create(candidate->hypothesis.id, recipe_key,
-                                                       {body_hypothesis_id, data_flow_hypothesis_id}, scope);
-            if (std::ranges::find(candidate->derivations, derivation.id, &DerivationRecord::id) ==
-                candidate->derivations.end())
-                candidate->derivations.push_back(std::move(derivation));
-            candidate->access_operation_ids.push_back(access.operation_id);
-        }
-    }
-    for (auto& candidate : inference.candidates) {
-        std::ranges::sort(candidate.derivations, {}, &DerivationRecord::id);
-        std::ranges::sort(candidate.access_operation_ids);
-        candidate.access_operation_ids.erase(
-            std::unique(candidate.access_operation_ids.begin(), candidate.access_operation_ids.end()),
-            candidate.access_operation_ids.end());
-    }
-    if (!inference.evidence_complete)
-        inference.candidates.clear();
-    return inference;
+    // The durable validator must run the same alias reconstruction and ambiguity checks as the publisher; maintaining
+    // a second scan here previously dropped preserved-register INDIRECT candidates during read-back validation.
+    return derive_function_entry_struct_fields(body_hypothesis_id, body, data_flow_hypothesis_id, control_flow_graph,
+                                               data_flow_graph, std::move(scope), maximum_accesses);
 }
 
-/// Re-derives one function-entry field recipe against its exact body, CFG, and DFG witnesses.
+/// Re-derives one function-entry field recipe using the same bounded evidence scan as its producer.
 /// @param field_record Immutable field conclusion carried by the event being validated.
 /// @param derivation Support recipe whose premises and producer key must match one real access operation.
-/// @param body_hypothesis_id Exact function body candidate that defines the stable ABI-slot subject.
+/// @param body_hypothesis_id Exact body candidate that defines the stable ABI-slot subject.
 /// @param body Decoded body payload naming the exact function-entry address.
-/// @param data_flow_hypothesis_id Exact DFG hypothesis owning the access and ABI-input observations.
+/// @param data_flow_hypothesis_id Exact DFG identity owning the access and ABI-input observations.
 /// @param control_flow_graph Decoded High CFG paired to this DFG.
 /// @param data_flow_graph Decoded High DFG that must reproduce the field and access operation.
 /// @param scope Resource scope expected for both field and recipe.
-/// @return Success only when the exact field and one independent entry-access derivation are re-produced.
+/// @return Success only when the field and one independent entry-access derivation are reproduced exactly.
+/// @errors Returns a resource mismatch for a forged conclusion, missing evidence, or a mismatched recipe.
 Result<void> validate_function_entry_struct_field_derivation_against_graph(
     const HypothesisRecord& field_record, const DerivationRecord& derivation, const HypothesisId& body_hypothesis_id,
     const FunctionBodyHypothesisPayload& body, const HypothesisId& data_flow_hypothesis_id,
@@ -1851,10 +1969,22 @@ Result<void> validate_function_entry_struct_field_derivation_against_graph(
     const auto field = std::ranges::find(inferred->candidates, field_record.id,
                                          [](const auto& candidate) { return candidate.hypothesis.id; });
     if (field == inferred->candidates.end() || field->hypothesis.canonical_key != field_record.canonical_key ||
-        field->hypothesis.identity != field_record.identity)
-        return std::unexpected(Error::make(
-            DiagnosticCode::resource_mismatch,
-            "A function-entry field recipe differs from exact pointer-width input and entry-block memory evidence"));
+        field->hypothesis.identity != field_record.identity) {
+        std::string diagnostic{"A function-entry field recipe differs from exact pointer-width input and "
+                               "entry-block memory evidence (conclusion="};
+        diagnostic.append(field_record.id.value());
+        diagnostic.append(", reproduced=");
+        if (inferred->candidates.empty()) {
+            diagnostic.append("none");
+        } else {
+            for (std::size_t index = 0U; index < inferred->candidates.size(); ++index) {
+                if (index != 0U)
+                    diagnostic.push_back(',');
+                diagnostic.append(inferred->candidates[index].hypothesis.id.value());
+            }
+        }
+        return std::unexpected(Error::make(DiagnosticCode::resource_mismatch, std::move(diagnostic)));
+    }
     const auto expected_derivation = std::ranges::find(field->derivations, derivation.id, &DerivationRecord::id);
     if (expected_derivation == field->derivations.end() || *expected_derivation != derivation)
         return std::unexpected(

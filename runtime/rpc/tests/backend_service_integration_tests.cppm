@@ -138,6 +138,30 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
     }
 }
 
+/// Writes one generated semantic scenario report and compares its complete bytes with the reviewed RPC golden.
+/// @param report_name Stable report filename stem without a directory or extension.
+/// @param report Complete deterministic English Markdown generated from the production endpoint result.
+void expect_hypothesis_rpc_report(std::string_view report_name, const std::string& report) {
+    const auto generated_directory = std::filesystem::path{RECODE_RUNTIME_RPC_TEST_OUTPUT_DIR};
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(generated_directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    const auto generated_path = generated_directory / (std::string{report_name} + ".md");
+    std::ofstream generated(generated_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(generated) << "Could not write generated RPC report " << generated_path.string();
+    generated.write(report.data(), static_cast<std::streamsize>(report.size()));
+    generated.close();
+    ASSERT_TRUE(generated) << "Could not finish generated RPC report " << generated_path.string();
+
+    const auto golden_path =
+        std::filesystem::path{RECODE_RUNTIME_RPC_TEST_SOURCE_DIR} / "reports" / (std::string{report_name} + ".md");
+    std::ifstream golden(golden_path, std::ios::binary);
+    ASSERT_TRUE(golden) << "Reviewed hypothesis RPC report is missing: " << golden_path.string();
+    const std::string expected{std::istreambuf_iterator<char>{golden}, std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(report, expected) << "Complete hypothesis RPC report differs from its reviewed baseline. Generated: "
+                                << generated_path.string();
+}
+
 /// Returns the first generated type summary with the requested stable ID.
 /// @param summaries Type summary values searched for the requested identity.
 /// @param id Stable identity of the item to look up or change.
@@ -463,6 +487,36 @@ private:
     return std::filesystem::is_regular_file(marker_path, error) && !error;
 }
 #endif
+
+/// Owns a temporary project directory for one isolated real-backend RPC integration scenario.
+class ScopedRpcProjectDirectory final {
+public:
+    /// Creates the path that a local BackendService project will own until cleanup.
+    /// @param path Unique project root retained for this test's service lifetime.
+    explicit ScopedRpcProjectDirectory(std::filesystem::path path) : path_{std::move(path)} {
+        std::error_code error;
+        std::filesystem::create_directories(path_, error);
+        if (error)
+            throw std::runtime_error("Unable to create RPC hypothesis project directory: " + error.message());
+    }
+
+    /// Makes retained files writable and removes the temporary project after its service has been destroyed.
+    ~ScopedRpcProjectDirectory() {
+        make_tree_writable(path_);
+        std::error_code error;
+        std::filesystem::remove_all(path_, error);
+    }
+
+    /// Prevents two cleanup owners from deleting the same project tree.
+    ScopedRpcProjectDirectory(const ScopedRpcProjectDirectory&) = delete;
+
+    /// Prevents assignment from replacing an owned project path.
+    ScopedRpcProjectDirectory& operator=(const ScopedRpcProjectDirectory&) = delete;
+
+private:
+    /// Retains the one temporary project root owned by this test.
+    std::filesystem::path path_;
+};
 
 /// Removes one persisted listing marker when a live mapping integration test exits early.
 class ListingBreakpointCleanup final {
@@ -889,6 +943,122 @@ protected:
     /// Number of project reopen operations recorded by the fixture.
     inline static std::uint32_t reopen_count_{};
 };
+
+/// Verifies that a native function-entry field appears in function scope through evidence, even though it has no
+/// owners.
+TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedStructFieldEvidence) {
+    const std::filesystem::path fixture{RECODE_RUNTIME_RPC_HYPOTHESIS_FIXTURE_PATH};
+    ASSERT_TRUE(std::filesystem::is_regular_file(fixture)) << "The no-PDB hypothesis F01 fixture was not built";
+    const auto project_root = std::filesystem::temp_directory_path() /
+                              ("recode-rpc-hypothesis-field-list-" +
+                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService field_service;
+    const auto created = field_service.handle(
+        "project/create", object({{"project", object({{"id", "rpc-hypothesis-field-list-project"},
+                                                      {"name", "RPC hypothesis field-list integration"},
+                                                      {"rootPath", project_root.string()},
+                                                      {"binaryPath", fixture.string()},
+                                                      {"architecture", "x86-64"},
+                                                      {"compiler", "windows-msvc"},
+                                                      {"analysisComplete", false}})}}));
+    ASSERT_EQ(created.at("state").string(), "open");
+
+    const auto catalog = field_service.handle("analysis/catalog", object({}));
+    JsonValue::Array analyzer_ids;
+    for (const auto& analyzer : catalog.array())
+        analyzer_ids.emplace_back(analyzer.at("id").string());
+    ASSERT_FALSE(analyzer_ids.empty());
+    const auto analysis = field_service.handle("analysis/start", object({{"analyzerIds", JsonValue{analyzer_ids}}}));
+    EXPECT_EQ(analysis.at("status").string(), "completed");
+
+    const auto workspace = field_service.handle("workspace/load", object({}));
+    std::optional<std::string> field_function_id;
+    for (const auto& function : workspace.at("functions").array()) {
+        const auto detail = field_service.handle("function/get", object({{"functionId", function.at("id").string()}}));
+        if (detail.at("name").string() == "hypothesis_f01_entry_field") {
+            field_function_id = function.at("id").string();
+            break;
+        }
+    }
+    ASSERT_TRUE(field_function_id) << "The exported F01 entry-pointer function was not discovered";
+    const auto candidates = field_service.handle("function/candidates", object({{"functionId", *field_function_id}}));
+    // The field fixture is explicitly uncalled; choose its independently discovered eligible body candidate.
+    const auto selected_candidate = std::ranges::find_if(
+        candidates.at("candidates").array(), [](const auto& candidate) { return candidate.at("eligible").boolean(); });
+    ASSERT_NE(selected_candidate, candidates.at("candidates").array().end());
+    const auto decompiled = field_service.handle(
+        "decompiler/candidateGet", object({{"candidateId", selected_candidate->at("candidateId").string()}}));
+    ASSERT_EQ(decompiled.at("status").string(), "complete");
+    ASSERT_TRUE(decompiled.at("graphHypotheses").is_object());
+    const auto dfg_id = decompiled.at("graphHypotheses").at("dataFlowId").string();
+
+    // Fetch one bounded function-scope page, carrying only a validated continuation cursor when present.
+    // @param cursor Optional cursor returned by the preceding hypothesis/list page.
+    // @return The RPC response for this candidate's function-scoped hypothesis list.
+    const auto request_list_page = [&](std::optional<std::string_view> cursor) {
+        JsonValue::Object request{
+            {"scope",
+             object({{"type", "function"}, {"functionHypothesisId", selected_candidate->at("candidateId").string()}})},
+            {"pageSize", std::int64_t{48}}};
+        if (cursor)
+            request.emplace("cursor", std::string{*cursor});
+        return field_service.handle("hypothesis/list", JsonValue{std::move(request)});
+    };
+    auto field_list_page = request_list_page(std::nullopt);
+    std::optional<JsonValue> field_row;
+    // Follow every list page because the exact field row can sort after other owned graph evidence.
+    for (;;) {
+        for (const auto& row : field_list_page.at("items").array())
+            if (row.at("kind").string().starts_with("StructFieldHypothesis")) {
+                field_row = row;
+                break;
+            }
+        if (field_row || field_list_page.at("nextCursor").is_null())
+            break;
+        field_list_page = request_list_page(field_list_page.at("nextCursor").string());
+    }
+    ASSERT_TRUE(field_row) << "Function-scoped hypotheses omitted the field derived from the exact DFG evidence";
+    const auto field_payload = core::decode_struct_field_hypothesis_payload(
+        decode_base64_page(field_row->at("payloadPreviewBase64").string()));
+    ASSERT_TRUE(field_payload) << (field_payload ? "" : field_payload.error().message);
+    EXPECT_EQ(field_payload->byte_offset, 0x18U);
+    EXPECT_EQ(field_payload->storage_width_bytes, 4U);
+    EXPECT_FALSE(field_payload->field_type);
+    EXPECT_TRUE(field_row->at("ownerReferences").array().empty());
+    EXPECT_EQ(field_row->at("scopeRelation").string(), "evidence");
+    const auto& evidence_references = field_row->at("scopeEvidenceReferences").array();
+    // The field is visible because its proof cites this DFG, not because it was made a mandatory owner.
+    EXPECT_TRUE(
+        std::ranges::any_of(evidence_references, [&](const auto& reference) { return reference.string() == dfg_id; }));
+    EXPECT_TRUE(field_row->at("ownerDepth").is_null());
+
+    std::ostringstream report;
+    report << "# HYP-RPC-LIST-FIELD-01: function list includes field evidence\n\n"
+           << "An exported, uncalled no-PDB function reads and stores a four-byte value at `param_1 + 0x18`. The field "
+              "proposition has no mandatory owner references; its support recipe cites the exact body and DFG. A "
+              "function list must still make the result discoverable while showing the evidence association separately "
+              "from ownership.\n\n"
+           << "## Observed function-scope row\n\n| Property | Result |\n|---|---|\n"
+           << "| Field proposition | `StructFieldHypothesis.v1` |\n"
+           << "| Byte offset | `0x" << std::format("{:x}", field_payload->byte_offset) << "` |\n"
+           << "| Storage width | " << field_payload->storage_width_bytes << " bytes |\n"
+           << "| Member type | unknown |\n"
+           << "| Mandatory owner references | " << field_row->at("ownerReferences").array().size() << " |\n"
+           << "| Function-list relation | `" << field_row->at("scopeRelation").string() << "` |\n"
+           << "| Exact DFG appears among evidence references | "
+           << (std::ranges::any_of(evidence_references,
+                                   [&](const auto& reference) { return reference.string() == dfg_id; })
+                   ? "yes"
+                   : "no")
+           << " |\n"
+           << "| Owner depth | not applicable to an evidence-only row |\n\n"
+           << "## Contract boundary\n\n"
+           << "The row remains a type-unknown observation. Its proof-evidence link makes it visible in the selected "
+              "function's exploration view without converting that link into a mandatory owner.\n";
+    expect_hypothesis_rpc_report("function-list-field-evidence", report.str());
+    EXPECT_EQ(field_service.handle("project/close", object({})).at("state").string(), "closed");
+}
 
 /// Verifies the pre-project readiness snapshot and lifecycle errors without loading a second fixture.
 TEST_F(BackendServiceIntegrationTest, ReadinessAndInvalidLifecycleRequests) {
@@ -1543,7 +1713,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     }
     EXPECT_EQ(static_cast<std::int64_t>(assembled_graph_payload.size()), first_graph_page.at("payloadBytes").integer());
     const auto decoded_graph_payload = JsonValue::parse(assembled_graph_payload);
-    EXPECT_EQ(decoded_graph_payload.at("exportFingerprint").string(),
+    // The retained graph carries a semantic content digest; the result DTO separately reports producer provenance.
+    EXPECT_NE(decoded_graph_payload.at("exportFingerprint").string(),
               graph_hypotheses.at("exportFingerprint").string());
 
     // Direct explanations keep mandatory owner links separate from proof premises and expose live activation tags.
@@ -3141,6 +3312,146 @@ TEST_F(BackendServiceIntegrationTest, GeneratedRuntimePatchFunctionHasNoDefaultC
     EXPECT_EQ(source_signature.find("default"), std::string::npos) << source_signature;
     EXPECT_EQ(header_signature.find("default"), std::string::npos) << header_signature;
     EXPECT_NE(source.find("FUN_140001AF0("), std::string::npos) << source;
+}
+
+/// Verifies the real 0x140001B00 entry-pointer load is discoverable through its function-scoped hypothesis list.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchEntryFieldAppearsInFunctionHypothesisList) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140001B00");
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    const auto candidates = service().handle("function/candidates", object({{"functionId", function_id}}));
+    const auto selected_candidate = std::ranges::find_if(
+        candidates.at("candidates").array(), [](const auto& candidate) { return candidate.at("eligible").boolean(); });
+    ASSERT_NE(selected_candidate, candidates.at("candidates").array().end());
+
+    // CandidateGet runs the normal completion publication path before the read-only list query examines evidence.
+    const auto decompiled = service().handle("decompiler/candidateGet",
+                                             object({{"candidateId", selected_candidate->at("candidateId").string()}}));
+    ASSERT_EQ(decompiled.at("status").string(), "complete");
+    const auto& graph_hypotheses = decompiled.at("graphHypotheses");
+    ASSERT_TRUE(graph_hypotheses.is_object()) << decompiled.stringify();
+    const auto dfg_id = graph_hypotheses.at("dataFlowId").string();
+
+    // Page the bounded closure for this exact field; other valid entry accesses may sort before it by stable ID.
+    const auto request_list_page = [&](std::optional<std::string_view> cursor) {
+        JsonValue::Object request{
+            {"scope",
+             object({{"type", "function"}, {"functionHypothesisId", selected_candidate->at("candidateId").string()}})},
+            {"pageSize", std::int64_t{48}}};
+        if (cursor)
+            request.emplace("cursor", std::string{*cursor});
+        return service().handle("hypothesis/list", JsonValue{std::move(request)});
+    };
+    auto list_page = request_list_page(std::nullopt);
+    std::optional<JsonValue> field_row;
+    for (;;) {
+        for (const auto& row : list_page.at("items").array()) {
+            if (!row.at("kind").string().starts_with("StructFieldHypothesis"))
+                continue;
+            const auto candidate_payload = core::decode_struct_field_hypothesis_payload(
+                decode_base64_page(row.at("payloadPreviewBase64").string()));
+            if (candidate_payload && candidate_payload->byte_offset == 0x10U &&
+                candidate_payload->storage_width_bytes == 4U) {
+                field_row = row;
+                break;
+            }
+        }
+        if (field_row || list_page.at("nextCursor").is_null())
+            break;
+        list_page = request_list_page(list_page.at("nextCursor").string());
+    }
+    if (!field_row) {
+        // Preserve the exact evidence surfaces in failure output to distinguish a missed producer from a list bug.
+        // @param hypothesis_id Graph proposition ID whose retained rows will be printed for diagnosis.
+        // @param section Typed graph section to request, such as ABI slots or memory accesses.
+        // @return One bounded revision-pinned graph page for the requested immutable hypothesis.
+        const auto read_graph_page = [&](std::string_view hypothesis_id, std::string_view section) {
+            return service().handle("hypothesis/graph/page", object({{"hypothesisId", std::string{hypothesis_id}},
+                                                                     {"section", std::string{section}},
+                                                                     {"pageSize", std::int64_t{64}}}));
+        };
+        const auto graph_payload_page = service().handle(
+            "hypothesis/get", object({{"hypothesisId", dfg_id}, {"maxBytes", std::int64_t{1'048'576}}}));
+        const auto decoded_dfg = core::decode_function_data_flow_graph_payload(
+            decode_base64_page(graph_payload_page.at("payloadChunkBase64").string()));
+        const auto body_payload_page =
+            service().handle("hypothesis/get", object({{"hypothesisId", selected_candidate->at("candidateId").string()},
+                                                       {"maxBytes", std::int64_t{1'048'576}}}));
+        const auto decoded_body = core::decode_function_body_hypothesis_payload(
+            decode_base64_page(body_payload_page.at("payloadChunkBase64").string()));
+        const auto cfg_payload_page =
+            service().handle("hypothesis/get", object({{"hypothesisId", graph_hypotheses.at("highCfgId").string()},
+                                                       {"maxBytes", std::int64_t{1'048'576}}}));
+        const auto decoded_cfg = core::decode_high_control_flow_graph_payload(
+            decode_base64_page(cfg_payload_page.at("payloadChunkBase64").string()));
+        std::string direct_inference_summary{"DFG payload unavailable"};
+        if (decoded_dfg && decoded_body && decoded_cfg) {
+            std::ostringstream summary;
+            for (const auto& profile : decoded_dfg->abi_register_inputs.convention_profiles)
+                summary << "profile=" << profile.id << " preservedRDI="
+                        << (std::ranges::find(profile.callee_preserved_registers,
+                                              core::StorageLocation{"register", 24U, 8U}) !=
+                            profile.callee_preserved_registers.end());
+            const auto inference = core::derive_function_entry_struct_fields(
+                core::HypothesisId{selected_candidate->at("candidateId").string()}, *decoded_body,
+                core::HypothesisId{dfg_id}, *decoded_cfg, *decoded_dfg, {}, 100U);
+            if (inference)
+                summary << " directFieldCandidates=" << inference->candidates.size()
+                        << " evidenceComplete=" << inference->evidence_complete
+                        << " budgetExceeded=" << inference->budget_exceeded;
+            else
+                summary << " directInferenceError=" << inference.error().message;
+            direct_inference_summary = summary.str();
+        } else {
+            direct_inference_summary = decoded_dfg ? "body or CFG decode failed" : decoded_dfg.error().message;
+        }
+        ADD_FAILURE() << "The +0x10 access was not visible in the function-scoped hypothesis list. Source:\n"
+                      << "Captured ABI profile: " << direct_inference_summary << "\n"
+                      << decompiled.at("source").string() << "\nEntry ABI slots:\n"
+                      << read_graph_page(dfg_id, "abiRegisterSlots").stringify() << "\nHigh ABI uses:\n"
+                      << read_graph_page(dfg_id, "abiHighValueCandidates").stringify() << "\nMemory accesses:\n"
+                      << read_graph_page(dfg_id, "memoryAccesses").stringify() << "\nABI input observations:\n"
+                      << read_graph_page(dfg_id, "abiRegisterInputs").stringify() << "\nSelected High values:\n"
+                      << read_graph_page(dfg_id, "values").stringify() << "\nRaw Low-Pcode:\n"
+                      << read_graph_page(dfg_id, "rawLowPcode").stringify() << "\nHigh operations:\n"
+                      << read_graph_page(dfg_id, "operations").stringify() << "\nCFG blocks:\n"
+                      << read_graph_page(graph_hypotheses.at("highCfgId").string(), "controlFlowBlocks").stringify();
+        return;
+    }
+    const auto field_payload = core::decode_struct_field_hypothesis_payload(
+        decode_base64_page(field_row->at("payloadPreviewBase64").string()));
+    ASSERT_TRUE(field_payload) << (field_payload ? "" : field_payload.error().message);
+    EXPECT_EQ(field_payload->byte_offset, 0x10U);
+    EXPECT_EQ(field_payload->storage_width_bytes, 4U);
+    EXPECT_FALSE(field_payload->field_type);
+    EXPECT_TRUE(field_row->at("ownerReferences").array().empty());
+    EXPECT_EQ(field_row->at("scopeRelation").string(), "evidence");
+    EXPECT_TRUE(field_row->at("ownerDepth").is_null());
+    const auto& evidence_references = field_row->at("scopeEvidenceReferences").array();
+    EXPECT_TRUE(
+        std::ranges::any_of(evidence_references, [&](const auto& reference) { return reference.string() == dfg_id; }));
+
+    std::ostringstream report;
+    report
+        << "# HYP-RPC-LIST-B00-01: runtime-patch entry field is discoverable\n\n"
+        << "The real runtime-patch function at `" << function.at("entry").string()
+        << "` reads a four-byte value from its entry pointer at `+0x10`. Candidate decompilation publishes the exact "
+           "DFG, and function-scoped listing must return the type-unknown field even though its proof is an evidence "
+           "link rather than a required owner.\n\n"
+        << "## Observed list row\n\n| Property | Result |\n|---|---|\n"
+        << "| Function entry | `" << function.at("entry").string() << "` |\n"
+        << "| Field byte offset | `0x" << std::format("{:x}", field_payload->byte_offset) << "` |\n"
+        << "| Storage width | " << field_payload->storage_width_bytes << " bytes |\n"
+        << "| Member type | unknown |\n"
+        << "| Mandatory owner count | " << field_row->at("ownerReferences").array().size() << " |\n"
+        << "| List relation | `" << field_row->at("scopeRelation").string() << "` |\n"
+        << "| Exact DFG linked as evidence | yes |\n"
+        << "| Owner depth | not applicable |\n\n"
+        << "## Interpretation\n\n"
+        << "The backend produces and exposes the field candidate. A frontend list filtered to control-flow graphs can "
+           "still hide this different hypothesis kind; choosing the all-kinds or StructField filter makes the row "
+           "visible.\n";
+    expect_hypothesis_rpc_report("runtime-patch-entry-field-list", report.str());
 }
 
 /// Verifies global declarations, per-function imports, and rename propagation across every use.
