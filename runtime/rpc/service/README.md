@@ -29,6 +29,12 @@ request lock. Generated-source algorithms live in the `source/` child package.
   create, close, and initialization endpoint orchestration. It accepts current
   snapshots and narrow lifecycle callbacks; project resource ownership remains
   with `BackendService`.
+- [`runtime_patch.cppm`](runtime_patch.cppm) owns editable runtime-patch source
+  and snapshot-test adapter creation. It receives analyzed function identity
+  from `BackendService`, installs SDK assets from the backend's own source
+  checkout into the active project, preserves existing user-owned files, and
+  reports bounded failure-stage labels to the RPC handler for correlated
+  diagnostics without adding paths or source payloads to telemetry.
 - [`types.cppm`](types.cppm) owns type and generated-file DTOs, descriptor
   validation, CRUD, impact queries, member rebinding, and source-mutation
   responses. It commits canonical changes through `ProjectFacade` and asks the

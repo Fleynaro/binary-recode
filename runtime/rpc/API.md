@@ -136,7 +136,7 @@ Each live launch/attach and trace open owns a separate opaque `sessionId`, so mu
 | `debug/session/continue` | `{ sessionId }` | `DebugOperationResult` immediately acknowledges the nonblocking continuation. Completion arrives later through `debug/event` on stdio or as an `operationCompleted` entry from `debug/session/events`. |
 | `debug/session/pause` | `{ sessionId }` | `DebugStopReason` after the target has stopped. |
 | `debug/session/step` | `{ sessionId, action?, count?, sourceLevel? }`; action is `into`, `over`, `out`, `forward`, or `back`. For live native PDB frames, `sourceLevel: true` applies DbgEng source-line stepping to `into` or `over`; other live steps retain instruction behavior. Replay `over` steps one selected-thread instruction; for a call, it tracks nested call/return callbacks until the original dynamic call returns to its starting activation, including recursive and mutually recursive callees that reuse the same return PC. A trace boundary or replay limit before that return is reported without a completed result. Replay `out` tracks nested calls on the selected thread and completes at the current frame's return event. `count` applies to `into`/`forward`/`back` only. | Live sessions return `DebugStopReason`; replay sessions return `DebugTraceStepResult` for all supported actions. |
-| `debug/session/stepLine` | `{ sessionId, addresses, maximumInstructions? }`; `addresses` is the bounded set (maximum 65,536) of runtime instruction VAs mapped to the current generated C line. `maximumInstructions` is 1–256 and defaults to 32. | `DebugLineStepResult`: last stop reason, instructions executed, and whether the actual instruction pointer left the supplied line address set. Live-only; Step Over is applied between each address check. Intermediate `stepComplete` notifications are suppressed for the batch; the result is authoritative. |
+| `debug/session/stepLine` | `{ sessionId, addresses, maximumInstructions? }`; `addresses` is the bounded set (maximum 65,536) of runtime instruction VAs mapped to the current generated C line. `maximumInstructions` is 1-256 and defaults to 32. | `DebugLineStepResult`: last stop reason, instructions executed, and whether the actual instruction pointer left the supplied line address set. Live-only; Step Over is applied between each address check. Intermediate `stepComplete` notifications are suppressed for the batch; the result is authoritative. |
 | `debug/session/breakpoints` | `{ sessionId }` | `DebugBreakpoint[]`, including enabled state, hit count, and all owner groups. Replay code breakpoints are logical session entries installed as temporary TTD execute watchpoints during directional continue. |
 | `debug/session/breakpoints/set` | `DebugBreakpointGroupRequest`: `sessionId`, `groupId`, and exactly one full replacement list: legacy `addresses`, or `breakpoints` entries with `address` and optional `oneShot`. A persisted listing owner may update the one-shot setting of its shared native breakpoint, and that setting applies to every owner. | `DebugBreakpointLocation[]`; repeated addresses from different groups share the session breakpoint until the last owner removes it. One-shot entries are retired from all session groups when hit. |
 | `debug/session/breakpoint/enable` | `{ sessionId, breakpointId, enabled }` | Updated breakpoint ID and enabled state. Replay sessions apply the change to the logical breakpoint registry used by continue and reverse-continue. |
@@ -171,6 +171,26 @@ Recording is coordinated by the provider-neutral `TraceRecordingCoordinator`, wh
 | `traceRecorder/status` | Optional `{ sessionId }` | The named or current `TraceRecordingSnapshot`, including state, target, elapsed time, sampled file size, limits, completion reason, child traces, and bounded diagnostics. |
 
 The coordinator enforces `maximumDurationMs` on the backend and reports `durationLimitReached`; this works even if the editor closes. `maximumFileSizeBytes`, rolling mode, children, module filters, and replay CPU/virtual CPU settings are advertised through provider capabilities, with provider-specific values carried only in `providerConfiguration`. Existing trace and advertised diagnostic companion files are never silently replaced: explicit naming fails on collision, while numeric/timestamp strategies choose an unused stem. `keepDiagnosticLog` controls whether a provider-created companion log remains after capture; the Windows TTD provider removes its `.out` sidecar when the option is false. Backend shutdown requests a provider stop and joins the session worker. TTD attach may leave its injected recorder components in the target after tracing stops, as documented by Microsoft; stopping capture does not kill the target.
+
+### Runtime-Patch Artifact Creation
+
+Editable function sources and per-function snapshot adapters are created by the
+backend. It derives artifact paths from the open project and resolves SDK assets
+from the source checkout used to build the selected backend. The VS Code client
+supplies only a function identity and the user's optional first-use
+implementation choice. Existing editable sources and adapters are preserved.
+Artifact generation does not open or execute the analyzed binary.
+
+| Method | Parameters | Result and behavior |
+|---|---|---|
+| `runtimePatch/editFunction` | `{ functionId, implementation? }`; `implementation` is `replacement` or `hook-only`. | `RuntimePatchEditFunctionResult`: `status` is `implementation-required` when the editable source is absent and no style was supplied, otherwise `created` or `existing`. `sourcePath` is backend-derived and `createdSource` reports whether this call created it. Replacement copies rewrite address-backed function/global references and route supported indirect calls through ordered snapshot mocks. Hook-only forwards through the original trampoline. |
+| `runtimePatch/createTests` | `{ functionId }` | `RuntimePatchCreateTestsResult`: `sourcePath`, `adapterPath`, `createdSource`, and `createdAdapter`. The backend creates or reuses a replacement source, installs missing SDK files from its own checkout into the active project, and creates the adapter plus snapshots directory. A pre-existing adapter is preserved. |
+
+These are write methods and publish rpc/writeCompleted. They do not publish
+source/changed: editable copies and test adapters live under each function's
+nested build directory and are not part of the read-only generated source tree.
+A missing backend SDK checkout is reported as an error rather than falling
+back to the extension installation path, which may belong to another worktree.
 
 ### Function Snapshot Generation
 
@@ -260,7 +280,7 @@ reject snapshots created for a stale prototype or another image.
 | `listing/bookmark/update` | `BookmarkUpdateRequest`: `bookmarkId`, `color`, `comment`. | The updated `Bookmark`. |
 | `listing/bookmark/delete` | `{ bookmarkId }` | `{ bookmarkId }` for the removed bookmark. |
 | `listing/breakpoints` | `{}` | `Breakpoint[]`. |
-| `listing/breakpoint/set` | `BreakpointRequest`: `entryId`, `address`, `enabled`, optional `name` (1–128 characters), and optional `oneShot`. | Named `Breakpoint` with its one-shot setting, or `null` when disabling/removing it. The name is indexed by Global Search. |
+| `listing/breakpoint/set` | `BreakpointRequest`: `entryId`, `address`, `enabled`, optional `name` (1-128 characters), and optional `oneShot`. | Named `Breakpoint` with its one-shot setting, or `null` when disabling/removing it. The name is indexed by Global Search. |
 | `listing/settings/get` | `{}` | `ListingSettings`: visibility flags, `maxPCodeLines`, and address/bytes/code column widths. |
 | `listing/settings/set` | Full `ListingSettings` object. | The accepted `ListingSettings`. |
 
@@ -318,7 +338,7 @@ bitfield's runtime bit position on every compiler or target ABI.
 
 ## Notifications
 
-The backend publishes `rpc/writeCompleted` on stdio after every successful write method: `workspace/initialize`, `project/create`, `project/close`, `analysis/start`, `instruction/delete`, listing bookmark create/update/delete, `listing/breakpoint/set`, `listing/settings/set`, `function/prototype/set`, both `traceTestSnapshot/*` methods, all `source/*` mutation methods, type and type-file create/update/delete, and `search/delete`. Its `RpcWriteCompleted` payload contains `method`, `operationId`, and `traceId`. The event is delivered over the existing frontend stdio connection even when an authenticated HTTP client initiated the write; HTTP itself remains request/response only.
+The backend publishes `rpc/writeCompleted` on stdio after every successful write method: `workspace/initialize`, `project/create`, `project/close`, `analysis/start`, `instruction/delete`, listing bookmark create/update/delete, `listing/breakpoint/set`, `listing/settings/set`, `function/prototype/set`, both `traceTestSnapshot/*` methods, both `runtimePatch/*` methods, all `source/*` mutation methods, type and type-file create/update/delete, and `search/delete`. Its `RpcWriteCompleted` payload contains `method`, `operationId`, and `traceId`. The event is delivered over the existing frontend stdio connection even when an authenticated HTTP client initiated the write; HTTP itself remains request/response only.
 
 Successful source, function-prototype, and data-type mutations additionally publish `source/changed` with `SourceChange`: `changedFiles`, `removedFiles`, `invalidatedFiles`, and `sourceVersion`. This includes enum-value and symbol-comment edits. HTTP callers receive the same source metadata in the mutation result.
 

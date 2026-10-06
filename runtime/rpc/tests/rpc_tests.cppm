@@ -123,6 +123,8 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"traceRecorder/validate"},
         std::string_view{"traceTestSnapshot/create"},
         std::string_view{"traceTestSnapshot/createAll"},
+        std::string_view{"runtimePatch/editFunction"},
+        std::string_view{"runtimePatch/createTests"},
         std::string_view{"type/create"},
         std::string_view{"type/delete"},
         std::string_view{"type/file/create"},
@@ -332,20 +334,31 @@ TEST(RuntimeRpcGeneratedSourceRepository, RemovesOnlyStaleFilesAndKeepsActivePat
     const auto generated_root = root / "recode";
     const auto stale_path = generated_root / "functions" / "FUN_STALE" / "FUN_STALE.cpp";
     const auto active_path = generated_root / "functions" / "FUN_ACTIVE" / "FUN_ACTIVE.cpp";
+    const auto editable_path = generated_root / "functions" / "FUN_ACTIVE" / "build" / "FUN_ACTIVE.cpp";
     std::error_code error;
     source::GeneratedSourceRepository::write_generated(stale_path, "int stale();\n", error);
     ASSERT_FALSE(error) << error.message();
     source::GeneratedSourceRepository::write_generated(active_path, "int active();\n", error);
     ASSERT_FALSE(error) << error.message();
+    std::filesystem::create_directories(editable_path.parent_path(), error);
+    ASSERT_FALSE(error) << error.message();
+    {
+        std::ofstream editable(editable_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(editable);
+        editable << "int user_edited_function() { return 7; }\n";
+    }
 
     constexpr std::array<std::string_view, 1> extensions{".cpp"};
+    constexpr std::array<std::string_view, 1> excluded_directories{"build"};
     const std::set<std::string> active_paths{"functions/FUN_ACTIVE/FUN_ACTIVE.cpp"};
     const auto removed = source::GeneratedSourceRepository::remove_stale_files(
-        generated_root, generated_root / "functions", extensions, active_paths, true);
+        generated_root, generated_root / "functions", extensions, active_paths, true, excluded_directories);
 
     EXPECT_EQ(removed, (std::vector<std::string>{"functions/FUN_STALE/FUN_STALE.cpp"}));
     EXPECT_FALSE(std::filesystem::exists(stale_path));
     EXPECT_TRUE(std::filesystem::exists(active_path));
+    EXPECT_TRUE(std::filesystem::exists(editable_path))
+        << "Source-tree reconciliation must preserve user-owned editable build output.";
     const auto cleanup_error = source::GeneratedSourceRepository::remove_generated_root(root.string());
     EXPECT_FALSE(cleanup_error.has_value()) << cleanup_error.value_or("");
     std::filesystem::remove_all(root, error);
@@ -620,6 +633,8 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
         std::string_view{"search/delete"},
         std::string_view{"traceTestSnapshot/create"},
         std::string_view{"traceTestSnapshot/createAll"},
+        std::string_view{"runtimePatch/editFunction"},
+        std::string_view{"runtimePatch/createTests"},
     };
     for (const auto method : writes)
         EXPECT_TRUE(Server::is_write_method(method)) << method;
@@ -652,6 +667,8 @@ TEST(RuntimeRpcServer, ClassifiesAllSourceChangeMethods) {
     }
     EXPECT_FALSE(Server::is_source_change_method("listing/bookmark/create"));
     EXPECT_FALSE(Server::is_source_change_method("project/close"));
+    EXPECT_FALSE(Server::is_source_change_method("runtimePatch/editFunction"));
+    EXPECT_FALSE(Server::is_source_change_method("runtimePatch/createTests"));
 }
 
 /// Verifies successful writes publish events even for JSON-RPC notifications without response IDs.

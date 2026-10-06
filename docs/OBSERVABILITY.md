@@ -127,6 +127,7 @@ Generated source retrieval adds a decompiler.artifact.get child span from functi
 
 - Frontend: logical operation lifetime, RPC client request/result/error, long-running analysis state transitions, and user-visible notification/error state. React renders/hooks are not instrumented.
 - JSON-RPC: request validation/dispatch, method/outcome, response and transport errors. A bounded backend lock-wait span identifies serialized dispatch contention by RPC method and wait duration. Stdout remains exclusively framed RPC; diagnostics remain on stderr.
+- Runtime-patch artifacts: backend project/request validation, generated-source lookup, function metadata preparation, and artifact publication. Failed edit/create operations record a bounded `recode.runtime_patch.failure_stage` and JSON-RPC error code on the server span and correlated structured log; filesystem paths and source payloads stay out of telemetry.
 - Project runtime: workspace/project open/close, PE parse/load, initial function seeding, analysis run and commit/projection publication.
 - PE loader: parse/open, header/section/resource work at available service boundaries, image size/region/import/export aggregate counts, and parse failure.
 - Sleigh: specification initialization and decode batch; aggregate decoded/failure counts and cancellation. No span per instruction.

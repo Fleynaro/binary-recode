@@ -15,6 +15,7 @@ import recode.runtime.rpc.service.functions;
 import recode.runtime.rpc.service.types;
 import recode.runtime.rpc.service.analysis;
 import recode.runtime.rpc.service.project;
+import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.search;
 import recode.runtime.rpc.service.source.type_rendering;
 import recode.runtime.rpc.service.source.artifact_change_set;
@@ -58,6 +59,9 @@ using recode::runtime::rpc::service::ListingRpcService;
 using recode::runtime::rpc::service::ProjectRpcContext;
 using recode::runtime::rpc::service::ProjectRpcService;
 using recode::runtime::rpc::service::ProjectStatusSnapshot;
+using recode::runtime::rpc::service::RuntimePatchArtifactService;
+using recode::runtime::rpc::service::RuntimePatchFunctionSource;
+using recode::runtime::rpc::service::RuntimePatchImplementation;
 using recode::runtime::rpc::service::SearchRpcContext;
 using recode::runtime::rpc::service::SearchRpcService;
 using recode::runtime::rpc::service::TypeRpcContext;
@@ -134,6 +138,8 @@ public:
             return trace_recording_rpc(method, params);
         if (method.starts_with("traceTestSnapshot/"))
             return trace_test_snapshot_rpc(method, params);
+        if (method.starts_with("runtimePatch/"))
+            return runtime_patch_rpc(method, params);
         if (method.starts_with("debug/")) {
             auto result = debug_sessions_.handle(method, params);
             if (method == "debug/launch" || method == "debug/attach") {
@@ -1015,6 +1021,153 @@ private:
             return trace_snapshot_json(snapshot);
         }
         throw RpcError{-32601, "Unknown trace recorder method: " + std::string(method)};
+    }
+
+    /// Creates an editable runtime-patch source or its isolated snapshot-test adapter through backend-owned paths.
+    /// @param method Selects first-use editing or test-adapter creation.
+    /// @param params Function identity and optional first-use implementation choice.
+    /// @return Creation status and generated file paths for the VS Code client to open.
+    /// @throws RpcError when project state, function identity, SDK assets, or filesystem operations are invalid.
+    [[nodiscard]] JsonValue runtime_patch_rpc(std::string_view method, const JsonValue& params) {
+        if (method != "runtimePatch/editFunction" && method != "runtimePatch/createTests")
+            throw RpcError{-32601, "Unknown runtime-patch artifact method: " + std::string(method)};
+        telemetry::Span span{"rpc.runtime_patch.artifact", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "rpc"};
+        span.attribute("rpc.method", method);
+        std::string_view failure_stage{"project_state_validation"};
+        try {
+            if (!project_state_.facade || !project_state_.analyzed)
+                throw RpcError{-32001, "Open and analyze a ReCode project before editing a runtime patch."};
+
+            failure_stage = "request_validation";
+            const auto function_id = required_string(params, "functionId");
+            failure_stage = "source_tree_publish";
+            static_cast<void>(source_tree());
+            failure_stage = "function_lookup";
+            const auto& function = find_function(function_id);
+            failure_stage = "function_metadata";
+            const auto metadata = function_metadata(function);
+            failure_stage = "function_source_identity";
+            const auto function_stem = GeneratedSourceRepository::function_source_name(function);
+            const auto canonical_relative = GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
+            const auto header_relative = GeneratedSourceRepository::function_source_relative_path(function, ".h");
+            const auto source_path =
+                std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / canonical_relative;
+            failure_stage = "canonical_source_open";
+            std::ifstream source_file{source_path, std::ios::binary};
+            if (!source_file)
+                throw RpcError{-32001, "The canonical generated function source is missing: " + source_path.string()};
+            failure_stage = "canonical_source_read";
+            const std::string canonical_source{std::istreambuf_iterator<char>{source_file},
+                                               std::istreambuf_iterator<char>{}};
+            if (source_file.bad())
+                throw RpcError{-32001, "Unable to read the canonical generated function source."};
+            RuntimePatchFunctionSource source{
+                .function_name = function.name.empty() ? function.key.entity.value() : function.name,
+                .function_stem = function_stem,
+                .canonical_header_relative_path = header_relative.generic_string(),
+                .canonical_source = canonical_source,
+                .entry_address = function.key.entry.offset,
+                .preferred_image_base = query_state_.preferred_image_base,
+                .module_name = std::filesystem::path{project_state_.descriptor.binaryPath}.filename().string(),
+                .relative_entry = metadata.at("relativeEntry").string(),
+                .prototype_fingerprint = metadata.at("prototypeFingerprint").string(),
+                .return_type = metadata.at("returnType").string(),
+            };
+            failure_stage = "function_parameter_metadata";
+            source.parameter_names.reserve(metadata.at("parameters").array().size());
+            for (std::size_t index = 0; index < metadata.at("parameters").array().size(); ++index) {
+                const auto serialized_name = metadata.at("parameters").array()[index].at("name").string();
+                std::string identifier;
+                // Decompiler parameter metadata can include declarator punctuation such as `*param_1`; the C++
+                // definition needs only the final identifier token when constructing a trampoline call.
+                for (std::size_t cursor = 0; cursor < serialized_name.size();) {
+                    if (!std::isalpha(static_cast<unsigned char>(serialized_name[cursor])) &&
+                        serialized_name[cursor] != '_') {
+                        ++cursor;
+                        continue;
+                    }
+                    const auto begin = cursor++;
+                    while (cursor < serialized_name.size() &&
+                           (std::isalnum(static_cast<unsigned char>(serialized_name[cursor])) ||
+                            serialized_name[cursor] == '_'))
+                        ++cursor;
+                    identifier.assign(serialized_name, begin, cursor - begin);
+                }
+                if (identifier.empty())
+                    identifier = "param_" + std::to_string(index);
+                source.parameter_names.push_back(std::move(identifier));
+            }
+            failure_stage = "function_identity_list";
+            source.function_addresses.reserve(query_state_.functions.size());
+            for (const auto& candidate : query_state_.functions)
+                source.function_addresses.emplace_back(candidate.name, candidate.key.entry.offset);
+
+            failure_stage = "artifact_service";
+            const auto project_root = std::filesystem::path{project_state_.descriptor.rootPath};
+            const auto sdk_source_root = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch";
+            JsonValue result;
+            if (method == "runtimePatch/createTests") {
+                result =
+                    RuntimePatchArtifactService::create_tests(source, project_root, sdk_source_root, &failure_stage);
+                span.attribute("recode.runtime_patch.created_source", result.at("createdSource").boolean());
+                span.attribute("recode.runtime_patch.created_adapter", result.at("createdAdapter").boolean());
+                span.result(result.at("createdAdapter").boolean() ? "created" : "preserved");
+            } else {
+                std::optional<RuntimePatchImplementation> implementation;
+                std::string implementation_name;
+                if (const auto* value = params.find("implementation"); value != nullptr) {
+                    if (!value->is_string())
+                        throw RpcError{-32602, "implementation must be 'replacement' or 'hook-only'."};
+                    implementation_name = value->string();
+                }
+                if (implementation_name == "replacement")
+                    implementation = RuntimePatchImplementation::replacement;
+                else if (implementation_name == "hook-only")
+                    implementation = RuntimePatchImplementation::hook_only;
+                else if (!implementation_name.empty())
+                    throw RpcError{-32602, "implementation must be 'replacement' or 'hook-only'."};
+                result = RuntimePatchArtifactService::edit_function(source, project_root, sdk_source_root,
+                                                                    implementation, &failure_stage);
+                span.attribute("recode.runtime_patch.created_source", result.at("createdSource").boolean());
+                span.result(result.at("status").string());
+            }
+            telemetry::log(
+                telemetry::Severity::info, "runtime_patch", "Backend runtime-patch artifact operation completed",
+                std::array{
+                    telemetry::Field{"rpc.method", std::string{method}},
+                    telemetry::Field{"recode.runtime_patch.created_source", result.at("createdSource").boolean()},
+                    telemetry::Field{"recode.runtime_patch.created_adapter", method == "runtimePatch/createTests"
+                                                                                 ? result.at("createdAdapter").boolean()
+                                                                                 : false}});
+            failure_stage = "complete";
+            span.attribute("recode.runtime_patch.stage", failure_stage);
+            return result;
+        } catch (const RpcError& error) {
+            span.attribute("recode.runtime_patch.failure_stage", failure_stage);
+            span.attribute("rpc.error.code", error.code());
+            span.attribute("recode.error.category", "rpc_error");
+            span.fail("Runtime-patch artifact RPC failed");
+            telemetry::log(
+                telemetry::Severity::error, "runtime_patch", "Backend runtime-patch artifact operation failed",
+                std::array{telemetry::Field{"rpc.method", std::string{method}},
+                           telemetry::Field{"recode.error.category", std::string{"rpc_error"}},
+                           telemetry::Field{"rpc.error.code", error.code()},
+                           telemetry::Field{"recode.runtime_patch.failure_stage", std::string{failure_stage}}});
+            throw;
+        } catch (const std::exception& error) {
+            span.attribute("recode.runtime_patch.failure_stage", failure_stage);
+            span.attribute("rpc.error.code", std::int64_t{-32001});
+            span.attribute("recode.error.category", "internal_error");
+            span.fail("Runtime-patch artifact RPC failed");
+            telemetry::log(
+                telemetry::Severity::error, "runtime_patch", "Backend runtime-patch artifact operation failed",
+                std::array{telemetry::Field{"rpc.method", std::string{method}},
+                           telemetry::Field{"recode.error.category", std::string{"internal_error"}},
+                           telemetry::Field{"rpc.error.code", std::int64_t{-32001}},
+                           telemetry::Field{"recode.runtime_patch.failure_stage", std::string{failure_stage}}});
+            throw RpcError{-32001, "Runtime-patch artifact creation failed: " + std::string(error.what())};
+        }
     }
 
     /// Creates one or a bulk set of isolated snapshots from the selected project trace.

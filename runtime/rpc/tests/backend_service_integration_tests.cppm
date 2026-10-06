@@ -16,6 +16,7 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
+import recode.runtime.rpc.service.runtime_patch;
 import recode.core.debugger;
 import recode.core.pcode_opcode;
 import recode.patch;
@@ -2856,6 +2857,168 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknown
     const std::string header((std::istreambuf_iterator<char>(header_file)), std::istreambuf_iterator<char>());
     EXPECT_NE(header.find("int4 FUN_140001180(int4 param_1);"), std::string::npos) << header;
     EXPECT_EQ(header.find(" default "), std::string::npos) << header;
+}
+
+/// Verifies Edit Function and Create Tests are backend-owned, use this checkout's SDK, and preserve callback/global
+/// behavior.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSourceAndSnapshotAdapter) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x1400012B0");
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_EQ(function.at("name").string(), "FUN_1400012B0") << function.stringify();
+
+    const auto function_directory = project_root_ / "recode" / "functions" / "FUN_1400012B0";
+    const auto build_directory = function_directory / "build";
+
+    const auto selection = service().handle("runtimePatch/editFunction", object({{"functionId", function_id}}));
+    const auto selection_status = selection.at("status").string();
+    ASSERT_TRUE(selection_status == "implementation-required" || selection_status == "existing")
+        << selection.stringify();
+    EXPECT_FALSE(selection.at("createdSource").boolean());
+
+    const auto edit = service().handle("runtimePatch/editFunction",
+                                       object({{"functionId", function_id}, {"implementation", "replacement"}}));
+    const auto edit_status = edit.at("status").string();
+    ASSERT_TRUE(edit_status == "created" || edit_status == "existing") << edit.stringify();
+    EXPECT_EQ(edit.at("createdSource").boolean(), edit_status == "created");
+    const auto editable_path = std::filesystem::path{edit.at("sourcePath").string()};
+    EXPECT_EQ(editable_path, build_directory / "FUN_1400012B0.cpp");
+    std::ifstream editable_file{editable_path, std::ios::binary};
+    ASSERT_TRUE(editable_file) << editable_path.string();
+    const std::string editable_source{std::istreambuf_iterator<char>{editable_file}, std::istreambuf_iterator<char>{}};
+    const auto first_indirect_dispatch = editable_source.find("recode::patch::invoke_indirect_call");
+    ASSERT_NE(first_indirect_dispatch, std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("recode::patch::invoke_indirect_call", first_indirect_dispatch + 1U),
+              std::string::npos)
+        << "Both callback invocations must be mockable by the isolated snapshot runner.\n"
+        << editable_source;
+    EXPECT_NE(editable_source.find("data_reference<decltype(DAT_14000302c)>"), std::string::npos)
+        << "The module-global write must use a stable backend-generated data reference.\n"
+        << editable_source;
+
+    const auto user_marker = std::string{"// preserved user edit"};
+    {
+        std::ofstream user_edit{editable_path, std::ios::binary | std::ios::app};
+        ASSERT_TRUE(user_edit);
+        user_edit << "\n" << user_marker << "\n";
+    }
+    const auto reused = service().handle("runtimePatch/editFunction",
+                                         object({{"functionId", function_id}, {"implementation", "hook-only"}}));
+    EXPECT_EQ(reused.at("status").string(), "existing") << reused.stringify();
+    EXPECT_FALSE(reused.at("createdSource").boolean());
+    {
+        std::ifstream preserved_file{editable_path, std::ios::binary};
+        ASSERT_TRUE(preserved_file);
+        const std::string preserved{std::istreambuf_iterator<char>{preserved_file}, std::istreambuf_iterator<char>{}};
+        EXPECT_NE(preserved.find(user_marker), std::string::npos);
+    }
+
+    const auto tests = service().handle("runtimePatch/createTests", object({{"functionId", function_id}}));
+    ASSERT_TRUE(tests.at("adapterPath").is_string()) << tests.stringify();
+    EXPECT_FALSE(tests.at("createdSource").boolean());
+    EXPECT_TRUE(tests.at("createdAdapter").boolean() ||
+                std::filesystem::is_regular_file(tests.at("adapterPath").string()))
+        << tests.stringify();
+    const auto adapter_path = std::filesystem::path{tests.at("adapterPath").string()};
+    EXPECT_EQ(adapter_path, build_directory / "tests" / "FUN_1400012B0_snapshot_tests.cppm");
+    EXPECT_TRUE(std::filesystem::is_directory(build_directory / "tests" / "snapshots"));
+    std::ifstream adapter_file{adapter_path, std::ios::binary};
+    ASSERT_TRUE(adapter_file) << adapter_path.string();
+    const std::string adapter{std::istreambuf_iterator<char>{adapter_file}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(adapter.find("import recode.patch.snapshot_test_runtime;"), std::string::npos);
+    EXPECT_NE(adapter.find("run_all_snapshots<&FUN_1400012B0>"), std::string::npos);
+
+    // Rebuilding generated siblings must leave nested developer-owned sources and test adapters intact.
+    static_cast<void>(service().handle("source/tree", object({})));
+    EXPECT_TRUE(std::filesystem::is_regular_file(editable_path))
+        << "Publishing generated siblings must preserve the editable function implementation.";
+    EXPECT_TRUE(std::filesystem::is_regular_file(adapter_path))
+        << "Publishing generated siblings must preserve the snapshot test adapter.";
+
+    const auto expected_sdk = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch" / "VERSION";
+    const auto copied_sdk = project_root_ / "recode" / "sdk" / "patch" / "VERSION";
+    std::ifstream expected_version_file{expected_sdk, std::ios::binary};
+    std::ifstream copied_version_file{copied_sdk, std::ios::binary};
+    ASSERT_TRUE(expected_version_file) << expected_sdk.string();
+    ASSERT_TRUE(copied_version_file) << copied_sdk.string();
+    const std::string expected_version{std::istreambuf_iterator<char>{expected_version_file},
+                                       std::istreambuf_iterator<char>{}};
+    const std::string copied_version{std::istreambuf_iterator<char>{copied_version_file},
+                                     std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(copied_version, expected_version);
+}
+
+/// Verifies the artifact service leaves a stable stage label when a missing SDK source stops first-use generation.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactFailureReportsSdkValidationStage) {
+    const auto isolated_project = project_root_ / "runtime-patch-stage-diagnostic";
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(isolated_project, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    const RuntimePatchFunctionSource function{
+        .function_name = "stage_diagnostic_target",
+        .function_stem = "FUN_FFEE0100",
+        .canonical_header_relative_path = "functions/FUN_FFEE0100/FUN_FFEE0100.h",
+        .canonical_source = "void stage_diagnostic_target() {}\n",
+        .entry_address = 0x140001000ULL,
+        .preferred_image_base = 0x140000000ULL,
+        .module_name = "test.exe",
+        .relative_entry = "4096",
+        .prototype_fingerprint = "fnv1a64:stage-test",
+        .return_type = "void",
+    };
+    std::string_view failure_stage{"not_started"};
+    const auto missing_sdk = isolated_project / "sdk-source-does-not-exist";
+
+    try {
+        static_cast<void>(RuntimePatchArtifactService::edit_function(
+            function, isolated_project, missing_sdk, RuntimePatchImplementation::replacement, &failure_stage));
+        FAIL() << "Expected runtime-patch creation to reject a missing SDK source root";
+    } catch (const RpcError& error) {
+        EXPECT_EQ(error.code(), -32001);
+        EXPECT_NE(std::string_view{error.what()}.find("Patch SDK"), std::string_view::npos) << error.what();
+    }
+
+    EXPECT_EQ(failure_stage, "validate_sdk_source");
+}
+
+/// Verifies Windows drive-letter casing does not make an in-project editable-source path appear to escape its root.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactAcceptsWindowsDriveLetterCaseDifference) {
+#ifdef _WIN32
+    auto project_root_text = project_root_.string();
+    ASSERT_GT(project_root_text.size(), 2U);
+    ASSERT_EQ(project_root_text[1], ':');
+    // Force the alternate drive spelling so this case remains meaningful whichever form the fixture starts with.
+    const auto drive_letter = project_root_text[0];
+    project_root_text[0] = drive_letter >= 'a' && drive_letter <= 'z' ? static_cast<char>(drive_letter - ('a' - 'A'))
+                                                                      : static_cast<char>(drive_letter + ('a' - 'A'));
+    const auto case_variant_root = std::filesystem::path{project_root_text} / "runtime-patch-drive-case";
+    const auto recode_root = case_variant_root / "recode";
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(recode_root, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    const RuntimePatchFunctionSource function{
+        .function_name = "drive_case_target",
+        .function_stem = "FUN_FFEE0101",
+        .canonical_header_relative_path = "functions/FUN_FFEE0101/FUN_FFEE0101.h",
+        .entry_address = 0x140001001ULL,
+        .preferred_image_base = 0x140000000ULL,
+        .module_name = "test.exe",
+        .relative_entry = "4097",
+        .prototype_fingerprint = "fnv1a64:drive-case-test",
+        .return_type = "void",
+    };
+    std::string_view stage{"not_started"};
+
+    const auto result =
+        RuntimePatchArtifactService::edit_function(function, case_variant_root, {}, std::nullopt, &stage);
+
+    EXPECT_EQ(result.at("status").string(), "implementation-required");
+    EXPECT_EQ(stage, "complete");
+#else
+    GTEST_SKIP() << "Drive-letter path comparison is Windows-specific.";
+#endif
 }
 
 /// Verifies generated type and function headers share the recode-root include namespace.

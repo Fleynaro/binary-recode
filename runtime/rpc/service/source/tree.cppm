@@ -123,8 +123,10 @@ public:
                 GeneratedSourceRepository::function_source_relative_path(function, ".h").generic_string());
         }
         constexpr std::array<std::string_view, 2> function_extensions{".cpp", ".h"};
+        constexpr std::array<std::string_view, 1> user_owned_function_directories{"build"};
         append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
-                                          root, root / "functions", function_extensions, active_function_paths, true));
+                                          root, root / "functions", function_extensions, active_function_paths, true,
+                                          user_owned_function_directories));
 
         for (const auto& function : context.functions) {
             const auto& artifact = context.function_artifact(function);

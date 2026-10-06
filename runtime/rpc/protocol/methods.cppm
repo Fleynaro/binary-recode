@@ -48,6 +48,8 @@ struct MethodMetadata final {
         MethodMetadata{"project/close", true},
         MethodMetadata{"project/create", true},
         MethodMetadata{"project/status"},
+        MethodMetadata{"runtimePatch/createTests", true},
+        MethodMetadata{"runtimePatch/editFunction", true},
         MethodMetadata{"search/delete", true},
         MethodMetadata{"search/global"},
         MethodMetadata{"source/map"},
