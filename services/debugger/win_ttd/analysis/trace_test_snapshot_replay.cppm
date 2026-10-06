@@ -24,7 +24,9 @@ export module recode.service.debugger.win_ttd.analysis.trace_test_snapshot_extra
 import std;
 import recode.core;
 import recode.runtime.telemetry;
+import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_abi;
 import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_json;
+import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_interpreter;
 import :model;
 import :proof;
 
@@ -291,6 +293,241 @@ normalize_observed_pointer(const ActiveInvocation& invocation, std::uint64_t add
     return found == thread->second.end() ? nullptr : std::addressof(*found);
 }
 
+/// Captures branch/loop mock effects after dynamic P-code proves which caller-visible bytes belong to each call.
+/// @param invocation Active snapshot whose completed calls and saved mock return positions are being updated.
+/// @param target Loaded target image metadata used for module-relative global roots and bounded reads.
+/// @param plan Per-invocation memory and mock plan computed from the observed instruction path.
+/// @param memory_cursor Independent cursor used to query process-wide memory at each saved mock return.
+/// @post Appends only the bytes the caller subsequently observes; unresolved ranges mark the invocation unsupported.
+void capture_dynamic_mock_effects(ActiveInvocation& invocation, const TargetRuntime& target, const ScalarAbiPlan& plan,
+                                  TTD::Replay::ICursorView& memory_cursor) {
+    if (invocation.pending_dynamic_mock_effects.size() != invocation.snapshot.mock_calls.size()) {
+        mark_invocation_unsupported(
+            invocation, diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
+                                   "The dynamic target path has mock records without matching saved return boundaries.",
+                                   "Regenerate from a trace with complete, ordered CALL and return callbacks."));
+        return;
+    }
+
+    for (const auto& pending : invocation.pending_dynamic_mock_effects) {
+        if (pending.call_ordinal >= invocation.snapshot.mock_calls.size() || !pending.call_site_rva) {
+            mark_invocation_unsupported(
+                invocation, diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
+                                       "A dynamic mock effect boundary has no analyzed caller callsite identity.",
+                                       "Refresh the decoded callsite and regenerate the snapshot."));
+            return;
+        }
+        auto& call = invocation.snapshot.mock_calls[pending.call_ordinal];
+        if (call.call_ordinal != pending.call_ordinal || call.callee != pending.callee) {
+            mark_invocation_unsupported(
+                invocation,
+                diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
+                           "A saved dynamic mock return boundary no longer matches the ordered call record.",
+                           "Regenerate from a trace with stable per-thread call and return pairing."));
+            return;
+        }
+        const auto call_plan = std::ranges::find_if(plan.mock_calls, [&](const SnapshotMockCallPlan& candidate) {
+            return !candidate.tail_call && candidate.call_site_rva == *pending.call_site_rva &&
+                   candidate.callee == pending.callee;
+        });
+        if (call_plan == plan.mock_calls.end()) {
+            mark_invocation_unsupported(
+                invocation,
+                diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
+                           "The executed mock has no P-code memory plan for its analyzed callsite and callee.",
+                           "Refresh the caller's decoded Low-P-code call target and callee prototype."));
+            return;
+        }
+
+        SnapshotCallbackMemoryView memory_view{memory_cursor, pending.thread_identity, pending.return_position};
+        for (const auto& [argument, ranges] : call_plan->effects_by_argument) {
+            if (argument >= pending.pointer_argument_addresses.size() ||
+                pending.pointer_argument_addresses[argument] == 0U) {
+                mark_invocation_unsupported(
+                    invocation,
+                    diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                               "A dynamically observed mock effect has no non-null pointer argument at its return.",
+                               "Use a trace invocation whose caller-visible effect is rooted in a modeled object."));
+                return;
+            }
+            for (const auto& range : ranges) {
+                const auto offset = resolve_snapshot_range_offset(range, invocation.snapshot.arguments);
+                const auto root_address = pending.pointer_argument_addresses[argument];
+                if (!offset || *offset > std::numeric_limits<std::uint64_t>::max() - root_address || range.size == 0U ||
+                    range.size > std::numeric_limits<std::uint64_t>::max() - (root_address + *offset)) {
+                    mark_invocation_unsupported(
+                        invocation,
+                        diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                                   "A dynamic mock effect range has an invalid index, size, or trace address.",
+                                   "Use a bounded modeled pointer range and regenerate the invocation."));
+                    return;
+                }
+                std::vector<std::uint8_t> bytes(range.size);
+                const auto read =
+                    memory_view.query_buffer(root_address + *offset, TTD::BufferView{bytes.data(), bytes.size()});
+                if (read.Memory.Size != bytes.size()) {
+                    mark_invocation_unsupported(
+                        invocation,
+                        diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                                   "TTD could not read a complete pointer-rooted mock effect at its dynamic return "
+                                   "boundary.",
+                                   "Select a trace with complete memory for the caller-observed effect range."));
+                    return;
+                }
+                call.effects.push_back(core::SnapshotMemoryValue{
+                    .path =
+                        core::SnapshotMemoryPath{
+                            .root = core::SnapshotMemoryRoot{.kind = core::SnapshotRootKind::mock_argument,
+                                                             .call_ordinal = pending.call_ordinal,
+                                                             .call_argument_index = argument},
+                            .byte_offset = *offset,
+                        },
+                    .bytes = std::move(bytes),
+                });
+            }
+        }
+        for (const auto& [relative_address, ranges] : call_plan->effects_by_global) {
+            if (relative_address >= target.module_size ||
+                relative_address > std::numeric_limits<std::uint64_t>::max() - target.module_base) {
+                mark_invocation_unsupported(
+                    invocation, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                                           "A dynamic mock effect has a module-global root outside the loaded image.",
+                                           "Refresh the loaded image identity and global reference metadata."));
+                return;
+            }
+            const auto global_address = target.module_base + relative_address;
+            for (const auto& range : ranges) {
+                const auto offset = resolve_snapshot_range_offset(range, invocation.snapshot.arguments);
+                const auto address =
+                    offset ? resolve_trace_memory_address(memory_view, global_address, range.pointer_path, *offset)
+                           : std::nullopt;
+                if (!address || range.size == 0U || range.size > std::numeric_limits<std::uint64_t>::max() - *address) {
+                    mark_invocation_unsupported(
+                        invocation,
+                        diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                                   "A dynamic mock global effect cannot be resolved to a bounded return-time "
+                                   "address.",
+                                   "Use a stable module-global pointer path and regenerate the snapshot."));
+                    return;
+                }
+                std::vector<std::uint8_t> bytes(range.size);
+                const auto read = memory_view.query_buffer(*address, TTD::BufferView{bytes.data(), bytes.size()});
+                if (read.Memory.Size != bytes.size()) {
+                    mark_invocation_unsupported(
+                        invocation,
+                        diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                                   "TTD could not read a complete dynamic mock global effect at its return "
+                                   "boundary.",
+                                   "Select a trace with complete module-global memory at the modeled mock return."));
+                    return;
+                }
+                call.effects.push_back(core::SnapshotMemoryValue{
+                    .path = make_snapshot_path(core::SnapshotMemoryRoot{.kind = core::SnapshotRootKind::module_global,
+                                                                        .module = target.result.target.module,
+                                                                        .relative_address = relative_address},
+                                               range.pointer_path, *offset),
+                    .bytes = std::move(bytes),
+                });
+            }
+        }
+    }
+}
+
+/// Checks whether one concrete TTD access falls inside an analyzed snapshot range at the tested entry boundary.
+/// @param invocation Rebuilt invocation whose portable object IDs retain their temporary trace-address mappings.
+/// @param target Loaded module metadata for resolving module-relative global roots.
+/// @param range Proven byte range and nested pointer route produced by Low-P-code provenance analysis.
+/// @param access Concrete memory address and byte width observed while interpreting one executed instruction.
+/// @param entry_memory Process-wide TTD memory view at the target entry, used to follow stable pointer edges.
+/// @return True only when the entire access is contained in the resolved range without address overflow.
+[[nodiscard]] bool dynamic_access_within_range(const ActiveInvocation& invocation, const TargetRuntime& target,
+                                               const SnapshotMemoryRangePlan& range,
+                                               const SnapshotPcodeMemoryAccess& access,
+                                               const SnapshotCallbackMemoryView& entry_memory,
+                                               core::SnapshotMemoryRoot root) {
+    if (range.size == 0U || access.bytes.empty())
+        return false;
+    const auto offset = resolve_snapshot_range_offset(range, invocation.snapshot.arguments);
+    if (!offset)
+        return false;
+    const auto path = make_snapshot_path(std::move(root), range.pointer_path, *offset);
+    const auto start = resolve_snapshot_trace_path(invocation, target, path, entry_memory);
+    if (!start || range.size > std::numeric_limits<std::uint64_t>::max() - *start || access.address < *start)
+        return false;
+    const auto relative = access.address - *start;
+    return relative <= range.size && access.bytes.size() <= range.size - relative;
+}
+
+/// Verifies that a concrete dynamic-path access is covered by a proven argument, global, or mock-effect route.
+/// @param invocation Rebuilt snapshot and temporary object map for the active target interval.
+/// @param target Loaded target identity and module metadata used to normalize global routes.
+/// @param plan Static provenance proof for the exact instruction path observed in this invocation.
+/// @param entry_memory Process-wide TTD view at target entry for resolving pointer paths consistently.
+/// @param access Concrete effective address, direction, width, and Low-P-code operation index.
+/// @return True when every accessed byte belongs to a stable target range or an explicit caller-visible mock effect.
+[[nodiscard]] bool dynamic_access_has_portable_route(const ActiveInvocation& invocation, const TargetRuntime& target,
+                                                     const ScalarAbiPlan& plan,
+                                                     const SnapshotCallbackMemoryView& entry_memory,
+                                                     const SnapshotPcodeMemoryAccess& access) {
+    if (access.bytes.empty())
+        return false;
+    const bool read_access = access.kind == SnapshotPcodeAccessKind::read;
+    // Incoming stack arguments are already copied into the snapshot's scalar/object argument list; their ABI slots
+    // are not target-owned stack-local objects and therefore do not need a second memory root.
+    if (read_access) {
+        for (std::size_t argument = 0U; argument < plan.parameter_sizes.size(); ++argument) {
+            const auto location =
+                locate_windows_x64_argument(argument, plan.parameter_floating_point[argument],
+                                            plan.parameter_sizes[argument], WindowsX64ArgumentBoundary::callee_entry);
+            if (!location || location->kind != WindowsX64ArgumentLocationKind::stack_slot ||
+                invocation.entry_boundary.stack_pointer >
+                    std::numeric_limits<std::uint64_t>::max() - location->stack_pointer_displacement)
+                continue;
+            const auto slot = invocation.entry_boundary.stack_pointer + location->stack_pointer_displacement;
+            if (access.address == slot && access.bytes.size() == location->value_size)
+                return true;
+        }
+    }
+    for (std::size_t argument = 0U; argument < plan.input_memory_ranges.size(); ++argument) {
+        const core::SnapshotMemoryRoot root{.kind = core::SnapshotRootKind::function_argument,
+                                            .argument_index = static_cast<std::uint32_t>(argument)};
+        const auto covered = [&](const auto& ranges) {
+            return std::ranges::any_of(ranges, [&](const SnapshotMemoryRangePlan& range) {
+                return dynamic_access_within_range(invocation, target, range, access, entry_memory, root);
+            });
+        };
+        if ((read_access && covered(plan.input_memory_ranges[argument])) ||
+            covered(plan.output_memory_ranges[argument]) ||
+            (read_access && covered(plan.pointer_edges_by_argument[argument])))
+            return true;
+    }
+    for (const auto& global : plan.global_memory) {
+        const core::SnapshotMemoryRoot root{.kind = core::SnapshotRootKind::module_global,
+                                            .module = target.result.target.module,
+                                            .relative_address = global.relative_address};
+        const auto covered = [&](const auto& ranges) {
+            return std::ranges::any_of(ranges, [&](const SnapshotMemoryRangePlan& range) {
+                return dynamic_access_within_range(invocation, target, range, access, entry_memory, root);
+            });
+        };
+        if ((read_access && covered(global.input_ranges)) || covered(global.output_ranges) ||
+            (read_access && covered(global.pointer_edges)))
+            return true;
+    }
+    if (read_access) {
+        for (const auto& call : invocation.snapshot.mock_calls)
+            for (const auto& effect : call.effects) {
+                const auto start = resolve_snapshot_trace_path(invocation, target, effect.path, entry_memory);
+                if (!start || access.address < *start)
+                    continue;
+                const auto relative = access.address - *start;
+                if (relative <= effect.bytes.size() && access.bytes.size() <= effect.bytes.size() - relative)
+                    return true;
+            }
+    }
+    return false;
+}
+
 /// Completes a matched target interval and publishes it only when every observed call boundary was represented.
 /// @param run Ordered replay state containing active targets and output counters.
 /// @param thread_identity TTD's stable identity for the callback thread.
@@ -321,6 +558,169 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
     stack.resize(active_index);
     const auto target_runtime_index = active.target_runtime_index;
     auto& target = run.targets[target_runtime_index];
+    const ScalarAbiPlan* invocation_abi_plan = target.abi_plan ? std::addressof(*target.abi_plan) : nullptr;
+    std::optional<ScalarAbiPlan> dynamic_abi_plan;
+    if (invocation_abi_plan != nullptr && invocation_abi_plan->requires_dynamic_memory_plan) {
+        if (active.executed_instruction_addresses.empty()) {
+            mark_invocation_unsupported(
+                active,
+                diagnostic(core::SnapshotDiagnosticCode::incomplete_interval,
+                           "TTD did not report any decoded target instructions for the dynamic memory interval.",
+                           "Use a replay runtime that delivers position watchpoints for the selected invocation."));
+        } else {
+            const auto& requested_target = run.request->targets[target.request_index];
+            auto dynamic_target = requested_target;
+            const auto& normalized_instructions = run.normalized_instructions_by_target[target.request_index];
+            const auto& instruction_indexes = run.instruction_indexes_by_target_address[target.request_index];
+            dynamic_target.instructions.clear();
+            dynamic_target.instructions.reserve(active.executed_instruction_addresses.size());
+            bool missing_instruction{};
+            for (const auto address : active.executed_instruction_addresses) {
+                const auto index = instruction_indexes.find(address);
+                if (index == instruction_indexes.end() || index->second >= normalized_instructions.size()) {
+                    missing_instruction = true;
+                    break;
+                }
+                dynamic_target.instructions.push_back(normalized_instructions[index->second]);
+            }
+            if (missing_instruction) {
+                mark_invocation_unsupported(
+                    active,
+                    diagnostic(core::SnapshotDiagnosticCode::incomplete_interval,
+                               "The dynamic TTD path contains an instruction without matching decoded Low p-code.",
+                               "Refresh the function's Sleigh instruction listing and regenerate the snapshot."));
+            } else {
+                bool observations_consistent =
+                    active.dynamic_instruction_observations.size() == active.executed_instruction_addresses.size();
+                for (std::size_t index = 0U; observations_consistent && index < dynamic_target.instructions.size();
+                     ++index) {
+                    const auto& observation = active.dynamic_instruction_observations[index];
+                    const auto& instruction = dynamic_target.instructions[index];
+                    if (observation.instruction_address != active.executed_instruction_addresses[index] ||
+                        observation.instruction_address != instruction.key.address.offset ||
+                        (index != 0U &&
+                         observation.position < active.dynamic_instruction_observations[index - 1U].position)) {
+                        observations_consistent = false;
+                        break;
+                    }
+                    if (active.dynamic_pcode_failure)
+                        continue;
+                    const auto expected_access_count =
+                        std::ranges::count_if(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                            return operation.opcode == core::PcodeOpcode::load ||
+                                   operation.opcode == core::PcodeOpcode::store ||
+                                   (operation.opcode == core::PcodeOpcode::copy && operation.output &&
+                                    operation.output->space.name() == "ram");
+                        });
+                    if (observation.memory_accesses.size() != static_cast<std::size_t>(expected_access_count))
+                        observations_consistent = false;
+                }
+                if (!observations_consistent) {
+                    mark_invocation_unsupported(
+                        active,
+                        diagnostic(core::SnapshotDiagnosticCode::incomplete_interval,
+                                   "The observed instruction path does not match its callback-positioned concrete "
+                                   "Low-P-code memory observations.",
+                                   "Regenerate after refreshing the TTD Replay runtime and decoded instruction body."));
+                }
+                dynamic_abi_plan = *invocation_abi_plan;
+                for (auto& ranges : dynamic_abi_plan->input_memory_ranges)
+                    ranges.clear();
+                for (auto& ranges : dynamic_abi_plan->output_memory_ranges)
+                    ranges.clear();
+                std::ranges::fill(dynamic_abi_plan->pointer_object_sizes, 0U);
+                for (std::size_t argument = 0U; argument < dynamic_abi_plan->pointer_pointee_sizes.size(); ++argument)
+                    dynamic_abi_plan->pointer_object_sizes[argument] =
+                        dynamic_abi_plan->pointer_pointee_sizes[argument];
+                for (auto& objects : dynamic_abi_plan->nested_pointer_objects)
+                    objects.clear();
+                for (auto& edges : dynamic_abi_plan->pointer_edges_by_argument)
+                    edges.clear();
+                dynamic_abi_plan->global_memory.clear();
+                std::ranges::fill(dynamic_abi_plan->opaque_pointer_root_arguments, false);
+                dynamic_abi_plan->inferred_pcode_pointer_root_count = 0U;
+                const auto memory_proof =
+                    analyze_pointer_memory_accesses(dynamic_target, *dynamic_abi_plan, target.module_size, true);
+                if (active.dynamic_pcode_failure) {
+                    const auto& failure = *active.dynamic_pcode_failure;
+                    const auto preferred_image_base = run.preferred_image_bases_by_target[target.request_index];
+                    const auto failure_rva = failure.instruction_address >= preferred_image_base
+                                                 ? failure.instruction_address - preferred_image_base
+                                                 : failure.instruction_address;
+                    mark_invocation_unsupported(
+                        active,
+                        diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                                   std::format("Concrete Low-P-code evaluation failed at target instruction RVA "
+                                               "0x{:X}, operation {} ({}): {}",
+                                               failure_rva, failure.operation_index,
+                                               core::pcode_opcode_name(failure.opcode), failure.reason),
+                                   "Use a supported p-code memory operation with a readable, fully resolved "
+                                   "effective address and value."));
+                } else if (!memory_proof) {
+                    auto proof_diagnostic = memory_proof.error();
+                    mark_invocation_unsupported(active, std::move(proof_diagnostic));
+                } else if (!observations_consistent) {
+                    // A path that disagrees with its callback observations cannot become a portable oracle.
+                } else {
+                    const auto invocation_index = active.snapshot.invocation_index;
+                    const auto earlier_diagnostics = std::move(active.snapshot.diagnostics);
+                    std::vector<std::uint64_t> pointer_root_addresses;
+                    std::map<std::uint64_t, std::uint64_t> trace_object_addresses;
+                    SnapshotCallbackMemoryView entry_memory_view{
+                        *run.memory_cursor, active.entry_boundary.thread_identity, active.entry_boundary.position};
+                    auto rebuilt_snapshot = make_invocation_snapshot(
+                        requested_target, *dynamic_abi_plan, active.entry_boundary, entry_memory_view,
+                        active.argument_boundary, invocation_index, trace_identity(run.request->trace_path),
+                        target.module_base, pointer_root_addresses, trace_object_addresses);
+                    rebuilt_snapshot.diagnostics.insert(rebuilt_snapshot.diagnostics.begin(),
+                                                        earlier_diagnostics.begin(), earlier_diagnostics.end());
+                    rebuilt_snapshot.mock_calls = std::move(active.snapshot.mock_calls);
+                    active.snapshot = std::move(rebuilt_snapshot);
+                    active.pointer_root_addresses = std::move(pointer_root_addresses);
+                    active.trace_object_addresses = std::move(trace_object_addresses);
+                    invocation_abi_plan = std::addressof(*dynamic_abi_plan);
+                    if (run.memory_cursor != nullptr)
+                        capture_dynamic_mock_effects(active, target, *dynamic_abi_plan, *run.memory_cursor);
+                    else
+                        mark_invocation_unsupported(
+                            active,
+                            diagnostic(core::SnapshotDiagnosticCode::incomplete_interval,
+                                       "The independent memory cursor was unavailable while rebuilding dynamic mock "
+                                       "effects.",
+                                       "Retry snapshot extraction with the configured TTD Replay runtime."));
+                    if (!active.dynamic_pcode_failure && active.snapshot.hermetic) {
+                        for (const auto& observation : active.dynamic_instruction_observations) {
+                            for (const auto& access : observation.memory_accesses) {
+                                if (dynamic_access_has_portable_route(active, target, *dynamic_abi_plan,
+                                                                      entry_memory_view, access))
+                                    continue;
+                                const auto preferred_image_base =
+                                    run.preferred_image_bases_by_target[target.request_index];
+                                const auto instruction_rva =
+                                    observation.instruction_address >= preferred_image_base
+                                        ? observation.instruction_address - preferred_image_base
+                                        : observation.instruction_address;
+                                mark_invocation_unsupported(
+                                    active,
+                                    diagnostic(
+                                        core::SnapshotDiagnosticCode::unsupported_abi,
+                                        std::format("Concrete Low-P-code {} at target instruction RVA "
+                                                    "0x{:X}, operation {}, is not covered by any proven "
+                                                    "argument, global, or caller-observed mock-effect range.",
+                                                    access.kind == SnapshotPcodeAccessKind::read ? "read" : "write",
+                                                    instruction_rva, access.operation_index),
+                                        "Add a supported pointer/global provenance path or remove the "
+                                        "unmodeled memory access before generating an isolated snapshot."));
+                                break;
+                            }
+                            if (!active.snapshot.hermetic)
+                                break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (const auto mocks = run.mock_calls_by_thread.find(thread_identity); mocks != run.mock_calls_by_thread.end()) {
         const auto has_incomplete_mock = std::ranges::any_of(mocks->second, [&](const ActiveMockCall& call) {
             return call.owner_invocation_id == active.invocation_id;
@@ -329,7 +729,7 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
             mark_invocation_unsupported(
                 active,
                 diagnostic(core::SnapshotDiagnosticCode::incomplete_interval,
-                           "A direct callee did not return to its recorded call boundary before the target returned.",
+                           "A modeled callee did not return to its recorded call boundary before the target returned.",
                            "Record a normal returning call or remove the non-returning/exceptional dependency."));
             std::erase_if(mocks->second,
                           [&](const ActiveMockCall& call) { return call.owner_invocation_id == active.invocation_id; });
@@ -340,18 +740,23 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
     const auto& position = thread_view.GetPosition();
     active.snapshot.completion_position = {static_cast<std::uint64_t>(position.Sequence),
                                            static_cast<std::uint64_t>(position.Steps)};
-    if (target.abi_plan->returns_pointer) {
+    if (invocation_abi_plan == nullptr) {
+        mark_invocation_unsupported(
+            active, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                               "The active target lost its validated Windows x64 ABI plan before return capture.",
+                               "Refresh the target prototype and regenerate the function snapshot."));
+    } else if (invocation_abi_plan->returns_pointer) {
         const auto address = thread_view.GetBasicReturnValue();
         if (address == 0U) {
             active.snapshot.expected_return = core::SnapshotValue{
                 .kind = core::SnapshotValueKind::null_pointer,
-                .type_fingerprint = target.abi_plan->return_fingerprint,
+                .type_fingerprint = invocation_abi_plan->return_fingerprint,
             };
         } else if (const auto normalized =
                        normalize_observed_pointer(active, address, target.abi_plan->return_pointee_size)) {
             active.snapshot.expected_return = core::SnapshotValue{
                 .kind = core::SnapshotValueKind::object_pointer,
-                .type_fingerprint = target.abi_plan->return_fingerprint,
+                .type_fingerprint = invocation_abi_plan->return_fingerprint,
                 .object = *normalized,
             };
         } else {
@@ -362,14 +767,16 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
         }
     } else if (active.snapshot.expected_return) {
         const auto return_bits =
-            target.abi_plan->returns_float
+            invocation_abi_plan->returns_float
                 ? static_cast<std::uint64_t>(
                       static_cast<CROSS_PLATFORM_CONTEXT>(thread_view.GetCrossPlatformContext()).Amd64Context.Xmm0.Low)
                 : thread_view.GetBasicReturnValue();
-        active.snapshot.expected_return->bytes = integer_bytes(return_bits, target.abi_plan->return_size);
+        active.snapshot.expected_return->bytes = integer_bytes(return_bits, invocation_abi_plan->return_size);
     }
-    for (std::size_t argument = 0U; argument < target.abi_plan->output_memory_ranges.size(); ++argument) {
-        for (const auto& range : target.abi_plan->output_memory_ranges[argument]) {
+    if (invocation_abi_plan == nullptr)
+        return;
+    for (std::size_t argument = 0U; argument < invocation_abi_plan->output_memory_ranges.size(); ++argument) {
+        for (const auto& range : invocation_abi_plan->output_memory_ranges[argument]) {
             if (argument >= active.pointer_root_addresses.size()) {
                 mark_invocation_unsupported(
                     active, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
@@ -412,7 +819,7 @@ void complete_invocation(ReplayRun& run, std::uint32_t thread_identity, std::siz
             });
         }
     }
-    for (const auto& global : target.abi_plan->global_memory) {
+    for (const auto& global : invocation_abi_plan->global_memory) {
         if (global.relative_address > std::numeric_limits<std::uint64_t>::max() - target.module_base) {
             mark_invocation_unsupported(active,
                                         diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
@@ -538,17 +945,27 @@ void begin_target_invocation(ReplayRun& run, std::size_t target_runtime_index, s
         return;
     }
 
+    const auto register_context = static_cast<CROSS_PLATFORM_CONTEXT>(thread_view.GetCrossPlatformContext());
+    ActiveInvocation::EntryBoundary entry_boundary{
+        .register_context = register_context.Amd64Context,
+        .stack_pointer = static_cast<std::uint64_t>(thread_view.GetStackPointer()),
+        .thread_identity = thread_identity,
+        .position = thread_view.GetPosition(),
+    };
     std::vector<std::uint64_t> pointer_root_addresses;
     std::map<std::uint64_t, std::uint64_t> trace_object_addresses;
-    auto snapshot =
-        make_invocation_snapshot(run.request->targets[target.request_index], *target.abi_plan, thread_view, memory_view,
-                                 target.next_invocation_index++, trace_identity(run.request->trace_path),
-                                 target.module_base, pointer_root_addresses, trace_object_addresses);
+    const auto argument_boundary = WindowsX64ArgumentBoundary::callee_entry;
+    auto snapshot = make_invocation_snapshot(run.request->targets[target.request_index], *target.abi_plan,
+                                             entry_boundary, memory_view, argument_boundary,
+                                             target.next_invocation_index++, trace_identity(run.request->trace_path),
+                                             target.module_base, pointer_root_addresses, trace_object_addresses);
     auto& active = run.active_by_thread[thread_identity];
     active.push_back(ActiveInvocation{.invocation_id = run.next_invocation_id++,
                                       .target_runtime_index = target_runtime_index,
                                       .return_address = *return_address,
                                       .snapshot = std::move(snapshot),
+                                      .entry_boundary = entry_boundary,
+                                      .argument_boundary = argument_boundary,
                                       .pointer_root_addresses = std::move(pointer_root_addresses),
                                       .trace_object_addresses = std::move(trace_object_addresses)});
 }
@@ -736,7 +1153,7 @@ bool __fastcall concurrent_memory_write_callback(std::uintptr_t context,
     return std::nullopt;
 }
 
-/// Starts a typed direct-callee mock for the currently active parent invocation, or a fail-closed opaque frame.
+/// Starts a typed same-image callee mock for the active parent invocation, or a fail-closed opaque frame.
 /// @param run Ordered replay state containing resolved same-image callee ABIs.
 /// @param thread_identity TTD's stable identity for the callback thread.
 /// @param callee_entry Loaded entry address reported by a TTD call callback or resolved from a tail-JMP plan.
@@ -746,6 +1163,7 @@ bool __fastcall concurrent_memory_write_callback(std::uintptr_t context,
 /// an ordinary dynamic CALL.
 void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_t callee_entry,
                      std::uint64_t return_address, const TTD::Replay::IThreadView& thread_view,
+                     const SnapshotCallbackMemoryView& memory_view,
                      const SnapshotMockCallPlan* planned_tail_call = nullptr) {
     const auto active_thread = run.active_by_thread.find(thread_identity);
     if (active_thread == run.active_by_thread.end() || active_thread->second.empty())
@@ -763,6 +1181,7 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
                               "Regenerate from a trace with a complete direct-call boundary."));
     } else if (const auto callee = owner_target.callees.find(callee_entry); callee != owner_target.callees.end()) {
         const auto context = static_cast<CROSS_PLATFORM_CONTEXT>(thread_view.GetCrossPlatformContext());
+        const auto stack_pointer = static_cast<std::uint64_t>(thread_view.GetStackPointer());
         frame.supported = true;
         frame.call.callee = callee->second.identity;
         frame.call.call_ordinal = static_cast<std::uint32_t>(owner.snapshot.mock_calls.size());
@@ -828,8 +1247,27 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
         frame.call.arguments.reserve(callee->second.abi.parameter_sizes.size());
         frame.pointer_argument_addresses.resize(callee->second.abi.parameter_sizes.size());
         for (std::size_t ordinal = 0U; ordinal < callee->second.abi.parameter_sizes.size(); ++ordinal) {
-            const auto value = argument_register_value(context.Amd64Context, ordinal,
-                                                       callee->second.abi.parameter_floating_point[ordinal]);
+            const bool stack_tail_argument = planned_tail_call != nullptr && ordinal >= 4U;
+            const auto observed_value =
+                stack_tail_argument ? std::optional<std::uint64_t>{}
+                                    : snapshot_argument_value(context.Amd64Context, stack_pointer, memory_view, ordinal,
+                                                              callee->second.abi.parameter_floating_point[ordinal],
+                                                              callee->second.abi.parameter_sizes[ordinal],
+                                                              WindowsX64ArgumentBoundary::callee_entry);
+            if (!observed_value) {
+                mark_invocation_unsupported(
+                    owner,
+                    diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                               stack_tail_argument
+                                   ? "A terminal tail-JMP stack argument has no proven preserved stack-slot value."
+                                   : std::format("TTD could not read positional mock argument {} at the pre-CALL ABI "
+                                                 "boundary.",
+                                                 ordinal),
+                               "Use an observable Windows x64 call boundary with readable, proven positional "
+                               "arguments."));
+                frame.supported = false;
+            }
+            const auto value = observed_value.value_or(0U);
             auto pointee_size = ordinal < callee->second.abi.pointer_pointee_sizes.size()
                                     ? callee->second.abi.pointer_pointee_sizes[ordinal]
                                     : 0U;
@@ -894,10 +1332,9 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
         frame.abi = callee->second.abi;
     } else {
         mark_invocation_unsupported(
-            owner,
-            diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
-                       "A call executed inside the target has no analyzed same-image scalar callee identity.",
-                       "Refresh the callee prototype and use a direct Windows x64 call with a supported scalar ABI."));
+            owner, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                              "A call executed inside the target has no analyzed same-image scalar callee identity.",
+                              "Refresh the callee prototype and use a supported same-image Windows x64 scalar call."));
     }
     run.mock_calls_by_thread[thread_identity].push_back(std::move(frame));
 }
@@ -910,7 +1347,8 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
 /// the target's unchanged entry registers.
 /// @post Adds one pending mock frame that is completed at the owning target's original caller return boundary.
 void begin_terminal_tail_mock(ReplayRun& run, std::size_t target_runtime_index, std::uint32_t thread_identity,
-                              const TTD::Replay::IThreadView& thread_view) {
+                              const TTD::Replay::IThreadView& thread_view,
+                              const SnapshotCallbackMemoryView& memory_view) {
     const auto active_thread = run.active_by_thread.find(thread_identity);
     if (active_thread == run.active_by_thread.end() || active_thread->second.empty())
         return;
@@ -934,7 +1372,7 @@ void begin_terminal_tail_mock(ReplayRun& run, std::size_t target_runtime_index, 
     }
     // Direct JMP has no TTD call event, so the tail mock shares the target's verified caller return PC.
     begin_mock_call(run, thread_identity, target.module_base + tail_call->callee.relative_entry, owner.return_address,
-                    thread_view, std::addressof(*tail_call));
+                    thread_view, memory_view, std::addressof(*tail_call));
 }
 
 /// Counts a TTD call as a descendant of every target and mock frame already open on the current thread.
@@ -1063,94 +1501,120 @@ void finish_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64
             };
         }
     }
-    for (const auto& [argument, ranges] : frame.effect_ranges_by_argument) {
-        if (argument >= frame.pointer_argument_addresses.size() || frame.pointer_argument_addresses[argument] == 0U) {
+    if (owner_target.abi_plan && owner_target.abi_plan->requires_dynamic_memory_plan) {
+        if (!frame.call_site_rva) {
             mark_invocation_unsupported(
-                *owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
-                                   "A modeled mock memory effect has no non-null caller pointer value.",
-                                   "Regenerate after refreshing the callee ABI and caller pointer provenance."));
+                *owner,
+                diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
+                           "A dynamic-path mock returned without a matching decoded caller callsite.",
+                           "Refresh the caller's Low-P-code call instruction and regenerate the trace snapshot."));
             return;
         }
-        for (const auto& range : ranges) {
-            const auto offset = resolve_snapshot_range_offset(range, owner->snapshot.arguments);
-            if (!offset) {
+        // The selected path determines which bytes the caller observes, so retain the return position and read only
+        // those bytes after the path-specific memory proof has produced its mock effect ranges.
+        owner->pending_dynamic_mock_effects.push_back(PendingDynamicMockEffectCapture{
+            .call_ordinal = frame.call.call_ordinal,
+            .callee = frame.call.callee,
+            .call_site_rva = frame.call_site_rva,
+            .thread_identity = thread_identity,
+            .return_position = thread_view.GetPosition(),
+            .pointer_argument_addresses = std::move(frame.pointer_argument_addresses),
+        });
+    } else {
+        for (const auto& [argument, ranges] : frame.effect_ranges_by_argument) {
+            if (argument >= frame.pointer_argument_addresses.size() ||
+                frame.pointer_argument_addresses[argument] == 0U) {
                 mark_invocation_unsupported(
                     *owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
-                                       "A dynamic mock effect index is negative, overflowing, or out of bounds.",
-                                       "Use a nonnegative bounded index into the modeled mock pointer argument."));
+                                       "A modeled mock memory effect has no non-null caller pointer value.",
+                                       "Regenerate after refreshing the callee ABI and caller pointer provenance."));
                 return;
             }
-            const auto address = frame.pointer_argument_addresses[argument];
-            if (address > std::numeric_limits<std::uint64_t>::max() - *offset) {
+            for (const auto& range : ranges) {
+                const auto offset = resolve_snapshot_range_offset(range, owner->snapshot.arguments);
+                if (!offset) {
+                    mark_invocation_unsupported(
+                        *owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                                           "A dynamic mock effect index is negative, overflowing, or out of bounds.",
+                                           "Use a nonnegative bounded index into the modeled mock pointer argument."));
+                    return;
+                }
+                const auto address = frame.pointer_argument_addresses[argument];
+                if (address > std::numeric_limits<std::uint64_t>::max() - *offset) {
+                    mark_invocation_unsupported(
+                        *owner, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                                           "A mock effect range overflows its callback-local pointer value.",
+                                           "Regenerate from a valid bounded object pointer."));
+                    return;
+                }
+                std::vector<std::uint8_t> bytes(range.size);
+                const auto read =
+                    memory_view.query_buffer(address + *offset, TTD::BufferView{bytes.data(), bytes.size()});
+                if (read.Memory.Size != bytes.size()) {
+                    mark_invocation_unsupported(
+                        *owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                                           "TTD could not read every byte in a caller-observed mock effect range.",
+                                           "Select a trace with complete readable pointee memory at the call return."));
+                    return;
+                }
+                frame.call.effects.push_back(core::SnapshotMemoryValue{
+                    .path =
+                        core::SnapshotMemoryPath{
+                            .root = core::SnapshotMemoryRoot{.kind = core::SnapshotRootKind::mock_argument,
+                                                             .call_ordinal = frame.call.call_ordinal,
+                                                             .call_argument_index = argument},
+                            .byte_offset = *offset},
+                    .bytes = std::move(bytes),
+                });
+            }
+        }
+        for (const auto& [relative_address, ranges] : frame.effect_ranges_by_global) {
+            if (relative_address >= owner_target.module_size ||
+                relative_address > std::numeric_limits<std::uint64_t>::max() - owner_target.module_base) {
                 mark_invocation_unsupported(
                     *owner, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
-                                       "A mock effect range overflows its callback-local pointer value.",
-                                       "Regenerate from a valid bounded object pointer."));
+                                       "A modeled mock global effect has no valid loaded module-relative root.",
+                                       "Refresh the analyzed image identity and regenerate the snapshot."));
                 return;
             }
-            std::vector<std::uint8_t> bytes(range.size);
-            const auto read = memory_view.query_buffer(address + *offset, TTD::BufferView{bytes.data(), bytes.size()});
-            if (read.Memory.Size != bytes.size()) {
-                mark_invocation_unsupported(
-                    *owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
-                                       "TTD could not read every byte in a caller-observed mock effect range.",
-                                       "Select a trace with complete readable pointee memory at the call return."));
-                return;
+            const auto root_address = owner_target.module_base + relative_address;
+            for (const auto& range : ranges) {
+                const auto offset = resolve_snapshot_range_offset(range, owner->snapshot.arguments);
+                if (!offset) {
+                    mark_invocation_unsupported(
+                        *owner,
+                        diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                                   "A dynamic mock global effect index is negative, overflowing, or out of bounds.",
+                                   "Use a nonnegative bounded index into the modeled global object."));
+                    return;
+                }
+                const auto address =
+                    resolve_trace_memory_address(memory_view, root_address, range.pointer_path, *offset);
+                if (!address) {
+                    mark_invocation_unsupported(
+                        *owner,
+                        diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                                   "A caller-observed mock global path is null or unreadable at the call return.",
+                                   "Select a trace with complete global memory at the modeled mock boundary."));
+                    return;
+                }
+                std::vector<std::uint8_t> bytes(range.size);
+                const auto read = memory_view.query_buffer(*address, TTD::BufferView{bytes.data(), bytes.size()});
+                if (read.Memory.Size != bytes.size()) {
+                    mark_invocation_unsupported(
+                        *owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
+                                           "TTD could not read every byte in a caller-observed mock global effect.",
+                                           "Select a trace with complete module-global memory at the call return."));
+                    return;
+                }
+                frame.call.effects.push_back(core::SnapshotMemoryValue{
+                    .path = make_snapshot_path(core::SnapshotMemoryRoot{.kind = core::SnapshotRootKind::module_global,
+                                                                        .module = owner_target.result.target.module,
+                                                                        .relative_address = relative_address},
+                                               range.pointer_path, *offset),
+                    .bytes = std::move(bytes),
+                });
             }
-            frame.call.effects.push_back(core::SnapshotMemoryValue{
-                .path =
-                    core::SnapshotMemoryPath{.root =
-                                                 core::SnapshotMemoryRoot{.kind = core::SnapshotRootKind::mock_argument,
-                                                                          .call_ordinal = frame.call.call_ordinal,
-                                                                          .call_argument_index = argument},
-                                             .byte_offset = *offset},
-                .bytes = std::move(bytes),
-            });
-        }
-    }
-    for (const auto& [relative_address, ranges] : frame.effect_ranges_by_global) {
-        if (relative_address >= owner_target.module_size ||
-            relative_address > std::numeric_limits<std::uint64_t>::max() - owner_target.module_base) {
-            mark_invocation_unsupported(
-                *owner, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
-                                   "A modeled mock global effect has no valid loaded module-relative root.",
-                                   "Refresh the analyzed image identity and regenerate the snapshot."));
-            return;
-        }
-        const auto root_address = owner_target.module_base + relative_address;
-        for (const auto& range : ranges) {
-            const auto offset = resolve_snapshot_range_offset(range, owner->snapshot.arguments);
-            if (!offset) {
-                mark_invocation_unsupported(
-                    *owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
-                                       "A dynamic mock global effect index is negative, overflowing, or out of bounds.",
-                                       "Use a nonnegative bounded index into the modeled global object."));
-                return;
-            }
-            const auto address = resolve_trace_memory_address(memory_view, root_address, range.pointer_path, *offset);
-            if (!address) {
-                mark_invocation_unsupported(
-                    *owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
-                                       "A caller-observed mock global path is null or unreadable at the call return.",
-                                       "Select a trace with complete global memory at the modeled mock boundary."));
-                return;
-            }
-            std::vector<std::uint8_t> bytes(range.size);
-            const auto read = memory_view.query_buffer(*address, TTD::BufferView{bytes.data(), bytes.size()});
-            if (read.Memory.Size != bytes.size()) {
-                mark_invocation_unsupported(
-                    *owner, diagnostic(core::SnapshotDiagnosticCode::non_hermetic_state,
-                                       "TTD could not read every byte in a caller-observed mock global effect.",
-                                       "Select a trace with complete module-global memory at the call return."));
-                return;
-            }
-            frame.call.effects.push_back(core::SnapshotMemoryValue{
-                .path = make_snapshot_path(core::SnapshotMemoryRoot{.kind = core::SnapshotRootKind::module_global,
-                                                                    .module = owner_target.result.target.module,
-                                                                    .relative_address = relative_address},
-                                           range.pointer_path, *offset),
-                .bytes = std::move(bytes),
-            });
         }
     }
     owner->snapshot.mock_calls.push_back(std::move(frame.call));
@@ -1227,14 +1691,15 @@ void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress g
                 return;
             if (has_active_target && !inside_opaque_callee) {
                 begin_mock_call(run, thread_identity, address,
-                                static_cast<std::uint64_t>(guest_fallthrough_instruction_address), *thread_view);
+                                static_cast<std::uint64_t>(guest_fallthrough_instruction_address), *thread_view,
+                                memory_view);
             }
             if (entry == run.entries.end())
                 return;
             begin_target_invocation(run, entry->second, thread_identity,
                                     static_cast<std::uint64_t>(guest_fallthrough_instruction_address), false,
                                     *thread_view, memory_view);
-            begin_terminal_tail_mock(run, entry->second, thread_identity, *thread_view);
+            begin_terminal_tail_mock(run, entry->second, thread_identity, *thread_view, memory_view);
             return;
         }
 
@@ -1303,9 +1768,139 @@ void __fastcall indirect_jump_callback(std::uintptr_t context, TTD::GuestAddress
         SnapshotCallbackMemoryView memory_view{*run.memory_cursor, *thread_view};
         begin_target_invocation(run, entry->second, thread_identity, read_tail_jump_return_address(*thread_view), true,
                                 *thread_view, memory_view);
-        begin_terminal_tail_mock(run, entry->second, thread_identity, *thread_view);
+        begin_terminal_tail_mock(run, entry->second, thread_identity, *thread_view, memory_view);
     } catch (...) {
         reinterpret_cast<ReplayRun*>(context)->callback_failed.store(true, std::memory_order_release);
+    }
+}
+
+/// Retains the concrete instruction order for active memory-bearing CFG snapshots without recording branch choices.
+/// @param context Ordered replay state shared by callbacks for this extraction operation.
+/// @param access Execute-watchpoint event identifying the machine instruction currently being executed.
+/// @param thread_view Callback-local register state used to identify the executed instruction and owning thread.
+/// @return False to reject each stop event after observing it, allowing the full trace replay to continue.
+bool __fastcall dynamic_instruction_callback(std::uintptr_t context,
+                                             const TTD::Replay::ICursorView::MemoryWatchpointResult& access,
+                                             const TTD::Replay::IThreadView* thread_view) noexcept {
+    try {
+        if (thread_view == nullptr)
+            return false;
+        auto& run = *reinterpret_cast<ReplayRun*>(context);
+        const auto thread_identity = static_cast<std::uint32_t>(thread_view->GetThreadInfo().UniqueId);
+        const auto active_thread = run.active_by_thread.find(thread_identity);
+        if (active_thread == run.active_by_thread.end() || active_thread->second.empty())
+            return false;
+
+        const auto runtime_instruction = static_cast<std::uint64_t>(access.Address);
+        // Nested selected invocations own their own instructions; otherwise only a path-enabled top frame records.
+        for (auto invocation = active_thread->second.rbegin(); invocation != active_thread->second.rend();
+             ++invocation) {
+            const auto& target_runtime = run.targets[invocation->target_runtime_index];
+            if (!target_runtime.abi_plan || !target_runtime.abi_plan->requires_dynamic_memory_plan)
+                continue;
+            if (runtime_instruction < target_runtime.module_base)
+                continue;
+            const auto runtime_rva = runtime_instruction - target_runtime.module_base;
+            const auto& analyzed_target = run.request->targets[target_runtime.request_index];
+            const auto& instruction_indexes = run.instruction_indexes_by_target_rva[target_runtime.request_index];
+            const auto instruction_index = instruction_indexes.find(runtime_rva);
+            if (instruction_index == instruction_indexes.end() ||
+                instruction_index->second >= run.normalized_instructions_by_target[target_runtime.request_index].size())
+                continue;
+            const auto& instruction =
+                run.normalized_instructions_by_target[target_runtime.request_index][instruction_index->second];
+            const auto& position = thread_view->GetPosition();
+            const core::SnapshotPosition snapshot_position{static_cast<std::uint64_t>(position.Sequence),
+                                                           static_cast<std::uint64_t>(position.Steps)};
+            // Ignore duplicate watchpoint delivery at one exact TTD position while retaining later loop visits to
+            // the same address as distinct concrete executions.
+            if (!invocation->dynamic_instruction_observations.empty()) {
+                const auto& previous = invocation->dynamic_instruction_observations.back();
+                if (previous.instruction_address == instruction.key.address.offset &&
+                    previous.position == snapshot_position)
+                    return false;
+            }
+            constexpr std::size_t maximum_observed_instructions = 1'000'000U;
+            if (invocation->executed_instruction_addresses.size() >= maximum_observed_instructions) {
+                mark_invocation_unsupported(
+                    *invocation,
+                    diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                               "The observed invocation exceeded the one-million-instruction dynamic proof bound.",
+                               "Use a shorter bounded trace invocation or lower its actual loop iteration count."));
+                return false;
+            }
+            const auto preferred_image_base = run.preferred_image_bases_by_target[target_runtime.request_index];
+            const auto normalize_guest_address = [&](std::uint64_t address_value) -> std::optional<std::uint64_t> {
+                if (address_value < preferred_image_base ||
+                    address_value - preferred_image_base >= target_runtime.module_size)
+                    return address_value;
+                const auto relative_address = address_value - preferred_image_base;
+                if (relative_address > std::numeric_limits<std::uint64_t>::max() - target_runtime.module_base)
+                    return std::nullopt;
+                return target_runtime.module_base + relative_address;
+            };
+            const auto callback_memory_reader = [&](std::uint64_t address_value,
+                                                    std::uint32_t size) -> std::optional<std::vector<std::uint8_t>> {
+                const auto guest_address = normalize_guest_address(address_value);
+                if (!guest_address || size == 0U)
+                    return std::nullopt;
+                std::vector<std::uint8_t> bytes(size);
+                const auto query = thread_view->QueryMemoryBuffer(TTD::GuestAddress{*guest_address},
+                                                                  TTD::BufferView{bytes.data(), bytes.size()});
+                if (query.Memory.Size != bytes.size())
+                    return std::nullopt;
+                return bytes;
+            };
+            const auto register_context =
+                static_cast<CROSS_PLATFORM_CONTEXT>(thread_view->GetCrossPlatformContext()).Amd64Context;
+            const auto callback_storage_reader =
+                [&](const core::StorageLocation& storage) -> std::optional<std::vector<std::uint8_t>> {
+                if (storage.space.name() == "register")
+                    return read_snapshot_amd64_register(register_context, storage);
+                if (storage.space.name() == "ram")
+                    return callback_memory_reader(storage.offset, storage.size);
+                return std::nullopt;
+            };
+            auto interpreted =
+                interpret_snapshot_instruction(instruction, callback_storage_reader, callback_memory_reader);
+            ++run.dynamic_instruction_observation_count;
+            SnapshotDynamicInstructionObservation observation{.instruction_address = instruction.key.address.offset,
+                                                              .position = snapshot_position};
+            if (!interpreted) {
+                if (!invocation->dynamic_pcode_failure)
+                    invocation->dynamic_pcode_failure = std::move(interpreted.error());
+                ++run.dynamic_pcode_failure_count;
+            } else {
+                observation.memory_accesses = std::move(*interpreted);
+                run.dynamic_memory_access_observation_count += observation.memory_accesses.size();
+                for (auto& memory_access : observation.memory_accesses) {
+                    const auto guest_address = normalize_guest_address(memory_access.address);
+                    if (!guest_address) {
+                        if (!invocation->dynamic_pcode_failure)
+                            invocation->dynamic_pcode_failure = SnapshotPcodeInterpreterFailure{
+                                .instruction_address = instruction.key.address.offset,
+                                .operation_index = memory_access.operation_index,
+                                .opcode = memory_access.kind == SnapshotPcodeAccessKind::read
+                                              ? core::PcodeOpcode::load
+                                              : core::PcodeOpcode::store,
+                                .reason = "The effective address overflows the loaded module mapping.",
+                            };
+                        ++run.dynamic_pcode_failure_count;
+                        observation.memory_accesses.clear();
+                        break;
+                    }
+                    memory_access.address = *guest_address;
+                }
+            }
+            invocation->executed_instruction_addresses.push_back(instruction.key.address.offset);
+            invocation->dynamic_instruction_observations.push_back(std::move(observation));
+            // An execute watchpoint requests a replay stop; reject each hit after copying its instruction identity.
+            return false;
+        }
+        return false;
+    } catch (...) {
+        reinterpret_cast<ReplayRun*>(context)->callback_failed.store(true, std::memory_order_release);
+        return false;
     }
 }
 
@@ -1407,10 +2002,10 @@ void __stdcall progress_callback(std::uintptr_t context, TTD::Replay::Position c
                                    ResolvedCallee{callee.identity, std::move(*callee_abi)});
         }
         if (inferred_callee_parameter_storage_count > 0U || inferred_callee_return_storage_count > 0U) {
-            // Summarize recovered direct-callee ABI facts without adding callee identities or values to telemetry.
+            // Summarize recovered mock-callee ABI facts without adding callee identities or values to telemetry.
             recode::runtime::telemetry::log(
                 recode::runtime::telemetry::Severity::debug, "trace_test_snapshot",
-                "Inferred Windows x64 ABI locations for recovered direct callees",
+                "Inferred Windows x64 ABI locations for recovered mock callees",
                 std::array{recode::runtime::telemetry::Field{
                                "recode.trace_test_snapshot.inferred_callee_parameter_count",
                                static_cast<std::int64_t>(inferred_callee_parameter_storage_count)},
@@ -1538,6 +2133,40 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
                               "Reinstall the Replay API package and runtime DLLs, then retry snapshot extraction."));
     if (auto resolved = resolve_targets(run, *engine); !resolved)
         return std::unexpected(resolved.error());
+    run.normalized_instructions_by_target.resize(request.targets.size());
+    run.instruction_indexes_by_target_rva.resize(request.targets.size());
+    run.instruction_indexes_by_target_address.resize(request.targets.size());
+    run.preferred_image_bases_by_target.resize(request.targets.size());
+    for (std::size_t target_index = 0U; target_index < request.targets.size(); ++target_index) {
+        const auto& requested_target = request.targets[target_index];
+        if (requested_target.function.key.entry.offset < requested_target.identity.relative_entry) {
+            const auto runtime_target = std::ranges::find(run.targets, target_index, &TargetRuntime::request_index);
+            if (runtime_target != run.targets.end() && runtime_target->abi_plan &&
+                runtime_target->abi_plan->requires_dynamic_memory_plan)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "A dynamic-path target entry cannot be normalized to its preferred module image base.",
+                    "Refresh the analyzed function address and module-relative identity."));
+            continue;
+        }
+        const auto preferred_image_base =
+            requested_target.function.key.entry.offset - requested_target.identity.relative_entry;
+        run.preferred_image_bases_by_target[target_index] = preferred_image_base;
+        run.normalized_instructions_by_target[target_index] =
+            normalize_snapshot_proof_instructions(requested_target.instructions, requested_target.pointer_width);
+        auto& by_rva = run.instruction_indexes_by_target_rva[target_index];
+        auto& by_address = run.instruction_indexes_by_target_address[target_index];
+        for (std::size_t instruction_index = 0U;
+             instruction_index < run.normalized_instructions_by_target[target_index].size(); ++instruction_index) {
+            const auto& instruction = run.normalized_instructions_by_target[target_index][instruction_index];
+            const auto absolute_address = instruction.key.address.offset;
+            if (absolute_address < preferred_image_base)
+                continue;
+            const auto relative_address = absolute_address - preferred_image_base;
+            by_rva.try_emplace(relative_address, instruction_index);
+            by_address.try_emplace(absolute_address, instruction_index);
+        }
+    }
     run.audit_next_invocation_indices.resize(run.targets.size());
     run.cursor = cursor.get();
     run.memory_cursor = memory_cursor.get();
@@ -1546,9 +2175,104 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
     cursor->SetReplayProgressCallback(progress_callback, reinterpret_cast<std::uintptr_t>(&run));
     cursor->SetCallReturnCallback(call_return_callback, reinterpret_cast<std::uintptr_t>(&run));
     cursor->SetIndirectJumpCallback(indirect_jump_callback, reinterpret_cast<std::uintptr_t>(&run));
+    const bool needs_dynamic_instruction_observation =
+        std::ranges::any_of(run.targets, [](const TargetRuntime& target) {
+            return target.abi_plan && target.abi_plan->requires_dynamic_memory_plan;
+        });
+    std::optional<telemetry::Span> dynamic_path_span;
+    if (needs_dynamic_instruction_observation) {
+        dynamic_path_span.emplace("debugger.trace_test_snapshot.dynamic_path_replay", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "debugger");
+        dynamic_path_span->attribute(
+            "snapshot.target_count",
+            static_cast<std::int64_t>(std::ranges::count_if(run.targets, [](const TargetRuntime& target) {
+                return target.abi_plan && target.abi_plan->requires_dynamic_memory_plan;
+            })));
+        dynamic_path_span->result("watchpoints_registering");
+        std::set<std::pair<std::uint64_t, std::uint64_t>> registered_code_ranges;
+        for (const auto& target_runtime : run.targets) {
+            if (!target_runtime.abi_plan || !target_runtime.abi_plan->requires_dynamic_memory_plan)
+                continue;
+            const auto& target = request.targets[target_runtime.request_index];
+            if (target.function.key.entry.offset < target.identity.relative_entry)
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::invalid_argument,
+                                      "A dynamic-path target entry cannot be normalized to its module image base.",
+                                      "Refresh the analyzed function address and module-relative identity."));
+            const auto preferred_image_base = target.function.key.entry.offset - target.identity.relative_entry;
+            auto first_rva = std::numeric_limits<std::uint64_t>::max();
+            std::uint64_t past_last_rva{};
+            for (const auto& instruction : target.instructions) {
+                if (instruction.length == 0U || instruction.key.address.offset < preferred_image_base)
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::invalid_argument,
+                                          "A dynamic-path instruction has no bounded image-relative address or length.",
+                                          "Refresh the decoded instruction listing and retry snapshot extraction."));
+                const auto rva = instruction.key.address.offset - preferred_image_base;
+                if (rva >= target_runtime.module_size || instruction.length > target_runtime.module_size - rva)
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::invalid_argument,
+                                          "A dynamic-path instruction extends beyond its loaded module image.",
+                                          "Refresh the analyzed module size and instruction addresses."));
+                first_rva = std::min(first_rva, rva);
+                past_last_rva = std::max(past_last_rva, rva + instruction.length);
+            }
+            if (first_rva == std::numeric_limits<std::uint64_t>::max() || past_last_rva <= first_rva ||
+                first_rva > std::numeric_limits<std::uint64_t>::max() - target_runtime.module_base)
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::invalid_argument,
+                                      "A dynamic-path target has no finite decoded instruction range.",
+                                      "Refresh the analyzed function body before generating snapshots."));
+            const auto absolute_start = target_runtime.module_base + first_rva;
+            const auto range_size = past_last_rva - first_rva;
+            if (!registered_code_ranges.emplace(absolute_start, range_size).second)
+                continue;
+            if (!cursor->AddMemoryWatchpoint(TTD::Replay::MemoryWatchpointData{
+                    .Address = TTD::GuestAddress{absolute_start},
+                    .Size = range_size,
+                    .AccessMask = TTD::Replay::DataAccessMask::Execute,
+                })) {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "TTD could not install an execute watchpoint for one decoded dynamic-path target range.",
+                    "Reduce the snapshot target batch or use a TTD Replay runtime that supports execute watchpoints."));
+            }
+        }
+        cursor->SetMemoryWatchpointCallback(dynamic_instruction_callback, reinterpret_cast<std::uintptr_t>(&run));
+        cursor->SetEventMask(TTD::Replay::EventMask::MemoryWatchpoint);
+    }
     cursor->SetPosition(TTD::Replay::Position::Min);
     const auto started = std::chrono::steady_clock::now();
     const auto replay_result = cursor->ReplayForward();
+    if (dynamic_path_span) {
+        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started);
+        const auto bounded_count = [](std::uint64_t count) {
+            return static_cast<std::int64_t>(
+                std::min<std::uint64_t>(count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+        };
+        dynamic_path_span->attribute("snapshot.dynamic_path.duration_ms", elapsed.count());
+        dynamic_path_span->attribute("snapshot.dynamic_path.instruction_observations",
+                                     bounded_count(run.dynamic_instruction_observation_count));
+        dynamic_path_span->attribute("snapshot.dynamic_path.memory_access_observations",
+                                     bounded_count(run.dynamic_memory_access_observation_count));
+        dynamic_path_span->attribute("snapshot.dynamic_path.pcode_failures",
+                                     bounded_count(run.dynamic_pcode_failure_count));
+        if (replay_result.StopReason == TTD::Replay::EventType::Error ||
+            replay_result.StopReason == TTD::Replay::EventType::Interrupted || !error_reporting.message().empty()) {
+            dynamic_path_span->result("replay_failed");
+            dynamic_path_span->fail("TTD dynamic-path replay did not complete successfully.");
+        } else if (task_cancellation.stop_requested() || operation_cancellation.stop_requested() ||
+                   run.cancellation_observed.load(std::memory_order_acquire)) {
+            dynamic_path_span->result("cancelled");
+        } else if (run.callback_failed.load(std::memory_order_acquire)) {
+            dynamic_path_span->result("callback_failed");
+            dynamic_path_span->fail("A dynamic-path callback rejected its bounded observation.");
+        } else {
+            dynamic_path_span->result("replay_completed");
+        }
+        // End this stage span before the independent concurrent-mutation audit starts a second replay pass.
+        dynamic_path_span.reset();
+    }
     // The mutation-audit pass uses its own callbacks and does not need snapshot reads. Clear the pointer before it
     // starts so a future callback wiring change cannot accidentally query stale first-pass memory state.
     run.memory_cursor = nullptr;

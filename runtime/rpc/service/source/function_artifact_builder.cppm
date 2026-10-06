@@ -1,4 +1,5 @@
-// Module purpose: This module turns completed decompilation into generated-function source, High P-code DTOs, and source-map entries.
+// Module purpose: This module turns completed decompilation into generated-function source, High P-code DTOs, and
+// source-map entries.
 export module recode.runtime.rpc.service.source.function_artifact_builder;
 
 import recode.core;

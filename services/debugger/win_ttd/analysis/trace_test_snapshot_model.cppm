@@ -24,6 +24,8 @@ export module recode.service.debugger.win_ttd.analysis.trace_test_snapshot_extra
 import std;
 import recode.core;
 import recode.runtime.telemetry;
+import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_abi;
+import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_interpreter;
 
 export namespace recode::services::debugger::win_ttd::analysis {
 
@@ -116,7 +118,7 @@ struct SnapshotGlobalMemoryPlan {
     std::vector<SnapshotMemoryRangePlan> pointer_edges;
 };
 
-/// Maps one analyzed direct callsite to memory that its pointer arguments must reconcile before caller reads.
+/// Maps one analyzed mock callsite to memory that its pointer arguments must reconcile before caller reads.
 struct SnapshotMockCallPlan {
     /// Module-relative CALL or terminal tail-JMP instruction address used to identify this static dependency.
     std::uint64_t call_site_rva{};
@@ -124,6 +126,8 @@ struct SnapshotMockCallPlan {
     std::uint64_t return_rva{};
     /// Whether the dependency transfers control with a terminal JMP and returns through the owning target's caller.
     bool tail_call{};
+    /// Whether TTD supplies the concrete callee identity for this indirect CALL at runtime.
+    bool indirect_call{};
     /// Stable callee identity used by function_reference in the generated test.
     core::SnapshotFunctionIdentity callee;
     /// Parameter ordinals whose eight-byte values caller p-code proves alias a captured object/global root.
@@ -152,8 +156,10 @@ struct ScalarAbiPlan {
     std::vector<bool> opaque_pointer_root_arguments;
     /// Counts positional scalar values promoted to object roots after fixed-offset p-code proves address use.
     std::uint32_t inferred_pcode_pointer_root_count{};
-    /// Counts direct-callee arguments promoted to pointers only after callsite p-code proves a caller-root alias.
+    /// Counts mock-callee arguments promoted to pointers only after callsite p-code proves a caller-root alias.
     std::uint32_t inferred_pcode_mock_pointer_argument_count{};
+    /// True when a memory-bearing CFG must be proved from this invocation's observed instruction order.
+    bool requires_dynamic_memory_plan{};
     /// Canonical pointee type identities paired with pointer arguments.
     std::vector<std::string> pointer_pointee_fingerprints;
     /// Minimum allocation alignments for pointee objects, bounded by analyzed type metadata.
@@ -222,6 +228,32 @@ struct TargetRuntime {
     std::uint64_t unsupported_invocations{};
 };
 
+/// Preserves one dynamic mock boundary until the executed target path identifies caller-observed effect ranges.
+struct PendingDynamicMockEffectCapture {
+    /// Snapshot-local ordinal assigned when the modeled mock returns to its caller.
+    std::uint32_t call_ordinal{};
+    /// Exact stable callee identity observed at the dynamic boundary.
+    core::SnapshotFunctionIdentity callee;
+    /// Analyzed caller instruction RVA that identifies the static mock plan for this invocation.
+    std::optional<std::uint64_t> call_site_rva;
+    /// TTD thread owning the historical return memory state.
+    std::uint32_t thread_identity{};
+    /// Position captured at the mock's own return, before the caller resumes.
+    TTD::Replay::Position return_position{TTD::Replay::Position::Invalid};
+    /// Original pointer argument values retained only for querying effect bytes at the saved boundary.
+    std::vector<std::uint64_t> pointer_argument_addresses;
+};
+
+/// Retains one instruction-local concrete memory observation until its target invocation is proven and finalized.
+struct SnapshotDynamicInstructionObservation final {
+    /// Decoded instruction address, retained only inside the trace extraction operation.
+    std::uint64_t instruction_address{};
+    /// TTD scheduler position that distinguishes repeated loop and recursive instruction visits.
+    core::SnapshotPosition position;
+    /// Concrete Low-P-code memory accesses evaluated from the callback's current registers and memory.
+    std::vector<SnapshotPcodeMemoryAccess> memory_accesses;
+};
+
 /// Carries one active target interval for a trace thread until its matching dynamic return instruction is seen.
 struct ActiveInvocation {
     /// Unique replay-local token used to attach nested mock results to this exact invocation.
@@ -236,6 +268,27 @@ struct ActiveInvocation {
     bool nested_call_depth_overflowed{};
     /// Portable snapshot populated at the matching CALL or indirect tail-jump boundary.
     core::FunctionTestSnapshot snapshot;
+    /// Entry state copied from TTD so path-specific memory can be rebuilt after the callback has returned.
+    struct EntryBoundary final {
+        /// AMD64 register values copied at the target's TTD CALL or tail-jump entry callback.
+        AMD64_CONTEXT register_context{};
+        /// Callback-local RSP used only to read positional stack-passed arguments.
+        std::uint64_t stack_pointer{};
+        /// TTD unique thread identity at the entry position.
+        std::uint32_t thread_identity{};
+        /// Native scheduler position for entry-state memory queries after the live callback ends.
+        TTD::Replay::Position position{TTD::Replay::Position::Invalid};
+    } entry_boundary;
+    /// TTD's verified callback context is callee-entry-shaped, including the return address before stack argument 5.
+    WindowsX64ArgumentBoundary argument_boundary{WindowsX64ArgumentBoundary::callee_entry};
+    /// Target instruction addresses observed in replay order, retaining repeated loop iterations.
+    std::vector<std::uint64_t> executed_instruction_addresses;
+    /// Exact execute-watchpoint positions and concrete Low-P-code memory operations, never persisted in JSON.
+    std::vector<SnapshotDynamicInstructionObservation> dynamic_instruction_observations;
+    /// First concrete evaluator failure, retained until the path proof chooses whether the operation is relevant.
+    std::optional<SnapshotPcodeInterpreterFailure> dynamic_pcode_failure;
+    /// Mock return positions retained until the observed path proves caller-visible effect ranges for each callsite.
+    std::vector<PendingDynamicMockEffectCapture> pending_dynamic_mock_effects;
     /// Callback-local pointer root addresses used to query input/output bytes; never serialized.
     std::vector<std::uint64_t> pointer_root_addresses;
     /// Callback-local object bases used to normalize later mock pointer arguments without persisting addresses.
@@ -320,6 +373,14 @@ struct ReplayRun {
     const core::contracts::TraceTestSnapshotRequest* request{};
     /// Target metadata indexed by call-entry and return lookup tables.
     std::vector<TargetRuntime> targets;
+    /// Normalized decoded instruction bodies retained once so path replay does not normalize per invocation.
+    std::vector<std::vector<core::Instruction>> normalized_instructions_by_target;
+    /// RVA-to-decoded-instruction indexes used by execute callbacks for bounded constant-time lookup.
+    std::vector<std::unordered_map<std::uint64_t, std::size_t>> instruction_indexes_by_target_rva;
+    /// Address-to-decoded-instruction indexes used when rebuilding each observed path at its return boundary.
+    std::vector<std::unordered_map<std::uint64_t, std::size_t>> instruction_indexes_by_target_address;
+    /// Preferred image bases used only to normalize decoded addresses during callback lookup.
+    std::vector<std::uint64_t> preferred_image_bases_by_target;
     /// Loaded target-entry address to runtime-index map for constant-time call/jump event filtering.
     std::unordered_map<std::uint64_t, std::size_t> entries;
     /// Active target invocation stacks keyed by TTD's unique trace thread identity.
@@ -350,6 +411,12 @@ struct ReplayRun {
     std::atomic_bool cancellation_observed{};
     /// Last replay position delivered to the progress callback for bounded telemetry.
     core::SnapshotPosition latest_progress;
+    /// Aggregate number of distinct dynamic target instruction positions interpreted during this replay.
+    std::uint64_t dynamic_instruction_observation_count{};
+    /// Aggregate number of concrete P-code LOAD/STORE accesses read from those positions.
+    std::uint64_t dynamic_memory_access_observation_count{};
+    /// Aggregate number of instruction observations whose memory operation could not be concretely evaluated.
+    std::uint64_t dynamic_pcode_failure_count{};
 };
 
 /// Reads one scalar argument from the positional Windows x64 integer or XMM register.
@@ -448,16 +515,34 @@ resolve_snapshot_range_offset(const SnapshotMemoryRangePlan& range, std::span<co
     return path;
 }
 
-/// Reads memory at the current ordered callback boundary through a process-wide cursor.
+/// Reads memory at one copied TTD boundary through a process-wide cursor, including after its callback has returned.
 /// TTD's callback thread view is intentionally thread-local and can omit committed writes from other threads; snapshot
 /// proof instead needs a coherent process view while the ordered replay cursor continues driving call events.
 struct SnapshotCallbackMemoryView {
-    /// Independent cursor repositioned to the callback boundary before its first process-wide read.
+    /// Independent cursor repositioned to the copied boundary before its first process-wide read.
     TTD::Replay::ICursorView& cursor;
-    /// Immutable callback view that supplies the trace thread and exact boundary position.
-    const TTD::Replay::IThreadView& thread_view;
+    /// TTD thread that owns the historical memory state being queried.
+    TTD::Replay::UniqueThreadId thread_identity{TTD::Replay::UniqueThreadId::Invalid};
+    /// Replay position copied while its callback was live.
+    TTD::Replay::Position position{TTD::Replay::Position::Invalid};
     /// Prevents repeated repositioning while one callback reads several related bytes and pointer fields.
     mutable bool positioned{};
+
+    /// Copies thread and position identity from a callback without retaining its short-lived interface reference.
+    /// @param memory_cursor Independent cursor used for process-wide queries.
+    /// @param thread_view Live callback view that supplies stable boundary metadata.
+    SnapshotCallbackMemoryView(TTD::Replay::ICursorView& memory_cursor, const TTD::Replay::IThreadView& thread_view)
+        : cursor(memory_cursor), thread_identity(thread_view.GetThreadInfo().UniqueId),
+          position(thread_view.GetPosition()) {}
+
+    /// Creates a historical view from state copied before a callback returned.
+    /// @param memory_cursor Independent cursor used for process-wide queries.
+    /// @param thread_id TTD thread identity captured at the boundary.
+    /// @param replay_position TTD position captured at the boundary.
+    SnapshotCallbackMemoryView(TTD::Replay::ICursorView& memory_cursor, std::uint32_t thread_id,
+                               TTD::Replay::Position replay_position)
+        : cursor(memory_cursor), thread_identity(static_cast<TTD::Replay::UniqueThreadId>(thread_id)),
+          position(replay_position) {}
 
     /// Reads the requested bytes using TTD's conservative cross-thread memory policy at the callback position.
     /// @param address Absolute address in the traced process at the current callback boundary.
@@ -465,7 +550,7 @@ struct SnapshotCallbackMemoryView {
     /// @return TTD's memory result, including the number of readable bytes.
     [[nodiscard]] TTD::Replay::MemoryBuffer query_buffer(std::uint64_t address, TTD::BufferView buffer) const noexcept {
         if (!positioned) {
-            cursor.SetPositionOnThread(thread_view.GetThreadInfo().UniqueId, thread_view.GetPosition());
+            cursor.SetPositionOnThread(thread_identity, position);
             positioned = true;
         }
         return cursor.QueryMemoryBuffer(static_cast<TTD::GuestAddress>(address), buffer,
@@ -485,6 +570,39 @@ struct SnapshotCallbackMemoryView {
     const auto read = memory_view.query_buffer(address, TTD::BufferView{std::addressof(value), sizeof(value)});
     if (read.Memory.Size != sizeof(value))
         return std::nullopt;
+    return value;
+}
+
+/// Reads a Windows x64 argument at a named TTD boundary without treating its callback stack address as an object root.
+/// @param context Register state captured by the TTD callback at the relevant CALL or function-entry instruction.
+/// @param stack_pointer RSP copied from that same callback boundary.
+/// @param memory_view Process-wide trace memory query positioned at that callback boundary.
+/// @param ordinal Zero-based positional parameter index in the complete signature.
+/// @param floating_point True when positions zero through three use the positional XMM register class.
+/// @param value_size Number of value bytes, restricted by the ABI locator to one through eight.
+/// @param boundary Whether RSP is still caller pre-CALL or already has the callee return slot at its top.
+/// @return Low-order canonical argument bits, or no value when the location is invalid or unavailable in the trace.
+[[nodiscard]] inline std::optional<std::uint64_t>
+snapshot_argument_value(const AMD64_CONTEXT& context, std::uint64_t stack_pointer,
+                        const SnapshotCallbackMemoryView& memory_view, std::size_t ordinal, bool floating_point,
+                        std::uint32_t value_size, WindowsX64ArgumentBoundary boundary) {
+    const auto location = locate_windows_x64_argument(ordinal, floating_point, value_size, boundary);
+    if (!location)
+        return std::nullopt;
+    if (location->kind != WindowsX64ArgumentLocationKind::stack_slot)
+        return argument_register_value(context, ordinal, floating_point);
+
+    if (stack_pointer > std::numeric_limits<std::uint64_t>::max() - location->stack_pointer_displacement)
+        return std::nullopt;
+    std::array<std::uint8_t, sizeof(std::uint64_t)> bytes{};
+    const auto address = stack_pointer + location->stack_pointer_displacement;
+    const auto memory = memory_view.query_buffer(
+        address, TTD::BufferView{bytes.data(), static_cast<std::size_t>(location->value_size)});
+    if (memory.Memory.Size != location->value_size)
+        return std::nullopt;
+    std::uint64_t value{};
+    for (std::size_t index = 0U; index < location->value_size; ++index)
+        value |= static_cast<std::uint64_t>(bytes[index]) << (index * 8U);
     return value;
 }
 
@@ -526,12 +644,12 @@ resolve_trace_memory_address(const SnapshotCallbackMemoryView& memory_view, std:
 /// @return Portable entry snapshot with captured scalar arguments and proven input memory.
 [[nodiscard]] inline core::FunctionTestSnapshot
 make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target, const ScalarAbiPlan& plan,
-                         const TTD::Replay::IThreadView& thread_view, const SnapshotCallbackMemoryView& memory_view,
+                         const ActiveInvocation::EntryBoundary& entry_boundary,
+                         const SnapshotCallbackMemoryView& memory_view, WindowsX64ArgumentBoundary argument_boundary,
                          std::uint64_t invocation_index, std::string trace_identity, std::uint64_t module_base,
                          std::vector<std::uint64_t>& pointer_root_addresses,
                          std::map<std::uint64_t, std::uint64_t>& trace_object_addresses) {
-    const auto register_context = static_cast<CROSS_PLATFORM_CONTEXT>(thread_view.GetCrossPlatformContext());
-    const auto& context = register_context.Amd64Context;
+    const auto& context = entry_boundary.register_context;
     core::FunctionTestSnapshot snapshot;
     snapshot.trace_identity = std::move(trace_identity);
     snapshot.target = target.identity;
@@ -541,8 +659,8 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
     snapshot.calling_convention = target.calling_convention;
     snapshot.prototype_fingerprint = target.prototype_fingerprint;
     snapshot.invocation_index = invocation_index;
-    snapshot.thread_identity = static_cast<std::uint32_t>(thread_view.GetThreadInfo().UniqueId);
-    const auto& position = thread_view.GetPosition();
+    snapshot.thread_identity = entry_boundary.thread_identity;
+    const auto& position = entry_boundary.position;
     snapshot.entry_position = {static_cast<std::uint64_t>(position.Sequence),
                                static_cast<std::uint64_t>(position.Steps)};
     snapshot.completion_position = snapshot.entry_position;
@@ -778,7 +896,14 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
     std::vector<std::optional<core::SnapshotObjectReference>> argument_references(plan.parameter_sizes.size());
     snapshot.arguments.resize(plan.parameter_sizes.size());
     for (std::size_t ordinal = 0U; ordinal < plan.parameter_sizes.size(); ++ordinal) {
-        const auto value = argument_register_value(context, ordinal, plan.parameter_floating_point[ordinal]);
+        const auto observed_value = snapshot_argument_value(context, entry_boundary.stack_pointer, memory_view, ordinal,
+                                                            plan.parameter_floating_point[ordinal],
+                                                            plan.parameter_sizes[ordinal], argument_boundary);
+        if (!observed_value) {
+            unsupported(
+                std::format("TTD could not read positional argument {} at its Windows x64 ABI boundary.", ordinal));
+        }
+        const auto value = observed_value.value_or(0U);
         if (ordinal >= plan.pointer_pointee_sizes.size() ||
             (plan.pointer_pointee_sizes[ordinal] == 0U &&
              (ordinal >= plan.opaque_pointer_root_arguments.size() || !plan.opaque_pointer_root_arguments[ordinal]))) {

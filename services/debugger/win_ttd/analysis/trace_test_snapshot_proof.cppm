@@ -5,6 +5,7 @@ export module recode.service.debugger.win_ttd.analysis.trace_test_snapshot_extra
 
 import std;
 import recode.core;
+import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_abi;
 import :model;
 
 export namespace recode::services::debugger::win_ttd::analysis {
@@ -33,6 +34,14 @@ struct PointerOrigin {
 /// @param kind Canonical type category carried by a target or direct-callee prototype.
 /// @return English category name independent of the enum's numeric representation.
 [[nodiscard]] inline std::string snapshot_type_kind_name(core::DataTypeKind kind);
+
+/// Validates one candidate's Windows x64 mock ABI before dynamic callsite provenance is assigned below.
+/// @param target Parent target whose architecture establishes the mock ABI contract.
+/// @param callee Same-image destination candidate resolved by analysis or TTD.
+/// @return Positional mock ABI details or a diagnostic when the destination cannot be replayed safely.
+[[nodiscard]] inline std::expected<ScalarAbiPlan, core::SnapshotDiagnostic>
+validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& target,
+                           const core::contracts::TraceTestSnapshotCallTarget& callee);
 
 /// Distinguishes fixed nested objects from one invocation-specific array element route.
 struct SnapshotPointerRoute {
@@ -78,10 +87,11 @@ merge_memory_ranges(const std::map<std::uint64_t, ByteState>& bytes, Predicate s
 /// Derives a bounded scalar-pointer memory closure only when every access has a provable argument-relative address.
 /// @param target Analyzed prototype and ordered Sleigh/p-code body for one requested function.
 /// @param plan ABI layout whose pointer parameters receive the resulting input/output range sets.
-/// @return Success after rejecting branches, calls, globals, stack memory, dynamic indexes, and unknown origins.
+/// @param dynamic_execution_ordered True when instructions are an observed invocation path in execution order.
+/// @return Success after rejecting unresolved calls, unrooted memory, unsupported globals, or unknown origins.
 [[nodiscard]] inline std::expected<void, core::SnapshotDiagnostic>
 analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& target, ScalarAbiPlan& plan,
-                                std::uint64_t module_size) {
+                                std::uint64_t module_size, bool dynamic_execution_ordered = false) {
     struct ByteState {
         /// Whether the trace-entry byte is required because a target read occurred before any target store.
         bool input{};
@@ -116,17 +126,30 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 return false;
         }
     };
-    const auto unsupported = [](std::string message) {
+    const auto unsupported = [dynamic_execution_ordered](std::string message) {
         return std::unexpected(diagnostic(
             core::SnapshotDiagnosticCode::unsupported_abi, std::move(message),
-            "Use a straight-line Windows x64 function that accesses only bounded scalar fields through analyzed "
-            "pointer arguments, then regenerate its signature and p-code."));
+            dynamic_execution_ordered
+                ? "Keep every executed memory operation rooted in a bounded analyzed argument/global pointer path."
+                : "Use a Windows x64 function with a statically provable memory path or collect its executed TTD "
+                  "path."));
     };
     std::map<PcodeStorageKey, PointerOrigin> origins;
+    // RSP-relative facts distinguish incoming stack ABI slots from local stack storage without exporting either.
+    std::map<PcodeStorageKey, std::int64_t> stack_frame_displacements{
+        {{"register", 0x20U, static_cast<std::uint32_t>(sizeof(std::uint64_t))}, 0}};
+    /// Carries pointer provenance through local spills without exporting local stack bytes as test inputs.
+    std::map<std::int64_t, PointerOrigin> stack_slot_pointer_origins;
     for (std::size_t argument = 0U; argument < plan.pointer_pointee_sizes.size(); ++argument) {
         if (plan.pointer_pointee_sizes[argument] == 0U)
             continue;
-        const auto& storage = target.function.signature->parameters[argument].storage.front();
+        const auto& parameter_storage = target.function.signature->parameters[argument].storage;
+        if (argument >= 4U && (parameter_storage.empty() ||
+                               (parameter_storage.size() == 1U && parameter_storage.front().space.name() == "stack")))
+            continue;
+        if (parameter_storage.size() != 1U || parameter_storage.front().space.name() != "register")
+            return unsupported("A pointer parameter has no single positional register or Windows x64 stack ABI slot.");
+        const auto& storage = parameter_storage.front();
         origins.emplace(PcodeStorageKey{storage.space.name(), storage.offset, storage.size},
                         PointerOrigin{.argument_index = argument});
     }
@@ -166,12 +189,85 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
             return std::nullopt;
         return PointerOrigin{.module_global = true, .global_relative_address = relative_address};
     };
+    /// Finds an entry-RSP-relative address while keeping ordinary stack locals outside the portable roots.
+    /// @param storage P-code varnode whose value may represent an RSP-relative address.
+    /// @return Signed displacement from entry RSP, or no value when the address has another origin.
+    const auto stack_displacement_for = [&](const core::StorageLocation& storage) -> std::optional<std::int64_t> {
+        const auto found = stack_frame_displacements.find({storage.space.name(), storage.offset, storage.size});
+        return found == stack_frame_displacements.end() ? std::nullopt : std::optional<std::int64_t>{found->second};
+    };
+    /// Resolves a p-code address displacement to an exact incoming stack parameter, leaving locals unmodeled.
+    /// @param storage Effective-address varnode used by a p-code LOAD.
+    /// @return Matching stack argument ordinal, or no value for shadow space and target-local storage.
+    const auto stack_parameter_for = [&](const core::StorageLocation& storage) -> std::optional<std::size_t> {
+        const auto displacement = stack_displacement_for(storage);
+        if (!displacement)
+            return std::nullopt;
+        for (std::size_t argument = 4U; argument < plan.parameter_sizes.size(); ++argument) {
+            const auto location =
+                locate_windows_x64_argument(argument, plan.parameter_floating_point[argument],
+                                            plan.parameter_sizes[argument], WindowsX64ArgumentBoundary::callee_entry);
+            if (!location || location->kind != WindowsX64ArgumentLocationKind::stack_slot ||
+                *displacement != static_cast<std::int64_t>(location->stack_pointer_displacement))
+                continue;
+            const auto& declared_storage = target.function.signature->parameters[argument].storage;
+            if (!declared_storage.empty() &&
+                (declared_storage.size() != 1U || declared_storage.front().space.name() != "stack" ||
+                 declared_storage.front().size != plan.parameter_sizes[argument]))
+                continue;
+            return argument;
+        }
+        return std::nullopt;
+    };
     std::vector<const core::Instruction*> ordered_instructions;
     ordered_instructions.reserve(target.instructions.size());
     for (const auto& instruction : target.instructions)
         ordered_instructions.push_back(std::addressof(instruction));
-    std::ranges::sort(ordered_instructions, {},
-                      [](const core::Instruction* instruction) { return instruction->key.address.offset; });
+    if (!dynamic_execution_ordered)
+        std::ranges::sort(ordered_instructions, {},
+                          [](const core::Instruction* instruction) { return instruction->key.address.offset; });
+
+    // TTD turns the value consumed by an indirect transfer into a stable module/RVA callee identity. Walk backward
+    // through its Low-P-code definitions so both the function slot and the vtable pointer used to reach that slot stay
+    // trace-only dispatch metadata instead of becoming portable input bytes.
+    std::set<PcodeStorageKey> indirect_dispatch_targets;
+    for (const auto* instruction : ordered_instructions)
+        for (const auto& operation : instruction->pcode.operations)
+            if ((operation.opcode == core::PcodeOpcode::call_ind ||
+                 operation.opcode == core::PcodeOpcode::branch_ind) &&
+                !operation.inputs.empty())
+                indirect_dispatch_targets.emplace(operation.inputs.front().space.name(),
+                                                  operation.inputs.front().offset, operation.inputs.front().size);
+    bool dispatch_dependency_changed = true;
+    while (dispatch_dependency_changed) {
+        dispatch_dependency_changed = false;
+        for (const auto* instruction : ordered_instructions)
+            for (const auto& operation : instruction->pcode.operations) {
+                if (!operation.output)
+                    continue;
+                const PcodeStorageKey output_key{operation.output->space.name(), operation.output->offset,
+                                                 operation.output->size};
+                if (!indirect_dispatch_targets.contains(output_key))
+                    continue;
+                if (operation.opcode == core::PcodeOpcode::load && operation.inputs.size() == 1U) {
+                    const auto& address = operation.inputs.front();
+                    dispatch_dependency_changed |=
+                        indirect_dispatch_targets.emplace(address.space.name(), address.offset, address.size).second;
+                    continue;
+                }
+                const bool scalar_address_operation =
+                    operation.opcode == core::PcodeOpcode::copy || operation.opcode == core::PcodeOpcode::cast ||
+                    operation.opcode == core::PcodeOpcode::int_zext ||
+                    operation.opcode == core::PcodeOpcode::int_sext || operation.opcode == core::PcodeOpcode::int_add ||
+                    operation.opcode == core::PcodeOpcode::int_sub;
+                if (!scalar_address_operation)
+                    continue;
+                for (const auto& input : operation.inputs)
+                    if (input.space.name() != "const")
+                        dispatch_dependency_changed |=
+                            indirect_dispatch_targets.emplace(input.space.name(), input.offset, input.size).second;
+            }
+    }
 
     // A 64-bit memory read is a pointer edge only when its result reaches another effective address; this keeps
     // ordinary integer fields from being mistaken for process pointers and makes nested object closure explicit.
@@ -268,7 +364,10 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
         if (type.kind != core::DataTypeKind::signed_integer && type.kind != core::DataTypeKind::unsigned_integer &&
             type.kind != core::DataTypeKind::enumeration)
             continue;
-        const auto& storage = target.function.signature->parameters[argument].storage.front();
+        const auto& parameter_storage = target.function.signature->parameters[argument].storage;
+        if (parameter_storage.size() != 1U)
+            continue;
+        const auto& storage = parameter_storage.front();
         if (storage.space.name() != "register")
             continue;
         const SnapshotDynamicOffsetPlan expression{.parameter_index = argument,
@@ -316,16 +415,142 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                                                instruction->flow.terminal && !instruction->flow.has_fallthrough &&
                                                tail_call_plan != plan.mock_calls.end();
         for (const auto& operation : instruction->pcode.operations) {
+            std::optional<std::size_t> incoming_stack_parameter;
+            if (operation.opcode == core::PcodeOpcode::load && operation.inputs.size() == 1U)
+                incoming_stack_parameter = stack_parameter_for(operation.inputs.front());
+            std::optional<std::int64_t> stack_memory_displacement;
+            if ((operation.opcode == core::PcodeOpcode::load || operation.opcode == core::PcodeOpcode::store) &&
+                !operation.inputs.empty())
+                stack_memory_displacement = stack_displacement_for(operation.inputs.front());
+            std::optional<std::int64_t> propagated_stack_displacement;
+            if (operation.output && operation.inputs.size() == 1U &&
+                (operation.opcode == core::PcodeOpcode::copy || operation.opcode == core::PcodeOpcode::cast ||
+                 operation.opcode == core::PcodeOpcode::int_zext || operation.opcode == core::PcodeOpcode::int_sext)) {
+                const auto source =
+                    stack_frame_displacements.find({operation.inputs.front().space.name(),
+                                                    operation.inputs.front().offset, operation.inputs.front().size});
+                if (source != stack_frame_displacements.end())
+                    propagated_stack_displacement = source->second;
+            } else if (operation.output && operation.inputs.size() == 2U &&
+                       (operation.opcode == core::PcodeOpcode::int_add ||
+                        operation.opcode == core::PcodeOpcode::int_sub)) {
+                for (std::size_t root_operand = 0U; root_operand < 2U; ++root_operand) {
+                    const auto& root = operation.inputs[root_operand];
+                    const auto& constant = operation.inputs[1U - root_operand];
+                    const auto source = stack_frame_displacements.find({root.space.name(), root.offset, root.size});
+                    if (source == stack_frame_displacements.end() || constant.space.name() != "const" ||
+                        constant.offset > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+                        (operation.opcode == core::PcodeOpcode::int_sub && root_operand != 0U))
+                        continue;
+                    const auto amount = static_cast<std::int64_t>(constant.offset);
+                    if (operation.opcode == core::PcodeOpcode::int_add &&
+                        source->second <= std::numeric_limits<std::int64_t>::max() - amount)
+                        propagated_stack_displacement = source->second + amount;
+                    else if (operation.opcode == core::PcodeOpcode::int_sub &&
+                             source->second >= std::numeric_limits<std::int64_t>::min() + amount)
+                        propagated_stack_displacement = source->second - amount;
+                    break;
+                }
+            }
             const bool is_load = operation.opcode == core::PcodeOpcode::load;
             const bool is_store = operation.opcode == core::PcodeOpcode::store;
             const bool is_proven_tail_branch =
                 operation.opcode == core::PcodeOpcode::branch && is_terminal_tail_boundary;
+            const bool observed_control_flow =
+                dynamic_execution_ordered &&
+                (operation.opcode == core::PcodeOpcode::branch || operation.opcode == core::PcodeOpcode::cbranch);
+            const bool planned_indirect_call =
+                operation.opcode == core::PcodeOpcode::call_ind &&
+                instruction->flow.kind == core::FlowKind::indirect_call &&
+                std::ranges::any_of(plan.mock_calls, [&](const SnapshotMockCallPlan& candidate) {
+                    return candidate.indirect_call && candidate.call_site_rva == instruction_rva;
+                });
             if ((operation.opcode == core::PcodeOpcode::branch || operation.opcode == core::PcodeOpcode::cbranch ||
                  operation.opcode == core::PcodeOpcode::branch_ind || operation.opcode == core::PcodeOpcode::call_ind ||
                  operation.opcode == core::PcodeOpcode::call_other) &&
-                !is_proven_tail_branch)
-                return unsupported("Memory-access targets with control-flow branches or indirect calls cannot be "
-                                   "reduced to a sound straight-line memory boundary.");
+                !observed_control_flow && !planned_indirect_call && !is_proven_tail_branch)
+                return unsupported("Memory access contains an unobserved branch or unsupported indirect call; "
+                                   "only branches present in a recorded dynamic instruction path can be interpreted.");
+
+            if (operation.opcode == core::PcodeOpcode::call_ind) {
+                if (!planned_indirect_call)
+                    return unsupported("An executed indirect CALL has no analyzed same-image ABI candidate.");
+                auto first_candidate = plan.mock_calls.end();
+                for (auto candidate = plan.mock_calls.begin(); candidate != plan.mock_calls.end(); ++candidate) {
+                    if (!candidate->indirect_call || candidate->call_site_rva != instruction_rva)
+                        continue;
+                    if (first_candidate == plan.mock_calls.end())
+                        first_candidate = candidate;
+                    const auto callee = std::ranges::find_if(
+                        target.call_targets, [&](const auto& item) { return item.identity == candidate->callee; });
+                    if (callee == target.call_targets.end())
+                        continue;
+                    const auto abi = validate_scalar_callee_abi(target, *callee);
+                    if (!abi)
+                        continue;
+                    for (std::size_t ordinal = 0U; ordinal < abi->parameter_sizes.size(); ++ordinal) {
+                        const auto location = locate_windows_x64_argument(
+                            ordinal, abi->parameter_floating_point[ordinal], abi->parameter_sizes[ordinal],
+                            WindowsX64ArgumentBoundary::pre_call);
+                        if (!location)
+                            return unsupported(std::format(
+                                "Indirect CALL 0x{:X} has no positional ABI location for mock argument #{}.",
+                                instruction->key.address.offset, ordinal));
+                        std::optional<PointerOrigin> origin;
+                        if (location->kind == WindowsX64ArgumentLocationKind::stack_slot) {
+                            const auto current_stack = stack_displacement_for(core::StorageLocation{
+                                "register", 0x20U, static_cast<std::uint32_t>(sizeof(std::uint64_t))});
+                            if (current_stack &&
+                                location->stack_pointer_displacement <=
+                                    static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                                const auto displacement =
+                                    static_cast<std::int64_t>(location->stack_pointer_displacement);
+                                if (*current_stack <= std::numeric_limits<std::int64_t>::max() - displacement) {
+                                    const auto slot = stack_slot_pointer_origins.find(*current_stack + displacement);
+                                    if (slot != stack_slot_pointer_origins.end())
+                                        origin = slot->second;
+                                }
+                            }
+                        } else {
+                            origin = origin_for(core::StorageLocation{"register", location->register_space_offset,
+                                                                      location->value_size});
+                        }
+                        const bool typed_pointer = abi->pointer_pointee_sizes[ordinal] != 0U;
+                        if (typed_pointer && !origin)
+                            return unsupported(std::format(
+                                "Indirect CALL 0x{:X} mock pointer argument #{} has no caller-root provenance.",
+                                instruction->key.address.offset, ordinal));
+                        if (!origin)
+                            continue;
+                        const auto argument_ordinal = static_cast<std::uint32_t>(ordinal);
+                        if (std::ranges::find(candidate->pcode_proven_pointer_arguments, argument_ordinal) ==
+                            candidate->pcode_proven_pointer_arguments.end())
+                            candidate->pcode_proven_pointer_arguments.push_back(argument_ordinal);
+                        if (candidate == first_candidate &&
+                            std::ranges::none_of(prior_mock_pointer_origins, [&](const MockPointerOrigin& item) {
+                                return item.call_plan_index ==
+                                           static_cast<std::size_t>(first_candidate - plan.mock_calls.begin()) &&
+                                       item.argument_index == argument_ordinal;
+                            }))
+                            prior_mock_pointer_origins.push_back(MockPointerOrigin{
+                                .call_plan_index = static_cast<std::size_t>(first_candidate - plan.mock_calls.begin()),
+                                .argument_index = argument_ordinal,
+                                .origin = *origin,
+                            });
+                    }
+                }
+                if (first_candidate == plan.mock_calls.end())
+                    return unsupported("An indirect CALL has no validated callsite-specific mock plan.");
+                latest_call_plan_index = static_cast<std::size_t>(first_candidate - plan.mock_calls.begin());
+                // Calls preserve only Windows x64 nonvolatile GPR origins; caller-visible writes are attributed to
+                // this exact mock boundary when later executed instructions read the affected bytes.
+                std::erase_if(origins, [&](const auto& item) {
+                    const auto& [space, offset, size] = item.first;
+                    return space == "register" &&
+                           (size != sizeof(std::uint64_t) || !is_windows_x64_nonvolatile_integer_register(offset));
+                });
+                continue;
+            }
 
             if (operation.opcode == core::PcodeOpcode::call || is_proven_tail_branch) {
                 if (!instruction->flow.target || instruction->key.address.offset < preferred_image_base)
@@ -357,13 +582,35 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                          type.kind == core::DataTypeKind::unsigned_integer);
                     if (!typed_pointer && !address_candidate)
                         continue;
-                    if (argument >= callee->signature.parameters.size() ||
-                        callee->signature.parameters[argument].storage.size() != 1U) {
-                        if (typed_pointer)
-                            return unsupported("A pointer mock argument has no single analyzed ABI storage location.");
-                        continue;
+                    if (argument >= callee->signature.parameters.size())
+                        return unsupported("A direct mock argument has no matching positional prototype entry.");
+                    const auto& parameter_storage = callee->signature.parameters[argument].storage;
+                    std::optional<PointerOrigin> origin;
+                    if (parameter_storage.size() == 1U && parameter_storage.front().space.name() == "register") {
+                        origin = origin_for(parameter_storage.front());
+                    } else if (argument >= 4U &&
+                               (parameter_storage.empty() || (parameter_storage.size() == 1U &&
+                                                              parameter_storage.front().space.name() == "stack"))) {
+                        const auto current_stack = stack_displacement_for(core::StorageLocation{
+                            "register", 0x20U, static_cast<std::uint32_t>(sizeof(std::uint64_t))});
+                        const auto location = locate_windows_x64_argument(
+                            argument, callee->parameter_types[argument].kind == core::DataTypeKind::floating_point,
+                            callee->parameter_types[argument].size, WindowsX64ArgumentBoundary::pre_call);
+                        if (current_stack && location &&
+                            location->stack_pointer_displacement <=
+                                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                            const auto displacement = static_cast<std::int64_t>(location->stack_pointer_displacement);
+                            if (*current_stack <= std::numeric_limits<std::int64_t>::max() - displacement) {
+                                const auto slot = stack_slot_pointer_origins.find(*current_stack + displacement);
+                                if (slot != stack_slot_pointer_origins.end())
+                                    origin = slot->second;
+                            }
+                        }
                     }
-                    const auto origin = origin_for(callee->signature.parameters[argument].storage.front());
+                    if (!origin && typed_pointer)
+                        return unsupported(
+                            "A pointer mock argument has no p-code-proven register or outgoing stack-slot "
+                            "origin at this CALL boundary.");
                     if (!origin)
                         continue;
                     if (address_candidate) {
@@ -395,6 +642,13 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
             }
 
             if (is_load || is_store) {
+                if (is_load && operation.output &&
+                    indirect_dispatch_targets.contains(
+                        {operation.output->space.name(), operation.output->offset, operation.output->size})) {
+                    // The replay test dispatches by stable callee identity; retaining a process-local function or
+                    // vtable pointer as a global input would make the snapshot depend on the original image layout.
+                    continue;
+                }
                 const auto expected_input_count = is_load ? 1U : 2U;
                 if (operation.inputs.size() != expected_input_count || !operation.memory_space ||
                     operation.memory_space->name() != "ram")
@@ -403,6 +657,50 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 const auto origin = origin_for(operation.inputs.front());
                 const auto width =
                     is_load ? (operation.output ? operation.output->size : 0U) : operation.inputs.back().size;
+                if (incoming_stack_parameter) {
+                    const auto ordinal = *incoming_stack_parameter;
+                    if (!is_load || operation.output == std::nullopt || width != plan.parameter_sizes[ordinal])
+                        return unsupported("An incoming stack argument is not read as one complete positional ABI "
+                                           "value (ordinal " +
+                                           std::to_string(ordinal) + ").");
+                    // The argument bytes are captured at function entry. This stack read only loads the pointer or
+                    // scalar into a register; it must not become a target-owned local or object-graph range.
+                    const PcodeStorageKey output_key{operation.output->space.name(), operation.output->offset,
+                                                     operation.output->size};
+                    const auto& type = target.parameter_types[ordinal];
+                    if (plan.pointer_pointee_sizes[ordinal] != 0U) {
+                        origins.insert_or_assign(output_key, PointerOrigin{.argument_index = ordinal});
+                    } else if ((type.kind == core::DataTypeKind::signed_integer ||
+                                type.kind == core::DataTypeKind::unsigned_integer ||
+                                type.kind == core::DataTypeKind::enumeration) &&
+                               !plan.parameter_floating_point[ordinal]) {
+                        scalar_index_origins.insert_or_assign(
+                            output_key, SnapshotDynamicOffsetPlan{.parameter_index = ordinal,
+                                                                  .scale = 1U,
+                                                                  .displacement = 0,
+                                                                  .parameter_size = plan.parameter_sizes[ordinal],
+                                                                  .signed_parameter =
+                                                                      type.kind == core::DataTypeKind::signed_integer});
+                    }
+                    continue;
+                }
+                if (stack_memory_displacement) {
+                    if (is_store) {
+                        const auto stored_origin = origin_for(operation.inputs.back());
+                        if (stored_origin)
+                            stack_slot_pointer_origins.insert_or_assign(*stack_memory_displacement, *stored_origin);
+                        else
+                            stack_slot_pointer_origins.erase(*stack_memory_displacement);
+                    } else if (operation.output) {
+                        const auto spilled_origin = stack_slot_pointer_origins.find(*stack_memory_displacement);
+                        if (spilled_origin != stack_slot_pointer_origins.end())
+                            origins.insert_or_assign(PcodeStorageKey{operation.output->space.name(),
+                                                                     operation.output->offset, operation.output->size},
+                                                     spilled_origin->second);
+                    }
+                    // Stack locals stay private; retaining only a pointer's provenance lets later calls remain rooted.
+                    continue;
+                }
                 // Typed pointers, proven integer roots, and bounded globals share the memory-width validation below.
                 const bool supported_memory_root =
                     origin &&
@@ -687,11 +985,21 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 const auto end = offset + size;
                 return output_begin < end && offset < output_end;
             });
+            std::erase_if(stack_frame_displacements, [&](const auto& item) {
+                const auto& [space, offset, size] = item.first;
+                if (space != output.space.name())
+                    return false;
+                const auto end = offset + size;
+                return output_begin < end && offset < output_end;
+            });
             if (propagated)
                 origins.insert_or_assign(PcodeStorageKey{output.space.name(), output.offset, output.size}, *propagated);
             if (scalar_index_propagated)
                 scalar_index_origins.insert_or_assign(PcodeStorageKey{output.space.name(), output.offset, output.size},
                                                       *scalar_index_propagated);
+            if (propagated_stack_displacement)
+                stack_frame_displacements.insert_or_assign(
+                    PcodeStorageKey{output.space.name(), output.offset, output.size}, *propagated_stack_displacement);
         }
     }
 
@@ -806,6 +1114,25 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
             }
             plan.mock_calls[call].effects_by_global.emplace(relative_address, std::move(ranges));
         }
+    // The concrete target is known only during replay. A caller-observed range proved after one CALLIND applies to
+    // every ABI-compatible target candidate at that same instruction; runtime identity selects the matching record.
+    for (std::size_t call_index = 0U; call_index < plan.mock_calls.size(); ++call_index) {
+        auto& call = plan.mock_calls[call_index];
+        if (!call.indirect_call)
+            continue;
+        const auto first_site_candidate =
+            std::ranges::find_if(plan.mock_calls, [&](const SnapshotMockCallPlan& candidate) {
+                return candidate.indirect_call && candidate.call_site_rva == call.call_site_rva;
+            });
+        if (first_site_candidate == plan.mock_calls.end())
+            continue;
+        const auto first_site_index = static_cast<std::size_t>(first_site_candidate - plan.mock_calls.begin());
+        if (call_index == first_site_index)
+            continue;
+        call.effects_by_argument = first_site_candidate->effects_by_argument;
+        call.effects_by_global = first_site_candidate->effects_by_global;
+        call.pcode_proven_pointer_arguments = first_site_candidate->pcode_proven_pointer_arguments;
+    }
     for (std::size_t call_index = 0U; call_index < plan.mock_calls.size(); ++call_index) {
         auto& call = plan.mock_calls[call_index];
         if (!call.tail_call)
@@ -852,6 +1179,7 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
         case branch:
         case cbranch:
         case call:
+        case call_ind:
         case return_op:
         case int_equal:
         case int_not_equal:
@@ -1279,8 +1607,8 @@ proves_immediate_integer_return_use(const core::contracts::TraceTestSnapshotTarg
 /// Fills only absent direct-callee locations when the containing target proves the Windows x64 default ABI.
 /// @param target Parent target that establishes the same-image Windows x64 execution contract.
 /// @param callee Direct-call metadata whose missing convention or positional register locations may be recovered.
-/// @post Missing fields are filled only for recognized scalar register positions; explicit analyzer locations remain
-/// authoritative and are never rewritten.
+/// @post Missing fields are filled only for recognized scalar register positions; stack slots stay boundary-relative,
+/// and explicit analyzer locations remain authoritative and are never rewritten.
 inline void infer_default_windows_x64_callee_storage(const core::contracts::TraceTestSnapshotTarget& target,
                                                      core::contracts::TraceTestSnapshotCallTarget& callee) {
     if (target.pointer_width != 64U || target.byte_order != core::SnapshotByteOrder::little_endian ||
@@ -1290,17 +1618,25 @@ inline void infer_default_windows_x64_callee_storage(const core::contracts::Trac
     auto& signature = callee.signature;
     const auto& convention = signature.calling_convention.name;
     const bool convention_missing = convention.empty() || convention == "unknown";
-    const bool windows_x64_convention =
-        convention_missing || convention == "__fastcall" || convention == "windows-x64" || convention == "win64";
+    const bool windows_x64_convention = convention_missing || convention == "__fastcall" ||
+                                        convention == "__thiscall" || convention == "windows-x64" ||
+                                        convention == "win64";
     if (!windows_x64_convention)
         return;
     if (convention_missing)
         signature.calling_convention = core::CallingConvention{"windows-x64", {}};
 
-    static constexpr std::array<std::uint64_t, 4> integer_register_offsets{8U, 16U, 128U, 136U};
-    static constexpr std::array<std::uint64_t, 4> floating_register_offsets{0x1200U, 0x1210U, 0x1220U, 0x1230U};
-    for (std::size_t ordinal = 0U; ordinal < signature.parameters.size() && ordinal < callee.parameter_types.size() &&
-                                   ordinal < integer_register_offsets.size();
+    const bool has_implicit_this = signature.this_call || convention == "__thiscall";
+    const bool this_is_an_explicit_parameter =
+        has_implicit_this && !signature.parameters.empty() && !callee.parameter_types.empty() &&
+        callee.parameter_types.front().kind == core::DataTypeKind::pointer &&
+        callee.parameter_types.front().size == sizeof(std::uint64_t) &&
+        (signature.parameters.front().name == "this" ||
+         (!signature.parameters.front().storage.empty() &&
+          signature.parameters.front().storage.front().space.name() == "register" &&
+          signature.parameters.front().storage.front().offset == 8U));
+    const std::size_t implicit_this_slot = has_implicit_this && !this_is_an_explicit_parameter ? 1U : 0U;
+    for (std::size_t ordinal = 0U; ordinal < signature.parameters.size() && ordinal < callee.parameter_types.size();
          ++ordinal) {
         auto& parameter = signature.parameters[ordinal];
         const auto& type = callee.parameter_types[ordinal];
@@ -1316,14 +1652,15 @@ inline void infer_default_windows_x64_callee_storage(const core::contracts::Trac
             type.pointee_kind != core::DataTypeKind::function_definition && type.pointee_size > 0U &&
             type.pointee_size <= 64U * 1024U && !type.pointee_fingerprint.empty();
         const auto register_size = scalar_pointer ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : type.size;
+        const auto location = locate_windows_x64_argument(ordinal + implicit_this_slot, floating_scalar, register_size,
+                                                          WindowsX64ArgumentBoundary::pre_call);
         if (!parameter.storage.empty() || parameter.indirect || parameter.type.empty() ||
-            (!scalar && !floating_scalar && !scalar_pointer) || register_size == 0U || register_size > 8U)
+            (!scalar && !floating_scalar && !scalar_pointer) || register_size == 0U || register_size > 8U ||
+            !location || location->kind == WindowsX64ArgumentLocationKind::stack_slot)
             continue;
 
         // Windows x64 assigns the argument-register class by parameter ordinal, including mixed float/integer lists.
-        const auto register_offset =
-            floating_scalar ? floating_register_offsets[ordinal] : integer_register_offsets[ordinal];
-        parameter.storage.emplace_back("register", register_offset, register_size);
+        parameter.storage.emplace_back("register", location->register_space_offset, register_size);
     }
 
     if (!signature.return_storage.empty() || signature.return_type.empty())
@@ -1350,44 +1687,71 @@ inline void infer_default_windows_x64_callee_storage(const core::contracts::Trac
     signature.return_storage.emplace_back("register", floating_return ? 0x1200U : 0U, return_size);
 }
 
-/// Builds the supported scalar call-site ABI from analyzed callee metadata rather than guessed register widths.
+/// Builds the supported scalar mock-call ABI from analyzed callee metadata rather than guessed register widths.
 /// @param target Parent target establishing the Windows x64 module and byte-order contract.
-/// @param callee Direct callee whose recovered prototype and type metadata define mock register values.
+/// @param callee Same-image callee candidate whose recovered prototype and type metadata define mock argument values.
 /// @return Validated mock-call ABI plan, or an unsupported_abi diagnostic for missing or unrepresentable metadata.
 [[nodiscard]] inline std::expected<ScalarAbiPlan, core::SnapshotDiagnostic>
 validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& target,
                            const core::contracts::TraceTestSnapshotCallTarget& callee) {
     const auto unsupported = [](std::string message) {
         return std::unexpected(diagnostic(core::SnapshotDiagnosticCode::unsupported_abi, std::move(message),
-                                          "Use a same-image direct callee with at most four Windows x64 integer, "
-                                          "floating-point, or resolved pointer register values and a supported "
+                                          "Use a same-image callee with Windows x64 positional scalar or "
+                                          "resolved pointer values and a supported "
                                           "scalar or normalized pointer return."));
     };
     auto normalized_callee = callee;
     infer_default_windows_x64_callee_storage(target, normalized_callee);
-    const auto& signature = normalized_callee.signature;
+    auto& signature = normalized_callee.signature;
+    auto& parameter_types = normalized_callee.parameter_types;
+    const bool implicit_this = signature.this_call || signature.calling_convention.name == "__thiscall";
+    const bool this_is_an_explicit_parameter =
+        implicit_this && !signature.parameters.empty() && !parameter_types.empty() &&
+        parameter_types.front().kind == core::DataTypeKind::pointer &&
+        parameter_types.front().size == sizeof(std::uint64_t) &&
+        (signature.parameters.front().name == "this" ||
+         (!signature.parameters.front().storage.empty() &&
+          signature.parameters.front().storage.front().space.name() == "register" &&
+          signature.parameters.front().storage.front().offset == 8U));
+    if (implicit_this && !this_is_an_explicit_parameter) {
+        // Older and demangled C++ prototypes often omit the hidden receiver from their visible parameter vector.
+        // Add its verified RCX slot to the mock ABI so the TTD trace and the edited member-call adapter agree.
+        signature.parameters.insert(signature.parameters.begin(),
+                                    core::FunctionParameter{.name = "this",
+                                                            .type = core::DataTypeId{"type.implicit_this"},
+                                                            .storage = {core::StorageLocation{"register", 8U, 8U}},
+                                                            .ordinal = 0U});
+        parameter_types.insert(parameter_types.begin(), core::contracts::TraceTestSnapshotAbiType{
+                                                            .kind = core::DataTypeKind::pointer,
+                                                            .size = static_cast<std::uint32_t>(sizeof(std::uint64_t)),
+                                                            .pointee_kind = core::DataTypeKind::structure,
+                                                            .pointee_size = 1U,
+                                                            .pointee_alignment = 1U,
+                                                            .pointee_fingerprint = "type.implicit_this",
+                                                        });
+        signature.this_call = false;
+        if (signature.calling_convention.name == "__thiscall")
+            signature.calling_convention.name = "windows-x64";
+    }
     if (target.pointer_width != 64U || target.byte_order != core::SnapshotByteOrder::little_endian ||
         target.architecture.find("x86:LE:64") == std::string::npos)
-        return unsupported("Direct call mocks currently require the little-endian Windows x64 ABI.");
-    if (signature.variadic || signature.this_call || signature.no_return ||
-        callee.parameter_types.size() != signature.parameters.size() || signature.parameters.size() > 4U)
-        return unsupported(
-            "The direct callee requires unresolved, variadic, implicit-this, or stack-passed arguments.");
+        return unsupported("Same-image mock calls currently require the little-endian Windows x64 ABI.");
+    if (signature.variadic || signature.no_return || parameter_types.size() != signature.parameters.size())
+        return unsupported("The callee requires unresolved, variadic, or inconsistent positional arguments.");
     if (signature.calling_convention.name != "__fastcall" && signature.calling_convention.name != "windows-x64" &&
-        signature.calling_convention.name != "win64")
-        return unsupported("The direct callee calling convention is not the verified Windows x64 register convention.");
+        signature.calling_convention.name != "win64" && signature.calling_convention.name != "__thiscall")
+        return unsupported("The callee calling convention is not the verified Windows x64 register convention.");
 
-    static constexpr std::array<std::uint64_t, 4> register_offsets{8U, 16U, 128U, 136U};
-    static constexpr std::array<std::uint64_t, 4> floating_register_offsets{0x1200U, 0x1210U, 0x1220U, 0x1230U};
     ScalarAbiPlan plan;
-    plan.inferred_parameter_storage_count = static_cast<std::uint32_t>(std::ranges::count_if(
-        callee.signature.parameters, [](const auto& parameter) { return parameter.storage.empty(); }));
-    plan.inferred_parameter_storage_count = std::min<std::uint32_t>(
-        plan.inferred_parameter_storage_count, static_cast<std::uint32_t>(signature.parameters.size()));
+    for (std::size_t ordinal = 0U; ordinal < std::min<std::size_t>(4U, callee.signature.parameters.size()); ++ordinal) {
+        // Only register positions are counted as inferred here; stack slots are resolved at the TTD boundary.
+        if (callee.signature.parameters[ordinal].storage.empty())
+            ++plan.inferred_parameter_storage_count;
+    }
     plan.inferred_return_storage = callee.signature.return_storage.empty() && !signature.return_storage.empty();
     for (std::size_t ordinal = 0U; ordinal < signature.parameters.size(); ++ordinal) {
         const auto& parameter = signature.parameters[ordinal];
-        const auto& type = callee.parameter_types[ordinal];
+        const auto& type = parameter_types[ordinal];
         // Unknown types with a bounded width preserve register bits but never establish pointer or object identity.
         const bool scalar =
             type.kind == core::DataTypeKind::boolean || type.kind == core::DataTypeKind::signed_integer ||
@@ -1401,15 +1765,21 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
             type.pointee_kind != core::DataTypeKind::function_definition && type.pointee_size > 0U &&
             type.pointee_size <= 64U * 1024U && !type.pointee_fingerprint.empty();
         const auto register_size = scalar_pointer ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : type.size;
-        const auto expected_register_offset =
-            floating_scalar ? floating_register_offsets[ordinal] : register_offsets[ordinal];
+        const auto location =
+            locate_windows_x64_argument(ordinal, floating_scalar, register_size, WindowsX64ArgumentBoundary::pre_call);
+        const bool storage_matches_location =
+            location &&
+            (location->kind == WindowsX64ArgumentLocationKind::stack_slot
+                 ? (parameter.storage.empty() ||
+                    (parameter.storage.size() == 1U && parameter.storage.front().space.name() == "stack" &&
+                     parameter.storage.front().size == register_size))
+                 : (parameter.storage.size() == 1U && parameter.storage.front().space.name() == "register" &&
+                    parameter.storage.front().offset == location->register_space_offset &&
+                    parameter.storage.front().size == register_size));
         if (parameter.type.empty() || parameter.indirect || (!scalar && !floating_scalar && !scalar_pointer) ||
-            register_size == 0U || register_size > 8U || parameter.storage.size() != 1U ||
-            parameter.storage.front().space.name() != "register" ||
-            parameter.storage.front().offset != expected_register_offset ||
-            parameter.storage.front().size != register_size)
-            return unsupported("A direct callee argument is not a positional integer/XMM scalar or a resolved "
-                               "pointer register value.");
+            register_size == 0U || register_size > 8U || !storage_matches_location)
+            return unsupported("A callee argument is not a positional integer/XMM scalar or a resolved "
+                               "pointer value in its Windows x64 ABI location.");
         plan.parameter_fingerprints.push_back(parameter.type.value());
         plan.parameter_sizes.push_back(register_size);
         plan.parameter_floating_point.push_back(floating_scalar);
@@ -1422,7 +1792,7 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
     }
     if (callee.return_type.kind == core::DataTypeKind::void_type) {
         if (callee.return_type.size != 0U || !signature.return_storage.empty())
-            return unsupported("The direct callee void descriptor conflicts with analyzed return storage.");
+            return unsupported("The callee void descriptor conflicts with analyzed return storage.");
         plan.returns_void = true;
         return plan;
     }
@@ -1450,9 +1820,9 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
         signature.return_storage.front().offset != return_register_offset ||
         signature.return_storage.front().size != return_size)
         return unsupported(unknown_integer_return
-                               ? "The direct callee return's inferred integer register does not match its bounded "
+                               ? "The callee return's inferred integer register does not match its bounded "
                                  "return width and analyzed return storage."
-                               : "The direct callee return is neither a supported integer/XMM scalar nor a "
+                               : "The callee return is neither a supported integer/XMM scalar nor a "
                                  "normalized object pointer in the Windows x64 return register. If its analyzed "
                                  "kind is unknown, the caller must immediately consume the returned low bits from "
                                  "RAX/EAX in an integer p-code operation to prove the return class.");
@@ -1637,9 +2007,9 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
         normalize_snapshot_proof_instructions(source_target.instructions, source_target.pointer_width);
     const auto unsupported = [](std::string message) {
         return std::unexpected(diagnostic(core::SnapshotDiagnosticCode::unsupported_abi, std::move(message),
-                                          "Use a returning Windows x64 function with at most four integer, "
-                                          "floating-point or resolved pointer register values; pointer bodies must be "
-                                          "straight-line and argument-rooted."));
+                                          "Use a returning Windows x64 function with positional integer, "
+                                          "floating-point or resolved pointer values; pointer bodies must be "
+                                          "supported and argument-rooted."));
     };
     if (!target.function.signature)
         return unsupported("The target function has no analyzed prototype.");
@@ -1654,11 +2024,8 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
     if (!unresolved_default_windows_x64_convention && signature.calling_convention.name != "__fastcall" &&
         signature.calling_convention.name != "windows-x64" && signature.calling_convention.name != "win64")
         return unsupported("The function calling convention is not the verified Windows x64 register convention.");
-    if (signature.parameters.size() > 4U || target.parameter_types.size() != signature.parameters.size())
-        return unsupported("The prototype requires stack arguments or has unresolved parameter types.");
-
-    static constexpr std::array<std::uint64_t, 4> argument_register_offsets{8U, 16U, 128U, 136U};
-    static constexpr std::array<std::uint64_t, 4> floating_register_offsets{0x1200U, 0x1210U, 0x1220U, 0x1230U};
+    if (target.parameter_types.size() != signature.parameters.size())
+        return unsupported("The prototype has unresolved parameter types.");
     const bool default_windows_x64_convention =
         unresolved_default_windows_x64_convention || signature.calling_convention.name == "__fastcall" ||
         signature.calling_convention.name == "windows-x64" || signature.calling_convention.name == "win64";
@@ -1681,21 +2048,29 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
         const bool opaque_address_candidate =
             type.kind == core::DataTypeKind::unknown && type.size == sizeof(std::uint64_t);
         const auto register_size = scalar_pointer ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : type.size;
-        const auto expected_register_offset =
-            floating_scalar ? floating_register_offsets[ordinal] : argument_register_offsets[ordinal];
+        const auto location =
+            locate_windows_x64_argument(ordinal, floating_scalar, register_size, WindowsX64ArgumentBoundary::pre_call);
         // Decompiler-recovered C declarations carry type and width but no explicit storage. A recognized x64
-        // convention supplies the missing positional register fact; any present analyzer storage remains binding.
-        if (parameter.storage.empty() && default_windows_x64_convention &&
+        // convention supplies the missing register fact. Stack arguments are located from the TTD callback boundary,
+        // because a formal stack-space offset may be relative to a decompiler frame rather than callback RSP.
+        if (parameter.storage.empty() && default_windows_x64_convention && location &&
+            location->kind != WindowsX64ArgumentLocationKind::stack_slot &&
             (!parameter.indirect || opaque_address_candidate) && (scalar || floating_scalar || scalar_pointer) &&
             register_size > 0U && register_size <= 8U) {
-            parameter.storage.emplace_back("register", expected_register_offset, register_size);
+            parameter.storage.emplace_back("register", location->register_space_offset, register_size);
             ++plan.inferred_parameter_storage_count;
         }
+        const bool storage_matches_location =
+            location &&
+            (location->kind == WindowsX64ArgumentLocationKind::stack_slot
+                 ? (parameter.storage.empty() ||
+                    (parameter.storage.size() == 1U && parameter.storage.front().space.name() == "stack" &&
+                     parameter.storage.front().size == register_size))
+                 : (parameter.storage.size() == 1U && parameter.storage.front().space.name() == "register" &&
+                    parameter.storage.front().offset == location->register_space_offset &&
+                    parameter.storage.front().size == register_size));
         if (parameter.type.empty() || (!scalar && !floating_scalar && !scalar_pointer) || register_size == 0U ||
-            register_size > 8U || (parameter.indirect && !opaque_address_candidate) || parameter.storage.size() != 1U ||
-            parameter.storage.front().space.name() != "register" ||
-            parameter.storage.front().offset != expected_register_offset ||
-            parameter.storage.front().size != register_size) {
+            register_size > 8U || (parameter.indirect && !opaque_address_candidate) || !storage_matches_location) {
             auto rejected_parameter = diagnostic(
                 core::SnapshotDiagnosticCode::unsupported_abi,
                 "A parameter is not a positional Windows x64 scalar or pointer to a resolved object type.",
@@ -1824,19 +2199,39 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
             });
         if (unnormalized_direct_ram_copy)
             return unsupported("A direct RAM p-code copy could not be normalized into a bounded memory access.");
-        if (instruction.pcode.operations.empty() ||
-            std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+        if (instruction.pcode.operations.empty())
+            return unsupported(std::format("Decoded instruction at 0x{:x} (RVA 0x{:x}) has no Low P-code.",
+                                           instruction.key.address.offset,
+                                           instruction.key.address.offset >= preferred_image_base
+                                               ? instruction.key.address.offset - preferred_image_base
+                                               : instruction.key.address.offset));
+        const auto unsupported_operation =
+            std::ranges::find_if(instruction.pcode.operations, [](const core::PcodeOp& operation) {
                 return operation.opcode != core::PcodeOpcode::load && operation.opcode != core::PcodeOpcode::store &&
                        !is_supported_scalar_opcode(operation.opcode);
-            }))
-            return unsupported("The decoded body contains missing p-code, an indirect call, or an unsupported "
-                               "operation.");
+            });
+        if (unsupported_operation != instruction.pcode.operations.end()) {
+            // Name the decoded boundary and operation so a rejected call/data-flow shape can be fixed from evidence.
+            return unsupported(std::format(
+                "Decoded instruction at 0x{:x} (RVA 0x{:x}) contains unsupported Low-P-code opcode '{}' with {} "
+                "inputs and {}-byte output.",
+                instruction.key.address.offset,
+                instruction.key.address.offset >= preferred_image_base
+                    ? instruction.key.address.offset - preferred_image_base
+                    : instruction.key.address.offset,
+                core::pcode_opcode_name(unsupported_operation->opcode), unsupported_operation->inputs.size(),
+                unsupported_operation->output ? unsupported_operation->output->size : 0U));
+        }
         has_memory_access |= std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
             return operation.opcode == core::PcodeOpcode::load || operation.opcode == core::PcodeOpcode::store;
         });
         const auto call_operation_count =
             std::ranges::count_if(instruction.pcode.operations, [](const core::PcodeOp& operation) {
                 return operation.opcode == core::PcodeOpcode::call;
+            });
+        const auto indirect_call_operation_count =
+            std::ranges::count_if(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                return operation.opcode == core::PcodeOpcode::call_ind;
             });
         const bool is_tail_call =
             terminal_tail_call_candidate && std::addressof(instruction) == std::addressof(*terminal_instruction);
@@ -1945,10 +2340,50 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
                 });
                 has_tail_call_boundary |= is_tail_call;
             }
+        } else if (instruction.flow.kind == core::FlowKind::indirect_call) {
+            const bool has_one_indirect_operation =
+                indirect_call_operation_count == 1U && call_operation_count == 0U &&
+                std::ranges::count_if(instruction.pcode.operations,
+                                      [](const core::PcodeOp& operation) {
+                                          return operation.opcode == core::PcodeOpcode::call_other;
+                                      }) == 0 &&
+                std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                    return operation.opcode == core::PcodeOpcode::call_ind && operation.inputs.size() == 1U;
+                });
+            if (!has_one_indirect_operation)
+                return unsupported("An indirect callsite must contain exactly one normalized Low-P-code CALLIND "
+                                   "target and no conflicting call operation.");
+            if (instruction.length == 0U || instruction.key.address.offset < preferred_image_base)
+                return unsupported("An indirect callsite has no bounded image-relative address or instruction length.");
+            const auto call_site_rva = instruction.key.address.offset - preferred_image_base;
+            if (call_site_rva > module_size || instruction.length > module_size - call_site_rva)
+                return unsupported("An indirect callsite extends beyond the analyzed image boundary.");
+
+            std::size_t supported_candidate_count{};
+            for (const auto& callee : target.call_targets) {
+                if (callee.identity == target.identity ||
+                    module_identity(callee.identity.module) != module_identity(target.identity.module) ||
+                    callee.identity.relative_entry >= module_size)
+                    continue;
+                const auto callee_abi = validate_scalar_callee_abi(target, callee);
+                if (!callee_abi)
+                    continue;
+                plan.mock_calls.push_back(SnapshotMockCallPlan{
+                    .call_site_rva = call_site_rva,
+                    .return_rva = call_site_rva + instruction.length,
+                    .indirect_call = true,
+                    .callee = callee.identity,
+                });
+                ++supported_candidate_count;
+            }
+            if (supported_candidate_count == 0U)
+                return unsupported("The indirect CALL has no same-image function candidate with a supported "
+                                   "Windows x64 scalar or normalized-pointer ABI.");
         } else if (instruction.flow.kind == core::FlowKind::conditional_call ||
-                   instruction.flow.kind == core::FlowKind::indirect_call ||
-                   instruction.flow.kind == core::FlowKind::indirect_branch || call_operation_count != 0U) {
-            return unsupported("Conditional, indirect, or inconsistently decoded calls cannot be mocked safely.");
+                   instruction.flow.kind == core::FlowKind::indirect_branch || call_operation_count != 0U ||
+                   indirect_call_operation_count != 0U) {
+            return unsupported(
+                "Conditional, indirect-branch, or inconsistently decoded calls cannot be mocked safely.");
         }
         has_return |= std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
             return operation.opcode == core::PcodeOpcode::return_op;
@@ -1958,14 +2393,29 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
         return unsupported(terminal_tail_call_candidate
                                ? "The terminal direct JMP was not proven as an analyzed same-image tail-call boundary."
                                : "The decoded body has no normal p-code return boundary.");
-    if (has_memory_access) {
+    const bool has_non_tail_control_flow_branch =
+        std::ranges::any_of(target.instructions, [&](const core::Instruction& instruction) {
+            const bool is_proven_tail_branch =
+                terminal_tail_call_candidate && std::addressof(instruction) == std::addressof(*terminal_instruction);
+            if (is_proven_tail_branch)
+                return false;
+            return instruction.flow.kind == core::FlowKind::branch ||
+                   instruction.flow.kind == core::FlowKind::conditional_branch ||
+                   std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                       return operation.opcode == core::PcodeOpcode::branch ||
+                              operation.opcode == core::PcodeOpcode::cbranch;
+                   });
+        });
+    plan.requires_dynamic_memory_plan = has_memory_access && has_non_tail_control_flow_branch;
+    if (has_memory_access && !plan.requires_dynamic_memory_plan) {
         if (const auto memory_plan = analyze_pointer_memory_accesses(target, plan, module_size); !memory_plan)
             return std::unexpected(memory_plan.error());
     }
     // Indirect markers cannot seed roots on their own; defer acceptance until the memory proof has classified each
     // unknown eight-byte positional value from the target body's actual fixed-offset address flow.
     for (std::size_t ordinal = 0U; ordinal < signature.parameters.size(); ++ordinal) {
-        if (!signature.parameters[ordinal].indirect || plan.opaque_pointer_root_arguments[ordinal])
+        if (!signature.parameters[ordinal].indirect || plan.opaque_pointer_root_arguments[ordinal] ||
+            plan.requires_dynamic_memory_plan)
             continue;
         auto rejected_parameter = diagnostic(
             core::SnapshotDiagnosticCode::unsupported_abi,

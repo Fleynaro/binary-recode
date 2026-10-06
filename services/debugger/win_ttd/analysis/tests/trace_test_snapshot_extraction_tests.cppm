@@ -13,10 +13,170 @@ export module recode.service.debugger.win_ttd.analysis.tests.snapshot_extraction
 
 import std;
 import recode.core;
+import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_abi;
 import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_extractor;
+import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_interpreter;
 
 namespace recode::services::debugger::win_ttd::analysis::tests {
 namespace {
+
+/// Verifies that callback register values drive the exact load/store addresses for one Low-P-code instruction.
+TEST(TraceTestSnapshotPcodeInterpreter, EvaluatesConcreteScaledArrayAddressAndStoreValue) {
+    using namespace recode::core;
+    const Address entry{AddressSpaceId{"ram"}, 0x1000U};
+    Instruction instruction;
+    instruction.key = {EntityId{"dynamic-array-step"}, entry};
+    instruction.pcode.instruction = entry;
+    const StorageLocation base{"register", 8U, 8U};
+    const StorageLocation index{"register", 16U, 4U};
+    const StorageLocation scale{"const", 4U, 8U};
+    const StorageLocation displacement{"unique", 0x100U, 8U};
+    const StorageLocation address{"unique", 0x108U, 8U};
+    const StorageLocation original{"unique", 0x110U, 4U};
+    const StorageLocation updated{"unique", 0x118U, 4U};
+    instruction.pcode.operations = {
+        PcodeOp{PcodeOpcode::int_mult, displacement, {index, scale}, std::nullopt, 0U},
+        PcodeOp{PcodeOpcode::int_add, address, {base, displacement}, std::nullopt, 1U},
+        PcodeOp{PcodeOpcode::load, original, {address}, AddressSpaceId{"ram"}, 2U},
+        PcodeOp{PcodeOpcode::int_add, updated, {original, StorageLocation{"const", 2U, 4U}}, std::nullopt, 3U},
+        PcodeOp{PcodeOpcode::store, std::nullopt, {address, updated}, AddressSpaceId{"ram"}, 4U},
+    };
+    const auto read_storage = [&](const StorageLocation& storage) -> std::optional<std::vector<std::uint8_t>> {
+        const auto value = storage.offset == base.offset    ? std::uint64_t{0x5000U}
+                           : storage.offset == index.offset ? std::uint64_t{2U}
+                                                            : std::uint64_t{};
+        std::vector<std::uint8_t> bytes(storage.size);
+        for (std::size_t byte = 0U; byte < bytes.size(); ++byte)
+            bytes[byte] = static_cast<std::uint8_t>(value >> (byte * 8U));
+        return bytes;
+    };
+    const auto read_memory = [](std::uint64_t address_value,
+                                std::uint32_t size) -> std::optional<std::vector<std::uint8_t>> {
+        if (address_value != 0x5008U || size != 4U)
+            return std::nullopt;
+        return std::vector<std::uint8_t>{40U, 0U, 0U, 0U};
+    };
+
+    const auto accesses = interpret_snapshot_instruction(instruction, read_storage, read_memory);
+    ASSERT_TRUE(accesses) << accesses.error().reason;
+    ASSERT_EQ(accesses->size(), 2U);
+    EXPECT_EQ(accesses->at(0).kind, SnapshotPcodeAccessKind::read);
+    EXPECT_EQ(accesses->at(0).address, 0x5008U);
+    EXPECT_EQ(accesses->at(0).bytes, (std::vector<std::uint8_t>{40U, 0U, 0U, 0U}));
+    EXPECT_EQ(accesses->at(1).kind, SnapshotPcodeAccessKind::write);
+    EXPECT_EQ(accesses->at(1).address, 0x5008U);
+    EXPECT_EQ(accesses->at(1).bytes, (std::vector<std::uint8_t>{42U, 0U, 0U, 0U}));
+}
+
+/// Verifies repeated observed loop iterations use each callback's concrete index instead of one static affine guess.
+TEST(TraceTestSnapshotPcodeInterpreter, RecomputesConcreteArrayAddressForEachObservedIteration) {
+    using namespace recode::core;
+    const Address entry{AddressSpaceId{"ram"}, 0x1010U};
+    Instruction instruction;
+    instruction.key = {EntityId{"dynamic-array-loop"}, entry};
+    instruction.pcode.instruction = entry;
+    const StorageLocation base{"register", 8U, 8U};
+    const StorageLocation index{"register", 16U, 4U};
+    const StorageLocation scaled{"unique", 0x200U, 8U};
+    const StorageLocation address{"unique", 0x208U, 8U};
+    const StorageLocation value{"unique", 0x210U, 4U};
+    instruction.pcode.operations = {
+        PcodeOp{PcodeOpcode::int_mult, scaled, {index, StorageLocation{"const", 4U, 8U}}, std::nullopt, 0U},
+        PcodeOp{PcodeOpcode::int_add, address, {base, scaled}, std::nullopt, 1U},
+        PcodeOp{PcodeOpcode::load, value, {address}, AddressSpaceId{"ram"}, 2U},
+    };
+    std::vector<std::uint64_t> observed_addresses;
+    for (std::uint64_t iteration = 0U; iteration < 3U; ++iteration) {
+        const auto read_storage = [iteration,
+                                   &base](const StorageLocation& storage) -> std::optional<std::vector<std::uint8_t>> {
+            const auto scalar = storage.offset == base.offset ? std::uint64_t{0x6000U} : iteration;
+            std::vector<std::uint8_t> bytes(storage.size);
+            for (std::size_t byte = 0U; byte < bytes.size(); ++byte)
+                bytes[byte] = static_cast<std::uint8_t>(scalar >> (byte * 8U));
+            return bytes;
+        };
+        const auto read_memory = [](std::uint64_t, std::uint32_t size) -> std::optional<std::vector<std::uint8_t>> {
+            return std::vector<std::uint8_t>(size, 7U);
+        };
+        const auto accesses = interpret_snapshot_instruction(instruction, read_storage, read_memory);
+        ASSERT_TRUE(accesses) << accesses.error().reason;
+        ASSERT_EQ(accesses->size(), 1U);
+        observed_addresses.push_back(accesses->front().address);
+    }
+    EXPECT_EQ(observed_addresses, (std::vector<std::uint64_t>{0x6000U, 0x6004U, 0x6008U}));
+}
+
+/// Verifies a memory access with an unavailable effective-address value is rejected with its exact operation context.
+TEST(TraceTestSnapshotPcodeInterpreter, RejectsUnresolvedMemoryAddressWithInstructionAndOpcode) {
+    using namespace recode::core;
+    const Address entry{AddressSpaceId{"ram"}, 0x1020U};
+    Instruction instruction;
+    instruction.key = {EntityId{"unresolved-dynamic-load"}, entry};
+    instruction.pcode.instruction = entry;
+    instruction.pcode.operations = {PcodeOp{PcodeOpcode::load,
+                                            StorageLocation{"unique", 0x300U, 4U},
+                                            {StorageLocation{"unique", 0x308U, 8U}},
+                                            AddressSpaceId{"ram"},
+                                            7U}};
+    const auto read_storage = [](const StorageLocation&) -> std::optional<std::vector<std::uint8_t>> {
+        return std::nullopt;
+    };
+    const auto read_memory = [](std::uint64_t, std::uint32_t) -> std::optional<std::vector<std::uint8_t>> {
+        return std::nullopt;
+    };
+
+    const auto result = interpret_snapshot_instruction(instruction, read_storage, read_memory);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().instruction_address, 0x1020U);
+    EXPECT_EQ(result.error().operation_index, 7U);
+    EXPECT_EQ(result.error().opcode, PcodeOpcode::load);
+    EXPECT_NE(result.error().reason.find("effective address"), std::string::npos);
+}
+
+/// Verifies the shared positional layout keeps the first four argument classes tied to their ordinal register slot.
+TEST(TraceTestSnapshotAbi, ResolvesPositionalIntegerAndFloatingRegisters) {
+    const auto integer = locate_windows_x64_argument(2U, false, 4U, WindowsX64ArgumentBoundary::pre_call);
+    ASSERT_TRUE(integer) << integer.error();
+    EXPECT_EQ(integer->kind, WindowsX64ArgumentLocationKind::integer_register);
+    EXPECT_EQ(integer->register_space_offset, 128U);
+    EXPECT_EQ(integer->value_size, 4U);
+
+    const auto floating = locate_windows_x64_argument(1U, true, 8U, WindowsX64ArgumentBoundary::callee_entry);
+    ASSERT_TRUE(floating) << floating.error();
+    EXPECT_EQ(floating->kind, WindowsX64ArgumentLocationKind::floating_point_register);
+    EXPECT_EQ(floating->register_space_offset, 0x1210U);
+    EXPECT_EQ(floating->value_size, 8U);
+}
+
+/// Verifies both callback stack shapes skip shadow space and preserve eight-byte positional slots for mixed types.
+TEST(TraceTestSnapshotAbi, ResolvesStackSlotsFromTheNamedCallbackBoundary) {
+    const auto pre_call_fifth = locate_windows_x64_argument(4U, false, 4U, WindowsX64ArgumentBoundary::pre_call);
+    ASSERT_TRUE(pre_call_fifth) << pre_call_fifth.error();
+    EXPECT_EQ(pre_call_fifth->kind, WindowsX64ArgumentLocationKind::stack_slot);
+    EXPECT_EQ(pre_call_fifth->stack_pointer_displacement, 0x20U);
+
+    const auto entry_fifth = locate_windows_x64_argument(4U, true, 8U, WindowsX64ArgumentBoundary::callee_entry);
+    ASSERT_TRUE(entry_fifth) << entry_fifth.error();
+    EXPECT_EQ(entry_fifth->kind, WindowsX64ArgumentLocationKind::stack_slot);
+    EXPECT_EQ(entry_fifth->stack_pointer_displacement, 0x28U);
+
+    const auto entry_sixth = locate_windows_x64_argument(5U, false, 4U, WindowsX64ArgumentBoundary::callee_entry);
+    ASSERT_TRUE(entry_sixth) << entry_sixth.error();
+    EXPECT_EQ(entry_sixth->stack_pointer_displacement, 0x30U);
+
+    const auto ninth = locate_windows_x64_argument(8U, false, 8U, WindowsX64ArgumentBoundary::pre_call);
+    ASSERT_TRUE(ninth) << ninth.error();
+    EXPECT_EQ(ninth->stack_pointer_displacement, 0x40U);
+}
+
+/// Verifies unsupported widths and invalid boundary values are rejected instead of yielding guessed storage.
+TEST(TraceTestSnapshotAbi, RejectsInvalidArgumentWidthsAndBoundaryValues) {
+    EXPECT_FALSE(locate_windows_x64_argument(0U, false, 0U, WindowsX64ArgumentBoundary::pre_call));
+    EXPECT_FALSE(locate_windows_x64_argument(4U, false, 16U, WindowsX64ArgumentBoundary::callee_entry));
+    EXPECT_FALSE(locate_windows_x64_argument(4U, false, 8U, static_cast<WindowsX64ArgumentBoundary>(0U)));
+    EXPECT_FALSE(locate_windows_x64_argument((std::numeric_limits<std::size_t>::max)(), false, 8U,
+                                             WindowsX64ArgumentBoundary::pre_call));
+}
 
 /// Resolves an exported fixture symbol and converts its loaded address to the stable module RVA.
 /// @param executable Fixture PE image containing the exported function or data symbol.
@@ -426,6 +586,1283 @@ make_recursive_scalar_target(const std::filesystem::path& executable, const std:
     };
 }
 
+/// Builds an array target whose two observed branches touch distinct four-byte elements and return their new value.
+/// @param executable Fixture image whose exported symbol supplies the stable module identity.
+/// @param output_directory Generated test snapshot destination used by the extraction service.
+/// @param relative_entry Exported branch-target RVA resolved from the fixture image.
+/// @return A Windows x64 target with explicit path-specific Low p-code loads, stores, and return boundaries.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_branch_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                   std::uint64_t relative_entry) {
+    namespace core = recode::core;
+    const core::Address entry{core::AddressSpaceId{"ram"}, relative_entry};
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-branch-update"}, entry};
+    function.name = "snapshot_branch_update";
+    function.signature = core::FunctionSignature{
+        .parameters = {core::FunctionParameter{.name = "values",
+                                               .type = core::DataTypeId{"u32*"},
+                                               .storage = {core::StorageLocation{"register", 8U, 8U}},
+                                               .ordinal = 0U},
+                       core::FunctionParameter{.name = "selector",
+                                               .type = core::DataTypeId{"u32"},
+                                               .storage = {core::StorageLocation{"register", 16U, 4U}},
+                                               .ordinal = 1U}},
+        .return_type = core::DataTypeId{"u32"},
+        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+        .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+    };
+    const core::StorageLocation values_register{"register", 8U, 8U};
+    const core::StorageLocation selector_register{"register", 16U, 4U};
+    const core::StorageLocation eax_register{"register", 0U, 4U};
+    const core::StorageLocation test_value{"unique", 0x3000U, 4U};
+    const core::StorageLocation is_zero{"unique", 0x3004U, 1U};
+    const core::StorageLocation is_nonzero{"unique", 0x3005U, 1U};
+    const core::StorageLocation second_element_address{"unique", 0x3008U, 8U};
+    std::vector<core::Instruction> instructions;
+    instructions.reserve(10U);
+    const auto add_instruction = [&](std::string name, std::uint64_t displacement, std::uint32_t length,
+                                     std::vector<core::PcodeOp> operations, core::FlowKind flow_kind, bool terminal,
+                                     bool has_fallthrough, std::optional<core::Address> target_address = std::nullopt) {
+        const core::Address address{entry.space, entry.offset + displacement};
+        core::Instruction instruction;
+        instruction.key = {core::EntityId{std::move(name)}, address};
+        instruction.length = length;
+        instruction.architecture = "x86:LE:64:default";
+        instruction.provenance = "compiled-branch-fixture-low-pcode-contract";
+        instruction.pcode.instruction = address;
+        instruction.pcode.operations = std::move(operations);
+        instruction.flow.kind = flow_kind;
+        instruction.flow.target = std::move(target_address);
+        instruction.flow.terminal = terminal;
+        instruction.flow.has_fallthrough = has_fallthrough;
+        instructions.push_back(std::move(instruction));
+    };
+
+    // The first instruction derives the zero flag from TEST; the next instruction branches on its inverse.
+    add_instruction(
+        "snapshot-branch-test", 0U, 2U,
+        {core::PcodeOp{core::PcodeOpcode::int_and, test_value, {selector_register, selector_register}},
+         core::PcodeOp{core::PcodeOpcode::int_equal, is_zero, {test_value, core::StorageLocation{"const", 0U, 4U}}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-branch-jne", 2U, 2U,
+                    {core::PcodeOp{core::PcodeOpcode::bool_negate, is_nonzero, {is_zero}},
+                     core::PcodeOp{core::PcodeOpcode::cbranch,
+                                   std::nullopt,
+                                   {core::StorageLocation{"const", entry.offset + 0x0cU, 8U}, is_nonzero}}},
+                    core::FlowKind::conditional_branch, false, true, core::Address{entry.space, entry.offset + 0x0cU});
+    add_instruction(
+        "snapshot-branch-zero-load", 4U, 2U,
+        {core::PcodeOp{core::PcodeOpcode::load, eax_register, {values_register}, core::AddressSpaceId{"ram"}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-branch-zero-add", 6U, 3U,
+                    {core::PcodeOp{core::PcodeOpcode::int_add,
+                                   eax_register,
+                                   {eax_register, core::StorageLocation{"const", 2U, 4U}}}},
+                    core::FlowKind::none, false, true);
+    add_instruction(
+        "snapshot-branch-zero-store", 9U, 2U,
+        {core::PcodeOp{
+            core::PcodeOpcode::store, std::nullopt, {values_register, eax_register}, core::AddressSpaceId{"ram"}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-branch-zero-return", 0x0bU, 1U,
+                    {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}}, core::FlowKind::return_op, true,
+                    false);
+    add_instruction(
+        "snapshot-branch-one-load", 0x0cU, 3U,
+        {core::PcodeOp{core::PcodeOpcode::int_add,
+                       second_element_address,
+                       {values_register, core::StorageLocation{"const", 4U, 8U}}},
+         core::PcodeOp{core::PcodeOpcode::load, eax_register, {second_element_address}, core::AddressSpaceId{"ram"}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-branch-one-add", 0x0fU, 3U,
+                    {core::PcodeOp{core::PcodeOpcode::int_add,
+                                   eax_register,
+                                   {eax_register, core::StorageLocation{"const", 3U, 4U}}}},
+                    core::FlowKind::none, false, true);
+    add_instruction("snapshot-branch-one-store", 0x12U, 3U,
+                    {core::PcodeOp{core::PcodeOpcode::int_add,
+                                   second_element_address,
+                                   {values_register, core::StorageLocation{"const", 4U, 8U}}},
+                     core::PcodeOp{core::PcodeOpcode::store,
+                                   std::nullopt,
+                                   {second_element_address, eax_register},
+                                   core::AddressSpaceId{"ram"}}},
+                    core::FlowKind::none, false, true);
+    add_instruction("snapshot-branch-one-return", 0x15U, 1U,
+                    {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}}, core::FlowKind::return_op, true,
+                    false);
+
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), relative_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_branch_update(u32*,u32)->u32-v1",
+        .parameter_types = {core::contracts::TraceTestSnapshotAbiType{
+                                .kind = core::DataTypeKind::pointer,
+                                .size = 8U,
+                                .pointee_kind = core::DataTypeKind::unsigned_integer,
+                                .pointee_size = 4U,
+                                .pointee_fingerprint = "u32",
+                            },
+                            core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false}},
+        .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false},
+        .instructions = std::move(instructions),
+        .snapshot_directory = output_directory,
+    };
+}
+
+/// Builds a direct six-argument caller so TTD must capture stack positions for both target and mock ABIs.
+/// @param executable Fixture image that exports the caller and its separately compiled helper.
+/// @param output_directory Generated test snapshot destination used by the extraction service.
+/// @param caller_entry Exported caller RVA resolved from the fixture image.
+/// @param callee_entry Exported six-argument helper RVA resolved from the fixture image.
+/// @return An analyzed direct-call target with four register arguments, two stack arguments, and one ordered mock.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_six_argument_call_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                              std::uint64_t caller_entry, std::uint64_t callee_entry) {
+    namespace core = recode::core;
+    const core::Address entry{core::AddressSpaceId{"ram"}, caller_entry};
+    const core::Address callee_address{entry.space, callee_entry};
+    const auto make_parameters = [] {
+        static constexpr std::array<std::uint32_t, 6U> widths{4U, 8U, 4U, 4U, 4U, 8U};
+        static constexpr std::array<bool, 6U> floating{false, true, false, true, false, true};
+        static constexpr std::array<std::uint64_t, 4U> integer_registers{8U, 16U, 128U, 136U};
+        static constexpr std::array<std::uint64_t, 4U> floating_registers{0x1200U, 0x1210U, 0x1220U, 0x1230U};
+        std::vector<core::FunctionParameter> parameters;
+        parameters.reserve(6U);
+        for (std::size_t ordinal = 0U; ordinal < 6U; ++ordinal) {
+            const bool stack_slot = ordinal >= integer_registers.size();
+            const auto type_name = widths[ordinal] == 8U && floating[ordinal] ? "f64"
+                                   : floating[ordinal]                        ? "f32"
+                                                                              : "u32";
+            const auto location = stack_slot
+                                      ? core::StorageLocation{"stack", 0x20U + (ordinal - 4U) * 8U, widths[ordinal]}
+                                      : core::StorageLocation{"register",
+                                                              floating[ordinal] ? floating_registers[ordinal]
+                                                                                : integer_registers[ordinal],
+                                                              widths[ordinal]};
+            parameters.push_back(core::FunctionParameter{.name = std::format("arg{}", ordinal),
+                                                         .type = core::DataTypeId{type_name},
+                                                         .storage = {location},
+                                                         .ordinal = static_cast<std::uint32_t>(ordinal)});
+        }
+        return parameters;
+    };
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-calls-six-external"}, entry};
+    function.name = "snapshot_calls_six_external";
+    function.signature = core::FunctionSignature{
+        .parameters = make_parameters(),
+        .return_type = core::DataTypeId{"u32"},
+        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+        .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+    };
+    core::FunctionSignature callee_signature{
+        .parameters = make_parameters(),
+        .return_type = core::DataTypeId{"u32"},
+        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+        .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+    };
+    const std::vector<core::contracts::TraceTestSnapshotAbiType> mixed_types{
+        {core::DataTypeKind::unsigned_integer, 4U, false}, {core::DataTypeKind::floating_point, 8U, false},
+        {core::DataTypeKind::unsigned_integer, 4U, false}, {core::DataTypeKind::floating_point, 4U, false},
+        {core::DataTypeKind::unsigned_integer, 4U, false}, {core::DataTypeKind::floating_point, 8U, false},
+    };
+    const auto integer_type =
+        core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false};
+    core::Instruction call;
+    call.key = {core::EntityId{"snapshot-calls-six-external-call"}, core::Address{entry.space, entry.offset + 0x18U}};
+    call.length = 5U;
+    call.architecture = "x86:LE:64:default";
+    call.provenance = "compiled-mixed-six-argument-fixture-low-pcode-contract";
+    call.pcode.instruction = call.key.address;
+    call.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::call, std::nullopt, {core::StorageLocation{"const", callee_entry, 8U}}},
+    };
+    call.flow.kind = core::FlowKind::call;
+    call.flow.target = callee_address;
+    call.flow.has_fallthrough = true;
+
+    core::Instruction increment;
+    increment.key = {core::EntityId{"snapshot-calls-six-external-increment"},
+                     core::Address{entry.space, entry.offset + 0x1dU}};
+    increment.length = 2U;
+    increment.architecture = "x86:LE:64:default";
+    increment.provenance = "compiled-mixed-six-argument-fixture-low-pcode-contract";
+    increment.pcode.instruction = increment.key.address;
+    increment.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::int_add,
+                      core::StorageLocation{"register", 0U, 4U},
+                      {core::StorageLocation{"register", 0U, 4U}, core::StorageLocation{"const", 1U, 4U}}},
+    };
+    increment.flow.has_fallthrough = true;
+
+    core::Instruction return_instruction;
+    return_instruction.key = {core::EntityId{"snapshot-calls-six-external-return"},
+                              core::Address{entry.space, entry.offset + 0x23U}};
+    return_instruction.length = 1U;
+    return_instruction.architecture = "x86:LE:64:default";
+    return_instruction.provenance = "compiled-mixed-six-argument-fixture-low-pcode-contract";
+    return_instruction.pcode.instruction = return_instruction.key.address;
+    return_instruction.pcode.operations = {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}};
+    return_instruction.flow.kind = core::FlowKind::return_op;
+    return_instruction.flow.terminal = true;
+    return_instruction.flow.has_fallthrough = false;
+
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), caller_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_calls_six_external(u32,f64,u32,f32,u32,f64)->u32-v1",
+        .parameter_types = mixed_types,
+        .return_type = integer_type,
+        .call_targets = {core::contracts::TraceTestSnapshotCallTarget{
+            .identity = {executable.filename().string(), callee_entry},
+            .signature = std::move(callee_signature),
+            .parameter_types = mixed_types,
+            .return_type = integer_type,
+        }},
+        .instructions = {std::move(call), std::move(increment), std::move(return_instruction)},
+        .snapshot_directory = output_directory,
+    };
+}
+
+/// Describes one compiled eight-scalar call so TTD verifies four register and four stack positions on both sides.
+/// @param executable Fixture image used for the caller and mock identities.
+/// @param output_directory Destination for the generated invocation snapshot.
+/// @param caller_entry Exported caller RVA whose compiled body forwards all eight arguments.
+/// @param callee_entry Exported callee RVA observed at its direct mock return boundary.
+/// @return A target and one mock call with positional u32 arguments and a caller result one greater than the mock.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_eight_argument_call_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                                std::uint64_t caller_entry, std::uint64_t callee_entry) {
+    namespace core = recode::core;
+    using SnapshotAbiType = core::contracts::TraceTestSnapshotAbiType;
+    const core::Address entry{core::AddressSpaceId{"ram"}, caller_entry};
+    const core::Address callee_address{entry.space, callee_entry};
+    const auto integer_type = SnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false};
+    const auto make_parameters = [] {
+        static constexpr std::array<std::uint64_t, 4U> integer_registers{8U, 16U, 128U, 136U};
+        std::vector<core::FunctionParameter> parameters;
+        parameters.reserve(8U);
+        for (std::size_t ordinal = 0U; ordinal < 8U; ++ordinal) {
+            const bool stack_slot = ordinal >= integer_registers.size();
+            const auto location = stack_slot ? core::StorageLocation{"stack", 0x20U + (ordinal - 4U) * 8U, 4U}
+                                             : core::StorageLocation{"register", integer_registers[ordinal], 4U};
+            parameters.push_back(core::FunctionParameter{.name = std::format("arg{}", ordinal),
+                                                         .type = core::DataTypeId{"u32"},
+                                                         .storage = {location},
+                                                         .ordinal = static_cast<std::uint32_t>(ordinal)});
+        }
+        return parameters;
+    };
+    core::FunctionSignature signature{
+        .parameters = make_parameters(),
+        .return_type = core::DataTypeId{"u32"},
+        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+        .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+    };
+
+    core::Instruction call;
+    call.key = {core::EntityId{"snapshot-calls-eight-external-call"}, core::Address{entry.space, entry.offset + 0x2aU}};
+    call.length = 5U;
+    call.architecture = "x86:LE:64:default";
+    call.provenance = "compiled-eight-position-scalar-fixture-low-pcode-contract";
+    call.pcode.instruction = call.key.address;
+    call.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::call, std::nullopt, {core::StorageLocation{"const", callee_entry, 8U}}},
+    };
+    call.flow.kind = core::FlowKind::call;
+    call.flow.target = callee_address;
+    call.flow.has_fallthrough = true;
+
+    core::Instruction increment;
+    increment.key = {core::EntityId{"snapshot-calls-eight-external-increment"},
+                     core::Address{entry.space, entry.offset + 0x2fU}};
+    increment.length = 2U;
+    increment.architecture = "x86:LE:64:default";
+    increment.provenance = "compiled-eight-position-scalar-fixture-low-pcode-contract";
+    increment.pcode.instruction = increment.key.address;
+    increment.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::int_add,
+                      core::StorageLocation{"register", 0U, 4U},
+                      {core::StorageLocation{"register", 0U, 4U}, core::StorageLocation{"const", 1U, 4U}}},
+    };
+    increment.flow.has_fallthrough = true;
+
+    core::Instruction return_instruction;
+    return_instruction.key = {core::EntityId{"snapshot-calls-eight-external-return"},
+                              core::Address{entry.space, entry.offset + 0x35U}};
+    return_instruction.length = 1U;
+    return_instruction.architecture = "x86:LE:64:default";
+    return_instruction.provenance = "compiled-eight-position-scalar-fixture-low-pcode-contract";
+    return_instruction.pcode.instruction = return_instruction.key.address;
+    return_instruction.pcode.operations = {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}};
+    return_instruction.flow.kind = core::FlowKind::return_op;
+    return_instruction.flow.terminal = true;
+    return_instruction.flow.has_fallthrough = false;
+
+    return core::contracts::TraceTestSnapshotTarget{
+        .function =
+            core::FunctionSnapshot{
+                .key = {core::EntityId{"snapshot-calls-eight-external"}, entry},
+                .name = "snapshot_calls_eight_external",
+                .signature = std::move(signature),
+            },
+        .identity = {executable.filename().string(), caller_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_calls_eight_external(u32,u32,u32,u32,u32,u32,u32,u32)->u32-v1",
+        .parameter_types = std::vector<SnapshotAbiType>(8U, integer_type),
+        .return_type = integer_type,
+        .call_targets = {core::contracts::TraceTestSnapshotCallTarget{
+            .identity = {executable.filename().string(), callee_entry},
+            .signature =
+                core::FunctionSignature{
+                    .parameters = make_parameters(),
+                    .return_type = core::DataTypeId{"u32"},
+                    .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+                    .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+                },
+            .parameter_types = std::vector<SnapshotAbiType>(8U, integer_type),
+            .return_type = integer_type,
+        }},
+        .instructions = {std::move(call), std::move(increment), std::move(return_instruction)},
+        .snapshot_directory = output_directory,
+    };
+}
+
+/// Describes one concrete indirect CALL whose destination varies between recorded invocations.
+/// @param executable Fixture image used to form normalized caller and callback identities.
+/// @param output_directory Destination for the two invocation-specific snapshot files.
+/// @param caller_entry Exported indirect-dispatch function entry observed by TTD.
+/// @param mask_entry RVA of the first scalar callback selected by the caller.
+/// @param bias_entry RVA of the second scalar callback selected by the caller.
+/// @return A two-argument scalar target with one CALLIND site and two same-image ABI candidates.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_indirect_dispatch_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                              std::uint64_t caller_entry, std::uint64_t mask_entry, std::uint64_t bias_entry) {
+    namespace core = recode::core;
+    using SnapshotAbiType = core::contracts::TraceTestSnapshotAbiType;
+    const core::Address entry{core::AddressSpaceId{"ram"}, caller_entry};
+    const auto integer_type = SnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false};
+    const auto make_callee = [&](std::uint64_t callee_entry) {
+        core::FunctionSignature signature{
+            .parameters = {core::FunctionParameter{.name = "value",
+                                                   .type = core::DataTypeId{"u32"},
+                                                   .storage = {core::StorageLocation{"register", 8U, 4U}},
+                                                   .ordinal = 0U}},
+            .return_type = core::DataTypeId{"u32"},
+            .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+            .calling_convention = core::CallingConvention{"windows-x64", {}},
+        };
+        return core::contracts::TraceTestSnapshotCallTarget{
+            .identity = {executable.filename().string(), callee_entry},
+            .signature = std::move(signature),
+            .parameter_types = {integer_type},
+            .return_type = integer_type,
+        };
+    };
+
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-indirect-dispatch"}, entry};
+    function.name = "snapshot_indirect_dispatch";
+    function.signature = core::FunctionSignature{
+        .parameters = {core::FunctionParameter{.name = "value",
+                                               .type = core::DataTypeId{"u32"},
+                                               .storage = {core::StorageLocation{"register", 8U, 4U}},
+                                               .ordinal = 0U},
+                       core::FunctionParameter{.name = "selector",
+                                               .type = core::DataTypeId{"u32"},
+                                               .storage = {core::StorageLocation{"register", 16U, 4U}},
+                                               .ordinal = 1U}},
+        .return_type = core::DataTypeId{"u32"},
+        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+        .calling_convention = core::CallingConvention{"windows-x64", {}},
+    };
+
+    const core::StorageLocation callback_register{"register", 0U, 8U};
+    core::Instruction call;
+    call.key = {core::EntityId{"snapshot-indirect-dispatch-call"}, core::Address{entry.space, entry.offset + 0x22U}};
+    call.length = 2U;
+    call.architecture = "x86:LE:64:default";
+    call.provenance = "compiled-indirect-dispatch-low-pcode-contract";
+    call.pcode.instruction = entry;
+    call.pcode.operations = {core::PcodeOp{core::PcodeOpcode::call_ind, std::nullopt, {callback_register}}};
+    call.flow.kind = core::FlowKind::indirect_call;
+    call.flow.indirect_target = callback_register;
+    call.flow.has_fallthrough = true;
+
+    core::Instruction increment;
+    increment.key = {core::EntityId{"snapshot-indirect-dispatch-increment"},
+                     core::Address{entry.space, entry.offset + 0x24U}};
+    increment.length = 2U;
+    increment.architecture = "x86:LE:64:default";
+    increment.provenance = "compiled-indirect-dispatch-low-pcode-contract";
+    increment.pcode.instruction = increment.key.address;
+    increment.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::int_add,
+                      core::StorageLocation{"register", 0U, 4U},
+                      {core::StorageLocation{"register", 0U, 4U}, core::StorageLocation{"const", 1U, 4U}}}};
+    increment.flow.has_fallthrough = true;
+
+    core::Instruction restore_stack;
+    restore_stack.key = {core::EntityId{"snapshot-indirect-dispatch-restore-stack"},
+                         core::Address{entry.space, entry.offset + 0x26U}};
+    restore_stack.length = 4U;
+    restore_stack.architecture = "x86:LE:64:default";
+    restore_stack.provenance = "compiled-indirect-dispatch-low-pcode-contract";
+    restore_stack.pcode.instruction = restore_stack.key.address;
+    restore_stack.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::int_add,
+                      core::StorageLocation{"register", 0x20U, 8U},
+                      {core::StorageLocation{"register", 0x20U, 8U}, core::StorageLocation{"const", 0x28U, 8U}}}};
+    restore_stack.flow.has_fallthrough = true;
+
+    core::Instruction return_instruction;
+    return_instruction.key = {core::EntityId{"snapshot-indirect-dispatch-return"},
+                              core::Address{entry.space, entry.offset + 0x2aU}};
+    return_instruction.length = 1U;
+    return_instruction.architecture = "x86:LE:64:default";
+    return_instruction.provenance = "compiled-indirect-dispatch-low-pcode-contract";
+    return_instruction.pcode.instruction = return_instruction.key.address;
+    return_instruction.pcode.operations = {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}};
+    return_instruction.flow.kind = core::FlowKind::return_op;
+    return_instruction.flow.terminal = true;
+    return_instruction.flow.has_fallthrough = false;
+
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), caller_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_indirect_dispatch(u32,u32)->u32-v1",
+        .parameter_types = {integer_type, integer_type},
+        .return_type = integer_type,
+        .call_targets = {make_callee(mask_entry), make_callee(bias_entry)},
+        .instructions = {std::move(call), std::move(increment), std::move(restore_stack),
+                         std::move(return_instruction)},
+        .snapshot_directory = output_directory,
+    };
+}
+
+/// Builds a concrete virtual-dispatch target whose vtable load is metadata and whose post-call field read is
+/// observable.
+/// @param executable Fixture image used to derive the module basename for target and override identities.
+/// @param output_directory Isolated directory for one snapshot per concrete dynamic override.
+/// @param caller_entry Exported wrapper entry that uses the virtual result and then reads receiver state.
+/// @param player_entry Exported MSVC symbol RVA for the Player override.
+/// @param npc_entry Exported MSVC symbol RVA for the NPC override.
+/// @return A pointer-and-scalar target with one CALLIND site and two concrete, ABI-compatible method candidates.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_virtual_dispatch_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                             std::uint64_t caller_entry, std::uint64_t player_entry, std::uint64_t npc_entry) {
+    namespace core = recode::core;
+    using AbiType = core::contracts::TraceTestSnapshotAbiType;
+    const core::Address entry{core::AddressSpaceId{"ram"}, caller_entry};
+    const auto pointer_type = AbiType{.kind = core::DataTypeKind::pointer,
+                                      .size = 8U,
+                                      .pointee_kind = core::DataTypeKind::structure,
+                                      .pointee_size = 12U,
+                                      .pointee_alignment = 8U,
+                                      .pointee_fingerprint = "snapshot.virtual.entity"};
+    const auto integer_type = AbiType{core::DataTypeKind::unsigned_integer, 4U, false};
+    // Both overrides expose `this` as positional argument zero so their ABI can share this virtual CALLIND site.
+    const auto make_override = [&](std::uint64_t relative_entry) {
+        core::FunctionSignature signature{
+            .parameters = {core::FunctionParameter{.name = "this",
+                                                   .type = core::DataTypeId{"snapshot.virtual.entity*"},
+                                                   .storage = {core::StorageLocation{"register", 8U, 8U}},
+                                                   .ordinal = 0U},
+                           core::FunctionParameter{.name = "value",
+                                                   .type = core::DataTypeId{"u32"},
+                                                   .storage = {core::StorageLocation{"register", 16U, 4U}},
+                                                   .ordinal = 1U}},
+            .return_type = core::DataTypeId{"u32"},
+            .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+            .calling_convention = core::CallingConvention{"windows-x64", {}},
+        };
+        return core::contracts::TraceTestSnapshotCallTarget{
+            .identity = {executable.filename().string(), relative_entry},
+            .signature = std::move(signature),
+            .parameter_types = {pointer_type, integer_type},
+            .return_type = integer_type,
+        };
+    };
+
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-virtual-dispatch"}, entry};
+    function.name = "snapshot_virtual_dispatch";
+    function.signature = core::FunctionSignature{
+        .parameters = {core::FunctionParameter{.name = "entity",
+                                               .type = core::DataTypeId{"snapshot.virtual.entity*"},
+                                               .storage = {core::StorageLocation{"register", 8U, 8U}},
+                                               .ordinal = 0U},
+                       core::FunctionParameter{.name = "value",
+                                               .type = core::DataTypeId{"u32"},
+                                               .storage = {core::StorageLocation{"register", 16U, 4U}},
+                                               .ordinal = 1U}},
+        .return_type = core::DataTypeId{"u32"},
+        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+        .calling_convention = core::CallingConvention{"windows-x64", {}},
+    };
+
+    const core::StorageLocation receiver{"register", 8U, 8U};
+    const core::StorageLocation accumulator{"register", 0U, 8U};
+    const core::StorageLocation saved_receiver{"register", 0x18U, 8U};
+    const core::StorageLocation dispatch_target{"unique", 0x3000U, 8U};
+    const core::StorageLocation field_address{"unique", 0x3010U, 8U};
+    const core::StorageLocation field_value{"unique", 0x3020U, 4U};
+
+    core::Instruction load_vtable;
+    load_vtable.key = {core::EntityId{"snapshot-virtual-load-vtable"}, core::Address{entry.space, entry.offset + 6U}};
+    load_vtable.length = 3U;
+    load_vtable.architecture = "x86:LE:64:default";
+    load_vtable.provenance = "compiled-msvc-virtual-dispatch-low-pcode-contract";
+    load_vtable.pcode.instruction = load_vtable.key.address;
+    load_vtable.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::load, accumulator, {receiver}, core::AddressSpaceId{"ram"}}};
+    load_vtable.flow.has_fallthrough = true;
+
+    core::Instruction save_receiver;
+    save_receiver.key = {core::EntityId{"snapshot-virtual-save-receiver"},
+                         core::Address{entry.space, entry.offset + 9U}};
+    save_receiver.length = 3U;
+    save_receiver.architecture = "x86:LE:64:default";
+    save_receiver.provenance = "compiled-msvc-virtual-dispatch-low-pcode-contract";
+    save_receiver.pcode.instruction = save_receiver.key.address;
+    save_receiver.pcode.operations = {core::PcodeOp{core::PcodeOpcode::copy, saved_receiver, {receiver}}};
+    save_receiver.flow.has_fallthrough = true;
+
+    core::Instruction virtual_call;
+    virtual_call.key = {core::EntityId{"snapshot-virtual-call"}, core::Address{entry.space, entry.offset + 0xCU}};
+    virtual_call.length = 2U;
+    virtual_call.architecture = "x86:LE:64:default";
+    virtual_call.provenance = "compiled-msvc-virtual-dispatch-low-pcode-contract";
+    virtual_call.pcode.instruction = virtual_call.key.address;
+    virtual_call.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::load, dispatch_target, {accumulator}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::call_ind, std::nullopt, {dispatch_target}},
+    };
+    virtual_call.flow.kind = core::FlowKind::indirect_call;
+    virtual_call.flow.indirect_target = dispatch_target;
+    virtual_call.flow.has_fallthrough = true;
+
+    core::Instruction use_method_and_state;
+    use_method_and_state.key = {core::EntityId{"snapshot-virtual-use-result-and-state"},
+                                core::Address{entry.space, entry.offset + 0xEU}};
+    use_method_and_state.length = 3U;
+    use_method_and_state.architecture = "x86:LE:64:default";
+    use_method_and_state.provenance = "compiled-msvc-virtual-dispatch-low-pcode-contract";
+    use_method_and_state.pcode.instruction = use_method_and_state.key.address;
+    use_method_and_state.pcode.operations = {
+        core::PcodeOp{
+            core::PcodeOpcode::int_add, field_address, {saved_receiver, core::StorageLocation{"const", 8U, 8U}}},
+        core::PcodeOp{core::PcodeOpcode::load, field_value, {field_address}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::int_add,
+                      core::StorageLocation{"register", 0U, 4U},
+                      {core::StorageLocation{"register", 0U, 4U}, field_value}},
+    };
+    use_method_and_state.flow.has_fallthrough = true;
+
+    core::Instruction return_instruction;
+    return_instruction.key = {core::EntityId{"snapshot-virtual-return"},
+                              core::Address{entry.space, entry.offset + 0x16U}};
+    return_instruction.length = 1U;
+    return_instruction.architecture = "x86:LE:64:default";
+    return_instruction.provenance = "compiled-msvc-virtual-dispatch-low-pcode-contract";
+    return_instruction.pcode.instruction = return_instruction.key.address;
+    return_instruction.pcode.operations = {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}};
+    return_instruction.flow.kind = core::FlowKind::return_op;
+    return_instruction.flow.terminal = true;
+    return_instruction.flow.has_fallthrough = false;
+
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), caller_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_virtual_dispatch(entity*,u32)->u32-v1",
+        .parameter_types = {pointer_type, integer_type},
+        .return_type = integer_type,
+        .call_targets = {make_override(player_entry), make_override(npc_entry)},
+        .instructions = {std::move(load_vtable), std::move(save_receiver), std::move(virtual_call),
+                         std::move(use_method_and_state), std::move(return_instruction)},
+        .snapshot_directory = output_directory,
+    };
+}
+
+/// Builds a p-code contract for a compiled target whose sole pointer root arrives in stack argument slot five.
+/// @param executable Fixture image used to derive the stable module basename.
+/// @param output_directory Generated snapshot destination owned by the extraction test.
+/// @param relative_entry Exported function RVA used to delimit its actual TTD invocation.
+/// @return A five-argument pointer target whose p-code loads its pointer from entry RSP+0x28 before mutation.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_fifth_pointer_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                          std::uint64_t relative_entry) {
+    namespace core = recode::core;
+    const core::Address entry{core::AddressSpaceId{"ram"}, relative_entry};
+    core::FunctionSignature signature;
+    for (std::size_t ordinal = 0U; ordinal < 4U; ++ordinal) {
+        signature.parameters.push_back(
+            core::FunctionParameter{.name = std::format("scalar{}", ordinal),
+                                    .type = core::DataTypeId{"u32"},
+                                    .storage = {core::StorageLocation{
+                                        "register", std::array<std::uint64_t, 4U>{8U, 16U, 128U, 136U}[ordinal], 4U}},
+                                    .ordinal = static_cast<std::uint32_t>(ordinal)});
+    }
+    signature.parameters.push_back(core::FunctionParameter{.name = "value",
+                                                           .type = core::DataTypeId{"u32*"},
+                                                           .storage = {core::StorageLocation{"stack", 0x28U, 8U}},
+                                                           .ordinal = 4U});
+    signature.return_type = core::DataTypeId{"u32"};
+    signature.return_storage = {core::StorageLocation{"register", 0U, 4U}};
+    signature.calling_convention = core::CallingConvention{"windows-x64", {}};
+
+    const core::StorageLocation stack_argument_address{"unique", 0x3000U, 8U};
+    const core::StorageLocation pointer_value{"register", 0U, 8U};
+    const core::StorageLocation field_value{"register", 8U, 4U};
+    core::Instruction body;
+    body.key = {core::EntityId{"snapshot-increment-fifth-pointer-body"}, entry};
+    body.length = 0x0dU;
+    body.architecture = "x86:LE:64:default";
+    body.provenance = "compiled-fifth-pointer-target-low-pcode-contract";
+    body.pcode.instruction = entry;
+    body.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::int_add,
+                      stack_argument_address,
+                      {core::StorageLocation{"register", 0x20U, 8U}, core::StorageLocation{"const", 0x28U, 8U}}},
+        core::PcodeOp{core::PcodeOpcode::load, pointer_value, {stack_argument_address}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::load, field_value, {pointer_value}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::int_add, field_value, {field_value, core::StorageLocation{"const", 1U, 4U}}},
+        core::PcodeOp{
+            core::PcodeOpcode::store, std::nullopt, {pointer_value, field_value}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::load,
+                      core::StorageLocation{"register", 0U, 4U},
+                      {pointer_value},
+                      core::AddressSpaceId{"ram"}},
+    };
+    body.flow.has_fallthrough = true;
+
+    core::Instruction return_instruction;
+    return_instruction.key = {core::EntityId{"snapshot-increment-fifth-pointer-return"},
+                              core::Address{entry.space, entry.offset + 0x0dU}};
+    return_instruction.length = 1U;
+    return_instruction.architecture = "x86:LE:64:default";
+    return_instruction.provenance = "compiled-fifth-pointer-target-low-pcode-contract";
+    return_instruction.pcode.instruction = return_instruction.key.address;
+    return_instruction.pcode.operations = {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}};
+    return_instruction.flow.kind = core::FlowKind::return_op;
+    return_instruction.flow.terminal = true;
+    return_instruction.flow.has_fallthrough = false;
+
+    const core::contracts::TraceTestSnapshotAbiType integer_type{core::DataTypeKind::unsigned_integer, 4U, false};
+    const core::contracts::TraceTestSnapshotAbiType pointer_type{
+        .kind = core::DataTypeKind::pointer,
+        .size = 8U,
+        .pointee_kind = core::DataTypeKind::unsigned_integer,
+        .pointee_size = 4U,
+        .pointee_fingerprint = "u32",
+    };
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-increment-fifth-pointer"}, entry};
+    function.name = "snapshot_increment_fifth_pointer";
+    function.signature = std::move(signature);
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), relative_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_increment_fifth_pointer(u32,u32,u32,u32,u32*)->u32-v1",
+        .parameter_types = {integer_type, integer_type, integer_type, integer_type, pointer_type},
+        .return_type = integer_type,
+        .instructions = {std::move(body), std::move(return_instruction)},
+        .snapshot_directory = output_directory,
+    };
+}
+
+/// Describes a caller whose fifth pointer is spilled to the outgoing mock stack slot and read after return.
+/// @param executable Fixture image used to normalize caller and callee identities.
+/// @param output_directory Destination for this invocation's portable snapshot.
+/// @param caller_entry RVA of the function that writes, mocks, and reads one pointed-to scalar.
+/// @param callee_entry RVA of the external helper receiving the same pointer in stack argument five.
+/// @return A memory target with one direct mock and stack-relative p-code proving the pointer alias.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_fifth_pointer_effect_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                                 std::uint64_t caller_entry, std::uint64_t callee_entry) {
+    namespace core = recode::core;
+    const core::Address entry{core::AddressSpaceId{"ram"}, caller_entry};
+    const core::Address callee_address{entry.space, callee_entry};
+    const std::array<std::uint64_t, 4U> register_offsets{8U, 16U, 128U, 136U};
+    const auto make_parameters = [&] {
+        std::vector<core::FunctionParameter> parameters;
+        for (std::size_t ordinal = 0U; ordinal < register_offsets.size(); ++ordinal)
+            parameters.push_back(
+                core::FunctionParameter{.name = std::format("scalar{}", ordinal),
+                                        .type = core::DataTypeId{"u32"},
+                                        .storage = {core::StorageLocation{"register", register_offsets[ordinal], 4U}},
+                                        .ordinal = static_cast<std::uint32_t>(ordinal)});
+        parameters.push_back(core::FunctionParameter{.name = "value",
+                                                     .type = core::DataTypeId{"u32*"},
+                                                     .storage = {core::StorageLocation{"stack", 0x28U, 8U}},
+                                                     .ordinal = 4U});
+        return parameters;
+    };
+    const core::contracts::TraceTestSnapshotAbiType integer_type{core::DataTypeKind::unsigned_integer, 4U, false};
+    const core::contracts::TraceTestSnapshotAbiType pointer_type{.kind = core::DataTypeKind::pointer,
+                                                                 .size = 8U,
+                                                                 .pointee_kind = core::DataTypeKind::unsigned_integer,
+                                                                 .pointee_size = 4U,
+                                                                 .pointee_fingerprint = "u32"};
+    const std::vector<core::contracts::TraceTestSnapshotAbiType> parameter_types{
+        integer_type, integer_type, integer_type, integer_type, pointer_type};
+    const core::StorageLocation rsp{"register", 0x20U, 8U};
+    const core::StorageLocation incoming_slot{"unique", 0x3100U, 8U};
+    const core::StorageLocation pointer_value{"register", 0x18U, 8U};
+    const core::StorageLocation outgoing_slot{"unique", 0x3108U, 8U};
+    const auto make_instruction = [&](std::string id, std::uint64_t offset, std::uint32_t length,
+                                      std::vector<core::PcodeOp> operations) {
+        core::Instruction instruction;
+        instruction.key = {core::EntityId{std::move(id)}, core::Address{entry.space, entry.offset + offset}};
+        instruction.length = length;
+        instruction.architecture = "x86:LE:64:default";
+        instruction.provenance = "compiled-fifth-pointer-effect-low-pcode-contract";
+        instruction.pcode.instruction = instruction.key.address;
+        instruction.pcode.operations = std::move(operations);
+        instruction.flow.has_fallthrough = true;
+        return instruction;
+    };
+    std::vector<core::Instruction> instructions;
+    instructions.push_back(make_instruction(
+        "snapshot-fifth-pointer-effect-frame", 0U, 6U,
+        {core::PcodeOp{core::PcodeOpcode::int_sub, rsp, {rsp, core::StorageLocation{"const", 8U, 8U}}},
+         core::PcodeOp{core::PcodeOpcode::int_sub, rsp, {rsp, core::StorageLocation{"const", 0x30U, 8U}}}}));
+    instructions.push_back(make_instruction(
+        "snapshot-fifth-pointer-effect-entry-arg", 6U, 5U,
+        {core::PcodeOp{core::PcodeOpcode::int_add, incoming_slot, {rsp, core::StorageLocation{"const", 0x60U, 8U}}},
+         core::PcodeOp{core::PcodeOpcode::load, pointer_value, {incoming_slot}, core::AddressSpaceId{"ram"}}}));
+    instructions.push_back(make_instruction(
+        "snapshot-fifth-pointer-effect-outgoing-arg", 0x10U, 5U,
+        {core::PcodeOp{core::PcodeOpcode::int_add, outgoing_slot, {rsp, core::StorageLocation{"const", 0x20U, 8U}}},
+         core::PcodeOp{
+             core::PcodeOpcode::store, std::nullopt, {outgoing_slot, pointer_value}, core::AddressSpaceId{"ram"}}}));
+    instructions.push_back(make_instruction("snapshot-fifth-pointer-effect-caller-write", 0x19U, 6U,
+                                            {core::PcodeOp{core::PcodeOpcode::store,
+                                                           std::nullopt,
+                                                           {pointer_value, core::StorageLocation{"const", 50U, 4U}},
+                                                           core::AddressSpaceId{"ram"}}}));
+
+    auto call = make_instruction(
+        "snapshot-fifth-pointer-effect-call", 0x26U, 5U,
+        {core::PcodeOp{core::PcodeOpcode::call, std::nullopt, {core::StorageLocation{"const", callee_entry, 8U}}}});
+    call.flow.kind = core::FlowKind::call;
+    call.flow.target = callee_address;
+    instructions.push_back(std::move(call));
+    instructions.push_back(make_instruction("snapshot-fifth-pointer-effect-observe", 0x2bU, 2U,
+                                            {core::PcodeOp{core::PcodeOpcode::load,
+                                                           core::StorageLocation{"register", 0U, 4U},
+                                                           {pointer_value},
+                                                           core::AddressSpaceId{"ram"}}}));
+    instructions.push_back(make_instruction(
+        "snapshot-fifth-pointer-effect-restore-rsp", 0x2dU, 5U,
+        {core::PcodeOp{core::PcodeOpcode::int_add, rsp, {rsp, core::StorageLocation{"const", 0x30U, 8U}}}}));
+    instructions.push_back(make_instruction(
+        "snapshot-fifth-pointer-effect-restore-rbx", 0x31U, 1U,
+        {core::PcodeOp{core::PcodeOpcode::int_add, rsp, {rsp, core::StorageLocation{"const", 8U, 8U}}}}));
+    auto return_instruction = make_instruction("snapshot-fifth-pointer-effect-return", 0x32U, 1U,
+                                               {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}});
+    return_instruction.flow.kind = core::FlowKind::return_op;
+    return_instruction.flow.terminal = true;
+    return_instruction.flow.has_fallthrough = false;
+    instructions.push_back(std::move(return_instruction));
+
+    core::FunctionSignature target_signature{.parameters = make_parameters(),
+                                             .return_type = core::DataTypeId{"u32"},
+                                             .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+                                             .calling_convention = core::CallingConvention{"windows-x64", {}}};
+    core::FunctionSignature callee_signature{.parameters = make_parameters(),
+                                             .return_type = core::DataTypeId{"void"},
+                                             .calling_convention = core::CallingConvention{"windows-x64", {}}};
+    const core::contracts::TraceTestSnapshotCallTarget callee{
+        .identity = {executable.filename().string(), callee_entry},
+        .signature = std::move(callee_signature),
+        .parameter_types = parameter_types,
+        .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::void_type, 0U, false}};
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-observe-fifth-pointer-effect"}, entry};
+    function.name = "snapshot_observe_fifth_pointer_effect";
+    function.signature = std::move(target_signature);
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), caller_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_observe_fifth_pointer_effect(u32,u32,u32,u32,u32*)->u32-v1",
+        .parameter_types = parameter_types,
+        .return_type = integer_type,
+        .call_targets = {callee},
+        .instructions = std::move(instructions),
+        .snapshot_directory = output_directory};
+}
+
+/// Builds a branch-sensitive mock target whose selected path reads memory after a helper changes it.
+/// @param executable Fixture image used for normalized caller and mock identities.
+/// @param output_directory Destination for the two branch-specific snapshot files.
+/// @param caller_entry Exported caller RVA containing the conditional mock path.
+/// @param callee_entry Exported one-pointer helper RVA resolved by the TTD call callback.
+/// @return A pointer target whose zero selector must reconstruct the helper's caller-visible scalar effect.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_branch_mock_effect_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                               std::uint64_t caller_entry, std::uint64_t callee_entry) {
+    namespace core = recode::core;
+    const core::Address entry{core::AddressSpaceId{"ram"}, caller_entry};
+    const core::Address callee_address{entry.space, callee_entry};
+    const core::StorageLocation pointer_register{"register", 8U, 8U};
+    const core::StorageLocation selector_register{"register", 16U, 4U};
+    const core::StorageLocation saved_pointer_register{"register", 24U, 8U};
+    const core::StorageLocation branch_condition{"unique", 0x3700U, 1U};
+    std::vector<core::Instruction> instructions;
+    const auto append = [&](std::string name, std::uint64_t displacement, std::uint32_t length,
+                            std::vector<core::PcodeOp> operations, core::FlowKind flow = core::FlowKind::none,
+                            std::optional<core::Address> target = std::nullopt, bool terminal = false) {
+        const core::Address address{entry.space, entry.offset + displacement};
+        core::Instruction instruction;
+        instruction.key = {core::EntityId{std::move(name)}, address};
+        instruction.length = length;
+        instruction.architecture = "x86:LE:64:default";
+        instruction.provenance = "compiled-branch-mock-effect-fixture-low-pcode-contract";
+        instruction.pcode.instruction = address;
+        instruction.pcode.operations = std::move(operations);
+        instruction.flow.kind = flow;
+        instruction.flow.target = std::move(target);
+        instruction.flow.terminal = terminal;
+        instruction.flow.has_fallthrough = !terminal;
+        instructions.push_back(std::move(instruction));
+    };
+
+    // The fixture prologue saves RCX in RBX; the post-call load uses that stable copy after CALL clobbers RCX.
+    append("branch-mock-save-pointer", 0x06U, 3U,
+           {core::PcodeOp{core::PcodeOpcode::copy, saved_pointer_register, {pointer_register}}});
+    append("branch-mock-test-selector", 0x09U, 2U,
+           {core::PcodeOp{core::PcodeOpcode::int_not_equal,
+                          branch_condition,
+                          {selector_register, core::StorageLocation{"const", 0U, 4U}}}});
+    append("branch-mock-skip-call", 0x0bU, 2U,
+           {core::PcodeOp{core::PcodeOpcode::cbranch,
+                          std::nullopt,
+                          {core::StorageLocation{"const", entry.offset + 0x20U, 8U}, branch_condition}}},
+           core::FlowKind::conditional_branch, core::Address{entry.space, entry.offset + 0x20U});
+    append("branch-mock-target-store", 0x0dU, 6U,
+           {core::PcodeOp{core::PcodeOpcode::store,
+                          std::nullopt,
+                          {pointer_register, core::StorageLocation{"const", 50U, 4U}},
+                          core::AddressSpaceId{"ram"}}});
+    auto call = core::Instruction{};
+    call.key = {core::EntityId{"branch-mock-call"}, core::Address{entry.space, entry.offset + 0x13U}};
+    call.length = 5U;
+    call.architecture = "x86:LE:64:default";
+    call.provenance = "compiled-branch-mock-effect-fixture-low-pcode-contract";
+    call.pcode.instruction = call.key.address;
+    call.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::call, std::nullopt, {core::StorageLocation{"const", callee_entry, 8U}}},
+    };
+    call.flow.kind = core::FlowKind::call;
+    call.flow.target = callee_address;
+    call.flow.has_fallthrough = true;
+    instructions.push_back(std::move(call));
+    append("branch-mock-observe-effect", 0x18U, 2U,
+           {core::PcodeOp{core::PcodeOpcode::load,
+                          core::StorageLocation{"register", 0U, 4U},
+                          {saved_pointer_register},
+                          core::AddressSpaceId{"ram"}}});
+    append("branch-mock-taken-return", 0x1fU, 1U, {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}},
+           core::FlowKind::return_op, std::nullopt, true);
+    append("branch-mock-skipped-observe", 0x20U, 2U,
+           {core::PcodeOp{core::PcodeOpcode::load,
+                          core::StorageLocation{"register", 0U, 4U},
+                          {pointer_register},
+                          core::AddressSpaceId{"ram"}}});
+    append("branch-mock-skipped-return", 0x27U, 1U, {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}},
+           core::FlowKind::return_op, std::nullopt, true);
+
+    const core::contracts::TraceTestSnapshotAbiType integer_type{core::DataTypeKind::unsigned_integer, 4U, false};
+    const core::contracts::TraceTestSnapshotAbiType pointer_type{.kind = core::DataTypeKind::pointer,
+                                                                 .size = 8U,
+                                                                 .pointee_kind = core::DataTypeKind::unsigned_integer,
+                                                                 .pointee_size = 4U,
+                                                                 .pointee_fingerprint = "u32"};
+    const auto target_signature = core::FunctionSignature{
+        .parameters =
+            {core::FunctionParameter{
+                 .name = "value", .type = core::DataTypeId{"u32*"}, .storage = {pointer_register}, .ordinal = 0U},
+             core::FunctionParameter{
+                 .name = "selector", .type = core::DataTypeId{"u32"}, .storage = {selector_register}, .ordinal = 1U}},
+        .return_type = core::DataTypeId{"u32"},
+        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+        .calling_convention = core::CallingConvention{"windows-x64", {}},
+    };
+    const auto callee_signature = core::FunctionSignature{
+        .parameters = {core::FunctionParameter{
+            .name = "value", .type = core::DataTypeId{"u32*"}, .storage = {pointer_register}, .ordinal = 0U}},
+        .return_type = core::DataTypeId{"void"},
+        .calling_convention = core::CallingConvention{"windows-x64", {}},
+    };
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-branch-mock-effect"}, entry};
+    function.name = "snapshot_branch_mock_effect";
+    function.signature = target_signature;
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), caller_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_branch_mock_effect(u32*,u32)->u32-v1",
+        .parameter_types = {pointer_type, integer_type},
+        .return_type = integer_type,
+        .call_targets = {core::contracts::TraceTestSnapshotCallTarget{
+            .identity = {executable.filename().string(), callee_entry},
+            .signature = callee_signature,
+            .parameter_types = {pointer_type},
+            .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::void_type, 0U, false},
+        }},
+        .instructions = std::move(instructions),
+        .snapshot_directory = output_directory,
+    };
+}
+
+/// Builds a volatile counter-loop target whose trace distinguishes no iterations from one or many memory updates.
+/// @param executable Fixture image whose exported symbol supplies the stable module identity.
+/// @param output_directory Generated test snapshot destination used by the extraction service.
+/// @param relative_entry Exported loop-target RVA resolved from the fixture image.
+/// @return A Windows x64 pointer target with a conditional exit, repeated back edge, and final return-value load.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_loop_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                 std::uint64_t relative_entry) {
+    namespace core = recode::core;
+    const core::Address entry{core::AddressSpaceId{"ram"}, relative_entry};
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-loop-increment"}, entry};
+    function.name = "snapshot_loop_increment";
+    function.signature = core::FunctionSignature{
+        .parameters = {core::FunctionParameter{.name = "value",
+                                               .type = core::DataTypeId{"u32*"},
+                                               .storage = {core::StorageLocation{"register", 8U, 8U}},
+                                               .ordinal = 0U},
+                       core::FunctionParameter{.name = "count",
+                                               .type = core::DataTypeId{"u32"},
+                                               .storage = {core::StorageLocation{"register", 16U, 4U}},
+                                               .ordinal = 1U}},
+        .return_type = core::DataTypeId{"u32"},
+        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+        .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+    };
+    const core::StorageLocation value_register{"register", 8U, 8U};
+    const core::StorageLocation count_register{"register", 16U, 4U};
+    const core::StorageLocation count_full_register{"register", 16U, 8U};
+    const core::StorageLocation eax_register{"register", 0U, 4U};
+    const core::StorageLocation test_value{"unique", 0x3100U, 4U};
+    const core::StorageLocation count_is_zero{"unique", 0x3104U, 1U};
+    const core::StorageLocation count_is_nonzero{"unique", 0x3105U, 1U};
+    const core::StorageLocation alignment_nop_value{"unique", 0x3108U, 1U};
+    std::vector<core::Instruction> instructions;
+    instructions.reserve(10U);
+    const auto add_instruction = [&](std::string name, std::uint64_t displacement, std::uint32_t length,
+                                     std::vector<core::PcodeOp> operations, core::FlowKind flow_kind, bool terminal,
+                                     bool has_fallthrough, std::optional<core::Address> target_address = std::nullopt) {
+        const core::Address address{entry.space, entry.offset + displacement};
+        core::Instruction instruction;
+        instruction.key = {core::EntityId{std::move(name)}, address};
+        instruction.length = length;
+        instruction.architecture = "x86:LE:64:default";
+        instruction.provenance = "compiled-loop-fixture-low-pcode-contract";
+        instruction.pcode.instruction = address;
+        instruction.pcode.operations = std::move(operations);
+        instruction.flow.kind = flow_kind;
+        instruction.flow.target = std::move(target_address);
+        instruction.flow.terminal = terminal;
+        instruction.flow.has_fallthrough = has_fallthrough;
+        instructions.push_back(std::move(instruction));
+    };
+    const auto alignment_noop = [&] {
+        // MSVC aligns this hot loop with multi-byte NOPs; a private temporary copy keeps this hand-built test contract
+        // nonempty without adding any pointer, memory, or return-state effect to the analyzed path.
+        return core::PcodeOp{core::PcodeOpcode::copy, alignment_nop_value, {core::StorageLocation{"const", 0U, 1U}}};
+    };
+
+    add_instruction("snapshot-loop-test-entry", 0U, 2U,
+                    {core::PcodeOp{core::PcodeOpcode::int_and, test_value, {count_register, count_register}},
+                     core::PcodeOp{core::PcodeOpcode::int_equal,
+                                   count_is_zero,
+                                   {test_value, core::StorageLocation{"const", 0U, 4U}}}},
+                    core::FlowKind::none, false, true);
+    add_instruction("snapshot-loop-zero-exit", 2U, 2U,
+                    {core::PcodeOp{core::PcodeOpcode::cbranch,
+                                   std::nullopt,
+                                   {core::StorageLocation{"const", entry.offset + 0x1cU, 8U}, count_is_zero}}},
+                    core::FlowKind::conditional_branch, false, true, core::Address{entry.space, entry.offset + 0x1cU});
+    add_instruction("snapshot-loop-normalize-count", 4U, 2U,
+                    {core::PcodeOp{core::PcodeOpcode::copy, count_full_register, {count_register}}},
+                    core::FlowKind::none, false, true);
+    add_instruction("snapshot-loop-alignment-nop", 6U, 10U, {alignment_noop()}, core::FlowKind::none, false, true);
+    add_instruction(
+        "snapshot-loop-increment-load", 0x10U, 2U,
+        {core::PcodeOp{core::PcodeOpcode::load, eax_register, {value_register}, core::AddressSpaceId{"ram"}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-loop-increment-value", 0x12U, 2U,
+                    {core::PcodeOp{core::PcodeOpcode::int_add,
+                                   eax_register,
+                                   {eax_register, core::StorageLocation{"const", 1U, 4U}}}},
+                    core::FlowKind::none, false, true);
+    add_instruction(
+        "snapshot-loop-increment-store", 0x14U, 2U,
+        {core::PcodeOp{
+            core::PcodeOpcode::store, std::nullopt, {value_register, eax_register}, core::AddressSpaceId{"ram"}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-loop-decrement-count", 0x16U, 4U,
+                    {core::PcodeOp{core::PcodeOpcode::int_sub,
+                                   count_full_register,
+                                   {count_full_register, core::StorageLocation{"const", 1U, 8U}}}},
+                    core::FlowKind::none, false, true);
+    add_instruction("snapshot-loop-back-edge", 0x1aU, 2U,
+                    {core::PcodeOp{core::PcodeOpcode::int_not_equal,
+                                   count_is_nonzero,
+                                   {count_full_register, core::StorageLocation{"const", 0U, 8U}}},
+                     core::PcodeOp{core::PcodeOpcode::cbranch,
+                                   std::nullopt,
+                                   {core::StorageLocation{"const", entry.offset + 0x10U, 8U}, count_is_nonzero}}},
+                    core::FlowKind::conditional_branch, false, true, core::Address{entry.space, entry.offset + 0x10U});
+    add_instruction(
+        "snapshot-loop-return-load", 0x1cU, 2U,
+        {core::PcodeOp{core::PcodeOpcode::load, eax_register, {value_register}, core::AddressSpaceId{"ram"}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-loop-return", 0x1eU, 1U, {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}},
+                    core::FlowKind::return_op, true, false);
+
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), relative_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_loop_increment(u32*,u32)->u32-v1",
+        .parameter_types = {core::contracts::TraceTestSnapshotAbiType{
+                                .kind = core::DataTypeKind::pointer,
+                                .size = 8U,
+                                .pointee_kind = core::DataTypeKind::unsigned_integer,
+                                .pointee_size = 4U,
+                                .pointee_fingerprint = "u32",
+                            },
+                            core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false}},
+        .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false},
+        .instructions = std::move(instructions),
+        .snapshot_directory = output_directory,
+    };
+}
+
+/// Builds nested fixed-address loops whose two back edges revisit one observable object field.
+/// @param executable Fixture image whose exported symbol supplies the stable module identity.
+/// @param output_directory Generated test snapshot destination used by the extraction service.
+/// @param relative_entry Exported nested-loop-target RVA resolved from the fixture image.
+/// @return A Windows x64 pointer target with independent outer/inner branches and a shared volatile memory root.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_nested_loop_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                        std::uint64_t relative_entry) {
+    namespace core = recode::core;
+    const core::Address entry{core::AddressSpaceId{"ram"}, relative_entry};
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-nested-loop-increment"}, entry};
+    function.name = "snapshot_nested_loop_increment";
+    function.signature = core::FunctionSignature{
+        .parameters = {core::FunctionParameter{.name = "value",
+                                               .type = core::DataTypeId{"u32*"},
+                                               .storage = {core::StorageLocation{"register", 8U, 8U}},
+                                               .ordinal = 0U},
+                       core::FunctionParameter{.name = "outer_count",
+                                               .type = core::DataTypeId{"u32"},
+                                               .storage = {core::StorageLocation{"register", 16U, 4U}},
+                                               .ordinal = 1U},
+                       core::FunctionParameter{.name = "inner_count",
+                                               .type = core::DataTypeId{"u32"},
+                                               .storage = {core::StorageLocation{"register", 128U, 4U}},
+                                               .ordinal = 2U}},
+        .return_type = core::DataTypeId{"u32"},
+        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+        .calling_convention = core::CallingConvention{"__fastcall", "x86-64-win"},
+    };
+    const core::StorageLocation original_pointer{"register", 8U, 8U};
+    const core::StorageLocation preserved_pointer{"register", 136U, 8U};
+    const core::StorageLocation outer_count32{"register", 16U, 4U};
+    const core::StorageLocation outer_count64{"register", 16U, 8U};
+    const core::StorageLocation inner_count32{"register", 128U, 4U};
+    const core::StorageLocation eax_register{"register", 0U, 4U};
+    const core::StorageLocation rax_register{"register", 0U, 8U};
+    const core::StorageLocation ecx_register{"register", 8U, 4U};
+    const core::StorageLocation zero_flag{"unique", 0x3200U, 1U};
+    const core::StorageLocation outer_zero_flag{"unique", 0x3201U, 1U};
+    const core::StorageLocation inner_zero_flag{"unique", 0x3202U, 1U};
+    const core::StorageLocation inner_nonzero_flag{"unique", 0x3203U, 1U};
+    const core::StorageLocation alignment_nop_value{"unique", 0x3208U, 1U};
+    std::vector<core::Instruction> instructions;
+    instructions.reserve(20U);
+    const auto add_instruction = [&](std::string name, std::uint64_t displacement, std::uint32_t length,
+                                     std::vector<core::PcodeOp> operations, core::FlowKind flow_kind, bool terminal,
+                                     bool has_fallthrough, std::optional<core::Address> target_address = std::nullopt) {
+        const core::Address address{entry.space, entry.offset + displacement};
+        core::Instruction instruction;
+        instruction.key = {core::EntityId{std::move(name)}, address};
+        instruction.length = length;
+        instruction.architecture = "x86:LE:64:default";
+        instruction.provenance = "compiled-nested-loop-fixture-low-pcode-contract";
+        instruction.pcode.instruction = address;
+        instruction.pcode.operations = std::move(operations);
+        instruction.flow.kind = flow_kind;
+        instruction.flow.target = std::move(target_address);
+        instruction.flow.terminal = terminal;
+        instruction.flow.has_fallthrough = has_fallthrough;
+        instructions.push_back(std::move(instruction));
+    };
+    const auto alignment_noop = [&] {
+        // Private unique-space copies stand for compiler alignment NOPs without changing any memory or ABI state.
+        return core::PcodeOp{core::PcodeOpcode::copy, alignment_nop_value, {core::StorageLocation{"const", 0U, 1U}}};
+    };
+
+    add_instruction("snapshot-nested-loop-preserve-pointer", 0U, 3U,
+                    {core::PcodeOp{core::PcodeOpcode::copy, preserved_pointer, {original_pointer}}},
+                    core::FlowKind::none, false, true);
+    add_instruction(
+        "snapshot-nested-loop-test-outer", 3U, 2U,
+        {core::PcodeOp{
+             core::PcodeOpcode::int_and, core::StorageLocation{"unique", 0x3210U, 4U}, {outer_count32, outer_count32}},
+         core::PcodeOp{core::PcodeOpcode::int_equal,
+                       outer_zero_flag,
+                       {core::StorageLocation{"unique", 0x3210U, 4U}, core::StorageLocation{"const", 0U, 4U}}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-nested-loop-zero-outer-exit", 5U, 2U,
+                    {core::PcodeOp{core::PcodeOpcode::cbranch,
+                                   std::nullopt,
+                                   {core::StorageLocation{"const", entry.offset + 0x38U, 8U}, outer_zero_flag}}},
+                    core::FlowKind::conditional_branch, false, true, core::Address{entry.space, entry.offset + 0x38U});
+    add_instruction("snapshot-nested-loop-normalize-outer", 7U, 2U,
+                    {core::PcodeOp{core::PcodeOpcode::copy, outer_count64, {outer_count32}}}, core::FlowKind::none,
+                    false, true);
+    add_instruction("snapshot-nested-loop-outer-alignment", 9U, 7U, {alignment_noop()}, core::FlowKind::none, false,
+                    true);
+    add_instruction(
+        "snapshot-nested-loop-test-inner", 0x10U, 3U,
+        {core::PcodeOp{
+             core::PcodeOpcode::int_and, core::StorageLocation{"unique", 0x3214U, 4U}, {inner_count32, inner_count32}},
+         core::PcodeOp{core::PcodeOpcode::int_equal,
+                       inner_zero_flag,
+                       {core::StorageLocation{"unique", 0x3214U, 4U}, core::StorageLocation{"const", 0U, 4U}}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-nested-loop-empty-inner-exit", 0x13U, 2U,
+                    {core::PcodeOp{core::PcodeOpcode::cbranch,
+                                   std::nullopt,
+                                   {core::StorageLocation{"const", entry.offset + 0x2eU, 8U}, inner_zero_flag}}},
+                    core::FlowKind::conditional_branch, false, true, core::Address{entry.space, entry.offset + 0x2eU});
+    add_instruction("snapshot-nested-loop-copy-inner-count", 0x15U, 3U,
+                    {core::PcodeOp{core::PcodeOpcode::copy, rax_register, {inner_count32}}}, core::FlowKind::none,
+                    false, true);
+    add_instruction("snapshot-nested-loop-inner-alignment", 0x18U, 8U, {alignment_noop()}, core::FlowKind::none, false,
+                    true);
+    add_instruction(
+        "snapshot-nested-loop-increment-load", 0x20U, 3U,
+        {core::PcodeOp{core::PcodeOpcode::load, ecx_register, {preserved_pointer}, core::AddressSpaceId{"ram"}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-nested-loop-increment-value", 0x23U, 2U,
+                    {core::PcodeOp{core::PcodeOpcode::int_add,
+                                   ecx_register,
+                                   {ecx_register, core::StorageLocation{"const", 1U, 4U}}}},
+                    core::FlowKind::none, false, true);
+    add_instruction(
+        "snapshot-nested-loop-increment-store", 0x25U, 3U,
+        {core::PcodeOp{
+            core::PcodeOpcode::store, std::nullopt, {preserved_pointer, ecx_register}, core::AddressSpaceId{"ram"}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-nested-loop-decrement-inner", 0x28U, 4U,
+                    {core::PcodeOp{core::PcodeOpcode::int_sub,
+                                   rax_register,
+                                   {rax_register, core::StorageLocation{"const", 1U, 8U}}}},
+                    core::FlowKind::none, false, true);
+    add_instruction("snapshot-nested-loop-inner-back-edge", 0x2cU, 2U,
+                    {core::PcodeOp{core::PcodeOpcode::int_not_equal,
+                                   inner_nonzero_flag,
+                                   {rax_register, core::StorageLocation{"const", 0U, 8U}}},
+                     core::PcodeOp{core::PcodeOpcode::cbranch,
+                                   std::nullopt,
+                                   {core::StorageLocation{"const", entry.offset + 0x20U, 8U}, inner_nonzero_flag}}},
+                    core::FlowKind::conditional_branch, false, true, core::Address{entry.space, entry.offset + 0x20U});
+    add_instruction("snapshot-nested-loop-decrement-outer", 0x2eU, 4U,
+                    {core::PcodeOp{core::PcodeOpcode::int_sub,
+                                   outer_count64,
+                                   {outer_count64, core::StorageLocation{"const", 1U, 8U}}}},
+                    core::FlowKind::none, false, true);
+    add_instruction("snapshot-nested-loop-outer-back-edge", 0x32U, 2U,
+                    {core::PcodeOp{core::PcodeOpcode::int_not_equal,
+                                   zero_flag,
+                                   {outer_count64, core::StorageLocation{"const", 0U, 8U}}},
+                     core::PcodeOp{core::PcodeOpcode::cbranch,
+                                   std::nullopt,
+                                   {core::StorageLocation{"const", entry.offset + 0x10U, 8U}, zero_flag}}},
+                    core::FlowKind::conditional_branch, false, true, core::Address{entry.space, entry.offset + 0x10U});
+    add_instruction(
+        "snapshot-nested-loop-return-nonempty", 0x34U, 3U,
+        {core::PcodeOp{core::PcodeOpcode::load, eax_register, {preserved_pointer}, core::AddressSpaceId{"ram"}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-nested-loop-return-nonempty-ret", 0x37U, 1U,
+                    {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}}, core::FlowKind::return_op, true,
+                    false);
+    add_instruction(
+        "snapshot-nested-loop-return-empty", 0x38U, 2U,
+        {core::PcodeOp{core::PcodeOpcode::load, eax_register, {original_pointer}, core::AddressSpaceId{"ram"}}},
+        core::FlowKind::none, false, true);
+    add_instruction("snapshot-nested-loop-return-empty-ret", 0x3aU, 1U,
+                    {core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}}}, core::FlowKind::return_op, true,
+                    false);
+
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), relative_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_nested_loop_increment(u32*,u32,u32)->u32-v1",
+        .parameter_types = {core::contracts::TraceTestSnapshotAbiType{
+                                .kind = core::DataTypeKind::pointer,
+                                .size = 8U,
+                                .pointee_kind = core::DataTypeKind::unsigned_integer,
+                                .pointee_size = 4U,
+                                .pointee_fingerprint = "u32",
+                            },
+                            core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false},
+                            core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false}},
+        .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false},
+        .instructions = std::move(instructions),
+        .snapshot_directory = output_directory,
+    };
+}
+
 /// Builds a target whose linear Sleigh/p-code body reads, writes, and rereads one scalar pointer argument.
 /// @param executable Fixture image whose exported symbol supplies the stable module identity.
 /// @param output_directory Generated test snapshot destination used by the extraction service.
@@ -572,6 +2009,114 @@ make_nested_pointer_target(const std::filesystem::path& executable, const std::f
                             }},
         .return_type = core::contracts::TraceTestSnapshotAbiType{core::DataTypeKind::unsigned_integer, 4U, false},
         .instructions = {std::move(instruction)},
+        .snapshot_directory = output_directory,
+    };
+}
+
+/// Builds an eight-parameter memory target with null and aliased pointer roots in the real Windows x64 stack slots.
+/// @param executable Fixture image used to form a stable module/RVA identity.
+/// @param output_directory Destination for the extracted invocation JSON.
+/// @param relative_entry Exported compiled fixture entry whose parameter five through eight are stack-passed.
+/// @return A target whose sixth stack parameter aliases a register root and owns the nested path to two stack aliases.
+[[nodiscard]] recode::core::contracts::TraceTestSnapshotTarget
+make_stack_pointer_graph_target(const std::filesystem::path& executable, const std::filesystem::path& output_directory,
+                                std::uint64_t relative_entry) {
+    namespace core = recode::core;
+    using SnapshotAbiType = core::contracts::TraceTestSnapshotAbiType;
+    const core::Address entry{core::AddressSpaceId{"ram"}, relative_entry};
+    const SnapshotAbiType integer_type{core::DataTypeKind::unsigned_integer, 4U, false};
+    const SnapshotAbiType value_pointer_type{.kind = core::DataTypeKind::pointer,
+                                             .size = 8U,
+                                             .pointee_kind = core::DataTypeKind::unsigned_integer,
+                                             .pointee_size = 4U,
+                                             .pointee_alignment = 4U,
+                                             .pointee_fingerprint = "u32"};
+    const SnapshotAbiType state_pointer_type{.kind = core::DataTypeKind::pointer,
+                                             .size = 8U,
+                                             .pointee_kind = core::DataTypeKind::structure,
+                                             .pointee_size = 8U,
+                                             .pointee_alignment = 8U,
+                                             .pointee_fingerprint = "SnapshotNestedState"};
+    const std::array<std::uint64_t, 4U> register_offsets{8U, 16U, 128U, 136U};
+    // Keep function metadata positional; replay separately interprets TTD's observed callee-entry stack shape.
+    const auto make_parameters = [&] {
+        std::vector<core::FunctionParameter> parameters;
+        parameters.reserve(8U);
+        for (std::size_t ordinal = 0U; ordinal < 8U; ++ordinal) {
+            const auto type = ordinal == 2U || ordinal == 5U ? "SnapshotNestedState*" : ordinal >= 4U ? "u32*" : "u32";
+            const auto location =
+                ordinal < register_offsets.size()
+                    ? core::StorageLocation{"register", register_offsets[ordinal], ordinal == 2U ? 8U : 4U}
+                    : core::StorageLocation{"stack", 0x28U + (ordinal - 4U) * 8U, 8U};
+            parameters.push_back(core::FunctionParameter{.name = std::format("arg{}", ordinal),
+                                                         .type = core::DataTypeId{type},
+                                                         .storage = {location},
+                                                         .ordinal = static_cast<std::uint32_t>(ordinal)});
+        }
+        return parameters;
+    };
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{"snapshot-stack-pointer-graph"}, entry};
+    function.name = "snapshot_stack_pointer_graph";
+    function.signature = core::FunctionSignature{
+        .parameters = make_parameters(),
+        .return_type = core::DataTypeId{"u32"},
+        .return_storage = {core::StorageLocation{"register", 0U, 4U}},
+        .calling_convention = core::CallingConvention{"windows-x64", {}},
+    };
+
+    const core::StorageLocation stack_pointer{"register", 0x20U, 8U};
+    const core::StorageLocation stack_state_address{"unique", 0x31f0U, 8U};
+    const core::StorageLocation stack_state_pointer{"unique", 0x31f8U, 8U};
+    const core::StorageLocation nested_pointer{"unique", 0x3200U, 8U};
+    const core::StorageLocation before_value{"unique", 0x3210U, 4U};
+    const core::StorageLocation after_value{"unique", 0x3214U, 4U};
+    const core::StorageLocation stack_alias_address{"unique", 0x3220U, 8U};
+    const core::StorageLocation stack_alias_pointer{"unique", 0x3228U, 8U};
+    const core::StorageLocation alias_value{"unique", 0x3230U, 4U};
+    core::Instruction body;
+    body.key = {core::EntityId{"snapshot-stack-pointer-graph-body"}, entry};
+    body.length = 1U;
+    body.architecture = "x86:LE:64:default";
+    body.provenance = "compiled-eight-position-pointer-fixture-low-pcode-contract";
+    body.pcode.instruction = entry;
+    body.pcode.operations = {
+        core::PcodeOp{core::PcodeOpcode::int_add,
+                      stack_state_address,
+                      {stack_pointer, core::StorageLocation{"const", 0x30U, 8U}}},
+        core::PcodeOp{core::PcodeOpcode::load, stack_state_pointer, {stack_state_address}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::load, nested_pointer, {stack_state_pointer}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::load, before_value, {nested_pointer}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::int_add, after_value, {before_value, core::StorageLocation{"const", 1U, 4U}}},
+        core::PcodeOp{
+            core::PcodeOpcode::store, std::nullopt, {nested_pointer, after_value}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::int_add,
+                      stack_alias_address,
+                      {stack_pointer, core::StorageLocation{"const", 0x38U, 8U}}},
+        core::PcodeOp{core::PcodeOpcode::load, stack_alias_pointer, {stack_alias_address}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::load, alias_value, {stack_alias_pointer}, core::AddressSpaceId{"ram"}},
+        core::PcodeOp{core::PcodeOpcode::int_add,
+                      core::StorageLocation{"register", 0U, 4U},
+                      {alias_value, core::StorageLocation{"register", 8U, 4U}}},
+        core::PcodeOp{core::PcodeOpcode::return_op, std::nullopt, {}},
+    };
+    body.flow.kind = core::FlowKind::return_op;
+    body.flow.terminal = true;
+    body.flow.has_fallthrough = false;
+
+    return core::contracts::TraceTestSnapshotTarget{
+        .function = std::move(function),
+        .identity = {executable.filename().string(), relative_entry},
+        .architecture = "x86:LE:64:default",
+        .pointer_width = 64U,
+        .byte_order = core::SnapshotByteOrder::little_endian,
+        .calling_convention = "windows-x64",
+        .prototype_fingerprint = "snapshot_stack_pointer_graph(u32,u32,SnapshotNestedState*,u32,u32*,"
+                                 "SnapshotNestedState*,u32*,u32*)->u32-v1",
+        .parameter_types = {integer_type, integer_type, state_pointer_type, integer_type, value_pointer_type,
+                            state_pointer_type, value_pointer_type, value_pointer_type},
+        .return_type = integer_type,
+        .instructions = {std::move(body)},
         .snapshot_directory = output_directory,
     };
 }
@@ -1226,14 +2771,31 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     const auto scalar_rva = snapshot_fixture_rva(executable, "snapshot_add");
     const auto integer_address_rva = snapshot_fixture_rva(executable, "snapshot_offset_subtract");
     const auto callback_mask_rva = snapshot_fixture_rva(executable, "snapshot_callback_mask");
+    const auto callback_bias_rva = snapshot_fixture_rva(executable, "snapshot_callback_bias");
+    const auto indirect_dispatch_rva = snapshot_fixture_rva(executable, "snapshot_indirect_dispatch");
+    const auto virtual_dispatch_rva = snapshot_fixture_rva(executable, "snapshot_virtual_dispatch");
+    const auto virtual_player_rva = snapshot_fixture_rva(executable, "?update@SnapshotVirtualPlayer@@UEAAII@Z");
+    const auto virtual_npc_rva = snapshot_fixture_rva(executable, "?update@SnapshotVirtualNpc@@UEAAII@Z");
     const auto float_rva = snapshot_fixture_rva(executable, "snapshot_add_float");
     const auto indexed_rva = snapshot_fixture_rva(executable, "snapshot_indexed_increment");
+    const auto branch_rva = snapshot_fixture_rva(executable, "snapshot_branch_update");
+    const auto loop_rva = snapshot_fixture_rva(executable, "snapshot_loop_increment");
+    const auto nested_loop_rva = snapshot_fixture_rva(executable, "snapshot_nested_loop_increment");
+    const auto six_caller_rva = snapshot_fixture_rva(executable, "snapshot_calls_six_external");
+    const auto six_callee_rva = snapshot_fixture_rva(executable, "snapshot_external_six");
+    const auto eight_caller_rva = snapshot_fixture_rva(executable, "snapshot_eight_argument_caller");
+    const auto eight_callee_rva = snapshot_fixture_rva(executable, "snapshot_eight_argument_callee");
+    const auto fifth_pointer_rva = snapshot_fixture_rva(executable, "snapshot_increment_fifth_pointer");
+    const auto fifth_pointer_effect_rva = snapshot_fixture_rva(executable, "snapshot_observe_fifth_pointer_effect");
+    const auto fifth_pointer_effect_callee_rva =
+        snapshot_fixture_rva(executable, "snapshot_external_mutate_fifth_pointer");
     const auto recursive_rva = snapshot_fixture_rva(executable, "snapshot_recursive_sum");
     const auto caller_rva = snapshot_fixture_rva(executable, "snapshot_calls_external");
     const auto callee_rva = snapshot_fixture_rva(executable, "snapshot_external_scale");
     const auto unsupported_rva = snapshot_fixture_rva(executable, "compute_value");
     const auto pointer_rva = snapshot_fixture_rva(executable, "snapshot_increment");
     const auto nested_pointer_rva = snapshot_fixture_rva(executable, "snapshot_nested_increment");
+    const auto stack_pointer_graph_rva = snapshot_fixture_rva(executable, "snapshot_stack_pointer_graph");
     const auto pointer_return_rva = snapshot_fixture_rva(executable, "snapshot_return_argument_pointer");
     const auto write_before_read_rva = snapshot_fixture_rva(executable, "snapshot_store_then_read");
     const auto global_rva = snapshot_fixture_rva(executable, "snapshot_global_increment");
@@ -1243,19 +2805,36 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     const auto concurrent_helper_rva = snapshot_fixture_rva(executable, "snapshot_concurrent_wait");
     const auto effect_target_rva = snapshot_fixture_rva(executable, "snapshot_observe_external_effect");
     const auto effect_callee_rva = snapshot_fixture_rva(executable, "snapshot_external_mutate");
+    const auto branch_mock_target_rva = snapshot_fixture_rva(executable, "snapshot_branch_mock_effect");
     const auto direct_tail_target_rva = snapshot_fixture_rva(executable, "snapshot_direct_tail_jump");
     const auto direct_tail_callee_rva = snapshot_fixture_rva(executable, "snapshot_direct_tail_effect");
     ASSERT_NE(scalar_rva, 0U);
     ASSERT_NE(integer_address_rva, 0U);
     ASSERT_NE(callback_mask_rva, 0U);
+    ASSERT_NE(callback_bias_rva, 0U);
+    ASSERT_NE(indirect_dispatch_rva, 0U);
+    ASSERT_NE(virtual_dispatch_rva, 0U);
+    ASSERT_NE(virtual_player_rva, 0U);
+    ASSERT_NE(virtual_npc_rva, 0U);
     ASSERT_NE(float_rva, 0U);
     ASSERT_NE(indexed_rva, 0U);
+    ASSERT_NE(branch_rva, 0U);
+    ASSERT_NE(loop_rva, 0U);
+    ASSERT_NE(nested_loop_rva, 0U);
+    ASSERT_NE(six_caller_rva, 0U);
+    ASSERT_NE(six_callee_rva, 0U);
+    ASSERT_NE(eight_caller_rva, 0U);
+    ASSERT_NE(eight_callee_rva, 0U);
+    ASSERT_NE(fifth_pointer_rva, 0U);
+    ASSERT_NE(fifth_pointer_effect_rva, 0U);
+    ASSERT_NE(fifth_pointer_effect_callee_rva, 0U);
     ASSERT_NE(recursive_rva, 0U);
     ASSERT_NE(caller_rva, 0U);
     ASSERT_NE(callee_rva, 0U);
     ASSERT_NE(unsupported_rva, 0U);
     ASSERT_NE(pointer_rva, 0U);
     ASSERT_NE(nested_pointer_rva, 0U);
+    ASSERT_NE(stack_pointer_graph_rva, 0U);
     ASSERT_NE(pointer_return_rva, 0U);
     ASSERT_NE(write_before_read_rva, 0U);
     ASSERT_NE(global_rva, 0U);
@@ -1265,6 +2844,7 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     ASSERT_NE(concurrent_helper_rva, 0U);
     ASSERT_NE(effect_target_rva, 0U);
     ASSERT_NE(effect_callee_rva, 0U);
+    ASSERT_NE(branch_mock_target_rva, 0U);
     ASSERT_NE(direct_tail_target_rva, 0U);
     ASSERT_NE(direct_tail_callee_rva, 0U);
 
@@ -1277,6 +2857,19 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     EXPECT_TRUE(scalar.function.signature->return_storage.empty());
     auto floating = make_float_target(executable, output_root / "snapshot_add_float", float_rva);
     auto indexed = make_indexed_target(executable, output_root / "snapshot_indexed_increment", indexed_rva);
+    auto branch = make_branch_target(executable, output_root / "snapshot_branch_update", branch_rva);
+    auto loop = make_loop_target(executable, output_root / "snapshot_loop_increment", loop_rva);
+    auto nested_loop =
+        make_nested_loop_target(executable, output_root / "snapshot_nested_loop_increment", nested_loop_rva);
+    auto six_argument_caller = make_six_argument_call_target(executable, output_root / "snapshot_calls_six_external",
+                                                             six_caller_rva, six_callee_rva);
+    auto eight_argument_caller = make_eight_argument_call_target(
+        executable, output_root / "snapshot_calls_eight_external", eight_caller_rva, eight_callee_rva);
+    auto fifth_pointer =
+        make_fifth_pointer_target(executable, output_root / "snapshot_increment_fifth_pointer", fifth_pointer_rva);
+    auto fifth_pointer_effect =
+        make_fifth_pointer_effect_target(executable, output_root / "snapshot_observe_fifth_pointer_effect",
+                                         fifth_pointer_effect_rva, fifth_pointer_effect_callee_rva);
     auto recursive = make_recursive_scalar_target(executable, output_root / "snapshot_recursive_sum", recursive_rva);
     auto caller = make_direct_call_target(executable, output_root / "snapshot_calls_external", caller_rva, callee_rva);
     auto callee = make_scalar_callee_target(executable, output_root / "snapshot_external_scale", callee_rva);
@@ -1284,6 +2877,8 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     auto pointer = make_pointer_target(executable, output_root / "snapshot_increment", pointer_rva);
     auto nested_pointer =
         make_nested_pointer_target(executable, output_root / "snapshot_nested_increment", nested_pointer_rva);
+    auto stack_pointer_graph = make_stack_pointer_graph_target(executable, output_root / "snapshot_stack_pointer_graph",
+                                                               stack_pointer_graph_rva);
     auto pointer_return =
         make_pointer_return_target(executable, output_root / "snapshot_return_argument_pointer", pointer_return_rva);
     auto write_before_read =
@@ -1299,25 +2894,53 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
         make_opaque_integer_address_target(executable, output_root / "snapshot_offset_subtract", integer_address_rva);
     auto callback_mask =
         make_callback_mask_target(executable, output_root / "snapshot_callback_mask", callback_mask_rva);
+    auto indirect_dispatch = make_indirect_dispatch_target(executable, output_root / "snapshot_indirect_dispatch",
+                                                           indirect_dispatch_rva, callback_mask_rva, callback_bias_rva);
+    auto virtual_dispatch = make_virtual_dispatch_target(executable, output_root / "snapshot_virtual_dispatch",
+                                                         virtual_dispatch_rva, virtual_player_rva, virtual_npc_rva);
     auto direct_tail_jump = make_terminal_tail_jump_target(executable, output_root / "snapshot_direct_tail_jump",
                                                            direct_tail_target_rva, direct_tail_callee_rva);
-    core::contracts::TraceTestSnapshotRequest request{
-        .trace_path = trace,
-        .targets = {std::move(scalar), std::move(recursive), std::move(caller), std::move(callee),
-                    std::move(unsupported), std::move(pointer), std::move(write_before_read), std::move(global),
-                    std::move(call_effect), std::move(nested_pointer), std::move(pointer_return), std::move(floating),
-                    std::move(indexed), std::move(concurrent_global), std::move(integer_address),
-                    std::move(callback_mask), std::move(direct_tail_jump)}};
+    auto branch_mock_effect = make_branch_mock_effect_target(executable, output_root / "snapshot_branch_mock_effect",
+                                                             branch_mock_target_rva, effect_callee_rva);
+    core::contracts::TraceTestSnapshotRequest request{.trace_path = trace,
+                                                      .targets = {std::move(scalar),
+                                                                  std::move(recursive),
+                                                                  std::move(caller),
+                                                                  std::move(callee),
+                                                                  std::move(unsupported),
+                                                                  std::move(pointer),
+                                                                  std::move(write_before_read),
+                                                                  std::move(global),
+                                                                  std::move(call_effect),
+                                                                  std::move(nested_pointer),
+                                                                  std::move(pointer_return),
+                                                                  std::move(floating),
+                                                                  std::move(indexed),
+                                                                  std::move(concurrent_global),
+                                                                  std::move(integer_address),
+                                                                  std::move(callback_mask),
+                                                                  std::move(direct_tail_jump),
+                                                                  std::move(branch),
+                                                                  std::move(loop),
+                                                                  std::move(nested_loop),
+                                                                  std::move(six_argument_caller),
+                                                                  std::move(fifth_pointer),
+                                                                  std::move(fifth_pointer_effect),
+                                                                  std::move(indirect_dispatch),
+                                                                  std::move(virtual_dispatch),
+                                                                  std::move(eight_argument_caller),
+                                                                  std::move(stack_pointer_graph),
+                                                                  std::move(branch_mock_effect)}};
     core::contracts::OperationContext context;
     context.operation_id = core::OperationId{"snapshot-extraction-test"};
     const auto service = create_win_ttd_function_test_snapshot_service();
     ASSERT_TRUE(service) << service.error().message;
     const auto result = (*service)->create_function_test_snapshots(std::move(request), std::move(context)).get();
     ASSERT_TRUE(result) << result.error().message;
-    ASSERT_EQ(result->targets.size(), 17U);
-    EXPECT_EQ(result->targets_processed, 17U);
-    EXPECT_EQ(result->invocations_scanned, 23U);
-    EXPECT_EQ(result->snapshots_created, 18U);
+    ASSERT_EQ(result->targets.size(), 28U);
+    EXPECT_EQ(result->targets_processed, 28U);
+    EXPECT_EQ(result->invocations_scanned, 42U);
+    EXPECT_EQ(result->snapshots_created, 37U);
     EXPECT_EQ(result->invocations_unsupported, 5U);
 
     const auto& scalar_result = result->targets[0];
@@ -1372,16 +2995,16 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     EXPECT_EQ(integer_address_snapshot.at("expectedOutputs")[0].at("bytes")[0], 43U);
     EXPECT_TRUE(integer_address_snapshot.at("expectedReturn").is_null());
 
-    // This target runs once through an indirect CALL and once through an optimized indirect tail JMP. Both entry
-    // shapes must capture the positional scalar input and pair the return with the original caller's stack address.
+    // The callback is entered through a standalone function pointer, a reused indirect CALL site, and an optimized
+    // indirect tail JMP. Each dynamic entry must preserve its scalar input and return boundary.
     const auto& callback_mask_result = result->targets[15];
     ASSERT_EQ(callback_mask_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
         << (callback_mask_result.diagnostics.empty() ? "No target diagnostics were provided."
                                                      : callback_mask_result.diagnostics.front().message);
-    ASSERT_EQ(callback_mask_result.invocations_scanned, 2U);
-    ASSERT_EQ(callback_mask_result.snapshots_created, 2U);
-    ASSERT_EQ(callback_mask_result.snapshot_files.size(), 2U);
-    const std::array<std::uint32_t, 2> callback_inputs{0x12345678U, 0x2468ACE0U};
+    ASSERT_EQ(callback_mask_result.invocations_scanned, 3U);
+    ASSERT_EQ(callback_mask_result.snapshots_created, 3U);
+    ASSERT_EQ(callback_mask_result.snapshot_files.size(), 3U);
+    const std::array<std::uint32_t, 3> callback_inputs{0x12345678U, 0x12345678U, 0x2468ACE0U};
     for (std::size_t invocation = 0U; invocation < callback_inputs.size(); ++invocation) {
         std::ifstream callback_mask_stream{
             output_root / "snapshot_callback_mask" / callback_mask_result.snapshot_files[invocation], std::ios::binary};
@@ -1394,8 +3017,8 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
         const auto& return_bytes = callback_mask_snapshot.at("expectedReturn").at("bytes");
         ASSERT_EQ(input_bytes.size(), sizeof(std::uint32_t));
         ASSERT_EQ(return_bytes.size(), sizeof(std::uint32_t));
-        // The known recording order is direct indirect-call first, then tail-jump; exact bytes prove the latter was
-        // not silently omitted while preserving the earlier callback contract.
+        // The recording order is the standalone callback, the first indirect-dispatch destination, then tail-jump;
+        // exact bytes prove each call boundary was paired with its own invocation.
         for (std::size_t byte = 0U; byte < sizeof(std::uint32_t); ++byte) {
             EXPECT_EQ(input_bytes[byte], (callback_inputs[invocation] >> (byte * 8U)) & 0xffU);
             EXPECT_EQ(return_bytes[byte], (expected_return >> (byte * 8U)) & 0xffU);
@@ -1431,6 +3054,54 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     ASSERT_EQ(direct_tail_snapshot.at("expectedOutputs").size(), 1U);
     EXPECT_EQ(direct_tail_snapshot.at("expectedOutputs")[0].at("bytes")[0], 73U);
     EXPECT_TRUE(direct_tail_snapshot.at("expectedReturn").is_null());
+
+    // A target-owned store before CALL is not an input; only the later caller-visible callee mutation is replayed as
+    // the mock effect, while a second invocation that skips the call has no mock record and reads its own input.
+    const auto& branch_mock_result = result->targets[27];
+    ASSERT_EQ(branch_mock_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (branch_mock_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                                   : branch_mock_result.diagnostics.front().message);
+    ASSERT_EQ(branch_mock_result.invocations_scanned, 2U);
+    ASSERT_EQ(branch_mock_result.snapshots_created, 2U);
+    ASSERT_EQ(branch_mock_result.snapshot_files.size(), 2U);
+    bool saw_mock_branch{};
+    bool saw_skipped_branch{};
+    for (const auto& filename : branch_mock_result.snapshot_files) {
+        std::ifstream branch_mock_stream{output_root / "snapshot_branch_mock_effect" / filename, std::ios::binary};
+        ASSERT_TRUE(branch_mock_stream.good());
+        const auto branch_mock_snapshot = nlohmann::json::parse(
+            std::string{std::istreambuf_iterator<char>{branch_mock_stream}, std::istreambuf_iterator<char>{}});
+        ASSERT_EQ(branch_mock_snapshot.at("arguments").size(), 2U);
+        const auto selector = branch_mock_snapshot.at("arguments")[1].at("bytes")[0].get<std::uint8_t>();
+        if (selector == 0U) {
+            saw_mock_branch = true;
+            EXPECT_TRUE(branch_mock_snapshot.at("inputs").empty());
+            ASSERT_EQ(branch_mock_snapshot.at("mockCalls").size(), 1U);
+            const auto& mock_call = branch_mock_snapshot.at("mockCalls")[0];
+            EXPECT_EQ(mock_call.at("callee").at("relativeEntry"), effect_callee_rva);
+            ASSERT_EQ(mock_call.at("effects").size(), 1U);
+            EXPECT_EQ(mock_call.at("effects")[0].at("path").at("root").at("kind"), "mock_argument");
+            EXPECT_EQ(mock_call.at("effects")[0].at("path").at("root").at("callOrdinal"), 0U);
+            EXPECT_EQ(mock_call.at("effects")[0].at("path").at("root").at("callArgumentIndex"), 0U);
+            EXPECT_EQ(mock_call.at("effects")[0].at("bytes"), (std::vector<std::uint8_t>{75U, 0U, 0U, 0U}));
+            ASSERT_EQ(branch_mock_snapshot.at("expectedOutputs").size(), 1U);
+            EXPECT_EQ(branch_mock_snapshot.at("expectedOutputs")[0].at("bytes"),
+                      (std::vector<std::uint8_t>{75U, 0U, 0U, 0U}));
+            EXPECT_EQ(branch_mock_snapshot.at("expectedReturn").at("bytes"),
+                      (std::vector<std::uint8_t>{75U, 0U, 0U, 0U}));
+        } else {
+            saw_skipped_branch = true;
+            EXPECT_EQ(selector, 1U);
+            EXPECT_EQ(branch_mock_snapshot.at("inputs").size(), 1U);
+            EXPECT_TRUE(branch_mock_snapshot.at("mockCalls").empty());
+            EXPECT_TRUE(branch_mock_snapshot.at("expectedOutputs").empty());
+            EXPECT_EQ(branch_mock_snapshot.at("inputs")[0].at("bytes"), (std::vector<std::uint8_t>{75U, 0U, 0U, 0U}));
+            EXPECT_EQ(branch_mock_snapshot.at("expectedReturn").at("bytes"),
+                      (std::vector<std::uint8_t>{75U, 0U, 0U, 0U}));
+        }
+    }
+    EXPECT_TRUE(saw_mock_branch);
+    EXPECT_TRUE(saw_skipped_branch);
 
     const auto& recursive_result = result->targets[1];
     ASSERT_EQ(recursive_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
@@ -1668,6 +3339,378 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     EXPECT_EQ(indexed_snapshot.at("expectedOutputs")[0].at("path").at("byteOffset"), 8U);
     EXPECT_EQ(indexed_snapshot.at("expectedOutputs")[0].at("bytes")[0], 13U);
     EXPECT_EQ(indexed_snapshot.at("expectedReturn").at("bytes")[0], 13U);
+
+    // Each selector must retain only the element reached by its observed branch, with the original input bytes and
+    // target-computed result paired to that same dynamic invocation.
+    const auto& branch_result = result->targets[17];
+    ASSERT_EQ(branch_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (branch_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                              : branch_result.diagnostics.front().message);
+    ASSERT_EQ(branch_result.invocations_scanned, 2U);
+    ASSERT_EQ(branch_result.snapshots_created, 2U);
+    ASSERT_EQ(branch_result.snapshot_files.size(), 2U);
+    std::map<std::uint8_t, std::pair<std::uint64_t, std::uint8_t>> branch_observations;
+    for (const auto& snapshot_file : branch_result.snapshot_files) {
+        std::ifstream branch_stream{output_root / "snapshot_branch_update" / snapshot_file, std::ios::binary};
+        ASSERT_TRUE(branch_stream.good());
+        const auto branch_text =
+            std::string{std::istreambuf_iterator<char>{branch_stream}, std::istreambuf_iterator<char>{}};
+        const auto branch_snapshot = nlohmann::json::parse(branch_text);
+        ASSERT_EQ(branch_snapshot.at("arguments").size(), 2U);
+        ASSERT_EQ(branch_snapshot.at("inputs").size(), 1U);
+        ASSERT_EQ(branch_snapshot.at("expectedOutputs").size(), 1U);
+        const auto selector = static_cast<std::uint8_t>(branch_snapshot.at("arguments")[1].at("bytes")[0]);
+        const auto offset = branch_snapshot.at("inputs")[0].at("path").at("byteOffset").get<std::uint64_t>();
+        const auto input_byte = static_cast<std::uint8_t>(branch_snapshot.at("inputs")[0].at("bytes")[0]);
+        const auto output_byte = static_cast<std::uint8_t>(branch_snapshot.at("expectedOutputs")[0].at("bytes")[0]);
+        branch_observations.emplace(selector, std::pair{offset, input_byte});
+        if (selector == 0U) {
+            EXPECT_EQ(offset, 0U);
+            EXPECT_EQ(input_byte, 11U);
+            EXPECT_EQ(branch_snapshot.at("expectedOutputs")[0].at("path").at("byteOffset"), 0U);
+            EXPECT_EQ(output_byte, 13U);
+            EXPECT_EQ(branch_snapshot.at("expectedReturn").at("bytes")[0], 13U);
+        } else {
+            EXPECT_EQ(selector, 1U);
+            EXPECT_EQ(offset, 4U);
+            EXPECT_EQ(input_byte, 44U);
+            EXPECT_EQ(branch_snapshot.at("expectedOutputs")[0].at("path").at("byteOffset"), 4U);
+            EXPECT_EQ(output_byte, 47U);
+            EXPECT_EQ(branch_snapshot.at("expectedReturn").at("bytes")[0], 47U);
+        }
+    }
+    ASSERT_EQ(branch_observations.size(), 2U);
+    EXPECT_TRUE(branch_observations.contains(0U));
+    EXPECT_TRUE(branch_observations.contains(1U));
+
+    // Zero iterations still read the return value but do not invent a write, while repeated iterations collapse to
+    // one entry input and one final output range for the repeatedly updated scalar.
+    const auto& loop_result = result->targets[18];
+    ASSERT_EQ(loop_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (loop_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                            : loop_result.diagnostics.front().message);
+    ASSERT_EQ(loop_result.invocations_scanned, 3U);
+    ASSERT_EQ(loop_result.snapshots_created, 3U);
+    ASSERT_EQ(loop_result.snapshot_files.size(), 3U);
+    std::map<std::uint32_t, std::uint8_t> loop_returns;
+    for (const auto& snapshot_file : loop_result.snapshot_files) {
+        std::ifstream loop_stream{output_root / "snapshot_loop_increment" / snapshot_file, std::ios::binary};
+        ASSERT_TRUE(loop_stream.good());
+        const auto loop_text =
+            std::string{std::istreambuf_iterator<char>{loop_stream}, std::istreambuf_iterator<char>{}};
+        const auto loop_snapshot = nlohmann::json::parse(loop_text);
+        const auto count = static_cast<std::uint32_t>(loop_snapshot.at("arguments")[1].at("bytes")[0]);
+        ASSERT_EQ(loop_snapshot.at("inputs").size(), 1U);
+        EXPECT_EQ(loop_snapshot.at("inputs")[0].at("path").at("byteOffset"), 0U);
+        const auto entry_byte = static_cast<std::uint8_t>(loop_snapshot.at("inputs")[0].at("bytes")[0]);
+        const auto return_byte = static_cast<std::uint8_t>(loop_snapshot.at("expectedReturn").at("bytes")[0]);
+        loop_returns.emplace(count, return_byte);
+        if (count == 0U) {
+            EXPECT_EQ(entry_byte, 7U);
+            EXPECT_TRUE(loop_snapshot.at("expectedOutputs").empty());
+        } else {
+            ASSERT_EQ(loop_snapshot.at("expectedOutputs").size(), 1U);
+            EXPECT_EQ(loop_snapshot.at("expectedOutputs")[0].at("path").at("byteOffset"), 0U);
+            EXPECT_EQ(loop_snapshot.at("expectedOutputs")[0].at("bytes")[0], entry_byte + count);
+            EXPECT_EQ(return_byte, entry_byte + count);
+        }
+    }
+    ASSERT_EQ(loop_returns.size(), 3U);
+    EXPECT_EQ(loop_returns.at(0U), 7U);
+    EXPECT_EQ(loop_returns.at(1U), 11U);
+    EXPECT_EQ(loop_returns.at(4U), 24U);
+
+    // Nested back edges retain the entry value once and compare the final value after all six observed body writes.
+    const auto& nested_loop_result = result->targets[19];
+    ASSERT_EQ(nested_loop_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (nested_loop_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                                   : nested_loop_result.diagnostics.front().message);
+    ASSERT_EQ(nested_loop_result.invocations_scanned, 2U);
+    ASSERT_EQ(nested_loop_result.snapshots_created, 2U);
+    ASSERT_EQ(nested_loop_result.snapshot_files.size(), 2U);
+    std::map<std::uint32_t, std::uint8_t> nested_loop_returns;
+    for (const auto& snapshot_file : nested_loop_result.snapshot_files) {
+        std::ifstream nested_loop_stream{output_root / "snapshot_nested_loop_increment" / snapshot_file,
+                                         std::ios::binary};
+        ASSERT_TRUE(nested_loop_stream.good());
+        const auto nested_loop_text =
+            std::string{std::istreambuf_iterator<char>{nested_loop_stream}, std::istreambuf_iterator<char>{}};
+        const auto nested_loop_snapshot = nlohmann::json::parse(nested_loop_text);
+        const auto outer_count = static_cast<std::uint32_t>(nested_loop_snapshot.at("arguments")[1].at("bytes")[0]);
+        ASSERT_EQ(nested_loop_snapshot.at("inputs").size(), 1U);
+        EXPECT_EQ(nested_loop_snapshot.at("inputs")[0].at("path").at("byteOffset"), 0U);
+        const auto entry_byte = static_cast<std::uint8_t>(nested_loop_snapshot.at("inputs")[0].at("bytes")[0]);
+        const auto return_byte = static_cast<std::uint8_t>(nested_loop_snapshot.at("expectedReturn").at("bytes")[0]);
+        nested_loop_returns.emplace(outer_count, return_byte);
+        if (outer_count == 0U) {
+            EXPECT_EQ(entry_byte, 17U);
+            EXPECT_TRUE(nested_loop_snapshot.at("expectedOutputs").empty());
+        } else {
+            ASSERT_EQ(outer_count, 2U);
+            ASSERT_EQ(nested_loop_snapshot.at("expectedOutputs").size(), 1U);
+            EXPECT_EQ(entry_byte, 30U);
+            EXPECT_EQ(nested_loop_snapshot.at("expectedOutputs")[0].at("path").at("byteOffset"), 0U);
+            EXPECT_EQ(nested_loop_snapshot.at("expectedOutputs")[0].at("bytes")[0], 36U);
+            EXPECT_EQ(return_byte, 36U);
+        }
+    }
+    ASSERT_EQ(nested_loop_returns.size(), 2U);
+    EXPECT_EQ(nested_loop_returns.at(0U), 17U);
+    EXPECT_EQ(nested_loop_returns.at(2U), 36U);
+
+    // The real callee-entry callbacks must use positional XMM classes in slots two/four and stack slots five/six.
+    const auto& six_argument_result = result->targets[20];
+    ASSERT_EQ(six_argument_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (six_argument_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                                    : six_argument_result.diagnostics.front().message);
+    ASSERT_EQ(six_argument_result.invocations_scanned, 1U);
+    ASSERT_EQ(six_argument_result.snapshots_created, 1U);
+    ASSERT_EQ(six_argument_result.snapshot_files.size(), 1U);
+    std::ifstream six_argument_stream{
+        output_root / "snapshot_calls_six_external" / six_argument_result.snapshot_files.front(), std::ios::binary};
+    ASSERT_TRUE(six_argument_stream.good());
+    const auto six_argument_text =
+        std::string{std::istreambuf_iterator<char>{six_argument_stream}, std::istreambuf_iterator<char>{}};
+    const auto six_argument_snapshot = nlohmann::json::parse(six_argument_text);
+    ASSERT_EQ(six_argument_snapshot.at("arguments").size(), 6U);
+    ASSERT_EQ(six_argument_snapshot.at("mockCalls").size(), 1U);
+    const auto& six_argument_mock = six_argument_snapshot.at("mockCalls")[0];
+    ASSERT_EQ(six_argument_mock.at("arguments").size(), 6U);
+    const std::array<std::vector<std::uint8_t>, 6U> expected_argument_bytes{
+        std::vector<std::uint8_t>{1U, 0U, 0U, 0U}, std::vector<std::uint8_t>{0U, 0U, 0U, 0U, 0U, 0U, 0U, 64U},
+        std::vector<std::uint8_t>{3U, 0U, 0U, 0U}, std::vector<std::uint8_t>{0U, 0U, 128U, 64U},
+        std::vector<std::uint8_t>{5U, 0U, 0U, 0U}, std::vector<std::uint8_t>{0U, 0U, 0U, 0U, 0U, 0U, 24U, 64U},
+    };
+    for (std::size_t ordinal = 0U; ordinal < expected_argument_bytes.size(); ++ordinal) {
+        EXPECT_EQ(six_argument_snapshot.at("arguments")[ordinal].at("bytes"), expected_argument_bytes[ordinal]);
+        EXPECT_EQ(six_argument_mock.at("arguments")[ordinal].at("bytes"), expected_argument_bytes[ordinal]);
+    }
+    EXPECT_EQ(six_argument_mock.at("callee").at("relativeEntry"), six_callee_rva);
+    EXPECT_EQ(six_argument_mock.at("result").at("bytes")[0], 21U);
+    EXPECT_EQ(six_argument_snapshot.at("expectedReturn").at("bytes")[0], 22U);
+
+    // Four stack-passed scalar arguments must retain their ordinals on both the target and its direct mock call.
+    const auto& eight_argument_result = result->targets[25];
+    ASSERT_EQ(eight_argument_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (eight_argument_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                                      : eight_argument_result.diagnostics.front().message);
+    ASSERT_EQ(eight_argument_result.invocations_scanned, 1U);
+    ASSERT_EQ(eight_argument_result.snapshots_created, 1U);
+    ASSERT_EQ(eight_argument_result.snapshot_files.size(), 1U);
+    std::ifstream eight_argument_stream{
+        output_root / "snapshot_calls_eight_external" / eight_argument_result.snapshot_files.front(), std::ios::binary};
+    ASSERT_TRUE(eight_argument_stream.good());
+    const auto eight_argument_snapshot = nlohmann::json::parse(
+        std::string{std::istreambuf_iterator<char>{eight_argument_stream}, std::istreambuf_iterator<char>{}});
+    ASSERT_EQ(eight_argument_snapshot.at("arguments").size(), 8U);
+    ASSERT_EQ(eight_argument_snapshot.at("mockCalls").size(), 1U);
+    const auto& eight_argument_mock = eight_argument_snapshot.at("mockCalls")[0];
+    ASSERT_EQ(eight_argument_mock.at("arguments").size(), 8U);
+    for (std::size_t ordinal = 0U; ordinal < 8U; ++ordinal) {
+        const std::vector<std::uint8_t> expected_bytes{static_cast<std::uint8_t>(ordinal + 1U), 0U, 0U, 0U};
+        EXPECT_EQ(eight_argument_snapshot.at("arguments")[ordinal].at("bytes"), expected_bytes)
+            << "Target positional input " << ordinal << " was captured incorrectly.";
+        EXPECT_EQ(eight_argument_mock.at("arguments")[ordinal].at("bytes"), expected_bytes)
+            << "Mock positional input " << ordinal << " was captured incorrectly.";
+    }
+    EXPECT_EQ(eight_argument_mock.at("callee").at("relativeEntry"), eight_callee_rva);
+    EXPECT_EQ(eight_argument_mock.at("result").at("bytes"), (std::vector<std::uint8_t>{36U, 0U, 0U, 0U}));
+    EXPECT_EQ(eight_argument_snapshot.at("expectedReturn").at("bytes"), (std::vector<std::uint8_t>{37U, 0U, 0U, 0U}));
+
+    // Stack pointers must normalize to the register-rooted object graph, preserving nulls and shared aliases.
+    const auto& stack_pointer_graph_result = result->targets[26];
+    ASSERT_EQ(stack_pointer_graph_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (stack_pointer_graph_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                                           : stack_pointer_graph_result.diagnostics.front().message);
+    ASSERT_EQ(stack_pointer_graph_result.snapshot_files.size(), 1U);
+    std::ifstream stack_pointer_graph_stream{output_root / "snapshot_stack_pointer_graph" /
+                                                 stack_pointer_graph_result.snapshot_files.front(),
+                                             std::ios::binary};
+    ASSERT_TRUE(stack_pointer_graph_stream.good());
+    const auto stack_pointer_graph_snapshot = nlohmann::json::parse(
+        std::string{std::istreambuf_iterator<char>{stack_pointer_graph_stream}, std::istreambuf_iterator<char>{}});
+    const auto& stack_graph_arguments = stack_pointer_graph_snapshot.at("arguments");
+    ASSERT_EQ(stack_graph_arguments.size(), 8U);
+    EXPECT_EQ(stack_graph_arguments[4].at("kind"), "null_pointer");
+    EXPECT_EQ(stack_graph_arguments[2].at("kind"), "object_pointer");
+    EXPECT_EQ(stack_graph_arguments[5].at("kind"), "object_pointer");
+    EXPECT_EQ(stack_graph_arguments[6].at("kind"), "object_pointer");
+    EXPECT_EQ(stack_graph_arguments[7].at("kind"), "object_pointer");
+    EXPECT_TRUE(stack_graph_arguments[2].at("bytes").empty());
+    EXPECT_TRUE(stack_graph_arguments[5].at("bytes").empty());
+    EXPECT_TRUE(stack_graph_arguments[6].at("bytes").empty());
+    EXPECT_TRUE(stack_graph_arguments[7].at("bytes").empty());
+    EXPECT_EQ(stack_graph_arguments[2].at("object"), stack_graph_arguments[5].at("object"));
+    EXPECT_EQ(stack_graph_arguments[6].at("object"), stack_graph_arguments[7].at("object"));
+    ASSERT_EQ(stack_pointer_graph_snapshot.at("objects").size(), 2U);
+    ASSERT_EQ(stack_pointer_graph_snapshot.at("pointerEdges").size(), 1U);
+    EXPECT_EQ(stack_pointer_graph_snapshot.at("pointerEdges")[0].at("sourceObjectId"),
+              stack_graph_arguments[2].at("object").at("objectId"));
+    EXPECT_EQ(stack_pointer_graph_snapshot.at("pointerEdges")[0].at("target"), stack_graph_arguments[6].at("object"));
+    ASSERT_EQ(stack_pointer_graph_snapshot.at("inputs").size(), 2U);
+    std::set<std::uint32_t> stack_graph_input_roots;
+    for (const auto& input : stack_pointer_graph_snapshot.at("inputs")) {
+        stack_graph_input_roots.insert(input.at("path").at("root").at("argumentIndex").get<std::uint32_t>());
+        EXPECT_EQ(input.at("bytes"), (std::vector<std::uint8_t>{94U, 0U, 0U, 0U}));
+    }
+    EXPECT_EQ(stack_graph_input_roots, (std::set<std::uint32_t>{5U, 6U}));
+    ASSERT_EQ(stack_pointer_graph_snapshot.at("expectedOutputs").size(), 1U);
+    EXPECT_EQ(stack_pointer_graph_snapshot.at("expectedOutputs")[0].at("bytes"),
+              (std::vector<std::uint8_t>{95U, 0U, 0U, 0U}));
+    EXPECT_EQ(stack_pointer_graph_snapshot.at("expectedReturn").at("bytes"),
+              (std::vector<std::uint8_t>{96U, 0U, 0U, 0U}));
+
+    // A typed pointer loaded from the fifth stack ABI slot must become argument root four, never an RSP-based object.
+    const auto& fifth_pointer_result = result->targets[21];
+    ASSERT_EQ(fifth_pointer_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (fifth_pointer_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                                     : fifth_pointer_result.diagnostics.front().message);
+    ASSERT_EQ(fifth_pointer_result.snapshots_created, 1U);
+    ASSERT_EQ(fifth_pointer_result.snapshot_files.size(), 1U);
+    std::ifstream fifth_pointer_stream{output_root / "snapshot_increment_fifth_pointer" /
+                                           fifth_pointer_result.snapshot_files.front(),
+                                       std::ios::binary};
+    ASSERT_TRUE(fifth_pointer_stream.good());
+    const auto fifth_pointer_snapshot = nlohmann::json::parse(
+        std::string{std::istreambuf_iterator<char>{fifth_pointer_stream}, std::istreambuf_iterator<char>{}});
+    ASSERT_EQ(fifth_pointer_snapshot.at("arguments").size(), 5U);
+    EXPECT_EQ(fifth_pointer_snapshot.at("arguments")[4].at("kind"), "object_pointer");
+    ASSERT_EQ(fifth_pointer_snapshot.at("inputs").size(), 1U);
+    EXPECT_EQ(fifth_pointer_snapshot.at("inputs")[0].at("path").at("root").at("kind"), "function_argument");
+    EXPECT_EQ(fifth_pointer_snapshot.at("inputs")[0].at("path").at("root").at("argumentIndex"), 4U);
+    EXPECT_EQ(fifth_pointer_snapshot.at("inputs")[0].at("bytes")[0], 52U);
+    ASSERT_EQ(fifth_pointer_snapshot.at("expectedOutputs").size(), 1U);
+    EXPECT_EQ(fifth_pointer_snapshot.at("expectedOutputs")[0].at("bytes")[0], 53U);
+    EXPECT_EQ(fifth_pointer_snapshot.at("expectedReturn").at("bytes")[0], 53U);
+
+    // The same stack pointer is normalized as target argument four and mock argument four. Since the target overwrites
+    // the original byte before reading it, that trace-entry byte is not input; only the later mock mutation is
+    // replayed.
+    const auto& fifth_pointer_effect_result = result->targets[22];
+    ASSERT_EQ(fifth_pointer_effect_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (fifth_pointer_effect_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                                            : fifth_pointer_effect_result.diagnostics.front().message);
+    ASSERT_EQ(fifth_pointer_effect_result.snapshots_created, 1U);
+    ASSERT_EQ(fifth_pointer_effect_result.snapshot_files.size(), 1U);
+    std::ifstream fifth_pointer_effect_stream{output_root / "snapshot_observe_fifth_pointer_effect" /
+                                                  fifth_pointer_effect_result.snapshot_files.front(),
+                                              std::ios::binary};
+    ASSERT_TRUE(fifth_pointer_effect_stream.good());
+    const auto fifth_pointer_effect_snapshot = nlohmann::json::parse(
+        std::string{std::istreambuf_iterator<char>{fifth_pointer_effect_stream}, std::istreambuf_iterator<char>{}});
+    EXPECT_TRUE(fifth_pointer_effect_snapshot.at("inputs").empty());
+    ASSERT_EQ(fifth_pointer_effect_snapshot.at("mockCalls").size(), 1U);
+    const auto& fifth_pointer_mock = fifth_pointer_effect_snapshot.at("mockCalls")[0];
+    EXPECT_EQ(fifth_pointer_mock.at("callee").at("relativeEntry"), fifth_pointer_effect_callee_rva);
+    ASSERT_EQ(fifth_pointer_mock.at("arguments").size(), 5U);
+    EXPECT_EQ(fifth_pointer_mock.at("arguments")[4].at("kind"), "object_pointer");
+    ASSERT_EQ(fifth_pointer_mock.at("effects").size(), 1U);
+    EXPECT_EQ(fifth_pointer_mock.at("effects")[0].at("path").at("root").at("kind"), "mock_argument");
+    EXPECT_EQ(fifth_pointer_mock.at("effects")[0].at("path").at("root").at("callArgumentIndex"), 4U);
+    EXPECT_EQ(fifth_pointer_mock.at("effects")[0].at("bytes")[0], 75U);
+    ASSERT_EQ(fifth_pointer_effect_snapshot.at("expectedOutputs").size(), 1U);
+    EXPECT_EQ(fifth_pointer_effect_snapshot.at("expectedOutputs")[0].at("bytes")[0], 75U);
+    EXPECT_EQ(fifth_pointer_effect_snapshot.at("expectedReturn").at("bytes")[0], 75U);
+
+    // The same CALLIND instruction resolves to different stable same-image callees, and each result stays paired
+    // with the selector and argument of its own target invocation.
+    const auto& indirect_dispatch_result = result->targets[23];
+    ASSERT_EQ(indirect_dispatch_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (indirect_dispatch_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                                         : indirect_dispatch_result.diagnostics.front().message);
+    ASSERT_EQ(indirect_dispatch_result.invocations_scanned, 2U);
+    ASSERT_EQ(indirect_dispatch_result.snapshots_created, 2U);
+    ASSERT_EQ(indirect_dispatch_result.snapshot_files.size(), 2U);
+    bool saw_mask_target{};
+    bool saw_bias_target{};
+    // Snapshot scalar bytes use little-endian order; this helper reconstructs only the four bytes used by the fixture.
+    const auto read_u32_bytes = [](const nlohmann::json& value) {
+        const auto bytes = value.get<std::vector<std::uint8_t>>();
+        std::uint32_t result_value{};
+        for (std::size_t index = 0U; index < bytes.size() && index < sizeof(result_value); ++index)
+            result_value |= static_cast<std::uint32_t>(bytes[index]) << (index * 8U);
+        return result_value;
+    };
+    for (const auto& filename : indirect_dispatch_result.snapshot_files) {
+        std::ifstream indirect_stream{output_root / "snapshot_indirect_dispatch" / filename, std::ios::binary};
+        ASSERT_TRUE(indirect_stream.good());
+        const auto indirect_snapshot = nlohmann::json::parse(
+            std::string{std::istreambuf_iterator<char>{indirect_stream}, std::istreambuf_iterator<char>{}});
+        ASSERT_EQ(indirect_snapshot.at("arguments").size(), 2U);
+        ASSERT_EQ(indirect_snapshot.at("mockCalls").size(), 1U);
+        const auto& mock_call = indirect_snapshot.at("mockCalls")[0];
+        ASSERT_EQ(mock_call.at("arguments").size(), 1U);
+        const auto actual_callee = mock_call.at("callee").at("relativeEntry").get<std::uint64_t>();
+        const auto input = read_u32_bytes(indirect_snapshot.at("arguments")[0].at("bytes"));
+        const auto selector = read_u32_bytes(indirect_snapshot.at("arguments")[1].at("bytes"));
+        if (actual_callee == callback_mask_rva) {
+            saw_mask_target = true;
+            EXPECT_EQ(selector, 0U);
+            EXPECT_EQ(input, 0x12345678U);
+            const auto callback_result = (input ^ 0xffa5a5a5U) & 0x00ffffffU;
+            EXPECT_EQ(read_u32_bytes(mock_call.at("result").at("bytes")), callback_result);
+            EXPECT_EQ(read_u32_bytes(indirect_snapshot.at("expectedReturn").at("bytes")), callback_result + 1U);
+        } else if (actual_callee == callback_bias_rva) {
+            saw_bias_target = true;
+            EXPECT_EQ(selector, 1U);
+            EXPECT_EQ(input, 0x10203040U);
+            const auto callback_result = input + 17U;
+            EXPECT_EQ(read_u32_bytes(mock_call.at("result").at("bytes")), callback_result);
+            EXPECT_EQ(read_u32_bytes(indirect_snapshot.at("expectedReturn").at("bytes")), callback_result + 1U);
+        } else {
+            ADD_FAILURE() << "TTD resolved an unexpected indirect destination RVA 0x" << std::hex << actual_callee;
+        }
+    }
+    EXPECT_TRUE(saw_mask_target);
+    EXPECT_TRUE(saw_bias_target);
+
+    // One real C++ virtual callsite resolves to both exported overrides, while its original vtable load stays out of
+    // portable input and the method's state mutation is attached only to the ordered mock effect.
+    const auto& virtual_dispatch_result = result->targets[24];
+    ASSERT_EQ(virtual_dispatch_result.status, core::contracts::TraceTestSnapshotTargetStatus::created)
+        << (virtual_dispatch_result.diagnostics.empty() ? "No target diagnostics were provided."
+                                                        : virtual_dispatch_result.diagnostics.front().message);
+    ASSERT_EQ(virtual_dispatch_result.invocations_scanned, 2U);
+    ASSERT_EQ(virtual_dispatch_result.snapshots_created, 2U);
+    ASSERT_EQ(virtual_dispatch_result.snapshot_files.size(), 2U);
+    bool saw_player_override{};
+    bool saw_npc_override{};
+    for (const auto& filename : virtual_dispatch_result.snapshot_files) {
+        std::ifstream virtual_stream{output_root / "snapshot_virtual_dispatch" / filename, std::ios::binary};
+        ASSERT_TRUE(virtual_stream.good());
+        const auto virtual_snapshot = nlohmann::json::parse(
+            std::string{std::istreambuf_iterator<char>{virtual_stream}, std::istreambuf_iterator<char>{}});
+        EXPECT_TRUE(virtual_snapshot.at("inputs").empty()) << virtual_snapshot.dump(2);
+        ASSERT_EQ(virtual_snapshot.at("arguments").size(), 2U);
+        EXPECT_EQ(virtual_snapshot.at("arguments")[0].at("kind"), "object_pointer");
+        ASSERT_EQ(virtual_snapshot.at("mockCalls").size(), 1U);
+        const auto& mock_call = virtual_snapshot.at("mockCalls")[0];
+        ASSERT_EQ(mock_call.at("arguments").size(), 2U);
+        EXPECT_EQ(mock_call.at("arguments")[0].at("kind"), "object_pointer");
+        EXPECT_EQ(mock_call.at("arguments")[0].at("object"), virtual_snapshot.at("arguments")[0].at("object"));
+        EXPECT_EQ(read_u32_bytes(mock_call.at("arguments")[1].at("bytes")), 5U);
+        ASSERT_EQ(mock_call.at("effects").size(), 1U);
+        const auto& effect = mock_call.at("effects")[0];
+        EXPECT_EQ(effect.at("path").at("root").at("kind"), "mock_argument");
+        EXPECT_EQ(effect.at("path").at("root").at("callArgumentIndex"), 0U);
+        EXPECT_EQ(effect.at("path").at("byteOffset"), 8U);
+        const auto method_rva = mock_call.at("callee").at("relativeEntry").get<std::uint64_t>();
+        if (method_rva == virtual_player_rva) {
+            saw_player_override = true;
+            EXPECT_EQ(read_u32_bytes(mock_call.at("result").at("bytes")), 25U);
+            EXPECT_EQ(read_u32_bytes(effect.at("bytes")), 12U);
+            EXPECT_EQ(read_u32_bytes(virtual_snapshot.at("expectedReturn").at("bytes")), 37U);
+        } else if (method_rva == virtual_npc_rva) {
+            saw_npc_override = true;
+            EXPECT_EQ(read_u32_bytes(mock_call.at("result").at("bytes")), 35U);
+            EXPECT_EQ(read_u32_bytes(effect.at("bytes")), 24U);
+            EXPECT_EQ(read_u32_bytes(virtual_snapshot.at("expectedReturn").at("bytes")), 59U);
+        } else {
+            ADD_FAILURE() << "TTD resolved an unexpected virtual override RVA 0x" << std::hex << method_rva;
+        }
+    }
+    EXPECT_TRUE(saw_player_override);
+    EXPECT_TRUE(saw_npc_override);
 
     // The helper waits while a second trace thread mutates the observed global, so the interval audit must reject the
     // otherwise readable snapshot instead of recording a false-positive standalone invocation.

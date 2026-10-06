@@ -1,4 +1,5 @@
-// Module purpose: This module implements binary stdin/stdout framing and protocol-safe diagnostics, keeping RPC payloads on stdout and operational logs on stderr.
+// Module purpose: This module implements binary stdin/stdout framing and protocol-safe diagnostics, keeping RPC
+// payloads on stdout and operational logs on stderr.
 module;
 
 #if defined(_WIN32)

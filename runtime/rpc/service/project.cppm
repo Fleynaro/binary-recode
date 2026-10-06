@@ -1,4 +1,5 @@
-// Module purpose: This module maps project status and workspace values and orchestrates create, close, and initialization endpoints through narrow lifecycle callbacks.
+// Module purpose: This module maps project status and workspace values and orchestrates create, close, and
+// initialization endpoints through narrow lifecycle callbacks.
 export module recode.runtime.rpc.service.project;
 
 import recode.core;

@@ -5,6 +5,8 @@
 // debugger tests inspect real process state rather than a synthetic trace.
 // Snapshot extraction adds separately optimized scalar functions so ABI and mock-call TTD boundaries are reproducible.
 
+#include "debugger_snapshot_virtual_fixture.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -70,10 +72,14 @@ volatile std::uint64_t g_ttd_mutual_recursion_sink{};
 volatile double g_snapshot_float_sink{};
 // Keeps the dynamically indexed array result observable in the real TTD fixture.
 volatile std::uint32_t g_snapshot_indexed_sink{};
+/// Keeps both concrete virtual overrides visible as separate TTD target invocations.
+volatile std::uint32_t g_snapshot_virtual_sink{};
 // Keeps the repeated external-call result observable in the recorded fixture.
 volatile std::uint32_t g_snapshot_mock_sink{};
 // Keeps the scalar pointer target's post-call return observable in the recorded fixture.
 volatile std::uint32_t g_snapshot_pointer_sink{};
+// Keeps the eight-position caller's result observable so the linker retains its stack-argument call path.
+volatile std::uint32_t g_snapshot_eight_argument_sink{};
 // Keeps the write-before-read pointer target's return observable in the recorded fixture.
 volatile std::uint32_t g_snapshot_write_first_sink{};
 // Holds the stable module-global value read and updated by the snapshot global target.
@@ -90,6 +96,8 @@ volatile std::uint32_t g_snapshot_nested_sink{};
 volatile std::uintptr_t g_snapshot_pointer_return_sink{};
 /// Keeps the rejected cross-thread-mutation fixture result observable in the recorded trace.
 volatile std::uint32_t g_snapshot_concurrent_sink{};
+/// Keeps the dynamic branch/mock fixture result observable for both recorded branch choices.
+volatile std::uint32_t g_snapshot_branch_mock_sink{};
 
 /// Links the optimized target whose first ABI value is opaque, whose sum is written to a module global, and whose
 /// recovered signature has no explicit register-storage annotations.
@@ -102,6 +110,23 @@ extern "C" unsigned int snapshot_add(unsigned long long opaque, unsigned int lef
 extern "C" void snapshot_offset_subtract(unsigned long long address_bits, unsigned int decrement) noexcept;
 /// Links the scalar callback body reached through an indirect function-pointer call.
 extern "C" unsigned int snapshot_callback_mask(unsigned int value) noexcept;
+/// Links the second scalar callback chosen by the indirect-dispatch extraction fixture.
+extern "C" unsigned int snapshot_callback_bias(unsigned int value) noexcept;
+/// Links one indirect CALL site whose concrete TTD destination changes between invocations.
+extern "C" unsigned int snapshot_indirect_dispatch(unsigned int value, unsigned int selector) noexcept;
+/// Links the eight-position caller whose fourth stack argument validates positions five through eight in TTD.
+/// @param first First four-byte input passed in RCX.
+/// @param second Second four-byte input passed in RDX.
+/// @param third Third four-byte input passed in R8.
+/// @param fourth Fourth four-byte input passed in R9.
+/// @param fifth Fifth four-byte input in the first stack slot.
+/// @param sixth Sixth four-byte input in the second stack slot.
+/// @param seventh Seventh four-byte input in the third stack slot.
+/// @param eighth Eighth four-byte input in the fourth stack slot.
+/// @return The callee sum plus one, retained by the caller's volatile result sink.
+extern "C" unsigned int snapshot_eight_argument_caller(unsigned int first, unsigned int second, unsigned int third,
+                                                       unsigned int fourth, unsigned int fifth, unsigned int sixth,
+                                                       unsigned int seventh, unsigned int eighth) noexcept;
 /// Links an optimized wrapper that tail-jumps indirectly to the scalar callback body.
 extern "C" unsigned int snapshot_callback_tail_jump(unsigned int value) noexcept;
 /// Links the exported target whose direct terminal JMP is modeled as an isolated same-image mock.
@@ -112,12 +137,41 @@ extern "C" unsigned int snapshot_recursive_sum(unsigned int value) noexcept;
 extern "C" double snapshot_add_float(double left, double right) noexcept;
 /// Links the separately optimized indexed target used to validate argument-derived array offsets.
 extern "C" unsigned int snapshot_indexed_increment(unsigned int* values, unsigned int index) noexcept;
+/// Links the branch target whose invocations access different elements of one caller-owned array.
+extern "C" unsigned int snapshot_branch_update(unsigned int* values, unsigned int selector) noexcept;
+/// Links a volatile loop target used to verify zero, single, and repeated observed body iterations.
+extern "C" unsigned int snapshot_loop_increment(volatile unsigned int* value, unsigned int count) noexcept;
+/// Links a nested-loop target used to verify multiple loop back edges in one target invocation.
+extern "C" unsigned int snapshot_nested_loop_increment(volatile unsigned int* value, unsigned int outer_count,
+                                                       unsigned int inner_count) noexcept;
 // Links a two-call wrapper to the separately optimized scalar helper fixture.
 extern "C" unsigned int snapshot_calls_external(unsigned int value) noexcept;
 // Links the separately optimized one-scalar pointer target used to validate memory provenance.
 extern "C" unsigned int snapshot_increment(unsigned int* value) noexcept;
+/// Links the five-position target whose pointer object arrives through the first Windows x64 stack argument slot.
+extern "C" unsigned int snapshot_increment_fifth_pointer(unsigned int first, unsigned int second, unsigned int third,
+                                                         unsigned int fourth, volatile unsigned int* value) noexcept;
+/// Links the tested wrapper whose stack pointer argument is passed through one opaque call and read afterward.
+extern "C" unsigned int snapshot_observe_fifth_pointer_effect(unsigned int first, unsigned int second,
+                                                              unsigned int third, unsigned int fourth,
+                                                              volatile unsigned int* value) noexcept;
 /// Links the separately optimized nested-pointer target used to validate object-edge fixups.
 extern "C" unsigned int snapshot_nested_increment(SnapshotNestedState* state, unsigned int* alias) noexcept;
+/// Links the target whose stack arguments contain a null pointer, an alias to the register object, and child aliases.
+/// @param first First positional scalar used by the target's return expression.
+/// @param second Second positional scalar preserved for the positional ABI.
+/// @param state Third positional register pointer to the nested state root.
+/// @param fourth Fourth positional scalar preserved for the positional ABI.
+/// @param optional Fifth positional stack pointer recorded as null.
+/// @param state_alias Sixth positional stack pointer aliasing `state`.
+/// @param value_alias Seventh positional stack pointer aliasing the nested scalar.
+/// @param duplicate_value_alias Eighth positional stack pointer aliasing the same nested scalar.
+/// @return The incremented nested scalar plus `first`, retained in the integration sink.
+extern "C" unsigned int snapshot_stack_pointer_graph(unsigned int first, unsigned int second,
+                                                     SnapshotNestedState* state, unsigned int fourth,
+                                                     unsigned int* optional, SnapshotNestedState* state_alias,
+                                                     unsigned int* value_alias,
+                                                     unsigned int* duplicate_value_alias) noexcept;
 /// Links the separately optimized target that returns an input pointer unchanged.
 extern "C" unsigned int* snapshot_return_argument_pointer(unsigned int* value) noexcept;
 // Links the separately optimized output-only pointer target used to prove stores do not become inputs.
@@ -126,8 +180,13 @@ extern "C" unsigned int snapshot_store_then_read(unsigned int* value) noexcept;
 extern "C" unsigned int snapshot_global_increment() noexcept;
 // Links a target that observes a scalar mutation made by its direct external callee.
 extern "C" unsigned int snapshot_observe_external_effect(unsigned int* value) noexcept;
+/// Links the six-position caller whose fifth and sixth arguments cross the mock boundary on the stack.
+extern "C" unsigned int snapshot_calls_six_external(unsigned int first, double second, unsigned int third, float fourth,
+                                                    unsigned int fifth, double sixth) noexcept;
 /// Links the fixture target that reads a global after a helper releases a concurrent writer.
 extern "C" unsigned int snapshot_observe_concurrent_global() noexcept;
+/// Links the branch-dependent memory target whose selected path may call an opaque mutating helper.
+extern "C" unsigned int snapshot_branch_mock_effect(unsigned int* value, unsigned int selector) noexcept;
 
 /// Releases the fixture writer and waits for its global mutation while the owning snapshot invocation is active.
 /// @return No value; the helper exists only as an opaque call boundary for the concurrent mutation fixture.
@@ -142,6 +201,38 @@ extern "C" __declspec(dllexport) __declspec(noinline) void snapshot_concurrent_w
 extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
 snapshot_external_scale(unsigned int value) noexcept {
     return value * 2U + 3U;
+}
+
+/// Computes a distinguishable result from all six positional arguments for target and mock stack-slot capture tests.
+/// @param first First scalar supplied in RCX.
+/// @param second Second positional value supplied in XMM1.
+/// @param third Third scalar supplied in R8.
+/// @param fourth Fourth positional value supplied in XMM3.
+/// @param fifth Fifth positional value supplied in the first stack slot after the 32-byte shadow area.
+/// @param sixth Sixth positional value supplied in the second stack slot after the 32-byte shadow area.
+/// @return Sum of all six values, captured from EAX as the direct mock result.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_external_six(unsigned int first, double second, unsigned int third, float fourth, unsigned int fifth,
+                      double sixth) noexcept {
+    return first + static_cast<unsigned int>(second) + third + static_cast<unsigned int>(fourth) + fifth +
+           static_cast<unsigned int>(sixth);
+}
+
+/// Mutates only the fifth stack-passed object so the caller snapshot can attach the later read to this mock.
+/// @param first First integer position, ignored by the observable effect.
+/// @param second Second integer position, ignored by the observable effect.
+/// @param third Third integer position, ignored by the observable effect.
+/// @param fourth Fourth integer position, ignored by the observable effect.
+/// @param value Pointer received in the first stack argument slot after Windows x64 shadow space.
+/// @return No value; the caller's later object read validates the captured effect.
+extern "C" __declspec(dllexport) __declspec(noinline) void
+snapshot_external_mutate_fifth_pointer(unsigned int first, unsigned int second, unsigned int third, unsigned int fourth,
+                                       volatile unsigned int* value) noexcept {
+    static_cast<void>(first);
+    static_cast<void>(second);
+    static_cast<void>(third);
+    static_cast<void>(fourth);
+    *value = 75U;
 }
 
 /// Mutates only the scalar pointee that the tested caller reads after this modeled call boundary.
@@ -277,6 +368,8 @@ extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) 
     debugger_test_entry();
     // Exercises a deterministic leaf function with an unused eight-byte first argument and a two-value sum.
     g_snapshot_sink = snapshot_add(0xA1B2C3D4E5F60708ULL, 6U, 9U);
+    // One invocation checks every Windows x64 positional slot, including the fourth stack-passed value.
+    g_snapshot_eight_argument_sink = snapshot_eight_argument_caller(1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U);
     SnapshotIntegerAddressState integer_address_state{{}, 51U};
     snapshot_offset_subtract(reinterpret_cast<std::uintptr_t>(&integer_address_state), 8U);
     g_snapshot_opaque_pointer_sink = integer_address_state.value;
@@ -284,6 +377,16 @@ extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) 
     // Volatile storage preserves an indirect call so this fixture exercises callback-entry capture explicitly.
     SnapshotMaskCallback volatile mask_callback = &snapshot_callback_mask;
     g_snapshot_callback_sink = mask_callback(0x12345678U);
+    // Reuse one indirect call site while TTD observes two different same-image callee entries.
+    g_snapshot_callback_sink = snapshot_indirect_dispatch(0x12345678U, 0U);
+    g_snapshot_callback_sink = snapshot_indirect_dispatch(0x10203040U, 1U);
+    // Two dynamic classes enter one wrapper and reach different stable virtual method identities.
+    SnapshotVirtualPlayer snapshot_virtual_player;
+    snapshot_virtual_player.state = 7U;
+    g_snapshot_virtual_sink = snapshot_virtual_dispatch(&snapshot_virtual_player, 5U);
+    SnapshotVirtualNpc snapshot_virtual_npc;
+    snapshot_virtual_npc.state = 29U;
+    g_snapshot_virtual_sink = snapshot_virtual_dispatch(&snapshot_virtual_npc, 5U);
     // The optimized wrapper replaces its own return boundary with an indirect jump to the same callback target.
     g_snapshot_callback_tail_jump_sink = snapshot_callback_tail_jump(0x2468ACE0U);
     std::uint32_t snapshot_direct_tail_value = 5U;
@@ -293,13 +396,39 @@ extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) 
     g_snapshot_float_sink = snapshot_add_float(2.0, 1.0);
     unsigned int snapshot_indexed_values[4]{6U, 9U, 12U, 15U};
     g_snapshot_indexed_sink = snapshot_indexed_increment(snapshot_indexed_values, 2U);
+    // Distinct selectors preserve one trace invocation for each side of the dynamic memory branch.
+    unsigned int snapshot_branch_values_zero[2]{11U, 22U};
+    unsigned int snapshot_branch_values_one[2]{33U, 44U};
+    g_snapshot_indexed_sink = snapshot_branch_update(snapshot_branch_values_zero, 0U);
+    g_snapshot_indexed_sink = snapshot_branch_update(snapshot_branch_values_one, 1U);
+    volatile unsigned int snapshot_loop_zero_value = 7U;
+    volatile unsigned int snapshot_loop_one_value = 10U;
+    volatile unsigned int snapshot_loop_many_value = 20U;
+    g_snapshot_indexed_sink = snapshot_loop_increment(&snapshot_loop_zero_value, 0U);
+    g_snapshot_indexed_sink = snapshot_loop_increment(&snapshot_loop_one_value, 1U);
+    g_snapshot_indexed_sink = snapshot_loop_increment(&snapshot_loop_many_value, 4U);
+    volatile unsigned int snapshot_nested_loop_zero_value = 17U;
+    g_snapshot_indexed_sink = snapshot_nested_loop_increment(&snapshot_nested_loop_zero_value, 0U, 3U);
+    volatile unsigned int snapshot_nested_loop_value = 30U;
+    g_snapshot_indexed_sink = snapshot_nested_loop_increment(&snapshot_nested_loop_value, 2U, 3U);
+    // The caller and its direct mock both consume the fifth and sixth ABI values from Windows x64 stack slots.
+    g_snapshot_mock_sink = snapshot_calls_six_external(1U, 2.0, 3U, 4.0F, 5U, 6.0);
     g_snapshot_mock_sink = snapshot_calls_external(8U);
     // The target receives a stack-backed ABI pointer; snapshots must retain only its argument-relative value.
     std::uint32_t snapshot_pointer_value = 41U;
     g_snapshot_pointer_sink = snapshot_increment(&snapshot_pointer_value);
+    volatile std::uint32_t snapshot_fifth_pointer_value = 52U;
+    g_snapshot_pointer_sink = snapshot_increment_fifth_pointer(1U, 2U, 3U, 4U, &snapshot_fifth_pointer_value);
+    volatile std::uint32_t snapshot_fifth_pointer_effect_value = 61U;
+    g_snapshot_pointer_sink =
+        snapshot_observe_fifth_pointer_effect(1U, 2U, 3U, 4U, &snapshot_fifth_pointer_effect_value);
     std::uint32_t snapshot_nested_value = 93U;
     SnapshotNestedState snapshot_nested_state{&snapshot_nested_value};
     g_snapshot_nested_sink = snapshot_nested_increment(&snapshot_nested_state, &snapshot_nested_value);
+    SnapshotNestedState snapshot_stack_pointer_state{&snapshot_nested_value};
+    g_snapshot_nested_sink =
+        snapshot_stack_pointer_graph(1U, 2U, &snapshot_stack_pointer_state, 4U, nullptr, &snapshot_stack_pointer_state,
+                                     &snapshot_nested_value, &snapshot_nested_value);
     g_snapshot_pointer_return_sink =
         reinterpret_cast<std::uintptr_t>(snapshot_return_argument_pointer(&snapshot_nested_value));
     // Keep a separate recorded invocation for null normalization; the target returns the pointer without dereferencing
@@ -332,6 +461,10 @@ extern "C" __declspec(dllexport) int debugger_main_entry(int argc, char** argv) 
     g_snapshot_concurrent_written_event = nullptr;
     std::uint32_t snapshot_effect_value = 12U;
     g_snapshot_effect_sink = snapshot_observe_external_effect(&snapshot_effect_value);
+    // Selector zero executes a mock that changes the caller-owned scalar; selector one skips the call entirely.
+    std::uint32_t snapshot_branch_mock_value = 22U;
+    g_snapshot_branch_mock_sink = snapshot_branch_mock_effect(&snapshot_branch_mock_value, 0U);
+    g_snapshot_branch_mock_sink = snapshot_branch_mock_effect(&snapshot_branch_mock_value, 1U);
     if (g_debugger_trigger_exception == 1U)
         trigger_controlled_exception();
 

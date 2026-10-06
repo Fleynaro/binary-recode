@@ -61,6 +61,14 @@ public:
                                                                  std::span<const SnapshotDispatchArgument> arguments,
                                                                  const std::type_info& return_type) = 0;
 
+    /// Dispatches the next ordered mock when edited code has no portable concrete callee pointer.
+    /// @param arguments Decayed call-site values used to validate the recorded positional mock arguments.
+    /// @param return_type Static return type expected by the edited indirect call expression.
+    /// @return The recorded typed result after applying only this mock's caller-observed effects.
+    /// @throws std::runtime_error When no mock remains or its arguments/result are incompatible.
+    virtual SnapshotDispatchResult invoke_next_function(std::span<const SnapshotDispatchArgument> arguments,
+                                                        const std::type_info& return_type) = 0;
+
     /// Resolves a referenced global into this invocation's isolated memory arena.
     /// @param target Stable module-relative identity of the referenced global.
     /// @param data_type Static type expected by the compiled data reference.
@@ -209,6 +217,48 @@ ReturnType invoke_snapshot_test_function(TargetAddress target, Arguments&&... ar
             }
         }
         throw std::runtime_error{"Snapshot mock result type or width does not match the compiled function reference."};
+    }
+}
+
+/// Dispatches an indirect edited call by recorded occurrence without resolving its trace-process function pointer.
+/// @tparam ReturnType Static return type inferred from the edited indirect-call expression.
+/// @tparam Arguments Static call-site argument types before forwarding.
+/// @param arguments Values supplied at this callsite and checked against the next recorded mock.
+/// @return The typed recorded result, or no value for a void-returning call.
+/// @throws std::runtime_error When no thread context exists or the next mock result has an incompatible type/width.
+template <class ReturnType, class... Arguments>
+ReturnType invoke_snapshot_test_next_function(Arguments&&... arguments) {
+    static_assert(!std::is_reference_v<ReturnType>,
+                  "Snapshot indirect references with reference return types require an explicit generated adapter.");
+    std::array<SnapshotDispatchArgument, sizeof...(Arguments)> boxed{
+        box_snapshot_argument(std::forward<Arguments>(arguments))...};
+    auto& context = require_current_snapshot_test_context();
+    auto result = context.invoke_next_function(std::span<const SnapshotDispatchArgument>{boxed}, typeid(ReturnType));
+    if constexpr (std::is_void_v<ReturnType>) {
+        return;
+    } else {
+        if (result.type_erased_value.has_value()) {
+            try {
+                return std::any_cast<ReturnType>(std::move(result.type_erased_value));
+            } catch (const std::bad_any_cast&) {
+                throw std::runtime_error{"Snapshot indirect mock result type does not match the compiled call."};
+            }
+        }
+        if constexpr (std::is_pointer_v<ReturnType>) {
+            if (!result.is_pointer_value)
+                throw std::runtime_error{"Snapshot indirect mock result is not a normalized pointer value."};
+            return reinterpret_cast<ReturnType>(result.object_pointer);
+        } else if (result.is_pointer_value) {
+            throw std::runtime_error{"Snapshot indirect mock returned a pointer for a non-pointer call."};
+        }
+        if constexpr (std::is_trivially_copyable_v<ReturnType>) {
+            if (result.representation.size() == sizeof(ReturnType)) {
+                ReturnType value{};
+                std::memcpy(std::addressof(value), result.representation.data(), sizeof(ReturnType));
+                return value;
+            }
+        }
+        throw std::runtime_error{"Snapshot indirect mock result type or width does not match the compiled call."};
     }
 }
 

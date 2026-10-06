@@ -1,4 +1,5 @@
-// Module purpose: This module owns the process-local cache and lookup of generated artifacts so handlers can reuse stable output while canonical state stays elsewhere.
+// Module purpose: This module owns the process-local cache and lookup of generated artifacts so handlers can reuse
+// stable output while canonical state stays elsewhere.
 export module recode.runtime.rpc.service.source.generated_source_repository;
 
 import recode.core;

@@ -1,4 +1,5 @@
-// Module purpose: This module simplifies high-level p-code for RPC presentation, providing readable analysis output without changing canonical low-level semantics.
+// Module purpose: This module simplifies high-level p-code for RPC presentation, providing readable analysis output
+// without changing canonical low-level semantics.
 export module recode.runtime.rpc.high_pcode_simplifier;
 
 import recode.runtime.rpc.json;

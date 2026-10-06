@@ -192,6 +192,30 @@ public:
         return result;
     }
 
+    /// Dispatches an indirect edited call by its next trace occurrence without resolving a process-local target.
+    /// @param arguments Actual values supplied by the edited indirect callsite.
+    /// @param return_type Static return type expected by the compiled expression.
+    /// @return Canonical result bytes or a normalized arena pointer from the next mock record.
+    /// @throws std::runtime_error When no mock remains or its arguments/result are incompatible.
+    [[nodiscard]] SnapshotDispatchResult invoke_next_function(std::span<const SnapshotDispatchArgument> arguments,
+                                                              const std::type_info& return_type) override {
+        const auto& calls = snapshot_.at("mockCalls");
+        if (next_mock_ >= calls.size())
+            throw std::runtime_error{"Edited function made an indirect call absent from this snapshot."};
+        const auto& expected = calls.at(next_mock_);
+        verify_call_arguments(expected, arguments);
+        active_mock_arguments_ = arguments;
+        active_mock_ordinal_ =
+            static_cast<std::uint32_t>(snapshot_runtime_detail::unsigned_field(expected, "callOrdinal"));
+        // Indirect-call identity is trace-derived; only the positional occurrence and observed arguments survive
+        // recompilation, so effects still attach to this exact ordered mock boundary.
+        apply_memory_values(expected.at("effects"), arguments);
+        auto result = decode_mock_result(expected, return_type);
+        ++next_mock_;
+        active_mock_arguments_ = {};
+        return result;
+    }
+
     /// Resolves a generated data reference into an isolated module-global allocation alias.
     /// @param target Stable module-relative identity of the requested global.
     /// @param data_type Static data type expected by generated code.

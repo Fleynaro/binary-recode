@@ -87,6 +87,168 @@ inline constexpr std::uint64_t snapshot_target_rva = 0x12345U;
 inline constexpr std::uint64_t snapshot_mock_rva = 0xabcU;
 /// Identifies the mocked global used by the fixture function.
 inline constexpr std::uint64_t snapshot_global_rva = 0xdefU;
+
+/// Adds six captured positional inputs so the SDK materializes values from both register and stack ABI positions.
+/// @param first First positional integer input, supplied in RCX.
+/// @param second Second positional integer input, supplied in RDX.
+/// @param third Third positional integer input, supplied in R8.
+/// @param fourth Fourth positional integer input, supplied in R9.
+/// @param fifth Fifth positional integer input, reconstructed from the snapshot's first stack slot.
+/// @param sixth Sixth positional integer input, reconstructed from the snapshot's second stack slot.
+/// @return Sum of the six inputs, compared with the portable snapshot return value.
+std::int32_t snapshot_six_argument_function(std::int32_t first, std::int32_t second, std::int32_t third,
+                                            std::int32_t fourth, std::int32_t fifth, std::int32_t sixth) {
+    return first + second + third + fourth + fifth + sixth;
+}
+
+/// Drops the two stack-passed values so a negative snapshot case proves their omission is observable.
+/// @param first First positional integer input, supplied in RCX.
+/// @param second Second positional integer input, supplied in RDX.
+/// @param third Third positional integer input, supplied in R8.
+/// @param fourth Fourth positional integer input, supplied in R9.
+/// @param fifth Fifth positional integer input, intentionally ignored to violate the snapshot computation.
+/// @param sixth Sixth positional integer input, intentionally ignored to violate the snapshot computation.
+/// @return Sum of only the register arguments, which must differ from the recorded six-argument result.
+std::int32_t snapshot_bad_six_argument_function(std::int32_t first, std::int32_t second, std::int32_t third,
+                                                std::int32_t fourth, std::int32_t fifth, std::int32_t sixth) {
+    static_cast<void>(fifth);
+    static_cast<void>(sixth);
+    return first + second + third + fourth;
+}
+
+/// Sends six positional values through the mock dispatcher so stack arguments are checked without calling the target.
+/// @param first First recorded mock argument, supplied in RCX.
+/// @param second Second recorded mock argument, supplied in RDX.
+/// @param third Third recorded mock argument, supplied in R8.
+/// @param fourth Fourth recorded mock argument, supplied in R9.
+/// @param fifth Fifth recorded mock argument, reconstructed from the first stack slot.
+/// @param sixth Sixth recorded mock argument, reconstructed from the second stack slot.
+/// @return The ordered mock result consumed by this edited target.
+std::int32_t snapshot_six_argument_mock_function(std::int32_t first, std::int32_t second, std::int32_t third,
+                                                 std::int32_t fourth, std::int32_t fifth, std::int32_t sixth) {
+    const auto mock =
+        function_reference<std::int32_t (*)(std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t,
+                                            std::int32_t)>(TargetAddress::main_executable(snapshot_mock_rva));
+    return mock(first, second, third, fourth, fifth, sixth);
+}
+
+/// Changes the fifth stack argument before dispatch so the ordered mock must reject the edited call immediately.
+/// @param first First recorded mock argument, supplied in RCX.
+/// @param second Second recorded mock argument, supplied in RDX.
+/// @param third Third recorded mock argument, supplied in R8.
+/// @param fourth Fourth recorded mock argument, supplied in R9.
+/// @param fifth Fifth recorded mock argument, deliberately incremented to trigger argument validation.
+/// @param sixth Sixth recorded mock argument, reconstructed from the second stack slot.
+/// @return Mock result if dispatch unexpectedly accepts the altered fifth value.
+std::int32_t snapshot_bad_six_argument_mock_function(std::int32_t first, std::int32_t second, std::int32_t third,
+                                                     std::int32_t fourth, std::int32_t fifth, std::int32_t sixth) {
+    const auto mock =
+        function_reference<std::int32_t (*)(std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t,
+                                            std::int32_t)>(TargetAddress::main_executable(snapshot_mock_rva));
+    return mock(first, second, third, fourth, fifth + 1, sixth);
+}
+
+/// Adds eight captured positional inputs so the SDK expands four register slots and four stack slots in order.
+/// @param first First integer argument, normally carried in RCX.
+/// @param second Second integer argument, normally carried in RDX.
+/// @param third Third integer argument, normally carried in R8.
+/// @param fourth Fourth integer argument, normally carried in R9.
+/// @param fifth Fifth integer argument materialized from the snapshot's first stack-passed position.
+/// @param sixth Sixth integer argument materialized from the snapshot's second stack-passed position.
+/// @param seventh Seventh integer argument materialized from the snapshot's third stack-passed position.
+/// @param eighth Eighth integer argument materialized from the snapshot's fourth stack-passed position.
+/// @return Sum of all values, compared after the edited function returns.
+std::int32_t snapshot_eight_argument_function(std::int32_t first, std::int32_t second, std::int32_t third,
+                                              std::int32_t fourth, std::int32_t fifth, std::int32_t sixth,
+                                              std::int32_t seventh, std::int32_t eighth) {
+    return first + second + third + fourth + fifth + sixth + seventh + eighth;
+}
+
+/// Calls an eight-argument reference so the ordered mock validates all four stack-backed positions too.
+/// @param first First recorded mock argument.
+/// @param second Second recorded mock argument.
+/// @param third Third recorded mock argument.
+/// @param fourth Fourth recorded mock argument.
+/// @param fifth Fifth recorded mock argument, at the first stack position.
+/// @param sixth Sixth recorded mock argument, at the second stack position.
+/// @param seventh Seventh recorded mock argument, at the third stack position.
+/// @param eighth Eighth recorded mock argument, at the fourth stack position.
+/// @return The next ordered mock result, which the runtime compares with the target expectation.
+std::int32_t snapshot_eight_argument_mock_function(std::int32_t first, std::int32_t second, std::int32_t third,
+                                                   std::int32_t fourth, std::int32_t fifth, std::int32_t sixth,
+                                                   std::int32_t seventh, std::int32_t eighth) {
+    const auto mock = function_reference<std::int32_t (*)(std::int32_t, std::int32_t, std::int32_t, std::int32_t,
+                                                          std::int32_t, std::int32_t, std::int32_t, std::int32_t)>(
+        TargetAddress::main_executable(snapshot_mock_rva));
+    return mock(first, second, third, fourth, fifth, sixth, seventh, eighth);
+}
+
+/// Alters the final stack argument so identity/order may match but strict mock argument comparison must reject it.
+/// @param first First recorded mock argument.
+/// @param second Second recorded mock argument.
+/// @param third Third recorded mock argument.
+/// @param fourth Fourth recorded mock argument.
+/// @param fifth Fifth recorded mock argument.
+/// @param sixth Sixth recorded mock argument.
+/// @param seventh Seventh recorded mock argument.
+/// @param eighth Eighth recorded mock argument, deliberately incremented before dispatch.
+/// @return A result only if the runtime incorrectly accepts the changed stack argument.
+std::int32_t snapshot_bad_eight_argument_mock_function(std::int32_t first, std::int32_t second, std::int32_t third,
+                                                       std::int32_t fourth, std::int32_t fifth, std::int32_t sixth,
+                                                       std::int32_t seventh, std::int32_t eighth) {
+    const auto mock = function_reference<std::int32_t (*)(std::int32_t, std::int32_t, std::int32_t, std::int32_t,
+                                                          std::int32_t, std::int32_t, std::int32_t, std::int32_t)>(
+        TargetAddress::main_executable(snapshot_mock_rva));
+    return mock(first, second, third, fourth, fifth, sixth, seventh, eighth + 1);
+}
+
+/// Validates a stack-pointer object graph before updating its nested scalar through the register root.
+/// @param first Register scalar added to the final return value.
+/// @param second Unused second positional scalar retained by the eight-argument ABI shape.
+/// @param state Register object pointer whose first field reaches the nested scalar.
+/// @param fourth Unused fourth positional scalar retained by the eight-argument ABI shape.
+/// @param optional Fifth-position stack pointer expected to remain null.
+/// @param state_alias Sixth-position stack pointer expected to alias the register root.
+/// @param value_alias Seventh-position stack pointer expected to alias the nested scalar.
+/// @param duplicate_value_alias Eighth-position stack pointer expected to alias the same nested scalar.
+/// @return The updated nested value plus `first`, or a mismatching sentinel if the arena lost identity.
+std::int32_t snapshot_stack_pointer_graph_sdk_function(std::int32_t first, std::int32_t second,
+                                                       SnapshotNestedState* state, std::int32_t fourth,
+                                                       std::int32_t* optional, SnapshotNestedState* state_alias,
+                                                       std::int32_t* value_alias, std::int32_t* duplicate_value_alias) {
+    static_cast<void>(second);
+    static_cast<void>(fourth);
+    if (optional != nullptr || state_alias != state || value_alias != state->value ||
+        duplicate_value_alias != value_alias)
+        return -1;
+    ++*state->value;
+    return *value_alias + first;
+}
+
+/// Deliberately returns the wrong result after confirming that every normalized stack alias was reconstructed.
+/// @param first Register scalar added to the intentionally incorrect result.
+/// @param second Unused second positional scalar retained by the eight-argument ABI shape.
+/// @param state Register object pointer whose first field reaches the nested scalar.
+/// @param fourth Unused fourth positional scalar retained by the eight-argument ABI shape.
+/// @param optional Fifth-position stack pointer expected to remain null.
+/// @param state_alias Sixth-position stack pointer expected to alias the register root.
+/// @param value_alias Seventh-position stack pointer expected to alias the nested scalar.
+/// @param duplicate_value_alias Eighth-position stack pointer expected to alias the same nested scalar.
+/// @return A value one greater than the snapshot oracle, proving bad edited output is not repaired.
+std::int32_t snapshot_bad_stack_pointer_graph_sdk_function(std::int32_t first, std::int32_t second,
+                                                           SnapshotNestedState* state, std::int32_t fourth,
+                                                           std::int32_t* optional, SnapshotNestedState* state_alias,
+                                                           std::int32_t* value_alias,
+                                                           std::int32_t* duplicate_value_alias) {
+    static_cast<void>(second);
+    static_cast<void>(fourth);
+    if (optional != nullptr || state_alias != state || value_alias != state->value ||
+        duplicate_value_alias != value_alias)
+        return -1;
+    ++*state->value;
+    return *value_alias + first + 1;
+}
+
 /// Records a bad function's actual computation so a mismatch test can prove it was not repaired.
 std::int32_t last_bad_snapshot_result{};
 /// Records an incorrect caller-owned output so the memory-oracle test can prove it remains untouched.
@@ -645,11 +807,41 @@ public:
                                                          std::span<const SnapshotDispatchArgument> arguments,
                                                          const std::type_info& return_type) override {
         // The test context rejects a wrong reference before it can be mistaken for a successful mock.
-        if (target.rva() != expected_function_rva || arguments.size() != 1U || return_type != typeid(std::int32_t))
+        if (target != TargetAddress::main_executable(expected_function_rva) || return_type != typeid(std::int32_t))
             throw std::runtime_error{"The snapshot test called an unexpected function identity or signature."};
+        if (arguments.size() == 2U && arguments.front().is_pointer_value &&
+            arguments.front().pointer_value == &member_receiver_storage &&
+            std::any_cast<std::int32_t>(arguments.back().value) == expected_indirect_argument) {
+            ++member_function_calls;
+            return SnapshotDispatchResult{.type_erased_value = std::any{expected_indirect_argument * 2}};
+        }
+        if (arguments.size() != 1U)
+            throw std::runtime_error{"The snapshot test called an unexpected function argument list."};
         ++function_calls;
         return SnapshotDispatchResult{.type_erased_value =
                                           std::any{std::any_cast<std::int32_t>(arguments.front().value) * 2}};
+    }
+
+    /// Returns the next recorded scalar mock result without resolving a concrete indirect function pointer.
+    /// @param arguments Positional call values that must match this fixture's expected indirect invocation.
+    /// @param return_type Static return type requested by the compiled callsite.
+    /// @return The deterministic doubled integer result used to prove that the callable was not evaluated.
+    /// @throws std::runtime_error When the invocation's argument or return type is incompatible.
+    [[nodiscard]] SnapshotDispatchResult invoke_next_function(std::span<const SnapshotDispatchArgument> arguments,
+                                                              const std::type_info& return_type) override {
+        const bool member_receiver_matches =
+            arguments.size() == 2U && arguments.front().is_pointer_value &&
+            arguments.front().pointer_value == &member_receiver_storage &&
+            std::any_cast<std::int32_t>(arguments.back().value) == expected_indirect_argument;
+        if (member_receiver_matches && return_type == typeid(std::int32_t)) {
+            ++member_function_calls;
+            return SnapshotDispatchResult{.type_erased_value = std::any{expected_indirect_argument * 2}};
+        }
+        if (arguments.size() != 1U || return_type != typeid(std::int32_t) ||
+            std::any_cast<std::int32_t>(arguments.front().value) != expected_indirect_argument)
+            throw std::runtime_error{"The snapshot test called an unexpected indirect mock signature."};
+        ++indirect_function_calls;
+        return SnapshotDispatchResult{.type_erased_value = std::any{expected_indirect_argument * 2}};
     }
 
     /// Resolves the one expected fixture global into context-owned memory.
@@ -670,8 +862,16 @@ public:
     static constexpr std::uint64_t expected_function_rva = 0x123U;
     /// RVA selected by the arena-backed global fixture.
     static constexpr std::uint64_t expected_data_rva = 0x456U;
+    /// Expected argument used by the indirect-call fixture.
+    static constexpr std::int32_t expected_indirect_argument = 37;
+    /// Receiver storage used to verify that a virtual member's implicit `this` pointer enters mock argument checks.
+    static inline std::int32_t member_receiver_storage{};
     /// Number of successfully dispatched calls observed by the fixture.
     std::uint32_t function_calls{};
+    /// Number of ordered indirect mock calls observed by the fixture.
+    std::uint32_t indirect_function_calls{};
+    /// Number of member-call mocks that included the hidden receiver pointer before explicit arguments.
+    std::uint32_t member_function_calls{};
     /// Integer value that stands in for the traced global in isolated storage.
     std::int32_t data_value{61};
 };
@@ -692,6 +892,121 @@ TEST(PatchSdkSnapshotRoutingTests, FunctionReferenceDispatchesThroughScopedConte
     EXPECT_EQ(context.function_calls, 1U);
     EXPECT_FALSE(snapshot_test_execution_active());
     EXPECT_EQ(current_snapshot_test_context(), nullptr);
+}
+
+/// Verifies snapshot mode selects the next mock by occurrence and never evaluates the original indirect pointer.
+TEST(PatchSdkSnapshotRoutingTests, IndirectReferenceDispatchesWithoutResolvingTraceFunctionPointer) {
+    RecordingSnapshotTestContext context;
+    bool pointer_expression_evaluated{};
+    const auto original_callback = +[](std::int32_t value) { return value + 1000; };
+    {
+        ScopedSnapshotTestContext scope{context};
+        const auto result = invoke_indirect_call(
+            [&](auto&&... arguments) -> decltype(auto) {
+                pointer_expression_evaluated = true;
+                return original_callback(std::forward<decltype(arguments)>(arguments)...);
+            },
+            RecordingSnapshotTestContext::expected_indirect_argument);
+        EXPECT_EQ(result, 74);
+    }
+
+    EXPECT_FALSE(pointer_expression_evaluated);
+    EXPECT_EQ(context.indirect_function_calls, 1U);
+}
+
+/// Verifies an indirect call with known lineage validates module-relative identity as well as positional arguments.
+TEST(PatchSdkSnapshotRoutingTests, IdentityAwareIndirectCallRejectsUnexpectedRecordedDestination) {
+    RecordingSnapshotTestContext context;
+    bool call_expression_evaluated{};
+    {
+        ScopedSnapshotTestContext scope{context};
+        const auto result = invoke_indirect_call(
+            TargetAddress::main_executable(RecordingSnapshotTestContext::expected_function_rva),
+            [&](std::int32_t value) {
+                call_expression_evaluated = true;
+                return value + 1000;
+            },
+            RecordingSnapshotTestContext::expected_indirect_argument);
+        EXPECT_EQ(result, RecordingSnapshotTestContext::expected_indirect_argument * 2);
+        EXPECT_THROW(invoke_indirect_call(
+                         TargetAddress::main_executable(RecordingSnapshotTestContext::expected_function_rva + 1U),
+                         [&](std::int32_t value) {
+                             call_expression_evaluated = true;
+                             return value + 1000;
+                         },
+                         RecordingSnapshotTestContext::expected_indirect_argument),
+                     std::runtime_error);
+        EXPECT_THROW(invoke_indirect_call(
+                         TargetAddress::named_module(L"different-module.dll",
+                                                     RecordingSnapshotTestContext::expected_function_rva),
+                         [&](std::int32_t value) {
+                             call_expression_evaluated = true;
+                             return value + 1000;
+                         },
+                         RecordingSnapshotTestContext::expected_indirect_argument),
+                     std::runtime_error);
+    }
+
+    EXPECT_FALSE(call_expression_evaluated);
+    EXPECT_EQ(context.function_calls, 1U);
+}
+
+/// Verifies virtual member dispatch validates the receiver as ABI argument zero without evaluating the virtual call.
+TEST(PatchSdkSnapshotRoutingTests, IndirectMemberCallIncludesReceiverAndDefersVirtualDispatch) {
+    RecordingSnapshotTestContext context;
+    bool member_expression_evaluated{};
+    auto* receiver = &RecordingSnapshotTestContext::member_receiver_storage;
+    {
+        ScopedSnapshotTestContext scope{context};
+        const auto result = invoke_indirect_member_call(
+            [&](std::int32_t value) {
+                member_expression_evaluated = true;
+                return value + 1000;
+            },
+            receiver, RecordingSnapshotTestContext::expected_indirect_argument);
+        EXPECT_EQ(result, 74);
+    }
+
+    EXPECT_FALSE(member_expression_evaluated);
+    EXPECT_EQ(context.member_function_calls, 1U);
+}
+
+/// Verifies a known virtual destination is checked against its stable identity while the original method stays
+/// deferred.
+TEST(PatchSdkSnapshotRoutingTests, IdentityAwareVirtualMemberCallChecksConcreteDestination) {
+    RecordingSnapshotTestContext context;
+    bool member_expression_evaluated{};
+    auto* receiver = &RecordingSnapshotTestContext::member_receiver_storage;
+    {
+        ScopedSnapshotTestContext scope{context};
+        const auto result = invoke_indirect_member_call(
+            TargetAddress::main_executable(RecordingSnapshotTestContext::expected_function_rva),
+            [&](std::int32_t value) {
+                member_expression_evaluated = true;
+                return value + 1000;
+            },
+            receiver, RecordingSnapshotTestContext::expected_indirect_argument);
+        EXPECT_EQ(result, RecordingSnapshotTestContext::expected_indirect_argument * 2);
+        EXPECT_THROW(invoke_indirect_member_call(
+                         TargetAddress::main_executable(RecordingSnapshotTestContext::expected_function_rva + 1U),
+                         [&](std::int32_t value) {
+                             member_expression_evaluated = true;
+                             return value + 1000;
+                         },
+                         receiver, RecordingSnapshotTestContext::expected_indirect_argument),
+                     std::runtime_error);
+    }
+
+    EXPECT_FALSE(member_expression_evaluated);
+    EXPECT_EQ(context.member_function_calls, 1U);
+}
+
+/// Verifies a member-call adapter omits its mock-only receiver when invoking the live C++ member expression.
+TEST(PatchSdkSnapshotRoutingTests, IndirectMemberCallPreservesLiveExplicitArgumentList) {
+    auto* receiver = &RecordingSnapshotTestContext::member_receiver_storage;
+    const auto result = invoke_indirect_member_call([](std::int32_t value) { return value + 1; }, receiver,
+                                                    RecordingSnapshotTestContext::expected_indirect_argument);
+    EXPECT_EQ(result, RecordingSnapshotTestContext::expected_indirect_argument + 1);
 }
 
 /// Verifies data_reference reads and writes the test arena rather than the live process global.
@@ -762,6 +1077,196 @@ TEST(PatchSdkSnapshotRuntimeTests, ReplaysRecordedInputsAndComparesEditedOutput)
     auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
 
     EXPECT_EQ(runtime->run(&snapshot_good_function), 47);
+}
+
+/// Verifies the snapshot runtime expands six target arguments, including both Windows x64 stack positions.
+TEST(PatchSdkSnapshotRuntimeTests, ReplaysTargetArgumentsBeyondTheFourRegisterPositions) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        document["arguments"] = nlohmann::ordered_json::array();
+        for (std::uint32_t value = 1U; value <= 6U; ++value)
+            document["arguments"].push_back(nlohmann::ordered_json{
+                {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {value, 0U, 0U, 0U}}, {"object", nullptr}});
+        document["objects"] = nlohmann::ordered_json::array();
+        document["pointerEdges"] = nlohmann::ordered_json::array();
+        document["inputs"] = nlohmann::ordered_json::array();
+        document["mockCalls"] = nlohmann::ordered_json::array();
+        document["expectedOutputs"] = nlohmann::ordered_json::array();
+        document["expectedReturn"] = nlohmann::ordered_json{
+            {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {21U, 0U, 0U, 0U}}, {"object", nullptr}};
+    });
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+
+    EXPECT_EQ(runtime->run(&snapshot_six_argument_function), 21);
+
+    auto incorrect_runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    EXPECT_THROW((static_cast<void>(incorrect_runtime->run(&snapshot_bad_six_argument_function))), std::runtime_error);
+}
+
+/// Verifies an ordered mock with six scalar arguments validates the fifth and sixth positions as ordinary inputs.
+TEST(PatchSdkSnapshotRuntimeTests, ReplaysMockArgumentsBeyondTheFourRegisterPositions) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        auto arguments = nlohmann::ordered_json::array();
+        for (std::uint32_t value = 1U; value <= 6U; ++value)
+            arguments.push_back(nlohmann::ordered_json{
+                {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {value, 0U, 0U, 0U}}, {"object", nullptr}});
+        document["arguments"] = arguments;
+        document["objects"] = nlohmann::ordered_json::array();
+        document["pointerEdges"] = nlohmann::ordered_json::array();
+        document["inputs"] = nlohmann::ordered_json::array();
+        document["mockCalls"] = nlohmann::ordered_json::array({nlohmann::ordered_json{
+            {"callee",
+             nlohmann::ordered_json{{"module", test_executable_module_name()}, {"relativeEntry", snapshot_mock_rva}}},
+            {"callOrdinal", 0U},
+            {"calleeOccurrence", 0U},
+            {"diagnosticCallsiteAddress", nullptr},
+            {"arguments", arguments},
+            {"result",
+             nlohmann::ordered_json{
+                 {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {42U, 0U, 0U, 0U}}, {"object", nullptr}}},
+            {"completion", "normal_return"},
+            {"exceptionType", ""},
+            {"effects", nlohmann::ordered_json::array()}}});
+        document["expectedOutputs"] = nlohmann::ordered_json::array();
+        document["expectedReturn"] = nlohmann::ordered_json{
+            {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {42U, 0U, 0U, 0U}}, {"object", nullptr}};
+    });
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+
+    EXPECT_EQ(runtime->run(&snapshot_six_argument_mock_function), 42);
+
+    auto incorrect_runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    EXPECT_THROW((static_cast<void>(incorrect_runtime->run(&snapshot_bad_six_argument_mock_function))),
+                 std::runtime_error);
+}
+
+/// Verifies eight-argument target and mock calls use every declared position and reject a changed final stack value.
+TEST(PatchSdkSnapshotRuntimeTests, ReplaysEightTargetAndMockArguments) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        auto arguments = nlohmann::ordered_json::array();
+        for (std::uint32_t value = 1U; value <= 8U; ++value)
+            arguments.push_back(nlohmann::ordered_json{
+                {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {value, 0U, 0U, 0U}}, {"object", nullptr}});
+        document["arguments"] = arguments;
+        document["objects"] = nlohmann::ordered_json::array();
+        document["pointerEdges"] = nlohmann::ordered_json::array();
+        document["inputs"] = nlohmann::ordered_json::array();
+        document["mockCalls"] = nlohmann::ordered_json::array();
+        document["expectedOutputs"] = nlohmann::ordered_json::array();
+        document["expectedReturn"] = nlohmann::ordered_json{
+            {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {36U, 0U, 0U, 0U}}, {"object", nullptr}};
+    });
+    auto target_runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    EXPECT_EQ(target_runtime->run(&snapshot_eight_argument_function), 36);
+
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        auto arguments = nlohmann::ordered_json::array();
+        for (std::uint32_t value = 1U; value <= 8U; ++value)
+            arguments.push_back(nlohmann::ordered_json{
+                {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {value, 0U, 0U, 0U}}, {"object", nullptr}});
+        document["arguments"] = arguments;
+        document["mockCalls"] = nlohmann::ordered_json::array({nlohmann::ordered_json{
+            {"callee",
+             nlohmann::ordered_json{{"module", test_executable_module_name()}, {"relativeEntry", snapshot_mock_rva}}},
+            {"callOrdinal", 0U},
+            {"calleeOccurrence", 0U},
+            {"diagnosticCallsiteAddress", nullptr},
+            {"arguments", arguments},
+            {"result",
+             nlohmann::ordered_json{
+                 {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {42U, 0U, 0U, 0U}}, {"object", nullptr}}},
+            {"completion", "normal_return"},
+            {"exceptionType", ""},
+            {"effects", nlohmann::ordered_json::array()}}});
+        document["expectedReturn"] = nlohmann::ordered_json{
+            {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {42U, 0U, 0U, 0U}}, {"object", nullptr}};
+    });
+    auto mock_runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    EXPECT_EQ(mock_runtime->run(&snapshot_eight_argument_mock_function), 42);
+
+    auto incorrect_runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    EXPECT_THROW((static_cast<void>(incorrect_runtime->run(&snapshot_bad_eight_argument_mock_function))),
+                 std::runtime_error);
+}
+
+/// Reconstructs an eight-position pointer graph with stack nulls, root aliases, nested aliases, and exact output bytes.
+TEST(PatchSdkSnapshotRuntimeTests, ReplaysStackPointerAliasesNullAndNestedObjectPaths) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        using Json = nlohmann::ordered_json;
+        // Stable roots express argument identity; no original stack or heap address belongs in this portable record.
+        /// Creates one function-argument root with the complete schema-v1 defaults.
+        const auto argument_root = [](std::uint32_t index) {
+            return Json{{"kind", "function_argument"}, {"argumentIndex", index}, {"module", ""},
+                        {"relativeAddress", 0U},       {"threadLocalKey", ""},   {"callOrdinal", 0U},
+                        {"callArgumentIndex", 0U}};
+        };
+        /// Combines one root and traversal sequence into the stable JSON memory-path shape.
+        const auto memory_path = [](Json root, Json steps) {
+            return Json{{"root", std::move(root)}, {"steps", std::move(steps)}, {"byteOffset", 0U}};
+        };
+        const Json empty_steps = Json::array();
+        const Json nested_steps = Json::array(
+            {Json{{"kind", "field_offset"}, {"displacement", 0}, {"index", 0U}, {"elementSize", 0U}},
+             Json{{"kind", "pointer_dereference"}, {"displacement", 0}, {"index", 0U}, {"elementSize", 0U}}});
+        const auto root_argument = argument_root(2U);
+        const auto alias_root_argument = argument_root(5U);
+        const auto first_value_argument = argument_root(6U);
+        const auto second_value_argument = argument_root(7U);
+        const Json nested_input_path = memory_path(alias_root_argument, nested_steps);
+        const Json value_input_path = memory_path(first_value_argument, empty_steps);
+        const Json nested_alias_path = memory_path(alias_root_argument, nested_steps);
+        const Json object_root_aliases =
+            Json::array({Json{{"root", root_argument}, {"steps", empty_steps}, {"byteOffset", 0U}},
+                         Json{{"root", alias_root_argument}, {"steps", empty_steps}, {"byteOffset", 0U}}});
+        const Json child_aliases =
+            Json::array({Json{{"root", first_value_argument}, {"steps", empty_steps}, {"byteOffset", 0U}},
+                         Json{{"root", second_value_argument}, {"steps", empty_steps}, {"byteOffset", 0U}},
+                         Json{{"root", alias_root_argument}, {"steps", nested_steps}, {"byteOffset", 0U}}});
+        document["abi"]["prototypeFingerprint"] = "stack-pointer-graph-prototype";
+        document["arguments"] = Json::array(
+            {Json{{"kind", "scalar"}, {"typeFingerprint", "u32"}, {"bytes", {1U, 0U, 0U, 0U}}, {"object", nullptr}},
+             Json{{"kind", "scalar"}, {"typeFingerprint", "u32"}, {"bytes", {2U, 0U, 0U, 0U}}, {"object", nullptr}},
+             Json{{"kind", "object_pointer"},
+                  {"typeFingerprint", "SnapshotNestedState*"},
+                  {"bytes", Json::array()},
+                  {"object", Json{{"objectId", 1U}, {"offset", 0U}}}},
+             Json{{"kind", "scalar"}, {"typeFingerprint", "u32"}, {"bytes", {4U, 0U, 0U, 0U}}, {"object", nullptr}},
+             Json{{"kind", "null_pointer"}, {"typeFingerprint", "u32*"}, {"bytes", Json::array()}, {"object", nullptr}},
+             Json{{"kind", "object_pointer"},
+                  {"typeFingerprint", "SnapshotNestedState*"},
+                  {"bytes", Json::array()},
+                  {"object", Json{{"objectId", 1U}, {"offset", 0U}}}},
+             Json{{"kind", "object_pointer"},
+                  {"typeFingerprint", "u32*"},
+                  {"bytes", Json::array()},
+                  {"object", Json{{"objectId", 2U}, {"offset", 0U}}}},
+             Json{{"kind", "object_pointer"},
+                  {"typeFingerprint", "u32*"},
+                  {"bytes", Json::array()},
+                  {"object", Json{{"objectId", 2U}, {"offset", 0U}}}}});
+        document["objects"] =
+            Json::array({Json{{"objectId", 1U}, {"byteSize", 8U}, {"alignment", 8U}, {"aliases", object_root_aliases}},
+                         Json{{"objectId", 2U}, {"byteSize", 4U}, {"alignment", 4U}, {"aliases", child_aliases}}});
+        document["pointerEdges"] = Json::array(
+            {Json{{"sourceObjectId", 1U}, {"sourceOffset", 0U}, {"target", Json{{"objectId", 2U}, {"offset", 0U}}}}});
+        document["inputs"] = Json::array({Json{{"path", nested_input_path}, {"bytes", {94U, 0U, 0U, 0U}}},
+                                          Json{{"path", value_input_path}, {"bytes", {94U, 0U, 0U, 0U}}}});
+        document["mockCalls"] = Json::array();
+        document["expectedOutputs"] = Json::array({Json{{"path", nested_alias_path}, {"bytes", {95U, 0U, 0U, 0U}}}});
+        document["expectedReturn"] =
+            Json{{"kind", "scalar"}, {"typeFingerprint", "u32"}, {"bytes", {96U, 0U, 0U, 0U}}, {"object", nullptr}};
+    });
+    auto runtime =
+        SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "stack-pointer-graph-prototype");
+    EXPECT_EQ(runtime->run(&snapshot_stack_pointer_graph_sdk_function), 96);
+
+    auto incorrect_runtime =
+        SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "stack-pointer-graph-prototype");
+    EXPECT_THROW((static_cast<void>(incorrect_runtime->run(&snapshot_bad_stack_pointer_graph_sdk_function))),
+                 std::runtime_error);
 }
 
 /// Verifies stale ABI argument observations do not block an edited zero-argument call from consuming its return.

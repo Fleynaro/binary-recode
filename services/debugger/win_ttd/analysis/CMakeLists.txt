@@ -3,6 +3,8 @@ find_package(nlohmann_json CONFIG REQUIRED)
 add_library(recode_win_ttd_analysis STATIC)
 target_sources(recode_win_ttd_analysis PUBLIC FILE_SET cxx_modules TYPE CXX_MODULES FILES
     function_call_analyzer.cppm
+    trace_test_snapshot_abi.cppm
+    trace_test_snapshot_interpreter.cppm
     trace_test_snapshot_json.cppm
     trace_test_snapshot_model.cppm
     trace_test_snapshot_proof.cppm

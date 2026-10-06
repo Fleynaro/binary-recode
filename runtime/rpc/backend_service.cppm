@@ -548,6 +548,37 @@ private:
                 .return_type = type_for(callee_signature->return_type.value()),
             });
         }
+        const bool contains_indirect_call = std::ranges::any_of(instructions, [](const core::Instruction& instruction) {
+            return instruction.flow.kind == core::FlowKind::indirect_call ||
+                   std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                       return operation.opcode == core::PcodeOpcode::call_ind;
+                   });
+        });
+        if (contains_indirect_call) {
+            // TTD supplies each indirect CALL's actual destination. Include same-image analyzed function ABIs so
+            // replay can normalize that destination without serializing a process-local function/vtable pointer.
+            for (const auto& candidate : query_state_.functions) {
+                if (candidate.key.entry.space != function.key.entry.space ||
+                    candidate.key.entry.offset < query_state_.preferred_image_base)
+                    continue;
+                const auto candidate_rva = candidate.key.entry.offset - query_state_.preferred_image_base;
+                if (!included_callees.insert(candidate_rva).second)
+                    continue;
+                const auto candidate_signature = effective_function_signature(candidate);
+                if (!candidate_signature)
+                    continue;
+                std::vector<core::contracts::TraceTestSnapshotAbiType> candidate_parameter_types;
+                candidate_parameter_types.reserve(candidate_signature->parameters.size());
+                for (const auto& parameter : candidate_signature->parameters)
+                    candidate_parameter_types.push_back(type_for(parameter.type.value()));
+                call_targets.push_back(core::contracts::TraceTestSnapshotCallTarget{
+                    .identity = {module, candidate_rva},
+                    .signature = *candidate_signature,
+                    .parameter_types = std::move(candidate_parameter_types),
+                    .return_type = type_for(candidate_signature->return_type.value()),
+                });
+            }
+        }
         return core::contracts::TraceTestSnapshotTarget{
             .function = std::move(snapshot_function),
             .identity =

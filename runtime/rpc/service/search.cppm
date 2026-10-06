@@ -1,4 +1,5 @@
-// Module purpose: This module implements deterministic global search and paging, marker deletion, function dependencies, and generated-source symbol reference queries.
+// Module purpose: This module implements deterministic global search and paging, marker deletion, function
+// dependencies, and generated-source symbol reference queries.
 export module recode.runtime.rpc.service.search;
 
 import recode.core;

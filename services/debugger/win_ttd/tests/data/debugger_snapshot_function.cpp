@@ -1,7 +1,9 @@
 // File purpose: This separately optimized fixture exposes scalar, integer-address, indirect-callback, global,
-// nested-pointer, and external-call targets. It lets TTD extraction verify register inputs, p-code-proven address
-// roots, bounded object graphs, ordinary callback calls, optimized indirect tail jumps, mock effects, and return
-// state while the debugger process remains unoptimized.
+// nested-pointer, eight-position call, and external-call targets. It lets TTD extraction verify register and stack
+// inputs, p-code-proven address roots, bounded object graphs, ordinary callback calls, optimized indirect tail jumps,
+// mock effects, and return state while the debugger process remains unoptimized.
+
+#include "debugger_snapshot_virtual_fixture.h"
 
 /// Describes the one-pointer object used to verify nested snapshot memory paths.
 /// The concrete trace stores this pointer to a caller-owned scalar so pointer identity must survive arena replay.
@@ -22,6 +24,12 @@ extern "C" unsigned int g_snapshot_add_output;
 extern "C" void snapshot_external_mutate(unsigned int* value) noexcept;
 /// Links the blocked helper that permits a distinct trace thread to mutate a watched global root.
 extern "C" void snapshot_concurrent_wait() noexcept;
+/// Links the mixed scalar helper so TTD validates positional GPR, XMM, and stack slots through one direct mock.
+extern "C" unsigned int snapshot_external_six(unsigned int first, double second, unsigned int third, float fourth,
+                                              unsigned int fifth, double sixth) noexcept;
+/// Links a five-position helper whose final pointer argument is passed through the Windows x64 stack area.
+extern "C" void snapshot_external_mutate_fifth_pointer(unsigned int first, unsigned int second, unsigned int third,
+                                                       unsigned int fourth, volatile unsigned int* value) noexcept;
 
 /// Subtracts a scalar through a fixed-offset address carried by an ordinary eight-byte integer parameter.
 /// @param address_bits Integer representation of the object base; p-code proves the value reaches memory addressing.
@@ -39,6 +47,50 @@ extern "C" __declspec(dllexport) __declspec(noinline) void snapshot_offset_subtr
 /// @return The input XOR mask, limited to its low 24 bits and returned through EAX.
 extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_callback_mask(unsigned int value) noexcept {
     return (value ^ 0xffa5a5a5U) & 0x00ffffffU;
+}
+
+/// Adds a distinct deterministic result so one indirect caller can resolve to two concrete TTD mock identities.
+/// @param value Four-byte input passed in ECX by the Windows x64 ABI.
+/// @return The input plus seventeen, captured from EAX at the concrete callee return boundary.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_callback_bias(unsigned int value) noexcept {
+    return value + 17U;
+}
+
+/// Applies the player-specific update so virtual dispatch has a concrete, exported destination.
+/// @param value Scalar passed through the caller's positional second argument slot.
+/// @return Updated player state multiplied by two and offset by one.
+unsigned int SnapshotVirtualPlayer::update(unsigned int value) noexcept {
+    state += value;
+    return state * 2U + 1U;
+}
+
+/// Applies the NPC-specific update so the same virtual callsite can resolve to a second concrete destination.
+/// @param value Scalar passed through the caller's positional second argument slot.
+/// @return State after subtraction, offset by eleven.
+unsigned int SnapshotVirtualNpc::update(unsigned int value) noexcept {
+    state -= value;
+    return state + 11U;
+}
+
+/// Calls one virtual override and reads receiver state afterward to expose both the concrete mock and its effect.
+/// @param entity Caller-owned polymorphic object passed in RCX; its vtable bytes must stay trace-only.
+/// @param value Scalar forwarded through RDX to the selected override.
+/// @return Override result plus the state visible to the caller after the method returns.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_virtual_dispatch(SnapshotVirtualEntity* entity, unsigned int value) noexcept {
+    const auto method_result = entity->update(value);
+    return method_result + entity->state;
+}
+
+/// Chooses between two scalar callbacks at one machine CALLIND site to exercise per-invocation target resolution.
+/// @param value Four-byte argument forwarded through ECX to the selected callback.
+/// @param selector Zero selects the mask callback; any nonzero value selects the bias callback.
+/// @return The dynamically selected callback result plus one, compared with the isolated mock replay result.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_indirect_dispatch(unsigned int value, unsigned int selector) noexcept {
+    using SnapshotDispatchCallback = unsigned int (*)(unsigned int) noexcept;
+    SnapshotDispatchCallback volatile callback = selector == 0U ? &snapshot_callback_mask : &snapshot_callback_bias;
+    return callback(value) + 1U;
 }
 
 /// Tail-calls the mask target through a volatile callback slot so /O2 emits an indirect JMP with the caller's return
@@ -80,6 +132,40 @@ snapshot_add(unsigned long long opaque, unsigned int left, unsigned int right) n
     return sum;
 }
 
+/// Adds all eight positional inputs so real TTD callbacks exercise four register and four stack argument slots.
+/// @param first First value passed in RCX.
+/// @param second Second value passed in RDX.
+/// @param third Third value passed in R8.
+/// @param fourth Fourth value passed in R9.
+/// @param fifth Fifth value passed in the first stack argument slot.
+/// @param sixth Sixth value passed in the second stack argument slot.
+/// @param seventh Seventh value passed in the third stack argument slot.
+/// @param eighth Eighth value passed in the fourth stack argument slot.
+/// @return The sum of all arguments, captured from EAX at the mock return boundary.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_eight_argument_callee(unsigned int first, unsigned int second, unsigned int third, unsigned int fourth,
+                               unsigned int fifth, unsigned int sixth, unsigned int seventh,
+                               unsigned int eighth) noexcept {
+    return first + second + third + fourth + fifth + sixth + seventh + eighth;
+}
+
+/// Forwards eight values unchanged to a separately compiled callee and increments its result at the caller.
+/// @param first First Windows x64 positional input, carried in RCX.
+/// @param second Second positional input, carried in RDX.
+/// @param third Third positional input, carried in R8.
+/// @param fourth Fourth positional input, carried in R9.
+/// @param fifth Fifth positional input, passed on the stack.
+/// @param sixth Sixth positional input, passed on the stack.
+/// @param seventh Seventh positional input, passed on the stack.
+/// @param eighth Eighth positional input, passed on the stack.
+/// @return The callee's sum plus one, distinguishing the caller result from the recorded mock result.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_eight_argument_caller(unsigned int first, unsigned int second, unsigned int third, unsigned int fourth,
+                               unsigned int fifth, unsigned int sixth, unsigned int seventh,
+                               unsigned int eighth) noexcept {
+    return snapshot_eight_argument_callee(first, second, third, fourth, fifth, sixth, seventh, eighth) + 1U;
+}
+
 /// Computes a deterministic double result through the Windows x64 positional XMM argument and return registers.
 /// @param left First binary64 value carried by XMM0.
 /// @param right Second binary64 value carried by XMM1.
@@ -95,6 +181,59 @@ extern "C" __declspec(dllexport) __declspec(noinline) double snapshot_add_float(
 extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
 snapshot_indexed_increment(unsigned int* values, unsigned int index) noexcept {
     return ++values[index];
+}
+
+/// Updates exactly one of two caller-owned elements so separate TTD invocations exercise opposite memory branches.
+/// @param values Two-element array whose selected field is read before the target writes its replacement value.
+/// @param selector Zero selects element zero and adds two; any nonzero value selects element one and adds three.
+/// @return The selected element after its target-owned update, captured from the Windows x64 EAX return register.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_branch_update(unsigned int* values, unsigned int selector) noexcept {
+    if (selector == 0U) {
+        values[0] += 2U;
+        return values[0];
+    }
+    values[1] += 3U;
+    return values[1];
+}
+
+/// Repeats a volatile scalar update so the trace retains zero, one, and many iterations as distinct loop executions.
+/// @param value Pointer to one caller-owned scalar that is read and written once for each completed iteration.
+/// @param count Number of loop iterations; zero still performs the final return-value read.
+/// @return The scalar after all target-owned iterations, or its original value when count is zero.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_loop_increment(volatile unsigned int* value, unsigned int count) noexcept {
+    for (unsigned int iteration = 0U; iteration < count; ++iteration)
+        *value += 1U;
+    return *value;
+}
+
+/// Runs nested volatile loops over the same scalar to preserve both outer and inner back edges in the trace.
+/// @param value Pointer to one caller-owned scalar updated in every inner-loop iteration.
+/// @param outer_count Number of outer-loop passes, including zero as a no-update boundary case.
+/// @param inner_count Number of inner-loop passes performed for each outer iteration.
+/// @return The final scalar after outer_count multiplied by inner_count visible updates.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_nested_loop_increment(volatile unsigned int* value, unsigned int outer_count,
+                               unsigned int inner_count) noexcept {
+    for (unsigned int outer = 0U; outer < outer_count; ++outer)
+        for (unsigned int inner = 0U; inner < inner_count; ++inner)
+            *value += 1U;
+    return *value;
+}
+
+/// Forwards mixed positional scalar classes to a separately compiled helper, then computes after its return.
+/// @param first First integer argument carried by RCX.
+/// @param second Second positional argument carried by XMM1.
+/// @param third Third integer argument carried by R8.
+/// @param fourth Fourth positional argument carried by XMM3.
+/// @param fifth Fifth positional argument carried in the first stack slot after shadow space.
+/// @param sixth Sixth positional argument carried in the second stack slot after shadow space.
+/// @return The helper's observed sum plus one, proving the caller computes after its mock boundary returns.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_calls_six_external(unsigned int first, double second, unsigned int third, float fourth, unsigned int fifth,
+                            double sixth) noexcept {
+    return snapshot_external_six(first, second, third, fourth, fifth, sixth) + 1U;
 }
 
 /// Computes a small recursive sum so extraction can distinguish target recursion from an external helper mock.
@@ -118,6 +257,43 @@ extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_incr
     return *value;
 }
 
+/// Updates an object reached through positional argument five to exercise stack-pointer roots at real callee entry.
+/// @param first First scalar register argument, unused by the memory behavior under test.
+/// @param second Second scalar register argument, unused by the memory behavior under test.
+/// @param third Third scalar register argument, unused by the memory behavior under test.
+/// @param fourth Fourth scalar register argument, unused by the memory behavior under test.
+/// @param value Stack-passed pointer to one caller-owned scalar that becomes an isolated object root.
+/// @return The incremented scalar, compared with both its argument-relative output and the return oracle.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_increment_fifth_pointer(unsigned int first, unsigned int second, unsigned int third, unsigned int fourth,
+                                 volatile unsigned int* value) noexcept {
+    static_cast<void>(first);
+    static_cast<void>(second);
+    static_cast<void>(third);
+    static_cast<void>(fourth);
+    *value += 1U;
+    return *value;
+}
+
+/// Writes caller-owned memory before a stack-argument mock and reads it after return to prove mock-effect ownership.
+/// @param first First unused scalar register argument, preserving the ordinary x64 positional slots.
+/// @param second Second unused scalar register argument.
+/// @param third Third unused scalar register argument.
+/// @param fourth Fourth unused scalar register argument.
+/// @param value Fifth stack-passed pointer to the object modified by the opaque helper.
+/// @return The caller-observed post-mock value, which must be supplied by the ordered mock effect.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_observe_fifth_pointer_effect(unsigned int first, unsigned int second, unsigned int third, unsigned int fourth,
+                                      volatile unsigned int* value) noexcept {
+    static_cast<void>(first);
+    static_cast<void>(second);
+    static_cast<void>(third);
+    static_cast<void>(fourth);
+    *value = 50U;
+    snapshot_external_mutate_fifth_pointer(1U, 2U, 3U, 4U, value);
+    return *value;
+}
+
 /// Follows one pointer field and increments its scalar target to exercise nested object graph extraction.
 /// @param state Root object whose value field points to caller-owned unsigned scalar storage.
 /// @param alias Independent parameter carrying the same scalar address, used to verify alias identity survives replay.
@@ -126,6 +302,30 @@ extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
 snapshot_nested_increment(SnapshotNestedState* state, unsigned int* alias) noexcept {
     ++*state->value;
     return *alias;
+}
+
+/// Updates a nested pointee reached through a register root while carrying null, root-alias, and child-alias pointers
+/// in the four Windows x64 stack argument slots.
+/// @param first Register scalar added to the final result.
+/// @param second Unused register scalar preserving an ordinary positional slot.
+/// @param state Register pointer to a structure whose first field points to the updated scalar.
+/// @param fourth Unused register scalar preserving the fourth positional slot.
+/// @param optional Null fifth-position pointer proving null stack arguments remain null in the snapshot.
+/// @param state_alias Sixth-position stack pointer aliasing the register-passed structure argument.
+/// @param value_alias Seventh-position stack pointer aliasing the nested scalar object.
+/// @param duplicate_value_alias Eighth-position stack pointer aliasing the same nested scalar object.
+/// @return The updated nested value plus `first`, captured as the target's scalar return oracle.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_stack_pointer_graph(unsigned int first, unsigned int second, SnapshotNestedState* state, unsigned int fourth,
+                             unsigned int* optional, SnapshotNestedState* state_alias, unsigned int* value_alias,
+                             unsigned int* duplicate_value_alias) noexcept {
+    static_cast<void>(second);
+    static_cast<void>(fourth);
+    static_cast<void>(optional);
+    static_cast<void>(state_alias);
+    static_cast<void>(duplicate_value_alias);
+    ++*state->value;
+    return *value_alias + first;
 }
 
 /// Returns the original scalar pointer so TTD extraction can normalize pointer results to argument object identity.
@@ -179,4 +379,17 @@ snapshot_calls_external(unsigned int value) noexcept {
     const auto first = snapshot_external_scale(value);
     const auto second = snapshot_external_scale(value + 5U);
     return first + second;
+}
+
+/// Executes a mock only on one recorded branch, then reads the mock-updated pointee before returning.
+/// @param value Caller-owned scalar that the target writes, the opaque helper replaces, and the caller observes.
+/// @param selector Zero enters the mock path; nonzero skips the call and returns the current scalar.
+/// @return The value visible after the selected branch, which distinguishes target writes from mock effects.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+snapshot_branch_mock_effect(unsigned int* value, unsigned int selector) noexcept {
+    if (selector == 0U) {
+        *value = 50U;
+        snapshot_external_mutate(value);
+    }
+    return *value;
 }

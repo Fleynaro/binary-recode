@@ -1,4 +1,5 @@
-// Module purpose: This module defines generated global-symbol source artifacts independently from generated function bodies.
+// Module purpose: This module defines generated global-symbol source artifacts independently from generated function
+// bodies.
 export module recode.runtime.rpc.service.source.generated_global_symbol;
 
 import std;

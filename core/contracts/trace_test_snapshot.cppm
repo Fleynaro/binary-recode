@@ -34,7 +34,7 @@ struct TraceTestSnapshotAbiType {
     std::string pointee_fingerprint;
 };
 
-/// Supplies one directly called function's analyzed ABI so its call boundary can become a typed snapshot mock.
+/// Supplies one analyzed function ABI that may be reached by a direct call or a concrete TTD-resolved indirect call.
 struct TraceTestSnapshotCallTarget {
     /// Stable module-relative identity used by generated function references during isolated replay.
     SnapshotFunctionIdentity identity;
@@ -66,7 +66,7 @@ struct TraceTestSnapshotTarget {
     std::vector<TraceTestSnapshotAbiType> parameter_types;
     /// Resolved return type descriptor, including void when the function has no return value.
     TraceTestSnapshotAbiType return_type;
-    /// Same-image direct callees whose calls can be mocked without traversing their implementations.
+    /// Same-image ABI candidates; static direct calls select by decoded entry and indirect calls select by TTD entry.
     std::vector<TraceTestSnapshotCallTarget> call_targets;
     /// Decoded instructions and p-code for this function, in deterministic address order.
     std::vector<Instruction> instructions;

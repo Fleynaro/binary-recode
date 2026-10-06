@@ -312,6 +312,8 @@ extern "C" __declspec(dllexport) __declspec(allocate(".rdata$engine")) const Eng
     callback_mask,
     callback_add,
 };
+/// Driver-selected function pointer used to exercise stable dynamic callee identities at one callsite.
+extern "C" __declspec(dllexport) EngineCallback engine_selected_callback = callback_add;
 extern "C" __declspec(dllexport) __declspec(allocate(".rdata$engine")) const unsigned long long engine_table_sentinel =
     0x0102030405060708ULL;
 extern "C" __declspec(dllexport) __declspec(allocate(".rdata$engine")) const char* const engine_pointer_data[] = {
@@ -395,11 +397,12 @@ extern "C" __declspec(dllexport) __declspec(noinline) int sparse_mode(int mode) 
     }
 }
 
-/// Invokes one callback table entry through an indirect call.
+/// Invokes one callback table entry through an indirect call and keeps a post-call use so MSVC emits CALL/RET rather
+/// than tail-jumping; the trace exercises different stable same-image mock destinations at one callsite.
 extern "C" __declspec(dllexport) __declspec(noinline) unsigned int invoke_callback(unsigned int index,
                                                                                    unsigned int value) {
-    const EngineCallback callback = engine_callbacks[index & 3U];
-    return callback(value);
+    const unsigned int callback_result = engine_selected_callback(value);
+    return callback_result + index;
 }
 
 /// Mutates an entity through a reference and a virtual update call.
@@ -412,6 +415,17 @@ extern "C" __declspec(dllexport) __declspec(noinline) int update_entity(engine::
 /// Updates an entity through a pointer and a nested direct member call.
 extern "C" __declspec(dllexport) __declspec(noinline) int update_entity_pointer(engine::Entity* entity, int tick) {
     return entity == nullptr ? -1 : update_entity(*entity, tick + 1);
+}
+
+/// Mutates the health field at offset 0x18 through a pointer plus a scalar parameter for source type editing tests.
+/// @param entity Player-like object whose health field is updated; null returns the sentinel without touching memory.
+/// @param amount Signed health adjustment applied when the object is present.
+/// @return -1 for a null object or the updated health value after the mutation.
+extern "C" __declspec(dllexport) __declspec(noinline) int snapshot_damage(engine::Ped* entity, int amount) {
+    if (entity == nullptr)
+        return -1;
+    entity->health -= amount;
+    return entity->health;
 }
 
 /// Calls a no-return engine path under an adversarial sentinel branch.
@@ -530,6 +544,34 @@ extern "C" __declspec(dllexport) __declspec(noinline) void filler_engine_d() {
 
 #pragma code_seg(pop, engine_filler_code)
 
+/// Declares the eight-argument helper so the existing fixture entry can call it without moving earlier fixture code.
+/// @param first First positional scalar, passed in RCX.
+/// @param second Second positional scalar, passed in RDX.
+/// @param third Third positional scalar, passed in R8.
+/// @param fourth Fourth positional scalar, passed in R9.
+/// @param fifth Fifth positional scalar, passed after the caller's shadow space.
+/// @param sixth Sixth positional scalar, passed in the next stack slot.
+/// @param seventh Seventh positional scalar, passed in the next stack slot.
+/// @param eighth Eighth positional scalar, passed in the next stack slot.
+/// @return The unsigned sum of all eight received values.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_eight_argument_callee(
+    unsigned int first, unsigned int second, unsigned int third, unsigned int fourth, unsigned int fifth,
+    unsigned int sixth, unsigned int seventh, unsigned int eighth);
+
+/// Declares the eight-argument caller before fixture_entry while keeping its emitted code after existing fixtures.
+/// @param first First positional scalar forwarded to the helper.
+/// @param second Second positional scalar forwarded to the helper.
+/// @param third Third positional scalar forwarded to the helper.
+/// @param fourth Fourth positional scalar forwarded to the helper.
+/// @param fifth Fifth positional scalar forwarded through the ABI stack area.
+/// @param sixth Sixth positional scalar forwarded through the ABI stack area.
+/// @param seventh Seventh positional scalar forwarded through the ABI stack area.
+/// @param eighth Eighth positional scalar forwarded through the ABI stack area.
+/// @return The helper result plus the caller-owned increment of one.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_eight_argument_caller(
+    unsigned int first, unsigned int second, unsigned int third, unsigned int fourth, unsigned int fifth,
+    unsigned int sixth, unsigned int seventh, unsigned int eighth);
+
 /// Calls every major fixture path so normal flow discovery reaches the graph.
 extern "C" __declspec(dllexport) __declspec(noinline) void fixture_entry() {
     filler_engine_a();
@@ -542,8 +584,57 @@ extern "C" __declspec(dllexport) __declspec(noinline) void fixture_entry() {
     abort_path_two();
     abort_path_three();
     engine_state = engine_tick(engine_selector, engine_banner);
-    for (unsigned int index = 0; index < 4U; ++index)
+    for (unsigned int index = 0; index < 4U; ++index) {
+        switch (index) {
+            case 0U:
+                engine_selected_callback = callback_add;
+                break;
+            case 1U:
+                engine_selected_callback = callback_rotate;
+                break;
+            case 2U:
+                engine_selected_callback = callback_mask;
+                break;
+            default:
+                engine_selected_callback = callback_add;
+                break;
+        }
         engine_state ^= invoke_callback(index, engine_state);
+    }
+    // Keep the full-width ABI fixture reachable in the TTD recording without affecting its arguments.
+    engine_state ^= snapshot_eight_argument_caller(1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U);
     engine_global_ticks ^= engine_table_sentinel;
     engine_global_ticks ^= reinterpret_cast<unsigned long long>(engine_pointer_data[0]);
+}
+
+/// Adds every positional argument so values five through eight exercise stack-passed mock capture.
+/// @param first First positional scalar, passed in RCX.
+/// @param second Second positional scalar, passed in RDX.
+/// @param third Third positional scalar, passed in R8.
+/// @param fourth Fourth positional scalar, passed in R9.
+/// @param fifth Fifth positional scalar, passed after the caller's shadow space.
+/// @param sixth Sixth positional scalar, passed in the next stack slot.
+/// @param seventh Seventh positional scalar, passed in the next stack slot.
+/// @param eighth Eighth positional scalar, passed in the next stack slot.
+/// @return The unsigned sum of all eight received values.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_eight_argument_callee(
+    unsigned int first, unsigned int second, unsigned int third, unsigned int fourth, unsigned int fifth,
+    unsigned int sixth, unsigned int seventh, unsigned int eighth) {
+    return first + second + third + fourth + fifth + sixth + seventh + eighth;
+}
+
+/// Calls the eight-argument helper and retains a caller-owned post-call addition for snapshot comparison.
+/// @param first First positional scalar forwarded to the helper.
+/// @param second Second positional scalar forwarded to the helper.
+/// @param third Third positional scalar forwarded to the helper.
+/// @param fourth Fourth positional scalar forwarded to the helper.
+/// @param fifth Fifth positional scalar forwarded through the ABI stack area.
+/// @param sixth Sixth positional scalar forwarded through the ABI stack area.
+/// @param seventh Seventh positional scalar forwarded through the ABI stack area.
+/// @param eighth Eighth positional scalar forwarded through the ABI stack area.
+/// @return The helper result plus the caller-owned increment of one.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int snapshot_eight_argument_caller(
+    unsigned int first, unsigned int second, unsigned int third, unsigned int fourth, unsigned int fifth,
+    unsigned int sixth, unsigned int seventh, unsigned int eighth) {
+    return snapshot_eight_argument_callee(first, second, third, fourth, fifth, sixth, seventh, eighth) + 1U;
 }

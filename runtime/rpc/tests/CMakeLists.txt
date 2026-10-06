@@ -6,12 +6,17 @@ target_sources(recode_runtime_rpc_tests PRIVATE
     BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
     FILES rpc_tests.cppm backend_service_integration_tests.cppm debugger_pcode_tests.cppm project_endpoint_tests.cppm trace_recording_tests.cppm json_tests.cppm
 )
-target_link_libraries(recode_runtime_rpc_tests PRIVATE ReCode::RuntimeRpc GTest::gtest_main)
+target_link_libraries(recode_runtime_rpc_tests PRIVATE
+    ReCode::RuntimeRpc
+    ReCode::PatchTestRuntime
+    GTest::gtest_main
+)
 target_compile_features(recode_runtime_rpc_tests PRIVATE cxx_std_23)
 target_compile_definitions(recode_runtime_rpc_tests PRIVATE
     RECODE_RUNTIME_RPC_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/test_analyzers_integration.exe"
     RECODE_RUNTIME_RPC_BACKEND_PATH="$<TARGET_FILE:recode-backend>"
     RECODE_RUNTIME_RPC_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
+    RECODE_RUNTIME_RPC_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
 )
 # Relinking after the checked-in PE changes reruns the post-build fixture copy, preventing stale RPC integration inputs.
 set_property(TARGET recode_runtime_rpc_tests APPEND PROPERTY LINK_DEPENDS
