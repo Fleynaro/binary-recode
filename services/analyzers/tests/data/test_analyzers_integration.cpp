@@ -312,8 +312,6 @@ extern "C" __declspec(dllexport) __declspec(allocate(".rdata$engine")) const Eng
     callback_mask,
     callback_add,
 };
-/// Driver-selected function pointer used to exercise stable dynamic callee identities at one callsite.
-extern "C" __declspec(dllexport) EngineCallback engine_selected_callback = callback_add;
 extern "C" __declspec(dllexport) __declspec(allocate(".rdata$engine")) const unsigned long long engine_table_sentinel =
     0x0102030405060708ULL;
 extern "C" __declspec(dllexport) __declspec(allocate(".rdata$engine")) const char* const engine_pointer_data[] = {
@@ -397,12 +395,14 @@ extern "C" __declspec(dllexport) __declspec(noinline) int sparse_mode(int mode) 
     }
 }
 
-/// Invokes one callback table entry through an indirect call and keeps a post-call use so MSVC emits CALL/RET rather
-/// than tail-jumping; the trace exercises different stable same-image mock destinations at one callsite.
+/// Selects and invokes the indexed callback directly from the initialized read-only function-pointer table.
+/// @param index Selector whose low two bits choose the callback table entry.
+/// @param value Scalar value forwarded unchanged to the selected callback.
+/// @return The selected callback's result without additional caller-side arithmetic.
 extern "C" __declspec(dllexport) __declspec(noinline) unsigned int invoke_callback(unsigned int index,
                                                                                    unsigned int value) {
-    const unsigned int callback_result = engine_selected_callback(value);
-    return callback_result + index;
+    const EngineCallback callback = engine_callbacks[index & 3U];
+    return callback(value);
 }
 
 /// Mutates an entity through a reference and a virtual update call.
@@ -584,21 +584,8 @@ extern "C" __declspec(dllexport) __declspec(noinline) void fixture_entry() {
     abort_path_two();
     abort_path_three();
     engine_state = engine_tick(engine_selector, engine_banner);
+    // Visit every indexed table entry so TTD must resolve each actual indirect destination.
     for (unsigned int index = 0; index < 4U; ++index) {
-        switch (index) {
-            case 0U:
-                engine_selected_callback = callback_add;
-                break;
-            case 1U:
-                engine_selected_callback = callback_rotate;
-                break;
-            case 2U:
-                engine_selected_callback = callback_mask;
-                break;
-            default:
-                engine_selected_callback = callback_add;
-                break;
-        }
         engine_state ^= invoke_callback(index, engine_state);
     }
     // Keep the full-width ABI fixture reachable in the TTD recording without affecting its arguments.

@@ -548,15 +548,25 @@ private:
                 .return_type = type_for(callee_signature->return_type.value()),
             });
         }
-        const bool contains_indirect_call = std::ranges::any_of(instructions, [](const core::Instruction& instruction) {
-            return instruction.flow.kind == core::FlowKind::indirect_call ||
-                   std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
-                       return operation.opcode == core::PcodeOpcode::call_ind;
-                   });
-        });
-        if (contains_indirect_call) {
-            // TTD supplies each indirect CALL's actual destination. Include same-image analyzed function ABIs so
-            // replay can normalize that destination without serializing a process-local function/vtable pointer.
+        // The decoder can retain fallthrough for an unresolved target; a final Low-P-code BRANCHIND is still
+        // unconditional, with TTD supplying the actual destination.
+        const bool contains_terminal_indirect_jump =
+            terminal_instruction != instructions.end() &&
+            terminal_instruction->flow.kind == core::FlowKind::indirect_branch &&
+            std::ranges::any_of(terminal_instruction->pcode.operations, [](const core::PcodeOp& operation) {
+                return operation.opcode == core::PcodeOpcode::branch_ind;
+            });
+        const bool contains_indirect_transfer =
+            contains_terminal_indirect_jump ||
+            std::ranges::any_of(instructions, [](const core::Instruction& instruction) {
+                return instruction.flow.kind == core::FlowKind::indirect_call ||
+                       std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
+                           return operation.opcode == core::PcodeOpcode::call_ind;
+                       });
+            });
+        if (contains_indirect_transfer) {
+            // TTD supplies the actual destination of an indirect CALL or terminal indirect JMP. Include same-image
+            // function ABIs so replay can normalize that destination without persisting a process-local code pointer.
             for (const auto& candidate : query_state_.functions) {
                 if (candidate.key.entry.space != function.key.entry.space ||
                     candidate.key.entry.offset < query_state_.preferred_image_base)

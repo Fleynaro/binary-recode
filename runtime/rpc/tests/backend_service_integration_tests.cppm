@@ -72,34 +72,36 @@ thread_local std::uint64_t snapshot_eight_argument_callee_rva{};
     return helper(first, second, third, fourth, fifth, sixth, seventh, eighth) + 2U;
 }
 
-/// Reimplements the indirect callback caller while forcing snapshot mode to supply the recorded callee result.
-/// @param index Positional index added after the callback returns, matching the edited function's local computation.
-/// @param value Scalar argument forwarded to the ordered indirect mock.
-/// @return The recorded callback result plus the local index calculation.
+/// Reimplements the indexed callback caller while using the recorded ordered mock instead of the live callback body.
+/// @param index Original table selector retained in the target ABI; the snapshot already records its selected callee.
+/// @param value Scalar argument forwarded to the recorded callback.
+/// @return The callback result captured for this invocation.
 /// @throws std::runtime_error If the isolated test unexpectedly evaluates the live callback body.
 [[nodiscard]] unsigned int snapshot_indirect_callback_reimplementation(unsigned int index, unsigned int value) {
+    static_cast<void>(index);
     const auto callback_result = recode::patch::invoke_indirect_call(
         [](auto&&... arguments) -> unsigned int {
             static_cast<void>(sizeof...(arguments));
             throw std::runtime_error{"The live callback body must remain deferred during snapshot replay."};
         },
         value);
-    return callback_result + index;
+    return callback_result;
 }
 
-/// Deliberately changes the caller's post-mock computation so RPC-created oracle data must reject it.
-/// @param index Positional index added after the callback returns, deliberately changed by one.
+/// Deliberately changes the callback result so RPC-created snapshots reject an incorrect edited implementation.
+/// @param index Original table selector, retained to keep the target function's ABI fingerprint.
 /// @param value Scalar argument forwarded to the ordered indirect mock.
-/// @return The recorded callback result plus an incorrect local index calculation.
+/// @return The recorded callback result with an intentional one-unit error.
 /// @throws std::runtime_error If the isolated test unexpectedly evaluates the live callback body.
 [[nodiscard]] unsigned int snapshot_bad_indirect_callback_reimplementation(unsigned int index, unsigned int value) {
+    static_cast<void>(index);
     const auto callback_result = recode::patch::invoke_indirect_call(
         [](auto&&... arguments) -> unsigned int {
             static_cast<void>(sizeof...(arguments));
             throw std::runtime_error{"The live callback body must remain deferred during snapshot replay."};
         },
         value);
-    return callback_result + index + 1U;
+    return callback_result + 1U;
 }
 
 /// Builds a JSON array containing owned strings for RPC request parameters.
@@ -1254,10 +1256,53 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
     if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
         GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes the analyzer callback table";
 
-    const auto function_id = function_id_at_entry("0x140001290");
+    const auto function_id = function_id_for_export("invoke_callback");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
-    // The fixture has no source-level PDB symbol during this RPC integration run, so its stable RVA is the identity.
-    ASSERT_EQ(function.at("entry").string(), "0x140001290") << function.stringify();
+    const auto function_entry = std::stoull(function.at("entry").string(), nullptr, 0);
+    const auto function_source_name = std::format("FUN_{:X}", function_entry);
+    const auto original_prototype = function.at("prototype");
+    SnapshotPrototypeRestore restore_prototype{[function_id, original_prototype] {
+        static_cast<void>(BackendServiceIntegrationTest::service().handle(
+            "function/prototype/set", object({{"functionId", function_id}, {"prototype", original_prototype}})));
+    }};
+    // The optimized body ends in a terminal indirect JMP, so supply the original public RAX/register ABI explicitly.
+    const JsonValue::Array callback_parameters{
+        object({{"id", "snapshot.parameter.0"},
+                {"name", "index"},
+                {"typeId", "type.uint4"},
+                {"ordinal", std::int64_t{0}}}),
+        object({{"id", "snapshot.parameter.1"},
+                {"name", "value"},
+                {"typeId", "type.uint4"},
+                {"ordinal", std::int64_t{1}}}),
+    };
+    const auto callback_prototype = object({{"returnTypeId", "type.uint4"},
+                                            {"callingConvention", "unknown"},
+                                            {"compilerSpecId", "windows"},
+                                            {"varargs", false},
+                                            {"noReturn", false},
+                                            {"inline", false},
+                                            {"thisCall", false},
+                                            {"parameters", JsonValue{callback_parameters}}});
+    static_cast<void>(service().handle("function/prototype/set",
+                                       object({{"functionId", function_id}, {"prototype", callback_prototype}})));
+    const auto configured_function = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_EQ(configured_function.at("prototype").at("returnTypeId").string(), "type.uint4")
+        << configured_function.stringify();
+    ASSERT_EQ(configured_function.at("prototype").at("parameters").array().size(), 2U)
+        << configured_function.stringify();
+    const auto preferred_image_base = std::stoull(
+        service().handle("workspace/load", object({})).at("image").at("preferredImageBase").string(), nullptr, 0);
+    const auto callback_relative_entry = [&](std::string_view export_name) {
+        const auto callback_id = function_id_for_export(export_name);
+        const auto callback_function = service().handle("function/get", object({{"functionId", callback_id}}));
+        const auto callback_entry = std::stoull(callback_function.at("entry").string(), nullptr, 0);
+        EXPECT_GE(callback_entry, preferred_image_base) << callback_function.stringify();
+        return callback_entry - preferred_image_base;
+    };
+    const std::array<std::uint64_t, 4> callback_table_rvas{
+        callback_relative_entry("callback_add"), callback_relative_entry("callback_rotate"),
+        callback_relative_entry("callback_mask"), callback_relative_entry("callback_add")};
 
     // Snapshot RPC accepts only traces registered to this project, so use a copy owned by the fixture project.
     const auto trace_directory = project_root_ / "recode" / "traces";
@@ -1269,7 +1314,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
                                std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto function_test_directory = project_root_ / "recode" / "functions" / "FUN_140001290" / "build" / "tests";
+    const auto function_test_directory =
+        project_root_ / "recode" / "functions" / function_source_name / "build" / "tests";
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue result;
@@ -1285,8 +1331,24 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
     ASSERT_GT(target.at("invocationsScanned").integer(), 0) << target.stringify();
     ASSERT_EQ(target.at("snapshotsCreated").integer(), target.at("invocationsScanned").integer()) << target.stringify();
 
-    // The fixture callback table contains add, rotate, and mask destinations, with add selected twice.
+    /// Decodes a four-byte little-endian Windows x64 integer argument or return value.
+    /// @param encoded_bytes Snapshot bytes to decode; the caller checks the required four-byte width.
+    /// @return The unsigned 32-bit value represented by the little-endian byte sequence.
+    const auto read_u32 = [](const JsonValue& encoded_bytes) {
+        const auto& bytes = encoded_bytes.array();
+        return static_cast<std::uint32_t>(bytes[0].integer()) | (static_cast<std::uint32_t>(bytes[1].integer()) << 8U) |
+               (static_cast<std::uint32_t>(bytes[2].integer()) << 16U) |
+               (static_cast<std::uint32_t>(bytes[3].integer()) << 24U);
+    };
+    // The fixture table contains add, rotate, mask, and add; verify every observed index selects its exact target.
+    const std::array<std::uint32_t (*)(std::uint32_t), 4> callback_result_functions{
+        [](std::uint32_t value) { return value + 0x11U; },
+        [](std::uint32_t value) { return (value << 3U) | (value >> 29U); },
+        [](std::uint32_t value) { return (value ^ 0xa5a5a5a5U) & 0x00ffffffU; },
+        [](std::uint32_t value) { return value + 0x11U; },
+    };
     std::set<std::uint64_t> observed_callees;
+    std::array<bool, 4> observed_table_indices{};
     std::optional<recode::patch::SnapshotFunctionIdentity> snapshot_identity;
     std::string snapshot_prototype_fingerprint;
     for (const auto& snapshot_file : target.at("snapshotFiles").array()) {
@@ -1303,9 +1365,28 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
         ASSERT_EQ(snapshot.at("mockCalls").array().size(), 1U) << snapshot.stringify();
         const auto& mock = snapshot.at("mockCalls").array().front();
         ASSERT_EQ(mock.at("callee").at("module").string(), fixture_path_.filename().string()) << snapshot.stringify();
-        observed_callees.insert(static_cast<std::uint64_t>(mock.at("callee").at("relativeEntry").integer()));
+        const auto& target_arguments = snapshot.at("arguments").array();
+        ASSERT_EQ(target_arguments.size(), 2U) << snapshot.stringify();
+        ASSERT_EQ(target_arguments[0].at("bytes").array().size(), 4U) << snapshot.stringify();
+        ASSERT_EQ(target_arguments[1].at("bytes").array().size(), 4U) << snapshot.stringify();
+        const auto index = read_u32(target_arguments[0].at("bytes"));
+        const auto value = read_u32(target_arguments[1].at("bytes"));
+        const auto table_index = static_cast<std::size_t>(index & 3U);
+        observed_table_indices[table_index] = true;
+        const auto observed_callee = static_cast<std::uint64_t>(mock.at("callee").at("relativeEntry").integer());
+        EXPECT_EQ(observed_callee, callback_table_rvas[table_index]) << snapshot.stringify();
+        observed_callees.insert(observed_callee);
         ASSERT_EQ(mock.at("arguments").array().size(), 1U) << snapshot.stringify();
+        ASSERT_EQ(mock.at("arguments").array()[0].at("bytes").array().size(), 4U) << snapshot.stringify();
+        EXPECT_EQ(read_u32(mock.at("arguments").array()[0].at("bytes")), value) << snapshot.stringify();
         ASSERT_EQ(mock.at("result").at("kind").string(), "scalar") << snapshot.stringify();
+        ASSERT_EQ(mock.at("result").at("bytes").array().size(), 4U) << snapshot.stringify();
+        ASSERT_EQ(snapshot.at("expectedReturn").at("bytes").array().size(), 4U) << snapshot.stringify();
+
+        const auto expected_callback_result = callback_result_functions[table_index](value);
+        EXPECT_EQ(read_u32(mock.at("result").at("bytes")), expected_callback_result) << snapshot.stringify();
+        EXPECT_EQ(read_u32(snapshot.at("expectedReturn").at("bytes")), expected_callback_result)
+            << snapshot.stringify();
 
         // Retain the generated runner's shared identity contract after checking every RPC-produced invocation file.
         if (!snapshot_identity) {
@@ -1317,9 +1398,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
             snapshot_prototype_fingerprint = snapshot.at("abi").at("prototypeFingerprint").string();
         }
     }
-    EXPECT_TRUE(observed_callees.contains(0x10E0U));
-    EXPECT_TRUE(observed_callees.contains(0x10F0U));
-    EXPECT_TRUE(observed_callees.contains(0x1100U));
+    EXPECT_TRUE(std::ranges::all_of(observed_table_indices, [](bool observed) { return observed; }));
+    EXPECT_EQ(observed_callees.size(), 3U);
 
     ASSERT_TRUE(snapshot_identity);
     const auto snapshot_directory = function_test_directory / "snapshots";

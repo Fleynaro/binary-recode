@@ -1339,7 +1339,7 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
     run.mock_calls_by_thread[thread_identity].push_back(std::move(frame));
 }
 
-/// Prepares a terminal tail-JMP mock from the owning target's entry registers before TTD loses the callee arguments.
+/// Prepares a terminal direct-JMP mock from the owning target's entry registers before TTD loses the callee arguments.
 /// @param run Ordered replay state containing validated tail-JMP plans and active target frames.
 /// @param target_runtime_index Runtime target whose terminal transfer is represented by this mock.
 /// @param thread_identity TTD's stable trace thread identity for the active target.
@@ -1358,8 +1358,9 @@ void begin_terminal_tail_mock(ReplayRun& run, std::size_t target_runtime_index, 
     const auto& target = run.targets[target_runtime_index];
     if (!target.abi_plan)
         return;
-    const auto tail_call = std::ranges::find_if(
-        target.abi_plan->mock_calls, [](const SnapshotMockCallPlan& candidate) { return candidate.tail_call; });
+    const auto tail_call = std::ranges::find_if(target.abi_plan->mock_calls, [](const SnapshotMockCallPlan& candidate) {
+        return candidate.tail_call && !candidate.indirect_call;
+    });
     if (tail_call == target.abi_plan->mock_calls.end())
         return;
     if (tail_call->callee.relative_entry >= target.module_size ||
@@ -1730,7 +1731,7 @@ void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress g
     }
 }
 
-/// Starts snapshots for selected functions entered by an optimized indirect tail jump.
+/// Captures terminal indirect tail callees as mocks or starts separately selected indirect-jump targets.
 /// @param context Ordered replay state shared by TTD callbacks for this extraction task.
 /// @param target_address Destination address reported for the indirect jump.
 /// @param thread_view Callback-local arguments, stack pointer, position, and memory supplied by TTD.
@@ -1740,14 +1741,97 @@ void __fastcall indirect_jump_callback(std::uintptr_t context, TTD::GuestAddress
         if (thread_view == nullptr)
             return;
         auto& run = *reinterpret_cast<ReplayRun*>(context);
-        const auto entry = run.entries.find(static_cast<std::uint64_t>(target_address));
+        const auto destination = static_cast<std::uint64_t>(target_address);
+        const auto thread_identity = static_cast<std::uint32_t>(thread_view->GetThreadInfo().UniqueId);
+        const auto active_thread = run.active_by_thread.find(thread_identity);
+        const bool has_active_target = active_thread != run.active_by_thread.end() && !active_thread->second.empty();
+        const auto mock_thread = run.mock_calls_by_thread.find(thread_identity);
+        const bool inside_opaque_callee = mock_thread != run.mock_calls_by_thread.end() &&
+                                          !mock_thread->second.empty() &&
+                                          (!has_active_target || mock_thread->second.back().owner_invocation_id ==
+                                                                     active_thread->second.back().invocation_id);
+
+        if (has_active_target && !inside_opaque_callee) {
+            auto& owner = active_thread->second.back();
+            const auto& owner_target = run.targets[owner.target_runtime_index];
+            if (owner_target.abi_plan) {
+                const auto has_indirect_tail_plan =
+                    std::ranges::any_of(owner_target.abi_plan->mock_calls, [](const SnapshotMockCallPlan& candidate) {
+                        return candidate.tail_call && candidate.indirect_call;
+                    });
+                if (has_indirect_tail_plan && !run.entries.contains(destination)) {
+                    if (run.memory_cursor == nullptr)
+                        throw std::runtime_error("The process-wide TTD snapshot memory cursor is unavailable.");
+                    const auto callee = owner_target.callees.find(destination);
+                    if (callee == owner_target.callees.end()) {
+                        mark_invocation_unsupported(
+                            owner,
+                            diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
+                                       "TTD observed a terminal indirect tail JMP outside the analyzed same-image "
+                                       "callee set.",
+                                       "Refresh the terminal indirect transfer candidate set and regenerate the "
+                                       "snapshot."));
+                        return;
+                    }
+                    const auto planned_tail_call = std::ranges::find_if(
+                        owner_target.abi_plan->mock_calls, [&](const SnapshotMockCallPlan& candidate) {
+                            return candidate.tail_call && candidate.indirect_call &&
+                                   candidate.callee == callee->second.identity;
+                        });
+                    if (planned_tail_call == owner_target.abi_plan->mock_calls.end()) {
+                        const auto callee_rva = destination >= owner_target.module_base
+                                                    ? destination - owner_target.module_base
+                                                    : std::uint64_t{0U};
+                        const auto indirect_tail_candidate_count = std::ranges::count_if(
+                            owner_target.abi_plan->mock_calls, [](const SnapshotMockCallPlan& candidate) {
+                                return candidate.tail_call && candidate.indirect_call;
+                            });
+                        const auto relative_entry_candidate_count = std::ranges::count_if(
+                            owner_target.abi_plan->mock_calls, [&](const SnapshotMockCallPlan& candidate) {
+                                return candidate.tail_call && candidate.indirect_call &&
+                                       candidate.callee.relative_entry == callee_rva;
+                            });
+                        const auto callee_pointer_argument_count = std::ranges::count_if(
+                            callee->second.abi.pointer_pointee_sizes, [](std::uint32_t size) { return size != 0U; });
+                        mark_invocation_unsupported(
+                            owner,
+                            diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
+                                       std::format(
+                                           "The TTD-resolved terminal indirect callee from '{}' RVA "
+                                           "0x{:X} has no matching validated tail-JMP ABI plan (candidate count {}, "
+                                           "same-RVA count {}, callee args {}, return {}B/float={}, pointer return={}, "
+                                           "pointer args={}, caller return {}B/float={}).",
+                                           std::filesystem::path{callee->second.identity.module}.filename().string(),
+                                           callee_rva, indirect_tail_candidate_count, relative_entry_candidate_count,
+                                           callee->second.abi.parameter_sizes.size(), callee->second.abi.return_size,
+                                           callee->second.abi.returns_float, callee->second.abi.returns_pointer,
+                                           callee_pointer_argument_count, owner_target.abi_plan->return_size,
+                                           owner_target.abi_plan->returns_float),
+                                       "Refresh the callback table's analyzed same-image ABI candidates."));
+                        return;
+                    }
+                    SnapshotCallbackMemoryView memory_view{*run.memory_cursor, *thread_view};
+                    const auto return_address = read_tail_jump_return_address(*thread_view);
+                    if (!return_address) {
+                        mark_invocation_unsupported(
+                            owner, diagnostic(core::SnapshotDiagnosticCode::ambiguous_call,
+                                              "TTD could not read the owning caller return address at an indirect tail "
+                                              "JMP boundary.",
+                                              "Regenerate from a trace with a readable Windows x64 entry stack."));
+                        return;
+                    }
+                    begin_mock_call(run, thread_identity, destination, *return_address, *thread_view, memory_view,
+                                    std::addressof(*planned_tail_call));
+                    return;
+                }
+            }
+        }
+
+        const auto entry = run.entries.find(destination);
         if (entry == run.entries.end())
             return;
         if (run.memory_cursor == nullptr)
             throw std::runtime_error("The process-wide TTD snapshot memory cursor is unavailable.");
-        const auto thread_identity = static_cast<std::uint32_t>(thread_view->GetThreadInfo().UniqueId);
-        const auto active_thread = run.active_by_thread.find(thread_identity);
-        const bool has_active_target = active_thread != run.active_by_thread.end() && !active_thread->second.empty();
         const bool recursive_target_event =
             has_active_target && std::ranges::any_of(active_thread->second, [&](const ActiveInvocation& invocation) {
                 return invocation.target_runtime_index == entry->second;
@@ -1755,11 +1839,6 @@ void __fastcall indirect_jump_callback(std::uintptr_t context, TTD::GuestAddress
         // The ordinary CALL/RET handler already owns recursive entries, so a matching JMP is not a new invocation.
         if (recursive_target_event)
             return;
-        const auto mock_thread = run.mock_calls_by_thread.find(thread_identity);
-        const bool inside_opaque_callee = mock_thread != run.mock_calls_by_thread.end() &&
-                                          !mock_thread->second.empty() &&
-                                          (!has_active_target || mock_thread->second.back().owner_invocation_id ==
-                                                                     active_thread->second.back().invocation_id);
         // A selected destination inside a modeled caller's own indirect tail call can still be captured, but the
         // caller frame has no separately observable return boundary and must not be emitted as a valid snapshot.
         if (has_active_target && !inside_opaque_callee)

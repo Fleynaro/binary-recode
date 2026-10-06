@@ -6,11 +6,11 @@
 - **SQLite projection:** `build/test-reports/project/projection.sqlite`
 - **Sampling seed:** `0x415243485f504531`
 - **Limits:** functions=50, decompilations=10, instructions=1000, sqlite_instructions=200, text_chars=100
-- **Load revision:** 664
-- **Analysis revision:** 666
+- **Load revision:** 649
+- **Analysis revision:** 651
 - **Analyzer profile:** full (35 registered)
 - **Entity profile:** missing references/data
-- **SQLite checkpoint:** 666
+- **SQLite checkpoint:** 651
 
 ## Pipeline
 
@@ -72,11 +72,11 @@
 
 ## In-Memory Projection
 
-- Revision: 666
+- Revision: 651
 - Functions: 34
-- Instructions: 564
+- Instructions: 550
 - Memory regions: 7
-- Symbols: 57
+- Symbols: 56
 - Data objects: 0
 
 ### Functions and Signatures
@@ -105,7 +105,7 @@
 | ram | 5368713648 | mutual_beta |  | false | false | decoded | 11 | ram:5368713648-5368713680 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713696 | switch_mode |  | false | false | decoded | 9 | ram:5368713696-5368713776 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713824 | sparse_mode |  | false | false | decoded | 13 | ram:5368713824-5368713862 | C source: undefined8 sparse_mode(int4 param_1) | blocks=6, thunk=<none>, variables=0 |
-| ram | 5368713872 | invoke_callback |  | false | false | decoded | 9 | ram:5368713872-5368713895 | <none> | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713872 | invoke_callback |  | false | false | decoded | 6 | ram:5368713872-5368713892 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713904 | update_entity |  | false | false | decoded | 19 | ram:5368713904-5368713962 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713984 | update_entity_pointer |  | false | false | decoded | 6 | ram:5368713984-5368713999 | C source: undefined8 update_entity_pointer(int8 param_1,int4 param_2) | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368714016 | snapshot_damage |  | false | false | decoded | 8 | ram:5368714016-5368714035 | C source: int4 snapshot_damage(int8 param_1,int4 param_2) | blocks=3, thunk=<none>, variables=0 |
@@ -120,7 +120,7 @@
 | ram | 5368715104 | update_packet_control_flags |  | false | false | decoded | 49 | ram:5368715104-5368715238 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368715248 | snapshot_eight_argument_callee |  | false | false | decoded | 8 | ram:5368715248-5368715273 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368715280 | snapshot_eight_argument_caller |  | false | false | decoded | 13 | ram:5368715280-5368715333 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368715344 | fixture_entry |  | false | false | decoded | 82 | ram:5368715344-5368715719 | <none> | blocks=9, thunk=<none>, variables=0 |
+| ram | 5368715344 | fixture_entry |  | false | false | decoded | 71 | ram:5368715344-5368715683 | <none> | blocks=3, thunk=<none>, variables=0 |
 
 ### SQLite Event Types
 
@@ -132,120 +132,120 @@
 | --- | --- |
 | AnalysisRunStateChanged | 2 |
 | FunctionStateChanged | 34 |
-| ListingStateChanged | 564 |
+| ListingStateChanged | 550 |
 | MemoryStateChanged | 7 |
 | ProjectCreated | 1 |
 | ProjectInputsChanged | 1 |
-| SymbolStateChanged | 57 |
+| SymbolStateChanged | 56 |
 
 ### SQLite Event Records
 
-- Total rows: 666
+- Total rows: 651
 - Rows shown: 100
 - Sampling: stable-random
 
 | Sequence | Event type | Service | Payload |
 | --- | --- | --- | --- |
-| 4 | MemoryStateChanged | pe_loader | id=memory-1;space=ram;start=5368713216;end=5368716799;name=.text;r=1;w=0;x=1; |
-| 6 | MemoryStateChanged | pe_loader | id=memory-3;space=ram;start=5368721408;end=5368721919;name=.data;r=1;w=1;x=0; |
+| 8 | MemoryStateChanged | pe_loader | id=memory-5;space=ram;start=5368729600;end=5368730623;name=.rsrc;r=1;w=0;x=0; |
 | 12 | SymbolStateChanged | symbol | id=export-3;address=5368713408;name=?combine@overload_fixture@@YAMMM@Z;namespace=;priority=0; |
-| 16 | SymbolStateChanged | symbol | id=export-7;address=5368714128;name=abort_path_two;namespace=;priority=0; |
-| 21 | SymbolStateChanged | symbol | id=export-12;address=5368718008;name=engine_au;namespace=;priority=0; |
-| 28 | SymbolStateChanged | symbol | id=export-19;address=5368721464;name=engine_global_ticks;namespace=;priority=0; |
-| 36 | SymbolStateChanged | symbol | id=export-27;address=5368721460;name=engine_state;namespace=;priority=0; |
-| 38 | SymbolStateChanged | symbol | id=export-29;address=5368714448;name=engine_tick;namespace=;priority=0; |
-| 53 | SymbolStateChanged | symbol | id=export-44;address=5368714416;name=shutdown_engine;namespace=;priority=0; |
-| 55 | SymbolStateChanged | symbol | id=export-46;address=5368715248;name=snapshot_eight_argument_callee;namespace=;priority=0; |
-| 58 | SymbolStateChanged | symbol | id=export-49;address=5368713696;name=switch_mode;namespace=;priority=0; |
-| 60 | SymbolStateChanged | symbol | id=export-51;address=5368713904;name=update_entity;namespace=;priority=0; |
-| 69 | ListingStateChanged | sleigh | id=instruction-ram-5368715350;space=ram;address=5368715350;length=4;mnemonic=SUB;assembly=RSP,0x6... |
-| 81 | ListingStateChanged | sleigh | id=instruction-ram-5368715412;space=ram;address=5368715412;length=3;mnemonic=MOV;assembly=RDX,RDI... |
-| 90 | ListingStateChanged | sleigh | id=instruction-ram-5368715439;space=ram;address=5368715439;length=3;mnemonic=CMP;assembly=EAX,0x1... |
-| 97 | ListingStateChanged | sleigh | id=instruction-ram-5368715469;space=ram;address=5368715469;length=6;mnemonic=MOV;assembly=EDX,dwo... |
-| 109 | ListingStateChanged | sleigh | id=instruction-ram-5368715523;space=ram;address=5368715523;length=8;mnemonic=MOV;assembly=dword p... |
-| 118 | ListingStateChanged | sleigh | id=instruction-ram-5368715575;space=ram;address=5368715575;length=2;mnemonic=XOR;assembly=EAX,ECX... |
-| 119 | ListingStateChanged | sleigh | id=instruction-ram-5368715577;space=ram;address=5368715577;length=3;mnemonic=MOV;assembly=R8,RDI;... |
-| 122 | ListingStateChanged | sleigh | id=instruction-ram-5368715591;space=ram;address=5368715591;length=4;mnemonic=LEA;assembly=EDX,[R9... |
-| 132 | ListingStateChanged | sleigh | id=instruction-ram-5368715636;space=ram;address=5368715636;length=5;mnemonic=CALL;assembly=0x1400... |
-| 140 | ListingStateChanged | sleigh | id=instruction-ram-5368715680;space=ram;address=5368715680;length=7;mnemonic=MOV;assembly=qword p... |
-| 142 | ListingStateChanged | sleigh | id=instruction-ram-5368715694;space=ram;address=5368715694;length=3;mnemonic=XOR;assembly=RAX,RDI... |
-| 144 | ListingStateChanged | sleigh | id=instruction-ram-5368715704;space=ram;address=5368715704;length=5;mnemonic=CALL;assembly=0x1400... |
-| 158 | FunctionStateChanged | sleigh | block.0.id=function-5368713392.block.0;block.0.instruction.0=5368713392;block.0.instruction.1=536... |
-| 163 | FunctionStateChanged | sleigh | block.0.id=function-5368713408.block.0;block.0.instruction.0=5368713408;block.0.instruction.1=536... |
-| 164 | ListingStateChanged | sleigh | id=instruction-ram-5368713360;space=ram;address=5368713360;length=3;mnemonic=LEA;assembly=EAX,[RC... |
-| 167 | ListingStateChanged | sleigh | id=instruction-ram-5368713375;space=ram;address=5368713375;length=1;mnemonic=RET;assembly=;bytes=... |
-| 185 | ListingStateChanged | sleigh | id=instruction-ram-5368714125;space=ram;address=5368714125;length=1;mnemonic=INT3;assembly=;bytes... |
-| 187 | ListingStateChanged | sleigh | id=instruction-ram-5368714127;space=ram;address=5368714127;length=1;mnemonic=INT3;assembly=;bytes... |
-| 192 | ListingStateChanged | sleigh | id=instruction-ram-5368714189;space=ram;address=5368714189;length=2;mnemonic=JZ;assembly=0x140001... |
-| 203 | ListingStateChanged | sleigh | id=instruction-ram-5368714220;space=ram;address=5368714220;length=1;mnemonic=INT3;assembly=;bytes... |
-| 221 | ListingStateChanged | sleigh | id=instruction-ram-5368714171;space=ram;address=5368714171;length=1;mnemonic=INT3;assembly=;bytes... |
-| 230 | ListingStateChanged | sleigh | id=instruction-ram-5368713472;space=ram;address=5368713472;length=6;mnemonic=XOR;assembly=ECX,0xf... |
-| 232 | ListingStateChanged | sleigh | id=instruction-ram-5368713484;space=ram;address=5368713484;length=2;mnemonic=MOV;assembly=EAX,ECX... |
-| 233 | ListingStateChanged | sleigh | id=instruction-ram-5368713486;space=ram;address=5368713486;length=1;mnemonic=RET;assembly=;bytes=... |
-| 255 | ListingStateChanged | sleigh | id=instruction-ram-5368714475;space=ram;address=5368714475;length=2;mnemonic=MOV;assembly=EAX,ECX... |
-| 272 | ListingStateChanged | sleigh | id=instruction-ram-5368714561;space=ram;address=5368714561;length=6;mnemonic=MOV;assembly=R9D,0x6... |
-| 278 | ListingStateChanged | sleigh | id=instruction-ram-5368714595;space=ram;address=5368714595;length=6;mnemonic=MOV;assembly=R9D,0x2... |
-| 282 | ListingStateChanged | sleigh | id=instruction-ram-5368714615;space=ram;address=5368714615;length=5;mnemonic=CALL;assembly=0x1400... |
-| 288 | ListingStateChanged | sleigh | id=instruction-ram-5368714643;space=ram;address=5368714643;length=5;mnemonic=LEA;assembly=RAX,[RS... |
-| 290 | ListingStateChanged | sleigh | id=instruction-ram-5368714653;space=ram;address=5368714653;length=3;mnemonic=AND;assembly=ECX,0x1... |
-| 302 | ListingStateChanged | sleigh | id=instruction-ram-5368714712;space=ram;address=5368714712;length=5;mnemonic=CALL;assembly=0x1400... |
-| 306 | ListingStateChanged | sleigh | id=instruction-ram-5368714730;space=ram;address=5368714730;length=2;mnemonic=MOV;assembly=EDX,EBP... |
-| 307 | ListingStateChanged | sleigh | id=instruction-ram-5368714732;space=ram;address=5368714732;length=5;mnemonic=CALL;assembly=0x1400... |
-| 311 | ListingStateChanged | sleigh | id=instruction-ram-5368714754;space=ram;address=5368714754;length=5;mnemonic=LEA;assembly=RCX,[RS... |
-| 316 | ListingStateChanged | sleigh | id=instruction-ram-5368714775;space=ram;address=5368714775;length=5;mnemonic=CALL;assembly=0x1400... |
-| 331 | ListingStateChanged | sleigh | id=instruction-ram-5368714843;space=ram;address=5368714843;length=5;mnemonic=CALL;assembly=0x1400... |
-| 334 | ListingStateChanged | sleigh | id=instruction-ram-5368714856;space=ram;address=5368714856;length=5;mnemonic=CALL;assembly=0x1400... |
-| 338 | ListingStateChanged | sleigh | id=instruction-ram-5368714871;space=ram;address=5368714871;length=2;mnemonic=MOV;assembly=ECX,EBP... |
-| 344 | ListingStateChanged | sleigh | id=instruction-ram-5368714897;space=ram;address=5368714897;length=4;mnemonic=MOVD;assembly=XMM0, ... |
-| 355 | ListingStateChanged | sleigh | id=instruction-ram-5368714936;space=ram;address=5368714936;length=8;mnemonic=MOVZX;assembly=ECX,b... |
-| 358 | ListingStateChanged | sleigh | id=instruction-ram-5368714951;space=ram;address=5368714951;length=2;mnemonic=ADD;assembly=EBX,ECX... |
-| 368 | ListingStateChanged | sleigh | id=instruction-ram-5368714981;space=ram;address=5368714981;length=6;mnemonic=MOV;assembly=dword p... |
-| 369 | ListingStateChanged | sleigh | id=instruction-ram-5368714987;space=ram;address=5368714987;length=7;mnemonic=MOV;assembly=RDX,qwo... |
-| 370 | ListingStateChanged | sleigh | id=instruction-ram-5368714994;space=ram;address=5368714994;length=2;mnemonic=MOV;assembly=ECX,EDI... |
-| 379 | ListingStateChanged | sleigh | id=instruction-ram-5368715039;space=ram;address=5368715039;length=5;mnemonic=LEA;assembly=RCX,[RS... |
-| 380 | ListingStateChanged | sleigh | id=instruction-ram-5368715044;space=ram;address=5368715044;length=5;mnemonic=CALL;assembly=0x1400... |
-| 405 | ListingStateChanged | sleigh | id=instruction-ram-5368713286;space=ram;address=5368713286;length=3;mnemonic=ADD;assembly=EAX,0x3... |
-| 407 | ListingStateChanged | sleigh | id=instruction-ram-5368713295;space=ram;address=5368713295;length=1;mnemonic=RET;assembly=;bytes=... |
-| 414 | ListingStateChanged | sleigh | id=instruction-ram-5368713872;space=ram;address=5368713872;length=2;mnemonic=PUSH;assembly=RBX;by... |
-| 433 | ListingStateChanged | sleigh | id=instruction-ram-5368713627;space=ram;address=5368713627;length=4;mnemonic=ADD;assembly=RSP,0x2... |
-| 434 | ListingStateChanged | sleigh | id=instruction-ram-5368713631;space=ram;address=5368713631;length=1;mnemonic=RET;assembly=;bytes=... |
-| 436 | ListingStateChanged | sleigh | id=instruction-ram-5368713648;space=ram;address=5368713648;length=4;mnemonic=SUB;assembly=RSP,0x2... |
-| 456 | FunctionStateChanged | sleigh | block.0.id=function-5368713520.block.0;block.0.instruction.0=5368713520;block.0.instruction.1=536... |
-| 458 | ListingStateChanged | sleigh | id=instruction-ram-5368713554;space=ram;address=5368713554;length=4;mnemonic=SUB;assembly=RSP,0x2... |
-| 473 | ListingStateChanged | sleigh | id=instruction-ram-5368714224;space=ram;address=5368714224;length=3;mnemonic=MOV;assembly=RAX,RSP... |
-| 478 | ListingStateChanged | sleigh | id=instruction-ram-5368714247;space=ram;address=5368714247;length=6;mnemonic=MOV;assembly=R9D,0x4... |
-| 487 | ListingStateChanged | sleigh | id=instruction-ram-5368714283;space=ram;address=5368714283;length=4;mnemonic=MOVUPS;assembly=xmmw... |
-| 494 | ListingStateChanged | sleigh | id=instruction-ram-5368714316;space=ram;address=5368714316;length=6;mnemonic=CALL;assembly=qword ... |
-| 497 | ListingStateChanged | sleigh | id=instruction-ram-5368714330;space=ram;address=5368714330;length=6;mnemonic=MOV;assembly=dword p... |
-| 510 | ListingStateChanged | sleigh | id=instruction-ram-5368714438;space=ram;address=5368714438;length=1;mnemonic=INT3;assembly=;bytes... |
-| 513 | ListingStateChanged | sleigh | id=instruction-ram-5368714441;space=ram;address=5368714441;length=1;mnemonic=INT3;assembly=;bytes... |
-| 517 | ListingStateChanged | sleigh | id=instruction-ram-5368714445;space=ram;address=5368714445;length=1;mnemonic=INT3;assembly=;bytes... |
-| 521 | ListingStateChanged | sleigh | id=instruction-ram-5368714016;space=ram;address=5368714016;length=3;mnemonic=TEST;assembly=RCX,RC... |
-| 529 | FunctionStateChanged | sleigh | block.0.id=function-5368714016.block.0;block.0.instruction.0=5368714016;block.0.instruction.1=536... |
-| 530 | ListingStateChanged | sleigh | id=instruction-ram-5368715248;space=ram;address=5368715248;length=3;mnemonic=LEA;assembly=EAX,[RC... |
-| 547 | ListingStateChanged | sleigh | id=instruction-ram-5368715318;space=ram;address=5368715318;length=4;mnemonic=MOV;assembly=dword p... |
-| 554 | ListingStateChanged | sleigh | id=instruction-ram-5368713827;space=ram;address=5368713827;length=2;mnemonic=JZ;assembly=0x140001... |
-| 558 | ListingStateChanged | sleigh | id=instruction-ram-5368713836;space=ram;address=5368713836;length=5;mnemonic=MOV;assembly=EAX,0x3... |
-| 561 | ListingStateChanged | sleigh | id=instruction-ram-5368713850;space=ram;address=5368713850;length=1;mnemonic=RET;assembly=;bytes=... |
-| 568 | ListingStateChanged | sleigh | id=instruction-ram-5368713699;space=ram;address=5368713699;length=2;mnemonic=JA;assembly=0x140001... |
-| 571 | ListingStateChanged | sleigh | id=instruction-ram-5368713711;space=ram;address=5368713711;length=7;mnemonic=MOV;assembly=ECX,dwo... |
-| 580 | ListingStateChanged | sleigh | id=instruction-ram-5368714369;space=ram;address=5368714369;length=6;mnemonic=CALL;assembly=qword ... |
-| 581 | ListingStateChanged | sleigh | id=instruction-ram-5368714375;space=ram;address=5368714375;length=7;mnemonic=MOV;assembly=RCX,qwo... |
-| 588 | ListingStateChanged | sleigh | id=instruction-ram-5368713904;space=ram;address=5368713904;length=5;mnemonic=MOV;assembly=qword p... |
-| 591 | ListingStateChanged | sleigh | id=instruction-ram-5368713914;space=ram;address=5368713914;length=3;mnemonic=MOV;assembly=RAX,qwo... |
-| 597 | ListingStateChanged | sleigh | id=instruction-ram-5368713930;space=ram;address=5368713930;length=3;mnemonic=CALL;assembly=qword ... |
-| 615 | ListingStateChanged | sleigh | id=instruction-ram-5368715104;space=ram;address=5368715104;length=3;mnemonic=MOV;assembly=R10,RCX... |
-| 619 | ListingStateChanged | sleigh | id=instruction-ram-5368715114;space=ram;address=5368715114;length=1;mnemonic=RET;assembly=;bytes=... |
-| 623 | ListingStateChanged | sleigh | id=instruction-ram-5368715123;space=ram;address=5368715123;length=3;mnemonic=MOV;assembly=ECX,R8D... |
-| 627 | ListingStateChanged | sleigh | id=instruction-ram-5368715135;space=ram;address=5368715135;length=2;mnemonic=OR;assembly=ECX,EAX;... |
-| 631 | ListingStateChanged | sleigh | id=instruction-ram-5368715147;space=ram;address=5368715147;length=2;mnemonic=OR;assembly=ECX,EAX;... |
-| 640 | ListingStateChanged | sleigh | id=instruction-ram-5368715174;space=ram;address=5368715174;length=3;mnemonic=SHR;assembly=EAX,0x8... |
-| 642 | ListingStateChanged | sleigh | id=instruction-ram-5368715180;space=ram;address=5368715180;length=3;mnemonic=MOVZX;assembly=EAX,A... |
-| 644 | ListingStateChanged | sleigh | id=instruction-ram-5368715185;space=ram;address=5368715185;length=2;mnemonic=SHR;assembly=ECX,0x1... |
-| 649 | ListingStateChanged | sleigh | id=instruction-ram-5368715199;space=ram;address=5368715199;length=2;mnemonic=ADD;assembly=EDX,EAX... |
-| 656 | ListingStateChanged | sleigh | id=instruction-ram-5368715218;space=ram;address=5368715218;length=3;mnemonic=SHR;assembly=EAX,0x4... |
-| 660 | ListingStateChanged | sleigh | id=instruction-ram-5368715230;space=ram;address=5368715230;length=2;mnemonic=ADD;assembly=EAX,ECX... |
-| 663 | ListingStateChanged | sleigh | id=instruction-ram-5368715238;space=ram;address=5368715238;length=1;mnemonic=RET;assembly=;bytes=... |
+| 13 | SymbolStateChanged | symbol | id=export-4;address=5368713360;name=?scale@Calculator@demangle_fixture@@SAHH@Z;namespace=;priorit... |
+| 15 | SymbolStateChanged | symbol | id=export-6;address=5368714176;name=abort_path_three;namespace=;priority=0; |
+| 17 | SymbolStateChanged | symbol | id=export-8;address=5368713440;name=callback_add;namespace=;priority=0; |
+| 18 | SymbolStateChanged | symbol | id=export-9;address=5368713472;name=callback_mask;namespace=;priority=0; |
+| 28 | SymbolStateChanged | symbol | id=export-19;address=5368721456;name=engine_global_ticks;namespace=;priority=0; |
+| 31 | SymbolStateChanged | symbol | id=export-22;address=5368717856;name=engine_png;namespace=;priority=0; |
+| 36 | SymbolStateChanged | symbol | id=export-27;address=5368717776;name=engine_table_sentinel;namespace=;priority=0; |
+| 38 | SymbolStateChanged | symbol | id=export-29;address=5368717448;name=engine_unterminated;namespace=;priority=0; |
+| 53 | SymbolStateChanged | symbol | id=export-44;address=5368714016;name=snapshot_damage;namespace=;priority=0; |
+| 54 | SymbolStateChanged | symbol | id=export-45;address=5368715248;name=snapshot_eight_argument_callee;namespace=;priority=0; |
+| 60 | SymbolStateChanged | symbol | id=export-51;address=5368713984;name=update_entity_pointer;namespace=;priority=0; |
+| 68 | ListingStateChanged | sleigh | id=instruction-ram-5368715350;space=ram;address=5368715350;length=4;mnemonic=SUB;assembly=RSP,0x6... |
+| 81 | ListingStateChanged | sleigh | id=instruction-ram-5368715415;space=ram;address=5368715415;length=5;mnemonic=CALL;assembly=0x1400... |
+| 89 | ListingStateChanged | sleigh | id=instruction-ram-5368715453;space=ram;address=5368715453;length=6;mnemonic=MOV;assembly=ECX,dwo... |
+| 94 | ListingStateChanged | sleigh | id=instruction-ram-5368715472;space=ram;address=5368715472;length=2;mnemonic=JC;assembly=0x140001... |
+| 108 | ListingStateChanged | sleigh | id=instruction-ram-5368715544;space=ram;address=5368715544;length=5;mnemonic=LEA;assembly=RCX,[RS... |
+| 116 | ListingStateChanged | sleigh | id=instruction-ram-5368715585;space=ram;address=5368715585;length=5;mnemonic=MOV;assembly=EDX,0x7... |
+| 119 | ListingStateChanged | sleigh | id=instruction-ram-5368715594;space=ram;address=5368715594;length=6;mnemonic=MOV;assembly=dword p... |
+| 131 | ListingStateChanged | sleigh | id=instruction-ram-5368715661;space=ram;address=5368715661;length=7;mnemonic=MOV;assembly=qword p... |
+| 139 | ListingStateChanged | sleigh | id=instruction-ram-5368713332;space=ram;address=5368713332;length=6;mnemonic=MOV;assembly=dword p... |
+| 141 | ListingStateChanged | sleigh | id=instruction-ram-5368713344;space=ram;address=5368713344;length=1;mnemonic=RET;assembly=;bytes=... |
+| 156 | FunctionStateChanged | sleigh | block.0.id=function-5368713360.block.0;block.0.instruction.0=5368713360;block.0.instruction.1=536... |
+| 161 | ListingStateChanged | sleigh | id=instruction-ram-5368714095;space=ram;address=5368714095;length=6;mnemonic=MOV;assembly=EAX,dwo... |
+| 163 | ListingStateChanged | sleigh | id=instruction-ram-5368714103;space=ram;address=5368714103;length=6;mnemonic=MOV;assembly=dword p... |
+| 182 | ListingStateChanged | sleigh | id=instruction-ram-5368714197;space=ram;address=5368714197;length=3;mnemonic=ADD;assembly=EAX,0x3... |
+| 184 | ListingStateChanged | sleigh | id=instruction-ram-5368714206;space=ram;address=5368714206;length=4;mnemonic=ADD;assembly=RSP,0x2... |
+| 189 | ListingStateChanged | sleigh | id=instruction-ram-5368714218;space=ram;address=5368714218;length=1;mnemonic=INT3;assembly=;bytes... |
+| 199 | ListingStateChanged | sleigh | id=instruction-ram-5368714141;space=ram;address=5368714141;length=2;mnemonic=JZ;assembly=0x140001... |
+| 217 | FunctionStateChanged | sleigh | block.0.id=function-5368713440.block.0;block.0.instruction.0=5368713440;block.0.instruction.1=536... |
+| 227 | ListingStateChanged | sleigh | id=instruction-ram-5368714048;space=ram;address=5368714048;length=2;mnemonic=NOP;assembly=;bytes=... |
+| 228 | ListingStateChanged | sleigh | id=instruction-ram-5368714050;space=ram;address=5368714050;length=6;mnemonic=MOV;assembly=EAX,dwo... |
+| 250 | ListingStateChanged | sleigh | id=instruction-ram-5368714513;space=ram;address=5368714513;length=2;mnemonic=MOV;assembly=EDI,ECX... |
+| 266 | ListingStateChanged | sleigh | id=instruction-ram-5368714595;space=ram;address=5368714595;length=6;mnemonic=MOV;assembly=R9D,0x2... |
+| 273 | ListingStateChanged | sleigh | id=instruction-ram-5368714630;space=ram;address=5368714630;length=6;mnemonic=MOV;assembly=R8D,0x1... |
+| 276 | ListingStateChanged | sleigh | id=instruction-ram-5368714643;space=ram;address=5368714643;length=5;mnemonic=LEA;assembly=RAX,[RS... |
+| 283 | ListingStateChanged | sleigh | id=instruction-ram-5368714676;space=ram;address=5368714676;length=5;mnemonic=CALL;assembly=0x1400... |
+| 284 | ListingStateChanged | sleigh | id=instruction-ram-5368714681;space=ram;address=5368714681;length=5;mnemonic=MOV;assembly=EDX,0x5... |
+| 285 | ListingStateChanged | sleigh | id=instruction-ram-5368714686;space=ram;address=5368714686;length=5;mnemonic=LEA;assembly=RCX,[RS... |
+| 297 | ListingStateChanged | sleigh | id=instruction-ram-5368714744;space=ram;address=5368714744;length=5;mnemonic=LEA;assembly=RCX,[RS... |
+| 300 | ListingStateChanged | sleigh | id=instruction-ram-5368714759;space=ram;address=5368714759;length=3;mnemonic=MOV;assembly=R13D,EA... |
+| 301 | ListingStateChanged | sleigh | id=instruction-ram-5368714762;space=ram;address=5368714762;length=5;mnemonic=CALL;assembly=0x1400... |
+| 305 | ListingStateChanged | sleigh | id=instruction-ram-5368714780;space=ram;address=5368714780;length=7;mnemonic=MOV;assembly=EDX,dwo... |
+| 309 | ListingStateChanged | sleigh | id=instruction-ram-5368714797;space=ram;address=5368714797;length=6;mnemonic=MOV;assembly=R8D,0x5... |
+| 325 | ListingStateChanged | sleigh | id=instruction-ram-5368714866;space=ram;address=5368714866;length=5;mnemonic=CALL;assembly=0x1400... |
+| 327 | ListingStateChanged | sleigh | id=instruction-ram-5368714873;space=ram;address=5368714873;length=2;mnemonic=MOV;assembly=ESI,EAX... |
+| 331 | ListingStateChanged | sleigh | id=instruction-ram-5368714889;space=ram;address=5368714889;length=8;mnemonic=MOVSS;assembly=XMM1,... |
+| 336 | ListingStateChanged | sleigh | id=instruction-ram-5368714911;space=ram;address=5368714911;length=3;mnemonic=MOV;assembly=ECX,R12... |
+| 348 | ListingStateChanged | sleigh | id=instruction-ram-5368714958;space=ram;address=5368714958;length=2;mnemonic=ADD;assembly=EBX,ECX... |
+| 350 | ListingStateChanged | sleigh | id=instruction-ram-5368714966;space=ram;address=5368714966;length=2;mnemonic=ADD;assembly=EDI,EBX... |
+| 359 | ListingStateChanged | sleigh | id=instruction-ram-5368714996;space=ram;address=5368714996;length=3;mnemonic=ADD;assembly=RDX,RCX... |
+| 361 | ListingStateChanged | sleigh | id=instruction-ram-5368715004;space=ram;address=5368715004;length=7;mnemonic=MOV;assembly=qword p... |
+| 362 | ListingStateChanged | sleigh | id=instruction-ram-5368715011;space=ram;address=5368715011;length=5;mnemonic=CALL;assembly=0x1400... |
+| 371 | ListingStateChanged | sleigh | id=instruction-ram-5368715059;space=ram;address=5368715059;length=8;mnemonic=MOVAPS;assembly=XMM6... |
+| 372 | ListingStateChanged | sleigh | id=instruction-ram-5368715067;space=ram;address=5368715067;length=7;mnemonic=ADD;assembly=RSP,0xd... |
+| 396 | FunctionStateChanged | sleigh | block.0.id=function-5368713280.block.0;block.0.instruction.0=5368713280;block.0.instruction.1=536... |
+| 398 | ListingStateChanged | sleigh | id=instruction-ram-5368713318;space=ram;address=5368713318;length=3;mnemonic=ADD;assembly=EAX,0x4... |
+| 405 | ListingStateChanged | sleigh | id=instruction-ram-5368713884;space=ram;address=5368713884;length=4;mnemonic=MOV;assembly=RAX,qwo... |
+| 424 | ListingStateChanged | sleigh | id=instruction-ram-5368713656;space=ram;address=5368713656;length=5;mnemonic=MOV;assembly=EAX,0x3... |
+| 425 | ListingStateChanged | sleigh | id=instruction-ram-5368713661;space=ram;address=5368713661;length=4;mnemonic=ADD;assembly=RSP,0x2... |
+| 426 | ListingStateChanged | sleigh | id=instruction-ram-5368713665;space=ram;address=5368713665;length=1;mnemonic=RET;assembly=;bytes=... |
+| 446 | ListingStateChanged | sleigh | id=instruction-ram-5368713563;space=ram;address=5368713563;length=2;mnemonic=JG;assembly=0x140001... |
+| 448 | ListingStateChanged | sleigh | id=instruction-ram-5368713570;space=ram;address=5368713570;length=4;mnemonic=ADD;assembly=RSP,0x2... |
+| 463 | ListingStateChanged | sleigh | id=instruction-ram-5368714247;space=ram;address=5368714247;length=6;mnemonic=MOV;assembly=R9D,0x4... |
+| 468 | ListingStateChanged | sleigh | id=instruction-ram-5368714267;space=ram;address=5368714267;length=4;mnemonic=MOVUPS;assembly=xmmw... |
+| 476 | ListingStateChanged | sleigh | id=instruction-ram-5368714304;space=ram;address=5368714304;length=2;mnemonic=XOR;assembly=ECX,ECX... |
+| 483 | ListingStateChanged | sleigh | id=instruction-ram-5368714336;space=ram;address=5368714336;length=7;mnemonic=ADD;assembly=RSP,0xa... |
+| 484 | ListingStateChanged | sleigh | id=instruction-ram-5368714343;space=ram;address=5368714343;length=1;mnemonic=RET;assembly=;bytes=... |
+| 486 | ListingStateChanged | sleigh | id=instruction-ram-5368714416;space=ram;address=5368714416;length=4;mnemonic=SUB;assembly=RSP,0x2... |
+| 499 | ListingStateChanged | sleigh | id=instruction-ram-5368714442;space=ram;address=5368714442;length=1;mnemonic=INT3;assembly=;bytes... |
+| 501 | ListingStateChanged | sleigh | id=instruction-ram-5368714444;space=ram;address=5368714444;length=1;mnemonic=INT3;assembly=;bytes... |
+| 506 | ListingStateChanged | sleigh | id=instruction-ram-5368714016;space=ram;address=5368714016;length=3;mnemonic=TEST;assembly=RCX,RC... |
+| 510 | ListingStateChanged | sleigh | id=instruction-ram-5368714027;space=ram;address=5368714027;length=3;mnemonic=MOV;assembly=EAX,dwo... |
+| 517 | ListingStateChanged | sleigh | id=instruction-ram-5368715254;space=ram;address=5368715254;length=3;mnemonic=ADD;assembly=EAX,R9D... |
+| 518 | ListingStateChanged | sleigh | id=instruction-ram-5368715257;space=ram;address=5368715257;length=4;mnemonic=ADD;assembly=EAX,dwo... |
+| 534 | ListingStateChanged | sleigh | id=instruction-ram-5368715327;space=ram;address=5368715327;length=2;mnemonic=INC;assembly=EAX;byt... |
+| 542 | ListingStateChanged | sleigh | id=instruction-ram-5368713834;space=ram;address=5368713834;length=2;mnemonic=XOR;assembly=EDX,EDX... |
+| 545 | ListingStateChanged | sleigh | id=instruction-ram-5368713847;space=ram;address=5368713847;length=3;mnemonic=CMOVNZ;assembly=EAX,... |
+| 549 | ListingStateChanged | sleigh | id=instruction-ram-5368713857;space=ram;address=5368713857;length=5;mnemonic=MOV;assembly=EAX,0x1... |
+| 555 | ListingStateChanged | sleigh | id=instruction-ram-5368713704;space=ram;address=5368713704;length=7;mnemonic=LEA;assembly=RDX,[0x... |
+| 558 | ListingStateChanged | sleigh | id=instruction-ram-5368713721;space=ram;address=5368713721;length=2;mnemonic=JMP;assembly=RCX;byt... |
+| 567 | ListingStateChanged | sleigh | id=instruction-ram-5368714382;space=ram;address=5368714382;length=2;mnemonic=MOV;assembly=EAX,EAX... |
+| 568 | ListingStateChanged | sleigh | id=instruction-ram-5368714384;space=ram;address=5368714384;length=3;mnemonic=ADD;assembly=RCX,RAX... |
+| 575 | ListingStateChanged | sleigh | id=instruction-ram-5368713910;space=ram;address=5368713910;length=4;mnemonic=SUB;assembly=RSP,0x2... |
+| 577 | ListingStateChanged | sleigh | id=instruction-ram-5368713917;space=ram;address=5368713917;length=3;mnemonic=MOV;assembly=RBX,RCX... |
+| 584 | ListingStateChanged | sleigh | id=instruction-ram-5368713939;space=ram;address=5368713939;length=5;mnemonic=MOV;assembly=RBX,qwo... |
+| 601 | ListingStateChanged | sleigh | id=instruction-ram-5368715107;space=ram;address=5368715107;length=3;mnemonic=TEST;assembly=RCX,RC... |
+| 605 | ListingStateChanged | sleigh | id=instruction-ram-5368715115;space=ram;address=5368715115;length=3;mnemonic=MOV;assembly=R9D,dwo... |
+| 609 | ListingStateChanged | sleigh | id=instruction-ram-5368715126;space=ram;address=5368715126;length=3;mnemonic=AND;assembly=ECX,0xf... |
+| 613 | ListingStateChanged | sleigh | id=instruction-ram-5368715137;space=ram;address=5368715137;length=3;mnemonic=MOV;assembly=EAX,R9D... |
+| 617 | ListingStateChanged | sleigh | id=instruction-ram-5368715149;space=ram;address=5368715149;length=3;mnemonic=MOV;assembly=EAX,R9D... |
+| 625 | ListingStateChanged | sleigh | id=instruction-ram-5368715174;space=ram;address=5368715174;length=3;mnemonic=SHR;assembly=EAX,0x8... |
+| 628 | ListingStateChanged | sleigh | id=instruction-ram-5368715183;space=ram;address=5368715183;length=2;mnemonic=ADD;assembly=EDX,EAX... |
+| 629 | ListingStateChanged | sleigh | id=instruction-ram-5368715185;space=ram;address=5368715185;length=2;mnemonic=SHR;assembly=ECX,0x1... |
+| 635 | ListingStateChanged | sleigh | id=instruction-ram-5368715201;space=ram;address=5368715201;length=3;mnemonic=MOV;assembly=EAX,R9D... |
+| 641 | ListingStateChanged | sleigh | id=instruction-ram-5368715218;space=ram;address=5368715218;length=3;mnemonic=SHR;assembly=EAX,0x4... |
+| 645 | ListingStateChanged | sleigh | id=instruction-ram-5368715230;space=ram;address=5368715230;length=2;mnemonic=ADD;assembly=EAX,ECX... |
+| 646 | ListingStateChanged | sleigh | id=instruction-ram-5368715232;space=ram;address=5368715232;length=3;mnemonic=ADD;assembly=EAX,R9D... |
+| 648 | ListingStateChanged | sleigh | id=instruction-ram-5368715238;space=ram;address=5368715238;length=1;mnemonic=RET;assembly=;bytes=... |
 
 ### SQLite Memory Regions
 
@@ -257,7 +257,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | ram | 5368709120 | 5368710143 | Headers | 1 | 0 | 0 |
 | ram | 5368713216 | 5368716799 | .text | 1 | 0 | 1 |
-| ram | 5368717312 | 5368721407 | .rdata | 1 | 0 | 0 |
+| ram | 5368717312 | 5368720895 | .rdata | 1 | 0 | 0 |
 | ram | 5368721408 | 5368721919 | .data | 1 | 1 | 0 |
 | ram | 5368725504 | 5368726015 | .pdata | 1 | 0 | 0 |
 | ram | 5368729600 | 5368730623 | .rsrc | 1 | 0 | 0 |
@@ -289,7 +289,7 @@
 | ram | 5368713648 | 5368713680 | mutual_beta | decoded | sleigh |
 | ram | 5368713696 | 5368713776 | switch_mode | decoded | sleigh |
 | ram | 5368713824 | 5368713862 | sparse_mode | decoded | sleigh |
-| ram | 5368713872 | 5368713895 | invoke_callback | decoded | sleigh |
+| ram | 5368713872 | 5368713892 | invoke_callback | decoded | sleigh |
 | ram | 5368713904 | 5368713962 | update_entity | decoded | sleigh |
 | ram | 5368713984 | 5368713999 | update_entity_pointer | decoded | sleigh |
 | ram | 5368714016 | 5368714035 | snapshot_damage | decoded | sleigh |
@@ -304,221 +304,221 @@
 | ram | 5368715104 | 5368715238 | update_packet_control_flags | decoded | sleigh |
 | ram | 5368715248 | 5368715273 | snapshot_eight_argument_callee | decoded | sleigh |
 | ram | 5368715280 | 5368715333 | snapshot_eight_argument_caller | decoded | sleigh |
-| ram | 5368715344 | 5368715719 | fixture_entry | decoded | sleigh |
+| ram | 5368715344 | 5368715683 | fixture_entry | decoded | sleigh |
 
 ### SQLite Instructions
 
-- Total rows: 564
+- Total rows: 550
 - Rows shown: 200
 - Sampling: stable-random
 
 | Space | Address | Length | Mnemonic | Assembly | Bytes | Mask | Flow | Fallthrough | Terminal | Target | P-code | Producer | Metadata |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | ram | 5368713222 | 3 | ADD | EAX,0x11 | 83c011 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713225 | 6 | MOV | dword ptr [0x140003034],EAX | 890525200000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713248 | 6 | MOV | EAX,dword ptr [0x140003034] | 8b050e200000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713286 | 3 | ADD | EAX,0x33 | 83c033 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713289 | 6 | MOV | dword ptr [0x140003034],EAX | 8905e51f0000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713225 | 6 | MOV | dword ptr [0x14000302c],EAX | 89051d200000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713280 | 6 | MOV | EAX,dword ptr [0x14000302c] | 8b05e61f0000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713289 | 6 | MOV | dword ptr [0x14000302c],EAX | 8905dd1f0000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368713318 | 3 | ADD | EAX,0x44 | 83c044 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713338 | 6 | MOV | EAX,dword ptr [0x140003034] | 8b05b41f0000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713344 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
 | ram | 5368713360 | 3 | LEA | EAX,[RCX + RCX*0x2] | 8d0449 | ffc700 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713363 | 6 | MOV | dword ptr [0x140003034],EAX | 89059b1f0000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713416 | 4 | ADDSS | XMM0, XMM0 | f30f58c0 | ffffffc0 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368713420 | 4 | ADDSS | XMM0, XMM1 | f30f58c1 | ffffffc0 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713424 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
 | ram | 5368713443 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
 | ram | 5368713456 | 3 | ROL | ECX,0x3 | c1c103 | fff800 | 0 | 1 | 0 |  | 24 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713459 | 2 | MOV | EAX,ECX | 8bc1 | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368713472 | 6 | XOR | ECX,0xffa5a5a5 | 81f1a5a5a5ff | fff800000000 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713478 | 6 | AND | ECX,0xffffff | 81e1ffffff00 | fff800000000 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368713507 | 2 | ADD | EAX,ECX | 03c1 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713509 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
 | ram | 5368713528 | 8 | MULSS | XMM1, dword ptr [0x140002134] | f30f590df40f0000 | ffffffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368713536 | 4 | ADDSS | XMM0, XMM1 | f30f58c1 | ffffffc0 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368713540 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
-| ram | 5368713552 | 2 | PUSH | RBX | 4053 | f8f8 | 0 | 1 | 0 |  | 3 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
 | ram | 5368713570 | 4 | ADD | RSP,0x20 | 4883c420 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713574 | 1 | POP | RBX | 5b | f8 | 0 | 1 | 0 |  | 4 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
-| ram | 5368713604 | 2 | TEST | ECX,ECX | 85c9 | ffc0 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713578 | 5 | CALL | 0x140001150 | e8e1ffffff | ff00000000 | 4 | 1 | 0 | 5368713552 | 3 | sleigh | operands=1, flow=4, target=5368713552, pcode=0 |
 | ram | 5368713608 | 5 | MOV | EAX,0x2 | b802000000 | f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368713613 | 4 | ADD | RSP,0x28 | 4883c428 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713666 | 2 | DEC | ECX | ffc9 | fff8 | 0 | 1 | 0 |  | 9 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
-| ram | 5368713673 | 3 | ADD | EAX,0x2 | 83c002 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713696 | 3 | CMP | ECX,0x7 | 83f907 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713704 | 7 | LEA | RDX,[0x140000000] | 488d1511eeffff | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713711 | 7 | MOV | ECX,dword ptr [RDX + RAX*0x4 + 0x1234] | 8b8c8234120000 | ffc70000000000 | 0 | 1 | 0 |  | 6 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713771 | 5 | MOV | EAX,0xffffffff | b8ffffffff | f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713652 | 2 | TEST | ECX,ECX | 85c9 | ffc0 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713661 | 4 | ADD | RSP,0x28 | 4883c428 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713665 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
+| ram | 5368713680 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
+| ram | 5368713699 | 2 | JA | 0x14000122b | 7746 | ff00 | 2 | 1 | 0 | 5368713771 | 3 | sleigh | operands=1, flow=2, target=5368713771, pcode=0 |
+| ram | 5368713718 | 3 | ADD | RCX,RDX | 4803ca | f8ffc0 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713721 | 2 | JMP | RCX | ffe1 | fff8 | 5 | 0 | 1 |  | 1 | sleigh | operands=1, flow=5, target=<none>, pcode=0 |
 | ram | 5368713827 | 2 | JZ | 0x140001281 | 741c | ff00 | 2 | 1 | 0 | 5368713857 | 1 | sleigh | operands=1, flow=2, target=5368713857, pcode=0 |
-| ram | 5368713847 | 3 | CMOVNZ | EAX,EDX | 0f45c2 | ffffc0 | 2 | 1 | 0 | 5368713850 | 6 | sleigh | operands=2, flow=2, target=5368713850, pcode=0 |
+| ram | 5368713836 | 5 | MOV | EAX,0x3 | b803000000 | f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713850 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
+| ram | 5368713856 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
 | ram | 5368713862 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
-| ram | 5368713874 | 4 | SUB | RSP,0x20 | 4883ec20 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713888 | 2 | ADD | EAX,EBX | 03c3 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713904 | 5 | MOV | qword ptr [RSP + 0x8],RBX | 48895c2408 | f8ffc73800 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713909 | 1 | PUSH | RDI | 57 | f8 | 0 | 1 | 0 |  | 3 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
-| ram | 5368713928 | 2 | MOV | EDI,EAX | 8bf8 | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713872 | 2 | MOV | EAX,ECX | 8bc1 | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713881 | 3 | AND | EAX,0x3 | 83e003 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713884 | 4 | MOV | RAX,qword ptr [RCX + RAX*0x8] | 488b04c1 | f8ffc700 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713890 | 3 | JMP | RAX | 48ffe0 | f8fff8 | 5 | 0 | 1 |  | 1 | sleigh | operands=1, flow=5, target=<none>, pcode=0 |
+| ram | 5368713910 | 4 | SUB | RSP,0x20 | 4883ec20 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368713930 | 3 | CALL | qword ptr [RDX + 0x8] | ff5208 | fff800 | 6 | 1 | 0 |  | 6 | sleigh | operands=1, flow=6, target=<none>, pcode=0 |
-| ram | 5368713933 | 6 | MOV | EDX,dword ptr [0x140003034] | 8b15611d0000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713933 | 6 | MOV | EDX,dword ptr [0x14000302c] | 8b15591d0000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368713939 | 5 | MOV | RBX,qword ptr [RSP + 0x30] | 488b5c2430 | f8ffc73800 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368713944 | 3 | MOVSX | ECX,byte ptr [RAX] | 0fbe08 | ffffc0 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368713947 | 2 | MOV | EAX,EDI | 8bc7 | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368713949 | 2 | XOR | EDX,ECX | 33d1 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713957 | 4 | ADD | RSP,0x20 | 4883c420 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368713961 | 1 | POP | RDI | 5f | f8 | 0 | 1 | 0 |  | 4 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
+| ram | 5368713951 | 6 | MOV | dword ptr [0x14000302c],EDX | 8915471d0000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368713962 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
 | ram | 5368713987 | 2 | JNZ | 0x140001309 | 7504 | ff00 | 2 | 1 | 0 | 5368713993 | 2 | sleigh | operands=1, flow=2, target=5368713993, pcode=0 |
-| ram | 5368713993 | 2 | INC | EDX | ffc2 | fff8 | 0 | 1 | 0 |  | 9 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
 | ram | 5368713995 | 5 | JMP | 0x1400012b0 | e9a0ffffff | ff00000000 | 1 | 0 | 1 | 5368713904 | 1 | sleigh | operands=1, flow=1, target=5368713904, pcode=0 |
-| ram | 5368714027 | 3 | MOV | EAX,dword ptr [RCX + 0x18] | 8b4118 | ffc000 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714019 | 2 | JNZ | 0x14000132b | 7506 | ff00 | 2 | 1 | 0 | 5368714027 | 2 | sleigh | operands=1, flow=2, target=5368714027, pcode=0 |
 | ram | 5368714035 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
 | ram | 5368714048 | 2 | NOP |  | 6690 | ffff | 0 | 1 | 0 |  | 0 | sleigh | operands=0, flow=0, target=<none>, pcode=0 |
+| ram | 5368714050 | 6 | MOV | EAX,dword ptr [0x14000302c] | 8b05e41c0000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714056 | 5 | XOR | EAX,0xdeadbeef | 35efbeadde | ff00000000 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714061 | 6 | MOV | dword ptr [0x140003034],EAX | 8905e11c0000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714080 | 4 | SUB | RSP,0x28 | 4883ec28 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714084 | 6 | MOV | EAX,dword ptr [0x140003000] | 8b05961c0000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714101 | 2 | INC | EAX | ffc0 | fff8 | 0 | 1 | 0 |  | 9 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
-| ram | 5368714109 | 4 | ADD | RSP,0x28 | 4883c428 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714121 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
-| ram | 5368714122 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
+| ram | 5368714113 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
+| ram | 5368714120 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
+| ram | 5368714123 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
+| ram | 5368714124 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
+| ram | 5368714141 | 2 | JZ | 0x1400013b3 | 7414 | ff00 | 2 | 1 | 0 | 5368714163 | 1 | sleigh | operands=1, flow=2, target=5368714163, pcode=0 |
 | ram | 5368714158 | 4 | ADD | RSP,0x28 | 4883c428 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714162 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
 | ram | 5368714169 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
-| ram | 5368714171 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
-| ram | 5368714174 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
-| ram | 5368714180 | 6 | MOV | EAX,dword ptr [0x140003000] | 8b05361c0000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714200 | 6 | MOV | dword ptr [0x140003034],EAX | 8905561c0000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714211 | 5 | CALL | 0x140001340 | e858ffffff | ff00000000 | 4 | 1 | 0 | 5368714048 | 3 | sleigh | operands=1, flow=4, target=5368714048, pcode=0 |
+| ram | 5368714173 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
+| ram | 5368714175 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
+| ram | 5368714206 | 4 | ADD | RSP,0x28 | 4883c428 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714210 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
+| ram | 5368714224 | 3 | MOV | RAX,RSP | 488bc4 | f8ffc0 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714234 | 3 | XORPS | XMM0, XMM0 | 0f57c0 | ffffc0 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714237 | 5 | LEA | R8,[RSP + 0x20] | 4c8d442420 | f8ffc73800 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714247 | 6 | MOV | R9D,0x40 | 41b940000000 | f8f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714283 | 4 | MOVUPS | xmmword ptr [RAX + -0x18], XMM0 | 0f1140e8 | ffffc000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714253 | 2 | XOR | ECX,ECX | 33c9 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714287 | 6 | CALL | qword ptr [0x140002020] | ff15eb0b0000 | ffff00000000 | 6 | 1 | 0 |  | 4 | sleigh | operands=1, flow=6, target=<none>, pcode=0 |
-| ram | 5368714304 | 2 | XOR | ECX,ECX | 33c9 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714312 | 4 | LEA | EDX,[R9 + 0x26] | 418d5126 | f8ffc000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714356 | 7 | LEA | RCX,[0x140002030] | 488d0db50b0000 | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714394 | 4 | ADD | RSP,0x28 | 4883c428 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714398 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
-| ram | 5368714416 | 4 | SUB | RSP,0x28 | 4883ec28 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714293 | 6 | MOV | R9D,0x40 | 41b940000000 | f8f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714316 | 6 | CALL | qword ptr [0x140002020] | ff15ce0b0000 | ffff00000000 | 6 | 1 | 0 |  | 4 | sleigh | operands=1, flow=6, target=<none>, pcode=0 |
+| ram | 5368714343 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
+| ram | 5368714384 | 3 | ADD | RCX,RAX | 4803c8 | f8ffc0 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714387 | 7 | MOV | qword ptr [0x140003030],RCX | 48890d961b0000 | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714420 | 6 | MOV | ECX,dword ptr [0x14000302c] | 8b0d721b0000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714434 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
-| ram | 5368714439 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
+| ram | 5368714437 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
+| ram | 5368714440 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
 | ram | 5368714441 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
 | ram | 5368714443 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
+| ram | 5368714444 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
 | ram | 5368714445 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
 | ram | 5368714446 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
 | ram | 5368714447 | 1 | INT3 |  | cc | ff | 6 | 1 | 0 |  | 3 | sleigh | operands=0, flow=6, target=<none>, pcode=0 |
-| ram | 5368714448 | 5 | MOV | qword ptr [RSP + 0x10],RBX | 48895c2410 | f8ffc73800 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714453 | 4 | MOV | dword ptr [RSP + 0x8],ECX | 894c2408 | ffc73800 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714464 | 2 | PUSH | R14 | 4156 | f8f8 | 0 | 1 | 0 |  | 3 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
+| ram | 5368714475 | 2 | MOV | EAX,ECX | 8bc1 | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714477 | 8 | MOVAPS | xmmword ptr [RSP + 0xc0], XMM6 | 0f29b424c0000000 | ffffc73800000000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714485 | 5 | XOR | EAX,0x55aa | 35aa550000 | ff00000000 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714490 | 6 | MOV | R9D,0x5a | 41b95a000000 | f8f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714506 | 7 | MOV | EAX,dword ptr [RSP + 0x128] | 8b842428010000 | ffc73800000000 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714515 | 7 | MOV | R8,qword ptr [0x140003030] | 4c8b05161b0000 | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714522 | 5 | LEA | RCX,[RSP + 0x78] | 488d4c2478 | f8ffc73800 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714527 | 3 | ADD | R8,RAX | 4c03c0 | f8ffc0 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714530 | 5 | MOV | qword ptr [RSP + 0x30],R8 | 4c89442430 | f8ffc73800 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714538 | 7 | MOV | EAX,dword ptr [RSP + 0x128] | 8b842428010000 | ffc73800000000 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714556 | 5 | CALL | 0x140001ae0 | e89f050000 | ff00000000 | 4 | 1 | 0 | 5368716000 | 3 | sleigh | operands=1, flow=4, target=5368716000, pcode=0 |
-| ram | 5368714561 | 6 | MOV | R9D,0x64 | 41b964000000 | f8f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714567 | 8 | MOV | dword ptr [RSP + 0x20],0x1234 | c744242034120000 | ffff380000000000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714595 | 6 | MOV | R9D,0x20 | 41b920000000 | f8f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714601 | 5 | LEA | RCX,[RSP + 0x60] | 488d4c2460 | f8ffc73800 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714545 | 4 | LEA | EDX,[R9 + -0x4f] | 418d51b1 | f8ffc000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714549 | 7 | MOV | byte ptr [RSP + 0x120],AL | 88842420010000 | ffc73800000000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714556 | 5 | CALL | 0x140001ac0 | e87f050000 | ff00000000 | 4 | 1 | 0 | 5368715968 | 3 | sleigh | operands=1, flow=4, target=5368715968, pcode=0 |
+| ram | 5368714578 | 8 | LEA | RCX,[RSP + 0x98] | 488d8c2498000000 | f8ffc73800000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714586 | 4 | LEA | EDX,[R9 + -0x4e] | 418d51b2 | f8ffc000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714606 | 5 | MOV | EDX,0x7001 | ba01700000 | f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714620 | 5 | MOV | EDX,0x7002 | ba02700000 | f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714636 | 5 | CALL | 0x140001a70 | e8df040000 | ff00000000 | 4 | 1 | 0 | 5368715888 | 3 | sleigh | operands=1, flow=4, target=5368715888, pcode=0 |
-| ram | 5368714653 | 3 | AND | ECX,0x1 | 83e101 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714643 | 5 | LEA | RAX,[RSP + 0x78] | 488d442478 | f8ffc73800 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714664 | 2 | MOV | EDX,EDI | 8bd7 | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714666 | 5 | MOV | qword ptr [RSP + 0x40],RAX | 4889442440 | f8ffc73800 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714686 | 5 | LEA | RCX,[RSP + 0x78] | 488d4c2478 | f8ffc73800 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714694 | 5 | CALL | 0x140001c10 | e845060000 | ff00000000 | 4 | 1 | 0 | 5368716304 | 3 | sleigh | operands=1, flow=4, target=5368716304, pcode=0 |
-| ram | 5368714712 | 5 | CALL | 0x140001c20 | e843060000 | ff00000000 | 4 | 1 | 0 | 5368716320 | 3 | sleigh | operands=1, flow=4, target=5368716320, pcode=0 |
-| ram | 5368714727 | 3 | AND | EBP,0x3 | 83e503 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714676 | 5 | CALL | 0x140001300 | e847fdffff | ff00000000 | 4 | 1 | 0 | 5368713984 | 3 | sleigh | operands=1, flow=4, target=5368713984, pcode=0 |
+| ram | 5368714691 | 3 | MOV | R12D,EAX | 448be0 | f8ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714704 | 8 | LEA | RCX,[RSP + 0x98] | 488d8c2498000000 | f8ffc73800000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714712 | 5 | CALL | 0x140001c00 | e823060000 | ff00000000 | 4 | 1 | 0 | 5368716288 | 3 | sleigh | operands=1, flow=4, target=5368716288, pcode=0 |
 | ram | 5368714730 | 2 | MOV | EDX,EBP | 8bd5 | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714737 | 7 | MOV | EDX,dword ptr [RSP + 0x128] | 8b942428010000 | ffc73800000000 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714762 | 5 | CALL | 0x140001c60 | e851060000 | ff00000000 | 4 | 1 | 0 | 5368716384 | 3 | sleigh | operands=1, flow=4, target=5368716384, pcode=0 |
-| ram | 5368714767 | 5 | LEA | RCX,[RSP + 0x48] | 488d4c2448 | f8ffc73800 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714775 | 5 | CALL | 0x140001c40 | e824060000 | ff00000000 | 4 | 1 | 0 | 5368716352 | 3 | sleigh | operands=1, flow=4, target=5368716352, pcode=0 |
+| ram | 5368714754 | 5 | LEA | RCX,[RSP + 0x60] | 488d4c2460 | f8ffc73800 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714759 | 3 | MOV | R13D,EAX | 448be8 | f8ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714762 | 5 | CALL | 0x140001c40 | e831060000 | ff00000000 | 4 | 1 | 0 | 5368716352 | 3 | sleigh | operands=1, flow=4, target=5368716352, pcode=0 |
+| ram | 5368714775 | 5 | CALL | 0x140001c20 | e804060000 | ff00000000 | 4 | 1 | 0 | 5368716320 | 3 | sleigh | operands=1, flow=4, target=5368716320, pcode=0 |
 | ram | 5368714780 | 7 | MOV | EDX,dword ptr [RSP + 0x128] | 8b942428010000 | ffc73800000000 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714797 | 6 | MOV | R8D,0x5 | 41b805000000 | f8f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714803 | 8 | LEA | RCX,[RSP + 0x128] | 488d8c2428010000 | f8ffc73800000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714826 | 3 | MOV | R14D,EAX | 448bf0 | f8ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714829 | 5 | CALL | 0x140001090 | e83efaffff | ff00000000 | 4 | 1 | 0 | 5368713360 | 3 | sleigh | operands=1, flow=4, target=5368713360, pcode=0 |
-| ram | 5368714863 | 3 | LEA | ECX,[RBP + 0x2] | 8d4d02 | ffc000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714811 | 2 | MOV | EDX,EDI | 8bd7 | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714813 | 3 | MOV | R15D,EAX | 448bf8 | f8ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714848 | 6 | MOV | ECX,dword ptr [0x140003000] | 8b0d9a190000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714861 | 2 | ADD | EDI,EAX | 03f8 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714866 | 5 | CALL | 0x140001150 | e8d9faffff | ff00000000 | 4 | 1 | 0 | 5368713552 | 3 | sleigh | operands=1, flow=4, target=5368713552, pcode=0 |
 | ram | 5368714871 | 2 | MOV | ECX,EBP | 8bcd | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714880 | 7 | MOV | EBP,dword ptr [RSP + 0x110] | 8bac2410010000 | ffc73800000000 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714887 | 2 | ADD | ESI,EAX | 03f0 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714897 | 4 | MOVD | XMM0, EBP | 660f6ec5 | ffffffc0 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714901 | 3 | CVTDQ2PS | XMM0, XMM0 | 0f5bc0 | ffffc0 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714873 | 2 | MOV | ESI,EAX | 8bf0 | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714875 | 5 | CALL | 0x140001180 | e800fbffff | ff00000000 | 4 | 1 | 0 | 5368713600 | 3 | sleigh | operands=1, flow=4, target=5368713600, pcode=0 |
+| ram | 5368714909 | 2 | MOV | EDX,EDI | 8bd7 | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714917 | 5 | CALL | 0x140001120 | e876faffff | ff00000000 | 4 | 1 | 0 | 5368713504 | 3 | sleigh | operands=1, flow=4, target=5368713504, pcode=0 |
-| ram | 5368714931 | 5 | CALL | 0x1400010b0 | e8f8f9ffff | ff00000000 | 4 | 1 | 0 | 5368713392 | 3 | sleigh | operands=1, flow=4, target=5368713392, pcode=0 |
+| ram | 5368714936 | 8 | MOVZX | ECX,byte ptr [RSP + 0x120] | 0fb68c2420010000 | ffffc73800000000 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714944 | 2 | ADD | EBX,EAX | 03d8 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714951 | 2 | ADD | EBX,ECX | 03d9 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714953 | 5 | CVTTSS2SI | RCX, XMM6 | f3480f2cce | fff8ffffc0 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714958 | 2 | ADD | EBX,ECX | 03d9 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714960 | 6 | MOV | ECX,dword ptr [0x140003040] | 8b0d6a190000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714970 | 3 | ADD | EDI,R14D | 4103fe | f8ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714966 | 2 | ADD | EDI,EBX | 03fb | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714973 | 3 | ADD | EDI,R15D | 4103ff | f8ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714976 | 3 | ADD | EDI,R13D | 4103fd | f8ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368714979 | 2 | XOR | ECX,EDI | 33cf | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714994 | 2 | MOV | ECX,EDI | 8bcf | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368714999 | 5 | LEA | RCX,[RSP + 0x48] | 488d4c2448 | f8ffc73800 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715004 | 7 | MOV | qword ptr [0x140003038],RDX | 48891535190000 | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715011 | 5 | CALL | 0x140001b70 | e868040000 | ff00000000 | 4 | 1 | 0 | 5368716144 | 3 | sleigh | operands=1, flow=4, target=5368716144, pcode=0 |
-| ram | 5368715021 | 5 | CALL | 0x140001b80 | e86e040000 | ff00000000 | 4 | 1 | 0 | 5368716160 | 3 | sleigh | operands=1, flow=4, target=5368716160, pcode=0 |
-| ram | 5368715044 | 5 | CALL | 0x140001b90 | e867040000 | ff00000000 | 4 | 1 | 0 | 5368716176 | 3 | sleigh | operands=1, flow=4, target=5368716176, pcode=0 |
+| ram | 5368714981 | 6 | MOV | dword ptr [0x140003038],ECX | 890d4d190000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714987 | 7 | MOV | RDX,qword ptr [0x140003030] | 488b153e190000 | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368714996 | 3 | ADD | RDX,RCX | 4803d1 | f8ffc0 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715011 | 5 | CALL | 0x140001b50 | e848040000 | ff00000000 | 4 | 1 | 0 | 5368716112 | 3 | sleigh | operands=1, flow=4, target=5368716112, pcode=0 |
+| ram | 5368715044 | 5 | CALL | 0x140001b70 | e847040000 | ff00000000 | 4 | 1 | 0 | 5368716144 | 3 | sleigh | operands=1, flow=4, target=5368716144, pcode=0 |
+| ram | 5368715067 | 7 | ADD | RSP,0xd0 | 4881c4d0000000 | f8fff800000000 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715074 | 2 | POP | R15 | 415f | f8f8 | 0 | 1 | 0 |  | 4 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
 | ram | 5368715076 | 2 | POP | R14 | 415e | f8f8 | 0 | 1 | 0 |  | 4 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
-| ram | 5368715083 | 1 | POP | RSI | 5e | f8 | 0 | 1 | 0 |  | 4 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
+| ram | 5368715080 | 2 | POP | R12 | 415c | f8f8 | 0 | 1 | 0 |  | 4 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
 | ram | 5368715085 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
-| ram | 5368715110 | 2 | JNZ | 0x14000176b | 7503 | ff00 | 2 | 1 | 0 | 5368715115 | 2 | sleigh | operands=1, flow=2, target=5368715115, pcode=0 |
+| ram | 5368715107 | 3 | TEST | RCX,RCX | 4885c9 | f8ffc0 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715112 | 2 | XOR | EAX,EAX | 33c0 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368715115 | 3 | MOV | R9D,dword ptr [RCX] | 448b09 | f8ffc0 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715120 | 3 | AND | EAX,0x7 | 83e007 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715129 | 3 | ADD | R8B,DL | 4402c2 | f8ffc0 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715132 | 3 | SHL | ECX,0x3 | c1e103 | fff800 | 0 | 1 | 0 |  | 42 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715140 | 5 | AND | EAX,0xffffff01 | 2501ffffff | ff00000000 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715118 | 2 | MOV | EAX,EDX | 8bc2 | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715126 | 3 | AND | ECX,0xf | 83e10f | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715135 | 2 | OR | ECX,EAX | 0bc8 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715137 | 3 | MOV | EAX,R9D | 418bc1 | f8ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368715147 | 2 | OR | ECX,EAX | 0bc8 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715152 | 3 | SHR | EAX,0x8 | c1e808 | fff800 | 0 | 1 | 0 |  | 42 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368715158 | 3 | MOVZX | EDX,AL | 0fb6d0 | ffffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715168 | 3 | MOV | R8D,dword ptr [R10] | 458b02 | f8ffc0 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715177 | 3 | MOV | ECX,R8D | 418bc8 | f8ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715164 | 4 | MOV | byte ptr [R10 + 0x1],R8B | 45884201 | f8ffc000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715171 | 3 | MOV | EAX,R8D | 418bc0 | f8ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715183 | 2 | ADD | EDX,EAX | 03d0 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368715187 | 3 | MOV | EAX,R9D | 418bc1 | f8ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368715190 | 3 | AND | ECX,0x7 | 83e107 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715204 | 2 | SHR | EAX,0x1 | d1e8 | fff8 | 0 | 1 | 0 |  | 11 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715206 | 4 | AND | R9D,0x1 | 4183e101 | f8fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715213 | 2 | ADD | EDX,EAX | 03d0 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715215 | 3 | MOV | EAX,R8D | 418bc0 | f8ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715193 | 3 | SHR | EAX,0x4 | c1e804 | fff800 | 0 | 1 | 0 |  | 42 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715196 | 3 | AND | EAX,0xf | 83e00f | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715199 | 2 | ADD | EDX,EAX | 03d0 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368715218 | 3 | SHR | EAX,0x4 | c1e804 | fff800 | 0 | 1 | 0 |  | 42 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368715221 | 4 | AND | R8D,0x1 | 4183e001 | f8fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715248 | 3 | LEA | EAX,[RCX + RDX*0x1] | 8d0411 | ffc700 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715238 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
 | ram | 5368715251 | 3 | ADD | EAX,R8D | 4103c0 | f8ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715254 | 3 | ADD | EAX,R9D | 4103c1 | f8ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368715273 | 1 | RET |  | c3 | ff | 7 | 0 | 1 |  | 3 | sleigh | operands=0, flow=7, target=<none>, pcode=0 |
+| ram | 5368715280 | 4 | SUB | RSP,0x48 | 4883ec48 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368715284 | 7 | MOV | EAX,dword ptr [RSP + 0x88] | 8b842488000000 | ffc73800000000 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 | ram | 5368715295 | 7 | MOV | EAX,dword ptr [RSP + 0x80] | 8b842480000000 | ffc73800000000 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715314 | 4 | MOV | EAX,dword ptr [RSP + 0x70] | 8b442470 | ffc73800 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715318 | 4 | MOV | dword ptr [RSP + 0x20],EAX | 89442420 | ffc73800 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715327 | 2 | INC | EAX | ffc0 | fff8 | 0 | 1 | 0 |  | 9 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
-| ram | 5368715329 | 4 | ADD | RSP,0x48 | 4883c448 | f8fff800 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715306 | 4 | MOV | EAX,dword ptr [RSP + 0x78] | 8b442478 | ffc73800 | 0 | 1 | 0 |  | 4 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715310 | 4 | MOV | dword ptr [RSP + 0x28],EAX | 89442428 | ffc73800 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715322 | 5 | CALL | 0x1400017f0 | e8b1ffffff | ff00000000 | 4 | 1 | 0 | 5368715248 | 3 | sleigh | operands=1, flow=4, target=5368715248, pcode=0 |
 | ram | 5368715349 | 1 | PUSH | RDI | 57 | f8 | 0 | 1 | 0 |  | 3 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
-| ram | 5368715359 | 5 | CALL | 0x140001020 | e8bcf7ffff | ff00000000 | 4 | 1 | 0 | 5368713248 | 3 | sleigh | operands=1, flow=4, target=5368713248, pcode=0 |
-| ram | 5368715364 | 5 | CALL | 0x140001040 | e8d7f7ffff | ff00000000 | 4 | 1 | 0 | 5368713280 | 3 | sleigh | operands=1, flow=4, target=5368713280, pcode=0 |
-| ram | 5368715389 | 5 | CALL | 0x140001390 | e80efbffff | ff00000000 | 4 | 1 | 0 | 5368714128 | 3 | sleigh | operands=1, flow=4, target=5368714128, pcode=0 |
-| ram | 5368715399 | 6 | MOV | ECX,dword ptr [0x140003000] | 8b0d73170000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715428 | 2 | MOV | EAX,EBX | 8bc3 | ffc0 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715432 | 2 | JZ | 0x1400018c6 | 741c | ff00 | 2 | 1 | 0 | 5368715462 | 1 | sleigh | operands=1, flow=2, target=5368715462, pcode=0 |
-| ram | 5368715439 | 3 | CMP | EAX,0x1 | 83f801 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715444 | 7 | LEA | RAX,[0x140001100] | 488d0545f8ffff | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715462 | 7 | LEA | RAX,[0x1400010e0] | 488d0513f8ffff | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715477 | 7 | MOV | qword ptr [0x140003028],RAX | 4889054c170000 | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715497 | 2 | XOR | EAX,ECX | 33c1 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715499 | 6 | MOV | dword ptr [0x140003034],EAX | 890543170000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715505 | 3 | CMP | EBX,0x4 | 83fb04 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715510 | 5 | MOV | EDX,0x2 | ba02000000 | f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715550 | 4 | LEA | R9D,[RDX + 0x2] | 448d4a02 | f8ffc000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715554 | 4 | LEA | R8D,[RDX + 0x1] | 448d4201 | f8ffc000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715558 | 5 | CALL | 0x140001810 | e8e5feffff | ff00000000 | 4 | 1 | 0 | 5368715280 | 3 | sleigh | operands=1, flow=4, target=5368715280, pcode=0 |
-| ram | 5368715575 | 2 | XOR | EAX,ECX | 33c1 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715577 | 3 | MOV | R8,RDI | 4c8bc7 | f8ffc0 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715580 | 5 | LEA | RCX,[RSP + 0x40] | 488d4c2440 | f8ffc73800 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715591 | 4 | LEA | EDX,[R9 + -0x11] | 418d51ef | f8ffc000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715600 | 5 | MOV | EDX,0x7 | ba07000000 | f800000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715605 | 5 | LEA | RCX,[RSP + 0x40] | 488d4c2440 | f8ffc73800 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715628 | 2 | XOR | ECX,ECX | 33c9 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715641 | 6 | MOV | ECX,dword ptr [0x140003034] | 8b0db5160000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715649 | 6 | MOV | dword ptr [0x140003034],EAX | 8905ad160000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715665 | 7 | MOV | RAX,qword ptr [0x140003038] | 488b05a0160000 | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715680 | 7 | MOV | qword ptr [0x140003038],RAX | 48890591160000 | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
-| ram | 5368715694 | 3 | XOR | RAX,RDI | 4833c7 | f8ffc0 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715354 | 5 | CALL | 0x140001000 | e8a1f7ffff | ff00000000 | 4 | 1 | 0 | 5368713216 | 3 | sleigh | operands=1, flow=4, target=5368713216, pcode=0 |
+| ram | 5368715384 | 5 | CALL | 0x140001360 | e8e3faffff | ff00000000 | 4 | 1 | 0 | 5368714080 | 3 | sleigh | operands=1, flow=4, target=5368714080, pcode=0 |
+| ram | 5368715394 | 5 | CALL | 0x1400013c0 | e839fbffff | ff00000000 | 4 | 1 | 0 | 5368714176 | 3 | sleigh | operands=1, flow=4, target=5368714176, pcode=0 |
+| ram | 5368715412 | 3 | MOV | RDX,RDI | 488bd7 | f8ffc0 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715420 | 6 | MOV | dword ptr [0x14000302c],EAX | 89058a170000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715432 | 8 | NOP | dword ptr [RAX + RAX*0x1] | 0f1f840000000000 | ffffff00ffffffff | 0 | 1 | 0 |  | 2 | sleigh | operands=1, flow=0, target=<none>, pcode=0 |
+| ram | 5368715453 | 6 | MOV | ECX,dword ptr [0x14000302c] | 8b0d69170000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715463 | 6 | MOV | dword ptr [0x14000302c],EAX | 89055f170000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715469 | 3 | CMP | EBX,0x4 | 83fb04 | fff800 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715472 | 2 | JC | 0x1400018b0 | 72de | ff00 | 2 | 1 | 0 | 5368715440 | 1 | sleigh | operands=1, flow=2, target=5368715440, pcode=0 |
+| ram | 5368715487 | 8 | MOV | dword ptr [RSP + 0x30],0x7 | c744243007000000 | ffff380000000000 | 0 | 1 | 0 |  | 3 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715522 | 5 | CALL | 0x140001810 | e809ffffff | ff00000000 | 4 | 1 | 0 | 5368715280 | 3 | sleigh | operands=1, flow=4, target=5368715280, pcode=0 |
+| ram | 5368715527 | 6 | MOV | ECX,dword ptr [0x14000302c] | 8b0d1f170000 | ffc700000000 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715541 | 3 | MOV | R8,RDI | 4c8bc7 | f8ffc0 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715544 | 5 | LEA | RCX,[RSP + 0x40] | 488d4c2440 | f8ffc73800 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715549 | 6 | MOV | dword ptr [0x14000302c],EAX | 890509170000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715559 | 5 | CALL | 0x1400019f0 | e8c4000000 | ff00000000 | 4 | 1 | 0 | 5368715760 | 3 | sleigh | operands=1, flow=4, target=5368715760, pcode=0 |
+| ram | 5368715569 | 5 | LEA | RCX,[RSP + 0x40] | 488d4c2440 | f8ffc73800 | 0 | 1 | 0 |  | 2 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715574 | 5 | CALL | 0x140001320 | e8e5f9ffff | ff00000000 | 4 | 1 | 0 | 5368714016 | 3 | sleigh | operands=1, flow=4, target=5368714016, pcode=0 |
+| ram | 5368715594 | 6 | MOV | dword ptr [0x14000302c],EAX | 8905dc160000 | ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715611 | 2 | XOR | EAX,ECX | 33c1 | ffc0 | 0 | 1 | 0 |  | 10 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715619 | 10 | MOV | RCX,0x102030405060708 | 48b90807060504030201 | f8f80000000000000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715629 | 7 | MOV | RAX,qword ptr [0x140003030] | 488b05bc160000 | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715644 | 7 | MOV | qword ptr [0x140003030],RAX | 488905ad160000 | f8ffc700000000 | 0 | 1 | 0 |  | 1 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
+| ram | 5368715658 | 3 | XOR | RAX,RDI | 4833c7 | f8ffc0 | 0 | 1 | 0 |  | 9 | sleigh | operands=2, flow=0, target=<none>, pcode=0 |
 
 ### SQLite Symbols
 
-- Total rows: 57
-- Rows shown: 57
+- Total rows: 56
+- Rows shown: 56
 - Sampling: all
 
 | Space | Address | Name | Namespace | Priority |
@@ -533,20 +533,19 @@
 | ram | 5368717472 | engine_difficulty_levels |  | 0 |
 | ram | 5368717408 | engine_format |  | 0 |
 | ram | 5368717808 | engine_gif |  | 0 |
-| ram | 5368721464 | engine_global_ticks |  | 0 |
+| ram | 5368721456 | engine_global_ticks |  | 0 |
 | ram | 5368713392 | ?combine@overload_fixture@@YAHHH@Z |  | 0 |
 | ram | 5368717976 | engine_midi |  | 0 |
 | ram | 5368717460 | engine_non_ascii |  | 0 |
 | ram | 5368717856 | engine_png |  | 0 |
 | ram | 5368717784 | engine_pointer_data |  | 0 |
-| ram | 5368721448 | engine_selected_callback |  | 0 |
 | ram | 5368721408 | engine_selector |  | 0 |
 | ram | 5368717436 | engine_short |  | 0 |
-| ram | 5368721460 | engine_state |  | 0 |
+| ram | 5368721452 | engine_state |  | 0 |
 | ram | 5368717776 | engine_table_sentinel |  | 0 |
 | ram | 5368714448 | engine_tick |  | 0 |
-| ram | 5368713408 | ?combine@overload_fixture@@YAMMM@Z |  | 0 |
 | ram | 5368717448 | engine_unterminated |  | 0 |
+| ram | 5368713408 | ?combine@overload_fixture@@YAMMM@Z |  | 0 |
 | ram | 5368717928 | engine_wave |  | 0 |
 | ram | 5368713216 | filler_engine_a |  | 0 |
 | ram | 5368713248 | filler_engine_b |  | 0 |
@@ -556,8 +555,8 @@
 | ram | 5368713872 | invoke_callback |  | 0 |
 | ram | 5368713600 | mutual_alpha |  | 0 |
 | ram | 5368713648 | mutual_beta |  | 0 |
-| ram | 5368713360 | ?scale@Calculator@demangle_fixture@@SAHH@Z |  | 0 |
 | ram | 5368713504 | overloaded_sum |  | 0 |
+| ram | 5368713360 | ?scale@Calculator@demangle_fixture@@SAHH@Z |  | 0 |
 | ram | 5368713520 | overloaded_sum_float |  | 0 |
 | ram | 5368713552 | recursive_score |  | 0 |
 | ram | 5368714224 | resource_lookup |  | 0 |
@@ -567,8 +566,8 @@
 | ram | 5368715280 | snapshot_eight_argument_caller |  | 0 |
 | ram | 5368713824 | sparse_mode |  | 0 |
 | ram | 5368713696 | switch_mode |  | 0 |
-| ram | 5368714080 | abort_path_one |  | 0 |
 | ram | 5368714352 | system_calls |  | 0 |
+| ram | 5368714080 | abort_path_one |  | 0 |
 | ram | 5368713904 | update_entity |  | 0 |
 | ram | 5368713984 | update_entity_pointer |  | 0 |
 | ram | 5368715104 | update_packet_control_flags |  | 0 |
@@ -589,7 +588,7 @@
 
 | Run | Status | Sequence |
 | --- | --- | --- |
-| analysis-3 | completed | 666 |
+| analysis-3 | completed | 651 |
 
 ### SQLite References
 
@@ -619,7 +618,7 @@
 ### `0x140001040` filler_engine_c
 
 - Status: `complete`
-- Read revision: 666
+- Read revision: 651
 - Signature: `C source: void filler_engine_c(void)`
 - Raw instructions: 4
 - Control-flow chars: 48
@@ -632,7 +631,7 @@
 void filler_engine_c(void)
 
 {
-  DAT_140003034 = DAT_140003034 + 0x33;
+  DAT_14000302c = DAT_14000302c + 0x33;
   return;
 }
 
@@ -661,7 +660,7 @@ void filler_engine_c(void)
 ### `0x1400010f0` callback_rotate
 
 - Status: `complete`
-- Read revision: 666
+- Read revision: 651
 - Signature: `C source: uint4 callback_rotate(uint4 param_1)`
 - Raw instructions: 3
 - Control-flow chars: 48
@@ -702,7 +701,7 @@ uint4 callback_rotate(uint4 param_1)
 ### `0x140001100` callback_mask
 
 - Status: `complete`
-- Read revision: 666
+- Read revision: 651
 - Signature: `C source: uint4 callback_mask(uint4 param_1)`
 - Raw instructions: 4
 - Control-flow chars: 48
@@ -743,7 +742,7 @@ uint4 callback_mask(uint4 param_1)
 ### `0x140001120` overloaded_sum
 
 - Status: `complete`
-- Read revision: 666
+- Read revision: 651
 - Signature: `C source: int4 overloaded_sum(int4 param_1,int4 param_2)`
 - Raw instructions: 3
 - Control-flow chars: 48
@@ -784,7 +783,7 @@ int4 overloaded_sum(int4 param_1,int4 param_2)
 ### `0x140001180` mutual_alpha
 
 - Status: `complete`
-- Read revision: 666
+- Read revision: 651
 - Signature: `C source: int4 mutual_alpha(int4 param_1)`
 - Raw instructions: 11
 - Control-flow chars: 169
@@ -834,7 +833,7 @@ int4 mutual_alpha(int4 param_1)
 ### `0x140001260` sparse_mode
 
 - Status: `complete`
-- Read revision: 666
+- Read revision: 651
 - Signature: `C source: undefined8 sparse_mode(int4 param_1)`
 - Raw instructions: 13
 - Control-flow chars: 449
@@ -898,7 +897,7 @@ undefined8 sparse_mode(int4 param_1)
 ### `0x140001300` update_entity_pointer
 
 - Status: `complete`
-- Read revision: 666
+- Read revision: 651
 - Signature: `C source: undefined8 update_entity_pointer(int8 param_1,int4 param_2)`
 - Raw instructions: 6
 - Control-flow chars: 169
@@ -948,7 +947,7 @@ undefined8 update_entity_pointer(int8 param_1,int4 param_2)
 ### `0x140001320` snapshot_damage
 
 - Status: `complete`
-- Read revision: 666
+- Read revision: 651
 - Signature: `C source: int4 snapshot_damage(int8 param_1,int4 param_2)`
 - Raw instructions: 8
 - Control-flow chars: 169
@@ -997,7 +996,7 @@ int4 snapshot_damage(int8 param_1,int4 param_2)
 ### `0x140001340` engine_abort
 
 - Status: `complete`
-- Read revision: 666
+- Read revision: 651
 - Signature: `C source: void engine_abort(void)`
 - Raw instructions: 5
 - Control-flow chars: 141
@@ -1043,7 +1042,7 @@ void engine_abort(void)
 ### `0x140001360` abort_path_one
 
 - Status: `complete`
-- Read revision: 666
+- Read revision: 651
 - Signature: `C source: void abort_path_one(void)`
 - Raw instructions: 19
 - Control-flow chars: 169
@@ -1064,7 +1063,7 @@ void abort_path_one(void)
     (*pcVar1)();
     return;
   }
-  DAT_140003034 = DAT_140003034 + 1;
+  DAT_14000302c = DAT_14000302c + 1;
   return;
 }
 

@@ -129,7 +129,7 @@ struct SnapshotMockCallPlan {
     std::uint64_t return_rva{};
     /// Whether the dependency transfers control with a terminal JMP and returns through the owning target's caller.
     bool tail_call{};
-    /// Whether TTD supplies the concrete callee identity for this indirect CALL at runtime.
+    /// Whether TTD supplies the concrete callee identity for this indirect CALL or terminal indirect tail JMP.
     bool indirect_call{};
     /// Stable callee identity used by function_reference in the generated test.
     core::SnapshotFunctionIdentity callee;
