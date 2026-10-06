@@ -3,6 +3,7 @@
 export module recode.runtime.rpc.service.source.generated_source_repository;
 
 import recode.core;
+import recode.runtime.rpc.json;
 import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_global_symbol;
 import recode.runtime.rpc.protocol.error;
@@ -50,6 +51,79 @@ public:
     /// @return Relative path shared by source-tree publication and source-map requests.
     [[nodiscard]] static std::filesystem::path global_header_relative_path() {
         return std::filesystem::path{"globals/default.h"};
+    }
+
+    /// Returns the persisted source-version manifest that permits generated functions to be reused on startup.
+    /// @return Relative hidden metadata path below `recode/`.
+    [[nodiscard]] static std::filesystem::path function_manifest_relative_path() {
+        return std::filesystem::path{".function-generation.json"};
+    }
+
+    /// Verifies a prior complete function tree against the current revision and exact canonical function inventory.
+    /// @param generated_root Absolute `recode/` root containing the manifest and function files.
+    /// @param source_version Current canonical/source overlay revision used to generate the files.
+    /// @param functions Exact expected function ordering and stable identities for the open project.
+    /// @return True only when the manifest and every expected source/header path match and exist on disk.
+    [[nodiscard]] static bool has_current_function_manifest(const std::filesystem::path& generated_root,
+                                                            std::uint64_t source_version,
+                                                            std::span<const recode::core::FunctionSnapshot> functions) {
+        const auto manifest_path = generated_root / function_manifest_relative_path();
+        std::ifstream input(manifest_path, std::ios::binary);
+        if (!input)
+            return false;
+        std::error_code manifest_error;
+        const auto manifest_size = std::filesystem::file_size(manifest_path, manifest_error);
+        if (manifest_error || manifest_size > 16U * 1024U * 1024U)
+            return false;
+        const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        try {
+            const auto manifest = recode::runtime::rpc::JsonValue::parse(contents);
+            if (!manifest.is_object() || manifest.at("schemaVersion").integer() != 1 ||
+                manifest.at("sourceVersion").integer() != static_cast<std::int64_t>(source_version))
+                return false;
+            const auto& recorded_functions = manifest.at("functions").array();
+            if (recorded_functions.size() != functions.size())
+                return false;
+            if (!std::filesystem::is_regular_file(generated_root / global_header_relative_path()))
+                return false;
+            for (std::size_t index = 0U; index < functions.size(); ++index) {
+                const auto& function = functions[index];
+                const auto source_path = function_source_relative_path(function, ".cpp");
+                const auto header_path = function_source_relative_path(function, ".h");
+                const auto& recorded = recorded_functions[index];
+                if (recorded.at("functionId").string() != function.key.entity.value() ||
+                    recorded.at("sourcePath").string() != source_path.generic_string() ||
+                    recorded.at("headerPath").string() != header_path.generic_string() ||
+                    !std::filesystem::is_regular_file(generated_root / source_path) ||
+                    !std::filesystem::is_regular_file(generated_root / header_path))
+                    return false;
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    /// Persists the complete function inventory only after every generated source and header has been published.
+    /// @param generated_root Absolute `recode/` root receiving the manifest.
+    /// @param source_version Canonical/source overlay revision represented by the completed files.
+    /// @param functions Complete deterministic project function inventory for this revision.
+    /// @throws RpcError when manifest publication fails.
+    static void write_function_manifest(const std::filesystem::path& generated_root, std::uint64_t source_version,
+                                        std::span<const recode::core::FunctionSnapshot> functions) {
+        recode::runtime::rpc::JsonValue::Array entries;
+        entries.reserve(functions.size());
+        for (const auto& function : functions)
+            entries.push_back(recode::runtime::rpc::object(
+                {{"functionId", function.key.entity.value()},
+                 {"sourcePath", function_source_relative_path(function, ".cpp").generic_string()},
+                 {"headerPath", function_source_relative_path(function, ".h").generic_string()}}));
+        const auto manifest =
+            recode::runtime::rpc::object({{"schemaVersion", std::int64_t{1}},
+                                          {"sourceVersion", static_cast<std::int64_t>(source_version)},
+                                          {"functions", std::move(entries)}});
+        std::error_code error;
+        write_generated(generated_root / function_manifest_relative_path(), manifest.stringify(), error);
     }
 
     /// Matches the generated global header by relative, `recode`-prefixed, or project-absolute path.

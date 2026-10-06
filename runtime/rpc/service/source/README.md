@@ -2,9 +2,10 @@
 
 This package contains values and collaborators shared by generated-source
 production and source-map consumers. `GeneratedSourceRepository` owns the
-process-local function-artifact cache, its derived global-symbol snapshot,
-stable function-path rules, temporary-file publication, permission restoration,
-and generated-root cleanup. `GeneratedSourceTextBuilder` owns type, global, and
+process-local function-artifact cache, a source-versioned on-disk completion
+manifest, its derived global-symbol snapshot, stable function-path rules,
+temporary-file publication, permission restoration, and generated-root cleanup.
+`GeneratedSourceTextBuilder` owns type, global, and
 function-header rendering. Function headers omit the decompiler's `default`
 label when it represents an unknown calling convention, keeping declarations
 valid C++ while the native ABI model remains responsible for call behavior.
@@ -12,7 +13,13 @@ valid C++ while the native ABI model remains responsible for call behavior.
 decompilation into generated source and mapping values. `SourceMappingService`
 owns source-map DTO assembly, `SourceResolutionService` owns editor cursor and
 instruction-address resolution, and `GeneratedSourceTreeService` owns staged
-generated-file publication and stale-path reconciliation. `SourceMutationCoordinator`
+generated-file publication and stale-path reconciliation. Workspace-open tree
+requests return immediately and schedule missing functions in low-priority
+background batches; the returned inventory marks not-yet-written function files
+as `materialized: false`, and per-function C/header files are published as they
+complete. A status endpoint reports progress/errors, and the manifest lets later
+opens reuse the finished tree without re-decompilation.
+`SourceMutationCoordinator`
 owns source edit validation, canonical write sequencing, and process-local
 rename overlays. `BackendService` retains canonical query adaptation,
 decompiler scheduling, resource ownership, and the lock-scoped callbacks
@@ -29,9 +36,10 @@ consumed by these services.
   views.
 - [`generated_source_repository.cppm`](generated_source_repository.cppm) owns
   cached artifacts, derived global-symbol snapshots, stable function source
-  paths, generated-file write and permission helpers, and generated-root
-  cleanup. Calls are serialized by the composing RPC service, and borrowed
-  artifact references expire on cache invalidation.
+  paths, the versioned function-completion manifest, generated-file write and
+  permission helpers, and generated-root cleanup. Calls are serialized by the
+  composing RPC service, and borrowed artifact references expire on cache
+  invalidation.
 - [`text_builder.cppm`](text_builder.cppm) owns deterministic type-header and
   global-header C++ text generation. Its context borrows canonical type-file
   bindings and type-resolution/rendering callbacks for one synchronous call;
@@ -54,9 +62,9 @@ consumed by these services.
   snapshots and uses callbacks for source maps, type rendering, and decompiler
   artifacts; the backend still owns those resources and the request lock.
 - [`tree.cppm`](tree.cppm) owns generated tree file publication, stale path
-  reconciliation, and editor inventory DTOs. `BackendService` supplies the
-  canonical query and generated-artifact callbacks while retaining decompiler
-  scheduling and cache ownership.
+  reconciliation, async generation status, and editor inventory DTOs.
+  `BackendService` supplies the canonical query and generated-artifact callbacks
+  while retaining background scheduling and cache ownership.
 - [`artifact_change_set.cppm`](artifact_change_set.cppm) owns changed, removed,
   and invalidated path values plus source/canonical revisions returned to RPC
   callers.
@@ -73,13 +81,14 @@ consumed by these services.
 
 `TypeRendering` is stateless. Its recursive operations borrow a resolver callback
 for the duration of a call, retain no descriptors, and break cycles by stable
-type identity. `GeneratedSourceRepository` stores immutable artifact values and
-the derived global-symbol map, defines address-stable function file paths, owns
-temporary-file publication and permission transitions, and removes the project
-generated root on close. It does not query project state or produce source
-text. `GeneratedSourceTreeService` owns ordered type/global/function publication
-and stale-file cleanup, while generated C++ text and function artifacts are
-provided by backend callbacks under the existing request lock.
+type identity. `GeneratedSourceRepository` stores immutable artifact values and the
+derived global-symbol map, defines address-stable function file paths, owns
+temporary-file publication and permission transitions, and validates a
+source-versioned manifest before reusing files from a prior editor session. It
+does not query project state or produce source text. `GeneratedSourceTreeService`
+owns ordered type/global/function publication and stale-file cleanup. Native
+decompilation runs outside the backend RPC request lock in low-priority batches;
+the backend briefly reacquires that lock to publish each completed artifact.
 `SourceResolutionService` resolves source cursors and instruction addresses from
 those generated views without owning project state.
 
@@ -87,5 +96,7 @@ those generated views without owning project state.
 
 The source modules are registered in the RPC CMake module file set. Run
 `build.bat rpc --test` from the repository root to compile the modules with the
-backend and run generated-layout, source-map, source-resolution, and cache-ownership
-coverage.
+backend and run generated-layout, source-map, source-resolution, cache-ownership,
+and non-blocking source-generation coverage. The generated-source integration test
+verifies that tree requests return promptly, other RPCs remain responsive, files
+materialize incrementally, and a completed manifest is reused.

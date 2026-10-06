@@ -217,8 +217,17 @@ public:
             return listing_rpc_service().settings_get();
         if (method == "listing/settings/set")
             return listing_rpc_service().settings_set(params);
-        if (method == "source/tree")
-            return source_tree();
+        if (method == "source/tree") {
+            bool background_generation{};
+            if (const auto* parameter = params.find("backgroundGeneration"); parameter != nullptr) {
+                if (!parameter->is_boolean())
+                    throw RpcError{-32602, "backgroundGeneration must be a boolean"};
+                background_generation = parameter->boolean();
+            }
+            return source_tree(background_generation);
+        }
+        if (method == "source/tree/status")
+            return source_tree_status();
         if (method == "source/map")
             return source_map(params);
         if (method == "source/resolveAddress")
@@ -1276,8 +1285,10 @@ private:
         }
         for (std::size_t index = 0; index < query_state_.instructions.size(); ++index)
             query_state_.instruction_index_by_address.try_emplace(query_state_.instructions[index].key.address, index);
-        if (!preserve_source_artifacts)
+        if (!preserve_source_artifacts) {
             source_state_.repository.clear_artifacts();
+            source_state_.materialized_function_ids.clear();
+        }
         source_state_.repository.clear_generated_global_symbols();
         std::size_t next_function = 0;
         for (std::size_t instruction_index = 0; instruction_index < query_state_.instructions.size();
@@ -1338,6 +1349,7 @@ private:
     /// @param function_id Stable ID of the function whose source artifact must be regenerated.
     void invalidate_function_source_artifacts(std::string_view function_id) {
         source_state_.repository.invalidate_function(function_id);
+        source_state_.materialized_function_ids.erase(std::string{function_id});
     }
 
     /// Writes the user-visible project descriptor after successful PE loading.
@@ -1373,6 +1385,15 @@ private:
     /// Closes the active facade and clears every project-scoped process-local value.
     void close_project() noexcept {
         const auto previous_root = project_state_.descriptor.rootPath;
+        ++source_state_.generation_epoch;
+        source_state_.generation_pending = false;
+        source_state_.generation_complete = false;
+        source_state_.generation_project_id.clear();
+        source_state_.generation_errors.clear();
+        source_state_.generation_completed_functions = 0U;
+        source_state_.generation_total_functions = 0U;
+        if (source_generation_worker_.joinable())
+            source_generation_worker_.request_stop();
         hypothesis_snapshot_leases_->clear();
         clear_listing_breakpoints_from_debug_sessions();
         if (project_state_.facade)
@@ -1393,6 +1414,7 @@ private:
         listing_state_.breakpoints.clear();
         listing_state_.marker_sequence = 0;
         source_state_.repository.clear_artifacts();
+        source_state_.materialized_function_ids.clear();
         source_state_.function_renames.clear();
         source_state_.variable_renames.clear();
         source_state_.global_renames.clear();
@@ -1765,6 +1787,7 @@ private:
             .close_project = [this] { close_project(); },
             .take_cleanup_error = [this] { return std::exchange(project_state_.cleanup_error, {}); },
             .source_tree = [this] { return source_tree(); },
+            .source_tree_background = [this] { return source_tree(true); },
         };
     }
 
@@ -1885,7 +1908,7 @@ private:
             .is_generated_global_symbol =
                 [this](std::string_view id) {
                     if (source_state_.repository.generated_global_symbols().empty())
-                        source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols());
+                        source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols(true));
                     const std::string symbol_id{id};
                     return source_state_.global_symbol_names.contains(symbol_id) ||
                            source_state_.repository.generated_global_symbols().contains(symbol_id);
@@ -2049,16 +2072,53 @@ private:
     }
 
     /// Adapts canonical query values and backend renderers to the generated source-tree publisher.
-    [[nodiscard]] JsonValue source_tree() {
+    /// @param background_generation Starts/reuses nonblocking materialization instead of awaiting missing functions.
+    /// @return Canonical generated file inventory and current function-generation progress.
+    [[nodiscard]] JsonValue source_tree(bool background_generation = false) {
         if (!project_state_.facade)
             return object({{"rootRelativePath", "recode"},
                            {"rootPath", ""},
                            {"sourceVersion", std::int64_t{0}},
+                           {"generationPending", false},
+                           {"generation", object({{"state", "idle"},
+                                                  {"completedFunctions", std::int64_t{0}},
+                                                  {"totalFunctions", std::int64_t{0}},
+                                                  {"errors", JsonValue::Array{}}})},
                            {"removedFiles", JsonValue::Array{}},
                            {"files", JsonValue::Array{}}});
 
         const auto query = project_state_.facade->query();
         const auto types = query->data_types();
+        const auto current_source_version = source_version();
+        const auto project_id = project_state_.descriptor.id;
+        const auto generated_root = std::filesystem::path(project_state_.descriptor.rootPath) / "recode";
+        const bool manifest_current = source::GeneratedSourceRepository::has_current_function_manifest(
+            generated_root, current_source_version, query_state_.functions);
+        if (source_state_.generation_project_id != project_id) {
+            source_state_.materialized_function_ids.clear();
+            if (source_state_.generation_worker_running) {
+                ++source_state_.generation_epoch;
+                if (source_generation_worker_.joinable())
+                    source_generation_worker_.request_stop();
+                source_state_.generation_project_id = project_id;
+                source_state_.generation_pending = true;
+                source_state_.generation_complete = false;
+                source_state_.generation_source_version = current_source_version;
+                source_state_.generation_completed_functions = 0U;
+                source_state_.generation_total_functions = query_state_.functions.size();
+                source_state_.generation_errors.clear();
+                source_state_.generation_repair_attempts = 0U;
+            } else {
+                source_state_.generation_project_id = project_id;
+                source_state_.generation_pending = false;
+                source_state_.generation_complete = false;
+                source_state_.generation_source_version = 0U;
+                source_state_.generation_completed_functions = 0U;
+                source_state_.generation_total_functions = 0U;
+                source_state_.generation_errors.clear();
+                source_state_.generation_repair_attempts = 0U;
+            }
+        }
         const auto bindings = query->data_type_files();
         std::vector<source::SourceTreeTypeFile> type_files;
         type_files.reserve(bindings.size());
@@ -2073,28 +2133,104 @@ private:
             type_files.push_back(source::SourceTreeTypeFile{binding, std::move(bound_types)});
         }
 
-        std::vector<const core::FunctionSnapshot*> pending_functions;
+        if (manifest_current && !source_state_.generation_worker_running) {
+            source_state_.generation_pending = false;
+            source_state_.generation_complete = true;
+            source_state_.generation_source_version = current_source_version;
+            source_state_.generation_completed_functions = query_state_.functions.size();
+            source_state_.generation_total_functions = query_state_.functions.size();
+            source_state_.generation_errors.clear();
+            source_state_.generation_repair_attempts = 0U;
+            for (const auto& function : query_state_.functions)
+                source_state_.materialized_function_ids.insert(function.key.entity.value());
+        }
+
+        std::vector<core::FunctionSnapshot> pending_functions;
         std::vector<core::FunctionKey> pending_keys;
         pending_functions.reserve(query_state_.functions.size());
         pending_keys.reserve(query_state_.functions.size());
         for (const auto& function : query_state_.functions) {
-            if (source_state_.repository.contains_artifact(source_artifact_cache_key(function)))
+            if (source_state_.repository.contains_artifact(source_artifact_cache_key(function)) ||
+                source_state_.materialized_function_ids.contains(function.key.entity.value()))
                 continue;
-            pending_functions.push_back(&function);
+            if (manifest_current)
+                continue;
+            pending_functions.push_back(function);
             pending_keys.push_back(function.key);
         }
 
+        if (background_generation && !source_state_.generation_pending && !source_state_.generation_complete &&
+            pending_keys.empty()) {
+            source_state_.generation_complete = true;
+            source_state_.generation_source_version = current_source_version;
+            source_state_.generation_completed_functions = query_state_.functions.size();
+            source_state_.generation_total_functions = query_state_.functions.size();
+        }
+        const bool generation_revision_matches =
+            source_state_.generation_complete && source_state_.generation_source_version == current_source_version;
+        if (background_generation && !manifest_current && !source_state_.generation_worker_running &&
+            !generation_revision_matches && !pending_keys.empty()) {
+            if (source_generation_worker_.joinable() &&
+                source_generation_worker_.get_id() != std::this_thread::get_id())
+                source_generation_worker_.join();
+            if (!source_state_.generation_pending || source_state_.generation_source_version != current_source_version)
+                ++source_state_.generation_epoch;
+            source_state_.generation_project_id = project_state_.descriptor.id;
+            source_state_.generation_pending = true;
+            source_state_.generation_complete = false;
+            if (source_state_.generation_source_version != current_source_version)
+                source_state_.generation_repair_attempts = 0U;
+            source_state_.generation_source_version = current_source_version;
+            source_state_.generation_completed_functions = query_state_.functions.size() - pending_keys.size();
+            source_state_.generation_total_functions = query_state_.functions.size();
+            source_state_.generation_errors.clear();
+            source_state_.generation_worker_running = true;
+            try {
+                start_function_source_generation(project_state_.facade, std::move(pending_functions),
+                                                 source_state_.generation_epoch,
+                                                 telemetry::capture_context(telemetry::current_operation_id()));
+            } catch (const std::exception& error) {
+                source_state_.generation_pending = false;
+                source_state_.generation_complete = true;
+                source_state_.generation_worker_running = false;
+                source_state_.generation_errors.push_back(
+                    source::SourceTreeGenerationError{"background-worker", error.what()});
+            }
+        }
+
+        const bool defer_function_materialization = source_state_.generation_pending ||
+                                                    (background_generation && !source_state_.generation_complete) ||
+                                                    !source_state_.generation_errors.empty();
+        const bool synchronous_generation = !defer_function_materialization && !manifest_current;
+        const auto generation_state =
+            source_state_.generation_pending
+                ? source_state_.generation_worker_running ? std::string{"running"} : std::string{"queued"}
+            : !source_state_.generation_errors.empty()                                        ? std::string{"partial"}
+            : source_state_.generation_complete || manifest_current || synchronous_generation ? std::string{"complete"}
+                                                                                              : std::string{"idle"};
+        const source::SourceTreeGenerationStatus generation{
+            generation_state,
+            synchronous_generation ? query_state_.functions.size() : source_state_.generation_completed_functions,
+            synchronous_generation ? query_state_.functions.size() : source_state_.generation_total_functions,
+            source_state_.generation_errors};
         const source::SourceTreeContext context{
             .project_root = std::filesystem::path(project_state_.descriptor.rootPath),
-            .source_version = source_version(),
+            .source_version = current_source_version,
             .type_files = std::span<const source::SourceTreeTypeFile>{type_files},
             .functions = std::span<const core::FunctionSnapshot>{query_state_.functions},
+            .function_materialization_pending = defer_function_materialization,
+            .function_files_are_current = manifest_current,
+            .allow_single_missing_artifact_repair =
+                background_generation && source_state_.generation_complete && source_state_.generation_errors.empty(),
+            .function_generation = generation,
             .render_type_file =
                 [this](const auto& bound_types, std::string_view relative_path) {
                     return generated_type_file(bound_types, relative_path);
                 },
             .prepare_function_artifacts =
-                [this, &pending_functions, &pending_keys] {
+                [this, &pending_functions, &pending_keys, defer_function_materialization, manifest_current] {
+                    if (defer_function_materialization || manifest_current || !source_state_.generation_errors.empty())
+                        return;
                     if (pending_keys.empty())
                         return;
                     const auto completed = project_state_.facade->decompile_batch(
@@ -2106,7 +2242,7 @@ private:
                                                                       "Decompiler returned a malformed batch range"))};
                             for (std::size_t index = 0; index < results.size(); ++index)
                                 static_cast<void>(
-                                    generated_function_artifact(*pending_functions[offset + index], &results[index]));
+                                    generated_function_artifact(pending_functions[offset + index], &results[index]));
                             return core::Result<void>{};
                         });
                     if (!completed)
@@ -2115,17 +2251,256 @@ private:
             .function_artifact = [this](const auto& function) -> const GeneratedFunctionArtifact& {
                 return generated_function_artifact(function);
             },
+            .function_artifact_available =
+                [this](const auto& function) {
+                    return source_state_.repository.contains_artifact(source_artifact_cache_key(function));
+                },
+            .function_files_materialized =
+                [this](const auto& function) {
+                    return source_state_.materialized_function_ids.contains(function.key.entity.value());
+                },
             .render_function_header =
                 [this](const auto& function, const auto& artifact) {
                     return generated_function_header(function, artifact.source, artifact.signature);
                 },
             .prepare_global_source =
-                [this] {
-                    auto symbols = collect_generated_global_symbols();
+                [this, defer_function_materialization, manifest_current] {
+                    auto symbols = collect_generated_global_symbols(defer_function_materialization || manifest_current);
                     source_state_.repository.set_generated_global_symbols(symbols);
                     return generated_global_file(symbols);
                 }};
-        return source::GeneratedSourceTreeService::publish(context);
+        const auto tree = source::GeneratedSourceTreeService::publish(context);
+        if (manifest_current) {
+            for (const auto& function : query_state_.functions)
+                source_state_.materialized_function_ids.insert(function.key.entity.value());
+        } else {
+            // The publisher writes every cached artifact it reports as materialized, including artifacts queried before
+            // startup generation; record that fact so later projection refreshes cannot lose file inventory state.
+            for (const auto& function : query_state_.functions)
+                if (source_state_.repository.contains_artifact(source_artifact_cache_key(function)))
+                    source_state_.materialized_function_ids.insert(function.key.entity.value());
+        }
+        if (!defer_function_materialization && !manifest_current && source_state_.generation_errors.empty()) {
+            source_state_.generation_pending = false;
+            source_state_.generation_complete = true;
+            source_state_.generation_source_version = current_source_version;
+            source_state_.generation_completed_functions = query_state_.functions.size();
+            source_state_.generation_total_functions = query_state_.functions.size();
+            for (const auto& function : query_state_.functions)
+                source_state_.materialized_function_ids.insert(function.key.entity.value());
+        }
+        return tree;
+    }
+
+    /// Returns lightweight asynchronous generated-source progress without rendering or scanning the source tree.
+    /// @return Current queue state, attempted function count, and bounded per-function failures.
+    [[nodiscard]] JsonValue source_tree_status() {
+        JsonValue::Array errors;
+        for (const auto& error : source_state_.generation_errors)
+            errors.push_back(object({{"functionId", error.function_id}, {"message", error.message}}));
+        const auto state = source_state_.generation_pending
+                               ? source_state_.generation_worker_running ? "running" : "queued"
+                           : !source_state_.generation_errors.empty() ? "partial"
+                           : source_state_.generation_complete        ? "complete"
+                                                                      : "idle";
+        return object({{"state", state},
+                       {"completedFunctions", static_cast<std::int64_t>(source_state_.generation_completed_functions)},
+                       {"totalFunctions", static_cast<std::int64_t>(source_state_.generation_total_functions)},
+                       {"errors", std::move(errors)}});
+    }
+
+    /// Runs a small batch of native decompilations outside the backend request lock and publishes each file under it.
+    /// @param facade Stable project facade retained for the lifetime of this generation pass.
+    /// @param functions Function snapshots whose missing source/header artifacts must be generated.
+    /// @param generation_epoch Token used to discard late work after a project replacement.
+    /// @param parent_context Captured RPC trace context propagated into the background worker.
+    void start_function_source_generation(std::shared_ptr<api::ProjectFacade> facade,
+                                          std::vector<core::FunctionSnapshot> functions, std::uint64_t generation_epoch,
+                                          telemetry::ContextSnapshot parent_context) {
+        source_generation_worker_ = std::jthread([this, facade = std::move(facade), functions = std::move(functions),
+                                                  generation_epoch, parent_context = std::move(parent_context)](
+                                                     std::stop_token stop) mutable {
+            telemetry::ContextScope context_scope{parent_context};
+            telemetry::Span span{"source.functions.background_generation", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "source", &parent_context};
+            constexpr std::size_t generation_batch_width{2U};
+            for (std::size_t offset = 0U; offset < functions.size() && !stop.stop_requested();
+                 offset += generation_batch_width) {
+                const auto count = std::min(generation_batch_width, functions.size() - offset);
+                using DecompileTask = core::contracts::Task<core::Result<core::Decompilation>>;
+                std::vector<std::pair<std::size_t, DecompileTask>> tasks;
+                tasks.reserve(count);
+                bool discard_completed_batch{};
+                for (std::size_t index = 0U; index < count; ++index) {
+                    const auto function_index = offset + index;
+                    try {
+                        tasks.emplace_back(function_index,
+                                           facade->decompile(functions[function_index].key,
+                                                             core::contracts::WorkPriority::background));
+                    } catch (const std::exception& error) {
+                        std::unique_lock lock{mutex_};
+                        if (source_state_.generation_epoch != generation_epoch || stop.stop_requested()) {
+                            discard_completed_batch = true;
+                            break;
+                        }
+                        if (source_state_.generation_errors.size() < 100U)
+                            source_state_.generation_errors.push_back(source::SourceTreeGenerationError{
+                                functions[function_index].key.entity.value(),
+                                std::string{"Unable to queue background function decompilation: "} + error.what()});
+                        ++source_state_.generation_completed_functions;
+                    } catch (...) {
+                        std::unique_lock lock{mutex_};
+                        if (source_state_.generation_epoch != generation_epoch || stop.stop_requested()) {
+                            discard_completed_batch = true;
+                            break;
+                        }
+                        if (source_state_.generation_errors.size() < 100U)
+                            source_state_.generation_errors.push_back(
+                                source::SourceTreeGenerationError{functions[function_index].key.entity.value(),
+                                                                  "Unable to queue background function decompilation"});
+                        ++source_state_.generation_completed_functions;
+                    }
+                }
+
+                for (auto& [function_index, task] : tasks) {
+                    std::optional<core::Result<core::Decompilation>> decompilation;
+                    std::string task_exception;
+                    try {
+                        decompilation.emplace(task.get());
+                    } catch (const std::exception& error) {
+                        task_exception = std::string{"Background function decompilation threw: "} + error.what();
+                    } catch (...) {
+                        task_exception = "Background function decompilation threw an unknown exception";
+                    }
+                    if (stop.stop_requested()) {
+                        discard_completed_batch = true;
+                        continue;
+                    }
+                    std::unique_lock lock{mutex_};
+                    if (source_state_.generation_epoch != generation_epoch) {
+                        discard_completed_batch = true;
+                        continue;
+                    }
+                    const auto& function = functions[function_index];
+                    if (!task_exception.empty() || !*decompilation) {
+                        if (source_state_.generation_errors.size() < 100U)
+                            source_state_.generation_errors.push_back(source::SourceTreeGenerationError{
+                                function.key.entity.value(),
+                                task_exception.empty() ? decompilation->error().message : task_exception});
+                        ++source_state_.generation_completed_functions;
+                        continue;
+                    }
+                    try {
+                        const auto& artifact = generated_function_artifact(function, &**decompilation);
+                        const auto generated_root =
+                            std::filesystem::path(project_state_.descriptor.rootPath) / "recode";
+                        const auto source_path =
+                            generated_root /
+                            source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
+                        const auto header_path =
+                            generated_root /
+                            source::GeneratedSourceRepository::function_source_relative_path(function, ".h");
+                        std::error_code error;
+                        source::GeneratedSourceRepository::write_generated(source_path, artifact.source, error);
+                        source::GeneratedSourceRepository::write_generated(
+                            header_path, generated_function_header(function, artifact.source, artifact.signature),
+                            error);
+                        source_state_.materialized_function_ids.insert(function.key.entity.value());
+                        ++source_state_.generation_completed_functions;
+                    } catch (const std::exception& error) {
+                        if (source_state_.generation_errors.size() < 100U)
+                            source_state_.generation_errors.push_back(
+                                source::SourceTreeGenerationError{function.key.entity.value(), error.what()});
+                        ++source_state_.generation_completed_functions;
+                    }
+                }
+
+                // Drain every launched task before releasing the worker-running state; destroying outstanding
+                // task handles may join their decompilers and must never happen while a new RPC joins this worker.
+                if (discard_completed_batch || stop.stop_requested()) {
+                    std::unique_lock lock{mutex_};
+                    source_state_.generation_worker_running = false;
+                    if (source_state_.generation_epoch == generation_epoch) {
+                        source_state_.generation_pending = false;
+                        source_state_.generation_complete = false;
+                    }
+                    return;
+                }
+
+                // Update global declarations only at a batch boundary to avoid repeated full-cache scans.
+                if (!stop.stop_requested()) {
+                    std::unique_lock lock{mutex_};
+                    if (source_state_.generation_epoch != generation_epoch || stop.stop_requested()) {
+                        source_state_.generation_worker_running = false;
+                        return;
+                    }
+                    try {
+                        const auto symbols = collect_generated_global_symbols(true);
+                        source_state_.repository.set_generated_global_symbols(symbols);
+                        const auto global_path = std::filesystem::path(project_state_.descriptor.rootPath) / "recode" /
+                                                 source::GeneratedSourceRepository::global_header_relative_path();
+                        std::error_code error;
+                        source::GeneratedSourceRepository::write_generated(global_path, generated_global_file(symbols),
+                                                                           error);
+                    } catch (const std::exception& error) {
+                        if (source_state_.generation_errors.size() < 100U)
+                            source_state_.generation_errors.push_back(
+                                source::SourceTreeGenerationError{"global-file", error.what()});
+                    }
+                }
+            }
+
+            std::unique_lock lock{mutex_};
+            if (source_state_.generation_epoch != generation_epoch || stop.stop_requested()) {
+                source_state_.generation_worker_running = false;
+                return;
+            }
+            std::vector<core::FunctionSnapshot> missing_artifacts;
+            for (const auto& function : query_state_.functions) {
+                const auto& function_id = function.key.entity.value();
+                const bool already_failed =
+                    std::ranges::any_of(source_state_.generation_errors,
+                                        [&](const auto& failure) { return failure.function_id == function_id; });
+                if (!already_failed && !source_state_.materialized_function_ids.contains(function_id) &&
+                    !source_state_.repository.contains_artifact(source_artifact_cache_key(function)))
+                    missing_artifacts.push_back(function);
+            }
+            if (!missing_artifacts.empty() && source_state_.generation_repair_attempts == 0U) {
+                // Requeue only cache misses after an analysis/projection refresh raced the initial inventory.
+                source_state_.generation_repair_attempts = 1U;
+                source_state_.generation_pending = true;
+                source_state_.generation_complete = false;
+                source_state_.generation_worker_running = false;
+                source_state_.generation_source_version = source_version();
+                source_state_.generation_completed_functions = query_state_.functions.size() - missing_artifacts.size();
+                source_state_.generation_total_functions = query_state_.functions.size();
+                span.attribute("recode.source.generation.repair_function_count",
+                               static_cast<std::int64_t>(missing_artifacts.size()));
+                span.result("repairing_missing_artifacts");
+                return;
+            }
+            if (!missing_artifacts.empty())
+                for (const auto& function : missing_artifacts)
+                    if (source_state_.generation_errors.size() < 100U)
+                        source_state_.generation_errors.push_back(source::SourceTreeGenerationError{
+                            function.key.entity.value(),
+                            "The decompilation batch completed without a cached or materialized source artifact"});
+            source_state_.generation_pending = false;
+            source_state_.generation_complete = true;
+            source_state_.generation_worker_running = false;
+            source_state_.generation_source_version = source_version();
+            const auto failures = source_state_.generation_errors.size();
+            span.attribute("recode.source.generation.function_count", static_cast<std::int64_t>(functions.size()));
+            span.attribute("recode.source.generation.failure_count", static_cast<std::int64_t>(failures));
+            span.result(failures == 0U ? "complete" : "partial");
+            try {
+                static_cast<void>(source_tree(true));
+            } catch (const std::exception& error) {
+                source_state_.generation_errors.push_back(
+                    source::SourceTreeGenerationError{"source-tree-finalize", error.what()});
+                span.fail("Background source-tree finalization failed");
+            }
+        });
     }
     /// Builds synchronous type lookups for generated-source rendering from the current canonical query.
     [[nodiscard]] source::GeneratedSourceTextContext generated_source_text_context() const {
@@ -2254,12 +2629,22 @@ private:
         return entries;
     }
 
-    /// Collects stable global declarations and applies process-local type overlays and width defaults.
-    [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol> collect_generated_global_symbols() const {
+    /// Collects stable global declarations from cached artifacts, or decompiles the full inventory for sync operations.
+    /// @param cached_only When true, skip functions without an artifact so startup lookup never schedules
+    /// decompilation.
+    [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol>
+    collect_generated_global_symbols(bool cached_only = false) const {
         std::map<std::string, GeneratedGlobalSymbol> symbols;
         for (const auto& function : query_state_.functions) {
-            const auto& artifact = generated_function_artifact(function);
-            for (const auto& source_symbol : artifact.globals) {
+            const GeneratedFunctionArtifact* artifact{};
+            if (cached_only) {
+                artifact = source_state_.repository.find_artifact(source_artifact_cache_key(function));
+                if (artifact == nullptr)
+                    continue;
+            } else {
+                artifact = &generated_function_artifact(function);
+            }
+            for (const auto& source_symbol : artifact->globals) {
                 auto symbol = source_symbol;
                 if (const auto type = source_state_.global_type_overrides.find(symbol.id);
                     type != source_state_.global_type_overrides.end())
@@ -2379,12 +2764,10 @@ private:
         return source;
     }
 
-    /// Returns the canonical-revision cache key; process-local overlays explicitly invalidate their affected artifacts.
+    /// Returns a stable per-function cache key; source mutations erase or invalidate the affected cached entries.
     /// @param function Function identity or snapshot to process.
     [[nodiscard]] std::string source_artifact_cache_key(const core::FunctionSnapshot& function) const {
-        const auto revision =
-            project_state_.facade ? project_state_.facade->query()->current_revision().value : std::uint64_t{};
-        return function.key.entity.value() + ":" + std::to_string(revision);
+        return function.key.entity.value() + ":source";
     }
 
     /// Finds the closest earlier comparison instruction for a conditional branch at one address.
@@ -2611,7 +2994,7 @@ private:
             .global_entries =
                 [this] {
                     if (source_state_.repository.generated_global_symbols().empty())
-                        source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols());
+                        source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols(true));
                     return generated_global_source_entries(source_state_.repository.generated_global_symbols());
                 },
             .function_entries =
@@ -3138,6 +3521,28 @@ private:
         mutable std::map<std::string, std::string> parameter_symbol_names;
         /// Revision from which the generated source was produced.
         std::uint64_t source_revision{};
+        /// Project identity for which the current asynchronous function-source generation is running.
+        std::string generation_project_id;
+        /// True while the background worker is producing functions for the current project revision.
+        bool generation_pending{};
+        /// True once every function for the current source version was attempted.
+        bool generation_complete{};
+        /// True while the source-generation worker still owns a batch, including cancellation between projects.
+        bool generation_worker_running{};
+        /// Monotonic token preventing a stale project worker from publishing into a replacement project.
+        std::uint64_t generation_epoch{};
+        /// Canonical source version associated with the current generation status.
+        std::uint64_t generation_source_version{};
+        /// Number of functions whose source and header have been materialized.
+        std::size_t generation_completed_functions{};
+        /// Number of functions scheduled for the current generation pass.
+        std::size_t generation_total_functions{};
+        /// One bounded repair pass for cache entries lost during concurrent project refreshes.
+        std::size_t generation_repair_attempts{};
+        /// Failures retained so callers can distinguish partial output from active generation.
+        std::vector<source::SourceTreeGenerationError> generation_errors;
+        /// Function source/header pairs already published in the current source revision.
+        std::set<std::string> materialized_function_ids;
     };
 
     /// Shared runtime services used by the project session.
@@ -3158,6 +3563,8 @@ private:
     SourcePresentationState source_state_;
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
+    /// Background worker for generated function sources; decompilation runs without the backend request lock.
+    std::jthread source_generation_worker_;
 };
 
 } // namespace recode::runtime::rpc

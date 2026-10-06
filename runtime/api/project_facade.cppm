@@ -139,10 +139,15 @@ public:
         return session_->remove_data_type_file(std::move(file_id), expected);
     }
 
-    /// Queues native decompilation for one current function snapshot.
+    /// Queues native decompilation for one current function snapshot at a selected background/interactive priority.
     /// @param function Function identity or snapshot to process.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>> decompile(core::FunctionKey function) {
-        return session_->decompile(std::move(function));
+    /// @param priority Scheduling class; background source materialization must not starve interactive requests.
+    /// @param wait_for_capacity Whether submission waits for worker queue capacity before returning.
+    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
+    decompile(core::FunctionKey function,
+              core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
+              bool wait_for_capacity = false) {
+        return session_->decompile(std::move(function), priority, wait_for_capacity);
     }
 
     /// Queues decompilation of one supported body hypothesis and keeps its stable ID on the result.

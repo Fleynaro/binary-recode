@@ -921,8 +921,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
     EXPECT_TRUE(std::filesystem::path(status.at("project").at("rootPath").string()).is_absolute());
     EXPECT_TRUE(std::filesystem::path(status.at("project").at("binaryPath").string()).is_absolute());
 
+    const auto initialization_started = std::chrono::steady_clock::now();
     const auto initialized = service().handle("workspace/initialize", object({}));
+    EXPECT_LT(std::chrono::steady_clock::now() - initialization_started, std::chrono::seconds{2})
+        << "Workspace initialization must return while generated functions continue in the background";
     EXPECT_EQ(initialized.at("rootRelativePath").string(), "recode");
+    EXPECT_TRUE(initialized.at("generation").at("state").string() == "running" ||
+                initialized.at("generation").at("state").string() == "complete");
     EXPECT_GT(initialized.at("files").array().size(), 0U);
     EXPECT_TRUE(std::filesystem::is_regular_file(project_root_ / ".recode" / "project.json"));
     const auto generated_file =
@@ -938,6 +943,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
     EXPECT_FALSE(snapshot.at("backendBuildTimestamp").string().empty());
     EXPECT_EQ(snapshot.at("project").at("state").string(), "open");
     EXPECT_FALSE(snapshot.at("image").at("imageId").string().empty());
+    EXPECT_EQ(service().handle("project/close", object({})).at("state").string(), "closed");
 }
 
 /// Verifies the real analyzer catalog, selection validation, lifecycle events, and projected revision.
@@ -2673,14 +2679,49 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
                      "must be an object");
 }
 
-/// Verifies generated function/type source files, source maps, and cursor resolution for real artifacts.
+/// Verifies source-tree returns promptly, concurrent RPCs remain available, function files materialize in the
+/// background, manifests avoid repeat decompilation, and generated source maps/cursor resolution remain correct.
 TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndTypes) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto tree = service().handle("source/tree", object({}));
-    const auto& files = tree.at("files").array();
-    const auto generated_functions_root = std::filesystem::path(tree.at("rootPath").string()) / "functions";
+    const auto start = std::chrono::steady_clock::now();
+    const auto initial_tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
+    const auto initial_response_time = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(initial_response_time, std::chrono::seconds{2})
+        << "Project-open source metadata must not wait for the native decompiler batch";
+    ASSERT_TRUE(initial_tree.at("generationPending").boolean());
+    EXPECT_EQ(initial_tree.at("generation").at("state").string(), "running");
+    EXPECT_GT(std::ranges::count_if(initial_tree.at("files").array(),
+                                    [](const auto& file) {
+                                        return (file.at("kind").string() == "function-source" ||
+                                                file.at("kind").string() == "function-header") &&
+                                               !file.at("materialized").boolean();
+                                    }),
+              0U);
+    const auto initial_status = service().handle("source/tree/status", object({}));
+    EXPECT_EQ(initial_status.at("state").string(), "running");
+    const auto generated_functions_root = std::filesystem::path(initial_tree.at("rootPath").string()) / "functions";
     ASSERT_TRUE(std::filesystem::is_directory(generated_functions_root))
-        << "source/tree must materialize the recode/functions directory before reporting its snapshot";
+        << "source/tree must create recode/functions before background decompilation starts";
+    const auto concurrent_request_started = std::chrono::steady_clock::now();
+    EXPECT_NO_THROW(static_cast<void>(service().handle("workspace/load", object({}))));
+    EXPECT_LT(std::chrono::steady_clock::now() - concurrent_request_started, std::chrono::seconds{2})
+        << "A concurrent workspace request must not wait for background native decompilation";
+
+    auto status = initial_status;
+    const auto generation_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{8};
+    while (status.at("state").string() == "running" && std::chrono::steady_clock::now() < generation_deadline) {
+        std::this_thread::sleep_for(std::chrono::seconds{1});
+        status = service().handle("source/tree/status", object({}));
+    }
+    ASSERT_EQ(status.at("state").string(), "complete") << status.stringify();
+    EXPECT_TRUE(status.at("errors").array().empty()) << status.stringify();
+
+    const auto reused_tree_started = std::chrono::steady_clock::now();
+    const auto tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
+    EXPECT_LT(std::chrono::steady_clock::now() - reused_tree_started, std::chrono::seconds{2})
+        << "A matching generated-source manifest must avoid repeating native decompilation";
+    EXPECT_FALSE(tree.at("generationPending").boolean());
+    const auto& files = tree.at("files").array();
     const auto generated_sources =
         std::ranges::count_if(files, [](const auto& file) { return file.at("kind").string() == "function-source"; });
     const auto generated_headers =
@@ -2688,9 +2729,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     EXPECT_GT(generated_sources, 0);
     EXPECT_EQ(generated_sources, generated_headers);
     for (const auto& file : files)
-        if (file.at("kind").string() == "function-source" || file.at("kind").string() == "function-header")
+        if (file.at("kind").string() == "function-source" || file.at("kind").string() == "function-header") {
+            EXPECT_TRUE(file.at("materialized").boolean());
             EXPECT_TRUE(std::filesystem::is_regular_file(file.at("absolutePath").string()))
                 << file.at("absolutePath").string();
+        }
     const auto type_file = std::ranges::find_if(files, [](const auto& file) {
         return file.at("kind").string() == "type-header" && !file.at("typeIds").array().empty();
     });

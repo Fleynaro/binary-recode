@@ -66,6 +66,7 @@ struct MethodMetadata final {
         MethodMetadata{"source/setEnumValue", true, true},
         MethodMetadata{"source/setSymbolType", true, true},
         MethodMetadata{"source/tree"},
+        MethodMetadata{"source/tree/status"},
         MethodMetadata{"symbol/references"},
         MethodMetadata{"traceRecorder/processes"},
         MethodMetadata{"traceRecorder/providers"},

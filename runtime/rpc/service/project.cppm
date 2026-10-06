@@ -71,6 +71,8 @@ struct ProjectRpcContext final {
     std::function<std::string()> take_cleanup_error;
     /// Callback that returns the current generated-source tree.
     std::function<JsonValue()> source_tree;
+    /// Callback that starts/reuses background function generation for workspace-open responses.
+    std::function<JsonValue()> source_tree_background;
 };
 
 /// Owns project and workspace endpoint validation, lifecycle orchestration, and response mapping.
@@ -121,8 +123,9 @@ public:
             require_callback(static_cast<bool>(context.open_project), "Project open callback is not configured");
             context.open_project(*descriptor);
         }
-        require_callback(static_cast<bool>(context.source_tree), "Source tree callback is not configured");
-        return context.source_tree();
+        const auto& source_tree = context.source_tree_background ? context.source_tree_background : context.source_tree;
+        require_callback(static_cast<bool>(source_tree), "Source tree callback is not configured");
+        return source_tree();
     }
 
     /// Opens the required project descriptor and maps the resulting lifecycle state.
