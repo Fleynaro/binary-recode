@@ -42,6 +42,85 @@ struct StructFieldHypothesisPayload final {
     friend bool operator==(const StructFieldHypothesisPayload&, const StructFieldHypothesisPayload&) = default;
 };
 
+/// Selects a stable type occurrence, a direct-call ABI endpoint, or an exact graph-local SSA value for field lookup.
+using StructFieldQueryTarget = std::variant<TypeOccurrenceRef, HypothesisId, NodeRef>;
+
+/// Sets applicability and bounded SameType traversal limits for one field query.
+struct StructFieldQueryOptions final {
+    /// Requested history/resource scope; scoped claims are visible only for an exact matching scope.
+    ScopeRef scope;
+    /// Caller/analysis context required to traverse contextual SameType and field hypotheses.
+    ConditionContextRef condition_context;
+    /// First stable candidate position represented in the returned page.
+    std::size_t offset{};
+    /// Maximum field candidates returned; the query contract caps this at 256.
+    std::size_t limit{64U};
+    /// Maximum distinct type occurrences admitted during SameType traversal.
+    std::size_t maximum_type_states{4096U};
+    /// Maximum independent SameType proof routes retained for one target type.
+    std::size_t maximum_routes_per_type{32U};
+    /// Maximum endpoint/caller contexts traversed by one exact NodeRef query.
+    std::size_t maximum_context_roots{64U};
+};
+
+/// Associates one field candidate with an independently sufficient active proof recipe.
+struct StructFieldSupport final {
+    /// Immutable AND-premise recipe that supports the candidate when its full proof closure is eligible.
+    DerivationRecord derivation;
+    /// Active assertion tags retaining this recipe in the pinned project revision.
+    std::vector<SupportActivationId> active_activations;
+
+    /// Compares the exact explanation and its currently visible support assertions.
+    friend bool operator==(const StructFieldSupport&, const StructFieldSupport&) = default;
+};
+
+/// Associates one type-equivalence proof with the caller context under which that route is applicable.
+struct StructFieldTypeRoute final {
+    /// Exact contextual scope inherited from the root endpoint or subject query.
+    ConditionContextRef condition_context;
+    /// SameType conjunction and guards that connect the query root to the field's type subject.
+    SameTypeProofRoute proof;
+
+    /// Compares the route's applicability context, relation path, guard set, and precision.
+    friend bool operator==(const StructFieldTypeRoute&, const StructFieldTypeRoute&) = default;
+};
+
+/// Carries a typed field proposition, its live evidence, and the SameType route used to reach its subject.
+struct StructFieldCandidate final {
+    /// Stable immutable identity and exact mandatory references of the proposition.
+    HypothesisRecord record;
+    /// Decoded member range, optional field type, guard, and caller context.
+    StructFieldHypothesisPayload payload;
+    /// Every independently sufficient proof currently eligible in the query's exact scope.
+    std::vector<StructFieldSupport> supports;
+    /// Alternative SameType routes and their exact caller context from the query root to this field's subject.
+    std::vector<StructFieldTypeRoute> type_routes;
+
+    /// Compares candidate meaning, live provenance, and every route used for collection.
+    friend bool operator==(const StructFieldCandidate&, const StructFieldCandidate&) = default;
+};
+
+/// Holds a revision-pinned, deterministically ordered page of supported field hypotheses.
+struct StructFieldQueryPage final {
+    /// Target exactly as supplied by the caller; endpoint and NodeRef queries remain distinguishable.
+    StructFieldQueryTarget target;
+    /// First stable candidate position represented by this page.
+    std::size_t offset{};
+    /// Total candidates discovered within the bounded type traversal.
+    std::size_t total_items{};
+    /// Typed field candidates and their active support/provenance records.
+    std::vector<StructFieldCandidate> fields;
+    /// False when SameType, route, NodeRef-context, or candidate bounds left part of the closure unexplored.
+    bool complete{true};
+    /// Stable reason explaining an incomplete type/field enumeration.
+    std::optional<std::string> incomplete_reason;
+};
+
+/// Hard maximum number of candidates emitted by a single graph-independent field query.
+inline constexpr std::size_t maximum_struct_field_query_candidates{100'000U};
+/// Hard maximum number of endpoint contexts one NodeRef field query may enumerate.
+inline constexpr std::size_t maximum_struct_field_query_context_roots{256U};
+
 /// Validates the stable subject, storage interval, optional type, and conditional applicability of a field proposal.
 /// @param payload Candidate member interpretation decoded from source or an untrusted event.
 /// @return Success only when the byte range and every optional typed/context reference are valid.

@@ -135,6 +135,68 @@ render_same_type_query_section(std::string_view section, const core::SameTypeQue
     return report;
 }
 
+/// Renders a pinned field page with stable fixture labels rather than registry-local numeric positions.
+/// @param title Human-readable field query and lifecycle point represented by this section.
+/// @param page Exact scoped field-query result from one registry epoch.
+/// @param field_labels Stable proposition labels used instead of content-derived IDs.
+/// @param recipe_labels Stable function/source labels for independent proof recipes.
+/// @param relation_labels Stable SameType labels for type-equivalence provenance.
+/// @return Complete deterministic Markdown section suitable for a reviewed golden report.
+[[nodiscard]] std::string
+render_struct_field_query_section(std::string_view title, const core::StructFieldQueryPage& page,
+                                  const std::map<core::HypothesisId, std::string>& field_labels,
+                                  const std::map<core::DerivationId, std::string>& recipe_labels,
+                                  const std::map<core::HypothesisId, std::string>& relation_labels) {
+    std::string report{"## "};
+    report += title;
+    report += "\n\n- Completeness: ";
+    report += page.complete ? "complete\n" : "partial\n";
+    report += "- Supported field hypotheses:\n";
+    for (const auto& candidate : page.fields) {
+        const auto field_label = field_labels.find(candidate.record.id);
+        report += "  - " + (field_label == field_labels.end() ? candidate.record.id.value() : field_label->second);
+        report += " | subject=" + candidate.payload.type_subject.value();
+        report += " | offset=" + std::to_string(candidate.payload.byte_offset);
+        report += " | width=" + std::to_string(candidate.payload.storage_width_bytes);
+        report +=
+            " | context=" + (candidate.payload.condition_context.empty() ? std::string{"unconditional"}
+                                                                         : candidate.payload.condition_context.value());
+        report += " | guard=" + (candidate.payload.guard_expression ? candidate.payload.guard_expression->value()
+                                                                    : std::string{"none"});
+        report += " | supports=[";
+        for (std::size_t index = 0U; index < candidate.supports.size(); ++index) {
+            if (index != 0U)
+                report += ", ";
+            const auto recipe = recipe_labels.find(candidate.supports[index].derivation.id);
+            report += recipe == recipe_labels.end() ? candidate.supports[index].derivation.recipe_key : recipe->second;
+        }
+        report += "] | type-routes=[";
+        for (std::size_t route_index = 0U; route_index < candidate.type_routes.size(); ++route_index) {
+            if (route_index != 0U)
+                report += "; ";
+            const auto& route = candidate.type_routes[route_index];
+            report += route.condition_context.empty() ? "context=unconditional:"
+                                                      : "context=" + route.condition_context.value() + ":";
+            if (route.proof.relation_ids.empty()) {
+                report += "direct";
+                continue;
+            }
+            for (std::size_t relation_index = 0U; relation_index < route.proof.relation_ids.size(); ++relation_index) {
+                if (relation_index != 0U)
+                    report += " AND ";
+                const auto relation = relation_labels.find(route.proof.relation_ids[relation_index]);
+                report += relation == relation_labels.end() ? route.proof.relation_ids[relation_index].value()
+                                                            : relation->second;
+            }
+        }
+        report += "]\n";
+    }
+    if (page.fields.empty())
+        report += "  - none\n";
+    report += "\n";
+    return report;
+}
+
 /// Renders the current eligible set as a deterministic semantic report for the golden contract.
 /// @param store Registry snapshot whose derived eligibility is being documented.
 /// @param labels Stable-ID-to-fixture-label mapping used to keep report content readable.
@@ -1059,6 +1121,321 @@ TEST(HypothesisStore, SameTypeBridgeWithdrawalPreservesAlternateAndUnrelatedRout
         ADD_FAILURE() << "SameType component report differs in " << section << " at line " << line
                       << ". Full fixed and generated reports are available under runtime/tests/reports and the build "
                          "tree.";
+    }
+}
+
+/// Verifies proof cycles are rejected and stale dense handles cannot resolve after an epoch change.
+/// Verifies cross-function field collection preserves exact subject/scope, caller guards, and independent proof life.
+TEST(HypothesisStore, StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScopeOrCallerContext) {
+    hypotheses::HypothesisStore store;
+    const core::ScopeRef scope{"module:shared-types"};
+    const core::ScopeRef other_scope{"module:unrelated"};
+    const core::SubjectRef shared_subject{"type:shared-layout"};
+    const core::SubjectRef second_subject{"type:related-layout"};
+    const core::TypeOccurrenceRef shared_type{shared_subject, core::TypeInterpretationLevel::pointee};
+    const core::TypeOccurrenceRef second_type{second_subject, core::TypeInterpretationLevel::pointee};
+
+    /// Registers one fixture evidence root for a distinct function's independent analysis result.
+    /// @param function Stable fixture label used as the evidence subject.
+    /// @return Supported evidence proposition or the first registry diagnostic.
+    const auto add_function_evidence = [&](std::string function) -> core::Result<core::HypothesisId> {
+        auto record = make_hypothesis("FunctionDfgEvidence.v1", "function:" + function, "graph:" + function);
+        const auto evidence_id = record.id;
+        const auto supported = add_root_support(store, std::move(record), "fixture-function:" + function,
+                                                "fixture-function-activation:" + function);
+        if (!supported)
+            return std::unexpected(supported.error());
+        return evidence_id;
+    };
+    const auto function_a = add_function_evidence("A");
+    const auto function_b = add_function_evidence("B");
+    const auto function_c = add_function_evidence("C");
+    const auto caller_a_evidence = add_function_evidence("caller-A");
+    const auto caller_b_evidence = add_function_evidence("caller-B");
+    const auto branch_a_evidence = add_function_evidence("branch-A");
+    const auto branch_b_evidence = add_function_evidence("branch-B");
+    ASSERT_TRUE(function_a);
+    ASSERT_TRUE(function_b);
+    ASSERT_TRUE(function_c);
+    ASSERT_TRUE(caller_a_evidence);
+    ASSERT_TRUE(caller_b_evidence);
+    ASSERT_TRUE(branch_a_evidence);
+    ASSERT_TRUE(branch_b_evidence);
+
+    /// Adds an immutable proposition and one active recipe with the supplied independent premises.
+    /// @param record Typed proposition whose support is being added.
+    /// @param recipe_key Stable producer label retained by the report.
+    /// @param premises Exact AND-evidence identities required by this support.
+    /// @param activation_id One-shot assertion tag that can be withdrawn independently.
+    /// @param recipe_scope Applicability scope of this sufficient derivation.
+    /// @return Proposition, derivation, and activation IDs or the first registry diagnostic.
+    const auto add_supported_record = [&](core::HypothesisRecord record, std::string recipe_key,
+                                          std::vector<core::HypothesisId> premises, std::string activation_id,
+                                          core::ScopeRef recipe_scope)
+        -> core::Result<std::tuple<core::HypothesisId, core::DerivationId, core::SupportActivationId>> {
+        const auto hypothesis = store.add_hypothesis(std::move(record));
+        if (!hypothesis)
+            return std::unexpected(hypothesis.error());
+        const auto stored = store.get(*hypothesis);
+        if (!stored)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "A field fixture proposition could not be read back"));
+        const auto activation = core::SupportActivationId{std::move(activation_id)};
+        const auto derivation = store.add_derivation(core::DerivationRecord::create(
+            stored->id, std::move(recipe_key), std::move(premises), std::move(recipe_scope)));
+        if (!derivation)
+            return std::unexpected(derivation.error());
+        if (const auto activated = store.activate(*derivation, activation); !activated)
+            return std::unexpected(activated.error());
+        return std::tuple{stored->id, *derivation, activation};
+    };
+    /// Creates a field proposition and ties its independent recipe to one function's evidence.
+    /// @param label Stable human-readable member label.
+    /// @param subject Type subject owning the candidate member.
+    /// @param offset Nonnegative byte displacement relative to that type subject.
+    /// @param width Observed storage width in bytes.
+    /// @param context Exact caller/condition context, or empty for context-insensitive evidence.
+    /// @param guard Optional Boolean guard kept distinct in proposition identity.
+    /// @param field_scope Scope under which the field candidate applies.
+    /// @param premise Function DFG evidence supporting this one recipe.
+    /// @param activation Stable support assertion to retain or later withdraw.
+    /// @return Immutable field and support identities or the first registry diagnostic.
+    const auto add_field = [&](std::string label, core::SubjectRef subject, std::uint64_t offset, std::uint32_t width,
+                               core::ConditionContextRef context, std::optional<core::ConditionExpressionId> guard,
+                               core::ScopeRef field_scope, core::HypothesisId premise, std::string activation)
+        -> core::Result<std::tuple<core::HypothesisId, core::DerivationId, core::SupportActivationId>> {
+        auto record = core::create_struct_field_hypothesis_record(
+            core::StructFieldHypothesisPayload{std::move(subject), offset, width, std::nullopt, std::move(guard),
+                                               core::GuardPrecision::exact, std::move(context)},
+            field_scope);
+        if (!record)
+            return std::unexpected(record.error());
+        return add_supported_record(std::move(*record), "field-source:" + label, {std::move(premise)},
+                                    std::move(activation), field_scope);
+    };
+
+    const auto cross_function_type = core::create_same_type_hypothesis_record(
+        core::SameTypeHypothesisPayload{shared_type, second_type, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(cross_function_type) << (cross_function_type ? "" : cross_function_type.error().message);
+    const auto type_link = add_supported_record(*cross_function_type, "cross-function-same-type", {*function_c},
+                                                "cross-function-same-type-active", scope);
+    ASSERT_TRUE(type_link) << (type_link ? "" : type_link.error().message);
+
+    const auto shared_field_a = add_field("shared-field-function-A", shared_subject, 0x10U, 4U, {}, std::nullopt, scope,
+                                          *function_a, "shared-field-function-A-active");
+    const auto shared_field_b = add_field("shared-field-function-B", shared_subject, 0x10U, 4U, {}, std::nullopt, scope,
+                                          *function_b, "shared-field-function-B-active");
+    const auto related_field = add_field("related-field-function-C", second_subject, 0x20U, 8U, {}, std::nullopt, scope,
+                                         *function_c, "related-field-function-C-active");
+    const auto other_scope_field = add_field("other-scope-field", shared_subject, 0x99U, 1U, {}, std::nullopt,
+                                             other_scope, *function_c, "other-scope-field-active");
+    const auto caller_a_field = add_field(
+        "caller-A-field", shared_subject, 0x30U, 4U, core::ConditionContextRef{"call-context:A"},
+        core::ConditionExpressionId{"guard:field-enabled"}, scope, *caller_a_evidence, "caller-A-field-active");
+    const auto caller_b_field = add_field(
+        "caller-B-field", shared_subject, 0x30U, 4U, core::ConditionContextRef{"call-context:B"},
+        core::ConditionExpressionId{"guard:field-enabled"}, scope, *caller_b_evidence, "caller-B-field-active");
+    const auto guarded_field_a = add_field(
+        "guarded-field-type-A", shared_subject, 0x40U, 4U, core::ConditionContextRef{"path-context:tag"},
+        core::ConditionExpressionId{"guard:tag-is-A"}, scope, *branch_a_evidence, "guarded-field-type-A-active");
+    const auto guarded_field_b = add_field(
+        "guarded-field-type-B", shared_subject, 0x40U, 4U, core::ConditionContextRef{"path-context:tag"},
+        core::ConditionExpressionId{"guard:tag-is-B"}, scope, *branch_b_evidence, "guarded-field-type-B-active");
+    ASSERT_TRUE(shared_field_a);
+    ASSERT_TRUE(shared_field_b);
+    ASSERT_TRUE(related_field);
+    ASSERT_TRUE(other_scope_field);
+    ASSERT_TRUE(caller_a_field);
+    ASSERT_TRUE(caller_b_field);
+    ASSERT_TRUE(guarded_field_a);
+    ASSERT_TRUE(guarded_field_b);
+
+    core::StructFieldQueryOptions options;
+    options.scope = scope;
+    const auto target = core::StructFieldQueryTarget{shared_type};
+    const auto initial = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(initial) << (initial ? "" : initial.error().message);
+    ASSERT_EQ(initial->total_items, 2U)
+        << "Context-free lookup must see the shared proposition and SameType-linked field, not guarded candidates";
+    const auto field_id = [](const auto& field) { return field.record.id; };
+    const auto initial_shared = std::ranges::find(initial->fields, std::get<0>(*shared_field_a), field_id);
+    ASSERT_NE(initial_shared, initial->fields.end());
+    EXPECT_EQ(initial_shared->supports.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(initial->fields, [&](const auto& field) {
+        return field.record.id == std::get<0>(*related_field) && !field.type_routes.empty() &&
+               field.type_routes.front().proof.relation_ids == std::vector<core::HypothesisId>{std::get<0>(*type_link)};
+    }));
+    EXPECT_FALSE(std::ranges::contains(initial->fields, std::get<0>(*other_scope_field), field_id));
+    options.maximum_type_states = 1U;
+    const auto bounded = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(bounded) << (bounded ? "" : bounded.error().message);
+    EXPECT_FALSE(bounded->complete);
+    EXPECT_TRUE(bounded->incomplete_reason.has_value());
+    options.maximum_type_states = core::same_type_query_max_states;
+
+    // Pages are content ordered and never silently cross either the caller's requested scope or page bounds.
+    options.limit = 1U;
+    const auto first_page = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(first_page) << (first_page ? "" : first_page.error().message);
+    ASSERT_EQ(first_page->fields.size(), 1U);
+    options.offset = 1U;
+    const auto second_page = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(second_page) << (second_page ? "" : second_page.error().message);
+    ASSERT_EQ(second_page->fields.size(), 1U);
+    EXPECT_NE(first_page->fields.front().record.id, second_page->fields.front().record.id);
+    options.offset = 3U;
+    EXPECT_FALSE(store.read_view().struct_fields(target, options));
+    options.offset = 0U;
+    options.limit = 64U;
+    options.scope = other_scope;
+    const auto other_scope_page = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(other_scope_page) << (other_scope_page ? "" : other_scope_page.error().message);
+    ASSERT_EQ(other_scope_page->fields.size(), 1U);
+    EXPECT_EQ(other_scope_page->fields.front().record.id, std::get<0>(*other_scope_field));
+    options.scope = scope;
+
+    // Context filtering keeps caller-specific evidence isolated while equal byte ranges retain distinct guard claims.
+    options.condition_context = core::ConditionContextRef{"call-context:A"};
+    const auto caller_a = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(caller_a) << (caller_a ? "" : caller_a.error().message);
+    EXPECT_TRUE(std::ranges::contains(caller_a->fields, std::get<0>(*caller_a_field), field_id));
+    EXPECT_FALSE(std::ranges::contains(caller_a->fields, std::get<0>(*caller_b_field), field_id));
+    options.condition_context = core::ConditionContextRef{"call-context:B"};
+    const auto caller_b = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(caller_b) << (caller_b ? "" : caller_b.error().message);
+    EXPECT_TRUE(std::ranges::contains(caller_b->fields, std::get<0>(*caller_b_field), field_id));
+    EXPECT_FALSE(std::ranges::contains(caller_b->fields, std::get<0>(*caller_a_field), field_id));
+    options.condition_context = core::ConditionContextRef{"path-context:tag"};
+    const auto guarded = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(guarded) << (guarded ? "" : guarded.error().message);
+    EXPECT_TRUE(std::ranges::contains(guarded->fields, std::get<0>(*guarded_field_a), field_id));
+    EXPECT_TRUE(std::ranges::contains(guarded->fields, std::get<0>(*guarded_field_b), field_id));
+    EXPECT_NE(std::get<0>(*guarded_field_a), std::get<0>(*guarded_field_b));
+
+    // Withdrawing one function's recipe leaves the shared proposition grounded by function B and preserves other
+    // fields.
+    ASSERT_TRUE(store.withdraw(std::get<2>(*shared_field_a)));
+    EXPECT_EQ(initial_shared->supports.size(), 2U)
+        << "A returned page is immutable evidence from its captured read epoch";
+    options.condition_context = {};
+    const auto after_withdrawal = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(after_withdrawal) << (after_withdrawal ? "" : after_withdrawal.error().message);
+    const auto surviving_shared = std::ranges::find(after_withdrawal->fields, std::get<0>(*shared_field_a), field_id);
+    ASSERT_NE(surviving_shared, after_withdrawal->fields.end());
+    ASSERT_EQ(surviving_shared->supports.size(), 1U);
+    EXPECT_EQ(surviving_shared->supports.front().derivation.id, std::get<1>(*shared_field_b));
+    EXPECT_TRUE(std::ranges::contains(after_withdrawal->fields, std::get<0>(*related_field), field_id));
+
+    // A minimal validated CFG/DFG pair proves the NodeRef overload checks both exact graph ownership and value ID.
+    const auto node_scope = core::ScopeRef{"resource:node-ref-fixture"};
+    const core::Address node_entry{core::AddressSpaceId{"ram"}, 0x3000U};
+    const core::FunctionBodyHypothesisPayload body_payload{
+        node_entry, {{0x3000U, 0x3002U}}, {0x3000U}, {{0x3000U, {0x90U, 0xc3U}}}};
+    const auto body_encoded = core::encode_function_body_hypothesis_payload(body_payload);
+    ASSERT_TRUE(body_encoded) << (body_encoded ? "" : body_encoded.error().message);
+    const auto body_record = core::HypothesisRecord::create(
+        core::HypothesisIdentity{"FunctionBodyHypothesis.v1",
+                                 core::function_body_subject("node-ref-fixture", node_entry),
+                                 *body_encoded,
+                                 node_scope,
+                                 {}});
+    const auto body_support =
+        add_supported_record(body_record, "node-fixture-body", {}, "node-body-active", node_scope);
+    ASSERT_TRUE(body_support) << (body_support ? "" : body_support.error().message);
+
+    const std::string fingerprint(64U, 'b');
+    const core::HighControlFlowGraphPayload cfg_payload{fingerprint, {{0U, "ram", node_entry.offset}}, {}};
+    const auto cfg_encoded = core::encode_high_control_flow_graph_payload(cfg_payload);
+    ASSERT_TRUE(cfg_encoded) << (cfg_encoded ? "" : cfg_encoded.error().message);
+    const auto cfg_digest = core::graph_payload_sha256(*cfg_encoded);
+    ASSERT_TRUE(cfg_digest) << (cfg_digest ? "" : cfg_digest.error().message);
+    const auto cfg_record = core::HypothesisRecord::create(
+        core::HypothesisIdentity{std::string{core::high_control_flow_graph_hypothesis_kind},
+                                 body_record.identity.subject,
+                                 *cfg_encoded,
+                                 node_scope,
+                                 {body_record.id}});
+    const auto cfg_support =
+        add_supported_record(cfg_record, "node-fixture-cfg", {body_record.id}, "node-cfg-active", node_scope);
+    ASSERT_TRUE(cfg_support) << (cfg_support ? "" : cfg_support.error().message);
+
+    core::FunctionDataFlowGraphPayload dfg_payload;
+    dfg_payload.export_fingerprint = fingerprint;
+    dfg_payload.high_cfg_digest = *cfg_digest;
+    dfg_payload.values = {{7U, "register", 0U, 8U, std::nullopt, "input"}, {8U, "unique", 0U, 8U, 1U, "copy"}};
+    dfg_payload.operations = {{1U,
+                               "COPY",
+                               std::to_underlying(core::PcodeOpcode::copy),
+                               "ram",
+                               node_entry.offset,
+                               8U,
+                               {7U},
+                               0U,
+                               {},
+                               {},
+                               std::nullopt}};
+    const auto dfg_encoded = core::encode_function_data_flow_graph_payload(dfg_payload);
+    ASSERT_TRUE(dfg_encoded) << (dfg_encoded ? "" : dfg_encoded.error().message);
+    const auto dfg_record = core::HypothesisRecord::create(
+        core::HypothesisIdentity{std::string{core::function_data_flow_graph_hypothesis_kind},
+                                 body_record.identity.subject,
+                                 *dfg_encoded,
+                                 node_scope,
+                                 {body_record.id, cfg_record.id}});
+    const auto dfg_support = add_supported_record(dfg_record, "node-fixture-dfg", {body_record.id, cfg_record.id},
+                                                  "node-dfg-active", node_scope);
+    ASSERT_TRUE(dfg_support) << (dfg_support ? "" : dfg_support.error().message);
+    const core::NodeRef node{std::get<0>(*dfg_support), 7U};
+    const auto node_field = add_field("node-ref-field", core::node_type_subject(node), 0x8U, 4U, {}, std::nullopt,
+                                      node_scope, node.data_flow_id, "node-ref-field-active");
+    ASSERT_TRUE(node_field) << (node_field ? "" : node_field.error().message);
+    core::StructFieldQueryOptions node_options;
+    node_options.scope = node_scope;
+    const auto node_query = store.read_view().struct_fields(core::StructFieldQueryTarget{node}, node_options);
+    ASSERT_TRUE(node_query) << (node_query ? "" : node_query.error().message);
+    ASSERT_EQ(node_query->fields.size(), 1U);
+    EXPECT_EQ(node_query->fields.front().record.id, std::get<0>(*node_field));
+    EXPECT_EQ(node_query->fields.front().type_routes.front().condition_context, core::ConditionContextRef{});
+    EXPECT_EQ(node_query->fields.front().type_routes.front().proof.relation_ids, std::vector<core::HypothesisId>{});
+
+    std::map<core::HypothesisId, std::string> field_labels{
+        {std::get<0>(*shared_field_a), "shared-field"},         {std::get<0>(*related_field), "same-type-field"},
+        {std::get<0>(*other_scope_field), "other-scope-field"}, {std::get<0>(*caller_a_field), "caller-A-field"},
+        {std::get<0>(*caller_b_field), "caller-B-field"},       {std::get<0>(*guarded_field_a), "guarded-field-A"},
+        {std::get<0>(*guarded_field_b), "guarded-field-B"},     {std::get<0>(*node_field), "node-ref-field"}};
+    const std::map<core::DerivationId, std::string> recipe_labels{
+        {std::get<1>(*shared_field_a), "function-A"}, {std::get<1>(*shared_field_b), "function-B"},
+        {std::get<1>(*related_field), "function-C"},  {std::get<1>(*caller_a_field), "caller-A"},
+        {std::get<1>(*caller_b_field), "caller-B"},   {std::get<1>(*guarded_field_a), "branch-A"},
+        {std::get<1>(*guarded_field_b), "branch-B"},  {std::get<1>(*node_field), "exact-DFG-node"}};
+    const std::map<core::HypothesisId, std::string> relation_labels{{std::get<0>(*type_link), "shared=related"}};
+    std::string report{"# Cross-Function Scoped Field Recovery\n\n"};
+    report += render_struct_field_query_section("Shared type before support withdrawal", *initial, field_labels,
+                                                recipe_labels, relation_labels);
+    report += render_struct_field_query_section("Shared type after function-A withdrawal", *after_withdrawal,
+                                                field_labels, recipe_labels, relation_labels);
+    report +=
+        render_struct_field_query_section("Caller A context", *caller_a, field_labels, recipe_labels, relation_labels);
+    report +=
+        render_struct_field_query_section("Caller B context", *caller_b, field_labels, recipe_labels, relation_labels);
+    report += render_struct_field_query_section("Distinct guards in one path context", *guarded, field_labels,
+                                                recipe_labels, relation_labels);
+    report += render_struct_field_query_section("Exact DFG NodeRef", *node_query, field_labels, recipe_labels,
+                                                relation_labels);
+    report += "The caller/path contexts are independent query roots; only `shared-field` is supported by both "
+              "function A and function B, so withdrawing A removes one proof and leaves the proposition live.\n";
+    const auto report_write_error = write_hypothesis_report("cross-function-scoped-fields.md", report);
+    ASSERT_FALSE(report_write_error.has_value()) << *report_write_error;
+    const auto expected_report = read_hypothesis_report("cross-function-scoped-fields.md");
+    ASSERT_TRUE(expected_report)
+        << "The reviewed cross-function field report baseline is missing; generated report follows:\n"
+        << report;
+    if (report != *expected_report) {
+        const auto [line, section] = first_hypothesis_report_difference(*expected_report, report);
+        ADD_FAILURE()
+            << "Cross-function field report differs in " << section << " at line " << line
+            << ". Full fixed and generated reports are available under runtime/tests/reports and the build tree.";
     }
 }
 

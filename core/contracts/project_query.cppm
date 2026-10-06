@@ -19,6 +19,7 @@ import recode.core.function_candidates;
 import recode.core.high_pcode_graph;
 import recode.core.abi_call_endpoints;
 import recode.core.type_relations;
+import recode.core.struct_field;
 
 export namespace recode::core::contracts {
 
@@ -183,6 +184,13 @@ public:
     /// @return Exact access-only candidates from its pinned callee DFG, or an error for unsupported/stale ownership.
     [[nodiscard]] virtual Result<AbiCallEndpointFieldAccessPage>
     abi_call_endpoint_field_accesses(const HypothesisId& endpoint, std::size_t offset, std::size_t limit) const = 0;
+
+    /// Queries supported field hypotheses through an exact type subject, ABI endpoint, or graph-local SSA value.
+    /// @param target Stable type occurrence, eligible ABI endpoint ID, or exact DFG NodeRef.
+    /// @param options Scope/context filters and bounded candidate/route paging options.
+    /// @return Typed field propositions with active support recipes and SameType provenance from this pinned revision.
+    [[nodiscard]] virtual Result<StructFieldQueryPage> struct_fields(StructFieldQueryTarget target,
+                                                                     const StructFieldQueryOptions& options) const = 0;
 
     /// Returns candidate proposition IDs for one stable subject in deterministic order.
     /// @param subject Stable question anchor whose candidate propositions are requested.

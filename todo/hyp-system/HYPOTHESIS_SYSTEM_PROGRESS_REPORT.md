@@ -1,10 +1,10 @@
 # Hypothesis System Integration — Progress Report
 
-**Report date:** 2026-10-05
+**Report date:** 2026-10-06
 
 **Overall status:** Implementation is active and incomplete.
 
-**Latest broad validation:** All 59 registered CTest entries passed in the final `all --test` run. This confirms the current implementation builds and its registered tests pass; it does not mean the full integration or acceptance plans are finished.
+**Latest broad validation:** The last full `all --test` run before the 2026-10-06 field-query changes passed all 59 registered CTest entries. The current slice has focused runtime and project checks documented in the execution checkpoint below; the full suite has not been rerun for these changes.
 
 ## 1. What this report covers
 
@@ -52,13 +52,19 @@ The latest slice builds a small optimized Windows x64 PE from source, with no de
 
 1. A direct call is identified, and the caller's RCX argument is bound to the callee's exact entry value using ABI evidence.
 2. Complete pointer-width evidence plus an exact unscaled memory-base use supports a pointee-level SameType relation. That relation is restricted to the call endpoint's context.
-3. Two distinct four-byte reads from the same fixed displacement, `+0x20`, in the callee DFG support one immutable `StructFieldHypothesis` with width four and **unknown field type**.
-4. Each read has its own derivation and support activation. Withdrawing one activation leaves the field candidate eligible through the other. Reopen/replay retains both recipes and their exact activation states.
+3. Two distinct four-byte reads and one four-byte write at the same fixed displacement, `+0x20`, in the callee DFG support one immutable `StructFieldHypothesis` with width four and **unknown field type**.
+4. Each operation has its own derivation and support activation. Withdrawing one activation leaves the field candidate eligible through the other two. Reopen/replay retains all three recipes and their exact activation states.
 5. Forged offsets, missing evidence premises, and forged contextual relations/recipes are rejected before append; the test checks the project revision does not advance for rejected proposals.
 
 The full deterministic BEFORE/AFTER/DELTA report is checked against [the F10 golden](../../runtime/project/tests/reports/f10-struct-field-hypothesis.md). The PE fixture is built into the build tree from [its source](../../services/analyzers/tests/data/hypothesis_f10_fixture.cpp); the test does not rely on a manually prepared executable.
 
-This is a vertical slice for repeated evidence inside **one callee graph**. It does not yet collect fields across independent graph owners or callers, return a dedicated field-candidate page, infer the field's source type/name, or reconstruct/select a complete structure layout.
+This F10 producer still derives fields from one callee graph. The shared field query and repeated-caller isolation delivered in the 2026-10-06 checkpoint are documented below; native cross-function equality inference and layout selection remain open.
+
+### 2.6 Cross-function scoped field query and decompilation lifecycle
+
+The pinned `IHypothesisQuery::struct_fields` API accepts a stable type occurrence, a supported ABI endpoint ID, or an exact graph-local `NodeRef`. It follows only supported SameType routes that match the exact query scope/context and returns typed field rows, guards, contexts, active derivations/activations, and route provenance. The exact endpoint query uses that call's own context. A callee NodeRef can enumerate multiple callsites, but their contextual rows remain separate. The query has deterministic paging and SameType/candidate bounds. The registry test seeds proposition/equality evidence deliberately, so it proves collection and lifecycle behavior rather than native SameType inference.
+
+Ordinary `decompile(FunctionKey)` now maps a unique exact eligible body candidate, or a unique selected preference when same-range candidates are ambiguous, to the existing candidate completion hook. Graph and field hypotheses are published from that same native result without scheduling another decompilation. If concurrent batch completions conflict on a revision, only the bounded graph-hypothesis batch is rebuilt against the latest snapshot. The native F10 golden now includes two LOAD supports plus a STORE support and the endpoint/NodeRef field queries.
 
 ## 3. How you can start checking it
 
@@ -106,12 +112,12 @@ The order below reflects what is needed to turn the current demonstration into a
 
 This is the most direct next step from the current implementation.
 
-- Add the planned endpoint/context-scoped field query that returns actual `StructFieldHypothesis` candidates, their supports and provenance, bounded paging, precision, and incomplete/budget status. The existing endpoint field-access page reports memory observations; it is not yet that semantic field-candidate API.
+- Completed: add the shared pinned `struct_fields` query for type occurrence, endpoint, and exact NodeRef. It returns currently supported `StructFieldHypothesis` candidates, active supports/provenance, guards/context and SameType routes under bounded deterministic paging.
 - Allow a stable subject to be nominated and reused outside this single hard-coded endpoint route.
-- Combine separate accesses and separate DFG owners/callers into one proposition only when their subject and context actually agree. Keep per-access recipes independent, and test that withdrawing one graph owner removes only support that depends on it.
+- Supported SameType-connected subjects can now be collected in one query; seeded runtime coverage confirms scope matching and independent support withdrawal. Native SameType inference/normalization across independent function DFGs and merging propositions after explicit stable-subject nomination remain open.
 - Preserve caller-specific context so evidence from one invocation cannot silently become a fact about every use of a shared callee.
 
-Until this is done, the current field candidate is inspectable in the test path but is not a general-purpose answer that other consumers can request and trust across functions.
+The query is now a general read contract, but the producer still emits endpoint-scoped fixed-width candidates. Indexed/nested/bitfield path semantics and native cross-function type linking are not yet a complete producer, so a query result is not a complete structure layout.
 
 ### Priority 2 — Finish call/return context and type/field semantics
 
@@ -163,3 +169,22 @@ These gates matter before calling the system integrated: correctness on one PE p
 - [Active test ledger](../../runtime/tests/HYPOTHESIS_TEST_LEDGER.md) — implemented test slices and their exact remaining gaps.
 - [Implementation journal](../../tasks/2026-10-03_14-54-24_hyp-system-integration.md) — commands, fixes, timings, retries, and validation history.
 - [Current F10 project test](../../runtime/project/tests/project_tests.cppm) and [native fixture](../../services/analyzers/tests/data/hypothesis_f10_fixture.cpp).
+
+## 7. Cross-function field execution checkpoint — 2026-10-06
+
+The completed portion of this task adds `IHypothesisQuery::struct_fields(TypeOccurrenceRef|HypothesisId|NodeRef)`. It returns supported typed field rows, active proof recipes and activation IDs, source scopes, guard/caller-context payloads, and SameType route IDs. SameType traversal and field collection require exact scope and compatible context; a NodeRef mapped to several callsites returns independent context-specific candidates. Results use deterministic paging and bounded SameType/result traversal. Registry coverage seeds fields and SameType evidence intentionally to validate query aggregation and withdrawal without claiming native type-equality inference.
+
+The real no-PDB F10 fixture now has two volatile LOADs and one volatile STORE at `+0x20`. The three accesses retain independent derivation/support recipes for one width-known/type-unknown field; one withdrawal leaves two active and durable reopen preserves the split. The endpoint overload returns its exact field; the shared callee NodeRef enumerates separate caller-context rows and a mismatched context returns no field.
+
+Ordinary `decompile(FunctionKey)` now routes through candidate decompilation when one eligible body candidate matches the compatibility function's exact ranges or one selected preference resolves otherwise ambiguous exact candidates. Its completion hook publishes graph hypotheses from the already completed result. When parallel decompilations race while publishing, the publisher recomputes bounded hypothesis records against a fresh snapshot after stale-revision conflict; it does not repeat native decompilation. Unresolved ambiguity/no matching candidates retain the legacy compatibility path.
+
+Focused validation for this checkpoint:
+
+- `build.bat runtime --test --gtest_filter=HypothesisStore.StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScopeOrCallerContext` passed, including its complete Markdown golden at [`runtime/tests/reports/cross-function-scoped-fields.md`](../../runtime/tests/reports/cross-function-scoped-fields.md).
+- `build.bat project --test --gtest_filter=ProjectRuntimeTest.NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheFieldObservation` passed with the updated [`F10 field golden`](../../runtime/project/tests/reports/f10-struct-field-hypothesis.md).
+- `build.bat project --test --gtest_filter=ProjectRuntimeTest.RealExecutableCompletesNativePipeline` passed and exercised decompile completion plus concurrent graph-publication rebasing.
+- `format.bat core`, `format.bat runtime`, and `format.bat analyzer` passed.
+- `tidy.bat runtime --check` passed while skipping 200 MSVC module consumers. `tidy.bat analyzer --check` passed but processed zero files and skipped 172. `tidy.bat core --check` remains blocked by the existing clang-tidy/MSVC module limitation: it cannot resolve `recode.core.struct_field` from `struct_field_validation.cpp`; CMake/MSVC builds and focused tests compile the module successfully.
+- The full `build.bat all --test` suite was not rerun after this slice. The previous 59/59 result remains the last broad pass, not validation of the current changes.
+
+Still pending from the requested bullets and broader plan: automatic cross-function SameType inference, address-scaled array candidates, nested pointer-versus-embedded field paths, bitfield slices, and path-dependent `MULTIEQUAL`/CFG guard production. Current field candidates use fixed-width LOAD/STORE sites only and remain type-unknown; the raw access API retains affine indexed observations without falsely promoting them to fields. RPC/frontend transport and layout selection were outside this checkpoint.

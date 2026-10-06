@@ -107,6 +107,18 @@ using SubjectRef = StrongIdentifier<SubjectRefTag>;
 /// Stable identity of an applicability/history scope.
 using ScopeRef = StrongIdentifier<ScopeRefTag>;
 
+/// Names one SSA value inside one exact immutable DFG hypothesis.
+/// A graph-local value number is never meaningful without its owning graph identity.
+struct NodeRef final {
+    /// Exact DFG hypothesis whose immutable payload defines the local node number.
+    HypothesisId data_flow_id;
+    /// Function-local SSA value identity; valid only within `data_flow_id`.
+    std::uint32_t value_id{};
+
+    /// Compares both graph ownership and local value identity.
+    friend auto operator<=>(const NodeRef&, const NodeRef&) = default;
+};
+
 /// Represents a monotonically increasing position in one project's event log.
 struct Revision {
     /// Monotonic project revision number represented by this value.

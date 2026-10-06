@@ -49,6 +49,15 @@ struct TypeOccurrenceRef final {
     friend auto operator<=>(const TypeOccurrenceRef&, const TypeOccurrenceRef&) = default;
 };
 
+/// Creates a type-subject anchor for one exact graph-local SSA value without conflating equal local IDs across DFGs.
+/// @param node Exact graph owner and local value identity to name.
+/// @return Length-framed stable subject suitable for a value-level SameType proposition.
+[[nodiscard]] inline SubjectRef node_type_subject(const NodeRef& node) {
+    const auto& graph_id = node.data_flow_id.value();
+    return SubjectRef{"dfg-node-type.v1:" + std::to_string(graph_id.size()) + ":" + graph_id + ":" +
+                      std::to_string(node.value_id)};
+}
+
 /// Stores one immutable symmetric SameType proposition and its conditional applicability summary.
 struct SameTypeHypothesisPayload final {
     /// First stable type occurrence in canonical subject/level order.

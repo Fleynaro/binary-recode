@@ -361,6 +361,8 @@ struct Decompilation {
     std::vector<DecompilationHighControlFlowBlock> high_control_flow_blocks;
     /// Native block edges paired with endpoint slots for exact phi routing.
     std::vector<DecompilationHighControlFlowEdge> high_control_flow_edges;
+    /// Non-fatal graph-export diagnostic when native C source completed but its hypothesis bundle did not.
+    std::optional<std::string> graph_hypothesis_diagnostic;
 };
 
 /// Names an optional persisted decompiler artifact.

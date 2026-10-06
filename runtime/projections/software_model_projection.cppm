@@ -534,6 +534,17 @@ private:
             return view.abi_call_endpoint_field_accesses(endpoint, offset, limit);
         }
 
+        /// Resolves a typed field query entirely inside the captured hypothesis registry epoch.
+        /// @param target Stable type occurrence, exact ABI endpoint, or graph-local SSA value to inspect.
+        /// @param options Scope, caller context, and bounded page/traversal limits.
+        /// @return Field hypotheses with live support provenance and type-equivalence routes.
+        [[nodiscard]] core::Result<core::StructFieldQueryPage>
+        struct_fields(core::StructFieldQueryTarget target,
+                      const core::StructFieldQueryOptions& options) const override {
+            auto view = store_->read_view();
+            return view.struct_fields(std::move(target), options);
+        }
+
         /// Returns all candidate IDs for one subject without exposing mutable registry storage.
         /// @param subject Stable question anchor whose candidate propositions are requested.
         [[nodiscard]] std::vector<core::HypothesisId> for_subject(const core::SubjectRef& subject) const override {

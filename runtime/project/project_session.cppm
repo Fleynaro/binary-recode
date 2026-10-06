@@ -826,12 +826,20 @@ public:
     /// @param candidate_id Supported function-body candidate that owns the graph-local node IDs.
     /// @param decompilation Completed native result carrying that exact candidate identity.
     /// @param expected Expected project revision for the atomic graph/support publication.
+    /// @param publication_retry_count Bounded count of graph publication re-derivations after concurrent commits.
     /// @return Graph IDs, extracted condition IDs, their shared export fingerprint, and committed revision.
     [[nodiscard]] core::Result<FunctionGraphPublication>
     publish_candidate_graph_hypotheses(const core::HypothesisId& candidate_id, const core::Decompilation& decompilation,
-                                       std::optional<core::Revision> expected = std::nullopt) {
+                                       std::optional<core::Revision> expected = std::nullopt,
+                                       std::size_t publication_retry_count = 0U) {
         telemetry::Span span{"project.hypothesis.graph_publish", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "project"};
+        const auto publication_lock_started = std::chrono::steady_clock::now();
+        const std::scoped_lock publication_lock{graph_hypothesis_publication_mutex_};
+        span.attribute("recode.hypothesis.graph_publish.lock_wait_ms",
+                       static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                     std::chrono::steady_clock::now() - publication_lock_started)
+                                                     .count()));
         const auto view = projection_->hypothesis_query();
         if (expected && *expected != view->revision()) {
             span.attribute("recode.project.expected_revision", static_cast<std::int64_t>(expected->value));
@@ -1991,6 +1999,19 @@ public:
 
         const auto revision = publish_hypothesis_events(events, expected.value_or(view->revision()));
         if (!revision) {
+            constexpr std::size_t maximum_publication_retries{8U};
+            const bool concurrent_revision_change =
+                revision.error().code == core::DiagnosticCode::conflict &&
+                revision.error().message.starts_with("Project revision changed before commit");
+            if (!expected && concurrent_revision_change && publication_retry_count < maximum_publication_retries) {
+                // Keep the already completed native result and rebase only bounded graph publication work onto the
+                // latest registry revision; parallel batch decompilations must not trigger another decompiler run.
+                span.attribute("recode.hypothesis.graph_publish_retry_count",
+                               static_cast<std::int64_t>(publication_retry_count + 1U));
+                span.result("rebase_after_concurrent_commit");
+                return publish_candidate_graph_hypotheses(candidate_id, decompilation, std::nullopt,
+                                                          publication_retry_count + 1U);
+            }
             span.fail("Durable graph hypothesis commit failed");
             return std::unexpected(revision.error());
         }
@@ -2225,6 +2246,42 @@ public:
             return submit_error<core::Result<core::Decompilation>>(core::Error::make(
                 core::DiagnosticCode::resource_unavailable, "No decoded function/decompiler is available"));
         }
+
+        const auto hypothesis_view = projection_->hypothesis_query();
+        const auto artifact_identity = config_.primary_artifact.sha256.empty()
+                                           ? config_.id.value() + ":" + config_.primary_artifact.id.value()
+                                           : config_.primary_artifact.sha256;
+        const auto candidates = hypothesis_view->function_body_candidate_listing(artifact_identity, function.entry);
+        std::vector<core::HypothesisId> exact_candidate_ids;
+        for (const auto& candidate : candidates.candidates) {
+            if (!candidate.eligible || candidate.body.entry != current->key.entry ||
+                candidate.body.entry.space != current->key.entry.space ||
+                candidate.body.body_ranges.size() != current->body.ranges().size())
+                continue;
+            const bool ranges_match = std::ranges::equal(
+                candidate.body.body_ranges, current->body.ranges(), [](const auto& claim, const auto& projected) {
+                    return projected.end.offset != std::numeric_limits<std::uint64_t>::max() &&
+                           projected.start.space == projected.end.space && claim.start == projected.start.offset &&
+                           claim.end_exclusive == projected.end.offset + 1U;
+                });
+            if (!ranges_match)
+                continue;
+            exact_candidate_ids.push_back(candidate.id);
+        }
+        std::optional<core::HypothesisId> exact_candidate;
+        if (exact_candidate_ids.size() == 1U)
+            exact_candidate = exact_candidate_ids.front();
+        else if (candidates.selection.selected_candidate &&
+                 std::ranges::contains(exact_candidate_ids, *candidates.selection.selected_candidate))
+            exact_candidate = candidates.selection.selected_candidate;
+        if (exact_candidate) {
+            // Route the compatibility request through the candidate completion hook so native graph hypotheses are
+            // committed from this one expensive decompilation result, never by scheduling a second decompiler pass.
+            span.attribute("recode.hypothesis.candidate_decompile", true);
+            span.attribute("recode.hypothesis.graph_publication", "same_decompilation_completion");
+            return decompile_candidate(*exact_candidate, priority, wait_for_capacity);
+        }
+
         core::contracts::DecompileRequest request;
         request.function = *current;
         request.read_revision = projection_->checkpoint();
@@ -2344,11 +2401,23 @@ public:
         span.result("queued");
         const auto session = shared_from_this();
         const auto completion_handler = [session, candidate_id](core::Decompilation& result) -> core::Result<void> {
-            // Candidate graph records become part of the project before the decompile task resolves; clients can
-            // therefore consume the returned durable graph IDs without racing a later best-effort persistence step.
+            // Commit graph records before a successful result resolves; a publication failure is diagnostic-only
+            // because native C is still valid and must remain available to the all-functions source-tree batch.
             const auto publication = session->publish_candidate_graph_hypotheses(candidate_id, result);
-            if (!publication)
-                return std::unexpected(publication.error());
+            if (!publication) {
+                // A graph export/storage edge case must not turn valid native C into a failed batch that suppresses all
+                // files.
+                result.graph_hypothesis_diagnostic = publication.error().message;
+                telemetry::log(telemetry::Severity::warning, "project",
+                               "Native decompilation completed but graph hypothesis publication failed",
+                               std::array{telemetry::Field{"recode.function.id", result.function.entity.value()},
+                                          telemetry::Field{"recode.function.address",
+                                                           static_cast<std::int64_t>(result.function.entry.offset)},
+                                          telemetry::Field{"recode.hypothesis.graph_publish_failed", true},
+                                          telemetry::Field{"recode.result", std::string{"source_retained"}}});
+                return {};
+            }
+            result.graph_hypothesis_diagnostic.reset();
             result.graph_hypotheses =
                 core::DecompilationGraphHypotheses{publication->high_cfg,
                                                    publication->data_flow,
@@ -3302,6 +3371,8 @@ private:
     ProjectConfig config_;
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
+    /// Serializes graph bundle commits from concurrent decompilation completions without serializing decompilation.
+    mutable std::recursive_mutex graph_hypothesis_publication_mutex_;
     /// Mutable project state updated as events are committed.
     ProjectState state_;
     /// Worker pool that runs analysis and decompilation work for the project.

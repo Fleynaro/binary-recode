@@ -22,6 +22,8 @@ The tests are built by the `rpc` mode of [`../../../build.bat`](../../../build.b
 The checked-in analyzer PE is a link dependency of the RPC test executable, so
 rebuilding the PE reruns the post-build copy and keeps the runtime fixture fresh.
 
+`BackendServiceIntegrationTest.GeneratedSourceMapsResolveFunctionsAndTypes` exercises the real `source/tree` call that materializes generated source and verifies the physical `recode/functions` directory plus every reported function source/header file. A graph hypothesis publication error after successful native C decompilation is non-fatal, so one strict graph-record validation failure cannot prevent the whole directory from being created.
+
 [`debugger_pcode_tests.cppm`](debugger_pcode_tests.cppm) owns standalone debugger
 wire-contract and High P-Code simplifier graph tests. It keeps those unit cases
 separate from the real-project setup and generated-source integration fixture;

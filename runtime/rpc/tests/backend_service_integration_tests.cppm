@@ -1093,6 +1093,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     EXPECT_EQ(candidate_decompiler.at("status").string(), "complete");
     EXPECT_FALSE(candidate_decompiler.at("source").string().empty());
     EXPECT_FALSE(candidate_decompiler.at("highPcode").string().empty());
+    EXPECT_TRUE(candidate_decompiler.at("graphHypothesisDiagnostic").is_null());
     const auto& graph_hypotheses = candidate_decompiler.at("graphHypotheses");
     ASSERT_TRUE(graph_hypotheses.is_object());
     EXPECT_FALSE(graph_hypotheses.at("highCfgId").string().empty());
@@ -1114,7 +1115,9 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     EXPECT_GE(graph_hypotheses.at("abiCallReturnEndpointHypothesisCount").integer(), std::int64_t{0});
     EXPECT_GE(graph_hypotheses.at("abiCallReturnEndpointIncompleteGraphPairCount").integer(), std::int64_t{0});
     EXPECT_EQ(graph_hypotheses.at("exportFingerprint").string().size(), 64U);
-    EXPECT_GT(graph_hypotheses.at("publishedRevision").integer(), candidates.at("revision").integer());
+    // The earlier decompiler/get request now publishes this exact graph bundle from its same completion callback.
+    // CandidateGet may therefore be an idempotent read at the candidates revision rather than a new commit.
+    EXPECT_GE(graph_hypotheses.at("publishedRevision").integer(), candidates.at("revision").integer());
 
     // Repeating the same exact export returns the same durable graph identities without appending redundant support.
     const auto repeated_candidate_decompiler =
@@ -2675,12 +2678,19 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto tree = service().handle("source/tree", object({}));
     const auto& files = tree.at("files").array();
+    const auto generated_functions_root = std::filesystem::path(tree.at("rootPath").string()) / "functions";
+    ASSERT_TRUE(std::filesystem::is_directory(generated_functions_root))
+        << "source/tree must materialize the recode/functions directory before reporting its snapshot";
     const auto generated_sources =
         std::ranges::count_if(files, [](const auto& file) { return file.at("kind").string() == "function-source"; });
     const auto generated_headers =
         std::ranges::count_if(files, [](const auto& file) { return file.at("kind").string() == "function-header"; });
     EXPECT_GT(generated_sources, 0);
     EXPECT_EQ(generated_sources, generated_headers);
+    for (const auto& file : files)
+        if (file.at("kind").string() == "function-source" || file.at("kind").string() == "function-header")
+            EXPECT_TRUE(std::filesystem::is_regular_file(file.at("absolutePath").string()))
+                << file.at("absolutePath").string();
     const auto type_file = std::ranges::find_if(files, [](const auto& file) {
         return file.at("kind").string() == "type-header" && !file.at("typeIds").array().empty();
     });

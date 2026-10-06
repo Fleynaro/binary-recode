@@ -2330,6 +2330,7 @@ public:
             span.attribute("recode.function.address", static_cast<std::int64_t>(result->function.entry.offset));
             span.attribute("recode.source.version", static_cast<std::int64_t>(result->read_revision.value));
             span.attribute("recode.hypothesis.graph_published", result->graph_hypotheses.has_value());
+            span.attribute("recode.hypothesis.graph_publish_failed", result->graph_hypothesis_diagnostic.has_value());
             if (result->graph_hypotheses) {
                 span.attribute(
                     "recode.decompiler.candidate.abi_high_call_target_count",
@@ -2353,7 +2354,7 @@ public:
                                static_cast<std::int64_t>(
                                    result->graph_hypotheses->abi_call_return_endpoint_incomplete_graph_pair_count));
             }
-            span.result("completed");
+            span.result(result->graph_hypothesis_diagnostic ? "source_completed_graph_unavailable" : "completed");
             return object(
                 {{"candidateId", candidate_id},
                  {"functionId", result->function.entity.value()},
@@ -2364,6 +2365,8 @@ public:
                  {"source", result->c_source},
                  {"highPcode", result->high_pcode},
                  {"controlFlow", result->control_flow_text},
+                 {"graphHypothesisDiagnostic",
+                  result->graph_hypothesis_diagnostic ? JsonValue{*result->graph_hypothesis_diagnostic} : JsonValue{}},
                  {"graphHypotheses",
                   result->graph_hypotheses
                       ? object(

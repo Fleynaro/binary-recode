@@ -124,7 +124,7 @@ void expect_project_report(std::string_view case_name, const std::string& report
 
 /// Renders a stable F10 field-proposal explanation so the native integration contract is reviewable as complete text.
 /// @param payload Typed member proposal after endpoint and memory-access analysis.
-/// @param exact_access_count Number of distinct fixed-offset LOADs retained by the native fixture.
+/// @param exact_access_count Number of distinct fixed-offset LOAD/STORE sites retained by the native fixture.
 /// @param independent_recipe_count Number of operation-specific recipes attached to the shared candidate.
 /// @param exact_support_retained True only when the independent endpoint, DFG, and pointee relation premises exist.
 /// @param rerun_identity_stable True only when the same pinned inputs reproduce candidate and recipe identities.
@@ -135,22 +135,26 @@ void expect_project_report(std::string_view case_name, const std::string& report
 /// @param forged_recipe_rejected True only when a recipe missing a required witness is rejected before append.
 /// @param rejected_revisions_unchanged True only when both forged batches leave the project revision unchanged.
 /// @param replay_matches True only when reopen restores the exact payload and remaining active support.
+/// @param endpoint_query_matches True only when the unified type/fields endpoint target returns the same live field.
+/// @param node_ref_query_matches True only when one callee input NodeRef retains all caller contexts independently.
+/// @param wrong_context_isolated True only when another endpoint context cannot observe this caller's field.
 /// @return Complete deterministic Markdown text compared byte-for-byte with the reviewed report baseline.
 [[nodiscard]] std::string render_native_f10_struct_field_report(
     const core::StructFieldHypothesisPayload& payload, std::size_t exact_access_count,
     std::size_t independent_recipe_count, bool exact_support_retained, bool rerun_identity_stable,
     bool candidate_eligible, bool withdrawal_preserves_candidate, std::size_t remaining_recipe_count,
-    bool forged_offset_rejected, bool forged_recipe_rejected, bool rejected_revisions_unchanged, bool replay_matches) {
+    bool forged_offset_rejected, bool forged_recipe_rejected, bool rejected_revisions_unchanged, bool replay_matches,
+    bool endpoint_query_matches, bool node_ref_query_matches, bool wrong_context_isolated) {
     const auto mark = [](bool value) { return value ? "yes" : "no"; };
     std::ostringstream output;
     output << "# Native no-prototype F10 structure-field candidate\n\n"
            << "The source-built PE passes from a direct RCX argument endpoint through a retained callee graph to two "
-              "volatile reads at the same exact fixed displacement. No source prototype, field declaration, or member "
-              "type is "
+              "volatile reads and one write at the same exact fixed displacement. No source prototype, field "
+              "declaration, or member type is "
               "seeded.\n\n"
            << "## Before\n\n"
            << "- Supported pointee interpretation: exact to this call endpoint.\n"
-           << "- Exact endpoint-rooted LOAD: two independent accesses at one fixed byte displacement.\n"
+           << "- Exact endpoint-rooted memory: two LOADs and one STORE at one fixed byte displacement.\n"
            << "- Field candidate: absent until endpoint and address-use evidence are both available.\n\n"
            << "## After\n\n"
            << "| Property | Derived result |\n|---|---|\n"
@@ -159,7 +163,7 @@ void expect_project_report(std::string_view case_name, const std::string& report
            << "| Storage width | " << payload.storage_width_bytes << " bytes |\n"
            << "| Member type | unknown |\n"
            << "| Applicability | exact endpoint call context |\n"
-           << "| Distinct exact LOAD operations retained | " << exact_access_count << " |\n"
+           << "| Distinct exact LOAD/STORE operations retained | " << exact_access_count << " |\n"
            << "| Independent access-specific recipes | " << independent_recipe_count << " |\n"
            << "| Required support premises (endpoint, callee DFG, pointee SameType) | " << mark(exact_support_retained)
            << " |\n"
@@ -170,6 +174,13 @@ void expect_project_report(std::string_view case_name, const std::string& report
            << "| Withdraw one access recipe activation | candidate remains eligible: "
            << mark(withdrawal_preserves_candidate) << " |\n"
            << "| Remaining active access recipes | " << remaining_recipe_count << " |\n\n"
+           << "## Unified scoped field lookup\n\n"
+           << "| Target | Expected and observed result |\n|---|---|\n"
+           << "| `type/fields(endpoint)` | same field, remaining live support: " << mark(endpoint_query_matches)
+           << " |\n"
+           << "| `type/fields(NodeRef)` | caller contexts retained as separate fields: " << mark(node_ref_query_matches)
+           << " |\n"
+           << "| Different caller context | field excluded: " << mark(wrong_context_isolated) << " |\n\n"
            << "## Rejection and replay delta\n\n"
            << "| Scenario | Expected and observed result |\n|---|---|\n"
            << "| Forged offset `0x21` | rejected before append: " << mark(forged_offset_rejected) << " |\n"
@@ -709,20 +720,24 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     const auto callee_graph = core::decode_function_data_flow_graph_payload(callee_graph_record->identity.payload_key);
     ASSERT_TRUE(callee_graph) << (callee_graph ? "" : callee_graph.error().message);
 
-    // Both data accesses in the callee read the same unsigned 32-bit member at byte offset 0x20; retaining their
-    // distinct normalized loads is the raw evidence needed to test independent support before layout inference.
+    // The callee performs two volatile reads and one volatile write to the same unsigned member at byte offset 0x20;
+    // their separate operation IDs prove that both access directions can support one field proposition.
     const auto memory_page =
         after_callee->hypothesis_graph_page(callee_graph_id, core::HighPcodeGraphSection::memory_accesses, 0U, 256U);
     ASSERT_TRUE(memory_page) << (memory_page ? "" : memory_page.error().message);
     std::vector<core::MemoryAccessObservation> field_reads;
+    std::vector<core::MemoryAccessObservation> field_writes;
     for (const auto& item : memory_page->items) {
         const auto* observation = std::get_if<core::MemoryAccessObservation>(&item);
         if (!observation)
             continue;
-        if (observation->direction != core::MemoryAccessDirection::read || observation->access_width_bytes != 4U ||
-            !observation->address_expression || observation->address_expression->displacement_bits != 0x20U)
+        if (observation->access_width_bytes != 4U || !observation->address_expression ||
+            observation->address_expression->displacement_bits != 0x20U)
             continue;
-        field_reads.push_back(*observation);
+        if (observation->direction == core::MemoryAccessDirection::read)
+            field_reads.push_back(*observation);
+        else if (observation->direction == core::MemoryAccessDirection::write)
+            field_writes.push_back(*observation);
     }
     ASSERT_EQ(field_reads.size(), 2U)
         << "The volatile fixture must retain two four-byte LOADs through the incoming pointer at displacement 0x20";
@@ -736,6 +751,12 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     }
     std::ranges::sort(field_read_operation_ids);
     EXPECT_NE(field_read_operation_ids[0], field_read_operation_ids[1]);
+    ASSERT_EQ(field_writes.size(), 1U)
+        << "The volatile fixture must retain one four-byte STORE through the incoming pointer at displacement 0x20";
+    EXPECT_EQ(field_writes.front().graph_scope, callee_graph_id.value());
+    std::vector<std::uint64_t> field_access_operation_ids = field_read_operation_ids;
+    field_access_operation_ids.push_back(field_writes.front().operation_id);
+    std::ranges::sort(field_access_operation_ids);
 
     const auto caller_owned_after_callee = owned_records(after_callee, caller_graph_id);
     std::optional<core::HypothesisRecord> argument_endpoint_record;
@@ -766,19 +787,26 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     EXPECT_TRUE(field_accesses->evidence_complete);
     EXPECT_FALSE(field_accesses->budget_exceeded);
     EXPECT_EQ(field_accesses->offset, 0U);
-    EXPECT_EQ(field_accesses->total_items, 2U);
-    ASSERT_EQ(field_accesses->candidates.size(), 2U);
+    EXPECT_EQ(field_accesses->total_items, 3U);
+    ASSERT_EQ(field_accesses->candidates.size(), 3U);
     std::vector<std::uint64_t> endpoint_access_operation_ids;
+    std::size_t endpoint_read_count{};
+    std::size_t endpoint_write_count{};
     for (const auto& field_access : field_accesses->candidates) {
         endpoint_access_operation_ids.push_back(field_access.access_operation_id);
-        EXPECT_EQ(field_access.direction, core::MemoryAccessDirection::read);
+        if (field_access.direction == core::MemoryAccessDirection::read)
+            ++endpoint_read_count;
+        else if (field_access.direction == core::MemoryAccessDirection::write)
+            ++endpoint_write_count;
         ASSERT_TRUE(field_access.fixed_field_offset_bytes);
         EXPECT_EQ(*field_access.fixed_field_offset_bytes, 0x20);
         EXPECT_EQ(field_access.access_width_bytes, std::optional<std::uint32_t>{4U});
         EXPECT_EQ(field_access.endpoint_value_id, argument_endpoint->candidate.callee_value_id);
     }
     std::ranges::sort(endpoint_access_operation_ids);
-    EXPECT_EQ(endpoint_access_operation_ids, field_read_operation_ids);
+    EXPECT_EQ(endpoint_read_count, 2U);
+    EXPECT_EQ(endpoint_write_count, 1U);
+    EXPECT_EQ(endpoint_access_operation_ids, field_access_operation_ids);
 
     // The production type rule reuses the exact callsite endpoint only when the callee independently treats the
     // full-width entry value as an address base; this yields scoped pointee equality, never an unconditional type
@@ -842,7 +870,7 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     ASSERT_TRUE(field_inference) << (field_inference ? "" : field_inference.error().message);
     EXPECT_TRUE(field_inference->evidence_complete);
     EXPECT_FALSE(field_inference->budget_exceeded);
-    EXPECT_EQ(field_inference->access_observation_count, 2U);
+    EXPECT_EQ(field_inference->access_observation_count, 3U);
     ASSERT_EQ(field_inference->candidates.size(), 1U);
     const auto& field_candidate = field_inference->candidates.front();
     EXPECT_EQ(field_candidate.hypothesis.identity.kind, core::struct_field_hypothesis_kind);
@@ -856,8 +884,8 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     EXPECT_FALSE(field_payload->field_type)
         << "A 32-bit read width does not establish signedness, integer type, or a source-language declaration";
     EXPECT_EQ(field_payload->condition_context, inferred_pointee_relation->payload.condition_context);
-    ASSERT_EQ(field_candidate.derivations.size(), 2U);
-    EXPECT_EQ(field_candidate.access_operation_ids, field_read_operation_ids);
+    ASSERT_EQ(field_candidate.derivations.size(), 3U);
+    EXPECT_EQ(field_candidate.access_operation_ids, field_access_operation_ids);
     EXPECT_TRUE(std::ranges::contains(field_candidate.derivations.front().premises, argument_endpoint_record->id));
     EXPECT_TRUE(std::ranges::contains(field_candidate.derivations.front().premises, callee_graph_id));
     EXPECT_TRUE(
@@ -876,15 +904,15 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
                                       &core::HypothesisCandidateSummary::id));
     const auto field_support_page = after_callee->supporting_derivations(field_candidate.hypothesis.id, 0U, 16U);
     ASSERT_TRUE(field_support_page) << (field_support_page ? "" : field_support_page.error().message);
-    ASSERT_EQ(field_support_page->total_items, 2U);
+    ASSERT_EQ(field_support_page->total_items, 3U);
     std::vector<core::DerivationId> field_derivation_ids;
     for (const auto& derivation : field_candidate.derivations)
         field_derivation_ids.push_back(derivation.id);
     std::ranges::sort(field_derivation_ids);
     EXPECT_EQ(field_support_page->derivation_ids, field_derivation_ids);
     const auto initially_eligible_derivations = after_callee->eligible_derivations();
-    EXPECT_TRUE(std::ranges::contains(initially_eligible_derivations, field_candidate.derivations[0].id));
-    EXPECT_TRUE(std::ranges::contains(initially_eligible_derivations, field_candidate.derivations[1].id));
+    for (const auto& derivation : field_candidate.derivations)
+        EXPECT_TRUE(std::ranges::contains(initially_eligible_derivations, derivation.id));
 
     // Typed field payloads and producer recipes are validated against the retained access graph before append, since
     // the event log cannot roll back a committed prefix after projection replay rejects it.
@@ -925,8 +953,8 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     EXPECT_EQ(repeated_field_inference->candidates.front().derivations, field_candidate.derivations)
         << "Repeated analysis over the same pinned identities must preserve every independent support ID";
 
-    // Each exact LOAD recipe has its own activation, so retracting one observed access must leave the proposition
-    // grounded by the other operation while the earlier immutable snapshot continues to show both supports.
+    // Every exact LOAD/STORE recipe has its own activation, so retracting one access leaves the proposition grounded
+    // by the other two while the earlier immutable snapshot continues to show all three supports.
     const auto first_field_activation = after_callee->active_activations_of(field_candidate.derivations[0].id);
     const auto second_field_activation = after_callee->active_activations_of(field_candidate.derivations[1].id);
     ASSERT_EQ(first_field_activation.size(), 1U);
@@ -942,8 +970,61 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     EXPECT_TRUE(std::ranges::contains(one_field_support_eligible, field_candidate.hypothesis.id));
     EXPECT_TRUE(one_field_support_view->active_activations_of(field_candidate.derivations[0].id).empty());
     EXPECT_EQ(one_field_support_view->active_activations_of(field_candidate.derivations[1].id).size(), 1U);
+    EXPECT_EQ(one_field_support_view->active_activations_of(field_candidate.derivations[2].id).size(), 1U);
     EXPECT_EQ(after_callee->active_activations_of(field_candidate.derivations[0].id).size(), 1U)
         << "A previously pinned snapshot must retain the state captured before withdrawal";
+
+    core::StructFieldQueryOptions unified_field_options;
+    unified_field_options.scope = field_candidate.hypothesis.identity.scope;
+    const auto endpoint_field_query = one_field_support_view->struct_fields(
+        core::StructFieldQueryTarget{argument_endpoint_record->id}, unified_field_options);
+    ASSERT_TRUE(endpoint_field_query) << (endpoint_field_query ? "" : endpoint_field_query.error().message);
+    ASSERT_EQ(endpoint_field_query->fields.size(), 1U);
+    EXPECT_EQ(endpoint_field_query->fields.front().record.id, field_candidate.hypothesis.id);
+    ASSERT_EQ(endpoint_field_query->fields.front().supports.size(), 2U);
+    EXPECT_EQ(endpoint_field_query->fields.front().supports.front().derivation.id, field_candidate.derivations[1].id);
+    EXPECT_EQ(endpoint_field_query->fields.front().payload.condition_context,
+              inferred_pointee_relation->payload.condition_context);
+    EXPECT_TRUE(std::ranges::any_of(endpoint_field_query->fields.front().type_routes, [&](const auto& route) {
+        return route.condition_context == field_payload->condition_context;
+    }));
+
+    const core::NodeRef callee_argument_node{callee_graph_id, argument_endpoint->candidate.callee_value_id};
+    const auto node_field_query = one_field_support_view->struct_fields(
+        core::StructFieldQueryTarget{callee_argument_node}, unified_field_options);
+    ASSERT_TRUE(node_field_query) << (node_field_query ? "" : node_field_query.error().message);
+    ASSERT_GE(node_field_query->fields.size(), 2U)
+        << "One callee SSA value is shared by several callers, but each endpoint context stays a separate field row";
+    std::set<core::ConditionContextRef> node_field_contexts;
+    for (const auto& field : node_field_query->fields) {
+        EXPECT_FALSE(field.payload.condition_context.empty());
+        EXPECT_FALSE(field.supports.empty());
+        EXPECT_TRUE(std::ranges::any_of(field.type_routes, [&](const auto& route) {
+            return route.condition_context == field.payload.condition_context;
+        }));
+        node_field_contexts.insert(field.payload.condition_context);
+    }
+    EXPECT_EQ(node_field_contexts.size(), node_field_query->fields.size());
+    EXPECT_TRUE(std::ranges::any_of(
+        node_field_query->fields, [&](const auto& field) { return field.record.id == field_candidate.hypothesis.id; }));
+
+    unified_field_options.maximum_context_roots = 1U;
+    const auto bounded_node_field_query = one_field_support_view->struct_fields(
+        core::StructFieldQueryTarget{callee_argument_node}, unified_field_options);
+    ASSERT_TRUE(bounded_node_field_query) << (bounded_node_field_query ? "" : bounded_node_field_query.error().message);
+    EXPECT_FALSE(bounded_node_field_query->complete);
+    EXPECT_TRUE(bounded_node_field_query->incomplete_reason.has_value());
+    EXPECT_EQ(bounded_node_field_query->fields.size(), 1U)
+        << "The NodeRef context budget returns a marked partial result instead of joining every caller";
+
+    unified_field_options.condition_context = core::ConditionContextRef{
+        std::string{core::abi_call_endpoint_pointee_same_type_context_prefix} + "different-endpoint"};
+    const auto wrong_context_field_query = one_field_support_view->struct_fields(
+        core::StructFieldQueryTarget{inferred_pointee_relation->payload.right}, unified_field_options);
+    ASSERT_TRUE(wrong_context_field_query)
+        << (wrong_context_field_query ? "" : wrong_context_field_query.error().message);
+    EXPECT_TRUE(wrong_context_field_query->fields.empty())
+        << "The same type subject under another caller context must not expose this field hypothesis";
 
     auto abi_only_without_dereference = *callee_graph;
     const auto exact_entry_use =
@@ -1002,11 +1083,11 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     EXPECT_FALSE(forged_field_accesses)
         << "A field query must not transfer the endpoint to a different graph-local SSA value";
     const auto terminal_field_page =
-        after_callee->abi_call_endpoint_field_accesses(argument_endpoint_record->id, 2U, 1U);
+        after_callee->abi_call_endpoint_field_accesses(argument_endpoint_record->id, 3U, 1U);
     ASSERT_TRUE(terminal_field_page) << (terminal_field_page ? "" : terminal_field_page.error().message);
     EXPECT_TRUE(terminal_field_page->candidates.empty());
-    EXPECT_EQ(terminal_field_page->total_items, 2U);
-    EXPECT_FALSE(after_callee->abi_call_endpoint_field_accesses(argument_endpoint_record->id, 3U, 1U));
+    EXPECT_EQ(terminal_field_page->total_items, 3U);
+    EXPECT_FALSE(after_callee->abi_call_endpoint_field_accesses(argument_endpoint_record->id, 4U, 1U));
     EXPECT_FALSE(after_callee->abi_call_endpoint_field_accesses(call_target_record->id, 0U, 1U));
 
     EXPECT_EQ(argument_endpoint->call_target_hypothesis_id, call_target_record->id);
@@ -1085,7 +1166,7 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     EXPECT_EQ(replayed_field->identity.payload_key, field_candidate.hypothesis.identity.payload_key);
     const auto replayed_field_support = replayed->supporting_derivations(field_candidate.hypothesis.id, 0U, 16U);
     ASSERT_TRUE(replayed_field_support) << (replayed_field_support ? "" : replayed_field_support.error().message);
-    ASSERT_EQ(replayed_field_support->total_items, 2U);
+    ASSERT_EQ(replayed_field_support->total_items, 3U);
     EXPECT_EQ(replayed_field_support->derivation_ids, field_derivation_ids);
     EXPECT_TRUE(replayed->active_activations_of(field_candidate.derivations[0].id).empty());
     EXPECT_EQ(replayed->active_activations_of(field_candidate.derivations[1].id).size(), 1U);
@@ -1114,9 +1195,12 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     const auto replayed_eligible_derivations = replayed->eligible_derivations();
     EXPECT_FALSE(std::ranges::contains(replayed_eligible_derivations, field_candidate.derivations[0].id));
     EXPECT_TRUE(std::ranges::contains(replayed_eligible_derivations, field_candidate.derivations[1].id));
+    EXPECT_TRUE(std::ranges::contains(replayed_eligible_derivations, field_candidate.derivations[2].id));
     const bool withdrawal_preserves_field =
         std::ranges::contains(one_field_support_eligible, field_candidate.hypothesis.id) &&
-        one_field_support_view->active_activations_of(field_candidate.derivations[1].id).size() == 1U;
+        std::ranges::any_of(field_candidate.derivations, [&](const auto& derivation) {
+            return !one_field_support_view->active_activations_of(derivation.id).empty();
+        });
     const std::size_t remaining_field_recipes =
         std::ranges::count_if(field_candidate.derivations, [&](const auto& derivation) {
             return !one_field_support_view->active_activations_of(derivation.id).empty();
@@ -1138,13 +1222,18 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
         replayed_field_support->derivation_ids == field_derivation_ids &&
         replayed->active_activations_of(field_candidate.derivations[0].id).empty() &&
         replayed->active_activations_of(field_candidate.derivations[1].id).size() == 1U &&
+        replayed->active_activations_of(field_candidate.derivations[2].id).size() == 1U &&
         std::ranges::contains(replayed_eligible, field_candidate.hypothesis.id);
     const auto field_report = render_native_f10_struct_field_report(
         *field_payload, field_candidate.access_operation_ids.size(), field_candidate.derivations.size(),
         field_support_premises_retained, field_ids_stable,
         std::ranges::contains(eligible_after_publication, field_candidate.hypothesis.id), withdrawal_preserves_field,
         remaining_field_recipes, forged_offset_rejected, forged_recipe_rejected, forged_batches_left_revision_unchanged,
-        field_replay_matches);
+        field_replay_matches, endpoint_field_query->fields.front().record.id == field_candidate.hypothesis.id,
+        node_field_contexts.size() == node_field_query->fields.size() &&
+            std::ranges::any_of(node_field_query->fields,
+                                [&](const auto& field) { return field.record.id == field_candidate.hypothesis.id; }),
+        wrong_context_field_query->fields.empty());
     expect_project_report("f10-struct-field-hypothesis", field_report);
     reopened_facade->close();
     reopened_runtime->shutdown();
@@ -1354,9 +1443,10 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
                   .selected_candidate,
               exact_body_candidate);
 
-    // Use the post-analysis snapshot for subsequent candidate decompile revision assertions.
+    // A normal FunctionKey request must select the exact same supported body and publish CFG/DFG evidence from its
+    // single decompilation completion, not run a second analyzer/decompiler pass afterward.
     const auto candidate_view = (*facade)->query()->hypothesis_query();
-    auto candidate_decompile = (*facade)->decompile_candidate(*exact_body_candidate);
+    auto candidate_decompile = (*facade)->decompile(functions.front().key);
     const auto candidate_result = candidate_decompile.get();
     ASSERT_TRUE(candidate_result) << (candidate_result ? "" : candidate_result.error().message);
     EXPECT_EQ(candidate_decompile.control()->status(), core::contracts::OperationStatus::completed)
@@ -1394,13 +1484,6 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     EXPECT_EQ(published_cfg_payload->export_fingerprint, candidate_result->graph_hypotheses->export_fingerprint);
     EXPECT_EQ(candidate_result->graph_hypotheses->published_revision, graph_view->revision());
 
-    // A repeated exact export must keep the durable IDs and avoid committing duplicate graph events.
-    const auto repeated_candidate_result = (*facade)->decompile_candidate(*exact_body_candidate).get();
-    ASSERT_TRUE(repeated_candidate_result)
-        << (repeated_candidate_result ? "" : repeated_candidate_result.error().message);
-    EXPECT_EQ(repeated_candidate_result->graph_hypotheses, candidate_result->graph_hypotheses);
-    EXPECT_EQ((*facade)->query()->hypothesis_query()->revision(), graph_view->revision());
-
     const auto exact_payload = core::decode_function_body_hypothesis_payload(
         candidate_view->hypothesis(*exact_body_candidate)->identity.payload_key);
     ASSERT_TRUE(exact_payload);
@@ -1408,37 +1491,10 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
         return std::ranges::find(exact_payload->instruction_starts, instruction.key.address.offset) !=
                exact_payload->instruction_starts.end();
     }));
-    core::contracts::Task<core::Result<core::Decompilation>> decompiled;
-    try {
-        decompiled = (*facade)->decompile(functions.front().key);
-    } catch (const std::exception& error) {
-        FAIL() << "decompile submit threw: " << error.what();
-        return;
-    } catch (...) {
-        FAIL() << "decompile submit threw an unknown exception";
-        return;
-    }
-    core::Result<core::Decompilation> result;
-    try {
-        result = decompiled.get();
-    } catch (const std::exception& error) {
-        FAIL() << "decompile task threw: " << error.what();
-        return;
-    } catch (...) {
-        FAIL() << "decompile task threw an unknown exception";
-        return;
-    }
-    if (!result) {
-        ADD_FAILURE() << result.error().message;
-        return;
-    }
-    EXPECT_EQ(result->status, core::DecompilationStatus::complete);
-    EXPECT_FALSE(result->body_hypothesis);
-    EXPECT_FALSE(result->c_source.empty());
     // RPC-facing decompilation preserves the Clang markup graph so source maps
     // can resolve a C token back to one or more machine instructions.
-    EXPECT_FALSE(result->markup_nodes.empty());
-    EXPECT_FALSE(result->instruction_provenance.empty());
+    EXPECT_FALSE(candidate_result->markup_nodes.empty());
+    EXPECT_FALSE(candidate_result->instruction_provenance.empty());
     std::vector<core::FunctionKey> batch_keys;
     const auto batch_count = std::min<std::size_t>(5, functions.size());
     batch_keys.reserve(batch_count);

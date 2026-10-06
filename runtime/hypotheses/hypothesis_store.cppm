@@ -57,6 +57,7 @@ public:
         result->by_subject_ = by_subject_;
         result->by_kind_ = by_kind_;
         result->same_type_by_occurrence_ = same_type_by_occurrence_;
+        result->abi_endpoints_by_node_ = abi_endpoints_by_node_;
         result->function_body_intervals_ = function_body_intervals_;
         result->required_users_ = required_users_;
         result->derivations_ = derivations_;
@@ -767,6 +768,21 @@ public:
                 const auto insertion = std::ranges::lower_bound(incident, id);
                 if (insertion == incident.end() || *insertion != id)
                     incident.insert(insertion, id);
+            }
+        }
+        if (call_endpoint_payload) {
+            std::vector<core::NodeRef> endpoint_nodes{core::NodeRef{call_endpoint_payload->callee_data_flow_id,
+                                                                    call_endpoint_payload->candidate.callee_value_id}};
+            if (call_endpoint_payload->candidate.caller_value_id)
+                endpoint_nodes.push_back(core::NodeRef{call_endpoint_payload->caller_data_flow_id,
+                                                       *call_endpoint_payload->candidate.caller_value_id});
+            std::ranges::sort(endpoint_nodes);
+            endpoint_nodes.erase(std::unique(endpoint_nodes.begin(), endpoint_nodes.end()), endpoint_nodes.end());
+            for (const auto& node : endpoint_nodes) {
+                auto& endpoints = abi_endpoints_by_node_[node];
+                const auto insertion = std::ranges::lower_bound(endpoints, id);
+                if (insertion == endpoints.end() || *insertion != id)
+                    endpoints.insert(insertion, id);
             }
         }
         for (const auto& owner : hypotheses_.back().identity.required_references) {
@@ -1514,6 +1530,8 @@ private:
     std::map<core::SubjectRef, std::vector<core::HypothesisId>> by_subject_;
     /// SameType proposition IDs indexed at both stable type-occurrence endpoints.
     std::map<core::TypeOccurrenceRef, std::vector<core::HypothesisId>> same_type_by_occurrence_;
+    /// ABI endpoint propositions indexed by exact caller/callee DFG value pairs for NodeRef field queries.
+    std::map<core::NodeRef, std::vector<core::HypothesisId>> abi_endpoints_by_node_;
     /// Half-open function-body postings partitioned by resource and address space with backward-query pruning.
     std::map<FunctionBodyIntervalPartition, std::vector<FunctionBodyIntervalIndexEntry>> function_body_intervals_;
     /// Proposition IDs indexed by versioned kind name.
@@ -1837,6 +1855,273 @@ public:
         return query;
     }
 
+    /// Resolves field candidates through supported type routes while keeping exact query scope and context isolated.
+    /// @param target Stable type occurrence, supported call endpoint, or graph-local SSA node to use as the root.
+    /// @param options Exact applicability and caller context plus explicit traversal and page budgets.
+    /// @return Typed supported fields with every live recipe, activation, and SameType proof route retained.
+    [[nodiscard]] core::Result<core::StructFieldQueryPage>
+    struct_fields(core::StructFieldQueryTarget target, const core::StructFieldQueryOptions& options) const {
+        telemetry::Span span{"hypothesis.registry.struct_fields", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        const auto query = [&]() -> core::Result<core::StructFieldQueryPage> {
+            if (options.limit == 0U || options.limit > 256U || options.maximum_type_states == 0U ||
+                options.maximum_type_states > core::same_type_query_max_states ||
+                options.maximum_routes_per_type == 0U ||
+                options.maximum_routes_per_type > core::same_type_query_max_routes_per_target ||
+                options.maximum_context_roots == 0U ||
+                options.maximum_context_roots > core::maximum_struct_field_query_context_roots) {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "A field query needs a page limit from 1 through 256 and valid type, route, and context budgets"));
+            }
+
+            struct QueryRoot final {
+                /// Type occurrence whose connected hypotheses may contribute fields.
+                core::TypeOccurrenceRef occurrence;
+                /// Context that must match any context-sensitive relation or field reached from this root.
+                core::ConditionContextRef context;
+            };
+            std::vector<QueryRoot> roots;
+            bool root_contexts_truncated{};
+            auto effective_scope = options.scope;
+            std::optional<std::set<core::HypothesisId>> eligible_cache;
+            const auto eligible_hypotheses = [&]() -> const std::set<core::HypothesisId>& {
+                if (!eligible_cache) {
+                    const auto eligible_values = store_->eligible_hypotheses_locked(&effective_scope);
+                    eligible_cache.emplace(eligible_values.begin(), eligible_values.end());
+                }
+                return *eligible_cache;
+            };
+            const auto add_endpoint_root = [&](const core::HypothesisRecord& endpoint_record,
+                                               bool caller_node) -> core::Result<void> {
+                const auto endpoint =
+                    core::decode_abi_call_endpoint_hypothesis_payload(endpoint_record.identity.payload_key);
+                if (!endpoint)
+                    return std::unexpected(endpoint.error());
+                const auto subject = caller_node ? core::abi_call_endpoint_subject(endpoint->call_target_hypothesis_id,
+                                                                                   endpoint->candidate.profile_id,
+                                                                                   endpoint->candidate.ordinal,
+                                                                                   endpoint->candidate.value_class)
+                                                 : core::abi_call_endpoint_callee_type_subject(
+                                                       endpoint->callee_body_id, endpoint->candidate.profile_id,
+                                                       endpoint->candidate.ordinal, endpoint->candidate.value_class);
+                const core::ConditionContextRef context{
+                    std::string{core::abi_call_endpoint_pointee_same_type_context_prefix} + endpoint_record.id.value()};
+                if (!options.condition_context.empty() && options.condition_context != context)
+                    return {};
+                roots.push_back(
+                    QueryRoot{core::TypeOccurrenceRef{subject, core::TypeInterpretationLevel::pointee}, context});
+                return {};
+            };
+
+            if (const auto* occurrence = std::get_if<core::TypeOccurrenceRef>(&target)) {
+                if (occurrence->subject.empty() || !core::is_valid_type_interpretation_level(occurrence->level))
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "A field query type occurrence is invalid"));
+                roots.push_back(QueryRoot{*occurrence, options.condition_context});
+            } else if (const auto* endpoint_id = std::get_if<core::HypothesisId>(&target)) {
+                const auto endpoint_record = get(*endpoint_id);
+                if (!endpoint_record || endpoint_record->identity.kind != core::abi_call_endpoint_hypothesis_kind)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                             "A field query endpoint must be an ABI argument binding"));
+                if (effective_scope.empty())
+                    effective_scope = endpoint_record->identity.scope;
+                if (endpoint_record->identity.scope != effective_scope)
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                          "The endpoint is outside the requested field-query scope"));
+                if (!eligible_hypotheses().contains(*endpoint_id))
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                          "A field query endpoint must be a currently supported ABI argument binding"));
+                if (const auto added = add_endpoint_root(*endpoint_record, false); !added)
+                    return std::unexpected(added.error());
+            } else {
+                const auto& node = std::get<core::NodeRef>(target);
+                if (node.data_flow_id.empty())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "A field query NodeRef needs an exact DFG identity"));
+                const auto graph_record = get(node.data_flow_id);
+                if (!graph_record || graph_record->identity.kind != core::function_data_flow_graph_hypothesis_kind)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                             "A field query NodeRef must name an exact DFG"));
+                if (effective_scope.empty())
+                    effective_scope = graph_record->identity.scope;
+                if (graph_record->identity.scope != effective_scope ||
+                    !eligible_hypotheses().contains(node.data_flow_id))
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                          "A field query NodeRef must name a supported DFG in scope"));
+                const auto graph = core::decode_function_data_flow_graph_payload(graph_record->identity.payload_key);
+                if (!graph)
+                    return std::unexpected(graph.error());
+                if (std::ranges::find(graph->values, node.value_id, &core::HighPcodeValue::id) == graph->values.end())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "A field query NodeRef names no value in its exact DFG"));
+
+                const auto endpoint_index = store_->abi_endpoints_by_node_.find(node);
+                if (endpoint_index != store_->abi_endpoints_by_node_.end()) {
+                    for (const auto& endpoint_id : endpoint_index->second) {
+                        if (!eligible_hypotheses().contains(endpoint_id))
+                            continue;
+                        const auto endpoint_record = get(endpoint_id);
+                        if (!endpoint_record || endpoint_record->identity.scope != effective_scope)
+                            continue;
+                        if (roots.size() >= options.maximum_context_roots) {
+                            root_contexts_truncated = true;
+                            break;
+                        }
+                        const auto endpoint =
+                            core::decode_abi_call_endpoint_hypothesis_payload(endpoint_record->identity.payload_key);
+                        if (!endpoint)
+                            return std::unexpected(endpoint.error());
+                        const auto is_caller = endpoint->caller_data_flow_id == node.data_flow_id &&
+                                               endpoint->candidate.caller_value_id == node.value_id;
+                        if (const auto added = add_endpoint_root(*endpoint_record, is_caller); !added)
+                            return std::unexpected(added.error());
+                    }
+                }
+                if (roots.empty())
+                    roots.push_back(QueryRoot{
+                        core::TypeOccurrenceRef{core::node_type_subject(node), core::TypeInterpretationLevel::pointee},
+                        options.condition_context});
+            }
+            if (roots.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                         "No exact type occurrence is available for this field query"));
+            const auto& eligible_set = eligible_hypotheses();
+
+            struct CollectedField final {
+                /// Immutable typed member proposition returned by the query.
+                core::StructFieldCandidate candidate;
+                /// Route keys suppress duplicates when several endpoint mappings reach the same type context.
+                std::set<std::pair<core::ConditionContextRef, std::vector<core::HypothesisId>>> route_keys;
+            };
+            std::map<core::HypothesisId, CollectedField> collected;
+            bool complete = !root_contexts_truncated;
+            bool field_budget_exhausted{};
+            std::optional<std::string> incomplete_reason =
+                root_contexts_truncated ? std::optional<std::string>{"the NodeRef caller-context budget was exhausted"}
+                                        : std::nullopt;
+            for (const auto& root : roots) {
+                if (field_budget_exhausted)
+                    break;
+                core::SameTypeQueryOptions type_options{effective_scope, root.context, options.maximum_type_states,
+                                                        options.maximum_routes_per_type};
+                const auto same_types = related_types(root.occurrence, type_options);
+                if (!same_types)
+                    return std::unexpected(same_types.error());
+                if (!same_types->complete) {
+                    complete = false;
+                    if (!incomplete_reason)
+                        incomplete_reason = same_types->incomplete_reason;
+                }
+
+                std::map<core::SubjectRef, std::vector<core::SameTypeProofRoute>> reachable;
+                reachable[root.occurrence.subject].push_back(core::SameTypeProofRoute{});
+                for (const auto& route : same_types->related)
+                    if (route.target.level == root.occurrence.level)
+                        reachable[route.target.subject].insert(reachable[route.target.subject].end(),
+                                                               route.routes.begin(), route.routes.end());
+
+                for (const auto& [type_subject, routes] : reachable) {
+                    if (field_budget_exhausted)
+                        break;
+                    const auto candidates = store_->by_subject_.find(type_subject);
+                    if (candidates == store_->by_subject_.end())
+                        continue;
+                    for (const auto& field_id : candidates->second) {
+                        const auto field_slot = store_->slots_by_id_.find(field_id);
+                        if (field_slot == store_->slots_by_id_.end())
+                            return std::unexpected(
+                                core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                  "The field subject index references a missing ID"));
+                        const auto& field_record = store_->hypotheses_[field_slot->second];
+                        if (field_record.identity.kind != core::struct_field_hypothesis_kind ||
+                            field_record.identity.scope != effective_scope || !eligible_set.contains(field_id))
+                            continue;
+                        const auto payload =
+                            core::decode_struct_field_hypothesis_payload(field_record.identity.payload_key);
+                        if (!payload)
+                            return std::unexpected(payload.error());
+                        if (!payload->condition_context.empty() && payload->condition_context != root.context)
+                            continue;
+
+                        auto found = collected.find(field_id);
+                        if (found == collected.end()) {
+                            if (collected.size() >= core::maximum_struct_field_query_candidates) {
+                                field_budget_exhausted = true;
+                                complete = false;
+                                if (!incomplete_reason)
+                                    incomplete_reason = "the field candidate result budget was exhausted";
+                                break;
+                            }
+                            CollectedField entry{core::StructFieldCandidate{field_record, *payload, {}, {}}, {}};
+                            found = collected.emplace(field_id, std::move(entry)).first;
+                        } else if (found->second.candidate.record.canonical_key != field_record.canonical_key ||
+                                   found->second.candidate.payload != *payload) {
+                            return std::unexpected(
+                                core::Error::make(core::DiagnosticCode::conflict,
+                                                  "One field hypothesis ID resolved to inconsistent typed payloads"));
+                        }
+                        for (const auto& route : routes) {
+                            const auto route_key = std::pair{root.context, route.relation_ids};
+                            if (!found->second.route_keys.insert(route_key).second)
+                                continue;
+                            found->second.candidate.type_routes.push_back(
+                                core::StructFieldTypeRoute{root.context, route});
+                        }
+                    }
+                }
+            }
+
+            for (auto& [field_id, entry] : collected) {
+                const auto recipes = store_->derivations_by_conclusion_.find(field_id);
+                if (recipes == store_->derivations_by_conclusion_.end())
+                    continue;
+                for (const auto recipe_slot : recipes->second) {
+                    const auto& derivation = store_->derivations_[recipe_slot];
+                    if ((!derivation.scope.empty() && derivation.scope != effective_scope) ||
+                        !std::ranges::all_of(derivation.premises,
+                                             [&](const auto& premise) { return eligible_set.contains(premise); }) ||
+                        !std::ranges::all_of(entry.candidate.record.identity.required_references,
+                                             [&](const auto& owner) { return eligible_set.contains(owner); }))
+                        continue;
+                    const auto active = store_->active_activations_.find(derivation.id);
+                    if (active == store_->active_activations_.end() || active->second.empty())
+                        continue;
+                    entry.candidate.supports.push_back(
+                        core::StructFieldSupport{derivation, {active->second.begin(), active->second.end()}});
+                }
+                std::ranges::sort(entry.candidate.supports, {}, [](const auto& support) -> const core::DerivationId& {
+                    return support.derivation.id;
+                });
+            }
+
+            core::StructFieldQueryPage page{std::move(target),           options.offset, collected.size(), {}, complete,
+                                            std::move(incomplete_reason)};
+            if (page.offset > page.total_items)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "A field query page offset is out of range"));
+            const auto count = std::min(options.limit, page.total_items - page.offset);
+            page.fields.reserve(count);
+            auto iterator = collected.begin();
+            std::ranges::advance(iterator, static_cast<std::ptrdiff_t>(page.offset));
+            for (std::size_t index = 0U; index < count; ++index, ++iterator)
+                page.fields.push_back(std::move(iterator->second.candidate));
+            return page;
+        }();
+        if (!query) {
+            span.fail("The scoped field query was rejected");
+            return std::unexpected(query.error());
+        }
+        span.attribute("recode.hypothesis.field.candidate_count", static_cast<std::int64_t>(query->fields.size()));
+        span.attribute("recode.hypothesis.field.total_items", static_cast<std::int64_t>(query->total_items));
+        span.attribute("recode.hypothesis.field.complete", query->complete);
+        span.result(query->complete ? "complete" : "partial");
+        return query;
+    }
+
     /// Returns every registered candidate for one subject in deterministic ID order.
     /// @param subject Stable question anchor whose candidate identities are requested.
     /// @return Sorted candidate IDs visible in this registry epoch.
@@ -1981,7 +2266,7 @@ HypothesisReadView::related_types(const core::TypeOccurrenceRef& source,
             }
             const auto& payload = decoded->payload;
             if ((!decoded->scope.empty() && decoded->scope != options.scope) ||
-                (payload.guard_expression && payload.condition_context != options.condition_context) ||
+                (!payload.condition_context.empty() && payload.condition_context != options.condition_context) ||
                 payload.left.level != source.level)
                 continue;
 
