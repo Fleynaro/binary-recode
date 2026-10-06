@@ -63,6 +63,18 @@ void mark_invocation_unsupported(ActiveInvocation& invocation, core::SnapshotDia
     invocation.snapshot.diagnostics.push_back(std::move(reason));
 }
 
+/// Determines whether a target needs concrete execute events for path memory or direct tail-call boundaries.
+/// @param target Resolved target and ABI plan whose executed instruction sites affect snapshot state.
+/// @return True for dynamic memory proofs or direct tail mocks whose final argument values are only known at JMP.
+[[nodiscard]] bool target_needs_dynamic_instruction_observation(const TargetRuntime& target) {
+    if (!target.abi_plan)
+        return false;
+    return target.abi_plan->requires_dynamic_memory_plan ||
+           std::ranges::any_of(target.abi_plan->mock_calls, [](const SnapshotMockCallPlan& candidate) {
+               return candidate.tail_call && !candidate.indirect_call;
+           });
+}
+
 /// Resolves a portable mock/global/argument path to its callback-local address for a consistency check.
 /// @param invocation Active snapshot whose callback-only object map preserves original trace allocation identity.
 /// @param target Loaded module metadata for resolving image-relative global roots.
@@ -1247,24 +1259,20 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
         frame.call.arguments.reserve(callee->second.abi.parameter_sizes.size());
         frame.pointer_argument_addresses.resize(callee->second.abi.parameter_sizes.size());
         for (std::size_t ordinal = 0U; ordinal < callee->second.abi.parameter_sizes.size(); ++ordinal) {
-            const bool stack_tail_argument = planned_tail_call != nullptr && ordinal >= 4U;
-            const auto observed_value =
-                stack_tail_argument ? std::optional<std::uint64_t>{}
-                                    : snapshot_argument_value(context.Amd64Context, stack_pointer, memory_view, ordinal,
-                                                              callee->second.abi.parameter_floating_point[ordinal],
-                                                              callee->second.abi.parameter_sizes[ordinal],
-                                                              WindowsX64ArgumentBoundary::callee_entry);
+            // Direct-tail execute watchpoints run at the JMP after stack/frame restoration, so stack slots are now
+            // observed using the callee-entry RSP contract just like register arguments are read from transfer state.
+            const auto observed_value = snapshot_argument_value(
+                context.Amd64Context, stack_pointer, memory_view, ordinal,
+                callee->second.abi.parameter_floating_point[ordinal], callee->second.abi.parameter_sizes[ordinal],
+                WindowsX64ArgumentBoundary::callee_entry);
             if (!observed_value) {
                 mark_invocation_unsupported(
-                    owner,
-                    diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
-                               stack_tail_argument
-                                   ? "A terminal tail-JMP stack argument has no proven preserved stack-slot value."
-                                   : std::format("TTD could not read positional mock argument {} at the pre-CALL ABI "
-                                                 "boundary.",
-                                                 ordinal),
-                               "Use an observable Windows x64 call boundary with readable, proven positional "
-                               "arguments."));
+                    owner, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                                      std::format("TTD could not read positional mock argument {} at the call "
+                                                  "boundary.",
+                                                  ordinal),
+                                      "Use an observable Windows x64 call boundary with readable positional "
+                                      "arguments."));
                 frame.supported = false;
             }
             const auto value = observed_value.value_or(0U);
@@ -1331,49 +1339,33 @@ void begin_mock_call(ReplayRun& run, std::uint32_t thread_identity, std::uint64_
         }
         frame.abi = callee->second.abi;
     } else {
+        const auto& request_target = run.request->targets[owner_target.request_index];
+        const auto callee_rva = callee_entry >= owner_target.module_base ? callee_entry - owner_target.module_base
+                                                                         : std::numeric_limits<std::uint64_t>::max();
+        const auto analyzed_callee_count = std::ranges::count_if(
+            request_target.call_targets, [&](const core::contracts::TraceTestSnapshotCallTarget& candidate) {
+                return candidate.identity.relative_entry == callee_rva &&
+                       module_identity(candidate.identity.module) == module_identity(owner_target.result.target.module);
+            });
+        const auto direct_tail_plan_count =
+            owner_target.abi_plan ? std::ranges::count_if(owner_target.abi_plan->mock_calls,
+                                                          [](const SnapshotMockCallPlan& candidate) {
+                                                              return candidate.tail_call && !candidate.indirect_call;
+                                                          })
+                                  : 0;
         mark_invocation_unsupported(
-            owner, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
-                              "A call executed inside the target has no analyzed same-image scalar callee identity.",
-                              "Refresh the callee prototype and use a supported same-image Windows x64 scalar call."));
+            owner,
+            diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                       std::format("A TTD-observed transfer to module RVA 0x{:X} inside target '{}' at RVA 0x{:X} "
+                                   "has no analyzed same-image scalar callee identity (matching analyzed prototypes "
+                                   "{}, validated callees {}, planned direct tail calls {}).",
+                                   callee_rva, owner_target.result.target.module,
+                                   owner_target.result.target.relative_entry, analyzed_callee_count,
+                                   owner_target.callees.size(), direct_tail_plan_count),
+                       "Refresh the callee prototype, and ensure terminal direct JMPs are classified as "
+                       "tail boundaries before replay."));
     }
     run.mock_calls_by_thread[thread_identity].push_back(std::move(frame));
-}
-
-/// Prepares a terminal direct-JMP mock from the owning target's entry registers before TTD loses the callee arguments.
-/// @param run Ordered replay state containing validated tail-JMP plans and active target frames.
-/// @param target_runtime_index Runtime target whose terminal transfer is represented by this mock.
-/// @param thread_identity TTD's stable trace thread identity for the active target.
-/// @param thread_view Callback-local entry register state; proof requires the tail callee's positional inputs to match
-/// the target's unchanged entry registers.
-/// @post Adds one pending mock frame that is completed at the owning target's original caller return boundary.
-void begin_terminal_tail_mock(ReplayRun& run, std::size_t target_runtime_index, std::uint32_t thread_identity,
-                              const TTD::Replay::IThreadView& thread_view,
-                              const SnapshotCallbackMemoryView& memory_view) {
-    const auto active_thread = run.active_by_thread.find(thread_identity);
-    if (active_thread == run.active_by_thread.end() || active_thread->second.empty())
-        return;
-    auto& owner = active_thread->second.back();
-    if (owner.target_runtime_index != target_runtime_index)
-        return;
-    const auto& target = run.targets[target_runtime_index];
-    if (!target.abi_plan)
-        return;
-    const auto tail_call = std::ranges::find_if(target.abi_plan->mock_calls, [](const SnapshotMockCallPlan& candidate) {
-        return candidate.tail_call && !candidate.indirect_call;
-    });
-    if (tail_call == target.abi_plan->mock_calls.end())
-        return;
-    if (tail_call->callee.relative_entry >= target.module_size ||
-        tail_call->callee.relative_entry > std::numeric_limits<std::uint64_t>::max() - target.module_base) {
-        mark_invocation_unsupported(
-            owner, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
-                              "A terminal tail-JMP callee entry lies outside the loaded target module.",
-                              "Refresh the analyzed same-image callee identity and regenerate the snapshot."));
-        return;
-    }
-    // Direct JMP has no TTD call event, so the tail mock shares the target's verified caller return PC.
-    begin_mock_call(run, thread_identity, target.module_base + tail_call->callee.relative_entry, owner.return_address,
-                    thread_view, memory_view, std::addressof(*tail_call));
 }
 
 /// Counts a TTD call as a descendant of every target and mock frame already open on the current thread.
@@ -1700,7 +1692,6 @@ void __fastcall call_return_callback(std::uintptr_t context, TTD::GuestAddress g
             begin_target_invocation(run, entry->second, thread_identity,
                                     static_cast<std::uint64_t>(guest_fallthrough_instruction_address), false,
                                     *thread_view, memory_view);
-            begin_terminal_tail_mock(run, entry->second, thread_identity, *thread_view, memory_view);
             return;
         }
 
@@ -1847,7 +1838,6 @@ void __fastcall indirect_jump_callback(std::uintptr_t context, TTD::GuestAddress
         SnapshotCallbackMemoryView memory_view{*run.memory_cursor, *thread_view};
         begin_target_invocation(run, entry->second, thread_identity, read_tail_jump_return_address(*thread_view), true,
                                 *thread_view, memory_view);
-        begin_terminal_tail_mock(run, entry->second, thread_identity, *thread_view, memory_view);
     } catch (...) {
         reinterpret_cast<ReplayRun*>(context)->callback_failed.store(true, std::memory_order_release);
     }
@@ -1875,7 +1865,7 @@ bool __fastcall dynamic_instruction_callback(std::uintptr_t context,
         for (auto invocation = active_thread->second.rbegin(); invocation != active_thread->second.rend();
              ++invocation) {
             const auto& target_runtime = run.targets[invocation->target_runtime_index];
-            if (!target_runtime.abi_plan || !target_runtime.abi_plan->requires_dynamic_memory_plan)
+            if (!target_needs_dynamic_instruction_observation(target_runtime))
                 continue;
             if (runtime_instruction < target_runtime.module_base)
                 continue;
@@ -1888,6 +1878,13 @@ bool __fastcall dynamic_instruction_callback(std::uintptr_t context,
                 continue;
             const auto& instruction =
                 run.normalized_instructions_by_target[target_runtime.request_index][instruction_index->second];
+            const auto tail_call =
+                std::ranges::find_if(target_runtime.abi_plan->mock_calls, [&](const SnapshotMockCallPlan& candidate) {
+                    return candidate.tail_call && !candidate.indirect_call && candidate.call_site_rva == runtime_rva;
+                });
+            const bool dynamic_memory_plan = target_runtime.abi_plan->requires_dynamic_memory_plan;
+            if (!dynamic_memory_plan && tail_call == target_runtime.abi_plan->mock_calls.end())
+                continue;
             const auto& position = thread_view->GetPosition();
             const core::SnapshotPosition snapshot_position{static_cast<std::uint64_t>(position.Sequence),
                                                            static_cast<std::uint64_t>(position.Steps)};
@@ -1940,6 +1937,25 @@ bool __fastcall dynamic_instruction_callback(std::uintptr_t context,
                     return callback_memory_reader(storage.offset, storage.size);
                 return std::nullopt;
             };
+            if (tail_call != target_runtime.abi_plan->mock_calls.end()) {
+                if (tail_call->callee.relative_entry >= target_runtime.module_size ||
+                    tail_call->callee.relative_entry >
+                        std::numeric_limits<std::uint64_t>::max() - target_runtime.module_base) {
+                    mark_invocation_unsupported(
+                        *invocation, diagnostic(core::SnapshotDiagnosticCode::unsupported_abi,
+                                                "A direct tail-JMP destination lies outside the loaded target module.",
+                                                "Refresh the analyzed same-image tail-callee identity."));
+                    return false;
+                }
+                if (run.memory_cursor == nullptr)
+                    throw std::runtime_error("The process-wide TTD snapshot memory cursor is unavailable.");
+                SnapshotCallbackMemoryView memory_view{*run.memory_cursor, *thread_view};
+                begin_mock_call(run, thread_identity, target_runtime.module_base + tail_call->callee.relative_entry,
+                                invocation->return_address, *thread_view, memory_view, std::addressof(*tail_call));
+                // A tail-only watchpoint exists solely to capture final ABI values immediately before the JMP.
+                if (!dynamic_memory_plan)
+                    return false;
+            }
             auto interpreted =
                 interpret_snapshot_instruction(instruction, callback_storage_reader, callback_memory_reader);
             ++run.dynamic_instruction_observation_count;
@@ -2220,8 +2236,7 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
         const auto& requested_target = request.targets[target_index];
         if (requested_target.function.key.entry.offset < requested_target.identity.relative_entry) {
             const auto runtime_target = std::ranges::find(run.targets, target_index, &TargetRuntime::request_index);
-            if (runtime_target != run.targets.end() && runtime_target->abi_plan &&
-                runtime_target->abi_plan->requires_dynamic_memory_plan)
+            if (runtime_target != run.targets.end() && target_needs_dynamic_instruction_observation(*runtime_target))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::invalid_argument,
                     "A dynamic-path target entry cannot be normalized to its preferred module image base.",
@@ -2255,22 +2270,18 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
     cursor->SetCallReturnCallback(call_return_callback, reinterpret_cast<std::uintptr_t>(&run));
     cursor->SetIndirectJumpCallback(indirect_jump_callback, reinterpret_cast<std::uintptr_t>(&run));
     const bool needs_dynamic_instruction_observation =
-        std::ranges::any_of(run.targets, [](const TargetRuntime& target) {
-            return target.abi_plan && target.abi_plan->requires_dynamic_memory_plan;
-        });
+        std::ranges::any_of(run.targets, target_needs_dynamic_instruction_observation);
     std::optional<telemetry::Span> dynamic_path_span;
     if (needs_dynamic_instruction_observation) {
         dynamic_path_span.emplace("debugger.trace_test_snapshot.dynamic_path_replay", telemetry::current_operation_id(),
                                   telemetry::SpanKind::internal, "debugger");
-        dynamic_path_span->attribute(
-            "snapshot.target_count",
-            static_cast<std::int64_t>(std::ranges::count_if(run.targets, [](const TargetRuntime& target) {
-                return target.abi_plan && target.abi_plan->requires_dynamic_memory_plan;
-            })));
+        dynamic_path_span->attribute("snapshot.target_count",
+                                     static_cast<std::int64_t>(std::ranges::count_if(
+                                         run.targets, target_needs_dynamic_instruction_observation)));
         dynamic_path_span->result("watchpoints_registering");
         std::set<std::pair<std::uint64_t, std::uint64_t>> registered_code_ranges;
         for (const auto& target_runtime : run.targets) {
-            if (!target_runtime.abi_plan || !target_runtime.abi_plan->requires_dynamic_memory_plan)
+            if (!target_needs_dynamic_instruction_observation(target_runtime))
                 continue;
             const auto& target = request.targets[target_runtime.request_index];
             if (target.function.key.entry.offset < target.identity.relative_entry)
@@ -2279,42 +2290,66 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
                                       "A dynamic-path target entry cannot be normalized to its module image base.",
                                       "Refresh the analyzed function address and module-relative identity."));
             const auto preferred_image_base = target.function.key.entry.offset - target.identity.relative_entry;
-            auto first_rva = std::numeric_limits<std::uint64_t>::max();
-            std::uint64_t past_last_rva{};
-            for (const auto& instruction : target.instructions) {
-                if (instruction.length == 0U || instruction.key.address.offset < preferred_image_base)
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::invalid_argument,
-                                          "A dynamic-path instruction has no bounded image-relative address or length.",
-                                          "Refresh the decoded instruction listing and retry snapshot extraction."));
-                const auto rva = instruction.key.address.offset - preferred_image_base;
-                if (rva >= target_runtime.module_size || instruction.length > target_runtime.module_size - rva)
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::invalid_argument,
-                                          "A dynamic-path instruction extends beyond its loaded module image.",
-                                          "Refresh the analyzed module size and instruction addresses."));
-                first_rva = std::min(first_rva, rva);
-                past_last_rva = std::max(past_last_rva, rva + instruction.length);
-            }
-            if (first_rva == std::numeric_limits<std::uint64_t>::max() || past_last_rva <= first_rva ||
-                first_rva > std::numeric_limits<std::uint64_t>::max() - target_runtime.module_base)
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::invalid_argument,
-                                      "A dynamic-path target has no finite decoded instruction range.",
-                                      "Refresh the analyzed function body before generating snapshots."));
-            const auto absolute_start = target_runtime.module_base + first_rva;
-            const auto range_size = past_last_rva - first_rva;
-            if (!registered_code_ranges.emplace(absolute_start, range_size).second)
-                continue;
-            if (!cursor->AddMemoryWatchpoint(TTD::Replay::MemoryWatchpointData{
+            const auto install_execute_watchpoint = [&](std::uint64_t rva, std::uint64_t size) {
+                if (size == 0U || rva >= target_runtime.module_size || size > target_runtime.module_size - rva ||
+                    rva > std::numeric_limits<std::uint64_t>::max() - target_runtime.module_base)
+                    return false;
+                const auto absolute_start = target_runtime.module_base + rva;
+                if (!registered_code_ranges.emplace(absolute_start, size).second)
+                    return true;
+                return cursor->AddMemoryWatchpoint(TTD::Replay::MemoryWatchpointData{
                     .Address = TTD::GuestAddress{absolute_start},
-                    .Size = range_size,
+                    .Size = size,
                     .AccessMask = TTD::Replay::DataAccessMask::Execute,
-                })) {
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::resource_unavailable,
-                    "TTD could not install an execute watchpoint for one decoded dynamic-path target range.",
-                    "Reduce the snapshot target batch or use a TTD Replay runtime that supports execute watchpoints."));
+                });
+            };
+            if (target_runtime.abi_plan->requires_dynamic_memory_plan) {
+                auto first_rva = std::numeric_limits<std::uint64_t>::max();
+                std::uint64_t past_last_rva{};
+                for (const auto& instruction : target.instructions) {
+                    if (instruction.length == 0U || instruction.key.address.offset < preferred_image_base)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::invalid_argument,
+                            "A dynamic-path instruction has no bounded image-relative address or length.",
+                            "Refresh the decoded instruction listing and retry snapshot extraction."));
+                    const auto rva = instruction.key.address.offset - preferred_image_base;
+                    if (rva >= target_runtime.module_size || instruction.length > target_runtime.module_size - rva)
+                        return std::unexpected(
+                            core::Error::make(core::DiagnosticCode::invalid_argument,
+                                              "A dynamic-path instruction extends beyond its loaded module image.",
+                                              "Refresh the analyzed module size and instruction addresses."));
+                    first_rva = std::min(first_rva, rva);
+                    past_last_rva = std::max(past_last_rva, rva + instruction.length);
+                }
+                if (first_rva == std::numeric_limits<std::uint64_t>::max() || past_last_rva <= first_rva ||
+                    !install_execute_watchpoint(first_rva, past_last_rva - first_rva))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "TTD could not install an execute watchpoint for the decoded dynamic-path target range.",
+                        "Refresh the analyzed function body and use a TTD Replay runtime that supports execute "
+                        "watchpoints."));
+                continue;
+            }
+            for (const auto& tail_call : target_runtime.abi_plan->mock_calls) {
+                if (!tail_call.tail_call || tail_call.indirect_call)
+                    continue;
+                const auto instruction_index =
+                    run.instruction_indexes_by_target_rva[target_runtime.request_index].find(tail_call.call_site_rva);
+                if (instruction_index == run.instruction_indexes_by_target_rva[target_runtime.request_index].end() ||
+                    instruction_index->second >=
+                        run.normalized_instructions_by_target[target_runtime.request_index].size())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "A direct tail-JMP plan has no decoded instruction at its normalized callsite RVA.",
+                        "Refresh the instruction listing and regenerate the snapshot."));
+                const auto& instruction =
+                    run.normalized_instructions_by_target[target_runtime.request_index][instruction_index->second];
+                if (instruction.length == 0U ||
+                    !install_execute_watchpoint(tail_call.call_site_rva, instruction.length))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "TTD could not install an execute watchpoint at a direct tail-JMP instruction.",
+                        "Refresh the analyzed tail site or use a TTD Replay runtime with execute-watchpoint support."));
             }
         }
         cursor->SetMemoryWatchpointCallback(dynamic_instruction_callback, reinterpret_cast<std::uintptr_t>(&run));

@@ -2318,13 +2318,12 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
                               operation.opcode == core::PcodeOpcode::return_op;
                    });
         });
-    // Terminal direct and indirect JMPs reuse the tested function's original caller return address. The indirect
-    // destination is supplied at runtime by TTD and must match one of the analyzed same-image ABI candidates.
+    // A terminal direct JMP may follow ordinary conditional returns; its actual transfer and rewritten arguments are
+    // captured at the executed instruction boundary. Indirect tails remain restricted to one statically terminal site.
     const bool terminal_direct_tail_call_candidate =
-        terminal_instruction != target.instructions.end() && !has_explicit_pcode_return &&
-        !has_control_transfer_before_terminal && terminal_instruction->flow.kind == core::FlowKind::branch &&
-        terminal_instruction->flow.target && terminal_instruction->flow.terminal &&
-        !terminal_instruction->flow.has_fallthrough;
+        terminal_instruction != target.instructions.end() &&
+        terminal_instruction->flow.kind == core::FlowKind::branch && terminal_instruction->flow.target &&
+        terminal_instruction->flow.terminal && !terminal_instruction->flow.has_fallthrough;
     const bool terminal_indirect_tail_call_candidate =
         terminal_instruction != target.instructions.end() && !has_explicit_pcode_return &&
         !has_control_transfer_before_terminal && terminal_instruction->flow.kind == core::FlowKind::indirect_branch &&
@@ -2464,23 +2463,8 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
                         plan.parameter_floating_point[ordinal] != callee_abi->parameter_floating_point[ordinal])
                         return unsupported("A terminal tail-JMP callee argument is not in the same positional ABI "
                                            "register as the corresponding target-entry argument.");
-                    const auto& source_storage = caller_parameter.storage.front();
-                    const auto register_is_rewritten = [&](const core::Instruction& prior_instruction) {
-                        return std::ranges::any_of(
-                            prior_instruction.pcode.operations, [&](const core::PcodeOp& operation) {
-                                if (!operation.output || operation.output->space != source_storage.space)
-                                    return false;
-                                const auto output_end = operation.output->offset + operation.output->size;
-                                const auto storage_end = source_storage.offset + source_storage.size;
-                                return operation.output->offset < storage_end && source_storage.offset < output_end;
-                            });
-                    };
-                    if (std::ranges::any_of(target.instructions, [&](const core::Instruction& prior_instruction) {
-                            return prior_instruction.key.address.offset < instruction.key.address.offset &&
-                                   register_is_rewritten(prior_instruction);
-                        }))
-                        return unsupported("A terminal tail-JMP argument register is overwritten before the JMP; "
-                                           "its callee value cannot be recovered at target entry.");
+                    // Positional types still have to match, but values may be computed along the executed path.
+                    // The replay execute watchpoint captures those values at the JMP rather than guessing at entry.
                 }
                 if (plan.returns_void != callee_abi->returns_void ||
                     (!plan.returns_void &&

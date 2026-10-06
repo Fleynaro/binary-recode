@@ -1413,6 +1413,190 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
 #endif
 }
 
+/// Replays a conditional early-return target whose other exit is an argument-transforming direct tail JMP.
+TEST_F(BackendServiceIntegrationTest, SnapshotCreationSupportsDirectTailJmpAfterAnEarlyReturn) {
+#if !defined(RECODE_HAS_TTD_REPLAY)
+    GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
+#else
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
+    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
+        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes update_entity_pointer";
+
+    const auto target_function_id = function_id_for_export("update_entity_pointer");
+    const auto target_function = service().handle("function/get", object({{"functionId", target_function_id}}));
+    const auto target_entry = std::stoull(target_function.at("entry").string(), nullptr, 0);
+    const auto target_source_name = std::format("FUN_{:X}", target_entry);
+    const auto callee_function_id = function_id_for_export("update_entity");
+    const auto callee_function = service().handle("function/get", object({{"functionId", callee_function_id}}));
+    const auto callee_entry = std::stoull(callee_function.at("entry").string(), nullptr, 0);
+    const auto preferred_image_base = std::stoull(
+        service().handle("workspace/load", object({})).at("image").at("preferredImageBase").string(), nullptr, 0);
+    ASSERT_GE(callee_entry, preferred_image_base);
+
+    const auto trace_directory = project_root_ / "recode" / "traces";
+    std::error_code error;
+    std::filesystem::create_directories(trace_directory, error);
+    ASSERT_FALSE(error) << error.message();
+    const auto project_trace = trace_directory / "test_analyzers_integration.run";
+    std::filesystem::copy_file(std::filesystem::path{recorded_trace_value}, project_trace,
+                               std::filesystem::copy_options::overwrite_existing, error);
+    ASSERT_FALSE(error) << error.message();
+
+    const auto function_test_directory =
+        project_root_ / "recode" / "functions" / target_source_name / "build" / "tests";
+    std::filesystem::create_directories(function_test_directory, error);
+    ASSERT_FALSE(error) << error.message();
+    std::filesystem::remove_all(function_test_directory / "snapshots", error);
+    ASSERT_FALSE(error) << error.message();
+    JsonValue result;
+    try {
+        result = service().handle("traceTestSnapshot/create",
+                                  object({{"tracePath", project_trace.string()}, {"functionId", target_function_id}}));
+    } catch (const std::exception& error_exception) {
+        FAIL() << "traceTestSnapshot/create for update_entity_pointer threw: " << error_exception.what();
+    }
+    ASSERT_EQ(result.at("targets").array().size(), 1U) << result.stringify();
+    const auto& target = result.at("targets").array().front();
+    ASSERT_EQ(target.at("status").string(), "created") << target.at("diagnostics").stringify();
+    ASSERT_GT(target.at("invocationsScanned").integer(), 0) << target.stringify();
+    ASSERT_EQ(target.at("snapshotsCreated").integer(), target.at("invocationsScanned").integer()) << target.stringify();
+
+    const auto snapshot_directory = function_test_directory / "snapshots";
+    bool observed_tail_callee{};
+    for (const auto& snapshot_file : target.at("snapshotFiles").array()) {
+        auto snapshot_path = std::filesystem::path{snapshot_file.string()};
+        if (!snapshot_path.is_absolute())
+            snapshot_path = snapshot_directory / snapshot_path;
+        std::ifstream snapshot_stream{snapshot_path, std::ios::binary};
+        ASSERT_TRUE(snapshot_stream.good()) << snapshot_path.string();
+        const std::string snapshot_text{std::istreambuf_iterator<char>{snapshot_stream},
+                                        std::istreambuf_iterator<char>{}};
+        const auto snapshot = JsonValue::parse(snapshot_text);
+        ASSERT_EQ(snapshot.at("mockCalls").array().size(), 1U) << snapshot.stringify();
+        const auto& mock = snapshot.at("mockCalls").array().front();
+        EXPECT_EQ(mock.at("callee").at("module").string(), fixture_path_.filename().string());
+        EXPECT_EQ(static_cast<std::uint64_t>(mock.at("callee").at("relativeEntry").integer()),
+                  callee_entry - preferred_image_base)
+            << snapshot.stringify();
+        EXPECT_EQ(mock.at("completion").string(), "normal_return");
+        ASSERT_EQ(mock.at("arguments").array().size(), 1U) << snapshot.stringify();
+        EXPECT_EQ(mock.at("arguments").array().front().at("kind").string(), "scalar") << snapshot.stringify();
+        observed_tail_callee = true;
+    }
+    EXPECT_TRUE(observed_tail_callee);
+#endif
+}
+
+/// Verifies a direct tail-JMP mock observes a transformed positional argument at the executed jump site.
+TEST_F(BackendServiceIntegrationTest, SnapshotCreationCapturesComputedDirectTailJmpArguments) {
+#if !defined(RECODE_HAS_TTD_REPLAY)
+    GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
+#else
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto* recorded_trace_value = std::getenv("TTD_TEST_TRACE");
+    if (recorded_trace_value == nullptr || *recorded_trace_value == '\0')
+        GTEST_SKIP() << "Set TTD_TEST_TRACE to a recording that invokes update_entity_pointer";
+
+    const auto target_function_id = function_id_for_export("update_entity_pointer");
+    const auto target_function = service().handle("function/get", object({{"functionId", target_function_id}}));
+    const auto target_entry = std::stoull(target_function.at("entry").string(), nullptr, 0);
+    const auto target_source_name = std::format("FUN_{:X}", target_entry);
+    const auto callee_function_id = function_id_for_export("update_entity");
+    const auto callee_function = service().handle("function/get", object({{"functionId", callee_function_id}}));
+    const auto original_target_prototype = target_function.at("prototype");
+    const auto original_callee_prototype = callee_function.at("prototype");
+    auto restorable_callee_prototype = original_callee_prototype;
+    auto restorable_callee_parameters = restorable_callee_prototype.at("parameters").array();
+    for (std::size_t ordinal = 0U; ordinal < restorable_callee_parameters.size(); ++ordinal)
+        restorable_callee_parameters[ordinal].object()["name"] = "snapshot_parameter_" + std::to_string(ordinal);
+    restorable_callee_prototype.object()["parameters"] = JsonValue{std::move(restorable_callee_parameters)};
+    SnapshotPrototypeRestore restore_prototypes{
+        [target_function_id, callee_function_id, original_target_prototype, restorable_callee_prototype] {
+            static_cast<void>(BackendServiceIntegrationTest::service().handle(
+                "function/prototype/set",
+                object({{"functionId", target_function_id}, {"prototype", original_target_prototype}})));
+            static_cast<void>(BackendServiceIntegrationTest::service().handle(
+                "function/prototype/set",
+                object({{"functionId", callee_function_id}, {"prototype", restorable_callee_prototype}})));
+        }};
+    const JsonValue::Array entity_tick_parameters{
+        object({{"id", "snapshot.parameter.0"},
+                {"name", "entity"},
+                {"typeId", "type.integration.entity_pointer"},
+                {"ordinal", std::int64_t{0}}}),
+        object(
+            {{"id", "snapshot.parameter.1"}, {"name", "tick"}, {"typeId", "type.int4"}, {"ordinal", std::int64_t{1}}}),
+    };
+    const auto entity_tick_prototype = object({{"returnTypeId", "type.int4"},
+                                               {"callingConvention", "unknown"},
+                                               {"compilerSpecId", "windows"},
+                                               {"varargs", false},
+                                               {"noReturn", false},
+                                               {"inline", false},
+                                               {"thisCall", false},
+                                               {"parameters", JsonValue{entity_tick_parameters}}});
+    static_cast<void>(service().handle(
+        "function/prototype/set", object({{"functionId", target_function_id}, {"prototype", entity_tick_prototype}})));
+    static_cast<void>(service().handle(
+        "function/prototype/set", object({{"functionId", callee_function_id}, {"prototype", entity_tick_prototype}})));
+
+    const auto function_test_directory =
+        project_root_ / "recode" / "functions" / target_source_name / "build" / "tests";
+    std::error_code error;
+    std::filesystem::create_directories(function_test_directory, error);
+    ASSERT_FALSE(error) << error.message();
+    std::filesystem::remove_all(function_test_directory / "snapshots", error);
+    ASSERT_FALSE(error) << error.message();
+    const auto trace_directory = project_root_ / "recode" / "traces";
+    std::filesystem::create_directories(trace_directory, error);
+    ASSERT_FALSE(error) << error.message();
+    const auto project_trace = trace_directory / "test_analyzers_integration.run";
+    std::filesystem::copy_file(std::filesystem::path{recorded_trace_value}, project_trace,
+                               std::filesystem::copy_options::overwrite_existing, error);
+    ASSERT_FALSE(error) << error.message();
+    JsonValue result;
+    try {
+        result = service().handle("traceTestSnapshot/create",
+                                  object({{"tracePath", project_trace.string()}, {"functionId", target_function_id}}));
+    } catch (const std::exception& error_exception) {
+        FAIL() << "traceTestSnapshot/create for computed tail arguments threw: " << error_exception.what();
+    }
+    ASSERT_EQ(result.at("targets").array().size(), 1U) << result.stringify();
+    const auto& target = result.at("targets").array().front();
+    ASSERT_EQ(target.at("status").string(), "created") << target.at("diagnostics").stringify();
+
+    const auto snapshot_directory = function_test_directory / "snapshots";
+    bool observed_computed_tail_argument{};
+    for (const auto& snapshot_file : target.at("snapshotFiles").array()) {
+        auto snapshot_path = std::filesystem::path{snapshot_file.string()};
+        if (!snapshot_path.is_absolute())
+            snapshot_path = snapshot_directory / snapshot_path;
+        std::ifstream snapshot_stream{snapshot_path, std::ios::binary};
+        ASSERT_TRUE(snapshot_stream.good()) << snapshot_path.string();
+        const std::string snapshot_text{std::istreambuf_iterator<char>{snapshot_stream},
+                                        std::istreambuf_iterator<char>{}};
+        const auto snapshot = JsonValue::parse(snapshot_text);
+        if (snapshot.at("mockCalls").array().empty())
+            continue;
+        ASSERT_EQ(snapshot.at("mockCalls").array().size(), 1U) << snapshot.stringify();
+        const auto& target_tick = snapshot.at("arguments").array()[1].at("bytes").array();
+        const auto& mock_tick = snapshot.at("mockCalls").array().front().at("arguments").array()[1].at("bytes").array();
+        ASSERT_EQ(target_tick.size(), 4U) << snapshot.stringify();
+        ASSERT_EQ(mock_tick.size(), 4U) << snapshot.stringify();
+        const auto decode_u32 = [](const JsonValue::Array& bytes) {
+            return static_cast<std::uint32_t>(bytes[0].integer()) |
+                   (static_cast<std::uint32_t>(bytes[1].integer()) << 8U) |
+                   (static_cast<std::uint32_t>(bytes[2].integer()) << 16U) |
+                   (static_cast<std::uint32_t>(bytes[3].integer()) << 24U);
+        };
+        EXPECT_EQ(decode_u32(mock_tick), decode_u32(target_tick) + 1U) << snapshot.stringify();
+        observed_computed_tail_argument = true;
+    }
+    EXPECT_TRUE(observed_computed_tail_argument);
+#endif
+}
+
 /// Replays a real TTD-to-RPC snapshot with eight target and mock positions through the SDK's generated-runner API.
 TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndGeneratedRunnerSupportEightPositionalArguments) {
 #if !defined(RECODE_HAS_TTD_REPLAY)

@@ -44,7 +44,7 @@ Highest-impact problems, in severity order:
 | H07 | high | Normal external-library/imported calls have no accepted same-image candidate boundary. | Explicit same-image restriction. |
 | H08 | high | Indirect-call proof validates unrelated candidates, not just the dynamically chosen destination. | Source-proven all-candidate pointer-root loop. |
 | H09 | high | `PIECE` byte construction is reversed for little-endian values. | Source-proven against original Ghidra semantics; interpreter regression not executed. |
-| M01 | medium | Tail calls require highest-address terminal patterns and unchanged entry arguments; stack-tail arguments are rejected later. | Explicit proof/replay restrictions. |
+| M01 | medium | Tail calls initially required unchanged entry arguments; direct-tail transfer capture now supports computed args, but indirect-tail shape and stack-tail validation remain incomplete. | Direct-tail execute watchpoint added; two-argument trace verified, >4 tail arguments not yet tested. |
 | M02 | medium | Generic callback/virtual dispatch does not verify the selected edited destination. | Synthetic consumer false pass executed. |
 | M03 | medium | Empty recorded mock arguments accept unexpected actual arguments. | Synthetic consumer false pass executed. |
 | M04 | medium | Indirect self-only recursion is excluded from candidates before dynamic recursion handling. | Source-proven. |
@@ -143,7 +143,7 @@ The real extraction batch explicitly asserts **29 targets, 42 invocations, 36 sn
 | Direct CALL | Same-image analyzed supported ABI | External imports/unresolved prototypes rejected. |
 | Indirect/function-pointer CALL | Actual same-image destination resolved; bounded caller roots required | Real fixture and production RPC callback case executed. All-candidate proof remains restrictive. |
 | Virtual CALL | Explicit receiver, known same-image ABI slice works | Real fixture executed; **not a snapshot of a target member with implicit `this`**. |
-| Direct tail JMP | One terminal highest-address site, preserved entry register slots | Real bounded tail fixture executed; five+ arguments rejected, transformed args rejected. |
+| Direct tail JMP | Terminal highest-address site; direct-tail arguments are captured at the executed JMP, including prior register transformations and stack slots | Follow-up RPC regressions cover early-return + tail transfer and a two-argument `tick + 1`; no >4-argument tail regression yet. |
 | Indirect tail JMP | Highest-address scalar-return/scalar-callee slice | Synthetic proof tests plus callback-mask real entry coverage; pointer params/results/effects rejected. |
 | Recursion | Direct scalar recursion works | Real fixture executed; recursive memory rejected. |
 | Mutual/indirect recursion | Not generally established | Self-only indirect candidate rejection; selected-frame/tail interactions not comprehensively tested. |
@@ -211,13 +211,13 @@ Classification: **R** = fundamentally difficult/reasonable boundary or invalid d
 | 36 | Unknown integer callee return not proven by immediate static use | C | [proof] 1824-1830, 1974-1982; concrete return registers should supply evidence. |
 | 37 | Direct CALL/TAIL has no exact single `FlowTarget` p-code input | C/G | [proof] 2437-2463; normalization restriction rather than actual trace ambiguity. |
 | 38 | Direct/indirect callsite address/length outside bounded image | R/G | [proof] 2464-2467, 2534-2538; dynamically decode valid unknown site, reject impossible address. |
-| 39 | Direct tail not the highest-address unconditional terminal branch or target appears in instruction inventory | C/B | [proof] 2328-2338, 2430-2444; multiple returns, shared epilogues, cold blocks, mixed CALL/tail paths. |
+| 39 | Direct tail is not the highest-address unconditional terminal branch or target appears in instruction inventory | C/B | [proof] 2328-2338, 2430-2444; a direct terminal JMP must still be identified, but earlier conditional returns no longer veto it. |
 | 40 | Tail target has memory plus any other call/indirect call | C | [proof] 2468-2472; valid tail boundary after a regular dependency rejected. |
 | 41 | Tail callee argument count exceeds target or classes/widths/positions differ | C/G | [proof] 2473-2486; adapter could capture concrete target-at-transfer slots. Hidden-`this` indexing is H04. |
-| 42 | Any scanned instruction overwrites a tail argument register | C/B | [proof] 2488-2505; `return helper(x+1)`, including writes on other paths. |
+| 42 | Any scanned instruction overwrites a tail argument register | **Resolved 2026-10-06** | Removed as an admission condition; an execute watchpoint captures final values at the direct JMP. Verified with `update_entity_pointer`'s `tick + 1` argument. |
 | 43 | Tail return shape differs from target return | G/R | [proof] 2507-2509, 2595-2616; typed result conversion needs explicit semantics. |
 | 44 | Tail pointer argument uses a dynamic displacement | C/G | [proof] 1286-1300; concrete adjusted pointer is observable. |
-| 45 | Tail stack argument ordinal >=4 unavailable during capture | G/B | [replay] 1247-1267; proof admits it then replay rejects. |
+| 45 | Tail stack argument ordinal >=4 unavailable during capture | **Resolved in implementation; regression pending** | Direct-tail capture now reads stack slots using callee-entry RSP layout at the JMP ([replay], `begin_mock_call`). No >4-argument tail trace has been run yet. |
 | 46 | CALLIND not exactly one normalized flow-target operation or no candidate | C/G | [proof] 2530-2559; self-only candidate is specifically excluded. |
 | 47 | **Any candidate**, even unchosen, requires an unproven pointer argument | C/B | [proof] 560-604; unrelated analyzed functions influence observed invocation admission. |
 | 48 | Observed indirect call lacks validated callsite-specific plan | C/G | [proof] 544-559, 624-625; known destination alone insufficient. |
@@ -271,7 +271,7 @@ Other paths that **should reject but currently may not**: unknown executed PC (M
 - Function/class: `validate_scalar_abi`; also RPC `trace_test_snapshot_target`.
 - Current behavior: loops through the entire analyzed instruction vector and rejects missing p-code, every opcode outside the allowlist, unsupported direct callee, or tail shape before trace execution (2370-2397, 2437-2463). Integer DIV/REM and FP DIV/SQRT are absent even though the concrete scalar evaluator contains integer divide/remainder cases. Requires analyzed RET or highest-address tail. RPC collects callees before knowing the invocation destination.
 - Why restrictive: cold exceptions, alternate switch cases, and unexecuted dependency paths must pass even when this invocation never visits them.
-- Real example that fails: `if (rare) unsupported_library_call(); return *p + 1;` for a valid trace with `rare == false`, an unexecuted `x / divisor` or `x % divisor` block, or a p-code userop. A conditional return followed by a highest-address cold block can also invalidate tail classification.
+- Real example that still fails: `if (rare) unsupported_library_call(); return *p + 1;` for a valid trace with `rare == false`, or an unexecuted `x / divisor` or p-code userop block. A direct terminal tail JMP following an early return is no longer blocked; it is covered by the 2026-10-06 follow-up.
 - Recommended simplification: validate architecture/typed target adapter once; decode and admit instructions/callee boundaries **only when executed**. Use actual completion to establish invocation interval. Preserve missing-semantics rejection for executed instructions, not unexecuted ones.
 
 **Could following concrete TTD execution replace this logic? Yes.** Static whole-function admission has no product justification when it only determines whether a path that did not happen was analyzable.
@@ -349,14 +349,14 @@ The remaining high-level restrictions come from typed same-image candidates, roo
 
 Not every external API is instantly mockable. Handles, allocation lifetime, TLS, exceptions, and OS resources need explicit boundary policies. That is an implementation plan, not justification for excluding ordinary scalar imported calls.
 
-### M01: Tail Support Is a Static Special Case
+### M01: Tail Support Was a Static Special Case (Partially Resolved)
 
 - File: [proof] 2328-2348, 2430-2509, 2576-2616; [replay] 1247-1267, 1342-1376.
 - Function/class: `validate_scalar_abi`, `begin_terminal_tail_mock`, `begin_mock_call`.
-- Current behavior: direct tail mock is prepared **at target entry** using entry argument registers. The proof scans all instructions to ensure those registers are unchanged. It picks a terminal highest-address JMP, requires corresponding caller slots, and limits memory/call composition. Indirect tail supports scalar args/result only; every stack-tail ordinal >=4 is rejected in replay.
-- Why restrictive: optimized wrappers commonly compute arguments, load receiver fields, branch to one of several tail destinations, forward stack slots, or tail-dispatch after another call.
-- Real example that fails: `return helper(x + 1);`, `return object->next->method(x);`, five-argument `return helper(a,b,c,d,e);`, or a normal CALL followed by a tail JMP in a memory-bearing target.
-- Recommended simplification: observe the actual transfer, capture register/stack state **at transfer**, and mark the existing frame as terminally delegated. Track return ownership dynamically instead of pretending the callee started at target entry. Machine encoding remains an extraction detail.
+- Initial audited behavior: direct tail mock was prepared at target entry, and the proof rejected any argument-register rewrite or earlier return/conditional branch. This was corrected in the 2026-10-06 follow-up: planned direct tails now get an execute watchpoint on the actual JMP, where final register arguments are captured and the tail mock is opened only if that path executes. Stack slots are read at callee-entry layout after frame restoration.
+- Remaining behavior: a direct tail must still be an analyzed highest-address unconditional branch with a resolved same-image ABI. Indirect tail retains its scalar/static-shape restrictions, and no >4-argument tail trace has been tested. Tail targets involving combinations of earlier calls, target memory, multiple indirect destinations, or ABI-shape changes need more evidence.
+- Verified real example: `update_entity_pointer` has an early null return and a direct terminal JMP to `update_entity`; its snapshot now emits the resolved mock instead of walking into the tail callee and failing on an unrelated nested call. A typed two-argument regression verifies `param_2 + 1` at the transfer.
+- Remaining simplification: generalize the executed-boundary representation to direct and indirect tail destinations, then remove highest-address proof constraints when TTD can establish frame termination. Add a five/eight-argument stack-tail regression.
 
 ### H04: Hidden Receiver Tail Indexing Is Unsafe
 
@@ -572,7 +572,7 @@ Findings remain unchecked because this task authorizes review only. IDs are stab
 
 ### Critical
 
-No critical findings established in inspected scope. No hostile-input security exploit or production trace corruption crash was reproduced. H04 remains a high-severity unchecked-index source defect.
+No critical findings established in inspected scope. No hostile-input security exploit or production trace corruption crash was reproduced. The H04 hidden-receiver index mismatch from the initial review has since been fixed and covered by receiver-normalization tests.
 
 ### High
 
@@ -580,7 +580,7 @@ No critical findings established in inspected scope. No hostile-input security e
 - [x] **H02: Implicit member targets categorically unsupported.** `normalize_windows_x64_implicit_this` inserts the implicit receiver for proof/replay and RPC maps `thisCall`/`__thiscall` to the SDK's `windows-x64` ABI. The production analysis batch now runs its pointer fixture with a recovered hidden receiver and checks its serialized pointer argument. See [fix execution report][fix-execution]. A true source-level class method generated runner remains future coverage.
 - [x] **H03: Direct callee hidden receiver effect ordinals inconsistent.** ABI normalization now precedes pointer-argument/effect ordinal proof; default-storage inference operates on the same normalized positional slots used by replay. Regression coverage checks hidden and explicit receiver normalization, but a method-callee read-modify-write effect trace remains future coverage. See [fix execution report][fix-execution].
 - [x] **H04: Tail hidden receiver raw-vector indexing out of bounds.** Tail validation now normalizes once and bounds-checks both caller/callee positional vectors before indexing; the zero-explicit-receiver normalization path is covered. A dedicated hidden-receiver tail transfer trace remains future coverage. See [fix execution report][fix-execution].
-- [ ] **H05: Unexecuted static paths reject valid recorded invocation.** Section 6. Move semantic/callee validation into the executed event stream.
+- [ ] **H05: Unexecuted static paths still reject valid recorded invocations.** Section 6. Direct terminal JMP after early returns is fixed by transfer watchpoints; cold unsupported p-code and unchosen static callee admission still need to move to the executed event stream.
 - [ ] **H06: General graph mutation, indexed pointer data, fresh returned objects, and recursive memory excluded.** Section 9 and inventory. Replace static route proof with concrete versioned graph discovery.
 - [ ] **H07: Ordinary external-library calls excluded by same-image candidate policy.** Section 8. Add loaded-module normalized boundaries and minimal typed adapters.
 - [ ] **H08: Unchosen indirect candidates can reject the chosen invocation.** Section 6. Select destination before ABI/provenance checks.
@@ -588,7 +588,7 @@ No critical findings established in inspected scope. No hostile-input security e
 
 ### Medium
 
-- [ ] **M01: Tail calls remain static shape/argument preservation special cases and omit stack tails.** Section 8. Capture at actual transfer, not entry.
+- [ ] **M01: Tail calls remain partly static; indirect tail forms and stack-tail behavior still lack general coverage.** Direct tails now capture dynamic register/stack state at the JMP and accept preceding conditional returns. Indirect tail restrictions and >4-argument tail verification remain open; see Section 8 and [tail-JMP follow-up][tail-fix-execution].
 - [x] **M02: Generic edited callback/virtual destination unverified.** The consumer now fails closed when generic dispatch provides no identity; stable identity-aware routing remains supported. RPC integration reimplementation now supplies the concrete table-selected destination and passes the real multi-destination trace regression. Unresolvable generic callbacks are deliberately rejected rather than silently claimed correct. See [fix execution report][fix-execution].
 - [x] **M03: Empty recorded mock arguments bypass added actual argument validation.** A known empty recorded argument list now rejects unexpected edited arguments while retaining the existing omitted-edited-arguments tolerance. Consumer regression and full patch SDK tests pass. See [fix execution report][fix-execution].
 - [ ] **M04: Indirect self-recursion rejected before replay; recursive/mutual memory not covered.** Section 11. Selected-frame/composite regressions required.
@@ -629,7 +629,7 @@ This is a recommendation, **not implementation authorization**.
 
 **Can the current implementation snapshot and test almost any normal C++ function observed in TTD? No.**
 
-It works for a meaningful tested slice, including some branches/loops, fixed pointer graphs, regular stack arguments, known same-image calls, explicit-receiver virtual dispatch, and scalar recursion. But it still excludes ordinary member targets, external calls, common switch/tail shapes, recursive memory, dynamic pointer graphs and mutations, stack-local boundary objects, and fresh returned objects; unrelated unexecuted paths and indirect candidates can still veto an invocation. Its consumer also has verified false-pass blind spots at mocked boundaries and generic indirect selection.
+It works for a meaningful tested slice, including some branches/loops, fixed pointer graphs, regular stack arguments, known same-image calls, explicit-receiver virtual dispatch, scalar recursion, and direct tail JMPs after early returns with computed arguments. But it still excludes external calls, common switch and indirect-tail shapes, recursive memory, dynamic pointer graphs and mutations, stack-local boundary objects, and fresh returned objects; unrelated unexecuted paths and indirect candidates can still veto an invocation. Its consumer also retains the unresolved callee-precondition gap H01.
 
 The next step is not more static proof special cases. It is to make this principle actually govern admission and state reconstruction:
 
@@ -667,7 +667,10 @@ We reconstruct the minimum external state needed to replay that one invocation.
 
 The findings marked complete above were addressed in the authorized initial fix batch. The integration and focused unit-test results, failed generic-dispatch experiment and correction, remaining gaps, and exact source changes are recorded in [the implementation execution report][fix-execution] and [the frontend test-selection report][frontend-fix-execution]. The major static whole-body gate and object-graph/boundary redesign findings remain open; this batch does not establish broad ordinary-C++ coverage.
 
+A later follow-up fixed the direct-tail/mixed-exit case reported as `op_90540279-f999-4c7d-91ff-054d8ba4236e`. The analyzer-listed `update_entity_pointer` has an early return followed by a direct JMP; the tail is now mocked from an execute watchpoint on the actually executed JMP, not guessed from entry state. Two RPC regressions pass, including a computed second argument. This is a specific reduction of the H05 static-shape problem, not a resolution of whole-function opcode/callee admission. The raw operation ID could not be queried because no live backend instance or matching Loki log was available. See [tail-JMP fix report][tail-fix-execution].
+
 [fix-execution]: ../../../../../tasks/2026-10-06_11-12-52_start-ttd-snapshot-fixes.md
 [frontend-fix-execution]: ../../../../../tasks/2026-10-06_11-13-38_frontend-focused-test-count.md
+[tail-fix-execution]: ../../../../../tasks/2026-10-06_12-46-52_fix-tailjmp-snapshot-rejection.md
 
 **Final answer: no. Current static admission, incomplete dynamic object/boundary modeling, and verified consumer blind spots still prevent snapshotting and reliably testing almost any ordinary C++ invocation observed in TTD.**
