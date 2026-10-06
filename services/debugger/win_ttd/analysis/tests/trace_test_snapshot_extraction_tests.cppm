@@ -83,6 +83,41 @@ TEST(TraceTestSnapshotPcodeInterpreter, EvaluatesConcreteScaledArrayAddressAndSt
     EXPECT_EQ(accesses->at(1).bytes, (std::vector<std::uint8_t>{42U, 0U, 0U, 0U}));
 }
 
+/// Verifies PIECE combines high and low P-code operands into the correct little-endian byte representation.
+TEST(TraceTestSnapshotPcodeInterpreter, CombinesPieceOperandsInLittleEndianOrder) {
+    using namespace recode::core;
+    const Address entry{AddressSpaceId{"ram"}, 0x1008U};
+    Instruction instruction;
+    instruction.key = {EntityId{"piece-byte-order"}, entry};
+    instruction.pcode.instruction = entry;
+    const StorageLocation high{"register", 8U, 4U};
+    const StorageLocation low{"register", 16U, 4U};
+    const StorageLocation combined{"unique", 0x100U, 8U};
+    const StorageLocation loaded{"unique", 0x108U, 1U};
+    instruction.pcode.operations = {
+        PcodeOp{PcodeOpcode::piece, combined, {high, low}, std::nullopt, 0U},
+        PcodeOp{PcodeOpcode::load, loaded, {combined}, AddressSpaceId{"ram"}, 1U},
+    };
+    const auto read_storage = [&](const StorageLocation& storage) -> std::optional<std::vector<std::uint8_t>> {
+        const std::uint32_t value = storage.offset == high.offset ? 0x11223344U : 0x55667788U;
+        std::vector<std::uint8_t> bytes(storage.size);
+        for (std::size_t byte = 0U; byte < bytes.size(); ++byte)
+            bytes[byte] = static_cast<std::uint8_t>(value >> (byte * 8U));
+        return bytes;
+    };
+    const auto read_memory = [](std::uint64_t address, std::uint32_t size) -> std::optional<std::vector<std::uint8_t>> {
+        if (address != 0x1122334455667788ULL || size != 1U)
+            return std::nullopt;
+        return std::vector<std::uint8_t>{0x5AU};
+    };
+
+    const auto accesses = interpret_snapshot_instruction(instruction, read_storage, read_memory);
+    ASSERT_TRUE(accesses) << accesses.error().reason;
+    ASSERT_EQ(accesses->size(), 1U);
+    EXPECT_EQ(accesses->front().address, 0x1122334455667788ULL);
+    EXPECT_EQ(accesses->front().bytes, (std::vector<std::uint8_t>{0x5AU}));
+}
+
 /// Verifies repeated observed loop iterations use each callback's concrete index instead of one static affine guess.
 TEST(TraceTestSnapshotPcodeInterpreter, RecomputesConcreteArrayAddressForEachObservedIteration) {
     using namespace recode::core;
@@ -182,6 +217,80 @@ TEST(TraceTestSnapshotAbi, ResolvesStackSlotsFromTheNamedCallbackBoundary) {
     const auto ninth = locate_windows_x64_argument(8U, false, 8U, WindowsX64ArgumentBoundary::pre_call);
     ASSERT_TRUE(ninth) << ninth.error();
     EXPECT_EQ(ninth->stack_pointer_displacement, 0x40U);
+}
+
+/// Verifies a recovered member prototype without an explicit receiver is expanded to an RCX positional ABI entry.
+TEST(TraceTestSnapshotAbi, NormalizesAnImplicitMemberReceiverBeforeExplicitArguments) {
+    using namespace recode::core;
+    FunctionSignature signature{
+        .parameters = {FunctionParameter{.name = "value", .type = DataTypeId{"u32"}, .ordinal = 0U}},
+        .calling_convention = CallingConvention{"__thiscall", {}},
+        .this_call = true,
+    };
+    std::vector<contracts::TraceTestSnapshotAbiType> parameter_types{
+        contracts::TraceTestSnapshotAbiType{.kind = DataTypeKind::unsigned_integer, .size = 4U},
+    };
+
+    normalize_windows_x64_implicit_this(signature, parameter_types);
+
+    ASSERT_EQ(signature.parameters.size(), 2U);
+    ASSERT_EQ(parameter_types.size(), 2U);
+    EXPECT_FALSE(signature.this_call);
+    EXPECT_EQ(signature.calling_convention.name, "windows-x64");
+    EXPECT_EQ(signature.parameters[0].name, "this");
+    EXPECT_EQ(signature.parameters[0].ordinal, 0U);
+    ASSERT_EQ(signature.parameters[0].storage.size(), 1U);
+    EXPECT_EQ(signature.parameters[0].storage[0].offset, 8U);
+    EXPECT_EQ(parameter_types[0].kind, DataTypeKind::pointer);
+    EXPECT_EQ(signature.parameters[1].name, "value");
+    EXPECT_EQ(signature.parameters[1].ordinal, 1U);
+    const auto explicit_argument = locate_windows_x64_argument(1U, false, 4U, WindowsX64ArgumentBoundary::pre_call);
+    ASSERT_TRUE(explicit_argument) << explicit_argument.error();
+    EXPECT_EQ(explicit_argument->register_space_offset, 16U);
+}
+
+/// Verifies a receiver already present in RCX is not duplicated when normalizing a member signature.
+TEST(TraceTestSnapshotAbi, KeepsAnExplicitReceiverAtItsExistingPositionalSlot) {
+    using namespace recode::core;
+    FunctionSignature signature{
+        .parameters = {FunctionParameter{.name = "this",
+                                         .type = DataTypeId{"Widget*"},
+                                         .storage = {StorageLocation{"register", 8U, 8U}},
+                                         .ordinal = 0U},
+                       FunctionParameter{.name = "value",
+                                         .type = DataTypeId{"u32"},
+                                         .storage = {StorageLocation{"register", 16U, 4U}},
+                                         .ordinal = 1U}},
+        .calling_convention = CallingConvention{"__thiscall", {}},
+        .this_call = true,
+    };
+    std::vector<contracts::TraceTestSnapshotAbiType> parameter_types{
+        contracts::TraceTestSnapshotAbiType{.kind = DataTypeKind::pointer,
+                                            .size = 8U,
+                                            .pointee_kind = DataTypeKind::structure,
+                                            .pointee_size = 8U,
+                                            .pointee_alignment = 8U,
+                                            .pointee_fingerprint = "Widget"},
+        contracts::TraceTestSnapshotAbiType{.kind = DataTypeKind::unsigned_integer, .size = 4U},
+    };
+
+    normalize_windows_x64_implicit_this(signature, parameter_types);
+
+    EXPECT_EQ(signature.parameters.size(), 2U);
+    EXPECT_EQ(parameter_types.size(), 2U);
+    EXPECT_FALSE(signature.this_call);
+    EXPECT_EQ(signature.parameters[0].name, "this");
+    EXPECT_EQ(signature.parameters[0].storage[0].offset, 8U);
+    EXPECT_EQ(signature.parameters[1].name, "value");
+    EXPECT_EQ(signature.parameters[1].storage[0].offset, 16U);
+}
+
+/// Verifies the RPC ABI label accepts x64 receiver/default spellings but preserves conventions outside that contract.
+TEST(TraceTestSnapshotAbi, NormalizesOnlySupportedWindowsX64CallingConventions) {
+    EXPECT_EQ(normalize_windows_x64_calling_convention(64U, "__thiscall", false), "windows-x64");
+    EXPECT_EQ(normalize_windows_x64_calling_convention(64U, "unknown", true), "windows-x64");
+    EXPECT_EQ(normalize_windows_x64_calling_convention(64U, "__stdcall", false), "__stdcall");
+    EXPECT_EQ(normalize_windows_x64_calling_convention(32U, "__thiscall", true), "__thiscall");
 }
 
 /// Verifies unsupported widths and invalid boundary values are rejected instead of yielding guessed storage.
@@ -2862,6 +2971,11 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     auto callee = make_scalar_callee_target(executable, output_root / "snapshot_external_scale", callee_rva);
     auto unsupported = make_unsupported_target(executable, output_root / "compute_value", unsupported_rva);
     auto pointer = make_pointer_target(executable, output_root / "snapshot_increment", pointer_rva);
+    // This exported fixture's RCX pointer models a member receiver while the recovered source signature omits `this`.
+    pointer.function.signature->parameters.clear();
+    pointer.function.signature->calling_convention = core::CallingConvention{"__thiscall", "x86-64-win"};
+    pointer.function.signature->this_call = true;
+    pointer.parameter_types.clear();
     auto nested_pointer =
         make_nested_pointer_target(executable, output_root / "snapshot_nested_increment", nested_pointer_rva);
     auto stack_pointer_graph = make_stack_pointer_graph_target(executable, output_root / "snapshot_stack_pointer_graph",
@@ -3182,6 +3296,7 @@ TEST(WinTtdFunctionTestSnapshot, CapturesRecoveredAddAbiAndReportsUnsupportedTar
     const auto pointer_snapshot = nlohmann::json::parse(pointer_text);
     ASSERT_EQ(pointer_snapshot.at("arguments").size(), 1U);
     EXPECT_EQ(pointer_snapshot.at("arguments")[0].at("kind"), "object_pointer");
+    EXPECT_EQ(pointer_snapshot.at("arguments")[0].at("typeFingerprint"), "type.implicit_this");
     ASSERT_EQ(pointer_snapshot.at("objects").size(), 1U);
     ASSERT_EQ(pointer_snapshot.at("inputs").size(), 1U);
     EXPECT_EQ(pointer_snapshot.at("inputs")[0].at("bytes")[0], 41U);

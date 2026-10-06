@@ -3,6 +3,7 @@
 export module recode.service.debugger.win_ttd.analysis.trace_test_snapshot_abi;
 
 import std;
+import recode.core;
 
 export namespace recode::services::debugger::win_ttd::analysis {
 
@@ -35,6 +36,62 @@ struct WindowsX64ArgumentLocation final {
     /// Number of low-order value bytes to capture from this ABI location.
     std::uint32_t value_size{};
 };
+
+/// Maps analyzed x64 calling-convention spellings to the snapshot runtime's positional Windows ABI name.
+/// @param pointer_width Width of pointers in the analyzed target, in bits.
+/// @param convention Recovered calling-convention spelling, which is preserved when it is not an accepted x64 form.
+/// @param this_call Whether the signature marks a hidden C++ receiver independently of its convention spelling.
+/// @return `windows-x64` for the supported default/receiver forms on 64-bit targets; otherwise the input spelling.
+[[nodiscard]] inline std::string normalize_windows_x64_calling_convention(std::uint8_t pointer_width,
+                                                                          std::string_view convention, bool this_call) {
+    const bool accepted_x64_name = convention.empty() || convention == "unknown" || convention == "__fastcall" ||
+                                   convention == "__thiscall" || convention == "windows-x64" || convention == "win64";
+    if (pointer_width == 64U && (accepted_x64_name || this_call))
+        return "windows-x64";
+    return std::string{convention};
+}
+
+/// Canonicalizes an implicit Windows x64 member receiver as positional argument zero.
+/// @param signature Mutable signature whose hidden receiver may be absent from its parameter vector.
+/// @param parameter_types ABI type descriptors paired positionally with the signature parameters.
+/// @post Adds a synthetic RCX pointer only when the receiver is not already an explicit first parameter, renumbers
+/// positional parameters, and clears the source-only receiver flag for consistent proof and replay indexing.
+inline void
+normalize_windows_x64_implicit_this(core::FunctionSignature& signature,
+                                    std::vector<core::contracts::TraceTestSnapshotAbiType>& parameter_types) {
+    const bool implicit_this = signature.this_call || signature.calling_convention.name == "__thiscall";
+    if (!implicit_this)
+        return;
+
+    const bool explicit_this = !signature.parameters.empty() && !parameter_types.empty() &&
+                               parameter_types.front().kind == core::DataTypeKind::pointer &&
+                               parameter_types.front().size == sizeof(std::uint64_t) &&
+                               (signature.parameters.front().name == "this" ||
+                                (!signature.parameters.front().storage.empty() &&
+                                 signature.parameters.front().storage.front().space.name() == "register" &&
+                                 signature.parameters.front().storage.front().offset == 8U));
+    if (!explicit_this) {
+        signature.parameters.insert(signature.parameters.begin(),
+                                    core::FunctionParameter{.name = "this",
+                                                            .type = core::DataTypeId{"type.implicit_this"},
+                                                            .storage = {core::StorageLocation{"register", 8U, 8U}},
+                                                            .ordinal = 0U});
+        parameter_types.insert(parameter_types.begin(), core::contracts::TraceTestSnapshotAbiType{
+                                                            .kind = core::DataTypeKind::pointer,
+                                                            .size = static_cast<std::uint32_t>(sizeof(std::uint64_t)),
+                                                            .pointee_kind = core::DataTypeKind::structure,
+                                                            .pointee_size = 1U,
+                                                            .pointee_alignment = 1U,
+                                                            .pointee_fingerprint = "type.implicit_this",
+                                                        });
+    }
+
+    for (std::size_t ordinal = 0U; ordinal < signature.parameters.size(); ++ordinal)
+        signature.parameters[ordinal].ordinal = static_cast<std::uint32_t>(ordinal);
+    signature.this_call = false;
+    if (signature.calling_convention.name == "__thiscall")
+        signature.calling_convention.name = "windows-x64";
+}
 
 /// Resolves one scalar argument to its positional Windows x64 register or stack location.
 /// @param ordinal Zero-based parameter position in the complete function signature.

@@ -196,24 +196,15 @@ public:
     /// @param arguments Actual values supplied by the edited indirect callsite.
     /// @param return_type Static return type expected by the compiled expression.
     /// @return Canonical result bytes or a normalized arena pointer from the next mock record.
-    /// @throws std::runtime_error When no mock remains or its arguments/result are incompatible.
+    /// @throws std::runtime_error When no mock remains, callee identity is unavailable, or the result is incompatible.
     [[nodiscard]] SnapshotDispatchResult invoke_next_function(std::span<const SnapshotDispatchArgument> arguments,
                                                               const std::type_info& return_type) override {
-        const auto& calls = snapshot_.at("mockCalls");
-        if (next_mock_ >= calls.size())
-            throw std::runtime_error{"Edited function made an indirect call absent from this snapshot."};
-        const auto& expected = calls.at(next_mock_);
-        verify_call_arguments(expected, arguments);
-        active_mock_arguments_ = arguments;
-        active_mock_ordinal_ =
-            static_cast<std::uint32_t>(snapshot_runtime_detail::unsigned_field(expected, "callOrdinal"));
-        // Indirect-call identity is trace-derived; only the positional occurrence and observed arguments survive
-        // recompilation, so effects still attach to this exact ordered mock boundary.
-        apply_memory_values(expected.at("effects"), arguments);
-        auto result = decode_mock_result(expected, return_type);
-        ++next_mock_;
-        active_mock_arguments_ = {};
-        return result;
+        static_cast<void>(arguments);
+        static_cast<void>(return_type);
+        // The deferred call body is intentionally omitted in snapshot mode, so occurrence and arguments alone
+        // cannot prove that edited code selected the trace's concrete destination.
+        throw std::runtime_error{
+            "Snapshot test cannot verify this indirect callee identity; use an identity-aware indirect-call helper."};
     }
 
     /// Resolves a generated data reference into an isolated module-global allocation alias.
@@ -715,9 +706,9 @@ private:
     void verify_call_arguments(const snapshot_runtime_detail::Json& expected,
                                std::span<const SnapshotDispatchArgument> actual) const {
         const auto& values = expected.at("arguments");
-        // A zero-argument lifted call can omit stale prototype values while call identity/order and final outputs
-        // remain checked. When both sides provide arguments, preserve the ordinary trace-value comparison.
-        if (values.empty() || actual.empty())
+        // Decompiled zero-argument syntax intentionally omits stale recovered parameters, but added edited arguments
+        // are behavioral changes and must not bypass a known empty trace boundary.
+        if (actual.empty())
             return;
         if (values.size() != actual.size())
             throw std::runtime_error{"Mock call argument count differs from the recorded caller boundary."};

@@ -577,24 +577,24 @@ No critical findings established in inspected scope. No hostile-input security e
 ### High
 
 - [ ] **H01: Unchecked callee pointee preconditions permit post-state repair.** Reproduction, evidence, and distinction from legitimate unconditional overwrite: Section 11. Fixing this contract is a prerequisite for claiming behavioral equivalence.
-- [ ] **H02: Implicit member targets categorically unsupported.** Section 10. Receiver should be ABI slot 0, not an exclusion flag.
-- [ ] **H03: Direct callee hidden receiver effect ordinals inconsistent.** Section 10. Requires one normalized signature mapping, plus receiver/separate-pointer alias regression.
-- [ ] **H04: Tail hidden receiver raw-vector indexing out of bounds.** Section 8. Use normalized signature and explicit size invariants; test zero and one explicit parameter.
+- [x] **H02: Implicit member targets categorically unsupported.** `normalize_windows_x64_implicit_this` inserts the implicit receiver for proof/replay and RPC maps `thisCall`/`__thiscall` to the SDK's `windows-x64` ABI. The production analysis batch now runs its pointer fixture with a recovered hidden receiver and checks its serialized pointer argument. See [fix execution report][fix-execution]. A true source-level class method generated runner remains future coverage.
+- [x] **H03: Direct callee hidden receiver effect ordinals inconsistent.** ABI normalization now precedes pointer-argument/effect ordinal proof; default-storage inference operates on the same normalized positional slots used by replay. Regression coverage checks hidden and explicit receiver normalization, but a method-callee read-modify-write effect trace remains future coverage. See [fix execution report][fix-execution].
+- [x] **H04: Tail hidden receiver raw-vector indexing out of bounds.** Tail validation now normalizes once and bounds-checks both caller/callee positional vectors before indexing; the zero-explicit-receiver normalization path is covered. A dedicated hidden-receiver tail transfer trace remains future coverage. See [fix execution report][fix-execution].
 - [ ] **H05: Unexecuted static paths reject valid recorded invocation.** Section 6. Move semantic/callee validation into the executed event stream.
 - [ ] **H06: General graph mutation, indexed pointer data, fresh returned objects, and recursive memory excluded.** Section 9 and inventory. Replace static route proof with concrete versioned graph discovery.
 - [ ] **H07: Ordinary external-library calls excluded by same-image candidate policy.** Section 8. Add loaded-module normalized boundaries and minimal typed adapters.
 - [ ] **H08: Unchosen indirect candidates can reject the chosen invocation.** Section 6. Select destination before ABI/provenance checks.
-- [ ] **H09: Little-endian `PIECE` construction reversed.** Section 11. Correct bytes and add original-semantics differential coverage before relying on interpreter values.
+- [x] **H09: Little-endian `PIECE` construction reversed.** Interpreter now emits low-piece bytes before high-piece bytes and a focused execution test checks the combined address against the canonical high/low values. See [fix execution report][fix-execution]. Broader differential coverage for other opcode semantics remains outstanding.
 
 ### Medium
 
 - [ ] **M01: Tail calls remain static shape/argument preservation special cases and omit stack tails.** Section 8. Capture at actual transfer, not entry.
-- [ ] **M02: Generic edited callback/virtual destination unverified.** Section 8. Executed consumer false pass; identity-aware routing or explicit partial-verification outcome.
-- [ ] **M03: Empty recorded mock arguments bypass added actual argument validation.** Section 11. Executed consumer false pass.
+- [x] **M02: Generic edited callback/virtual destination unverified.** The consumer now fails closed when generic dispatch provides no identity; stable identity-aware routing remains supported. RPC integration reimplementation now supplies the concrete table-selected destination and passes the real multi-destination trace regression. Unresolvable generic callbacks are deliberately rejected rather than silently claimed correct. See [fix execution report][fix-execution].
+- [x] **M03: Empty recorded mock arguments bypass added actual argument validation.** A known empty recorded argument list now rejects unexpected edited arguments while retaining the existing omitted-edited-arguments tolerance. Consumer regression and full patch SDK tests pass. See [fix execution report][fix-execution].
 - [ ] **M04: Indirect self-recursion rejected before replay; recursive/mutual memory not covered.** Section 11. Selected-frame/composite regressions required.
 - [ ] **M05: Executed unknown PCs silently skipped.** Section 7. Dynamic decode or explicit incomplete-invocation failure.
 - [ ] **M06: Missing semantics and arithmetic/overlay hazards in concrete interpreter.** Section 11. Differential, bounded, instruction-local correctness tests.
-- [ ] **M07: Focused source filter can report zero-case success.** Section 11. Require executed test count.
+- [x] **M07: Focused source filter can report zero-case success.** Focused extension runs now pass `--gtest_fail_if_no_test_selected`; a frontend regression derives a filter from a `#if 0` test and verifies the actual SDK GTest executable exits nonzero. See [frontend report][frontend-fix-execution].
 - [ ] **M08: Full scans, stored instruction state, symbolic reproof and broad candidate expansion scale poorly.** Section 12. Benchmark larger traces and remove duplicate proof before raising caps.
 - [ ] **M09: Private stack traffic and trace-only dispatch reads fail dynamic route validation.** Section 9. Add private/dispatch event classification and a composite branch + virtual regression.
 - [ ] **M10: Dead-path opaque-root promotion changes a scalar invocation argument.** Section 11. Defer promotion to actually used address values.
@@ -662,5 +662,12 @@ We reconstruct the minimum external state needed to replay that one invocation.
 [transform]: ../../../../../../re-vscode/extension/src/runtimePatchTransform.ts
 [frontend-snapshot]: ../../../../../../re-vscode/extension/src/runtimePatchSnapshot.ts
 [extension]: ../../../../../../re-vscode/extension/src/extension.ts
+
+## Implementation Follow-Up (2026-10-06)
+
+The findings marked complete above were addressed in the authorized initial fix batch. The integration and focused unit-test results, failed generic-dispatch experiment and correction, remaining gaps, and exact source changes are recorded in [the implementation execution report][fix-execution] and [the frontend test-selection report][frontend-fix-execution]. The major static whole-body gate and object-graph/boundary redesign findings remain open; this batch does not establish broad ordinary-C++ coverage.
+
+[fix-execution]: ../../../../../tasks/2026-10-06_11-12-52_start-ttd-snapshot-fixes.md
+[frontend-fix-execution]: ../../../../../tasks/2026-10-06_11-13-38_frontend-focused-test-count.md
 
 **Final answer: no. Current static admission, incomplete dynamic object/boundary modeling, and verified consumer blind spots still prevent snapshotting and reliably testing almost any ordinary C++ invocation observed in TTD.**

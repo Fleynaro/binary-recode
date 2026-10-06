@@ -30,6 +30,9 @@ namespace debugger_model = recode::core::debugger;
 /// Supplies the snapshot-selected helper identity to the compiled local reimplementation without a fixed fixture RVA.
 thread_local std::uint64_t snapshot_eight_argument_callee_rva{};
 
+/// Supplies the observed callback table identities to the local reimplementation for stable per-call validation.
+thread_local std::array<std::uint64_t, 4> snapshot_callback_rvas{};
+
 /// Reimplements the eight-argument caller while replacing its direct helper with the ordered identity-checked mock.
 /// @param first First positional scalar passed to the edited target.
 /// @param second Second positional scalar passed to the edited target.
@@ -72,20 +75,21 @@ thread_local std::uint64_t snapshot_eight_argument_callee_rva{};
     return helper(first, second, third, fourth, fifth, sixth, seventh, eighth) + 2U;
 }
 
-/// Reimplements the indexed callback caller while using the recorded ordered mock instead of the live callback body.
+/// Reimplements the indexed callback caller and validates its selected table entry against the recorded destination.
 /// @param index Original table selector retained in the target ABI; the snapshot already records its selected callee.
 /// @param value Scalar argument forwarded to the recorded callback.
 /// @return The callback result captured for this invocation.
-/// @throws std::runtime_error If the isolated test unexpectedly evaluates the live callback body.
+/// @throws std::runtime_error If the selected identity/arguments differ from the snapshot or live callback runs.
 [[nodiscard]] unsigned int snapshot_indirect_callback_reimplementation(unsigned int index, unsigned int value) {
-    static_cast<void>(index);
-    const auto callback_result = recode::patch::invoke_indirect_call(
+    const auto selected_index = static_cast<std::size_t>(index & 3U);
+    return recode::patch::invoke_indirect_call(
+        recode::patch::TargetAddress::named_module(L"test_analyzers_integration.exe",
+                                                   snapshot_callback_rvas[selected_index]),
         [](auto&&... arguments) -> unsigned int {
             static_cast<void>(sizeof...(arguments));
             throw std::runtime_error{"The live callback body must remain deferred during snapshot replay."};
         },
         value);
-    return callback_result;
 }
 
 /// Deliberately changes the callback result so RPC-created snapshots reject an incorrect edited implementation.
@@ -94,13 +98,7 @@ thread_local std::uint64_t snapshot_eight_argument_callee_rva{};
 /// @return The recorded callback result with an intentional one-unit error.
 /// @throws std::runtime_error If the isolated test unexpectedly evaluates the live callback body.
 [[nodiscard]] unsigned int snapshot_bad_indirect_callback_reimplementation(unsigned int index, unsigned int value) {
-    static_cast<void>(index);
-    const auto callback_result = recode::patch::invoke_indirect_call(
-        [](auto&&... arguments) -> unsigned int {
-            static_cast<void>(sizeof...(arguments));
-            throw std::runtime_error{"The live callback body must remain deferred during snapshot replay."};
-        },
-        value);
+    const auto callback_result = snapshot_indirect_callback_reimplementation(index, value);
     return callback_result + 1U;
 }
 
@@ -928,9 +926,8 @@ protected:
             throw std::runtime_error("Analyzer fixture export address overflows the preferred image base");
         const auto exported_entry = std::format("0x{:X}", preferred_base + relative_address);
         const auto functions = service().handle("workspace/load", object({})).at("functions").array();
-        const auto named_export = std::ranges::find_if(functions, [name](const auto& function) {
-            return function.at("name").string() == name;
-        });
+        const auto named_export = std::ranges::find_if(
+            functions, [name](const auto& function) { return function.at("name").string() == name; });
         if (named_export != functions.end())
             return named_export->at("id").string();
         try {
@@ -1303,6 +1300,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationResolvesIndirectCallbackDe
     const std::array<std::uint64_t, 4> callback_table_rvas{
         callback_relative_entry("callback_add"), callback_relative_entry("callback_rotate"),
         callback_relative_entry("callback_mask"), callback_relative_entry("callback_add")};
+    snapshot_callback_rvas = callback_table_rvas;
 
     // Snapshot RPC accepts only traces registered to this project, so use a copy owned by the fixture project.
     const auto trace_directory = project_root_ / "recode" / "traces";
@@ -2137,8 +2135,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturn
     std::filesystem::copy_file(trace_source, project_trace, std::filesystem::copy_options::overwrite_existing, error);
     ASSERT_FALSE(error) << error.message();
 
-    const auto function_test_directory = project_root_ / "recode" / "functions" / function.at("name").string() /
-                                         "build" / "tests";
+    const auto function_test_directory =
+        project_root_ / "recode" / "functions" / function.at("name").string() / "build" / "tests";
     std::filesystem::create_directories(function_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue result;
@@ -2181,8 +2179,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationPairsMutualRecursionReturn
     const auto beta_function_id = function_id_for_export("mutual_beta");
     const auto beta_function = service().handle("function/get", object({{"functionId", beta_function_id}}));
     ASSERT_EQ(beta_function.at("name").string(), "mutual_beta") << beta_function.stringify();
-    const auto beta_test_directory = project_root_ / "recode" / "functions" / beta_function.at("name").string() /
-                                     "build" / "tests";
+    const auto beta_test_directory =
+        project_root_ / "recode" / "functions" / beta_function.at("name").string() / "build" / "tests";
     std::filesystem::create_directories(beta_test_directory, error);
     ASSERT_FALSE(error) << error.message();
     JsonValue beta_result;
@@ -3161,9 +3159,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     ASSERT_NE(function_file, files.end());
     const auto source_map =
         service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
-    const auto global_symbol = std::ranges::find_if(source_map.at("entries").array(), [&engine_state_symbol_id](const auto& entry) {
-        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == engine_state_symbol_id;
-    });
+    const auto global_symbol =
+        std::ranges::find_if(source_map.at("entries").array(), [&engine_state_symbol_id](const auto& entry) {
+            return entry.at("entityType").string() == "global" &&
+                   entry.at("entityId").string() == engine_state_symbol_id;
+        });
     ASSERT_NE(global_symbol, source_map.at("entries").array().end());
     const auto global_id = global_symbol->at("entityId").string();
     const auto original_name = global_symbol->at("name").string();

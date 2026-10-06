@@ -32,6 +32,7 @@ import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.trace_recording;
 import recode.service.debugger.win_ttd.recorder;
 import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_extractor;
+import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_abi;
 import analyzer;
 import std;
 
@@ -501,14 +502,9 @@ private:
                                                : project_state_.descriptor.architecture;
         const auto pointer_width = static_cast<std::uint8_t>(
             project_state_.descriptor.architecture.find("64") != std::string::npos ? 64U : 32U);
-        // The SDK accepts a normalized ABI name; preserve the analyzed spelling separately in the prototype hash.
-        const auto& analyzed_calling_convention = signature.calling_convention.name;
-        const auto snapshot_calling_convention =
-            pointer_width == 64U &&
-                    (analyzed_calling_convention == "__fastcall" || analyzed_calling_convention == "windows-x64" ||
-                     analyzed_calling_convention == "win64")
-                ? std::string{"windows-x64"}
-                : analyzed_calling_convention;
+        // The SDK consumes one positional Windows x64 name, while the prototype fingerprint preserves source ABI data.
+        const auto snapshot_calling_convention = ttd_analysis::normalize_windows_x64_calling_convention(
+            pointer_width, signature.calling_convention.name, signature.this_call);
         auto return_type = type_for(signature.return_type.value());
         std::vector<core::contracts::TraceTestSnapshotCallTarget> call_targets;
         std::set<std::uint64_t> included_callees;

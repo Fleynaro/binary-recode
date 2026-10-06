@@ -659,8 +659,14 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 });
                 if (callee == target.call_targets.end())
                     return unsupported("A direct memory-target callee has no matching analyzed prototype.");
-                for (std::size_t argument = 0U; argument < callee->parameter_types.size(); ++argument) {
-                    const auto& type = callee->parameter_types[argument];
+                auto normalized_callee = *callee;
+                normalize_windows_x64_implicit_this(normalized_callee.signature, normalized_callee.parameter_types);
+                const auto callee_abi = validate_scalar_callee_abi(target, normalized_callee);
+                if (!callee_abi)
+                    return unsupported("A direct memory-target callee has an invalid normalized positional ABI: " +
+                                       callee_abi.error().message);
+                for (std::size_t argument = 0U; argument < normalized_callee.parameter_types.size(); ++argument) {
+                    const auto& type = normalized_callee.parameter_types[argument];
                     const bool typed_pointer = type.kind == core::DataTypeKind::pointer;
                     const bool address_candidate =
                         type.size == sizeof(std::uint64_t) &&
@@ -668,9 +674,9 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                          type.kind == core::DataTypeKind::unsigned_integer);
                     if (!typed_pointer && !address_candidate)
                         continue;
-                    if (argument >= callee->signature.parameters.size())
+                    if (argument >= normalized_callee.signature.parameters.size())
                         return unsupported("A direct mock argument has no matching positional prototype entry.");
-                    const auto& parameter_storage = callee->signature.parameters[argument].storage;
+                    const auto& parameter_storage = normalized_callee.signature.parameters[argument].storage;
                     std::optional<PointerOrigin> origin;
                     if (parameter_storage.size() == 1U && parameter_storage.front().space.name() == "register") {
                         origin = origin_for(parameter_storage.front());
@@ -680,8 +686,9 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                         const auto current_stack = stack_displacement_for(core::StorageLocation{
                             "register", 0x20U, static_cast<std::uint32_t>(sizeof(std::uint64_t))});
                         const auto location = locate_windows_x64_argument(
-                            argument, callee->parameter_types[argument].kind == core::DataTypeKind::floating_point,
-                            callee->parameter_types[argument].size, WindowsX64ArgumentBoundary::pre_call);
+                            argument,
+                            normalized_callee.parameter_types[argument].kind == core::DataTypeKind::floating_point,
+                            normalized_callee.parameter_types[argument].size, WindowsX64ArgumentBoundary::pre_call);
                         if (current_stack && location &&
                             location->stack_pointer_displacement <=
                                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
@@ -1782,16 +1789,7 @@ inline void infer_default_windows_x64_callee_storage(const core::contracts::Trac
     if (convention_missing)
         signature.calling_convention = core::CallingConvention{"windows-x64", {}};
 
-    const bool has_implicit_this = signature.this_call || convention == "__thiscall";
-    const bool this_is_an_explicit_parameter =
-        has_implicit_this && !signature.parameters.empty() && !callee.parameter_types.empty() &&
-        callee.parameter_types.front().kind == core::DataTypeKind::pointer &&
-        callee.parameter_types.front().size == sizeof(std::uint64_t) &&
-        (signature.parameters.front().name == "this" ||
-         (!signature.parameters.front().storage.empty() &&
-          signature.parameters.front().storage.front().space.name() == "register" &&
-          signature.parameters.front().storage.front().offset == 8U));
-    const std::size_t implicit_this_slot = has_implicit_this && !this_is_an_explicit_parameter ? 1U : 0U;
+    normalize_windows_x64_implicit_this(signature, callee.parameter_types);
     for (std::size_t ordinal = 0U; ordinal < signature.parameters.size() && ordinal < callee.parameter_types.size();
          ++ordinal) {
         auto& parameter = signature.parameters[ordinal];
@@ -1808,8 +1806,8 @@ inline void infer_default_windows_x64_callee_storage(const core::contracts::Trac
             type.pointee_kind != core::DataTypeKind::function_definition && type.pointee_size > 0U &&
             type.pointee_size <= 64U * 1024U && !type.pointee_fingerprint.empty();
         const auto register_size = scalar_pointer ? static_cast<std::uint32_t>(sizeof(std::uint64_t)) : type.size;
-        const auto location = locate_windows_x64_argument(ordinal + implicit_this_slot, floating_scalar, register_size,
-                                                          WindowsX64ArgumentBoundary::pre_call);
+        const auto location =
+            locate_windows_x64_argument(ordinal, floating_scalar, register_size, WindowsX64ArgumentBoundary::pre_call);
         if (!parameter.storage.empty() || parameter.indirect || parameter.type.empty() ||
             (!scalar && !floating_scalar && !scalar_pointer) || register_size == 0U || register_size > 8U ||
             !location || location->kind == WindowsX64ArgumentLocationKind::stack_slot)
@@ -1860,35 +1858,7 @@ validate_scalar_callee_abi(const core::contracts::TraceTestSnapshotTarget& targe
     infer_default_windows_x64_callee_storage(target, normalized_callee);
     auto& signature = normalized_callee.signature;
     auto& parameter_types = normalized_callee.parameter_types;
-    const bool implicit_this = signature.this_call || signature.calling_convention.name == "__thiscall";
-    const bool this_is_an_explicit_parameter =
-        implicit_this && !signature.parameters.empty() && !parameter_types.empty() &&
-        parameter_types.front().kind == core::DataTypeKind::pointer &&
-        parameter_types.front().size == sizeof(std::uint64_t) &&
-        (signature.parameters.front().name == "this" ||
-         (!signature.parameters.front().storage.empty() &&
-          signature.parameters.front().storage.front().space.name() == "register" &&
-          signature.parameters.front().storage.front().offset == 8U));
-    if (implicit_this && !this_is_an_explicit_parameter) {
-        // Older and demangled C++ prototypes often omit the hidden receiver from their visible parameter vector.
-        // Add its verified RCX slot to the mock ABI so the TTD trace and the edited member-call adapter agree.
-        signature.parameters.insert(signature.parameters.begin(),
-                                    core::FunctionParameter{.name = "this",
-                                                            .type = core::DataTypeId{"type.implicit_this"},
-                                                            .storage = {core::StorageLocation{"register", 8U, 8U}},
-                                                            .ordinal = 0U});
-        parameter_types.insert(parameter_types.begin(), core::contracts::TraceTestSnapshotAbiType{
-                                                            .kind = core::DataTypeKind::pointer,
-                                                            .size = static_cast<std::uint32_t>(sizeof(std::uint64_t)),
-                                                            .pointee_kind = core::DataTypeKind::structure,
-                                                            .pointee_size = 1U,
-                                                            .pointee_alignment = 1U,
-                                                            .pointee_fingerprint = "type.implicit_this",
-                                                        });
-        signature.this_call = false;
-        if (signature.calling_convention.name == "__thiscall")
-            signature.calling_convention.name = "windows-x64";
-    }
+    normalize_windows_x64_implicit_this(signature, parameter_types);
     if (target.pointer_width != 64U || target.byte_order != core::SnapshotByteOrder::little_endian ||
         target.architecture.find("x86:LE:64") == std::string::npos)
         return unsupported("Same-image mock calls currently require the little-endian Windows x64 ABI.");
@@ -2173,15 +2143,18 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
     if (target.pointer_width != 64U || target.byte_order != core::SnapshotByteOrder::little_endian ||
         target.architecture.find("x86:LE:64") == std::string::npos)
         return unsupported("Only little-endian Windows x64 targets are supported by this extractor.");
-    if (signature.variadic || signature.this_call || signature.no_return || target.function.no_return)
-        return unsupported("Variadic, implicit-this, and non-returning prototypes are outside the supported ABI.");
+    if (signature.variadic || signature.no_return || target.function.no_return)
+        return unsupported("Variadic and non-returning prototypes are outside the supported ABI.");
+    if (target.parameter_types.size() != signature.parameters.size())
+        return unsupported("The prototype has unresolved parameter types.");
+    normalize_windows_x64_implicit_this(signature, target.parameter_types);
     const bool unresolved_default_windows_x64_convention =
         signature.calling_convention.name.empty() || signature.calling_convention.name == "unknown";
     if (!unresolved_default_windows_x64_convention && signature.calling_convention.name != "__fastcall" &&
         signature.calling_convention.name != "windows-x64" && signature.calling_convention.name != "win64")
         return unsupported("The function calling convention is not the verified Windows x64 register convention.");
     if (target.parameter_types.size() != signature.parameters.size())
-        return unsupported("The prototype has unresolved parameter types.");
+        return unsupported("Implicit receiver normalization produced inconsistent ABI parameter metadata.");
     const bool default_windows_x64_convention =
         unresolved_default_windows_x64_convention || signature.calling_convention.name == "__fastcall" ||
         signature.calling_convention.name == "windows-x64" || signature.calling_convention.name == "win64";
@@ -2452,7 +2425,10 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
             });
             if (callee == target.call_targets.end())
                 return unsupported("A direct callee has no analyzed same-image prototype for typed mock replay.");
-            const auto callee_abi = validate_scalar_callee_abi(target, *callee);
+            auto normalized_callee = *callee;
+            infer_default_windows_x64_callee_storage(target, normalized_callee);
+            normalize_windows_x64_implicit_this(normalized_callee.signature, normalized_callee.parameter_types);
+            const auto callee_abi = validate_scalar_callee_abi(target, normalized_callee);
             if (!callee_abi)
                 return unsupported(
                     describe_direct_callee_abi_failure(target, instruction, *callee, callee_abi.error().message));
@@ -2469,13 +2445,17 @@ validate_scalar_abi(const core::contracts::TraceTestSnapshotTarget& source_targe
                 if (callee->identity == target.identity)
                     return unsupported(
                         "A self tail-JMP cannot be separated from replacement recursion as an external mock.");
-                if (callee->signature.parameters.size() > signature.parameters.size() ||
+                if (normalized_callee.signature.parameters.size() > signature.parameters.size() ||
                     callee_abi->parameter_sizes.size() > plan.parameter_sizes.size())
                     return unsupported("A terminal tail-JMP requires every callee argument to come from an existing "
                                        "target-entry ABI register.");
                 for (std::size_t ordinal = 0U; ordinal < callee_abi->parameter_sizes.size(); ++ordinal) {
+                    if (ordinal >= signature.parameters.size() ||
+                        ordinal >= normalized_callee.signature.parameters.size())
+                        return unsupported("A terminal tail-JMP ABI contains an argument without a normalized "
+                                           "caller/callee positional parameter.");
                     const auto& caller_parameter = signature.parameters[ordinal];
-                    const auto& callee_parameter = callee->signature.parameters[ordinal];
+                    const auto& callee_parameter = normalized_callee.signature.parameters[ordinal];
                     if (caller_parameter.storage.size() != 1U || callee_parameter.storage.size() != 1U ||
                         caller_parameter.storage.front().space != callee_parameter.storage.front().space ||
                         caller_parameter.storage.front().offset != callee_parameter.storage.front().offset ||

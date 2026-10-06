@@ -341,8 +341,9 @@ interpret_snapshot_instruction(const recode::core::Instruction& instruction, Sto
                                                        static_cast<std::ptrdiff_t>(*offset + operation.output->size));
         } else if (inputs_known && operation.opcode == PcodeOpcode::piece && inputs.size() == 2U &&
                    operation.output->size == inputs[0].size() + inputs[1].size()) {
-            result = inputs[0];
-            result->insert(result->end(), inputs[1].begin(), inputs[1].end());
+            // PIECE inputs are high then low, while this vector is little-endian bytes, so low must be stored first.
+            result = inputs[1];
+            result->insert(result->end(), inputs[0].begin(), inputs[0].end());
         } else if (inputs_known) {
             result = evaluate_scalar(operation.opcode, inputs, operation.output->size);
             if (!result && (operation.opcode == PcodeOpcode::copy || operation.opcode == PcodeOpcode::cast) &&

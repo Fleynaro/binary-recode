@@ -321,6 +321,53 @@ std::int32_t snapshot_zero_argument_mock_function(std::int32_t input, SnapshotOu
     return output->value;
 }
 
+/// Calls a mock with an edited argument even though the recorded boundary proves it had no arguments.
+/// The runtime must reject this arity change instead of treating it like a lifted zero-argument call.
+/// @param input Target entry value forwarded as the unexpected mock argument.
+/// @param output Arena-backed result storage written only if dispatch incorrectly accepts the call.
+/// @return The mock value when the boundary validation fails to reject the added argument.
+std::int32_t snapshot_extra_argument_mock_function(std::int32_t input, SnapshotOutput* output) {
+    const auto mock =
+        function_reference<std::int32_t (*)(std::int32_t)>(TargetAddress::main_executable(snapshot_mock_rva));
+    output->value = mock(input);
+    return output->value;
+}
+
+/// Uses generic indirect dispatch whose deferred expression has no separately verifiable callee identity.
+/// Snapshot execution must fail closed rather than assigning the next trace mock to this expression.
+/// @param input Target entry value retained to match the snapshot adapter's two-argument prototype.
+/// @param output Arena-backed storage passed as the generic indirect call argument.
+/// @return The mock value only if unverified generic dispatch is incorrectly accepted.
+std::int32_t snapshot_unverified_indirect_call_function(std::int32_t input, SnapshotOutput* output) {
+    static_cast<void>(input);
+    output->value = invoke_indirect_call([](SnapshotOutput* value) { return value->value + 1000; }, output);
+    return output->value;
+}
+
+/// Uses the explicit stable identity route so a known same-destination indirect mock remains replayable.
+/// @param input Target entry value retained to match the snapshot adapter's two-argument prototype.
+/// @param output Arena-backed storage passed as the identity-verified mock pointer argument.
+/// @return The recorded mock result after it is written to the output object.
+std::int32_t snapshot_identity_aware_indirect_call_function(std::int32_t input, SnapshotOutput* output) {
+    static_cast<void>(input);
+    output->value = invoke_indirect_call(
+        TargetAddress::main_executable(snapshot_mock_rva), [](SnapshotOutput* value) { return value->value + 1000; },
+        output);
+    return output->value;
+}
+
+/// Supplies a different stable destination so snapshot dispatch must reject the recorded callback identity.
+/// @param input Target entry value retained to match the snapshot adapter's two-argument prototype.
+/// @param output Arena-backed storage that remains unchanged when identity validation rejects the call.
+/// @return The mock result only if the wrong destination is incorrectly accepted.
+std::int32_t snapshot_wrong_identity_indirect_call_function(std::int32_t input, SnapshotOutput* output) {
+    static_cast<void>(input);
+    output->value = invoke_indirect_call(
+        TargetAddress::main_executable(snapshot_mock_rva + 1U),
+        [](SnapshotOutput* value) { return value->value + 1000; }, output);
+    return output->value;
+}
+
 /// Calls a recovered pointer-taking callee with no edited arguments and consumes its recorded object effect.
 /// @param input Entry value materialized from the snapshot and unused by this omitted-argument call fixture.
 /// @param output Arena-backed object whose value is restored from the recorded mock effect.
@@ -951,6 +998,21 @@ TEST(PatchSdkSnapshotRoutingTests, IdentityAwareIndirectCallRejectsUnexpectedRec
     EXPECT_EQ(context.function_calls, 1U);
 }
 
+/// Verifies identity metadata does not replace the live callback when no snapshot context is active.
+TEST(PatchSdkSnapshotRoutingTests, IdentityAwareIndirectCallPreservesLiveDeferredExpression) {
+    bool call_expression_evaluated{};
+    const auto result = invoke_indirect_call(
+        TargetAddress::main_executable(RecordingSnapshotTestContext::expected_function_rva),
+        [&](std::int32_t value) {
+            call_expression_evaluated = true;
+            return value + 1;
+        },
+        41);
+
+    EXPECT_TRUE(call_expression_evaluated);
+    EXPECT_EQ(result, 42);
+}
+
 /// Verifies virtual member dispatch validates the receiver as ABI argument zero without evaluating the virtual call.
 TEST(PatchSdkSnapshotRoutingTests, IndirectMemberCallIncludesReceiverAndDefersVirtualDispatch) {
     RecordingSnapshotTestContext context;
@@ -1288,6 +1350,64 @@ TEST(PatchSdkSnapshotRuntimeTests, ReplaysZeroArgumentCallAgainstRecoveredCallee
     auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
 
     EXPECT_EQ(runtime->run(&snapshot_zero_argument_mock_function), 47);
+}
+
+/// Verifies recorded zero-argument boundaries reject newly added edited arguments.
+TEST(PatchSdkSnapshotRuntimeTests, RejectsExtraArgumentWhenRecordedMockArgumentVectorIsEmpty) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        document["mockCalls"][0]["arguments"] = nlohmann::ordered_json::array();
+        document["mockCalls"][0]["result"] = nlohmann::ordered_json{
+            {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {47U, 0U, 0U, 0U}}, {"object", nullptr}};
+        document["mockCalls"][0]["effects"] = nlohmann::ordered_json::array();
+    });
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+
+    try {
+        static_cast<void>(runtime->run(&snapshot_extra_argument_mock_function));
+        FAIL() << "A non-empty edited call unexpectedly matched a recorded empty argument vector.";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string_view{error.what()}.find("argument count differs"), std::string_view::npos);
+    }
+}
+
+/// Verifies generic indirect dispatch cannot silently consume an ordered mock without destination identity.
+TEST(PatchSdkSnapshotRuntimeTests, RejectsIndirectCallWhenEditedDestinationIdentityIsUnavailable) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        document["mockCalls"][0]["result"] = nlohmann::ordered_json{
+            {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {47U, 0U, 0U, 0U}}, {"object", nullptr}};
+        document["mockCalls"][0]["effects"] = nlohmann::ordered_json::array();
+    });
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+
+    try {
+        static_cast<void>(runtime->run(&snapshot_unverified_indirect_call_function));
+        FAIL() << "A generic indirect call consumed a mock without verifying its concrete destination.";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string_view{error.what()}.find("cannot verify this indirect callee identity"),
+                  std::string_view::npos);
+    }
+}
+
+/// Verifies a same-destination identity-aware callback succeeds while a changed destination is rejected.
+TEST(PatchSdkSnapshotRuntimeTests, IdentityAwareIndirectCallMatchesRecordedDestination) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        document["mockCalls"][0]["result"] = nlohmann::ordered_json{
+            {"kind", "scalar"}, {"typeFingerprint", "i32"}, {"bytes", {47U, 0U, 0U, 0U}}, {"object", nullptr}};
+    });
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    EXPECT_EQ(runtime->run(&snapshot_identity_aware_indirect_call_function), 47);
+
+    auto wrong_destination_runtime =
+        SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    try {
+        static_cast<void>(wrong_destination_runtime->run(&snapshot_wrong_identity_indirect_call_function));
+        FAIL() << "An identity-aware callback consumed a mock recorded for a different destination.";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string_view{error.what()}.find("unexpected callee"), std::string_view::npos);
+    }
 }
 
 /// Verifies recorded pointer-backed effects still reach the isolated object when decompiled call syntax omits args.
