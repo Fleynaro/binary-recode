@@ -5063,7 +5063,7 @@ TEST_F(BackendServiceIntegrationTest, RecordedTraceRpcSupportsReplayInspectionAn
 #endif
 }
 
-/// Verifies RPC Step Over and Step Out stop at a real recorded caller return address around compute_value calls.
+/// Verifies RPC Step Over and Step Out stay at the selected caller boundaries in the dedicated debugger trace.
 TEST_F(BackendServiceIntegrationTest, RecordedTraceRpcStepOverAndOutStayAtCallerBoundaries) {
 #ifndef _WIN32
     GTEST_SKIP() << "Windows TTD replay integration requires the Microsoft Replay API";

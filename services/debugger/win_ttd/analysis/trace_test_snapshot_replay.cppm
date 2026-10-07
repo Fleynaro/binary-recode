@@ -90,7 +90,8 @@ void mark_invocation_unsupported(ActiveInvocation& invocation, core::SnapshotDia
 /// @param target Loaded caller module used to bound the decoded callsite.
 /// @param call_site_rva Image-relative indirect CALL address selected by the ABI proof.
 /// @param callee_entry Concrete executable address reported by TTD at callee entry.
-/// @return Source storage address for the matching function pointer, or no value when replay did not observe it.
+/// @return Source storage address for the matching function pointer, or no value when neither replay nor the captured
+/// pointer graph identifies one unique slot.
 [[nodiscard]] std::optional<std::uint64_t> observed_executable_pointer_slot(const ActiveInvocation& invocation,
                                                                             const TargetRuntime& target,
                                                                             std::uint64_t preferred_image_base,
@@ -114,7 +115,25 @@ void mark_invocation_unsupported(ActiveInvocation& invocation, core::SnapshotDia
                 return access->address;
         }
     }
-    return std::nullopt;
+    // Tail-JMP callbacks can enter their destination without a CALL memory event. The entry object graph already
+    // captured the selected indexed table slot, so recover its exact address by matching the stable target address.
+    std::optional<std::uint64_t> captured_slot;
+    for (const auto& edge : invocation.snapshot.pointer_edges) {
+        if (!edge.target)
+            continue;
+        const auto source = invocation.trace_object_addresses.find(edge.source_object_id);
+        const auto destination = invocation.trace_object_addresses.find(edge.target->object_id);
+        if (source == invocation.trace_object_addresses.end() ||
+            destination == invocation.trace_object_addresses.end() ||
+            edge.target->offset > std::numeric_limits<std::uint64_t>::max() - destination->second ||
+            destination->second + edge.target->offset != callee_entry ||
+            edge.source_offset > std::numeric_limits<std::uint64_t>::max() - source->second)
+            continue;
+        if (captured_slot)
+            return std::nullopt;
+        captured_slot = source->second + edge.source_offset;
+    }
+    return captured_slot;
 }
 
 /// Converts observed trace-only executable values into bounded portable object-slot relocations.
@@ -3257,8 +3276,13 @@ run_snapshot_extraction(const core::contracts::TraceTestSnapshotRequest& request
             auto& snapshot = target.snapshots[index];
             snapshot.invocation_index = index;
             if (const auto valid = core::validate_function_test_snapshot(snapshot); !valid) {
+                // Preserve the underlying invocation evidence beside the structural error so a hermetic-state
+                // contradiction points back to the earlier TTD decision that produced it.
+                auto validation_message = valid.error().message;
+                for (const auto& snapshot_diagnostic : snapshot.diagnostics)
+                    validation_message += std::format("; snapshot diagnostic: {}", snapshot_diagnostic.message);
                 target.result.diagnostics.push_back(
-                    diagnostic(core::SnapshotDiagnosticCode::unsupported_abi, valid.error().message,
+                    diagnostic(core::SnapshotDiagnosticCode::unsupported_abi, std::move(validation_message),
                                "Refresh the analyzed signature or p-code before creating isolated tests."));
                 ++target.unsupported_invocations;
                 continue;

@@ -408,11 +408,34 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
     std::vector<std::map<std::uint32_t, RoutedByteState>> mock_effect_bytes(plan.mock_calls.size());
     std::vector<std::map<std::uint64_t, RoutedByteState>> mock_global_effect_bytes(plan.mock_calls.size());
     std::map<PcodeStorageKey, SnapshotDynamicOffsetPlan> scalar_index_origins;
+    /// Resolves an index fact across exact p-code storage and safe low-register aliases used by x64 address scaling.
+    /// @param storage P-code value whose scalar index provenance is requested.
+    /// @return One unambiguous argument-derived index expression, or no value when width changes are unsafe.
     const auto scalar_index_for =
         [&](const core::StorageLocation& storage) -> std::optional<SnapshotDynamicOffsetPlan> {
-        const auto found = scalar_index_origins.find({storage.space.name(), storage.offset, storage.size});
-        return found == scalar_index_origins.end() ? std::nullopt
-                                                   : std::optional<SnapshotDynamicOffsetPlan>{found->second};
+        const PcodeStorageKey key{storage.space.name(), storage.offset, storage.size};
+        if (const auto found = scalar_index_origins.find(key); found != scalar_index_origins.end())
+            return found->second;
+        if (storage.space.name() != "register" || storage.size == 0U || storage.size > sizeof(std::uint64_t))
+            return std::nullopt;
+        std::optional<SnapshotDynamicOffsetPlan> matching_origin;
+        for (const auto& [candidate, expression] : scalar_index_origins) {
+            if (std::get<0>(candidate) != "register" || std::get<1>(candidate) != storage.offset ||
+                std::get<2>(candidate) == 0U || std::get<2>(candidate) > sizeof(std::uint64_t))
+                continue;
+            const auto candidate_size = std::get<2>(candidate);
+            const bool safe_low_slice = storage.size < candidate_size && expression.parameter_size <= storage.size;
+            // Windows x64 zero-extends writes to a 32-bit GPR, so RAX can reuse the same fact as its EAX producer.
+            const bool safe_zero_extended_gpr =
+                target.pointer_width == sizeof(std::uint64_t) && candidate_size == sizeof(std::uint32_t) &&
+                storage.size == sizeof(std::uint64_t) && expression.parameter_size <= sizeof(std::uint32_t);
+            if (!safe_low_slice && !safe_zero_extended_gpr)
+                continue;
+            if (matching_origin && *matching_origin != expression)
+                return std::nullopt;
+            matching_origin = expression;
+        }
+        return matching_origin;
     };
     struct MockPointerOrigin {
         /// Index of the ordered direct call that receives this argument pointer.
@@ -1012,9 +1035,8 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                 if (origin->dynamic_offset && !origin->pointer_path.empty())
                     return unsupported("Dynamic indexes below a nested pointer field cannot yet be represented as a "
                                        "stable pointer-edge path.");
-                if (pointer_edge && origin->dynamic_offset)
-                    return unsupported("An indexed pointer table cannot be normalized without a trace-derived "
-                                       "element identity.");
+                // Captured entry arguments resolve the selected slot during materialization, allowing the runtime
+                // to relocate that exact executable pointer without guessing table identity.
                 const SnapshotPointerRoute route{.pointer_path = origin->pointer_path,
                                                  .dynamic_offset = origin->dynamic_offset};
                 if (mock_return_root && (!dynamic_execution_ordered ||
@@ -1155,7 +1177,8 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
             } else if ((operation.opcode == core::PcodeOpcode::int_add ||
                         operation.opcode == core::PcodeOpcode::int_sub ||
                         operation.opcode == core::PcodeOpcode::int_mult ||
-                        operation.opcode == core::PcodeOpcode::int_left) &&
+                        operation.opcode == core::PcodeOpcode::int_left ||
+                        operation.opcode == core::PcodeOpcode::int_and) &&
                        operation.inputs.size() == 2U) {
                 for (std::size_t expression_operand = 0U; expression_operand < 2U; ++expression_operand) {
                     const auto expression = scalar_index_for(operation.inputs[expression_operand]);
@@ -1196,6 +1219,11 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
                             adjusted.displacement <<= shift;
                             scalar_index_propagated = adjusted;
                         }
+                    } else if (operation.opcode == core::PcodeOpcode::int_and && adjusted.scale == 1U &&
+                               adjusted.displacement == 0 && !adjusted.bitwise_and_mask) {
+                        // A constant mask is an exact bounded index transform; arbitrary bitwise arithmetic is not.
+                        adjusted.bitwise_and_mask = constant.offset;
+                        scalar_index_propagated = adjusted;
                     }
                     break;
                 }
@@ -1331,11 +1359,50 @@ analyze_pointer_memory_accesses(const core::contracts::TraceTestSnapshotTarget& 
             if (!propagated && output_is_address && !output_is_dispatch_target && !reads_mock_return_bytes &&
                 std::ranges::any_of(operation.inputs, [&](const core::StorageLocation& input) {
                     return input.space.name() != "const" && origin_for(input).has_value();
-                }))
+                })) {
+                // Include bounded storage provenance in the diagnostic because register-width mismatches can hide
+                // otherwise valid scalar index facts at scaled indirect-dispatch addresses.
+                std::string input_provenance;
+                for (const auto& input : operation.inputs) {
+                    if (!input_provenance.empty())
+                        input_provenance += ", ";
+                    input_provenance += std::format("{}[0x{:X}]/{}B", input.space.name(), input.offset, input.size);
+                    if (const auto pointer = origin_for(input))
+                        input_provenance +=
+                            pointer->module_global
+                                ? std::format("{{global+0x{:X}+0x{:X}}}", pointer->global_relative_address,
+                                              pointer->offset)
+                                : std::format("{{argument#{}+0x{:X}}}", pointer->argument_index, pointer->offset);
+                    if (const auto scalar = scalar_index_for(input))
+                        input_provenance +=
+                            std::format("{{index=arg#{},scale={},displacement={},mask={}}}", scalar->parameter_index,
+                                        scalar->scale, scalar->displacement,
+                                        scalar->bitwise_and_mask ? std::format("0x{:X}", *scalar->bitwise_and_mask)
+                                                                 : std::string{"none"});
+                }
+                std::string pcode_sequence;
+                for (const auto& candidate : instruction->pcode.operations) {
+                    if (!pcode_sequence.empty())
+                        pcode_sequence += "; ";
+                    pcode_sequence += core::pcode_opcode_name(candidate.opcode);
+                    pcode_sequence += "(";
+                    for (std::size_t index = 0U; index < candidate.inputs.size(); ++index) {
+                        if (index != 0U)
+                            pcode_sequence += ",";
+                        const auto& input = candidate.inputs[index];
+                        pcode_sequence += std::format("{}[0x{:X}]/{}B", input.space.name(), input.offset, input.size);
+                    }
+                    if (candidate.output)
+                        pcode_sequence += std::format(" -> {}[0x{:X}]/{}B", candidate.output->space.name(),
+                                                      candidate.output->offset, candidate.output->size);
+                    pcode_sequence += ")";
+                }
                 return unsupported(
                     std::format("P-code {} at instruction 0x{:X} consumes a proven pointer root but has no supported "
-                                "execution-carried provenance rule.",
-                                core::pcode_opcode_name(operation.opcode), instruction->key.address.offset));
+                                "execution-carried provenance rule (inputs: {}; instruction p-code: {}).",
+                                core::pcode_opcode_name(operation.opcode), instruction->key.address.offset,
+                                input_provenance, pcode_sequence));
+            }
 
             // Overlapping register slices invalidate prior pointer facts; only a proved copy/address expression is
             // reintroduced, so a later load cannot inherit a stale RCX-like value after an unrelated definition.

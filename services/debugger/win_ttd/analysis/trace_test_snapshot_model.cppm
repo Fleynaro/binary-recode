@@ -75,9 +75,11 @@ struct SnapshotDynamicOffsetPlan {
     std::uint32_t parameter_size{};
     /// True when negative source indexes must be rejected rather than interpreted as large unsigned offsets.
     bool signed_parameter{};
+    /// Optional constant mask applied to the entry value before scaling, for bounded dispatch-table indexes.
+    std::optional<std::uint64_t> bitwise_and_mask;
     /// Orders equivalent indexed routes consistently while keeping unrelated scalar arguments separate.
     /// @param other Candidate offset plan to compare with this decoded expression.
-    /// @return Strong ordering over argument, scale, displacement, width, and signedness.
+    /// @return Strong ordering over argument, scale, displacement, width, signedness, and any exact index mask.
     auto operator<=>(const SnapshotDynamicOffsetPlan&) const = default;
 };
 
@@ -551,11 +553,15 @@ resolve_snapshot_range_offset(const SnapshotMemoryRangePlan& range, std::span<co
     const auto& argument = arguments[expression.parameter_index];
     if (argument.kind != core::SnapshotValueKind::scalar || argument.bytes.size() != expression.parameter_size)
         return std::nullopt;
-    if (expression.signed_parameter && (argument.bytes.back() & 0x80U) != 0U)
-        return std::nullopt;
     std::uint64_t index{};
     for (std::size_t byte = 0U; byte < argument.bytes.size(); ++byte)
         index |= static_cast<std::uint64_t>(argument.bytes[byte]) << (byte * 8U);
+    // A proven mask such as `index & 3` bounds a signed input into a nonnegative table index, so reject negative
+    // values only when the traced expression itself leaves the sign bit meaningful.
+    if (expression.signed_parameter && !expression.bitwise_and_mask && (argument.bytes.back() & 0x80U) != 0U)
+        return std::nullopt;
+    if (expression.bitwise_and_mask)
+        index &= *expression.bitwise_and_mask;
     if (index > std::numeric_limits<std::uint64_t>::max() / expression.scale)
         return std::nullopt;
     auto offset = index * expression.scale;
@@ -823,6 +829,9 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
                 include_ranges(plan.input_memory_ranges[argument]);
             if (argument < plan.output_memory_ranges.size())
                 include_ranges(plan.output_memory_ranges[argument]);
+            // The selected function-pointer slot must lie inside its parent object before runtime relocation.
+            if (argument < plan.pointer_edges_by_argument.size())
+                include_ranges(plan.pointer_edges_by_argument[argument]);
             return size;
         }
         if (argument < plan.nested_pointer_objects.size())
@@ -857,6 +866,8 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
             };
             include_ranges(global.input_ranges);
             include_ranges(global.output_ranges);
+            // Indexed global dispatch tables need storage through the captured executable slot as well.
+            include_ranges(global.pointer_edges);
             return size;
         }
         for (const auto& object : global.nested_objects)
@@ -1043,7 +1054,8 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
         }
         const auto address = module_base + global.relative_address;
         global_addresses[index] = address;
-        global_references[index] = ensure_object(address, std::max<std::uint64_t>(global.object_size, 1U), 16U);
+        // Allocate the complete captured global extent so a relocated table entry remains inside its global object.
+        global_references[index] = ensure_object(address, global_object_size(global, {}), 16U);
         if (global_references[index])
             add_alias(*global_references[index],
                       core::SnapshotMemoryRoot{.kind = core::SnapshotRootKind::module_global,
@@ -1066,14 +1078,19 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
         const core::SnapshotMemoryRoot root{.kind = core::SnapshotRootKind::function_argument,
                                             .argument_index = static_cast<std::uint32_t>(ordinal)};
         for (const auto& edge : edges) {
+            const auto slot_offset = resolve_snapshot_range_offset(edge, snapshot.arguments);
+            if (!slot_offset) {
+                unsupported("An indexed argument function-pointer slot has an invalid captured index.");
+                continue;
+            }
             const auto parent = resolve_argument_route(ordinal, edge.pointer_path, root, argument_references[ordinal]);
             if (!parent) {
                 unsupported("A required nested pointer path is null or unreadable at function entry.");
                 continue;
             }
             auto child_path = edge.pointer_path;
-            child_path.push_back(edge.offset);
-            static_cast<void>(capture_pointer_edge(parent->first, parent->second, edge.offset,
+            child_path.push_back(*slot_offset);
+            static_cast<void>(capture_pointer_edge(parent->first, parent->second, *slot_offset,
                                                    argument_object_size(ordinal, child_path),
                                                    argument_object_alignment(ordinal, child_path), root, child_path));
         }
@@ -1092,6 +1109,11 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
                                             .module = target.identity.module,
                                             .relative_address = global.relative_address};
         for (const auto& edge : edges) {
+            const auto slot_offset = resolve_snapshot_range_offset(edge, snapshot.arguments);
+            if (!slot_offset) {
+                unsupported("An indexed module-global function-pointer slot has an invalid captured index.");
+                continue;
+            }
             const auto parent = resolve_global_route(global_addresses[index], global, edge.pointer_path, root,
                                                      global_references[index]);
             if (!parent) {
@@ -1099,8 +1121,8 @@ make_invocation_snapshot(const core::contracts::TraceTestSnapshotTarget& target,
                 continue;
             }
             auto child_path = edge.pointer_path;
-            child_path.push_back(edge.offset);
-            static_cast<void>(capture_pointer_edge(parent->first, parent->second, edge.offset,
+            child_path.push_back(*slot_offset);
+            static_cast<void>(capture_pointer_edge(parent->first, parent->second, *slot_offset,
                                                    global_object_size(global, child_path),
                                                    global_object_alignment(global, child_path), root, child_path));
         }
