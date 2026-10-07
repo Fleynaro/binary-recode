@@ -11,6 +11,7 @@ import recode.core.contracts.project_query;
 import recode.core.events.event;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.hypotheses.store;
+import recode.runtime.telemetry;
 
 export namespace recode::runtime::projections {
 
@@ -238,6 +239,53 @@ public:
     [[nodiscard]] std::shared_ptr<const core::contracts::IHypothesisQuery> hypothesis_query() const override {
         std::shared_lock lock(mutex_);
         return std::make_shared<HypothesisQuerySnapshot>(hypotheses_, revision_);
+    }
+
+    /// Builds an isolated query epoch after typed hypothesis events without publishing them to project history.
+    /// @param events Ordered immutable records, recipes, activations, and withdrawals to apply to a registry clone.
+    /// @return A query snapshot of the staged support closure, or the first registry validation error.
+    /// @sideeffects Clones registry state and emits bounded preview telemetry; project state and event history are
+    /// unchanged.
+    [[nodiscard]] core::Result<std::shared_ptr<const core::contracts::IHypothesisQuery>>
+    preview_hypothesis_events(std::span<const core::events::HypothesisEvent> events) const {
+        telemetry::Span span{"projection.hypothesis_preview", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        span.attribute("recode.event.preview_count", static_cast<std::int64_t>(events.size()));
+        std::shared_lock lock(mutex_);
+        auto staged_hypotheses = hypotheses_->clone();
+        // Keep the same dependency order as durable publication so premise records exist before their recipes and tags.
+        for (const auto& event : events) {
+            const auto applied = std::visit(
+                [&](const auto& value) -> core::Result<void> {
+                    using Value = std::decay_t<decltype(value)>;
+                    if constexpr (std::is_same_v<Value, core::HypothesisRecord>) {
+                        const auto result = staged_hypotheses->add_hypothesis(value);
+                        if (!result)
+                            return std::unexpected(result.error());
+                    } else if constexpr (std::is_same_v<Value, core::DerivationRecord>) {
+                        const auto result = staged_hypotheses->add_derivation(value);
+                        if (!result)
+                            return std::unexpected(result.error());
+                    } else if constexpr (std::is_same_v<Value, core::events::HypothesisSupportActivation>) {
+                        const auto result = staged_hypotheses->activate(value.derivation_id, value.activation_id);
+                        if (!result)
+                            return std::unexpected(result.error());
+                    } else if constexpr (std::is_same_v<Value, core::events::HypothesisSupportWithdrawal>) {
+                        const auto result = staged_hypotheses->withdraw(value.activation_id);
+                        if (!result)
+                            return std::unexpected(result.error());
+                    }
+                    return {};
+                },
+                event);
+            if (!applied) {
+                span.fail("Hypothesis preview rejected an invalid staged event");
+                return std::unexpected(applied.error());
+            }
+        }
+        auto preview = std::make_shared<HypothesisQuerySnapshot>(std::move(staged_hypotheses), revision_);
+        span.result("staged");
+        return std::shared_ptr<const core::contracts::IHypothesisQuery>{std::move(preview)};
     }
 
     /// Returns the durable authority mode for one semantic kind in a resource partition.
@@ -685,6 +733,15 @@ private:
         active_activations_of(const core::DerivationId& id) const override {
             const auto view = store_->read_view();
             return view.active_activations_of(id);
+        }
+
+        /// Resolves one durable assertion tag inside the registry epoch captured by this query.
+        /// @param id Support tag whose activated recipe is being inspected.
+        /// @return The immutable recipe owner, or no value when the tag is unknown in this snapshot.
+        [[nodiscard]] std::optional<core::DerivationRecord>
+        derivation_for_activation(const core::SupportActivationId& id) const override {
+            const auto view = store_->read_view();
+            return view.derivation_for_activation(id);
         }
 
     private:

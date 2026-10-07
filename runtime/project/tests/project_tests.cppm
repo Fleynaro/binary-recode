@@ -4343,6 +4343,368 @@ TEST(ProjectRuntimeTest, CompleteAggregateBecomesStaleWhenNewFieldAppears) {
     std::filesystem::remove_all(directory, filesystem_error);
 }
 
+/// Verifies that one field keeps a complete layout current while any assertion supports it and stales it on last-tag
+/// loss.
+TEST(ProjectRuntimeTest, CompleteAggregateWithdrawsOnlyAfterFieldLosesLastSupport) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-complete-aggregate-field-loss-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"complete-aggregate-field-loss-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    const core::SubjectRef root{"type-root:complete-field-loss"};
+    const core::ScopeRef scope{"resource:complete-field-loss"};
+    const auto first_field = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            root, 0x08U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(first_field) << (first_field ? "" : first_field.error().message);
+    const auto first_recipe =
+        core::DerivationRecord::create(first_field->id, "complete-field-loss-source.v1:first", {}, scope);
+    const auto second_recipe =
+        core::DerivationRecord::create(first_field->id, "complete-field-loss-source.v1:second", {}, scope);
+    const std::vector<core::events::HypothesisEvent> initial_support{
+        *first_field, first_recipe,
+        core::events::HypothesisSupportActivation{first_recipe.id, core::SupportActivationId{"field-loss:first"}}};
+    const auto first_published = facade->publish_hypothesis_events(initial_support, facade->state().revision);
+    ASSERT_TRUE(first_published) << (first_published ? "" : first_published.error().message);
+
+    /// Adds a second assertion for the same immutable field so withdrawing one tag must preserve applicability.
+    /// @return Committed revision, or the registry diagnostic.
+    const auto add_alternate_support = [&]() -> core::Result<core::Revision> {
+        const std::vector<core::events::HypothesisEvent> events{
+            second_recipe, core::events::HypothesisSupportActivation{second_recipe.id,
+                                                                     core::SupportActivationId{"field-loss:second"}}};
+        return facade->publish_hypothesis_events(events, facade->state().revision);
+    };
+    const auto alternate = add_alternate_support();
+    ASSERT_TRUE(alternate) << (alternate ? "" : alternate.error().message);
+
+    const auto second_field = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            root, 0x10U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(second_field) << (second_field ? "" : second_field.error().message);
+    const auto second_field_recipe =
+        core::DerivationRecord::create(second_field->id, "complete-field-loss-source.v1:ordinary", {}, scope);
+    const std::vector<core::events::HypothesisEvent> second_field_support{
+        *second_field, second_field_recipe,
+        core::events::HypothesisSupportActivation{second_field_recipe.id,
+                                                  core::SupportActivationId{"field-loss:ordinary"}}};
+    const auto second_field_published =
+        facade->publish_hypothesis_events(second_field_support, facade->state().revision);
+    ASSERT_TRUE(second_field_published) << (second_field_published ? "" : second_field_published.error().message);
+
+    const auto complete = facade->derive_and_publish_complete_struct_aggregate(root, scope, facade->state().revision);
+    ASSERT_TRUE(complete) << (complete ? "" : complete.error().message);
+    ASSERT_EQ(complete->support_recipe_ids.size(), 1U);
+    const auto aggregate_recipe = complete->support_recipe_ids.front();
+
+    const std::vector<core::events::HypothesisEvent> withdraw_one_assertion{
+        core::events::HypothesisSupportWithdrawal{core::SupportActivationId{"field-loss:first"}}};
+    const auto first_withdrawal = facade->publish_hypothesis_events(withdraw_one_assertion, facade->state().revision);
+    ASSERT_TRUE(first_withdrawal) << (first_withdrawal ? "" : first_withdrawal.error().message);
+    auto view = facade->query()->hypothesis_query();
+    auto eligible = view->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(eligible, first_field->id), eligible.end());
+    EXPECT_NE(std::ranges::find(eligible, complete->aggregate_id), eligible.end());
+    auto currentness = facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(currentness) << (currentness ? "" : currentness.error().message);
+    EXPECT_EQ(currentness->status, recode::runtime::project::StructAggregateCurrentnessStatus::current)
+        << "An alternate active support tag must preserve the exact field enumeration.";
+
+    const std::vector<core::events::HypothesisEvent> withdraw_last_assertion{
+        core::events::HypothesisSupportWithdrawal{core::SupportActivationId{"field-loss:second"}}};
+    const auto second_withdrawal = facade->publish_hypothesis_events(withdraw_last_assertion, facade->state().revision);
+    ASSERT_TRUE(second_withdrawal) << (second_withdrawal ? "" : second_withdrawal.error().message);
+    view = facade->query()->hypothesis_query();
+    eligible = view->eligible_hypotheses();
+    EXPECT_EQ(std::ranges::find(eligible, first_field->id), eligible.end());
+    EXPECT_EQ(std::ranges::find(eligible, complete->aggregate_id), eligible.end())
+        << "The complete recipe must lose its active tag in the same commit that changes field membership.";
+    EXPECT_TRUE(view->active_activations_of(aggregate_recipe).empty());
+    currentness = facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(currentness) << (currentness ? "" : currentness.error().message);
+    EXPECT_EQ(currentness->status, recode::runtime::project::StructAggregateCurrentnessStatus::stale);
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    auto reopened_runtime = std::make_shared<RuntimeCore>();
+    auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed = reopened_facade->query()->hypothesis_query();
+    const auto replayed_eligible = replayed->eligible_hypotheses();
+    EXPECT_EQ(std::ranges::find(replayed_eligible, complete->aggregate_id), replayed_eligible.end());
+    EXPECT_TRUE(replayed->active_activations_of(aggregate_recipe).empty());
+    const auto replayed_currentness = reopened_facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(replayed_currentness);
+    EXPECT_EQ(replayed_currentness->status, recode::runtime::project::StructAggregateCurrentnessStatus::stale);
+    reopened_facade->close();
+    reopened_runtime->shutdown();
+    reopened_facade.reset();
+    reopened_runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
+/// Verifies that withdrawing the final exact SameType route stales a complete layout and survives replay.
+TEST(ProjectRuntimeTest, CompleteAggregateWithdrawsWhenSameTypeRouteLosesSupport) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-complete-aggregate-route-loss-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"complete-aggregate-route-loss-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    const core::SubjectRef root{"type-root:complete-route-loss"};
+    const core::SubjectRef related_subject{"type-root:complete-route-loss-related"};
+    const core::ScopeRef scope{"resource:complete-route-loss"};
+    /// Publishes one supported field on the requested type subject for the complete-query fixture.
+    /// @param subject Stable type subject that owns the field observation.
+    /// @param offset Exact non-overlapping byte offset used by this fixture member.
+    /// @param tag Unique root-support activation tag for the field.
+    /// @return Immutable field proposition or a project publication error.
+    const auto publish_field = [&](const core::SubjectRef& subject, std::uint64_t offset,
+                                   std::string tag) -> core::Result<core::HypothesisRecord> {
+        const auto field = core::create_struct_field_hypothesis_record(
+            core::StructFieldHypothesisPayload{
+                subject, offset, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+            scope);
+        if (!field)
+            return std::unexpected(field.error());
+        const auto recipe = core::DerivationRecord::create(field->id, "complete-route-loss-field.v1:" + tag, {}, scope);
+        const std::vector<core::events::HypothesisEvent> events{
+            *field, recipe, core::events::HypothesisSupportActivation{recipe.id, core::SupportActivationId{tag}}};
+        const auto published = facade->publish_hypothesis_events(events, facade->state().revision);
+        if (!published)
+            return std::unexpected(published.error());
+        return *field;
+    };
+    /// Publishes one exact unconditional pointee equality needed to include the related field from the root query.
+    /// @param left First pointee subject in the relation.
+    /// @param right Second pointee subject in the relation.
+    /// @param tag Unique relation-support activation tag that will be withdrawn by this test.
+    /// @return Immutable relation proposition or a project publication error.
+    const auto publish_relation = [&](const core::SubjectRef& left, const core::SubjectRef& right,
+                                      std::string tag) -> core::Result<core::HypothesisRecord> {
+        const auto relation = core::create_same_type_hypothesis_record(
+            core::SameTypeHypothesisPayload{core::TypeOccurrenceRef{left, core::TypeInterpretationLevel::pointee},
+                                            core::TypeOccurrenceRef{right, core::TypeInterpretationLevel::pointee},
+                                            std::nullopt,
+                                            core::GuardPrecision::exact,
+                                            {}},
+            scope);
+        if (!relation)
+            return std::unexpected(relation.error());
+        const auto recipe =
+            core::DerivationRecord::create(relation->id, "complete-route-loss-relation.v1:" + tag, {}, scope);
+        const std::vector<core::events::HypothesisEvent> events{
+            *relation, recipe, core::events::HypothesisSupportActivation{recipe.id, core::SupportActivationId{tag}}};
+        const auto published = facade->publish_hypothesis_events(events, facade->state().revision);
+        if (!published)
+            return std::unexpected(published.error());
+        return *relation;
+    };
+
+    const auto root_field = publish_field(root, 0x08U, "complete-route-loss:root");
+    ASSERT_TRUE(root_field) << (root_field ? "" : root_field.error().message);
+    const auto related_field = publish_field(related_subject, 0x10U, "complete-route-loss:related");
+    ASSERT_TRUE(related_field) << (related_field ? "" : related_field.error().message);
+    const auto relation = publish_relation(root, related_subject, "complete-route-loss:route");
+    ASSERT_TRUE(relation) << (relation ? "" : relation.error().message);
+
+    const auto complete = facade->derive_and_publish_complete_struct_aggregate(root, scope, facade->state().revision);
+    ASSERT_TRUE(complete) << (complete ? "" : complete.error().message);
+    ASSERT_EQ(complete->field_count, 2U);
+    ASSERT_EQ(complete->support_recipe_ids.size(), 1U);
+    const auto aggregate_recipe = facade->query()->hypothesis_query()->derivation(complete->support_recipe_ids.front());
+    ASSERT_TRUE(aggregate_recipe);
+    EXPECT_NE(std::ranges::find(aggregate_recipe->premises, relation->id), aggregate_recipe->premises.end());
+
+    const std::vector<core::events::HypothesisEvent> withdraw_route{
+        core::events::HypothesisSupportWithdrawal{core::SupportActivationId{"complete-route-loss:route"}}};
+    const auto withdrawn = facade->publish_hypothesis_events(withdraw_route, facade->state().revision);
+    ASSERT_TRUE(withdrawn) << (withdrawn ? "" : withdrawn.error().message);
+    const auto currentness = facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(currentness) << (currentness ? "" : currentness.error().message);
+    EXPECT_EQ(currentness->status, recode::runtime::project::StructAggregateCurrentnessStatus::stale);
+    const auto after_withdrawal = facade->query()->hypothesis_query();
+    const auto eligible = after_withdrawal->eligible_hypotheses();
+    EXPECT_EQ(std::ranges::find(eligible, complete->aggregate_id), eligible.end());
+    EXPECT_TRUE(after_withdrawal->active_activations_of(complete->support_recipe_ids.front()).empty());
+    core::StructFieldQueryOptions options;
+    options.scope = scope;
+    const auto root_fields = after_withdrawal->struct_fields(
+        core::StructFieldQueryTarget{core::TypeOccurrenceRef{root, core::TypeInterpretationLevel::pointee}}, options);
+    ASSERT_TRUE(root_fields) << (root_fields ? "" : root_fields.error().message);
+    EXPECT_EQ(root_fields->total_items, 1U)
+        << "The remote field is no longer enumerated once its only exact SameType route is withdrawn.";
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    auto reopened_runtime = std::make_shared<RuntimeCore>();
+    auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed = reopened_facade->query()->hypothesis_query();
+    const auto replayed_eligible = replayed->eligible_hypotheses();
+    EXPECT_EQ(std::ranges::find(replayed_eligible, complete->aggregate_id), replayed_eligible.end());
+    EXPECT_TRUE(replayed->active_activations_of(complete->support_recipe_ids.front()).empty());
+    const auto replayed_currentness = reopened_facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(replayed_currentness);
+    EXPECT_EQ(replayed_currentness->status, recode::runtime::project::StructAggregateCurrentnessStatus::stale);
+    reopened_facade->close();
+    reopened_runtime->shutdown();
+    reopened_facade.reset();
+    reopened_runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
+/// Verifies unrelated SameType evidence does not stale a complete layout, while a new route to a field does.
+/// Verifies support loss walks a mandatory-owner edge and later premise edges before staling a complete layout.
+TEST(ProjectRuntimeTest, CompleteAggregateWithdrawsAfterTransitiveOwnerLoss) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-complete-aggregate-owner-loss-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"complete-aggregate-owner-loss-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    const core::SubjectRef layout_root{"type-root:complete-owner-loss"};
+    const core::ScopeRef scope{"resource:complete-owner-loss"};
+    // The owner gate and later proof premises model the mixed dependency chain emitted by native producers.
+    const auto producer = core::HypothesisRecord::create(core::HypothesisIdentity{
+        "FixtureProducerHypothesis.v1", core::SubjectRef{"fixture:producer"}, "producer-v1", scope, {}});
+    const auto producer_recipe = core::DerivationRecord::create(producer.id, "fixture.producer-root.v1", {}, scope);
+    const core::SupportActivationId producer_activation{"complete-owner-loss:producer"};
+    const auto owned_observation =
+        core::HypothesisRecord::create(core::HypothesisIdentity{"FixtureOwnedObservationHypothesis.v1",
+                                                                core::SubjectRef{"fixture:owned-observation"},
+                                                                "observation-v1",
+                                                                scope,
+                                                                {producer.id}});
+    const auto observation_recipe =
+        core::DerivationRecord::create(owned_observation.id, "fixture.owner-gated-observation.v1", {}, scope);
+    const core::SupportActivationId observation_activation{"complete-owner-loss:observation"};
+    const auto field = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            layout_root, 0x18U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(field) << (field ? "" : field.error().message);
+    const auto field_recipe = core::DerivationRecord::create(field->id, "fixture.field-from-owned-observation.v1",
+                                                             {owned_observation.id}, scope);
+    const core::SupportActivationId field_activation{"complete-owner-loss:field"};
+    const std::vector<core::events::HypothesisEvent> source_events{
+        producer,
+        producer_recipe,
+        core::events::HypothesisSupportActivation{producer_recipe.id, producer_activation},
+        owned_observation,
+        observation_recipe,
+        core::events::HypothesisSupportActivation{observation_recipe.id, observation_activation},
+        *field,
+        field_recipe,
+        core::events::HypothesisSupportActivation{field_recipe.id, field_activation}};
+    const auto source_revision = facade->publish_hypothesis_events(source_events, facade->state().revision);
+    ASSERT_TRUE(source_revision) << (source_revision ? "" : source_revision.error().message);
+    const auto alternate_producer_recipe =
+        core::DerivationRecord::create(producer.id, "fixture.producer-alternate.v1", {}, scope);
+    const core::SupportActivationId alternate_producer_activation{"complete-owner-loss:producer-alternate"};
+    const std::vector<core::events::HypothesisEvent> alternate_producer_support{
+        alternate_producer_recipe,
+        core::events::HypothesisSupportActivation{alternate_producer_recipe.id, alternate_producer_activation}};
+    const auto alternate_revision = facade->publish_hypothesis_events(alternate_producer_support, *source_revision);
+    ASSERT_TRUE(alternate_revision) << (alternate_revision ? "" : alternate_revision.error().message);
+
+    const auto complete = facade->derive_and_publish_complete_struct_aggregate(layout_root, scope, *alternate_revision);
+    ASSERT_TRUE(complete) << (complete ? "" : complete.error().message);
+    ASSERT_EQ(complete->support_recipe_ids.size(), 1U);
+    const auto aggregate_recipe = complete->support_recipe_ids.front();
+    const auto pinned_before_loss = facade->query()->hypothesis_query();
+    ASSERT_TRUE(std::ranges::contains(pinned_before_loss->eligible_hypotheses(), complete->aggregate_id));
+
+    // One producer activation is withdrawn first; the alternate root recipe must preserve every downstream member.
+    const std::vector<core::events::HypothesisEvent> withdraw_one_producer_support{
+        core::events::HypothesisSupportWithdrawal{producer_activation}};
+    const auto first_withdrawal =
+        facade->publish_hypothesis_events(withdraw_one_producer_support, pinned_before_loss->revision());
+    ASSERT_TRUE(first_withdrawal) << (first_withdrawal ? "" : first_withdrawal.error().message);
+    const auto after_one_support = facade->query()->hypothesis_query();
+    const auto eligible_after_one_support = after_one_support->eligible_hypotheses();
+    EXPECT_TRUE(std::ranges::contains(eligible_after_one_support, producer.id));
+    EXPECT_TRUE(std::ranges::contains(eligible_after_one_support, owned_observation.id));
+    EXPECT_TRUE(std::ranges::contains(eligible_after_one_support, field->id));
+    EXPECT_TRUE(std::ranges::contains(eligible_after_one_support, complete->aggregate_id));
+    EXPECT_FALSE(after_one_support->active_activations_of(aggregate_recipe).empty())
+        << "An alternate producer proof must preserve the complete layout's support activation.";
+    const auto current_after_one_support = facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(current_after_one_support)
+        << (current_after_one_support ? "" : current_after_one_support.error().message);
+    EXPECT_EQ(current_after_one_support->status, recode::runtime::project::StructAggregateCurrentnessStatus::current);
+
+    // The immutable producer record remains in history when its final root activation is withdrawn.
+    const std::vector<core::events::HypothesisEvent> withdraw_final_producer_support{
+        core::events::HypothesisSupportWithdrawal{alternate_producer_activation}};
+    const auto loss_revision =
+        facade->publish_hypothesis_events(withdraw_final_producer_support, after_one_support->revision());
+    ASSERT_TRUE(loss_revision) << (loss_revision ? "" : loss_revision.error().message);
+    const auto after_loss = facade->query()->hypothesis_query();
+    const auto eligible_after_loss = after_loss->eligible_hypotheses();
+    EXPECT_TRUE(after_loss->hypothesis(producer.id));
+    EXPECT_TRUE(after_loss->hypothesis(owned_observation.id));
+    EXPECT_TRUE(after_loss->hypothesis(field->id));
+    EXPECT_TRUE(after_loss->hypothesis(complete->aggregate_id));
+    EXPECT_FALSE(std::ranges::contains(eligible_after_loss, owned_observation.id));
+    EXPECT_FALSE(std::ranges::contains(eligible_after_loss, field->id));
+    EXPECT_FALSE(std::ranges::contains(eligible_after_loss, complete->aggregate_id));
+    EXPECT_TRUE(after_loss->active_activations_of(aggregate_recipe).empty())
+        << "The complete layout's activation must be withdrawn in the same commit as transitive field loss.";
+    EXPECT_TRUE(std::ranges::contains(pinned_before_loss->eligible_hypotheses(), complete->aggregate_id))
+        << "A read view pinned before owner loss must remain unchanged.";
+    const auto currentness = facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(currentness) << (currentness ? "" : currentness.error().message);
+    EXPECT_EQ(currentness->status, recode::runtime::project::StructAggregateCurrentnessStatus::stale);
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    auto reopened_runtime = std::make_shared<RuntimeCore>();
+    auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed = reopened_facade->query()->hypothesis_query();
+    EXPECT_FALSE(std::ranges::contains(replayed->eligible_hypotheses(), complete->aggregate_id));
+    EXPECT_TRUE(replayed->active_activations_of(aggregate_recipe).empty());
+    const auto replayed_currentness = reopened_facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(replayed_currentness) << (replayed_currentness ? "" : replayed_currentness.error().message);
+    EXPECT_EQ(replayed_currentness->status, recode::runtime::project::StructAggregateCurrentnessStatus::stale);
+    reopened_facade->close();
+    reopened_runtime->shutdown();
+    reopened_facade.reset();
+    reopened_runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
 /// Verifies unrelated SameType evidence does not stale a complete layout, while a new route to a field does.
 TEST(ProjectRuntimeTest, CompleteAggregateInvalidationTracksNewTypeReachability) {
     const auto directory = std::filesystem::temp_directory_path() / "recode-complete-aggregate-relation-scope-project";

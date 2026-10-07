@@ -240,6 +240,12 @@ public:
     /// Returns live assertion tags for one recipe within this pinned revision.
     /// @param id Stable recipe identity whose active support tags are requested.
     [[nodiscard]] virtual std::vector<SupportActivationId> active_activations_of(const DerivationId& id) const = 0;
+
+    /// Resolves one observed assertion tag to the immutable recipe it activates.
+    /// @param id Durable support tag named by an activation or withdrawal event.
+    /// @return The recipe that owns the tag, or no value when the tag is unknown in this snapshot.
+    [[nodiscard]] virtual std::optional<DerivationRecord>
+    derivation_for_activation(const SupportActivationId& id) const = 0;
 };
 
 /// Provides a revision-stamped read-only view over the current projection.

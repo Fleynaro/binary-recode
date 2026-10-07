@@ -1561,6 +1561,20 @@ public:
         return {found->second.begin(), found->second.end()};
     }
 
+    /// Resolves a durable activation tag to the immutable recipe that owns its lifecycle.
+    /// @param activation_id Assertion tag observed in an activation or withdrawal event.
+    /// @return The registered recipe, or no value when the tag is not known to this registry.
+    [[nodiscard]] std::optional<core::DerivationRecord>
+    derivation_for_activation(const core::SupportActivationId& activation_id) const {
+        std::shared_lock lock(mutex_);
+        const auto activation = activation_derivations_.find(activation_id);
+        if (activation == activation_derivations_.end())
+            return std::nullopt;
+        const auto recipe = derivation_slots_.find(activation->second);
+        return recipe == derivation_slots_.end() ? std::nullopt
+                                                 : std::optional<core::DerivationRecord>{derivations_[recipe->second]};
+    }
+
     /// Computes the least grounded support closure so unsupported cycles never justify themselves.
     /// @return Stable hypothesis IDs that have at least one active sufficient recipe and all mandatory references.
     [[nodiscard]] std::vector<core::HypothesisId> eligible_hypotheses() const {
@@ -2823,6 +2837,20 @@ public:
         if (found == store_->active_activations_.end())
             return {};
         return {found->second.begin(), found->second.end()};
+    }
+
+    /// Resolves an assertion tag while this read view holds the exact registry epoch.
+    /// @param activation_id Durable support tag whose recipe owner is requested.
+    /// @return The immutable recipe, or no value when this snapshot never observed the tag.
+    [[nodiscard]] std::optional<core::DerivationRecord>
+    derivation_for_activation(const core::SupportActivationId& activation_id) const {
+        const auto activation = store_->activation_derivations_.find(activation_id);
+        if (activation == store_->activation_derivations_.end())
+            return std::nullopt;
+        const auto recipe = store_->derivation_slots_.find(activation->second);
+        return recipe == store_->derivation_slots_.end()
+                   ? std::nullopt
+                   : std::optional<core::DerivationRecord>{store_->derivations_[recipe->second]};
     }
 
 private:

@@ -45,6 +45,8 @@ inline constexpr std::string_view legacy_function_import_reducer{"legacy-current
 inline constexpr std::size_t maximum_stale_aggregate_activation_withdrawals{4096U};
 /// Caps newly supported type edges considered for one complete aggregate before falling back conservatively.
 inline constexpr std::size_t maximum_new_type_edges_for_aggregate_membership{4096U};
+/// Caps the dependency closure inspected when upstream support loss may stale complete layouts.
+inline constexpr std::size_t maximum_aggregate_support_loss_dependency_items{8192U};
 
 /// Identifies the two immutable graph records durably published for one candidate export.
 struct FunctionGraphPublication final {
@@ -714,16 +716,243 @@ public:
             span.fail("Complete aggregate invalidation could not be prepared before append");
             return std::unexpected(stale_aggregate_withdrawals.error());
         }
+        /// Withdraws complete layouts when transitive owner or premise loss changes their enumerated members.
+        /// The bounded closure follows both registry dependency directions, while a private projection preview keeps
+        /// layouts supported by alternate evidence and invalidates only claims whose membership actually changed.
+        /// @return Number of aggregate activation tags staged for withdrawal, or an error before append.
+        const auto append_membership_support_loss_withdrawals = [&]() -> core::Result<std::size_t> {
+            std::set<core::HypothesisId> discovered;
+            std::set<core::HypothesisId> complete_aggregate_candidates;
+            std::deque<core::HypothesisId> pending;
+            for (const auto& event : events) {
+                const auto* withdrawal = std::get_if<core::events::HypothesisSupportWithdrawal>(&event);
+                if (withdrawal == nullptr)
+                    continue;
+                const auto recipe = existing_hypothesis_view->derivation_for_activation(withdrawal->activation_id);
+                if (!recipe)
+                    continue;
+                if (discovered.insert(recipe->conclusion).second) {
+                    if (discovered.size() > maximum_aggregate_support_loss_dependency_items)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "The hypothesis dependency closure is too large to reconcile complete layouts atomically",
+                            "Split the producer withdrawal into smaller batches; no partial lifecycle update was "
+                            "committed."));
+                    pending.push_back(recipe->conclusion);
+                }
+            }
+            if (pending.empty())
+                return std::size_t{};
+
+            std::size_t dependency_items_examined{};
+            /// Adds exact descendants from one direct ownership or premise-dependency index to the work queue.
+            /// @param source Immutable proposition whose direct descendants are requested.
+            /// @param mode Selects required-owner children or recipes that cite this proposition as evidence.
+            /// @return Success after validating every page and queuing newly discovered conclusion IDs.
+            /// @errors Returns registry, pagination, or bounded-resource diagnostics before event append.
+            const auto append_direct_descendants = [&](const core::HypothesisId& source,
+                                                       core::HypothesisDependencyMode mode) -> core::Result<void> {
+                std::size_t offset{};
+                std::optional<std::size_t> expected_total;
+                for (;;) {
+                    const auto dependencies =
+                        existing_hypothesis_view->hypothesis_dependencies(source, mode, offset, 64U);
+                    if (!dependencies)
+                        return std::unexpected(dependencies.error());
+                    if (dependencies->mode != mode || dependencies->offset != offset ||
+                        (expected_total && *expected_total != dependencies->total_items))
+                        return std::unexpected(
+                            core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Dependency pagination changed during aggregate support-loss analysis"));
+                    expected_total = dependencies->total_items;
+                    if (dependencies->items.size() >
+                        maximum_aggregate_support_loss_dependency_items - dependency_items_examined)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "The hypothesis dependency closure is too large to reconcile complete layouts atomically",
+                            "Split the producer withdrawal into smaller batches; no partial lifecycle update was "
+                            "committed."));
+                    dependency_items_examined += dependencies->items.size();
+                    for (const auto& item : dependencies->items) {
+                        std::optional<core::HypothesisId> child;
+                        if (mode == core::HypothesisDependencyMode::ownership) {
+                            if (const auto* owned = std::get_if<core::OwnedHypothesisDependency>(&item))
+                                child = owned->child_id;
+                        } else if (mode == core::HypothesisDependencyMode::dependents) {
+                            if (const auto* dependent = std::get_if<core::PremiseDependentDependency>(&item))
+                                child = dependent->conclusion_id;
+                        }
+                        if (!child)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "A hypothesis dependency page returned an item for the wrong direction"));
+                        if (discovered.insert(*child).second) {
+                            if (discovered.size() > maximum_aggregate_support_loss_dependency_items)
+                                return std::unexpected(core::Error::make(
+                                    core::DiagnosticCode::resource_unavailable,
+                                    "The hypothesis dependency closure is too large to reconcile complete layouts "
+                                    "atomically",
+                                    "Split the producer withdrawal into smaller batches; no partial lifecycle update "
+                                    "was committed."));
+                            pending.push_back(*child);
+                        }
+                    }
+                    if (offset + dependencies->items.size() >= dependencies->total_items)
+                        break;
+                    if (dependencies->items.empty())
+                        return std::unexpected(
+                            core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Dependency pagination returned an empty page before its end"));
+                    offset += dependencies->items.size();
+                }
+                return {};
+            };
+
+            // Record complete aggregates as candidates but keep following edges so aggregate-derived descendants are
+            // covered too; registry cycle prevention and the visited set bound this closure.
+            while (!pending.empty()) {
+                const auto current = std::move(pending.front());
+                pending.pop_front();
+                const auto record = existing_hypothesis_view->hypothesis(current);
+                if (!record)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "A hypothesis dependency index references a missing proposition during support-loss analysis"));
+                if (record->identity.kind == core::type_aggregate_hypothesis_kind) {
+                    const auto payload = core::decode_type_aggregate_hypothesis_payload(record->identity.payload_key);
+                    if (!payload)
+                        return std::unexpected(payload.error());
+                    if (payload->completeness == core::TypeAggregateCompleteness::complete_enumeration)
+                        complete_aggregate_candidates.insert(record->id);
+                }
+                for (const auto mode :
+                     {core::HypothesisDependencyMode::ownership, core::HypothesisDependencyMode::dependents}) {
+                    const auto appended = append_direct_descendants(current, mode);
+                    if (!appended)
+                        return std::unexpected(appended.error());
+                }
+            }
+            span.attribute("recode.hypothesis.aggregate.support_loss_dependency_hypothesis_count",
+                           static_cast<std::int64_t>(discovered.size()));
+            span.attribute("recode.hypothesis.aggregate.support_loss_dependency_item_count",
+                           static_cast<std::int64_t>(dependency_items_examined));
+            span.attribute("recode.hypothesis.aggregate.support_loss_candidate_count",
+                           static_cast<std::int64_t>(complete_aggregate_candidates.size()));
+            if (complete_aggregate_candidates.empty())
+                return std::size_t{};
+
+            // Preview uses the same grounding rules as replay to decide whether alternate support kept membership.
+            const auto preview = projection_->preview_hypothesis_events(events);
+            if (!preview)
+                return std::unexpected(preview.error());
+            const auto eligible_values = existing_hypothesis_view->eligible_hypotheses();
+            const std::set<core::HypothesisId> eligible_ids{eligible_values.begin(), eligible_values.end()};
+            std::set<core::SupportActivationId> already_withdrawn;
+            for (const auto& event : events)
+                if (const auto* withdrawal = std::get_if<core::events::HypothesisSupportWithdrawal>(&event))
+                    already_withdrawn.insert(withdrawal->activation_id);
+
+            std::size_t withdrawn_count{};
+            for (const auto& aggregate_id : complete_aggregate_candidates) {
+                if (!eligible_ids.contains(aggregate_id))
+                    continue;
+                const auto aggregate = existing_hypothesis_view->hypothesis(aggregate_id);
+                if (!aggregate || aggregate->identity.kind != core::type_aggregate_hypothesis_kind)
+                    continue;
+                const auto payload = core::decode_type_aggregate_hypothesis_payload(aggregate->identity.payload_key);
+                if (!payload)
+                    return std::unexpected(payload.error());
+                if (payload->completeness != core::TypeAggregateCompleteness::complete_enumeration)
+                    continue;
+
+                core::StructFieldQueryOptions options;
+                options.scope = aggregate->identity.scope;
+                options.limit = 256U;
+                const core::StructFieldQueryTarget target{
+                    core::TypeOccurrenceRef{aggregate->identity.subject, core::TypeInterpretationLevel::pointee}};
+                const auto page = (*preview)->struct_fields(target, options);
+                if (!page)
+                    return std::unexpected(page.error());
+                if (!page->complete || !page->enumeration_complete || !page->enumeration_fingerprint ||
+                    page->total_items > core::maximum_struct_field_query_candidates)
+                    // Reject before append rather than committing a support withdrawal with unverifiable descendants.
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "A complete aggregate membership query could not be refreshed after support loss",
+                        "Retry after the bounded field query is available; no partial lifecycle update was "
+                        "committed."));
+                // Alternate assertions or routes can keep membership stable even though one assertion tag was lost.
+                if (*page->enumeration_fingerprint == payload->enumeration_fingerprint)
+                    continue;
+
+                auto recipe_page = existing_hypothesis_view->supporting_derivations(aggregate_id, 0U, 64U);
+                if (!recipe_page)
+                    return std::unexpected(recipe_page.error());
+                std::size_t recipe_offset{};
+                for (;;) {
+                    for (const auto& recipe_id : recipe_page->derivation_ids) {
+                        // A new tag in the same batch cannot revive a recipe whose recorded complete set just went
+                        // stale.
+                        if (std::ranges::any_of(events, [&](const auto& staged_event) {
+                                const auto* activation =
+                                    std::get_if<core::events::HypothesisSupportActivation>(&staged_event);
+                                return activation != nullptr && activation->derivation_id == recipe_id;
+                            }))
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_mismatch,
+                                "A producer cannot reactivate a complete layout while withdrawing member support",
+                                "Commit the support change, then rebuild the complete aggregate from its refreshed "
+                                "query."));
+                        for (const auto& activation_id : existing_hypothesis_view->active_activations_of(recipe_id)) {
+                            if (!already_withdrawn.insert(activation_id).second)
+                                continue;
+                            if (withdrawn_count >= maximum_stale_aggregate_activation_withdrawals)
+                                return std::unexpected(core::Error::make(
+                                    core::DiagnosticCode::resource_unavailable,
+                                    "One event batch would invalidate too many complete aggregate supports",
+                                    "Split the producer update into smaller atomic batches and refresh affected "
+                                    "layouts."));
+                            events.emplace_back(core::events::HypothesisSupportWithdrawal{activation_id});
+                            ++withdrawn_count;
+                        }
+                    }
+                    if (recipe_offset + recipe_page->derivation_ids.size() >= recipe_page->total_items)
+                        break;
+                    if (recipe_page->derivation_ids.empty())
+                        return std::unexpected(
+                            core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Aggregate support pagination returned an empty page before its end"));
+                    recipe_offset += recipe_page->derivation_ids.size();
+                    const auto next_page =
+                        existing_hypothesis_view->supporting_derivations(aggregate_id, recipe_offset, 64U);
+                    if (!next_page)
+                        return std::unexpected(next_page.error());
+                    if (next_page->total_items != recipe_page->total_items || next_page->offset != recipe_offset)
+                        return std::unexpected(
+                            core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Aggregate support pagination changed during membership invalidation"));
+                    recipe_page = next_page;
+                }
+            }
+            return withdrawn_count;
+        };
+        const auto membership_support_loss_withdrawals = append_membership_support_loss_withdrawals();
+        if (!membership_support_loss_withdrawals) {
+            span.fail("Complete aggregate support loss could not be staged before append");
+            return std::unexpected(membership_support_loss_withdrawals.error());
+        }
         span.attribute("recode.hypothesis.incremental_field_lift_count", static_cast<std::int64_t>(*incremental_lifts));
         span.attribute("recode.hypothesis.stale_complete_aggregate_activation_count",
-                       static_cast<std::int64_t>(*stale_aggregate_withdrawals));
+                       static_cast<std::int64_t>(*stale_aggregate_withdrawals + *membership_support_loss_withdrawals));
         span.attribute("recode.hypothesis.aggregate.relation_edge_budget_fallback_count",
                        static_cast<std::int64_t>(relation_edge_budget_fallback_count));
-        if (*stale_aggregate_withdrawals > 0U)
-            telemetry::log(telemetry::Severity::info, "hypothesis",
-                           "Withdrew complete-aggregate support because new evidence may change field membership",
-                           std::array{telemetry::Field{"recode.hypothesis.aggregate.withdrawn_activation_count",
-                                                       static_cast<std::int64_t>(*stale_aggregate_withdrawals)}});
+        if (*stale_aggregate_withdrawals + *membership_support_loss_withdrawals > 0U)
+            telemetry::log(
+                telemetry::Severity::info, "hypothesis",
+                "Withdrew complete-aggregate support after staged support loss changed field membership",
+                std::array{telemetry::Field{
+                    "recode.hypothesis.aggregate.withdrawn_activation_count",
+                    static_cast<std::int64_t>(*stale_aggregate_withdrawals + *membership_support_loss_withdrawals)}});
         span.attribute("recode.event.count", static_cast<std::int64_t>(events.size()));
 
         std::map<core::HypothesisId, core::HypothesisRecord> prior_batch_hypotheses;
