@@ -1,3 +1,5 @@
+// Module purpose: Validates the native PDB Universal reader and names-only application contract against a repository
+// fixture, including malformed-input handling and the function/global records used by the analyzer.
 module;
 
 #include <gtest/gtest.h>
@@ -10,14 +12,16 @@ import std;
 
 namespace {
 
-/// Returns the checked-in PDB fixture used to assert raw MSF and CodeView behavior.
+/// Returns the checked-in PDB fixture used to test MSF and CodeView parsing without depending on the process working
+/// directory.
+/// @return An absolute path to the analyzer's checked-in PDB fixture.
 [[nodiscard]] std::filesystem::path fixture_path() {
     return std::filesystem::path(ANALYZER_FIXTURE_DIR) / "pdb_universal" / "tests" / "data" / "test_pdb_universal.pdb";
 }
 
 } // namespace
 
-/// Verifies identity, named records, and procedure symbols from the real fixture.
+/// Verifies identity, named records, procedure symbols, and global data symbols from the real fixture.
 TEST(PdbUniversal, ParsesSupportedMsfCodeViewRecords) {
     const auto parsed = recode::pdb::universal::PdbReader::parse(fixture_path());
     ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
@@ -41,6 +45,12 @@ TEST(PdbUniversal, ParsesSupportedMsfCodeViewRecords) {
     EXPECT_EQ(function->offset, 0U);
     ASSERT_TRUE(parsed->procedure_signature(function->type_index));
     EXPECT_EQ(parsed->procedure_signature(function->type_index)->second.size(), 2U);
+    const auto global = std::ranges::find(parsed->symbols, "pdb_universal_global", &recode::pdb::universal::PdbSymbol::name);
+    ASSERT_NE(global, parsed->symbols.end());
+    EXPECT_FALSE(global->function);
+    EXPECT_EQ(global->kind, "data");
+    EXPECT_EQ(global->section, 3U);
+    EXPECT_EQ(global->offset, 0U);
 }
 
 /// Verifies that malformed input fails with a diagnostic instead of being treated as a name-only PDB.
@@ -51,7 +61,7 @@ TEST(PdbUniversal, RejectsNonPdbInput) {
     EXPECT_NE(parsed.error().message.find("not a Microsoft PDB"), std::string::npos);
 }
 
-/// Verifies application of types, functions, names, and the identity bookmark to the native model.
+/// Verifies that PDB application imports function and global names while leaving signatures and types untouched.
 TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     auto context = recode::analyzer::tests::load_fixture("pdb_universal");
     context.options().pdb_universal = true;
@@ -62,11 +72,13 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     const auto* function = context.function_at(0x140001000ULL);
     ASSERT_NE(function, nullptr);
     EXPECT_EQ(function->name, "pdb_universal_compute");
-    EXPECT_EQ(function->return_type, "__int64");
-    ASSERT_EQ(function->parameters.size(), 2U);
-    EXPECT_EQ(function->parameters[0].type, "PdbUniversalRecord *");
-    EXPECT_EQ(function->parameters[1].type, "PdbUniversalMode");
-    EXPECT_FALSE(context.pdb_types().empty());
+    EXPECT_TRUE(function->parameters.empty());
+    EXPECT_TRUE(context.pdb_types().empty());
+    const auto global = std::ranges::find_if(context.pdb_symbols(),
+                                             [](const auto& symbol) { return symbol.name == "pdb_universal_global"; });
+    ASSERT_NE(global, context.pdb_symbols().end());
+    EXPECT_FALSE(global->function);
+    EXPECT_EQ(global->address, 0x140003000ULL);
     ASSERT_FALSE(context.bookmarks().empty());
     EXPECT_NE(context.bookmarks().back().comment.find("PDB Loaded: 4d1a0d5b"), std::string::npos);
 }

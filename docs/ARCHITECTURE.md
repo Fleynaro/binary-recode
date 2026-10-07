@@ -968,7 +968,7 @@ The closed MVP event set is:
 | `ListingStateChanged` | Instructions, data objects, references, and flow overrides | Payload contains typed upserts and explicit removed IDs. `replace_scope` retires only records from the same producer and analysis generation; user flow overrides are not removed by a derived decode batch. |
 | `FunctionStateChanged` | Function identity, body, CFG, name, signature, flags, stack variables, thunk/no-return state | Full function snapshot upsert is the MVP update operation. Removal is an explicit ID list. A new snapshot supersedes the previous entity revision; it does not create a second function at the same entry. |
 | `SymbolStateChanged` | Internal/external symbols, aliases, namespaces, PDB/import/FID/user names | Upsert by stable symbol ID and explicit removed IDs. Source priority prevents a lower-priority derived symbol from overwriting a user/trusted symbol; rename is an upsert with `supersedes_symbol_id` where identity changes. |
-| `TypeStateChanged` | Data types, archive identity, data assignments, PDB type records | Type upsert/replacement is keyed by `DataTypeId`; assignments have explicit removed/replaced IDs. Archive/type records are invalidated rather than silently deleted when a source disappears. |
+| `TypeStateChanged` | Data types, archive identity, data assignments, and type records from enabled providers | Type upsert/replacement is keyed by `DataTypeId`; assignments have explicit removed/replaced IDs. The PDB Universal reader currently parses TPI records but does not publish PDB types. Archive/type records are invalidated rather than silently deleted when a source disappears. |
 | `AnalysisStateChanged` | Strings, bookmarks, constants, switches, candidate starts, address tables, embedded media, PDB evidence, and other derived facts | Upserts/removals are scoped by producer, analysis run, and entity. `replace_scope` retires the previous derived generation; `invalidate` records why a fact is no longer active. These records are current projection state, not separate event types. |
 | `AnalysisRunStateChanged` | Run start, terminal status, cancellation/failure, diagnostics, and committed batch checkpoint | Only lifecycle/checkpoint records are persisted, not every progress tick. A cancelled run retains already committed state and marks uncommitted proposals discarded. |
 
@@ -982,7 +982,7 @@ The current `AnalysisContext` collections map as follows:
 | `instructions_`, `data_`, `references_` | `ListingStateChanged` |
 | `functions_`, function signatures, stack variables, flags, body/CFG | `FunctionStateChanged` |
 | `symbols_`, external entries, PDB symbols | `SymbolStateChanged` |
-| `data_archives_`, PDB types, data assignments | `TypeStateChanged` |
+| `data_archives_`, parsed PDB types when a future importer publishes them, data assignments | `TypeStateChanged` |
 | `constant_facts_`, potential starts/properties, bookmarks, strings, address tables, embedded media | `AnalysisStateChanged` |
 | `pending_events_`, `function_creation_stack_`, `next_event_sequence_`, `total_disassembled_` | Transient scheduler/run state; never replayed as domain facts |
 

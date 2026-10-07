@@ -19,8 +19,11 @@ Recorded-trace integration coverage is enabled by `TTD_TEST_TRACE`; it exercises
 [`trace_recording_tests.cppm`](trace_recording_tests.cppm) uses a controlled asynchronous recorder to verify coordinator-owned duration stops, user stops, idempotent stop races, provider startup failures, and shutdown while provider startup is blocked. The shutdown case waits for the coordinator to publish a rejected pre-start stop before releasing the provider, keeping its retry assertion deterministic under concurrent test load.
 
 The tests are built by the `rpc` mode of [`../../../build.bat`](../../../build.bat).
-The checked-in analyzer PE is a link dependency of the RPC test executable, so
-rebuilding the PE reruns the post-build copy and keeps the runtime fixture fresh.
+The checked-in analyzer PE and its paired PDB are link dependencies of the RPC
+test executable, so rebuilding either input reruns the post-build copy and
+keeps the runtime fixture fresh. `BackendServiceIntegrationTest.PdbUniversalResolvesFixtureFunctionAndGlobalNames`
+opens the fixture with the complete ready-mode profile and checks that PDB-only
+function and global names resolve to their preferred-image addresses.
 
 `BackendServiceIntegrationTest.GeneratedSourceMapsResolveFunctionsAndTypes` exercises non-blocking `source/tree` generation: the first response and a concurrent backend request must return within two seconds, the physical `recode/functions` directory exists immediately, and a lightweight status endpoint tracks the low-priority worker. The initial inventory lists pending function paths as unmaterialized; file notifications expose each completed artifact without a full-tree request. The test waits for completion and verifies every source/header exists and is marked materialized; an identical subsequent tree request reuses the versioned manifest without repeating decompilation. A graph hypothesis publication error after successful native C decompilation is non-fatal, so one strict graph-record validation failure cannot prevent function files from being created.
 

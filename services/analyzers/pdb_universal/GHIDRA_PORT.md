@@ -9,13 +9,22 @@ The checked-in behavior is exercised by
 [`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm) against
 [`tests/data/test_pdb_universal.pdb`](tests/data/test_pdb_universal.pdb).
 
+The implementation is in [`src/pdb_universal.cppm`](src/pdb_universal.cppm),
+is built by [`CMakeLists.txt`](CMakeLists.txt) and [`build.bat`](build.bat),
+and is included in the [analyzer service collection](../README.md). The RPC
+default-profile integration is covered by
+[`runtime/rpc/tests/backend_service_integration_tests.cppm`](../../../runtime/rpc/tests/backend_service_integration_tests.cppm)
+and its fixture copy rules in
+[`runtime/rpc/tests/CMakeLists.txt`](../../../runtime/rpc/tests/CMakeLists.txt).
+
 ## Status
 
 - **Complete:** MSF 7.0 superblock and stream-directory validation.
 - **Complete:** PDB identity (version, signature, age, GUID) parsing.
 - **Complete:** TPI structures, unions, enums, field lists, pointers, arrays, procedures, and argument lists used by the fixture.
 - **Complete:** DBI module symbol streams and the DBI global/public symbol stream for procedure, data, public, and COFF-group records.
-- **Complete:** Native application of names, function bodies, signatures, PDB symbols, PDB type declarations, and an identity bookmark.
+- **Partial:** Native application of PDB procedure names, global data names, and the identity bookmark. PDB-created function bodies are disassembled only when needed to represent a named procedure.
+- **Intentionally different:** TPI records and procedure signatures are parsed for PDB validation but are not published into the project model. This workflow currently restores function and global names only; parameter names, signatures, structures, unions, enums, and inferred global storage are deferred.
 - **Partial:** Type records not listed above are rejected or omitted rather than guessed. Line tables, FPO data, locals, source files, and edit-and-continue records are not yet represented by the current native model.
 
 ## Design Decisions
@@ -35,11 +44,11 @@ The current model also has no PDB-loaded property or source/line table API.
 Those records are parsed only where they can be represented faithfully and are
 documented as pending rather than discarded as if parity existed.
 
-PDB-created local symbols and recovered signatures carry imported source priority
-in the shared native model, so later analysis names or signatures cannot silently
-replace them. This mirrors Ghidra's `SourceType.IMPORTED` precedence; original
-database persistence, source-line records, and every PDB markup family remain
-outside the current port.
+PDB-created function and global names carry imported source priority in the
+shared native model, so later analysis names cannot silently replace them. This
+mirrors Ghidra's `SourceType.IMPORTED` precedence. Type/signature application,
+original database persistence, source-line records, and every other PDB markup
+family remain outside the current port.
 
 ## Original References
 
@@ -47,3 +56,7 @@ outside the current port.
 - [`PdbParser.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/PdbParser.java)
 - [`PdbNewDebugInfo.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/PdbNewDebugInfo.java)
 - [`SymbolRecords.java`](../../../../Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/SymbolRecords.java)
+- [`src/pdb_universal.cppm`](src/pdb_universal.cppm)
+- [`tests/pdb_universal_tests.cppm`](tests/pdb_universal_tests.cppm)
+- [`CMakeLists.txt`](CMakeLists.txt)
+- [`README.md`](README.md)

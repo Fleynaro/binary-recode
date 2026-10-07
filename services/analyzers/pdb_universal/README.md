@@ -2,13 +2,13 @@
 
 This module provides the platform-independent raw Microsoft PDB reader and its
 event-driven analyzer. It reads the PDB 7.0 MSF container, the PDB identity
-stream, TPI type records, DBI module streams, and CodeView procedure, data,
-public, and COFF-group records. It does not shell out to `llvm-pdbutil`, DIA,
-or a fake function-name list.
+stream, TPI records, DBI module streams, and CodeView procedure, data, public,
+and COFF-group records. It does not shell out to `llvm-pdbutil`, DIA, or a fake
+function-name list.
 
-PDB-derived symbols and function signatures enter the shared model with
-`imported` source priority, preserving debug metadata when later analyzer
-passes propose names or prototypes.
+The analyzer currently applies only function and global variable names to the
+shared model with `imported` source priority. It parses but does not apply PDB
+types, function signatures, parameters, or storage descriptions.
 
 ## Navigation
 

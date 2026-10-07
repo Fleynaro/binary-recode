@@ -1,13 +1,13 @@
+// Module purpose: This module reads Microsoft PDB MSF/CodeView metadata and applies only supported function and global
+// names to the legacy analyzer model. The raw parser retains TPI and procedure-signature information for validation,
+// while the applicator deliberately leaves type recovery to later project workflows.
 export module analyzer_pdb_universal;
 
 import analyzer;
 import std;
 
-// This module is a deliberately small, checked MSF/CodeView reader.  It ports
-// the raw-file boundary of:
-// Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/PdbParser.java,
-// PdbNewDebugInfo.java, SymbolRecords.java, and the TPI record classes.  The
-// applicator follows PdbUniversalAnalyzer.java and DefaultPdbApplicator.java.
+// The checked raw-file boundary follows Ghidra's PdbParser, PdbNewDebugInfo, and SymbolRecords, while application
+// follows PdbUniversalAnalyzer and DefaultPdbApplicator within the names-only project contract.
 
 export namespace recode::pdb::universal {
 
@@ -75,7 +75,7 @@ public:
 
 export namespace recode::analyzer {
 
-/// Applies supported raw PDB symbols, procedures, globals, and TPI declarations.
+/// Imports supported raw PDB procedure and global names without publishing TPI declarations or signatures.
 class PdbUniversalAnalyzer final : public Analyzer {
 public:
     /// Returns the PDB Universal priority and whole-image trigger contract.
@@ -870,7 +870,9 @@ procedure_from_nodes(const std::map<std::uint32_t, TypeNode>& nodes, std::uint32
         const auto symbol_stream =
             static_cast<std::uint16_t>((*dbi)[20U]) | (static_cast<std::uint16_t>((*dbi)[21U]) << 8U);
         if (const auto stream = msf->stream(symbol_stream); stream && stream->size() >= 4U)
-            parse_symbol_records(std::span<const std::uint8_t>(*stream).subspan(4U), symbols);
+            // DBI SymRecordStream is already a sequence of CodeView records; only module streams have a four-byte
+            // signature prefix. Skipping these bytes hid early global data symbols such as S_GDATA32.
+            parse_symbol_records(std::span<const std::uint8_t>(*stream), symbols);
     }
     std::sort(symbols.begin(), symbols.end(), [](const PdbSymbol& left, const PdbSymbol& right) {
         return std::tie(left.section, left.offset, left.name) < std::tie(right.section, right.offset, right.name);
@@ -982,22 +984,19 @@ namespace {
     return address ? std::optional<Address>{*address} : std::nullopt;
 }
 
-/// Applies all records that the native AnalysisContext can represent faithfully.
+/// Applies supported PDB function and global names without importing type or signature metadata.
 void apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& pdb, CancellationToken& cancellation) {
-    for (const auto& type : pdb.types) {
-        if (cancellation.is_cancelled())
-            return;
-        static_cast<void>(context.add_pdb_type(PdbTypeRecord{type.name, type.kind, type.size, type.fields}));
-    }
-    // Apply procedures before data symbols. PDB streams may contain a data
-    // record at the same address as a procedure; the Java applicator resolves
-    // that conflict in favor of the function before creating listing data.
+    // This workflow imports names only. Parsing TPI still validates the input, but publishing those types, function
+    // signatures, parameter names, or inferred global storage would exceed the current lifting contract.
+    // Apply procedures first so an overlapping PDB data record cannot replace a function's symbol.
     auto symbols = pdb.symbols;
     std::stable_sort(symbols.begin(), symbols.end(),
                      [](const auto& left, const auto& right) { return left.function && !right.function; });
     for (const auto& symbol : symbols) {
         if (cancellation.is_cancelled())
             return;
+        if (!symbol.function && symbol.kind != "data")
+            continue;
         const auto address = pdb_address(context, symbol.section, symbol.offset);
         if (!address)
             continue;
@@ -1007,8 +1006,6 @@ void apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& 
         static_cast<void>(
             context.add_symbol(SymbolRecord{*address, {}, symbol.name, {}, type, false, true, SymbolSource::imported}));
         if (!symbol.function) {
-            if (symbol.size != 0U)
-                static_cast<void>(context.add_data(DataObject{*address, symbol.size, type}));
             continue;
         }
         if (!context.instructions().contains(*address))
@@ -1016,21 +1013,6 @@ void apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& 
         if (!context.functions().contains(*address))
             static_cast<void>(context.create_function(*address, symbol.name));
         static_cast<void>(context.set_function_name(*address, symbol.name));
-        if (const auto signature = pdb.procedure_signature(symbol.type_index)) {
-            std::vector<FunctionParameter> parameters;
-            parameters.reserve(signature->second.size());
-            for (std::size_t index = 0; index < signature->second.size(); ++index)
-                parameters.push_back(FunctionParameter{
-                    "param_" + std::to_string(index + 1U), signature->second[index], {}, 0, 0, false});
-            std::string convention = "__cdecl";
-            const auto separator = signature->first.rfind(' ');
-            if (separator != std::string::npos)
-                convention = signature->first.substr(separator + 1U);
-            const auto return_type =
-                separator == std::string::npos ? signature->first : signature->first.substr(0, separator);
-            static_cast<void>(context.set_function_signature(*address, convention, return_type, std::move(parameters),
-                                                             false, true, SymbolSource::imported));
-        }
     }
     if (context.options().create_analysis_bookmarks)
         static_cast<void>(context.add_bookmark(

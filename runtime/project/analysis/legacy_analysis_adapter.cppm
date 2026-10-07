@@ -105,8 +105,33 @@ public:
         const bool complete_profile = !selected_options.has_value();
         if (selected_options)
             legacy_context.options() = std::move(*selected_options);
-        else
+        else {
             configure_complete_legacy_profile(legacy_context);
+            // Ready-mode projects use the paired PDB when one is shipped beside the primary PE; selected analyzer
+            // profiles keep their explicit setting contract and never inherit this automatic default.
+            auto sibling_pdb = std::filesystem::path{config.primary_artifact.locator};
+            sibling_pdb.replace_extension(".pdb");
+            std::error_code pdb_status_error;
+            const bool sibling_pdb_exists = std::filesystem::is_regular_file(sibling_pdb, pdb_status_error);
+            if (pdb_status_error) {
+                // A sidecar lookup failure must not turn an otherwise valid PE-only profile into an analysis failure.
+                span.attribute("recode.analysis.pdb_universal_status", "sidecar_check_failed");
+                telemetry::log(telemetry::Severity::warning, "analysis",
+                               "Could not inspect the adjacent PDB; continuing without PDB names",
+                               std::array{telemetry::Field{"recode.program.id", config.id.value()},
+                                          telemetry::Field{"recode.error.message", pdb_status_error.message()}});
+            } else if (sibling_pdb_exists) {
+                legacy_context.options().pdb_universal = true;
+                legacy_context.options().pdb_path = std::move(sibling_pdb);
+                span.attribute("recode.analysis.pdb_universal_status", "enabled_from_sibling");
+                telemetry::log(telemetry::Severity::info, "analysis",
+                               "Enabled PDB Universal from the primary binary's adjacent sidecar",
+                               std::array{telemetry::Field{"recode.program.id", config.id.value()},
+                                          telemetry::Field{"recode.analysis.pdb_universal_enabled", true}});
+            } else {
+                span.attribute("recode.analysis.pdb_universal_status", "sibling_not_found");
+            }
+        }
         legacy::AutoAnalysisManager legacy_manager(legacy_context);
         legacy_manager.register_builtin_analyzers();
         const auto legacy_result = legacy_manager.analyze();
@@ -127,17 +152,22 @@ public:
         }
         std::set<std::string> unique_legacy_analyzers(legacy_result.executed_analyzers.begin(),
                                                       legacy_result.executed_analyzers.end());
-        if (!selected_options && unique_legacy_analyzers.size() != 34U) {
+        // The registry schedules all 34 built-ins for memory events; optional analyzers still count when disabled
+        // because their analyze methods run as no-ops. Enabling PDB Universal therefore does not change this count.
+        constexpr std::size_t expected_complete_profile_analyzers = 34U;
+        if (!selected_options && unique_legacy_analyzers.size() != expected_complete_profile_analyzers) {
             span.fail("Legacy analyzer profile did not execute the complete analyzer set");
             telemetry::log(telemetry::Severity::error, "analysis", "Legacy analyzer profile was incomplete",
                            std::array{telemetry::Field{"recode.program.id", config.id.value()},
                                       telemetry::Field{"recode.analysis.analyzer_count",
                                                        static_cast<std::int64_t>(unique_legacy_analyzers.size())},
-                                      telemetry::Field{"recode.analysis.expected_analyzer_count", std::int64_t{34}}});
+                                      telemetry::Field{"recode.analysis.expected_analyzer_count",
+                                                       static_cast<std::int64_t>(expected_complete_profile_analyzers)}});
             return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                      "Complete legacy analyzer profile executed " +
                                                          std::to_string(unique_legacy_analyzers.size()) +
-                                                         " unique analyzers; expected 34"));
+                                                         " unique analyzers; expected " +
+                                                         std::to_string(expected_complete_profile_analyzers)));
         }
         if (config.promote_legacy_analysis) {
             // PE unwind entries start as one-byte placeholders; complete them only before publishing analyzer facts.
@@ -218,6 +248,22 @@ public:
                     promoted_mutations.push_back(
                         core::events::function_state_changed(config.id, function, correlation, "legacy-analyzer"));
             }
+            // Function state is promoted above, while global PDB names require independent symbol events to survive
+            // the temporary legacy analysis context and remain address-searchable after the project commit.
+            for (const auto& pdb_symbol : legacy_context.pdb_symbols()) {
+                if (pdb_symbol.function)
+                    continue;
+                core::Symbol symbol;
+                symbol.id = core::EntityId{core::make_identifier("pdb", pdb_symbol.address)};
+                symbol.address = core::Address{core::AddressSpaceId{"ram"}, pdb_symbol.address};
+                symbol.name = pdb_symbol.name;
+                symbol.namespace_name = pdb_symbol.namespace_name;
+                symbol.kind = core::SymbolKind::data;
+                symbol.primary = true;
+                symbol.source = core::SymbolSource::pdb;
+                symbol.source_priority = 3;
+                promoted_mutations.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
+            }
             for (const auto& [address, record] : legacy_context.instructions()) {
                 const auto native_address = core::Address{core::AddressSpaceId{"ram"}, address};
                 auto instruction = core::materialize_decoded_instruction(record.instruction, native_address);
@@ -228,7 +274,7 @@ public:
             if (complete_profile) {
                 // A complete profile can retire omitted prior candidates; selected profiles cannot make that claim.
                 std::string read_set_material = artifact_key_for(config) + "\n" + legacy_context.decoder_identity() +
-                                                "\nlegacy-complete-profile-34.v1";
+                                                "\nlegacy-complete-profile.v2";
                 for (const auto& analyzer_id : unique_legacy_analyzers)
                     read_set_material += "\n" + analyzer_id;
                 const auto read_set_fingerprint =
@@ -975,7 +1021,7 @@ private:
         return drafts;
     }
 
-    /// Enables the established 34-analyzer profile while disabling machine-specific PDB providers.
+    /// Enables the established analyzer profile while leaving optional PDB discovery to the caller.
     /// @param context Legacy analysis providers and state captured for this analyzer run.
     static void configure_complete_legacy_profile(legacy::AnalysisContext& context) {
         auto& options = context.options();

@@ -24,6 +24,7 @@ target_compile_definitions(recode_runtime_rpc_tests PRIVATE
 # Relinking after the checked-in PE changes reruns the post-build fixture copy, preventing stale RPC integration inputs.
 set_property(TARGET recode_runtime_rpc_tests APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_SOURCE_DIR}/services/analyzers/tests/data/test_analyzers_integration.exe"
+    "${CMAKE_SOURCE_DIR}/services/analyzers/tests/data/test_analyzers_integration.pdb"
 )
 add_dependencies(recode_runtime_rpc_tests recode-backend)
 add_dependencies(recode_runtime_rpc_tests recode_hypothesis_f10_fixture)
@@ -90,6 +91,9 @@ add_custom_command(TARGET recode_runtime_rpc_tests POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_SOURCE_DIR}/services/analyzers/tests/data/test_analyzers_integration.exe"
         "${CMAKE_CURRENT_BINARY_DIR}/fixtures/test_analyzers_integration.exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/services/analyzers/tests/data/test_analyzers_integration.pdb"
+        "${CMAKE_CURRENT_BINARY_DIR}/fixtures/test_analyzers_integration.pdb"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_SOURCE_DIR}/services/debugger/win_dbg_eng/tests/data/debugger_debuggee.exe"
         "${CMAKE_CURRENT_BINARY_DIR}/fixtures/debugger_debuggee.exe"

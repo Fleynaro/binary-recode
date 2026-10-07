@@ -1769,6 +1769,81 @@ TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
     EXPECT_EQ(closed.at("state").string(), "closed");
 }
 
+/// Verifies a ready-mode project resolves source function and global names through the PDB-enabled profile.
+TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlobalNames) {
+    const auto project_root = std::filesystem::temp_directory_path() /
+                              ("recode-runtime-rpc-pdb-name-" +
+                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService pdb_service;
+    const auto created = pdb_service.handle(
+        "project/create", object({{"project", object({{"id", "rpc-pdb-name-project"},
+                                                      {"name", "RPC PDB name integration"},
+                                                      {"rootPath", project_root.string()},
+                                                      {"binaryPath", fixture_path_.string()},
+                                                      {"architecture", "x86-64"},
+                                                      {"compiler", "windows-msvc"},
+                                                      {"analysisComplete", true}})}}));
+    ASSERT_EQ(created.at("state").string(), "open");
+    const auto status = pdb_service.handle("project/status", object({}));
+    ASSERT_EQ(status.at("analysisStatus").string(), "ready") << status.stringify();
+    ASSERT_TRUE(status.at("project").at("analysisComplete").boolean()) << status.stringify();
+
+    // These first names map to the generated labels from the user report; the additional PDB-only records ensure the
+    // complete profile actually loads the sidecar rather than passing solely because of PE export metadata.
+    const auto function_results = pdb_service.handle(
+        "search/global", object({{"query", "update_entity"},
+                                 {"filter", "functions"},
+                                 {"requestId", "pdb-function-name-address"}}));
+    // Require the exact source name so a generated FUN_ label cannot satisfy this address lookup.
+    const auto function = std::ranges::find_if(function_results.at("results").array(), [](const auto& result) {
+        return result.at("name").string() == "update_entity";
+    });
+    ASSERT_NE(function, function_results.at("results").array().end()) << function_results.stringify();
+    EXPECT_EQ(function->at("navigation").at("address").string(), "0x1400012B0") << function->stringify();
+
+    const auto global_results = pdb_service.handle(
+        "search/global", object({{"query", "engine_state"},
+                                 {"filter", "all"},
+                                 {"requestId", "pdb-global-name-address"}}));
+    // Require the exact source name so a generated DAT_ label cannot satisfy this address lookup.
+    const auto global = std::ranges::find_if(global_results.at("results").array(), [](const auto& result) {
+        return result.at("name").string() == "engine_state";
+    });
+    ASSERT_NE(global, global_results.at("results").array().end()) << global_results.stringify();
+    EXPECT_EQ(global->at("navigation").at("address").string(), "0x14000302C") << global->stringify();
+
+    const auto pdb_only_function_results = pdb_service.handle(
+        "search/global", object({{"query", "engine::Entity::update"},
+                                 {"filter", "functions"},
+                                 {"requestId", "pdb-only-function-name-address"}}));
+    // This non-exported member name proves PDB function records entered the project search index.
+    const auto pdb_only_function =
+        std::ranges::find_if(pdb_only_function_results.at("results").array(), [](const auto& result) {
+            return result.at("name").string() == "engine::Entity::update";
+        });
+    ASSERT_NE(pdb_only_function, pdb_only_function_results.at("results").array().end())
+        << pdb_only_function_results.stringify();
+    EXPECT_EQ(pdb_only_function->at("navigation").at("address").string(), "0x140001C60")
+        << pdb_only_function->stringify();
+
+    const auto pdb_only_global_results =
+        pdb_service.handle("search/global", object({{"query", "engine_static_cache"},
+                                                     {"filter", "all"},
+                                                     {"requestId", "pdb-only-global-name-address"}}));
+    // This non-exported static name proves PDB global data records entered the project search index.
+    const auto pdb_only_global =
+        std::ranges::find_if(pdb_only_global_results.at("results").array(), [](const auto& result) {
+            return result.at("name").string() == "engine_static_cache";
+        });
+    ASSERT_NE(pdb_only_global, pdb_only_global_results.at("results").array().end())
+        << pdb_only_global_results.stringify();
+    EXPECT_EQ(pdb_only_global->at("navigation").at("address").string(), "0x140003038")
+        << pdb_only_global->stringify();
+
+    EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
+}
+
 /// Verifies function summaries, address ownership, CFG edges, bounded instructions, dependencies, and decompilation.
 TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFacts) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
