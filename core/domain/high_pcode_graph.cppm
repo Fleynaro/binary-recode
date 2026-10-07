@@ -528,18 +528,21 @@ encode_legacy_high_control_flow_graph_payload(const HighControlFlowGraphPayload&
     return value.dump();
 }
 
-/// Converts one captured SSA value to its graph-local portable fields.
-/// @param value Native Varnode identity and definition.
-/// @return JSON object preserving space, offset, width, optional definition, and display name.
+/// Converts one captured SSA value to its graph-local portable fields without changing legacy hashes for absent links.
+/// @param value Native Varnode identity, definition, and optional internal-operation link.
+/// @return JSON object preserving its semantic fields; an absent operation link remains omitted from canonical bytes.
 [[nodiscard]] nlohmann::json encode_value(const HighPcodeValue& value) {
-    return nlohmann::json{{"id", value.id},
-                          {"addressSpace", value.address_space},
-                          {"offset", value.offset},
-                          {"widthBytes", value.width_bytes},
-                          {"definingOperation", value.defining_operation ? nlohmann::json(*value.defining_operation)
-                                                                         : nlohmann::json(nullptr)},
-                          {"highVariableName", value.high_variable_name},
-                          {"referencedOperation", optional_json(value.referenced_operation)}};
+    nlohmann::json encoded{{"id", value.id},
+                           {"addressSpace", value.address_space},
+                           {"offset", value.offset},
+                           {"widthBytes", value.width_bytes},
+                           {"definingOperation", value.defining_operation ? nlohmann::json(*value.defining_operation)
+                                                                          : nlohmann::json(nullptr)},
+                           {"highVariableName", value.high_variable_name}};
+    // Keeping the new relation absent for ordinary values preserves their pre-extension canonical DFG bytes and IDs.
+    if (value.referenced_operation)
+        encoded["referencedOperation"] = *value.referenced_operation;
+    return encoded;
 }
 
 /// Converts a phi predecessor slot record into a nullable, operand-ordered JSON object.

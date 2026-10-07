@@ -243,6 +243,65 @@ TEST(SameType, ContextOnlyRelationRequiresMatchingCallContext) {
         << "An exact relation that belongs to one ABI callsite must not leak into the global component view";
 }
 
+/// Verifies a call chain can compose exact endpoint contexts without dropping the requested first call or route proof.
+TEST(SameType, ComposesSequentialCallContextsAndRetainsEachRelationContext) {
+    const auto caller = occurrence("type:caller-entry", TypeInterpretationLevel::pointee);
+    const auto middle = occurrence("type:middle-entry", TypeInterpretationLevel::pointee);
+    const auto callee = occurrence("type:callee-entry", TypeInterpretationLevel::pointee);
+    const ConditionContextRef first_call{"abi-call-endpoint-pointee.v1:first-call"};
+    const ConditionContextRef alternative_first_call{"abi-call-endpoint-pointee.v1:other-first-call"};
+    const ConditionContextRef second_call{"abi-call-endpoint-pointee.v1:second-call"};
+    const auto caller_to_middle = relation("rel:caller-middle", caller, middle, ScopeRef{"resource:call-chain"},
+                                           std::nullopt, GuardPrecision::exact, first_call);
+    const auto unrelated_caller = relation("rel:other-caller-middle", caller, middle, ScopeRef{"resource:call-chain"},
+                                           std::nullopt, GuardPrecision::exact, alternative_first_call);
+    const auto middle_to_callee =
+        relation("rel:middle-callee", middle, callee, ScopeRef{"resource:call-chain"},
+                 ConditionExpressionId{"guard:second-call"}, GuardPrecision::necessary_overapproximation, second_call);
+    const std::array relations{caller_to_middle, unrelated_caller, middle_to_callee};
+
+    SameTypeQueryOptions exact_start;
+    exact_start.scope = ScopeRef{"resource:call-chain"};
+    exact_start.condition_context = first_call;
+    const auto strict = query_same_type_relations(caller, exact_start, relations);
+    ASSERT_TRUE(strict);
+    ASSERT_NE(find_target(*strict, middle), nullptr);
+    EXPECT_EQ(find_target(*strict, callee), nullptr)
+        << "The default query still refuses to silently cross from one static call context into another";
+
+    exact_start.allow_context_composition = true;
+    const auto composed = query_same_type_relations(caller, exact_start, relations);
+    ASSERT_TRUE(composed);
+    const auto* callee_route = find_target(*composed, callee);
+    ASSERT_NE(callee_route, nullptr);
+    ASSERT_EQ(callee_route->routes.size(), 1U)
+        << "An exact first-call context must exclude the other caller while allowing the next callsite proof";
+    EXPECT_EQ(callee_route->routes.front().relation_ids,
+              (std::vector<HypothesisId>{caller_to_middle.hypothesis_id, middle_to_callee.hypothesis_id}));
+    EXPECT_EQ(callee_route->routes.front().relation_contexts,
+              (std::vector<ConditionContextRef>{first_call, second_call}));
+    EXPECT_EQ(callee_route->routes.front().guard_expressions,
+              (std::vector<ConditionExpressionId>{ConditionExpressionId{"guard:second-call"}}));
+    EXPECT_EQ(callee_route->routes.front().precision, GuardPrecision::necessary_overapproximation);
+
+    exact_start.condition_context = {};
+    const auto all_supported_call_paths = query_same_type_relations(caller, exact_start, relations);
+    ASSERT_TRUE(all_supported_call_paths);
+    const auto* all_callee_routes = find_target(*all_supported_call_paths, callee);
+    ASSERT_NE(all_callee_routes, nullptr);
+    ASSERT_EQ(all_callee_routes->routes.size(), 2U);
+    EXPECT_TRUE(std::ranges::all_of(all_callee_routes->routes, [&](const auto& route) {
+        return route.relation_contexts.size() == route.relation_ids.size() &&
+               route.relation_contexts.back() == second_call;
+    })) << "Context-composed traversal must retain a separate explanation for every supported first-call path";
+
+    exact_start.scope = ScopeRef{"resource:wrong-chain"};
+    const auto wrong_scope = query_same_type_relations(caller, exact_start, relations);
+    ASSERT_TRUE(wrong_scope);
+    EXPECT_EQ(find_target(*wrong_scope, callee), nullptr)
+        << "Context composition must not relax exact resource-scope matching";
+}
+
 /// Verifies symmetric transitivity, reverse reachability, and insertion-order-independent route pages.
 TEST(SameType, QueryEnumeratesDeterministicTransitiveRoutesInBothDirections) {
     const auto a = occurrence("type:A");
@@ -316,6 +375,7 @@ TEST(SameType, QueryKeepsGuardAlternativesAndRejectsIncompatibleRows) {
     const auto* reachable = find_target(*result, c);
     ASSERT_EQ(reachable->routes.size(), 3U);
     const SameTypeProofRoute conjunction{{HypothesisId{"rel:AB"}, HypothesisId{"rel:BC"}},
+                                         {ConditionContextRef{}, ConditionContextRef{}},
                                          {ConditionExpressionId{"guard:g1"}, ConditionExpressionId{"guard:g2"}},
                                          GuardPrecision::necessary_overapproximation};
     EXPECT_EQ(reachable->routes.back().relation_ids.size(), conjunction.relation_ids.size());
@@ -367,6 +427,26 @@ TEST(SameType, QueryReportsStateAndRouteBudgetExhaustion) {
     const std::vector<SupportedSameTypeRelation> conflicting_ids{relation("rel:duplicate", a, b),
                                                                  relation("rel:duplicate", a, c)};
     EXPECT_FALSE(query_same_type_relations(a, SameTypeQueryOptions{}, conflicting_ids));
+}
+
+/// Verifies that an explicit display name maps to one collision-safe stable subject and rejects ambiguous spellings.
+TEST(SameType, UserNamedTypeSubjectIsStableAndValidatesInput) {
+    const auto first = user_named_type_subject("engine::Entity");
+    const auto replay = user_named_type_subject("engine::Entity");
+    const auto other_case = user_named_type_subject("engine::entity");
+    const auto leading_space = user_named_type_subject(" Entity");
+    const auto control_byte = user_named_type_subject(std::string_view{"Entity\x01", 7U});
+
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(replay);
+    ASSERT_TRUE(other_case);
+    EXPECT_EQ(*first, *replay);
+    EXPECT_NE(*first, *other_case);
+    EXPECT_TRUE(first->value().starts_with(user_type_subject_prefix));
+    EXPECT_FALSE(leading_space);
+    EXPECT_FALSE(control_byte);
+    EXPECT_FALSE(user_named_type_subject(""));
+    EXPECT_FALSE(user_named_type_subject(std::string(user_type_subject_max_name_bytes + 1U, 'T')));
 }
 
 /// Freezes the readable A=B, B=C, and direct A=C proof routes as complete deterministic Markdown.

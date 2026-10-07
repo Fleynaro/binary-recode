@@ -1962,6 +1962,204 @@ public:
         }
     }
 
+    /// Adds a user-nominated stable type binding and its eligible field lifts in one durable project write.
+    /// @param params JSON-RPC object containing source field, explicit type name, action ID, and expected revision.
+    /// @return A readable type label, number of transferred fields, and the revision containing the complete batch.
+    /// @throws RpcError when the source is stale/ineligible, the name is invalid, or atomic publication fails.
+    [[nodiscard]] JsonValue hypothesis_field_nominate(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.field.nominate", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto field_id = required_string(params, "sourceFieldHypothesisId");
+            const auto type_name = required_string(params, "typeName");
+            const auto operation_id = required_string(params, "operationId");
+            if (operation_id.size() > 128U)
+                throw RpcError{-32602, "operationId must contain at most 128 bytes"};
+            const auto publication = context_.facade->nominate_struct_fields(
+                core::HypothesisId{field_id}, type_name, core::OperationId{operation_id}, expected_revision(params));
+            if (!publication)
+                throw_project_error(publication.error());
+            span.attribute("recode.hypothesis.nomination.lifted_field_count",
+                           static_cast<std::int64_t>(publication->lifted_field_count));
+            span.attribute("recode.hypothesis.nomination.revision",
+                           static_cast<std::int64_t>(publication->revision.value));
+            span.result("committed");
+            return object({{"typeName", publication->type_name},
+                           {"typeSubject", publication->type_subject.value()},
+                           {"liftedFieldCount", static_cast<std::int64_t>(publication->lifted_field_count)},
+                           {"alreadyApplied", publication->already_applied},
+                           {"revision", static_cast<std::int64_t>(publication->revision.value)}});
+        } catch (...) {
+            span.fail("Explicit stable type nomination failed");
+            throw;
+        }
+    }
+
+    /// Publishes a revision-pinned partial or complete-known-field aggregate for a nominated type.
+    /// @param params JSON-RPC object containing root subject, exact scope, completeness mode, expected revision, and
+    /// optional partial field subset or caller-declared overlap groups for either completeness mode.
+    /// @return Aggregate identity for follow-up inspection, member count, publication mode, and committed revision.
+    /// @throws RpcError when values are malformed, the project changed, or the field query cannot support the claim.
+    [[nodiscard]] JsonValue hypothesis_aggregate_build(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.aggregate.build", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto root_subject = required_string(params, "rootSubject");
+            const auto scope = required_string(params, "scope");
+            const auto completeness = required_string(params, "completeness");
+            if (root_subject.empty() || scope.empty() || root_subject.size() > 4096U || scope.size() > 4096U)
+                throw RpcError{-32602, "rootSubject and scope must be non-empty and contain at most 4096 bytes"};
+            if (completeness != "partial" && completeness != "complete")
+                throw RpcError{-32602, "completeness must be partial or complete"};
+
+            std::vector<core::HypothesisId> selected_field_ids;
+            bool has_explicit_field_selection{};
+            if (const auto* encoded_selection = params.find("fieldHypothesisIds"); encoded_selection != nullptr) {
+                has_explicit_field_selection = true;
+                if (completeness != "partial")
+                    throw RpcError{-32602, "fieldHypothesisIds is supported only for partial aggregates"};
+                if (!encoded_selection->is_array() || encoded_selection->array().empty() ||
+                    encoded_selection->array().size() > core::maximum_type_aggregate_fields)
+                    throw RpcError{-32602,
+                                   "fieldHypothesisIds must be a nonempty array containing at most 4,096 field IDs"};
+                selected_field_ids.reserve(encoded_selection->array().size());
+                for (const auto& encoded_id : encoded_selection->array()) {
+                    if (!encoded_id.is_string() || encoded_id.string().empty() || encoded_id.string().size() > 256U)
+                        throw RpcError{-32602,
+                                       "Every selected field ID must be a nonempty string of at most 256 bytes"};
+                    selected_field_ids.emplace_back(encoded_id.string());
+                }
+            }
+
+            std::vector<core::TypeAggregateUnionMemberGroup> explicit_union_member_groups;
+            if (const auto* encoded_groups = params.find("unionMemberGroups"); encoded_groups != nullptr) {
+                // Partial requests must select group members explicitly; complete requests name groups inside the
+                // pinned full enumeration and still reject any fieldHypothesisIds subset above.
+                if ((completeness == "partial" && !has_explicit_field_selection) || !encoded_groups->is_array() ||
+                    encoded_groups->array().empty() ||
+                    encoded_groups->array().size() > core::maximum_type_aggregate_fields)
+                    throw RpcError{-32602,
+                                   "unionMemberGroups requires a nonempty bounded array; partial groups also require "
+                                   "an explicit field selection"};
+
+                std::size_t total_group_members{};
+                explicit_union_member_groups.reserve(encoded_groups->array().size());
+                for (const auto& encoded_group : encoded_groups->array()) {
+                    if (!encoded_group.is_array())
+                        throw RpcError{-32602, "Every union member group must be an array of field IDs"};
+                    if (encoded_group.array().size() < 2U)
+                        throw RpcError{-32602, "Every union member group must contain at least two field IDs"};
+                    if (encoded_group.array().size() > core::maximum_type_aggregate_fields ||
+                        encoded_group.array().size() > core::maximum_type_aggregate_fields - total_group_members)
+                        throw RpcError{-32602, "Union member groups may contain at most 4,096 field IDs in total"};
+                    core::TypeAggregateUnionMemberGroup group;
+                    group.field_hypothesis_ids.reserve(encoded_group.array().size());
+                    for (const auto& encoded_id : encoded_group.array()) {
+                        if (!encoded_id.is_string() || encoded_id.string().empty() || encoded_id.string().size() > 256U)
+                            throw RpcError{-32602,
+                                           "Every union member ID must be a nonempty string of at most 256 bytes"};
+                        const core::HypothesisId member_id{encoded_id.string()};
+                        if (has_explicit_field_selection &&
+                            std::ranges::find(selected_field_ids, member_id) == selected_field_ids.end())
+                            throw RpcError{-32602, "Every union member ID must also appear in fieldHypothesisIds"};
+                        group.field_hypothesis_ids.push_back(member_id);
+                    }
+                    total_group_members += group.field_hypothesis_ids.size();
+                    explicit_union_member_groups.push_back(std::move(group));
+                }
+            }
+
+            const auto expected = expected_revision(params);
+            if (!expected)
+                throw RpcError{-32602, "expectedRevision is required for a structure aggregate write"};
+            const auto publication =
+                completeness == "complete"
+                    ? context_.facade->derive_and_publish_complete_struct_aggregate(
+                          core::SubjectRef{root_subject}, core::ScopeRef{scope}, expected, explicit_union_member_groups)
+                    : context_.facade->derive_and_publish_partial_struct_aggregate(
+                          core::SubjectRef{root_subject}, core::ScopeRef{scope}, expected, selected_field_ids,
+                          explicit_union_member_groups);
+            if (!publication)
+                throw_project_error(publication.error());
+            span.attribute("recode.hypothesis.aggregate.field_count",
+                           static_cast<std::int64_t>(publication->field_count));
+            span.attribute("recode.hypothesis.aggregate.completeness", completeness);
+            span.attribute("recode.hypothesis.aggregate.explicit_field_selection", !selected_field_ids.empty());
+            span.attribute("recode.hypothesis.aggregate.selected_field_count",
+                           static_cast<std::int64_t>(selected_field_ids.size()));
+            span.attribute("recode.hypothesis.aggregate.explicit_union_group_count",
+                           static_cast<std::int64_t>(explicit_union_member_groups.size()));
+            span.attribute("recode.hypothesis.aggregate.revision",
+                           static_cast<std::int64_t>(publication->revision.value));
+            span.result(publication->already_applied ? "already_applied" : "published");
+            return object({{"aggregateHypothesisId", publication->aggregate_id.value()},
+                           {"fieldCount", static_cast<std::int64_t>(publication->field_count)},
+                           {"unionGroupCount", static_cast<std::int64_t>(explicit_union_member_groups.size())},
+                           {"completeness", completeness},
+                           {"alreadyApplied", publication->already_applied},
+                           {"revision", static_cast<std::int64_t>(publication->revision.value)}});
+        } catch (...) {
+            span.fail("Structure aggregate publication failed");
+            throw;
+        }
+    }
+
+    /// Rechecks an aggregate's observed field membership against the latest bounded project query.
+    /// @param params JSON-RPC object containing an aggregate hypothesis ID.
+    /// @return Partial/current/stale/unavailable status, field count, revision, and a bounded explanation if needed.
+    /// @throws RpcError when the project is closed or the identity is not a registered aggregate hypothesis.
+    [[nodiscard]] JsonValue hypothesis_aggregate_currentness(const JsonValue& params) const {
+        telemetry::Span span{"hypothesis.aggregate.currentness", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "hypothesis"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            const auto aggregate_id = required_string(params, "aggregateHypothesisId");
+            if (aggregate_id.size() > 256U)
+                throw RpcError{-32602, "aggregateHypothesisId must contain at most 256 bytes"};
+            const auto currentness = context_.facade->struct_aggregate_currentness(core::HypothesisId{aggregate_id});
+            if (!currentness)
+                throw_project_error(currentness.error());
+
+            using CurrentnessStatus = decltype(currentness->status);
+            std::string_view status;
+            switch (currentness->status) {
+                case CurrentnessStatus::partial:
+                    status = "partial";
+                    break;
+                case CurrentnessStatus::current:
+                    status = "current";
+                    break;
+                case CurrentnessStatus::stale:
+                    status = "stale";
+                    break;
+                case CurrentnessStatus::unavailable:
+                    status = "unavailable";
+                    break;
+            }
+            span.attribute("recode.hypothesis.aggregate.currentness", status);
+            span.attribute("recode.hypothesis.aggregate.field_count",
+                           static_cast<std::int64_t>(currentness->field_count));
+            span.attribute("recode.hypothesis.aggregate.revision",
+                           static_cast<std::int64_t>(currentness->revision.value));
+            span.result(status);
+            return object(
+                {{"aggregateHypothesisId", currentness->aggregate_id.value()},
+                 {"status", std::string{status}},
+                 {"fieldCount", static_cast<std::int64_t>(currentness->field_count)},
+                 {"revision", static_cast<std::int64_t>(currentness->revision.value)},
+                 {"unavailableReason",
+                  currentness->unavailable_reason ? JsonValue{*currentness->unavailable_reason} : JsonValue{}}});
+        } catch (...) {
+            span.fail("Structure aggregate currentness query failed");
+            throw;
+        }
+    }
+
     /// Commits one durable candidate selection through the facade's optimistic project command lane.
     /// @param params JSON-RPC parameter object containing `functionId`, `candidateId`, and optional revision.
     /// @return The committed selection identity, revision, and generated documents invalidated by the selection.

@@ -11,6 +11,7 @@ import recode.core.function_candidates;
 import recode.core.high_pcode_graph;
 import recode.core.hypothesis;
 import recode.core.identifiers;
+import recode.core.type_aggregate;
 import recode.core.contracts.project_query;
 
 export namespace recode::core::events {
@@ -284,6 +285,15 @@ private:
             return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
                                                "A CFG edge-guard event must contain a valid payload and "
                                                "exactly its graph and source-condition owners"));
+    }
+    if (record.identity.kind == type_aggregate_hypothesis_kind) {
+        // Event replay validates the typed group encoding and exact owner IDs here; the project preflight resolves
+        // StructField records and checks that every overlap is covered by one same-slot explicit member group.
+        const auto payload = decode_type_aggregate_hypothesis_payload(record.identity.payload_key);
+        if (!payload || record.identity.required_references != payload->field_hypothesis_ids)
+            return std::unexpected(Error::make(
+                DiagnosticCode::event_corrupt,
+                "A type aggregate event must contain a supported typed payload and exactly its named field owners"));
     }
     return record;
 }

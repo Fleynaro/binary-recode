@@ -38,6 +38,7 @@ set(RECODE_RUNTIME_MODULES
     projections/diagnostics_projection.cppm
     projections/projection_coordinator.cppm
     projections/projections.cppm
+    hypotheses/field_lift_validation.cppm
     hypotheses/hypothesis_store.cppm
     hypotheses/hypothesis_resolver.cppm
     analysis/analyzer_registry.cppm

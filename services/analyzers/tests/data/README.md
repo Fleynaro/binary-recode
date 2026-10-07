@@ -36,6 +36,13 @@ their sources.
   invokes the build script into the build tree, so a clean checkout never
   needs a checked-in generated executable or PDB.
 
+The same fixture also exports an uncalled `hypothesis_f10_union_fields` body
+that performs volatile four-byte and eight-byte reads at the shared
+`param_1 + 0x50` address. The RPC integration uses both resulting field
+propositions to verify that an explicitly selected partial aggregate can record
+one caller-declared union slot through the production endpoint while an
+ungrouped request remains rejected.
+
 The fixture has no graphics, network, timing, randomness, templates, or
 third-party dependencies. `GetTickCount` is retained only as an imported API
 reference; the test never executes the fixture.

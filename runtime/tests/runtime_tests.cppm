@@ -1124,6 +1124,131 @@ TEST(HypothesisStore, SameTypeBridgeWithdrawalPreservesAlternateAndUnrelatedRout
     }
 }
 
+/// Verifies field collection can cross two separately scoped static calls while explaining both exact contexts.
+TEST(HypothesisStore, StructFieldQueryComposesCallContextsAcrossThreeFunctionSubjects) {
+    hypotheses::HypothesisStore store;
+    const core::ScopeRef scope{"resource:f05-call-chain"};
+    const core::TypeOccurrenceRef caller_type{core::SubjectRef{"type:function-A:arg-0:pointee"},
+                                              core::TypeInterpretationLevel::pointee};
+    const core::TypeOccurrenceRef middle_type{core::SubjectRef{"type:function-B:arg-0:pointee"},
+                                              core::TypeInterpretationLevel::pointee};
+    const core::TypeOccurrenceRef callee_type{core::SubjectRef{"type:function-C:arg-0:pointee"},
+                                              core::TypeInterpretationLevel::pointee};
+    // Synthetic context labels keep this query-level test independent of native endpoint re-derivation.
+    const core::ConditionContextRef first_call{"call-context:A-to-B"};
+    const core::ConditionContextRef second_call{"call-context:B-to-C"};
+    const core::ConditionContextRef unrelated_call{"call-context:unrelated-A-to-B"};
+
+    /// Adds one independently supported context-only SameType edge for a static call boundary.
+    /// @param left First stable function-entry or boundary type occurrence.
+    /// @param right Second same-level occurrence reached at this call.
+    /// @param context Exact call endpoint that scopes this equality evidence.
+    /// @param label Stable producer and activation suffix for this fixture edge.
+    /// @return Immutable relation identity or the first codec/registry diagnostic.
+    const auto add_context_relation = [&](core::TypeOccurrenceRef left, core::TypeOccurrenceRef right,
+                                          core::ConditionContextRef context,
+                                          std::string label) -> core::Result<core::HypothesisId> {
+        auto relation = core::create_same_type_hypothesis_record(
+            core::SameTypeHypothesisPayload{std::move(left), std::move(right), std::nullopt,
+                                            core::GuardPrecision::exact, std::move(context)},
+            scope);
+        if (!relation)
+            return std::unexpected(relation.error());
+        const auto relation_id = relation->id;
+        const auto support = add_root_support(store, std::move(*relation), "f05-call-link:" + label,
+                                              "f05-call-link-active:" + label, scope.value());
+        if (!support)
+            return std::unexpected(support.error());
+        return relation_id;
+    };
+    const auto first_relation = add_context_relation(caller_type, middle_type, first_call, "A-B");
+    const auto second_relation = add_context_relation(middle_type, callee_type, second_call, "B-C");
+    const auto unrelated_relation = add_context_relation(caller_type, middle_type, unrelated_call, "other-A-B");
+    ASSERT_TRUE(first_relation) << (first_relation ? "" : first_relation.error().message);
+    ASSERT_TRUE(second_relation) << (second_relation ? "" : second_relation.error().message);
+    ASSERT_TRUE(unrelated_relation) << (unrelated_relation ? "" : unrelated_relation.error().message);
+
+    auto callee_evidence = make_hypothesis("FunctionDfgEvidence.v1", "function:C", "graph:function-C", scope.value());
+    const auto callee_evidence_id = callee_evidence.id;
+    const auto callee_evidence_support =
+        add_root_support(store, std::move(callee_evidence), "f05-function-C", "f05-function-C-active", scope.value());
+    ASSERT_TRUE(callee_evidence_support) << (callee_evidence_support ? "" : callee_evidence_support.error().message);
+
+    /// Adds one callee field with an exact support premise so query membership is driven by route evidence.
+    /// @param context Exact endpoint context carried by the field candidate.
+    /// @param label Stable suffix distinguishing expected and unrelated field evidence.
+    /// @return Supported immutable field proposition or the first registry diagnostic.
+    const auto add_callee_field = [&](core::ConditionContextRef context,
+                                      std::string label) -> core::Result<core::HypothesisId> {
+        auto field = core::create_struct_field_hypothesis_record(
+            core::StructFieldHypothesisPayload{callee_type.subject, 0x40U, 4U, std::nullopt, std::nullopt,
+                                               core::GuardPrecision::exact, std::move(context)},
+            scope);
+        if (!field)
+            return std::unexpected(field.error());
+        const auto field_id = field->id;
+        const auto registered = store.add_hypothesis(std::move(*field));
+        if (!registered)
+            return std::unexpected(registered.error());
+        const auto derivation = store.add_derivation(
+            core::DerivationRecord::create(field_id, "f05-callee-field:" + label, {callee_evidence_id}, scope));
+        if (!derivation)
+            return std::unexpected(derivation.error());
+        if (const auto activated = store.activate(*derivation, core::SupportActivationId{"f05-field-active:" + label});
+            !activated)
+            return std::unexpected(activated.error());
+        return field_id;
+    };
+    const auto reachable_field = add_callee_field(second_call, "reachable");
+    ASSERT_TRUE(reachable_field) << (reachable_field ? "" : reachable_field.error().message);
+    const auto unrelated_field = add_callee_field(unrelated_call, "unrelated");
+    ASSERT_TRUE(unrelated_field) << (unrelated_field ? "" : unrelated_field.error().message);
+
+    core::StructFieldQueryOptions options;
+    options.scope = scope;
+    const auto strict = store.read_view().struct_fields(core::StructFieldQueryTarget{caller_type}, options);
+    ASSERT_TRUE(strict) << (strict ? "" : strict.error().message);
+    EXPECT_FALSE(std::ranges::contains(strict->fields, *reachable_field, [](const auto& candidate) {
+        return candidate.record.id;
+    })) << "The existing strict query mode must not cross either context-only relation";
+
+    options.allow_context_composition = true;
+    options.condition_context = first_call;
+    const auto composed = store.read_view().struct_fields(core::StructFieldQueryTarget{caller_type}, options);
+    ASSERT_TRUE(composed) << (composed ? "" : composed.error().message);
+    const auto field = std::ranges::find(composed->fields, *reachable_field,
+                                         [](const auto& candidate) { return candidate.record.id; });
+    ASSERT_NE(field, composed->fields.end());
+    EXPECT_FALSE(std::ranges::contains(composed->fields, *unrelated_field, [](const auto& candidate) {
+        return candidate.record.id;
+    })) << "A field context absent from every retained route must stay isolated";
+    ASSERT_EQ(field->type_routes.size(), 1U);
+    EXPECT_EQ(field->type_routes.front().proof.relation_ids,
+              (std::vector<core::HypothesisId>{*first_relation, *second_relation}));
+    EXPECT_EQ(field->type_routes.front().proof.relation_contexts,
+              (std::vector<core::ConditionContextRef>{first_call, second_call}));
+
+    options.scope = core::ScopeRef{"resource:wrong-call-chain"};
+    const auto wrong_scope = store.read_view().struct_fields(core::StructFieldQueryTarget{caller_type}, options);
+    ASSERT_TRUE(wrong_scope) << (wrong_scope ? "" : wrong_scope.error().message);
+    EXPECT_TRUE(wrong_scope->fields.empty())
+        << "Context composition must not lift either relation or leaf evidence across resource scope";
+
+    const std::string report = "# F05 three-function field query\n\n"
+                               "| Query | Result |\n|---|---|\n"
+                               "| Strict context-insensitive route | Leaf field excluded |\n"
+                               "| Explicit contextual composition | `+0x40`, width 4 |\n"
+                               "| Proof | A→B AND B→C |\n"
+                               "| Context sequence | `A-to-B` → `B-to-C` |\n"
+                               "| Unrelated call context | Field excluded |\n";
+    const auto report_write_error = write_hypothesis_report("f05-call-context-composition.md", report);
+    ASSERT_FALSE(report_write_error.has_value()) << *report_write_error;
+    const auto expected_report = read_hypothesis_report("f05-call-context-composition.md");
+    ASSERT_TRUE(expected_report) << "The reviewed F05 contextual-route report is missing; generated report follows:\n"
+                                 << report;
+    EXPECT_EQ(report, *expected_report);
+}
+
 /// Verifies proof cycles are rejected and stale dense handles cannot resolve after an epoch change.
 /// Verifies cross-function field collection preserves exact subject/scope, caller guards, and independent proof life.
 TEST(HypothesisStore, StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScopeOrCallerContext) {
@@ -1256,6 +1381,12 @@ TEST(HypothesisStore, StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScope
     const auto target = core::StructFieldQueryTarget{shared_type};
     const auto initial = store.read_view().struct_fields(target, options);
     ASSERT_TRUE(initial) << (initial ? "" : initial.error().message);
+    ASSERT_TRUE(initial->complete);
+    ASSERT_TRUE(initial->read_set_fingerprint.has_value());
+    ASSERT_TRUE(initial->enumeration_complete);
+    ASSERT_TRUE(initial->enumeration_fingerprint.has_value());
+    EXPECT_TRUE(initial->read_set_fingerprint->starts_with("struct-fields-readset-sha256-v1-"));
+    EXPECT_TRUE(initial->enumeration_fingerprint->starts_with("struct-fields-enumeration-sha256-v1-"));
     ASSERT_EQ(initial->total_items, 2U)
         << "Context-free lookup must see the shared proposition and SameType-linked field, not guarded candidates";
     const auto field_id = [](const auto& field) { return field.record.id; };
@@ -1267,11 +1398,37 @@ TEST(HypothesisStore, StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScope
                field.type_routes.front().proof.relation_ids == std::vector<core::HypothesisId>{std::get<0>(*type_link)};
     }));
     EXPECT_FALSE(std::ranges::contains(initial->fields, std::get<0>(*other_scope_field), field_id));
+
+    // A SameType route's proof support is part of the read set even when the reachable fields do not change.
+    const auto alternate_type_support =
+        add_supported_record(*cross_function_type, "cross-function-same-type-alternative", {*function_a},
+                             "cross-function-same-type-alternative-active", scope);
+    ASSERT_TRUE(alternate_type_support) << (alternate_type_support ? "" : alternate_type_support.error().message);
+    const auto with_alternate_type_support = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(with_alternate_type_support)
+        << (with_alternate_type_support ? "" : with_alternate_type_support.error().message);
+    ASSERT_EQ(with_alternate_type_support->fields.size(), initial->fields.size());
+    ASSERT_TRUE(with_alternate_type_support->read_set_fingerprint.has_value());
+    EXPECT_NE(with_alternate_type_support->read_set_fingerprint, initial->read_set_fingerprint);
+    EXPECT_EQ(with_alternate_type_support->enumeration_fingerprint, initial->enumeration_fingerprint)
+        << "A support-only SameType change does not change the enumerated field proposition set";
+    ASSERT_TRUE(store.withdraw(std::get<2>(*alternate_type_support)));
+    const auto after_alternate_withdrawal = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(after_alternate_withdrawal)
+        << (after_alternate_withdrawal ? "" : after_alternate_withdrawal.error().message);
+    EXPECT_EQ(after_alternate_withdrawal->read_set_fingerprint, initial->read_set_fingerprint)
+        << "Withdrawing a temporary alternate SameType proof restores the exact prior read set";
+    EXPECT_EQ(after_alternate_withdrawal->enumeration_fingerprint, initial->enumeration_fingerprint);
+
     options.maximum_type_states = 1U;
     const auto bounded = store.read_view().struct_fields(target, options);
     ASSERT_TRUE(bounded) << (bounded ? "" : bounded.error().message);
     EXPECT_FALSE(bounded->complete);
+    EXPECT_FALSE(bounded->enumeration_complete);
     EXPECT_TRUE(bounded->incomplete_reason.has_value());
+    EXPECT_FALSE(bounded->read_set_fingerprint.has_value())
+        << "A truncated traversal cannot advertise a reusable full-query read set";
+    EXPECT_FALSE(bounded->enumeration_fingerprint.has_value());
     options.maximum_type_states = core::same_type_query_max_states;
 
     // Pages are content ordered and never silently cross either the caller's requested scope or page bounds.
@@ -1279,10 +1436,15 @@ TEST(HypothesisStore, StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScope
     const auto first_page = store.read_view().struct_fields(target, options);
     ASSERT_TRUE(first_page) << (first_page ? "" : first_page.error().message);
     ASSERT_EQ(first_page->fields.size(), 1U);
+    EXPECT_EQ(first_page->read_set_fingerprint, initial->read_set_fingerprint);
+    EXPECT_EQ(first_page->enumeration_fingerprint, initial->enumeration_fingerprint);
     options.offset = 1U;
     const auto second_page = store.read_view().struct_fields(target, options);
     ASSERT_TRUE(second_page) << (second_page ? "" : second_page.error().message);
     ASSERT_EQ(second_page->fields.size(), 1U);
+    EXPECT_EQ(second_page->read_set_fingerprint, initial->read_set_fingerprint)
+        << "Page offset and limit must not change the fingerprint of the full logical query";
+    EXPECT_EQ(second_page->enumeration_fingerprint, initial->enumeration_fingerprint);
     EXPECT_NE(first_page->fields.front().record.id, second_page->fields.front().record.id);
     options.offset = 3U;
     EXPECT_FALSE(store.read_view().struct_fields(target, options));
@@ -1293,7 +1455,29 @@ TEST(HypothesisStore, StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScope
     ASSERT_TRUE(other_scope_page) << (other_scope_page ? "" : other_scope_page.error().message);
     ASSERT_EQ(other_scope_page->fields.size(), 1U);
     EXPECT_EQ(other_scope_page->fields.front().record.id, std::get<0>(*other_scope_field));
+    ASSERT_TRUE(other_scope_page->read_set_fingerprint.has_value());
+    EXPECT_NE(other_scope_page->read_set_fingerprint, initial->read_set_fingerprint);
+    EXPECT_NE(other_scope_page->enumeration_fingerprint, initial->enumeration_fingerprint);
     options.scope = scope;
+
+    // A private fixture context proves field additions invalidate that query without changing the shared golden views.
+    const core::ConditionContextRef invalidation_context{"field-query-invalidation-fixture"};
+    options.condition_context = invalidation_context;
+    const auto before_new_field = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(before_new_field) << (before_new_field ? "" : before_new_field.error().message);
+    ASSERT_TRUE(before_new_field->complete);
+    ASSERT_TRUE(before_new_field->read_set_fingerprint.has_value());
+    const auto newly_observed_field = add_field("newly-observed-field", shared_subject, 0x50U, 4U, invalidation_context,
+                                                std::nullopt, scope, *function_a, "newly-observed-field-active");
+    ASSERT_TRUE(newly_observed_field);
+    const auto after_new_field = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(after_new_field) << (after_new_field ? "" : after_new_field.error().message);
+    ASSERT_TRUE(after_new_field->complete);
+    ASSERT_TRUE(after_new_field->read_set_fingerprint.has_value());
+    ASSERT_TRUE(after_new_field->enumeration_fingerprint.has_value());
+    EXPECT_EQ(after_new_field->total_items, before_new_field->total_items + 1U);
+    EXPECT_NE(after_new_field->read_set_fingerprint, before_new_field->read_set_fingerprint);
+    EXPECT_NE(after_new_field->enumeration_fingerprint, before_new_field->enumeration_fingerprint);
 
     // Context filtering keeps caller-specific evidence isolated while equal byte ranges retain distinct guard claims.
     options.condition_context = core::ConditionContextRef{"call-context:A"};
@@ -1306,6 +1490,8 @@ TEST(HypothesisStore, StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScope
     ASSERT_TRUE(caller_b) << (caller_b ? "" : caller_b.error().message);
     EXPECT_TRUE(std::ranges::contains(caller_b->fields, std::get<0>(*caller_b_field), field_id));
     EXPECT_FALSE(std::ranges::contains(caller_b->fields, std::get<0>(*caller_a_field), field_id));
+    EXPECT_NE(caller_a->read_set_fingerprint, caller_b->read_set_fingerprint);
+    EXPECT_NE(caller_a->enumeration_fingerprint, caller_b->enumeration_fingerprint);
     options.condition_context = core::ConditionContextRef{"path-context:tag"};
     const auto guarded = store.read_view().struct_fields(target, options);
     ASSERT_TRUE(guarded) << (guarded ? "" : guarded.error().message);
@@ -1321,11 +1507,32 @@ TEST(HypothesisStore, StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScope
     options.condition_context = {};
     const auto after_withdrawal = store.read_view().struct_fields(target, options);
     ASSERT_TRUE(after_withdrawal) << (after_withdrawal ? "" : after_withdrawal.error().message);
+    EXPECT_NE(after_withdrawal->read_set_fingerprint, initial->read_set_fingerprint)
+        << "Withdrawing one live proof must invalidate the exact field-query support read set";
+    EXPECT_EQ(after_withdrawal->enumeration_fingerprint, initial->enumeration_fingerprint)
+        << "Withdrawing one support must not change field enumeration while an alternate proof remains";
     const auto surviving_shared = std::ranges::find(after_withdrawal->fields, std::get<0>(*shared_field_a), field_id);
     ASSERT_NE(surviving_shared, after_withdrawal->fields.end());
     ASSERT_EQ(surviving_shared->supports.size(), 1U);
     EXPECT_EQ(surviving_shared->supports.front().derivation.id, std::get<1>(*shared_field_b));
     EXPECT_TRUE(std::ranges::contains(after_withdrawal->fields, std::get<0>(*related_field), field_id));
+
+    // Requery the same context that exposed the temporary field so its disappearance proves support-driven removal.
+    options.condition_context = invalidation_context;
+    ASSERT_TRUE(store.withdraw(std::get<2>(*newly_observed_field)));
+    const auto after_new_field_withdrawal = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(after_new_field_withdrawal)
+        << (after_new_field_withdrawal ? "" : after_new_field_withdrawal.error().message);
+    EXPECT_EQ(after_new_field_withdrawal->enumeration_fingerprint, before_new_field->enumeration_fingerprint)
+        << "Removing the final support restores the prior enumeration token for the same query context";
+
+    // The temporary field is gone, so the stable context-free golden view is ready for rendering again.
+    options.condition_context = {};
+    const auto report_after_withdrawal = store.read_view().struct_fields(target, options);
+    ASSERT_TRUE(report_after_withdrawal) << (report_after_withdrawal ? "" : report_after_withdrawal.error().message);
+    ASSERT_EQ(report_after_withdrawal->total_items, 2U);
+    EXPECT_EQ(report_after_withdrawal->enumeration_fingerprint, initial->enumeration_fingerprint)
+        << "Removing the only support for a newly added field restores the earlier enumeration identity";
 
     // A minimal validated CFG/DFG pair proves the NodeRef overload checks both exact graph ownership and value ID.
     const auto node_scope = core::ScopeRef{"resource:node-ref-fixture"};
@@ -1413,7 +1620,7 @@ TEST(HypothesisStore, StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScope
     std::string report{"# Cross-Function Scoped Field Recovery\n\n"};
     report += render_struct_field_query_section("Shared type before support withdrawal", *initial, field_labels,
                                                 recipe_labels, relation_labels);
-    report += render_struct_field_query_section("Shared type after function-A withdrawal", *after_withdrawal,
+    report += render_struct_field_query_section("Shared type after function-A withdrawal", *report_after_withdrawal,
                                                 field_labels, recipe_labels, relation_labels);
     report +=
         render_struct_field_query_section("Caller A context", *caller_a, field_labels, recipe_labels, relation_labels);
@@ -1437,6 +1644,148 @@ TEST(HypothesisStore, StructFieldQueriesMergeAcrossFunctionsWithoutCrossingScope
             << "Cross-function field report differs in " << section << " at line " << line
             << ". Full fixed and generated reports are available under runtime/tests/reports and the build tree.";
     }
+}
+
+/// Verifies partial aggregates are exact field-set propositions and lose support when a mandatory member loses its
+/// evidence, preventing an aggregate from outliving one of its constituent fields.
+TEST(HypothesisStore, PartialTypeAggregateRequiresExactSupportedFieldSet) {
+    const core::SubjectRef root{"type-root:runtime-aggregate"};
+    const core::ScopeRef scope{"resource:runtime-aggregate"};
+    const auto first = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            root, 0x10U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    const auto second = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            root, 0x18U, 8U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+
+    hypotheses::HypothesisStore store;
+    const auto first_support =
+        add_root_support(store, *first, "aggregate-field-source.v1:first", "aggregate-field:first", scope.value());
+    const auto second_support =
+        add_root_support(store, *second, "aggregate-field-source.v1:second", "aggregate-field:second", scope.value());
+    ASSERT_TRUE(first_support);
+    ASSERT_TRUE(second_support);
+    const std::array fields{*first, *second};
+    const auto aggregate = core::create_partial_type_aggregate_hypothesis_record({root, fields, scope});
+    ASSERT_TRUE(aggregate);
+    const auto aggregate_handle = store.add_hypothesis(*aggregate);
+    ASSERT_TRUE(aggregate_handle) << (aggregate_handle ? "" : aggregate_handle.error().message);
+    const auto forged_recipe =
+        core::DerivationRecord::create(aggregate->id, "aggregate-fields-forged.v1", {first->id}, scope);
+    EXPECT_FALSE(store.add_derivation(forged_recipe));
+    const auto aggregate_derivation = core::create_type_aggregate_support_derivation({*aggregate, fields, {}});
+    ASSERT_TRUE(aggregate_derivation);
+    const auto registered_recipe = store.add_derivation(*aggregate_derivation);
+    ASSERT_TRUE(registered_recipe);
+    ASSERT_TRUE(store.activate(*registered_recipe, core::SupportActivationId{"aggregate-fields-active"}));
+    const auto initially_eligible = store.eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(initially_eligible, aggregate->id), initially_eligible.end());
+
+    // Each field is a mandatory member owner, so dropping one source proof invalidates the combined candidate.
+    ASSERT_TRUE(store.withdraw(core::SupportActivationId{"aggregate-field:first"}));
+    const auto eligible_after_loss = store.eligible_hypotheses();
+    EXPECT_EQ(std::ranges::find(eligible_after_loss, aggregate->id), eligible_after_loss.end());
+
+    // Reasserting the same field proposition restores its exact aggregate without changing the candidate identity.
+    const auto restored_support = store.add_derivation(
+        core::DerivationRecord::create(first->id, "aggregate-field-source.v1:first-restored", {}, scope));
+    ASSERT_TRUE(restored_support);
+    ASSERT_TRUE(store.activate(*restored_support, core::SupportActivationId{"aggregate-field:first-restored"}));
+    const auto eligible_after_restore = store.eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(eligible_after_restore, aggregate->id), eligible_after_restore.end());
+}
+
+/// Verifies one aggregate can survive loss of a direct SameType route through an independent transitive route recipe.
+TEST(HypothesisStore, SameTypeAggregateRoutesRemainIndependentSufficientRecipes) {
+    const core::SubjectRef root{"type-root:runtime-routed-aggregate"};
+    const core::SubjectRef source{"function-entry:runtime-routed-field"};
+    const core::SubjectRef bridge{"type-bridge:runtime-routed-field"};
+    const core::ScopeRef scope{"resource:runtime-routed-aggregate"};
+    const auto field = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            source, 0x20U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(field);
+
+    hypotheses::HypothesisStore store;
+    const auto field_support =
+        add_root_support(store, *field, "routed-aggregate-field.v1", "routed-aggregate-field-active", scope.value());
+    ASSERT_TRUE(field_support);
+    /// Adds one supported pointee equality and returns its immutable record with the withdrawable activation.
+    /// @param left Stable type subject at the first equality endpoint.
+    /// @param right Stable type subject at the second equality endpoint.
+    /// @param activation One-shot tag used to remove just this route edge later.
+    /// @return Exact relation record and activation ID, or the first encoding/store error.
+    const auto add_relation =
+        [&](const core::SubjectRef& left, const core::SubjectRef& right,
+            std::string activation) -> core::Result<std::pair<core::HypothesisRecord, core::SupportActivationId>> {
+        auto relation = core::create_same_type_hypothesis_record(
+            core::SameTypeHypothesisPayload{core::TypeOccurrenceRef{left, core::TypeInterpretationLevel::pointee},
+                                            core::TypeOccurrenceRef{right, core::TypeInterpretationLevel::pointee},
+                                            std::nullopt,
+                                            core::GuardPrecision::exact,
+                                            {}},
+            scope);
+        if (!relation)
+            return std::unexpected(relation.error());
+        const core::SupportActivationId activation_id{std::move(activation)};
+        const auto relation_support =
+            add_root_support(store, *relation, "routed-aggregate-relation.v1", activation_id.value(), scope.value());
+        if (!relation_support)
+            return std::unexpected(relation_support.error());
+        return std::pair{*relation, activation_id};
+    };
+    const auto direct_route = add_relation(root, source, "routed-aggregate-direct-active");
+    const auto root_to_bridge = add_relation(root, bridge, "routed-aggregate-root-bridge-active");
+    const auto bridge_to_source = add_relation(bridge, source, "routed-aggregate-bridge-source-active");
+    ASSERT_TRUE(direct_route) << (direct_route ? "" : direct_route.error().message);
+    ASSERT_TRUE(root_to_bridge) << (root_to_bridge ? "" : root_to_bridge.error().message);
+    ASSERT_TRUE(bridge_to_source) << (bridge_to_source ? "" : bridge_to_source.error().message);
+
+    const std::array fields{*field};
+    const auto aggregate = core::create_partial_type_aggregate_hypothesis_record({root, fields, scope});
+    ASSERT_TRUE(aggregate);
+    ASSERT_TRUE(store.add_hypothesis(*aggregate));
+    const std::array direct_relations{direct_route->first};
+    const std::array transitive_relations{root_to_bridge->first, bridge_to_source->first};
+    const auto direct_recipe = core::create_type_aggregate_support_derivation({*aggregate, fields, direct_relations});
+    const auto transitive_recipe =
+        core::create_type_aggregate_support_derivation({*aggregate, fields, transitive_relations});
+    ASSERT_TRUE(direct_recipe) << (direct_recipe ? "" : direct_recipe.error().message);
+    ASSERT_TRUE(transitive_recipe) << (transitive_recipe ? "" : transitive_recipe.error().message);
+    EXPECT_EQ(direct_recipe->conclusion, transitive_recipe->conclusion);
+    EXPECT_NE(direct_recipe->id, transitive_recipe->id);
+
+    const auto direct_registered = store.add_derivation(*direct_recipe);
+    const auto transitive_registered = store.add_derivation(*transitive_recipe);
+    ASSERT_TRUE(direct_registered) << (direct_registered ? "" : direct_registered.error().message);
+    ASSERT_TRUE(transitive_registered) << (transitive_registered ? "" : transitive_registered.error().message);
+    ASSERT_TRUE(store.activate(*direct_registered, core::SupportActivationId{"routed-aggregate-direct-recipe"}));
+    ASSERT_TRUE(
+        store.activate(*transitive_registered, core::SupportActivationId{"routed-aggregate-transitive-recipe"}));
+    const auto initially_eligible = store.eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(initially_eligible, aggregate->id), initially_eligible.end());
+
+    // Losing the direct edge invalidates only its recipe because the transitive proof remains independently grounded.
+    ASSERT_TRUE(store.withdraw(direct_route->second));
+    const auto after_direct_loss = store.eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(after_direct_loss, aggregate->id), after_direct_loss.end());
+
+    // Removing the last edge of the surviving route removes the aggregate until that exact relation is re-supported.
+    ASSERT_TRUE(store.withdraw(bridge_to_source->second));
+    const auto after_both_routes_lost = store.eligible_hypotheses();
+    EXPECT_EQ(std::ranges::find(after_both_routes_lost, aggregate->id), after_both_routes_lost.end());
+    const auto restored_relation_recipe = store.add_derivation(
+        core::DerivationRecord::create(bridge_to_source->first.id, "routed-aggregate-relation-restored.v1", {}, scope));
+    ASSERT_TRUE(restored_relation_recipe);
+    ASSERT_TRUE(store.activate(*restored_relation_recipe,
+                               core::SupportActivationId{"routed-aggregate-bridge-source-restored"}));
+    const auto after_restore = store.eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(after_restore, aggregate->id), after_restore.end());
 }
 
 /// Verifies proof cycles are rejected and stale dense handles cannot resolve after an epoch change.

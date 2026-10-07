@@ -20,6 +20,8 @@ export namespace recode::core {
 inline constexpr std::string_view struct_field_hypothesis_kind{"StructFieldHypothesis.v1"};
 /// Bounds the canonical JSON payload size accepted for one field candidate.
 inline constexpr std::size_t maximum_struct_field_hypothesis_payload_bytes{64U * 1024U};
+/// Versioned proof rule that transfers an unconditional field across exact pointee SameType evidence.
+inline constexpr std::string_view struct_field_same_type_lift_rule_version{"struct-field-same-type-lift.v1"};
 
 /// Stores one non-overflowing byte-range field proposal without treating the proposal as a selected declaration.
 struct StructFieldHypothesisPayload final {
@@ -61,6 +63,8 @@ struct StructFieldQueryOptions final {
     std::size_t maximum_routes_per_type{32U};
     /// Maximum endpoint/caller contexts traversed by one exact NodeRef query.
     std::size_t maximum_context_roots{64U};
+    /// Explicitly follows contextual SameType edges across successive callsites and preserves every edge context.
+    bool allow_context_composition{};
 };
 
 /// Associates one field candidate with an independently sufficient active proof recipe.
@@ -74,11 +78,19 @@ struct StructFieldSupport final {
     friend bool operator==(const StructFieldSupport&, const StructFieldSupport&) = default;
 };
 
+/// Carries a field proposal on a nominated type subject and the exact source/equality recipe that justifies it.
+struct StructFieldLiftInference final {
+    /// Stable field identity on the nominated subject, shared by equivalent independent lift sources.
+    HypothesisRecord hypothesis;
+    /// Exact AND-proof from one source field and one unconditional pointee equality proposition.
+    DerivationRecord derivation;
+};
+
 /// Associates one type-equivalence proof with the caller context under which that route is applicable.
 struct StructFieldTypeRoute final {
     /// Exact contextual scope inherited from the root endpoint or subject query.
     ConditionContextRef condition_context;
-    /// SameType conjunction and guards that connect the query root to the field's type subject.
+    /// SameType conjunction, per-edge call contexts, and guards connecting the root to the field's type subject.
     SameTypeProofRoute proof;
 
     /// Compares the route's applicability context, relation path, guard set, and precision.
@@ -110,14 +122,26 @@ struct StructFieldQueryPage final {
     std::size_t total_items{};
     /// Typed field candidates and their active support/provenance records.
     std::vector<StructFieldCandidate> fields;
-    /// False when SameType, route, NodeRef-context, or candidate bounds left part of the closure unexplored.
+    /// False when traversal or read-set fingerprint bounds prevent a complete reusable query result.
     bool complete{true};
-    /// Stable reason explaining an incomplete type/field enumeration.
+    /// False only when type/field traversal or the enumeration fingerprint itself was truncated; support-only
+    /// fingerprint limits do not make the enumerated field identity set incomplete.
+    bool enumeration_complete{true};
+    /// Stable reason explaining why traversal or a bounded completeness fingerprint is unavailable.
     std::optional<std::string> incomplete_reason;
+    /// Versioned fingerprint of the exact target, applicability inputs, candidates, proofs, and routes read by a query.
+    /// Identical across page offsets/limits and empty when traversal or bounded read-set serialization is incomplete.
+    std::optional<std::string> read_set_fingerprint;
+    /// Versioned fingerprint of the exact target, enumeration scope/context, and sorted field proposition identities.
+    /// Independent of active support recipes and SameType proof routes; absent when traversal or token serialization
+    /// cannot establish a complete enumeration identity.
+    std::optional<std::string> enumeration_fingerprint;
 };
 
 /// Hard maximum number of candidates emitted by a single graph-independent field query.
 inline constexpr std::size_t maximum_struct_field_query_candidates{100'000U};
+/// Hard per-buffer and aggregate route-key byte ceiling used to bound a field-query read-set fingerprint.
+inline constexpr std::size_t maximum_struct_field_query_fingerprint_bytes{8U * 1024U * 1024U};
 /// Hard maximum number of endpoint contexts one NodeRef field query may enumerate.
 inline constexpr std::size_t maximum_struct_field_query_context_roots{256U};
 
@@ -297,5 +321,41 @@ create_struct_field_hypothesis_record(StructFieldHypothesisPayload payload, Scop
 /// @param record Immutable hypothesis record supplied by a pinned registry snapshot.
 /// @return Success only when the kind, owner, payload, and stable subject agree; the registry verifies the digest.
 [[nodiscard]] Result<void> validate_struct_field_hypothesis_record(const HypothesisRecord& record);
+
+/// Bundles non-owning evidence for transferring a field to an explicitly nominated stable subject.
+/// The referenced inputs must outlive the synchronous derivation call; the helper stores no references after return.
+struct StructFieldLiftEvidence final {
+    /// Exact unguarded field proposition whose meaning is transferred from a graph-local subject.
+    const HypothesisRecord& source_field;
+    /// Exact SameType proposition joining the source pointee to the nominated pointee.
+    const HypothesisRecord& same_type_record;
+    /// Stable destination selected by explicit binding evidence; it must differ from the source field subject.
+    const SubjectRef& nominated_subject;
+};
+
+/// Bundles non-owning records needed to rederive a previously proposed field-lift recipe.
+/// The referenced inputs must outlive the synchronous validation call; no input is retained afterward.
+struct StructFieldLiftValidation final {
+    /// Immutable destination field proposition named by the recipe conclusion.
+    const HypothesisRecord& conclusion;
+    /// Proposed deterministic rule and exact AND-premise set to validate.
+    const DerivationRecord& derivation;
+    /// Exact source field proposition that contributes one proof premise.
+    const HypothesisRecord& source_field;
+    /// Exact SameType proposition that contributes the other proof premise.
+    const HypothesisRecord& same_type_record;
+};
+
+/// Transfers one unconditional field proposal across exact pointee equality without making either source graph an
+/// owner.
+/// @param evidence Non-owning source field, SameType binding, and nominated subject inputs.
+/// @return Destination field and independent proof recipe, or a diagnostic for guarded, contextual, or mismatched data.
+[[nodiscard]] Result<StructFieldLiftInference>
+derive_struct_field_same_type_lift(const StructFieldLiftEvidence& evidence);
+
+/// Re-derives and compares a field-lift recipe before a registry or project event log accepts it.
+/// @param validation Non-owning destination, recipe, source-field, and SameType records to verify.
+/// @return Success only when the lifted field and complete deterministic recipe match the supplied evidence.
+[[nodiscard]] Result<void> validate_struct_field_same_type_lift_derivation(const StructFieldLiftValidation& validation);
 
 } // namespace recode::core

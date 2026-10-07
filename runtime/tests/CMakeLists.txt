@@ -3,6 +3,7 @@ if(BUILD_TESTING)
     add_executable(recode_runtime_tests)
     target_sources(recode_runtime_tests PRIVATE
         FILE_SET cxx_modules TYPE CXX_MODULES FILES
+            hypothesis_field_lift_tests.cppm
             hypothesis_durability_tests.cppm
             hypothesis_report_contract_tests.cppm
             runtime_tests.cppm

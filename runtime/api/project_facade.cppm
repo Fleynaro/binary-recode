@@ -70,6 +70,73 @@ public:
         return session_->publish_hypothesis_events(events, expected);
     }
 
+    /// Transfers every supported unconditional field from one exact pointee subject to a stable nominated subject.
+    /// @param source Exact source interpretation whose fields will be copied through equality evidence.
+    /// @param nominated_subject Stable destination chosen by the caller, independent of component representatives.
+    /// @param same_type_id Active exact unguarded relation connecting the source and destination pointee subjects.
+    /// @param expected Expected project revision used to pin enumeration and publication.
+    /// @return Revision containing the independent lift recipes, or the existing revision for an idempotent replay.
+    /// @errors Returns a typed error when the binding is unsupported/incompatible or the pinned write cannot commit.
+    [[nodiscard]] core::Result<core::Revision> derive_and_publish_struct_field_lifts(
+        const core::TypeOccurrenceRef& source, const core::SubjectRef& nominated_subject,
+        const core::HypothesisId& same_type_id, std::optional<core::Revision> expected = std::nullopt) {
+        return session_->derive_and_publish_struct_field_lifts(source, nominated_subject, same_type_id, expected);
+    }
+
+    /// Collects a complete pinned field query into one supported partial aggregate candidate.
+    /// @param root Stable nominated type subject used to begin the SameType-aware field query.
+    /// @param scope Exact resource/history scope of the proposed aggregate and its members.
+    /// @param expected Expected project revision for optimistic concurrency.
+    /// @param selected_field_ids Optional exact alternative chosen from the revision-pinned field query; an empty
+    /// span retains the default all-supported-fields behavior.
+    /// @param explicit_union_member_groups Exact selected overlaps explicitly proposed as union alternatives.
+    /// @return Aggregate identity, member count, stable proof alternatives, query fingerprint, and publication
+    /// revision.
+    /// @errors Rejects selected IDs that are stale, unsafe, duplicated, unsupported, or overlapping outside one
+    /// explicit same-offset union group.
+    [[nodiscard]] core::Result<project::StructAggregatePublication> derive_and_publish_partial_struct_aggregate(
+        const core::SubjectRef& root, const core::ScopeRef& scope,
+        std::optional<core::Revision> expected = std::nullopt,
+        std::span<const core::HypothesisId> selected_field_ids = {},
+        std::span<const core::TypeAggregateUnionMemberGroup> explicit_union_member_groups = {}) {
+        return session_->derive_and_publish_partial_struct_aggregate(root, scope, expected, selected_field_ids,
+                                                                     explicit_union_member_groups);
+    }
+
+    /// Publishes a complete-structure candidate tied to the exact bounded enumeration visible at one revision.
+    /// @param root Stable nominated type subject used to enumerate and identify the layout.
+    /// @param scope Exact resource/history scope of the candidate and every member field.
+    /// @param expected Expected project revision used to pin enumeration and publication.
+    /// @param explicit_union_member_groups Caller-declared overlaps; every member must occur in the complete query.
+    /// @return Complete candidate identity, field count, proof alternatives, enumeration token, and committed revision.
+    [[nodiscard]] core::Result<project::StructAggregatePublication> derive_and_publish_complete_struct_aggregate(
+        const core::SubjectRef& root, const core::ScopeRef& scope,
+        std::optional<core::Revision> expected = std::nullopt,
+        std::span<const core::TypeAggregateUnionMemberGroup> explicit_union_member_groups = {}) {
+        return session_->derive_and_publish_complete_struct_aggregate(root, scope, expected,
+                                                                      explicit_union_member_groups);
+    }
+
+    /// Recomputes the membership-only fingerprint for a complete candidate against one pinned project revision.
+    /// @param aggregate_id Immutable aggregate identity to inspect.
+    /// @return Partial, current, stale, or unavailable status without changing project history.
+    [[nodiscard]] core::Result<project::StructAggregateCurrentness>
+    struct_aggregate_currentness(const core::HypothesisId& aggregate_id) const {
+        return session_->struct_aggregate_currentness(aggregate_id);
+    }
+
+    /// Records a user's stable type name, exact SameType declaration, and every eligible field lift atomically.
+    /// @param source_field_id Currently supported field selected by the user as the source interpretation.
+    /// @param type_name Explicit display name that determines the durable user type subject.
+    /// @param operation_id Stable command identity used to make RPC retries idempotent.
+    /// @param expected Expected hypothesis-list revision for optimistic concurrency.
+    /// @return Bounded nomination summary with the committed revision and number of lifted fields.
+    [[nodiscard]] core::Result<project::StructFieldNominationPublication>
+    nominate_struct_fields(const core::HypothesisId& source_field_id, std::string_view type_name,
+                           const core::OperationId& operation_id, std::optional<core::Revision> expected) {
+        return session_->nominate_struct_fields(source_field_id, type_name, operation_id, expected);
+    }
+
     /// Publishes one candidate's matching native High CFG and DFG with exact owners and support recipes.
     /// @param candidate_id Supported FunctionBodyHypothesis.v1 owning all graph-local identifiers.
     /// @param decompilation Complete candidate decompilation carrying native topology and SSA provenance.

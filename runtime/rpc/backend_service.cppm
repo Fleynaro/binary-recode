@@ -185,6 +185,12 @@ public:
             return function_rpc_service().hypothesis_candidates(params);
         if (method == "hypothesis/list")
             return function_rpc_service().hypothesis_list(params);
+        if (method == "hypothesis/field/nominate")
+            return function_rpc_service().hypothesis_field_nominate(params);
+        if (method == "hypothesis/aggregate/build")
+            return function_rpc_service().hypothesis_aggregate_build(params);
+        if (method == "hypothesis/aggregate/currentness")
+            return function_rpc_service().hypothesis_aggregate_currentness(params);
         if (method == "instructions/get")
             return function_rpc_service().instructions_get(params);
         if (method == "decompiler/get")

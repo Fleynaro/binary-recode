@@ -101,6 +101,38 @@ TEST(CoreEventTest, HypothesisEventsRoundTripRecordsAndSupportLifecycle) {
     EXPECT_EQ(proposition.identity.payload_key, (std::string{"a\0;b=\n", 6}));
 }
 
+/// Verifies aggregate events require a typed payload and exact owners, rejecting complete claims without a token.
+TEST(CoreEventTest, AggregateEventRequiresTypedPartialPayloadAndExactFieldOwners) {
+    const SubjectRef root{"type-root:event-layout"};
+    const ScopeRef scope{"resource:event-layout"};
+    const auto field = create_struct_field_hypothesis_record(
+        StructFieldHypothesisPayload{root, 0x10U, 4U, std::nullopt, std::nullopt, GuardPrecision::exact, {}}, scope);
+    ASSERT_TRUE(field);
+    const std::array fields{*field};
+    const auto aggregate = create_partial_type_aggregate_hypothesis_record({root, fields, scope});
+    ASSERT_TRUE(aggregate);
+
+    const auto event =
+        events::hypothesis_recorded(ProjectId{"aggregate-project"}, *aggregate, CorrelationId{"aggregate-correlation"});
+    ASSERT_TRUE(event) << (event ? "" : event.error().message);
+    const auto decoded =
+        events::decode_hypothesis_event_payload(event->event_type, event->schema_version, event->payload);
+    ASSERT_TRUE(decoded);
+    const auto* restored = std::get_if<HypothesisRecord>(&*decoded);
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->id, aggregate->id);
+    EXPECT_TRUE(std::ranges::equal(restored->identity.required_references, std::array{field->id}));
+
+    auto incomplete = aggregate->identity;
+    incomplete.payload_key =
+        R"({"version":1,"layoutKind":"structure","completeness":"completeEnumeration","fieldHypothesisIds":["hyp-sha256-v1-field"]})";
+    incomplete.required_references = {HypothesisId{"hyp-sha256-v1-field"}};
+    const auto forged = HypothesisRecord::create(std::move(incomplete));
+    const auto rejected_event =
+        events::hypothesis_recorded(ProjectId{"aggregate-project"}, forged, CorrelationId{"aggregate-correlation"});
+    EXPECT_FALSE(rejected_event.has_value());
+}
+
 /// Verifies invalid typed body candidates are rejected while still in the draft factory, before an event can be
 /// appended and later make project replay fail.
 TEST(CoreEventTest, HypothesisEventFactoryRejectsMismatchedFunctionBodySubject) {

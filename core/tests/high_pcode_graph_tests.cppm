@@ -248,10 +248,11 @@ make_entry_pointer_across_call_fixture(bool include_raw_copy, bool declare_saved
     decompilation.high_control_flow_blocks.push_back(DecompilationHighControlFlowBlock{0U, "ram", entry_address});
     const auto call_opcode = indirect_call ? PcodeOpcode::call_ind : PcodeOpcode::call;
     const auto call_opcode_name = indirect_call ? "CALLIND" : "CALL";
+    // High INDIRECT uses this iop value as a stable graph-local reference to the preceding CALL operation.
     decompilation.varnode_provenance = {
         {0U, "const", 0x3000U, 8U, std::nullopt, {}, {}},
         {1U, "register", 8U, 8U, std::nullopt, "param_1", {}},
-        {2U, "iop", indirect_call_address, 8U, std::nullopt, {}, {}},
+        {2U, "iop", indirect_call_address, 8U, std::nullopt, {}, {}, 10U},
         {3U, "register", 24U, 8U, 11U, "param_1", {}},
         {4U, "const", 0x10U, 8U, std::nullopt, {}, {}},
         {5U, "unique", 0x80U, 8U, 12U, "effective_address", {}},
@@ -1576,6 +1577,10 @@ TEST(HighPcodeGraph, CreatesDeterministicOwnedHypothesesForOneNativeExport) {
     EXPECT_EQ(first->export_fingerprint, transient_pointer_export->export_fingerprint);
     const auto normalized_dfg = decode_function_data_flow_graph_payload(first->data_flow.identity.payload_key);
     ASSERT_TRUE(normalized_dfg);
+    EXPECT_EQ(first->data_flow.identity.payload_key.find("\"referencedOperation\":null"), std::string::npos)
+        << "An absent optional iop relation must not perturb the canonical payload or DFG identity";
+    EXPECT_NE(first->data_flow.identity.payload_key.find("\"referencedOperation\":41"), std::string::npos)
+        << "A real iop-to-operation relation must remain part of the canonical DFG proposition";
     for (const auto id : {5U, 6U, 7U}) {
         const auto value = std::ranges::find(normalized_dfg->values, id, &HighPcodeValue::id);
         ASSERT_NE(value, normalized_dfg->values.end());

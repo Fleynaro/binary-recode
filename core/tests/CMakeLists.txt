@@ -13,6 +13,7 @@ if(BUILD_TESTING)
             condition_expression_tests.cppm
             type_relation_tests.cppm
             struct_field_tests.cppm
+            type_aggregate_tests.cppm
             pcode_semantics_tests.cppm
     )
     target_link_libraries(core_domain_tests PRIVATE ReCode::Core GTest::gtest_main)

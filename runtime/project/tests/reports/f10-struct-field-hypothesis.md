@@ -1,6 +1,6 @@
 # Native no-prototype F10 structure-field candidate
 
-The source-built PE has a function-entry counter update at `+0x18` plus a call-context field with two volatile reads and one write at `+0x20`. No source prototype, field declaration, or member type is seeded.
+The source-built PE has a function-entry counter update at `+0x18`, a caller-side counter read at `+0x18`, plus a call-context field with two volatile reads and one write at `+0x20`. No source prototype, field declaration, or member type is seeded.
 
 ## Before
 
@@ -44,7 +44,8 @@ The source-built PE has a function-entry counter update at `+0x18` plus a call-c
 | Target | Expected and observed result |
 |---|---|
 | `type/fields(endpoint)` | same field, remaining live support: yes |
-| `type/fields(NodeRef)` | caller contexts retained as separate fields: yes |
+| `type/fields(NodeRef)` | distinct supported field propositions retained: yes |
+| Caller entry → callee field | both exact SameType proofs retained: yes |
 | Different caller context | field excluded: yes |
 
 ## Rejection and replay delta

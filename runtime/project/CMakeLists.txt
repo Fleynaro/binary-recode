@@ -29,6 +29,10 @@ target_link_libraries(recode_runtime_project PUBLIC
     ReCode::Analyzer
 )
 target_compile_features(recode_runtime_project PUBLIC cxx_std_23)
+if(MSVC)
+    # The project session owns a large inline module interface; this format limit is required for its generated object.
+    target_compile_options(recode_runtime_project PRIVATE /bigobj)
+endif()
 if(DEFINED ENV{RECODE_SOURCE_ROOT})
     file(TO_CMAKE_PATH "$ENV{RECODE_SOURCE_ROOT}/services/sleigh/specifications" RECODE_SLEIGH_RUNTIME_SPECIFICATION_DIR)
     target_compile_definitions(recode_runtime_project PUBLIC

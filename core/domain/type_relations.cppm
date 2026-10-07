@@ -49,6 +49,28 @@ struct TypeOccurrenceRef final {
     friend auto operator<=>(const TypeOccurrenceRef&, const TypeOccurrenceRef&) = default;
 };
 
+/// Names the versioned prefix used for stable user-nominated type subjects.
+inline constexpr std::string_view user_type_subject_prefix{"user-type.v1:"};
+/// Bounds a user-entered type name before it becomes part of a durable subject identity.
+inline constexpr std::size_t user_type_subject_max_name_bytes{256U};
+
+/// Creates a deterministic semantic anchor for one explicitly named user type.
+/// @param name User-supplied type name; it must be trimmed, nonempty, bounded, and free of ASCII control bytes.
+/// @return Collision-safe stable subject identity, or an input diagnostic for an invalid name.
+[[nodiscard]] inline Result<SubjectRef> user_named_type_subject(std::string_view name) {
+    const auto ascii_space = [](unsigned char value) {
+        return value == ' ' || value == '\t' || value == '\n' || value == '\r' || value == '\f' || value == '\v';
+    };
+    if (name.empty() || name.size() > user_type_subject_max_name_bytes || ascii_space(name.front()) ||
+        ascii_space(name.back()) ||
+        std::ranges::any_of(name, [](unsigned char value) { return value < 0x20U || value == 0x7fU; }))
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "A user-nominated type name must be trimmed, nonempty, at most 256 bytes, and contain no control bytes",
+            "Enter a short stable type name such as `PlayerState` or `engine::Entity`."));
+    return SubjectRef{std::string{user_type_subject_prefix} + std::to_string(name.size()) + ":" + std::string{name}};
+}
+
 /// Creates a type-subject anchor for one exact graph-local SSA value without conflating equal local IDs across DFGs.
 /// @param node Exact graph owner and local value identity to name.
 /// @return Length-framed stable subject suitable for a value-level SameType proposition.
@@ -94,18 +116,24 @@ struct SupportedSameTypeRelation final {
 struct SameTypeQueryOptions final {
     /// Scope requested by the caller; project-wide evidence uses an empty scope.
     ScopeRef scope;
-    /// Guarded and callsite-scoped relations are traversable only when their declared context matches this exact value.
+    /// Exact starting context for contextual routes; later callsite contexts are allowed only when explicit composition
+    /// is enabled.
     ConditionContextRef condition_context;
     /// Maximum total path states admitted to the queue and traversal before returning a partial view.
     std::size_t maximum_states{4096U};
     /// Maximum alternate proof routes retained for one reachable occurrence.
     std::size_t maximum_routes_per_target{32U};
+    /// Allows a route to cross exact contextual relations at successive stable subjects while retaining each context.
+    bool allow_context_composition{};
 };
 
 /// Retains one AND-route through SameType hypotheses without flattening its alternate routes into a component claim.
 struct SameTypeProofRoute final {
     /// Ordered immutable relation IDs whose conjunction establishes this one route.
     std::vector<HypothesisId> relation_ids;
+    /// Context of each corresponding relation, parallel to `relation_ids`; empty entries preserve context-insensitive
+    /// proof steps rather than replacing them with the route's neighboring callsite context.
+    std::vector<ConditionContextRef> relation_contexts;
     /// Exact guard IDs conjoined along this route; an empty vector is unconditional within the requested scope.
     std::vector<ConditionExpressionId> guard_expressions;
     /// Weakest precision among every relation on this route.
@@ -402,6 +430,8 @@ query_same_type_relations(const TypeOccurrenceRef& source, const SameTypeQueryOp
         std::vector<TypeOccurrenceRef> visited;
         /// Ordered relation IDs and guards accumulated by conjunction along this route.
         SameTypeProofRoute route;
+        /// Whether this route has matched the requested starting context, once it reaches a contextual edge.
+        bool start_context_satisfied{};
     };
     std::map<TypeOccurrenceRef, std::vector<Adjacent>> adjacency;
     std::map<HypothesisId, const SupportedSameTypeRelation*> unique_relations;
@@ -421,7 +451,7 @@ query_same_type_relations(const TypeOccurrenceRef& source, const SameTypeQueryOp
             continue;
         if (!relation.scope.empty() && relation.scope != options.scope)
             continue;
-        if (!relation.payload.condition_context.empty() &&
+        if (!relation.payload.condition_context.empty() && !options.allow_context_composition &&
             relation.payload.condition_context != options.condition_context)
             continue;
         if (relation.payload.left != relation.payload.right) {
@@ -453,7 +483,7 @@ query_same_type_relations(const TypeOccurrenceRef& source, const SameTypeQueryOp
     };
     std::map<TypeOccurrenceRef, std::vector<SameTypeProofRoute>> routes_by_target;
     std::deque<PathState> pending;
-    pending.push_back(PathState{source, {source}, {}});
+    pending.push_back(PathState{source, {source}, {}, options.condition_context.empty()});
     std::size_t states_admitted{1U};
     SameTypeQueryResult result;
     while (!pending.empty()) {
@@ -469,10 +499,18 @@ query_same_type_relations(const TypeOccurrenceRef& source, const SameTypeQueryOp
         if (adjacent == adjacency.end())
             continue;
         for (const auto& edge : adjacent->second) {
+            // Context composition starts at the caller's requested context, then crosses later callsites only after
+            // the proof route reaches the next stable type subject. The context of every traversed edge stays in the
+            // route, so this mode never rewrites a path into one context-free component claim.
+            const auto& edge_context = edge.relation->payload.condition_context;
+            if (options.allow_context_composition && !edge_context.empty() && !state.start_context_satisfied &&
+                !options.condition_context.empty() && edge_context != options.condition_context)
+                continue;
             if (std::ranges::find(state.visited, edge.target) != state.visited.end())
                 continue;
             SameTypeProofRoute route = state.route;
             route.relation_ids.push_back(edge.relation->hypothesis_id);
+            route.relation_contexts.push_back(edge.relation->payload.condition_context);
             if (edge.relation->payload.guard_expression)
                 route.guard_expressions.push_back(*edge.relation->payload.guard_expression);
             std::ranges::sort(route.guard_expressions);
@@ -508,7 +546,8 @@ query_same_type_relations(const TypeOccurrenceRef& source, const SameTypeQueryOp
             // Every alternative branches from the same prefix, so preserve that prefix for later neighbors.
             auto visited = state.visited;
             visited.push_back(edge.target);
-            pending.push_back(PathState{edge.target, std::move(visited), std::move(route)});
+            pending.push_back(PathState{edge.target, std::move(visited), std::move(route),
+                                        state.start_context_satisfied || !edge_context.empty()});
             ++states_admitted;
         }
     }

@@ -944,9 +944,8 @@ protected:
     inline static std::uint32_t reopen_count_{};
 };
 
-/// Verifies that a native function-entry field appears in function scope through evidence, even though it has no
-/// owners.
-TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedStructFieldEvidence) {
+/// Verifies native field evidence stays discoverable, converges across DFGs, and admits only explicit union layouts.
+TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedFieldAndSupportsUserNomination) {
     const std::filesystem::path fixture{RECODE_RUNTIME_RPC_HYPOTHESIS_FIXTURE_PATH};
     ASSERT_TRUE(std::filesystem::is_regular_file(fixture)) << "The no-PDB hypothesis F01 fixture was not built";
     const auto project_root = std::filesystem::temp_directory_path() /
@@ -974,14 +973,21 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedSt
 
     const auto workspace = field_service.handle("workspace/load", object({}));
     std::optional<std::string> field_function_id;
+    std::optional<std::string> callee_function_id;
+    std::optional<std::string> union_function_id;
     for (const auto& function : workspace.at("functions").array()) {
         const auto detail = field_service.handle("function/get", object({{"functionId", function.at("id").string()}}));
         if (detail.at("name").string() == "hypothesis_f01_entry_field") {
             field_function_id = function.at("id").string();
-            break;
         }
+        if (detail.at("name").string() == "hypothesis_f10_callee")
+            callee_function_id = function.at("id").string();
+        if (detail.at("name").string() == "hypothesis_f10_union_fields")
+            union_function_id = function.at("id").string();
     }
     ASSERT_TRUE(field_function_id) << "The exported F01 entry-pointer function was not discovered";
+    ASSERT_TRUE(callee_function_id) << "The independent F10 callee entry-field function was not discovered";
+    ASSERT_TRUE(union_function_id) << "The exported same-offset union-observation function was not discovered";
     const auto candidates = field_service.handle("function/candidates", object({{"functionId", *field_function_id}}));
     // The field fixture is explicitly uncalled; choose its independently discovered eligible body candidate.
     const auto selected_candidate = std::ranges::find_if(
@@ -993,6 +999,30 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedSt
     ASSERT_TRUE(decompiled.at("graphHypotheses").is_object());
     const auto dfg_id = decompiled.at("graphHypotheses").at("dataFlowId").string();
 
+    const auto callee_candidates =
+        field_service.handle("function/candidates", object({{"functionId", *callee_function_id}}));
+    const auto selected_callee_candidate =
+        std::ranges::find_if(callee_candidates.at("candidates").array(),
+                             [](const auto& candidate) { return candidate.at("eligible").boolean(); });
+    ASSERT_NE(selected_callee_candidate, callee_candidates.at("candidates").array().end());
+    const auto callee_decompiled = field_service.handle(
+        "decompiler/candidateGet", object({{"candidateId", selected_callee_candidate->at("candidateId").string()}}));
+    ASSERT_EQ(callee_decompiled.at("status").string(), "complete");
+    ASSERT_TRUE(callee_decompiled.at("graphHypotheses").is_object());
+    const auto callee_dfg_id = callee_decompiled.at("graphHypotheses").at("dataFlowId").string();
+
+    const auto union_candidates =
+        field_service.handle("function/candidates", object({{"functionId", *union_function_id}}));
+    const auto selected_union_candidate =
+        std::ranges::find_if(union_candidates.at("candidates").array(),
+                             [](const auto& candidate) { return candidate.at("eligible").boolean(); });
+    ASSERT_NE(selected_union_candidate, union_candidates.at("candidates").array().end());
+    const auto union_decompiled = field_service.handle(
+        "decompiler/candidateGet", object({{"candidateId", selected_union_candidate->at("candidateId").string()}}));
+    ASSERT_EQ(union_decompiled.at("status").string(), "complete");
+    ASSERT_TRUE(union_decompiled.at("graphHypotheses").is_object());
+    const auto union_dfg_id = union_decompiled.at("graphHypotheses").at("dataFlowId").string();
+
     // Fetch one bounded function-scope page, carrying only a validated continuation cursor when present.
     // @param cursor Optional cursor returned by the preceding hypothesis/list page.
     // @return The RPC response for this candidate's function-scoped hypothesis list.
@@ -1000,6 +1030,18 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedSt
         JsonValue::Object request{
             {"scope",
              object({{"type", "function"}, {"functionHypothesisId", selected_candidate->at("candidateId").string()}})},
+            {"pageSize", std::int64_t{48}}};
+        if (cursor)
+            request.emplace("cursor", std::string{*cursor});
+        return field_service.handle("hypothesis/list", JsonValue{std::move(request)});
+    };
+    /// Retrieves a bounded function-scoped hypothesis page for the second independent native source.
+    /// @param cursor Optional continuation returned by the preceding callee hypothesis-list page.
+    /// @return One pinned list page for the exact F10 body candidate.
+    const auto request_callee_list_page = [&](std::optional<std::string_view> cursor) {
+        JsonValue::Object request{
+            {"scope", object({{"type", "function"},
+                              {"functionHypothesisId", selected_callee_candidate->at("candidateId").string()}})},
             {"pageSize", std::int64_t{48}}};
         if (cursor)
             request.emplace("cursor", std::string{*cursor});
@@ -1033,6 +1075,32 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedSt
         std::ranges::any_of(evidence_references, [&](const auto& reference) { return reference.string() == dfg_id; }));
     EXPECT_TRUE(field_row->at("ownerDepth").is_null());
 
+    auto callee_list_page = request_callee_list_page(std::nullopt);
+    std::optional<JsonValue> callee_field_row;
+    // Find the F10 +0x18 field across every bounded page so a preceding graph record cannot mask it.
+    for (;;) {
+        for (const auto& row : callee_list_page.at("items").array()) {
+            if (!row.at("kind").string().starts_with("StructFieldHypothesis"))
+                continue;
+            const auto payload = core::decode_struct_field_hypothesis_payload(
+                decode_base64_page(row.at("payloadPreviewBase64").string()));
+            if (payload && payload->byte_offset == 0x18U && payload->storage_width_bytes == 4U &&
+                !payload->guard_expression && payload->condition_context.empty() &&
+                payload->guard_precision == core::GuardPrecision::exact) {
+                callee_field_row = row;
+                break;
+            }
+        }
+        if (callee_field_row || callee_list_page.at("nextCursor").is_null())
+            break;
+        callee_list_page = request_callee_list_page(callee_list_page.at("nextCursor").string());
+    }
+    ASSERT_TRUE(callee_field_row) << "The independent F10 native graph did not expose its four-byte +0x18 field";
+    ASSERT_NE(callee_field_row->at("hypothesisId").string(), field_row->at("hypothesisId").string());
+    ASSERT_NE(callee_field_row->at("subject").string(), field_row->at("subject").string());
+    EXPECT_TRUE(std::ranges::any_of(callee_field_row->at("scopeEvidenceReferences").array(),
+                                    [&](const auto& reference) { return reference.string() == callee_dfg_id; }));
+
     std::ostringstream report;
     report << "# HYP-RPC-LIST-FIELD-01: function list includes field evidence\n\n"
            << "An exported, uncalled no-PDB function reads and stores a four-byte value at `param_1 + 0x18`. The field "
@@ -1057,6 +1125,474 @@ TEST(BackendServiceHypothesisListIntegrationTest, FunctionScopeIncludesUnownedSt
            << "The row remains a type-unknown observation. Its proof-evidence link makes it visible in the selected "
               "function's exploration view without converting that link into a mandatory owner.\n";
     expect_hypothesis_rpc_report("function-list-field-evidence", report.str());
+
+    const auto old_revision = field_list_page.at("revision").integer();
+    const auto nomination_params = object({{"sourceFieldHypothesisId", field_row->at("hypothesisId").string()},
+                                           {"typeName", "rpc::F01Root"},
+                                           {"operationId", "rpc-test-nomination:f01-1"},
+                                           {"expectedRevision", old_revision}});
+    const auto nomination = field_service.handle("hypothesis/field/nominate", nomination_params);
+    EXPECT_EQ(nomination.at("typeName").string(), "rpc::F01Root");
+    EXPECT_FALSE(nomination.at("typeSubject").string().empty());
+    EXPECT_EQ(nomination.at("liftedFieldCount").integer(), 1);
+    EXPECT_FALSE(nomination.at("alreadyApplied").boolean());
+    EXPECT_GT(nomination.at("revision").integer(), old_revision);
+
+    // The exact retried action remains a no-op even though the project revision advanced when it first committed.
+    const auto replay = field_service.handle("hypothesis/field/nominate", nomination_params);
+    EXPECT_TRUE(replay.at("alreadyApplied").boolean());
+    EXPECT_EQ(replay.at("liftedFieldCount").integer(), 0);
+    EXPECT_EQ(replay.at("revision").integer(), nomination.at("revision").integer());
+
+    // A distinct stale command must fail before appending either a user equality root or a field-lift prefix.
+    auto stale_params = nomination_params.object();
+    stale_params.insert_or_assign("operationId", JsonValue{"rpc-test-nomination:f01-stale"});
+    expect_rpc_error([&] { return field_service.handle("hypothesis/field/nominate", JsonValue{stale_params}); }, -32009,
+                     "hypothesis list changed");
+    const auto after_stale_nomination = request_list_page(std::nullopt);
+    EXPECT_EQ(after_stale_nomination.at("revision").integer(), nomination.at("revision").integer());
+
+    const auto nominated_subject = core::user_named_type_subject("rpc::F01Root");
+    ASSERT_TRUE(nominated_subject);
+    const auto request_named_subject_page = [&](std::optional<std::string_view> cursor) {
+        JsonValue::Object request{{"scope", object({{"type", "subject"}, {"subject", nominated_subject->value()}})},
+                                  {"pageSize", std::int64_t{48}}};
+        if (cursor)
+            request.emplace("cursor", std::string{*cursor});
+        return field_service.handle("hypothesis/list", JsonValue{std::move(request)});
+    };
+    auto named_subject_page = request_named_subject_page(std::nullopt);
+    std::optional<JsonValue> first_nominated_counter;
+    for (const auto& row : named_subject_page.at("items").array()) {
+        if (!row.at("kind").string().starts_with("StructFieldHypothesis"))
+            continue;
+        const auto payload =
+            core::decode_struct_field_hypothesis_payload(decode_base64_page(row.at("payloadPreviewBase64").string()));
+        if (payload && payload->byte_offset == 0x18U && payload->storage_width_bytes == 4U)
+            first_nominated_counter = row;
+    }
+    ASSERT_TRUE(first_nominated_counter) << "The first UI nomination did not publish its named +0x18 field";
+    EXPECT_EQ(first_nominated_counter->at("supportRecipeCount").integer(), 1);
+
+    // This analyzer fixture contains overlapping field observations; the aggregate layer must preserve that
+    // uncertainty instead of silently choosing a width or inventing a union representation.
+    expect_rpc_error(
+        [&] {
+            return field_service.handle("hypothesis/aggregate/build",
+                                        object({{"rootSubject", nomination.at("typeSubject").string()},
+                                                {"scope", field_row->at("scope").string()},
+                                                {"completeness", "partial"},
+                                                {"expectedRevision", nomination.at("revision").integer()}}));
+        },
+        -32602, "Overlapping field observations");
+    const auto after_rejected_aggregate = request_list_page(std::nullopt);
+    EXPECT_EQ(after_rejected_aggregate.at("revision").integer(), nomination.at("revision").integer());
+
+    expect_rpc_error(
+        [&] {
+            return field_service.handle("hypothesis/aggregate/build",
+                                        object({{"rootSubject", nomination.at("typeSubject").string()},
+                                                {"scope", field_row->at("scope").string()},
+                                                {"completeness", "complete"}}));
+        },
+        -32602, "expectedRevision is required");
+    expect_rpc_error(
+        [&] {
+            return field_service.handle("hypothesis/aggregate/currentness",
+                                        object({{"aggregateHypothesisId", "hyp:not-an-aggregate"}}));
+        },
+        -32000, "not a registered aggregate candidate");
+
+    // A malformed completeness mode is rejected before it can append a partial candidate or claim.
+    expect_rpc_error(
+        [&] {
+            return field_service.handle("hypothesis/aggregate/build",
+                                        object({{"rootSubject", nomination.at("typeSubject").string()},
+                                                {"scope", field_row->at("scope").string()},
+                                                {"completeness", "unknown"},
+                                                {"expectedRevision", nomination.at("revision").integer()}}));
+        },
+        -32602, "completeness must be partial or complete");
+
+    // A second UI action names a different function's same offset/width field with the same stable type label.
+    // This must add an independent proof route to the existing field identity instead of making a duplicate field.
+    const auto second_nomination_params =
+        object({{"sourceFieldHypothesisId", callee_field_row->at("hypothesisId").string()},
+                {"typeName", "rpc::F01Root"},
+                {"operationId", "rpc-test-nomination:f10-1"},
+                {"expectedRevision", nomination.at("revision").integer()}});
+    const auto second_nomination = field_service.handle("hypothesis/field/nominate", second_nomination_params);
+    EXPECT_EQ(second_nomination.at("typeName").string(), "rpc::F01Root");
+    EXPECT_EQ(second_nomination.at("liftedFieldCount").integer(), 2);
+    EXPECT_FALSE(second_nomination.at("alreadyApplied").boolean());
+    EXPECT_GT(second_nomination.at("revision").integer(), nomination.at("revision").integer());
+
+    named_subject_page = request_named_subject_page(std::nullopt);
+    std::vector<JsonValue> named_fields;
+    for (;;) {
+        for (const auto& row : named_subject_page.at("items").array()) {
+            if (row.at("kind").string().starts_with("StructFieldHypothesis"))
+                named_fields.push_back(row);
+        }
+        if (named_subject_page.at("nextCursor").is_null())
+            break;
+        named_subject_page = request_named_subject_page(named_subject_page.at("nextCursor").string());
+    }
+    std::optional<JsonValue> merged_counter;
+    bool callee_value_field_found{};
+    for (const auto& row : named_fields) {
+        const auto payload =
+            core::decode_struct_field_hypothesis_payload(decode_base64_page(row.at("payloadPreviewBase64").string()));
+        ASSERT_TRUE(payload) << (payload ? "" : payload.error().message);
+        if (payload->byte_offset == 0x18U && payload->storage_width_bytes == 4U)
+            merged_counter = row;
+        if (payload->byte_offset == 0x20U && payload->storage_width_bytes == 4U)
+            callee_value_field_found = true;
+    }
+    ASSERT_TRUE(merged_counter);
+    EXPECT_EQ(named_fields.size(), 2U)
+        << "Same offset/width fields from two function graphs must share one proposition";
+    EXPECT_EQ(merged_counter->at("hypothesisId").string(), first_nominated_counter->at("hypothesisId").string());
+    EXPECT_EQ(merged_counter->at("supportRecipeCount").integer(), 2);
+    EXPECT_TRUE(callee_value_field_found) << "The second native graph's independent +0x20 field must also be lifted";
+
+    const auto merged_explanation = field_service.handle(
+        "hypothesis/explain",
+        object({{"hypothesisId", merged_counter->at("hypothesisId").string()}, {"maxRecipes", std::int64_t{8}}}));
+    ASSERT_EQ(merged_explanation.at("totalRecipes").integer(), 2);
+    /// Checks that one exact native field appears in a lifted support recipe.
+    /// @param premises Ordered premise IDs from one direct explanation recipe.
+    /// @param expected Stable ID of a source field produced by one independent DFG.
+    /// @return Whether the recipe cites that exact source field.
+    const auto includes_premise = [](const JsonValue::Array& premises, std::string_view expected) {
+        return std::ranges::any_of(premises, [&](const auto& premise) { return premise.string() == expected; });
+    };
+    bool f01_route_found{};
+    bool f10_route_found{};
+    for (const auto& recipe : merged_explanation.at("recipes").array()) {
+        const auto& premises = recipe.at("premises").array();
+        EXPECT_EQ(premises.size(), 2U) << "Each independent lift must retain its exact field and SameType premises";
+        f01_route_found = f01_route_found || includes_premise(premises, field_row->at("hypothesisId").string());
+        f10_route_found = f10_route_found || includes_premise(premises, callee_field_row->at("hypothesisId").string());
+    }
+    EXPECT_TRUE(f01_route_found);
+    EXPECT_TRUE(f10_route_found);
+
+    // The broad query still contains competing field observations, but a caller-selected exact subset can be
+    // published through the same real RPC path without erasing the alternatives it did not choose.
+    const auto selected_partial_params = object({
+        {"rootSubject", nominated_subject->value()},
+        {"scope", field_row->at("scope").string()},
+        {"completeness", "partial"},
+        {"expectedRevision", second_nomination.at("revision").integer()},
+        {"fieldHypothesisIds", JsonValue::Array{JsonValue{merged_counter->at("hypothesisId").string()}}},
+    });
+    const auto selected_partial = field_service.handle("hypothesis/aggregate/build", selected_partial_params);
+    EXPECT_EQ(selected_partial.at("fieldCount").integer(), 1);
+    EXPECT_EQ(selected_partial.at("completeness").string(), "partial");
+    EXPECT_EQ(selected_partial.at("unionGroupCount").integer(), 0);
+    EXPECT_FALSE(selected_partial.at("alreadyApplied").boolean());
+    EXPECT_GT(selected_partial.at("revision").integer(), second_nomination.at("revision").integer());
+
+    // Empty partial selections are rejected before field enumeration or publication.
+    expect_rpc_error(
+        [&] {
+            return field_service.handle("hypothesis/aggregate/build",
+                                        object({{"rootSubject", nominated_subject->value()},
+                                                {"scope", field_row->at("scope").string()},
+                                                {"completeness", "partial"},
+                                                {"expectedRevision", selected_partial.at("revision").integer()},
+                                                {"fieldHypothesisIds", JsonValue::Array{}}}));
+        },
+        -32602, "nonempty array");
+    // A union group cannot pull in a field alternative the caller left out of its explicit selection.
+    expect_rpc_error(
+        [&] {
+            return field_service.handle(
+                "hypothesis/aggregate/build",
+                object(
+                    {{"rootSubject", nominated_subject->value()},
+                     {"scope", field_row->at("scope").string()},
+                     {"completeness", "partial"},
+                     {"expectedRevision", selected_partial.at("revision").integer()},
+                     {"fieldHypothesisIds", JsonValue::Array{JsonValue{merged_counter->at("hypothesisId").string()}}},
+                     {"unionMemberGroups", JsonValue::Array{JsonValue{JsonValue::Array{
+                                               JsonValue{merged_counter->at("hypothesisId").string()},
+                                               JsonValue{callee_field_row->at("hypothesisId").string()}}}}}}));
+        },
+        -32602, "must also appear in fieldHypothesisIds");
+    // A complete claim may now carry a caller-declared group, but that group is checked against the full pinned query.
+    // The native fixture below exercises a successful complete request; this shared-scope request may still be
+    // rejected for other overlapping observations that its one group does not cover.
+    expect_rpc_error(
+        [&] {
+            return field_service.handle(
+                "hypothesis/aggregate/build",
+                object({{"rootSubject", nominated_subject->value()},
+                        {"scope", field_row->at("scope").string()},
+                        {"completeness", "complete"},
+                        {"expectedRevision", selected_partial.at("revision").integer()},
+                        {"fieldHypothesisIds",
+                         JsonValue::Array{JsonValue{merged_counter->at("hypothesisId").string()}}}}));
+        },
+        -32602, "only for partial aggregates");
+
+    auto selected_replay_params = selected_partial_params.object();
+    selected_replay_params.insert_or_assign("expectedRevision", JsonValue{selected_partial.at("revision").integer()});
+    const auto selected_replay = field_service.handle("hypothesis/aggregate/build", JsonValue{selected_replay_params});
+    EXPECT_TRUE(selected_replay.at("alreadyApplied").boolean());
+    EXPECT_EQ(selected_replay.at("aggregateHypothesisId").string(),
+              selected_partial.at("aggregateHypothesisId").string());
+    EXPECT_EQ(selected_replay.at("revision").integer(), selected_partial.at("revision").integer());
+
+    /// Reads one bounded function-list page for the native same-offset field fixture.
+    /// @param cursor Optional continuation from the preceding page in this exact function snapshot.
+    /// @return A function-scoped hypothesis page for the uncalled four-byte/eight-byte reader.
+    const auto request_union_list_page = [&](std::optional<std::string_view> cursor) {
+        JsonValue::Object request{
+            {"scope", object({{"type", "function"},
+                              {"functionHypothesisId", selected_union_candidate->at("candidateId").string()}})},
+            {"pageSize", std::int64_t{48}}};
+        if (cursor)
+            request.emplace("cursor", std::string{*cursor});
+        return field_service.handle("hypothesis/list", JsonValue{std::move(request)});
+    };
+    auto union_list_page = request_union_list_page(std::nullopt);
+    std::optional<JsonValue> narrow_source_field;
+    std::optional<JsonValue> wide_source_field;
+    // Preserve each width as its own proposition and require the exact native DFG as evidence for both.
+    for (;;) {
+        for (const auto& row : union_list_page.at("items").array()) {
+            if (!row.at("kind").string().starts_with("StructFieldHypothesis"))
+                continue;
+            const auto payload = core::decode_struct_field_hypothesis_payload(
+                decode_base64_page(row.at("payloadPreviewBase64").string()));
+            if (!payload || payload->byte_offset != 0x50U)
+                continue;
+            const auto cites_union_graph =
+                std::ranges::any_of(row.at("scopeEvidenceReferences").array(),
+                                    [&](const auto& reference) { return reference.string() == union_dfg_id; });
+            if (!cites_union_graph)
+                continue;
+            if (payload->storage_width_bytes == 4U)
+                narrow_source_field = row;
+            else if (payload->storage_width_bytes == 8U)
+                wide_source_field = row;
+        }
+        if ((narrow_source_field && wide_source_field) || union_list_page.at("nextCursor").is_null())
+            break;
+        union_list_page = request_union_list_page(union_list_page.at("nextCursor").string());
+    }
+    ASSERT_TRUE(narrow_source_field) << "The native DFG did not expose its four-byte read at +0x50";
+    ASSERT_TRUE(wide_source_field) << "The native DFG did not preserve the overlapping eight-byte read at +0x50";
+    EXPECT_NE(narrow_source_field->at("hypothesisId").string(), wide_source_field->at("hypothesisId").string());
+
+    const auto union_nomination =
+        field_service.handle("hypothesis/field/nominate",
+                             object({{"sourceFieldHypothesisId", narrow_source_field->at("hypothesisId").string()},
+                                     {"typeName", "rpc::F10UnionField"},
+                                     {"operationId", "rpc-test-nomination:f10-union-1"},
+                                     {"expectedRevision", union_list_page.at("revision").integer()}}));
+    EXPECT_EQ(union_nomination.at("typeName").string(), "rpc::F10UnionField");
+    ASSERT_FALSE(union_nomination.at("typeSubject").string().empty());
+
+    /// Reads a bounded subject-list page for the user-named root created by the first field nomination.
+    /// @param cursor Optional continuation from the preceding page in the same immutable list snapshot.
+    /// @return A subject-scoped hypothesis page containing lifted alternatives, if the route supports them.
+    const auto request_union_subject_page = [&](std::optional<std::string_view> cursor) {
+        JsonValue::Object request{
+            {"scope", object({{"type", "subject"}, {"subject", union_nomination.at("typeSubject").string()}})},
+            {"pageSize", std::int64_t{48}}};
+        if (cursor)
+            request.emplace("cursor", std::string{*cursor});
+        return field_service.handle("hypothesis/list", JsonValue{std::move(request)});
+    };
+    auto union_subject_page = request_union_subject_page(std::nullopt);
+    std::vector<std::string> selected_union_ids;
+    std::optional<std::string> union_scope;
+    std::map<std::uint64_t, std::vector<std::string>> complete_union_members_by_offset;
+    // Keep the exact native alternatives distinct and retain other eligible members for full-query union declarations.
+    for (;;) {
+        for (const auto& row : union_subject_page.at("items").array()) {
+            if (!row.at("kind").string().starts_with("StructFieldHypothesis"))
+                continue;
+            const auto payload = core::decode_struct_field_hypothesis_payload(
+                decode_base64_page(row.at("payloadPreviewBase64").string()));
+            if (!payload)
+                continue;
+            if (row.at("eligible").boolean() && !payload->guard_expression && payload->condition_context.empty() &&
+                payload->guard_precision == core::GuardPrecision::exact)
+                complete_union_members_by_offset[payload->byte_offset].push_back(row.at("hypothesisId").string());
+            if (payload->byte_offset != 0x50U ||
+                (payload->storage_width_bytes != 4U && payload->storage_width_bytes != 8U))
+                continue;
+            selected_union_ids.push_back(row.at("hypothesisId").string());
+            union_scope = row.at("scope").string();
+        }
+        if (union_subject_page.at("nextCursor").is_null())
+            break;
+        union_subject_page = request_union_subject_page(union_subject_page.at("nextCursor").string());
+    }
+    ASSERT_EQ(selected_union_ids.size(), 2U)
+        << "One source DFG must retain exactly its two different-width alternatives";
+    ASSERT_TRUE(union_scope);
+    std::ranges::sort(selected_union_ids);
+    EXPECT_NE(selected_union_ids[0], selected_union_ids[1]);
+
+    // Complete groups must account for all same-offset alternatives that the full function evidence scope exposes.
+    auto complete_scope_page = request_union_list_page(std::nullopt);
+    for (;;) {
+        for (const auto& row : complete_scope_page.at("items").array()) {
+            if (!row.at("kind").string().starts_with("StructFieldHypothesis") || !row.at("eligible").boolean() ||
+                row.at("scope").string() != *union_scope)
+                continue;
+            const auto payload = core::decode_struct_field_hypothesis_payload(
+                decode_base64_page(row.at("payloadPreviewBase64").string()));
+            if (!payload || payload->guard_expression || !payload->condition_context.empty() ||
+                payload->guard_precision != core::GuardPrecision::exact)
+                continue;
+            auto& members = complete_union_members_by_offset[payload->byte_offset];
+            const auto member_id = row.at("hypothesisId").string();
+            if (!std::ranges::contains(members, member_id))
+                members.push_back(member_id);
+        }
+        if (complete_scope_page.at("nextCursor").is_null())
+            break;
+        complete_scope_page = request_union_list_page(complete_scope_page.at("nextCursor").string());
+    }
+
+    const JsonValue::Array union_field_ids{JsonValue{selected_union_ids[0]}, JsonValue{selected_union_ids[1]}};
+    JsonValue::Array complete_union_groups;
+    for (auto& [offset, member_ids] : complete_union_members_by_offset) {
+        static_cast<void>(offset);
+        if (member_ids.size() < 2U)
+            continue;
+        std::ranges::sort(member_ids);
+        JsonValue::Array group;
+        group.reserve(member_ids.size());
+        for (const auto& member_id : member_ids)
+            group.emplace_back(member_id);
+        complete_union_groups.emplace_back(std::move(group));
+    }
+    ASSERT_FALSE(complete_union_groups.empty())
+        << "The full subject field list should expose at least the fixture's explicit +0x50 union group";
+    const auto complete_union_slot = complete_union_members_by_offset.find(0x50U);
+    ASSERT_NE(complete_union_slot, complete_union_members_by_offset.end());
+    EXPECT_TRUE(std::ranges::includes(complete_union_slot->second, selected_union_ids))
+        << "The complete request must group both exact native alternatives observed at +0x50";
+    const auto ungrouped_union_params = object({{"rootSubject", union_nomination.at("typeSubject").string()},
+                                                {"scope", *union_scope},
+                                                {"completeness", "partial"},
+                                                {"expectedRevision", union_nomination.at("revision").integer()},
+                                                {"fieldHypothesisIds", union_field_ids}});
+    // The production aggregate validator must preserve uncertainty when the caller has not declared a union slot.
+    expect_rpc_error([&] { return field_service.handle("hypothesis/aggregate/build", ungrouped_union_params); }, -32602,
+                     "Overlapping field observations");
+    const auto after_ungrouped_union = request_union_subject_page(std::nullopt);
+    EXPECT_EQ(after_ungrouped_union.at("revision").integer(), union_nomination.at("revision").integer());
+
+    const JsonValue::Array union_group_members{JsonValue{selected_union_ids[0]}, JsonValue{selected_union_ids[1]}};
+    const auto grouped_union_params = object({{"rootSubject", union_nomination.at("typeSubject").string()},
+                                              {"scope", *union_scope},
+                                              {"completeness", "partial"},
+                                              {"expectedRevision", union_nomination.at("revision").integer()},
+                                              {"fieldHypothesisIds", union_field_ids},
+                                              {"unionMemberGroups", JsonValue::Array{JsonValue{union_group_members}}}});
+    const auto grouped_union = field_service.handle("hypothesis/aggregate/build", grouped_union_params);
+    EXPECT_EQ(grouped_union.at("fieldCount").integer(), 2);
+    EXPECT_EQ(grouped_union.at("unionGroupCount").integer(), 1);
+    EXPECT_EQ(grouped_union.at("completeness").string(), "partial");
+    EXPECT_FALSE(grouped_union.at("alreadyApplied").boolean());
+    EXPECT_GT(grouped_union.at("revision").integer(), union_nomination.at("revision").integer());
+
+    const auto union_currentness =
+        field_service.handle("hypothesis/aggregate/currentness",
+                             object({{"aggregateHypothesisId", grouped_union.at("aggregateHypothesisId").string()}}));
+    EXPECT_EQ(union_currentness.at("status").string(), "partial");
+    EXPECT_EQ(union_currentness.at("fieldCount").integer(), 2);
+
+    // Repeating the exact grouped layout at the current revision must return the same immutable identity.
+    auto grouped_union_replay_params = grouped_union_params.object();
+    grouped_union_replay_params.insert_or_assign("expectedRevision", JsonValue{grouped_union.at("revision").integer()});
+    const auto grouped_union_replay =
+        field_service.handle("hypothesis/aggregate/build", JsonValue{grouped_union_replay_params});
+    EXPECT_TRUE(grouped_union_replay.at("alreadyApplied").boolean());
+    EXPECT_EQ(grouped_union_replay.at("aggregateHypothesisId").string(),
+              grouped_union.at("aggregateHypothesisId").string());
+    EXPECT_EQ(grouped_union_replay.at("revision").integer(), grouped_union.at("revision").integer());
+
+    const auto ungrouped_complete_union_params = object({{"rootSubject", union_nomination.at("typeSubject").string()},
+                                                         {"scope", *union_scope},
+                                                         {"completeness", "complete"},
+                                                         {"expectedRevision", grouped_union.at("revision").integer()}});
+    // Completeness enumerates both widths, so omitting the explicit interpretation must still reject the overlap.
+    expect_rpc_error(
+        [&] { return field_service.handle("hypothesis/aggregate/build", ungrouped_complete_union_params); }, -32602,
+        "Overlapping field observations");
+    const auto after_ungrouped_complete = request_union_subject_page(std::nullopt);
+    EXPECT_EQ(after_ungrouped_complete.at("revision").integer(), grouped_union.at("revision").integer())
+        << "A failed complete claim cannot advance the pinned project revision.";
+
+    const auto grouped_complete_union_params = object({{"rootSubject", union_nomination.at("typeSubject").string()},
+                                                       {"scope", *union_scope},
+                                                       {"completeness", "complete"},
+                                                       {"expectedRevision", grouped_union.at("revision").integer()},
+                                                       {"unionMemberGroups", complete_union_groups}});
+    const auto grouped_complete_union =
+        field_service.handle("hypothesis/aggregate/build", grouped_complete_union_params);
+    EXPECT_GE(grouped_complete_union.at("fieldCount").integer(), 2);
+    EXPECT_EQ(grouped_complete_union.at("unionGroupCount").integer(),
+              static_cast<std::int64_t>(complete_union_groups.size()));
+    EXPECT_EQ(grouped_complete_union.at("completeness").string(), "complete");
+    EXPECT_FALSE(grouped_complete_union.at("alreadyApplied").boolean());
+    EXPECT_GT(grouped_complete_union.at("revision").integer(), grouped_union.at("revision").integer());
+    EXPECT_NE(grouped_complete_union.at("aggregateHypothesisId").string(),
+              grouped_union.at("aggregateHypothesisId").string())
+        << "An enumeration-bound complete layout has a distinct identity from the same partial observation.";
+
+    const auto complete_union_currentness = field_service.handle(
+        "hypothesis/aggregate/currentness",
+        object({{"aggregateHypothesisId", grouped_complete_union.at("aggregateHypothesisId").string()}}));
+    EXPECT_EQ(complete_union_currentness.at("status").string(), "current");
+    EXPECT_EQ(complete_union_currentness.at("fieldCount").integer(), 4)
+        << "The complete candidate also retains both non-overlapping fields from the full pinned query.";
+
+    // The complete group's membership and enumeration token make an exact retry converge on one immutable record.
+    auto grouped_complete_replay_params = grouped_complete_union_params.object();
+    grouped_complete_replay_params.insert_or_assign("expectedRevision",
+                                                    JsonValue{grouped_complete_union.at("revision").integer()});
+    const auto grouped_complete_replay =
+        field_service.handle("hypothesis/aggregate/build", JsonValue{grouped_complete_replay_params});
+    EXPECT_TRUE(grouped_complete_replay.at("alreadyApplied").boolean());
+    EXPECT_EQ(grouped_complete_replay.at("aggregateHypothesisId").string(),
+              grouped_complete_union.at("aggregateHypothesisId").string());
+    EXPECT_EQ(grouped_complete_replay.at("revision").integer(), grouped_complete_union.at("revision").integer());
+
+    std::ostringstream union_report;
+    union_report << "# HYP-RPC-LAYOUT-04-UNION-01: explicit same-offset native alternatives\n\n"
+                 << "A no-PDB native function exposes independent four-byte and eight-byte reads at `param_1 + 0x50`. "
+                    "The function list preserves them as two distinct field propositions backed by the same DFG.\n\n"
+                 << "## Aggregate RPC result\n\n| Property | Result |\n|---|---|\n"
+                 << "| Native field widths | 4 bytes and 8 bytes |\n"
+                 << "| Exact selected field alternatives | " << selected_union_ids.size() << " |\n"
+                 << "| Caller-declared union slots | " << grouped_union.at("unionGroupCount").integer() << " |\n"
+                 << "| Aggregate field count | " << grouped_union.at("fieldCount").integer() << " |\n"
+                 << "| Completeness claim | `" << grouped_union.at("completeness").string() << "` |\n"
+                 << "| Currentness | `" << union_currentness.at("status").string() << "` |\n"
+                 << "| Ungrouped overlap rejected without revision change | yes |\n"
+                 << "| Exact partial grouped request replay is idempotent | yes |\n"
+                 << "| Complete grouped field count | " << grouped_complete_union.at("fieldCount").integer() << " |\n"
+                 << "| Complete union groups | " << grouped_complete_union.at("unionGroupCount").integer() << " |\n"
+                 << "| Complete currentness | `" << complete_union_currentness.at("status").string() << "` |\n"
+                 << "| Ungrouped complete overlap rejected without revision change | yes |\n"
+                 << "| Exact complete grouped request replay is idempotent | yes |\n\n"
+                 << "## Contract boundary\n\n"
+                 << "The backend accepted both an observed partial layout and a complete known-field enumeration only "
+                    "after the request explicitly grouped both source alternatives at their shared start offset. The "
+                    "complete claim is tied to its enumeration fingerprint and does not claim binary-wide object size; "
+                    "neither proposal infers a union from overlap alone.\n";
+    expect_hypothesis_rpc_report("explicit-union-rpc", union_report.str());
+
     EXPECT_EQ(field_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 

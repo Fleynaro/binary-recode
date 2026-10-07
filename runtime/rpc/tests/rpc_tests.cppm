@@ -92,7 +92,10 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"function/prototype/set"},
         std::string_view{"function/resolveAddress"},
         std::string_view{"highPcode/get"},
+        std::string_view{"hypothesis/aggregate/build"},
+        std::string_view{"hypothesis/aggregate/currentness"},
         std::string_view{"hypothesis/endpoint/field-accesses"},
+        std::string_view{"hypothesis/field/nominate"},
         std::string_view{"hypothesis/graph/neighborhood"},
         std::string_view{"instruction/delete"},
         std::string_view{"instructions/get"},
@@ -609,6 +612,8 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
         std::string_view{"analysis/start"},
         std::string_view{"instruction/delete"},
         std::string_view{"function/candidate/select"},
+        std::string_view{"hypothesis/field/nominate"},
+        std::string_view{"hypothesis/aggregate/build"},
         std::string_view{"listing/bookmark/create"},
         std::string_view{"listing/bookmark/update"},
         std::string_view{"listing/bookmark/delete"},
@@ -664,6 +669,7 @@ TEST(RuntimeRpcServer, ClassifiesAllSourceChangeMethods) {
         EXPECT_TRUE(Server::is_write_method(method)) << method;
     }
     EXPECT_FALSE(Server::is_source_change_method("listing/bookmark/create"));
+    EXPECT_FALSE(Server::is_source_change_method("hypothesis/field/nominate"));
     EXPECT_FALSE(Server::is_source_change_method("project/close"));
 }
 

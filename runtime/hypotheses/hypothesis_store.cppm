@@ -7,6 +7,7 @@ export module recode.runtime.hypotheses.store;
 import std;
 import recode.core;
 import recode.core.condition_expression;
+import recode.runtime.hypotheses.field_lift_validation;
 import recode.runtime.telemetry;
 
 export namespace recode::runtime::hypotheses {
@@ -117,6 +118,7 @@ public:
         std::optional<core::CallTargetHypothesisPayload> call_target_payload;
         std::optional<core::AbiCallEndpointBindingHypothesisPayload> call_endpoint_payload;
         std::optional<core::AbiCallReturnEndpointBindingHypothesisPayload> call_return_endpoint_payload;
+        std::optional<core::TypeAggregateHypothesisPayload> type_aggregate_payload;
         std::optional<core::SameTypeHypothesisPayload> same_type_payload;
         if (record.identity.kind == core::struct_field_hypothesis_kind) {
             const auto payload = core::decode_struct_field_hypothesis_payload(record.identity.payload_key);
@@ -165,6 +167,21 @@ public:
                 }
             }
         }
+        if (record.identity.kind == core::type_aggregate_hypothesis_kind) {
+            const auto decoded = core::decode_type_aggregate_hypothesis_payload(record.identity.payload_key);
+            if (!decoded || record.identity.required_references != decoded->field_hypothesis_ids) {
+                span.fail("TypeAggregate proposition payload or exact field-owner list failed validation");
+                return std::unexpected(
+                    decoded
+                        ? core::Error::make(core::DiagnosticCode::event_corrupt,
+                                            "A TypeAggregate must require exactly its named StructField propositions")
+                        : decoded.error());
+            }
+            type_aggregate_payload = *decoded;
+            span.attribute("recode.hypothesis.aggregate.field_count",
+                           static_cast<std::int64_t>(decoded->field_hypothesis_ids.size()));
+            span.attribute("recode.hypothesis.aggregate.completeness", "partial");
+        }
         if (record.identity.kind == core::same_type_hypothesis_kind) {
             const auto decoded = core::decode_same_type_hypothesis_record(record, false);
             if (!decoded) {
@@ -187,32 +204,61 @@ public:
                 const auto& endpoint_record = hypotheses_[endpoint_slot->second];
                 const auto endpoint =
                     core::decode_abi_call_endpoint_hypothesis_payload(endpoint_record.identity.payload_key);
-                const auto graph_slot =
+                const auto caller_body_slot =
+                    endpoint ? slots_by_id_.find(endpoint->caller_body_id) : slots_by_id_.end();
+                const auto caller_graph_slot =
+                    endpoint ? slots_by_id_.find(endpoint->caller_data_flow_id) : slots_by_id_.end();
+                const auto callee_graph_slot =
                     endpoint ? slots_by_id_.find(endpoint->callee_data_flow_id) : slots_by_id_.end();
-                if (!endpoint || graph_slot == slots_by_id_.end() ||
-                    hypotheses_[graph_slot->second].identity.kind != core::function_data_flow_graph_hypothesis_kind ||
+                if (!endpoint || caller_body_slot == slots_by_id_.end() || caller_graph_slot == slots_by_id_.end() ||
+                    callee_graph_slot == slots_by_id_.end() ||
+                    hypotheses_[caller_body_slot->second].identity.kind != "FunctionBodyHypothesis.v1" ||
+                    hypotheses_[caller_graph_slot->second].identity.kind !=
+                        core::function_data_flow_graph_hypothesis_kind ||
+                    hypotheses_[callee_graph_slot->second].identity.kind !=
+                        core::function_data_flow_graph_hypothesis_kind ||
+                    hypotheses_[caller_body_slot->second].identity.scope != record.identity.scope ||
+                    hypotheses_[caller_graph_slot->second].identity.scope != record.identity.scope ||
+                    hypotheses_[callee_graph_slot->second].identity.scope != record.identity.scope ||
                     endpoint_record.identity.scope != record.identity.scope) {
-                    span.fail("Call-scoped SameType is missing its exact endpoint graph or scope");
+                    span.fail("Call-scoped SameType is missing its exact endpoint owners or scope");
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::resource_mismatch,
-                        "An ABI pointee SameType relation must use its endpoint's scoped callee DFG"));
+                        "An ABI pointee SameType relation must use its exact endpoint, caller body, and scoped DFGs"));
                 }
-                const auto graph =
-                    core::decode_function_data_flow_graph_payload(hypotheses_[graph_slot->second].identity.payload_key);
-                if (!graph) {
-                    span.fail("Call-scoped SameType DFG failed typed decoding");
-                    return std::unexpected(graph.error());
+                const auto caller_body = core::decode_function_body_hypothesis_payload(
+                    hypotheses_[caller_body_slot->second].identity.payload_key);
+                const auto caller_graph = core::decode_function_data_flow_graph_payload(
+                    hypotheses_[caller_graph_slot->second].identity.payload_key);
+                const auto callee_graph = core::decode_function_data_flow_graph_payload(
+                    hypotheses_[callee_graph_slot->second].identity.payload_key);
+                if (!caller_body || !caller_graph || !callee_graph) {
+                    span.fail("Call-scoped SameType owner payload failed typed decoding");
+                    return std::unexpected(!caller_body    ? caller_body.error()
+                                           : !caller_graph ? caller_graph.error()
+                                                           : callee_graph.error());
                 }
-                const auto expected = core::derive_abi_call_endpoint_pointee_same_type(endpoint_id, *endpoint, *graph,
-                                                                                       record.identity.scope);
-                if (!expected || !expected->has_value() ||
-                    (**expected).hypothesis.canonical_key != record.canonical_key) {
-                    span.fail("Call-scoped SameType failed exact pointer-use re-derivation");
+                const auto caller_expected = core::derive_abi_call_endpoint_caller_pointee_same_type(
+                    endpoint_id, *endpoint, endpoint->caller_body_id, *caller_body, *caller_graph,
+                    record.identity.scope);
+                const auto callee_expected = core::derive_abi_call_endpoint_pointee_same_type(
+                    endpoint_id, *endpoint, *callee_graph, record.identity.scope);
+                if (!caller_expected || !callee_expected) {
+                    span.fail("Call-scoped SameType pointer-use re-derivation failed");
+                    return std::unexpected(!caller_expected ? caller_expected.error() : callee_expected.error());
+                }
+                /// Matches one independently recomputed side against the immutable SameType proposition.
+                /// @param expected Optional relation derived from the exact caller or callee graph evidence.
+                /// @return True only when both the canonical bytes and typed identity are exactly the published row.
+                const auto matches_record = [&](const auto& expected) {
+                    return expected.has_value() && expected->hypothesis.canonical_key == record.canonical_key &&
+                           expected->hypothesis.identity == record.identity;
+                };
+                if (!matches_record(*caller_expected) && !matches_record(*callee_expected)) {
+                    span.fail("Call-scoped SameType failed exact caller- or callee-side pointer-use re-derivation");
                     return std::unexpected(
-                        expected ? core::Error::make(core::DiagnosticCode::resource_mismatch,
-                                                     "An ABI pointee SameType payload differs from the exact "
-                                                     "endpoint and callee pointer-use evidence")
-                                 : expected.error());
+                        core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                          "An ABI pointee SameType payload differs from the exact endpoint evidence"));
                 }
             }
         }
@@ -400,6 +446,24 @@ public:
                                       "Register the exact referenced hypothesis before publishing this record.");
                 span.fail("Required hypothesis reference is missing");
                 return std::unexpected(error);
+            }
+        }
+        if (type_aggregate_payload) {
+            std::vector<core::HypothesisRecord> field_records;
+            field_records.reserve(type_aggregate_payload->field_hypothesis_ids.size());
+            for (const auto& field_id : type_aggregate_payload->field_hypothesis_ids) {
+                const auto& field_record = hypotheses_[slots_by_id_.at(field_id)];
+                if (field_record.identity.kind != core::struct_field_hypothesis_kind) {
+                    span.fail("TypeAggregate field owner has the wrong hypothesis kind");
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                          "An aggregate can require only typed StructField hypotheses"));
+                }
+                field_records.push_back(field_record);
+            }
+            if (const auto valid = core::validate_type_aggregate_hypothesis_record({record, field_records}); !valid) {
+                span.fail("TypeAggregate fields failed scope, unconditionality, route, or overlap validation");
+                return std::unexpected(valid.error());
             }
         }
         if (high_cfg_payload) {
@@ -856,6 +920,17 @@ public:
     [[nodiscard]] core::Result<core::DerivationId> add_derivation(core::DerivationRecord record) {
         telemetry::Span span{"hypothesis.registry.derivation.add", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "hypothesis"};
+        // A bounded recipe-family label makes field aggregation traces inspectable without exposing IDs or payloads.
+        if (record.recipe_key.starts_with(core::struct_field_same_type_lift_rule_version))
+            span.attribute("recode.hypothesis.recipe_family", "same_type_struct_field_lift");
+        if (record.recipe_key.starts_with(core::type_aggregate_observed_fields_rule_version))
+            span.attribute("recode.hypothesis.recipe_family", "partial_type_aggregate_fields");
+        if (record.recipe_key.starts_with(core::type_aggregate_same_type_fields_rule_version))
+            span.attribute("recode.hypothesis.recipe_family", "partial_type_aggregate_same_type_routes");
+        if (record.recipe_key.starts_with(core::type_aggregate_complete_enumeration_rule_version))
+            span.attribute("recode.hypothesis.recipe_family", "complete_type_aggregate_enumeration");
+        if (record.recipe_key.starts_with(core::type_aggregate_complete_same_type_rule_version))
+            span.attribute("recode.hypothesis.recipe_family", "complete_type_aggregate_same_type_routes");
         std::unique_lock lock(mutex_);
 
         if (record.id.empty() || record.conclusion.empty() || record.recipe_key.empty()) {
@@ -908,6 +983,44 @@ public:
 
         const auto conclusion_slot = slots_by_id_.find(record.conclusion);
         const auto& conclusion_record = hypotheses_[conclusion_slot->second];
+        if (conclusion_record.identity.kind == core::type_aggregate_hypothesis_kind) {
+            const auto payload = core::decode_type_aggregate_hypothesis_payload(conclusion_record.identity.payload_key);
+            if (!payload) {
+                span.fail("TypeAggregate payload failed typed decoding during recipe validation");
+                return std::unexpected(payload.error());
+            }
+            std::vector<core::HypothesisRecord> field_records;
+            field_records.reserve(payload->field_hypothesis_ids.size());
+            for (const auto& field_id : payload->field_hypothesis_ids)
+                field_records.push_back(hypotheses_[slots_by_id_.at(field_id)]);
+            std::vector<core::HypothesisRecord> relation_records;
+            for (const auto& premise : record.premises) {
+                if (std::ranges::find(payload->field_hypothesis_ids, premise) != payload->field_hypothesis_ids.end())
+                    continue;
+                const auto relation_slot = slots_by_id_.find(premise);
+                if (relation_slot == slots_by_id_.end())
+                    continue;
+                relation_records.push_back(hypotheses_[relation_slot->second]);
+            }
+            const auto expected = core::create_type_aggregate_support_derivation(
+                core::TypeAggregateSupportInput{conclusion_record, field_records, relation_records});
+            if (!expected || *expected != record) {
+                span.fail("TypeAggregate derivation does not reproduce its exact field and SameType route evidence");
+                return std::unexpected(
+                    expected ? core::Error::make(
+                                   core::DiagnosticCode::resource_mismatch,
+                                   "An aggregate recipe must require its exact fields and one valid SameType route set")
+                             : expected.error());
+            }
+        } else if (record.recipe_key.starts_with(core::type_aggregate_observed_fields_rule_version) ||
+                   record.recipe_key.starts_with(core::type_aggregate_same_type_fields_rule_version) ||
+                   record.recipe_key.starts_with(core::type_aggregate_complete_enumeration_rule_version) ||
+                   record.recipe_key.starts_with(core::type_aggregate_complete_same_type_rule_version)) {
+            span.fail("TypeAggregate support rule concluded a different hypothesis kind");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "A partial aggregate support rule can conclude only a TypeAggregateHypothesis proposition"));
+        }
         if (conclusion_record.identity.kind == core::same_type_hypothesis_kind) {
             const auto relation = core::decode_same_type_hypothesis_record(conclusion_record, false);
             if (!relation) {
@@ -928,33 +1041,63 @@ public:
                 }
                 const auto endpoint = core::decode_abi_call_endpoint_hypothesis_payload(
                     hypotheses_[endpoint_slot->second].identity.payload_key);
-                const auto graph_slot =
+                const auto caller_body_slot =
+                    endpoint ? slots_by_id_.find(endpoint->caller_body_id) : slots_by_id_.end();
+                const auto caller_graph_slot =
+                    endpoint ? slots_by_id_.find(endpoint->caller_data_flow_id) : slots_by_id_.end();
+                const auto callee_graph_slot =
                     endpoint ? slots_by_id_.find(endpoint->callee_data_flow_id) : slots_by_id_.end();
-                if (!endpoint || graph_slot == slots_by_id_.end() ||
-                    hypotheses_[graph_slot->second].identity.kind != core::function_data_flow_graph_hypothesis_kind) {
-                    span.fail("Call-scoped SameType derivation is missing its exact callee DFG");
+                if (!endpoint || caller_body_slot == slots_by_id_.end() || caller_graph_slot == slots_by_id_.end() ||
+                    callee_graph_slot == slots_by_id_.end() ||
+                    hypotheses_[caller_body_slot->second].identity.kind != "FunctionBodyHypothesis.v1" ||
+                    hypotheses_[caller_graph_slot->second].identity.kind !=
+                        core::function_data_flow_graph_hypothesis_kind ||
+                    hypotheses_[callee_graph_slot->second].identity.kind !=
+                        core::function_data_flow_graph_hypothesis_kind ||
+                    hypotheses_[caller_body_slot->second].identity.scope != conclusion_record.identity.scope ||
+                    hypotheses_[caller_graph_slot->second].identity.scope != conclusion_record.identity.scope ||
+                    hypotheses_[callee_graph_slot->second].identity.scope != conclusion_record.identity.scope ||
+                    hypotheses_[endpoint_slot->second].identity.scope != conclusion_record.identity.scope) {
+                    span.fail("Call-scoped SameType derivation lacks its exact endpoint body or DFG owners");
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::resource_mismatch,
-                        "An ABI pointee SameType recipe must require the endpoint's exact callee graph"));
+                        "An ABI pointee SameType recipe must require its exact endpoint, body, and DFG owners"));
                 }
-                const auto graph =
-                    core::decode_function_data_flow_graph_payload(hypotheses_[graph_slot->second].identity.payload_key);
-                if (!graph) {
-                    span.fail("Call-scoped SameType derivation graph failed typed decoding");
-                    return std::unexpected(graph.error());
+                const auto caller_body = core::decode_function_body_hypothesis_payload(
+                    hypotheses_[caller_body_slot->second].identity.payload_key);
+                const auto caller_graph = core::decode_function_data_flow_graph_payload(
+                    hypotheses_[caller_graph_slot->second].identity.payload_key);
+                const auto callee_graph = core::decode_function_data_flow_graph_payload(
+                    hypotheses_[callee_graph_slot->second].identity.payload_key);
+                if (!caller_body || !caller_graph || !callee_graph) {
+                    span.fail("Call-scoped SameType derivation owner failed typed decoding");
+                    return std::unexpected(!caller_body    ? caller_body.error()
+                                           : !caller_graph ? caller_graph.error()
+                                                           : callee_graph.error());
                 }
-                const auto expected = core::derive_abi_call_endpoint_pointee_same_type(
-                    endpoint_id, *endpoint, *graph, conclusion_record.identity.scope);
+                // Producer versions choose the graph side; this keeps equal call contexts from conflating evidence.
+                const auto expected =
+                    record.recipe_key.starts_with(core::abi_call_endpoint_caller_pointee_same_type_rule_version)
+                        ? core::derive_abi_call_endpoint_caller_pointee_same_type(
+                              endpoint_id, *endpoint, endpoint->caller_body_id, *caller_body, *caller_graph,
+                              conclusion_record.identity.scope)
+                    : record.recipe_key.starts_with(core::abi_call_endpoint_pointee_same_type_rule_version)
+                        ? core::derive_abi_call_endpoint_pointee_same_type(endpoint_id, *endpoint, *callee_graph,
+                                                                           conclusion_record.identity.scope)
+                        : core::Result<std::optional<core::AbiCallEndpointPointeeSameType>>{
+                              std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                                "Unknown call-scoped SameType producer version"))};
                 if (!expected || !expected->has_value() || (**expected).hypothesis.id != record.conclusion ||
                     (**expected).derivation != record) {
-                    span.fail("Call-scoped SameType recipe failed exact evidence and producer validation");
+                    span.fail("Call-scoped SameType recipe failed exact endpoint-side evidence validation");
                     return std::unexpected(
                         expected ? core::Error::make(core::DiagnosticCode::resource_mismatch,
-                                                     "An ABI pointee SameType recipe differs from the exact "
-                                                     "endpoint and pointer-use rule")
+                                                     "An ABI pointee SameType recipe differs from its exact "
+                                                     "endpoint-side pointer-use rule")
                                  : expected.error());
                 }
-            } else if (record.recipe_key.starts_with(core::abi_call_endpoint_pointee_same_type_rule_version)) {
+            } else if (record.recipe_key.starts_with(core::abi_call_endpoint_pointee_same_type_rule_version) ||
+                       record.recipe_key.starts_with(core::abi_call_endpoint_caller_pointee_same_type_rule_version)) {
                 span.fail("ABI pointee SameType producer was used outside its reserved call context");
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::resource_mismatch,
@@ -1070,6 +1213,27 @@ public:
                     span.fail("Function-entry StructField recipe failed exact access-site validation");
                     return std::unexpected(reproduced.error());
                 }
+            } else if (record.recipe_key.starts_with(core::struct_field_same_type_lift_rule_version)) {
+                if (record.premises.size() != 2U) {
+                    span.fail("SameType StructField lift has invalid evidence cardinality");
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                          "A field lift requires exactly one source field and one SameType premise"));
+                }
+                const auto first_slot = slots_by_id_.find(record.premises[0]);
+                const auto second_slot = slots_by_id_.find(record.premises[1]);
+                if (first_slot == slots_by_id_.end() || second_slot == slots_by_id_.end()) {
+                    span.fail("SameType StructField lift premise is not registered");
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                             "A field-lift premise must be registered before its "
+                                                             "derivation"));
+                }
+                if (const auto valid = validate_struct_field_lift_recipe(
+                        conclusion_record, record, hypotheses_[first_slot->second], hypotheses_[second_slot->second]);
+                    !valid) {
+                    span.fail("SameType StructField lift does not reproduce its typed evidence");
+                    return std::unexpected(valid.error());
+                }
             } else if (record.recipe_key.starts_with(core::abi_call_endpoint_struct_field_rule_version)) {
                 span.fail("ABI StructField producer was used outside its reserved endpoint context");
                 return std::unexpected(
@@ -1086,6 +1250,11 @@ public:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_mismatch,
                 "The function-entry field producer can conclude only a StructFieldHypothesis proposition"));
+        } else if (record.recipe_key.starts_with(core::struct_field_same_type_lift_rule_version)) {
+            span.fail("SameType StructField lift does not conclude a field hypothesis");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "A SameType field-lift recipe can conclude only a StructFieldHypothesis proposition"));
         }
 
         const auto dependencies = dependencies_for_locked(record);
@@ -2130,6 +2299,7 @@ public:
             };
             std::map<core::HypothesisId, CollectedField> collected;
             bool complete = !root_contexts_truncated;
+            bool enumeration_complete = !root_contexts_truncated;
             bool field_budget_exhausted{};
             std::optional<std::string> incomplete_reason =
                 root_contexts_truncated ? std::optional<std::string>{"the NodeRef caller-context budget was exhausted"}
@@ -2139,11 +2309,13 @@ public:
                     break;
                 core::SameTypeQueryOptions type_options{effective_scope, root.context, options.maximum_type_states,
                                                         options.maximum_routes_per_type};
+                type_options.allow_context_composition = options.allow_context_composition;
                 const auto same_types = related_types(root.occurrence, type_options);
                 if (!same_types)
                     return std::unexpected(same_types.error());
                 if (!same_types->complete) {
                     complete = false;
+                    enumeration_complete = false;
                     if (!incomplete_reason)
                         incomplete_reason = same_types->incomplete_reason;
                 }
@@ -2175,7 +2347,17 @@ public:
                             core::decode_struct_field_hypothesis_payload(field_record.identity.payload_key);
                         if (!payload)
                             return std::unexpected(payload.error());
-                        if (!payload->condition_context.empty() && payload->condition_context != root.context)
+                        // A field from a later static callsite is visible only when its exact context occurs on a
+                        // retained SameType route; it cannot leak merely because the caller requested composition.
+                        std::vector<const core::SameTypeProofRoute*> compatible_routes;
+                        compatible_routes.reserve(routes.size());
+                        for (const auto& route : routes) {
+                            if (payload->condition_context.empty() || payload->condition_context == root.context ||
+                                (options.allow_context_composition &&
+                                 std::ranges::contains(route.relation_contexts, payload->condition_context)))
+                                compatible_routes.push_back(&route);
+                        }
+                        if (compatible_routes.empty())
                             continue;
 
                         auto found = collected.find(field_id);
@@ -2183,6 +2365,7 @@ public:
                             if (collected.size() >= core::maximum_struct_field_query_candidates) {
                                 field_budget_exhausted = true;
                                 complete = false;
+                                enumeration_complete = false;
                                 if (!incomplete_reason)
                                     incomplete_reason = "the field candidate result budget was exhausted";
                                 break;
@@ -2195,12 +2378,12 @@ public:
                                 core::Error::make(core::DiagnosticCode::conflict,
                                                   "One field hypothesis ID resolved to inconsistent typed payloads"));
                         }
-                        for (const auto& route : routes) {
-                            const auto route_key = std::pair{root.context, route.relation_ids};
+                        for (const auto* route : compatible_routes) {
+                            const auto route_key = std::pair{root.context, route->relation_ids};
                             if (!found->second.route_keys.insert(route_key).second)
                                 continue;
                             found->second.candidate.type_routes.push_back(
-                                core::StructFieldTypeRoute{root.context, route});
+                                core::StructFieldTypeRoute{root.context, *route});
                         }
                     }
                 }
@@ -2229,11 +2412,343 @@ public:
                 });
             }
 
-            core::StructFieldQueryPage page{std::move(target),           options.offset, collected.size(), {}, complete,
-                                            std::move(incomplete_reason)};
-            if (page.offset > page.total_items)
+            // Invalid paging must fail before query-wide canonical bytes are serialized and hashed.
+            if (options.offset > collected.size())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "A field query page offset is out of range"));
+
+            std::optional<std::string> enumeration_fingerprint;
+            if (enumeration_complete) {
+                // This token represents only which immutable field propositions the query can currently enumerate.
+                // Keeping proof rows out lets a caller distinguish membership changes from evidence-strength changes.
+                std::string canonical_enumeration;
+                bool can_fingerprint = true;
+                /// Appends one length-framed enumeration component within its bounded fingerprint budget.
+                /// @param destination Canonical byte buffer whose size is advanced only when the component fits.
+                /// @param value Exact stable input or field-identity bytes to append.
+                /// @return True when the complete framed value fits the configured fingerprint ceiling.
+                const auto append_enumeration_component = [](std::string& destination, std::string_view value) {
+                    const auto length = std::to_string(value.size());
+                    const auto overhead = length.size() + 1U;
+                    if (overhead > core::maximum_struct_field_query_fingerprint_bytes ||
+                        destination.size() > core::maximum_struct_field_query_fingerprint_bytes - overhead ||
+                        value.size() >
+                            core::maximum_struct_field_query_fingerprint_bytes - destination.size() - overhead)
+                        return false;
+                    destination.append(length);
+                    destination.push_back(':');
+                    destination.append(value);
+                    return true;
+                };
+                /// Encodes the stable variant-specific query root without process-local registry handles.
+                /// @param destination Canonical buffer receiving the exact query-target identity components.
+                /// @return True when the target and every component fit the enumeration fingerprint budget.
+                const auto append_target_identity = [&](std::string& destination) {
+                    return std::visit(
+                        [&](const auto& selected_target) {
+                            using TargetType = std::remove_cvref_t<decltype(selected_target)>;
+                            if constexpr (std::is_same_v<TargetType, core::TypeOccurrenceRef>) {
+                                return append_enumeration_component(destination, "type-occurrence") &&
+                                       append_enumeration_component(destination, selected_target.subject.value()) &&
+                                       append_enumeration_component(
+                                           destination, core::type_interpretation_level_name(selected_target.level));
+                            } else if constexpr (std::is_same_v<TargetType, core::HypothesisId>) {
+                                return append_enumeration_component(destination, "abi-endpoint") &&
+                                       append_enumeration_component(destination, selected_target.value());
+                            } else {
+                                return append_enumeration_component(destination, "dfg-node") &&
+                                       append_enumeration_component(destination,
+                                                                    selected_target.data_flow_id.value()) &&
+                                       append_enumeration_component(destination,
+                                                                    std::to_string(selected_target.value_id));
+                            }
+                        },
+                        target);
+                };
+                can_fingerprint =
+                    append_enumeration_component(canonical_enumeration, "struct-fields-enumeration-sha256-v1") &&
+                    append_target_identity(canonical_enumeration) &&
+                    append_enumeration_component(canonical_enumeration, effective_scope.value()) &&
+                    append_enumeration_component(canonical_enumeration, options.condition_context.value()) &&
+                    append_enumeration_component(canonical_enumeration,
+                                                 options.allow_context_composition ? "true" : "false") &&
+                    append_enumeration_component(canonical_enumeration, std::to_string(collected.size()));
+                for (const auto& [field_id, entry] : collected) {
+                    if (!can_fingerprint)
+                        break;
+                    can_fingerprint =
+                        append_enumeration_component(canonical_enumeration, field_id.value()) &&
+                        append_enumeration_component(canonical_enumeration, entry.candidate.record.canonical_key);
+                }
+                if (can_fingerprint) {
+                    try {
+                        enumeration_fingerprint =
+                            "struct-fields-enumeration-sha256-v1-" + core::hypothesis_digest_hex(canonical_enumeration);
+                    } catch (const std::exception&) {
+                        return std::unexpected(
+                            core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                              "Unable to compute the bounded structure-field enumeration fingerprint"));
+                    }
+                } else {
+                    enumeration_complete = false;
+                    if (!incomplete_reason)
+                        incomplete_reason = "the field-query enumeration fingerprint byte budget was exhausted";
+                }
+            }
+
+            std::optional<std::string> read_set_fingerprint;
+            if (complete) {
+                // The aggregate consumer needs a stable token for every exact field, route, and sufficient proof it
+                // read. Page slicing must not change that token, because each page belongs to one logical query.
+                std::string canonical_read_set;
+                std::set<core::HypothesisId> relation_ids;
+                std::map<core::HypothesisId, std::vector<std::string>> field_route_keys;
+                std::size_t route_key_bytes{};
+                bool can_fingerprint = true;
+                // Frames each value before concatenation so distinct read sets cannot share an ambiguous byte string.
+                // @param destination Canonical buffer whose bounded size is advanced only on success.
+                // @param value Exact canonical component to append without normalization.
+                // @return True when the framed component fits this canonical buffer's byte ceiling.
+                const auto append_component = [](std::string& destination, std::string_view value) {
+                    const auto length = std::to_string(value.size());
+                    const auto overhead = length.size() + 1U;
+                    if (overhead > core::maximum_struct_field_query_fingerprint_bytes ||
+                        destination.size() > core::maximum_struct_field_query_fingerprint_bytes - overhead ||
+                        value.size() >
+                            core::maximum_struct_field_query_fingerprint_bytes - destination.size() - overhead)
+                        return false;
+                    destination.append(length);
+                    destination.push_back(':');
+                    destination.append(value);
+                    return true;
+                };
+                // @param destination Canonical buffer receiving one stable identifier component.
+                // @param id Strongly typed identifier exposing its stable serialized value.
+                // @return True when the identifier fits the fingerprint budget.
+                const auto append_id = [&](std::string& destination, const auto& id) {
+                    return append_component(destination, id.value());
+                };
+                // @param destination Canonical buffer receiving the decimal representation.
+                // @param value Nonnegative count or index to encode independently of platform width.
+                // @return True when the framed number fits the fingerprint budget.
+                const auto append_number = [&](std::string& destination, std::size_t value) {
+                    return append_component(destination, std::to_string(value));
+                };
+                // @param destination Canonical buffer receiving one exact support recipe.
+                // @param derivation Immutable conclusion, rule, scope, and premise record to include.
+                // @return True when the complete derivation fits the fingerprint budget.
+                const auto append_derivation = [&](std::string& destination, const core::DerivationRecord& derivation) {
+                    if (!append_id(destination, derivation.id) || !append_id(destination, derivation.conclusion) ||
+                        !append_component(destination, derivation.recipe_key) ||
+                        !append_component(destination, derivation.scope.value()) ||
+                        !append_number(destination, derivation.premises.size()))
+                        return false;
+                    for (const auto& premise : derivation.premises)
+                        if (!append_id(destination, premise))
+                            return false;
+                    return true;
+                };
+                // @param destination Canonical buffer receiving the active support assertions.
+                // @param activations Stable activation IDs already sorted by the registry's set representation.
+                // @return True when the full active assertion set fits the fingerprint budget.
+                const auto append_activation_ids = [&](std::string& destination, const auto& activations) {
+                    if (!append_number(destination, activations.size()))
+                        return false;
+                    for (const auto& activation : activations)
+                        if (!append_id(destination, activation))
+                            return false;
+                    return true;
+                };
+                // Encodes route precision by its persisted name so enum reordering cannot alter canonical identity.
+                // @param destination Canonical buffer receiving one stable precision token.
+                // @param precision Precision claim attached to this SameType route.
+                // @return True when a known precision value fits the fingerprint budget.
+                const auto append_precision = [&](std::string& destination, core::GuardPrecision precision) {
+                    switch (precision) {
+                        case core::GuardPrecision::exact:
+                            return append_component(destination, "exact");
+                        case core::GuardPrecision::necessary_overapproximation:
+                            return append_component(destination, "necessary_overapproximation");
+                        case core::GuardPrecision::unknown:
+                            return append_component(destination, "unknown");
+                    }
+                    return false;
+                };
+
+                can_fingerprint = append_component(canonical_read_set, "recode.struct-field-read-set.v1") &&
+                                  append_component(canonical_read_set, effective_scope.value()) &&
+                                  append_component(canonical_read_set, options.condition_context.value()) &&
+                                  append_component(canonical_read_set, options.allow_context_composition ? "1" : "0");
+                if (can_fingerprint) {
+                    can_fingerprint = std::visit(
+                        [&](const auto& exact_target) {
+                            using Target = std::remove_cvref_t<decltype(exact_target)>;
+                            if constexpr (std::is_same_v<Target, core::TypeOccurrenceRef>) {
+                                return append_component(canonical_read_set, "type-occurrence") &&
+                                       append_component(canonical_read_set, exact_target.subject.value()) &&
+                                       append_component(canonical_read_set,
+                                                        core::type_interpretation_level_name(exact_target.level));
+                            } else if constexpr (std::is_same_v<Target, core::HypothesisId>) {
+                                return append_component(canonical_read_set, "abi-endpoint") &&
+                                       append_id(canonical_read_set, exact_target);
+                            } else {
+                                return append_component(canonical_read_set, "dfg-node") &&
+                                       append_id(canonical_read_set, exact_target.data_flow_id) &&
+                                       append_component(canonical_read_set, std::to_string(exact_target.value_id));
+                            }
+                        },
+                        target);
+                }
+                if (can_fingerprint)
+                    can_fingerprint = append_number(canonical_read_set, collected.size());
+
+                for (const auto& [field_id, entry] : collected) {
+                    static_cast<void>(field_id);
+                    for (const auto& type_route : entry.candidate.type_routes) {
+                        std::string route_key;
+                        bool route_valid = append_component(route_key, type_route.condition_context.value()) &&
+                                           append_number(route_key, type_route.proof.relation_ids.size());
+                        for (std::size_t index = 0U; route_valid && index < type_route.proof.relation_ids.size();
+                             ++index) {
+                            route_valid = append_id(route_key, type_route.proof.relation_ids[index]);
+                            relation_ids.insert(type_route.proof.relation_ids[index]);
+                            if (index < type_route.proof.relation_contexts.size())
+                                route_valid =
+                                    route_valid &&
+                                    append_component(route_key, type_route.proof.relation_contexts[index].value());
+                        }
+                        route_valid =
+                            route_valid && append_number(route_key, type_route.proof.guard_expressions.size());
+                        for (const auto& guard : type_route.proof.guard_expressions)
+                            if (route_valid)
+                                route_valid = append_id(route_key, guard);
+                        route_valid = route_valid && append_precision(route_key, type_route.proof.precision);
+                        if (!route_valid) {
+                            can_fingerprint = false;
+                            break;
+                        }
+                        const auto route_key_size = route_key.size();
+                        if (route_key_size > core::maximum_struct_field_query_fingerprint_bytes - route_key_bytes) {
+                            can_fingerprint = false;
+                            break;
+                        }
+                        route_key_bytes += route_key_size;
+                        field_route_keys[entry.candidate.record.id].push_back(std::move(route_key));
+                    }
+                    if (!can_fingerprint)
+                        break;
+                }
+
+                if (can_fingerprint) {
+                    for (auto& [field_id, routes] : field_route_keys) {
+                        static_cast<void>(field_id);
+                        std::ranges::sort(routes);
+                    }
+                }
+
+                if (can_fingerprint) {
+                    can_fingerprint = append_number(canonical_read_set, relation_ids.size());
+                }
+                for (const auto& relation_id : relation_ids) {
+                    if (!can_fingerprint)
+                        break;
+                    const auto relation_slot = store_->slots_by_id_.find(relation_id);
+                    if (relation_slot == store_->slots_by_id_.end())
+                        return std::unexpected(
+                            core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "A field-query route references a missing SameType proposition"));
+                    const auto& relation_record = store_->hypotheses_[relation_slot->second];
+                    if (!append_id(canonical_read_set, relation_id) ||
+                        !append_component(canonical_read_set, relation_record.canonical_key)) {
+                        can_fingerprint = false;
+                        break;
+                    }
+
+                    std::vector<std::size_t> live_recipes;
+                    const auto recipe_index = store_->derivations_by_conclusion_.find(relation_id);
+                    if (recipe_index != store_->derivations_by_conclusion_.end()) {
+                        for (const auto recipe_slot : recipe_index->second) {
+                            const auto& derivation = store_->derivations_[recipe_slot];
+                            if ((!derivation.scope.empty() && derivation.scope != effective_scope) ||
+                                !std::ranges::all_of(
+                                    derivation.premises,
+                                    [&](const auto& premise) { return eligible_set.contains(premise); }) ||
+                                !std::ranges::all_of(relation_record.identity.required_references,
+                                                     [&](const auto& owner) { return eligible_set.contains(owner); }))
+                                continue;
+                            const auto active = store_->active_activations_.find(derivation.id);
+                            if (active != store_->active_activations_.end() && !active->second.empty())
+                                live_recipes.push_back(recipe_slot);
+                        }
+                    }
+                    std::ranges::sort(live_recipes, {}, [&](std::size_t recipe_slot) -> const core::DerivationId& {
+                        return store_->derivations_[recipe_slot].id;
+                    });
+                    if (!append_number(canonical_read_set, live_recipes.size())) {
+                        can_fingerprint = false;
+                        break;
+                    }
+                    for (const auto recipe_slot : live_recipes) {
+                        const auto& derivation = store_->derivations_[recipe_slot];
+                        if (!append_derivation(canonical_read_set, derivation) ||
+                            !append_activation_ids(canonical_read_set, store_->active_activations_.at(derivation.id))) {
+                            can_fingerprint = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (can_fingerprint) {
+                    for (const auto& [field_id, entry] : collected) {
+                        if (!append_component(canonical_read_set, entry.candidate.record.canonical_key) ||
+                            !append_number(canonical_read_set, entry.candidate.supports.size())) {
+                            can_fingerprint = false;
+                            break;
+                        }
+                        for (const auto& support : entry.candidate.supports)
+                            if (!append_derivation(canonical_read_set, support.derivation) ||
+                                !append_activation_ids(canonical_read_set, support.active_activations)) {
+                                can_fingerprint = false;
+                                break;
+                            }
+                        const auto route_keys = field_route_keys.find(field_id);
+                        const auto route_count = route_keys == field_route_keys.end() ? 0U : route_keys->second.size();
+                        if (can_fingerprint)
+                            can_fingerprint = append_number(canonical_read_set, route_count);
+                        if (route_keys != field_route_keys.end())
+                            for (const auto& route_key : route_keys->second)
+                                if (can_fingerprint)
+                                    can_fingerprint = append_component(canonical_read_set, route_key);
+                        if (!can_fingerprint)
+                            break;
+                    }
+                }
+
+                if (can_fingerprint) {
+                    try {
+                        read_set_fingerprint =
+                            "struct-fields-readset-sha256-v1-" + core::hypothesis_digest_hex(canonical_read_set);
+                    } catch (const std::exception&) {
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Unable to compute the bounded structure-field query read-set fingerprint"));
+                    }
+                } else {
+                    complete = false;
+                    if (!incomplete_reason)
+                        incomplete_reason = "the field-query read-set fingerprint byte budget was exhausted";
+                }
+            }
+
+            core::StructFieldQueryPage page{std::move(target),
+                                            options.offset,
+                                            collected.size(),
+                                            {},
+                                            complete,
+                                            enumeration_complete,
+                                            std::move(incomplete_reason),
+                                            std::move(read_set_fingerprint),
+                                            std::move(enumeration_fingerprint)};
             const auto count = std::min(options.limit, page.total_items - page.offset);
             page.fields.reserve(count);
             auto iterator = collected.begin();
@@ -2249,7 +2764,17 @@ public:
         span.attribute("recode.hypothesis.field.candidate_count", static_cast<std::int64_t>(query->fields.size()));
         span.attribute("recode.hypothesis.field.total_items", static_cast<std::int64_t>(query->total_items));
         span.attribute("recode.hypothesis.field.complete", query->complete);
-        span.result(query->complete ? "complete" : "partial");
+        span.attribute("recode.hypothesis.field.enumeration_complete", query->enumeration_complete);
+        span.attribute("recode.hypothesis.field.read_set_fingerprint_available",
+                       query->read_set_fingerprint.has_value());
+        span.attribute("recode.hypothesis.field.enumeration_fingerprint_available",
+                       query->enumeration_fingerprint.has_value());
+        span.attribute(
+            "recode.hypothesis.field.read_set_fingerprint_bytes",
+            static_cast<std::int64_t>(query->read_set_fingerprint ? query->read_set_fingerprint->size() : 0U));
+        span.result(!query->complete               ? "read_set_incomplete"
+                    : !query->enumeration_complete ? "enumeration_token_unavailable"
+                                                   : "complete");
         return query;
     }
 
@@ -2356,6 +2881,7 @@ HypothesisReadView::related_types(const core::TypeOccurrenceRef& source,
                                   const core::SameTypeQueryOptions& options) const {
     telemetry::Span span{"hypothesis.registry.same_type_query", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "hypothesis"};
+    span.attribute("recode.hypothesis.same_type.context_composition", options.allow_context_composition);
     if (source.subject.empty() || !core::is_valid_type_interpretation_level(source.level) ||
         options.maximum_states == 0U || options.maximum_states > core::same_type_query_max_states ||
         options.maximum_routes_per_target == 0U ||
@@ -2396,8 +2922,11 @@ HypothesisReadView::related_types(const core::TypeOccurrenceRef& source,
                 return std::unexpected(decoded.error());
             }
             const auto& payload = decoded->payload;
+            // Composition must collect the connected scoped component first; the path query then enforces the requested
+            // starting context on the first contextual edge while preserving every later edge's context.
             if ((!decoded->scope.empty() && decoded->scope != options.scope) ||
-                (!payload.condition_context.empty() && payload.condition_context != options.condition_context) ||
+                (!options.allow_context_composition && !payload.condition_context.empty() &&
+                 payload.condition_context != options.condition_context) ||
                 payload.left.level != source.level)
                 continue;
 

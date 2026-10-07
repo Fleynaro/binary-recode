@@ -113,4 +113,24 @@ TEST(StructField, TypedRecordRetainsTheNominatedOwner) {
     EXPECT_EQ(record->identity.kind, struct_field_hypothesis_kind);
 }
 
+/// Verifies that SameType cannot generate a self-lift whose conclusion would depend on its own field identity.
+TEST(StructField, RejectsLiftToTheAlreadyNamedSourceSubject) {
+    const ScopeRef scope{"resource:fixture"};
+    const SubjectRef source_subject{"type-root:source"};
+    const auto source_field = create_struct_field_hypothesis_record(
+        StructFieldHypothesisPayload{source_subject, 16U, 4U, std::nullopt, std::nullopt, GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(source_field);
+    const auto reflexive_relation = create_same_type_hypothesis_record(
+        SameTypeHypothesisPayload{TypeOccurrenceRef{source_subject, TypeInterpretationLevel::pointee},
+                                  TypeOccurrenceRef{source_subject, TypeInterpretationLevel::pointee}},
+        scope);
+    ASSERT_TRUE(reflexive_relation);
+
+    const auto self_lift =
+        derive_struct_field_same_type_lift(StructFieldLiftEvidence{*source_field, *reflexive_relation, source_subject});
+    ASSERT_FALSE(self_lift) << "A self-lift would add a circular recipe for the same immutable field";
+    EXPECT_EQ(self_lift.error().code, DiagnosticCode::invalid_argument);
+}
+
 } // namespace recode::core::tests

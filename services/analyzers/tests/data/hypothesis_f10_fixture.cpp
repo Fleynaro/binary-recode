@@ -1,8 +1,10 @@
-// Module purpose: This small native PE fixture gives the hypothesis-system project tests one real caller/callee pair
-// whose caller passes a pointer and scalar, whose callee reads/stores a field at byte offset 0x18 and reads/writes
-// another field at byte offset 0x20, and whose scalar result flows back to the caller. A separate uncalled export
-// accesses a pointer field at `param_1 + 0x18` so entry-field recovery is proven without caller endpoint evidence. The
-// fixture has no PDB or C runtime, so graph publication relies on binary/ABI evidence rather than imported source
+// Module purpose: This small native PE fixture gives the hypothesis-system project tests a no-PDB F10 caller/callee
+// pair plus an F05 two-root, shared-middle, leaf call graph. The F10 callee reads/stores fields at byte offsets 0x18
+// and 0x20, and its scalar result flows back to the caller. The F05 functions forward one unchanged pointer through
+// two distinct call contexts while observing fields at 0x20, 0x28, 0x30, and 0x40. Separate uncalled exports access
+// a pointer field at `param_1 + 0x18` without caller endpoint evidence and read different storage widths at the exact
+// same `param_1 + 0x50` address, allowing the RPC tests to prove explicit union grouping through native analysis.
+// The fixture has no PDB or C runtime, so graph publication relies on binary/ABI evidence rather than imported source
 // prototypes.
 
 /// Holds a counter and a scalar at the two fixed offsets used by the no-prototype entry-field query.
@@ -22,6 +24,8 @@ namespace {
 /// Volatile proof that the caller observes the target result after the call, preventing an optimizing compiler from
 /// replacing the native CALL with a tail-jump while keeping the caller's returned value unchanged.
 volatile unsigned int hypothesis_f10_call_result_witness{};
+/// Retains each F05 nested call result so the compiler cannot turn an intermediate direct call into a tail jump.
+volatile unsigned int hypothesis_f05_call_result_witness{};
 
 } // namespace
 
@@ -54,16 +58,84 @@ hypothesis_f01_entry_field(volatile unsigned char* param_1, unsigned int param_2
     return previous + param_2;
 }
 
-/// Forwards a pointer and scalar to the noinline target, records the result, and returns it unchanged.
+/// Preserves two different-width native reads at one byte offset for explicit-layout alternative integration tests.
+/// @param param_1 Non-null byte pointer whose two observed interpretations both begin at offset 0x50.
+/// @return The sum of the four-byte and eight-byte observations without selecting either interpretation as canonical.
+/// @pre `param_1` points to readable memory through byte offset 0x57 for the duration of this call.
+/// @post Two volatile LOAD operations remain at the same displacement with distinct storage widths.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned long long
+hypothesis_f10_union_fields(volatile unsigned char* param_1) noexcept {
+    auto* const narrow_field = reinterpret_cast<volatile unsigned int*>(param_1 + 0x50U);
+    auto* const wide_field = reinterpret_cast<volatile unsigned long long*>(param_1 + 0x50U);
+    const unsigned int narrow_value = *narrow_field;
+    const unsigned long long wide_value = *wide_field;
+    return static_cast<unsigned long long>(narrow_value) + wide_value;
+}
+
+/// Reads the caller's counter through the unchanged formal pointer, then forwards that pointer and records the result.
 /// @param payload Non-null pointer forwarded in the Microsoft x64 first integer/pointer argument slot.
 /// @return The callee's 32-bit result, preserving the call result through the caller's return operation.
 /// @pre `payload` remains readable through the nested call to `hypothesis_f10_callee`.
-/// @post No payload bytes are written; the volatile witness prevents tail-call conversion of the direct boundary.
+/// @post The volatile witness preserves both the caller-side field read and direct call boundary in the native graph.
 extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
 hypothesis_f10_caller(HypothesisF10Payload* payload) noexcept {
+    const unsigned int caller_counter = payload->counter;
     const unsigned int result = hypothesis_f10_callee(payload);
-    hypothesis_f10_call_result_witness = result;
+    hypothesis_f10_call_result_witness = result + caller_counter;
     return result;
+}
+
+/// Reads one four-byte field at +0x40 through the third function's direct entry pointer.
+/// @param param_1 Non-null byte pointer whose +0x40 location is the leaf's observed field.
+/// @return The volatile field value, preserving a concrete memory observation in the leaf DFG.
+/// @pre `param_1` points to readable memory through byte offset 0x43.
+/// @post The field read remains an unscaled displacement from the exact entry pointer.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+hypothesis_f05_leaf(volatile unsigned char* param_1) noexcept {
+    auto* const field = reinterpret_cast<volatile unsigned int*>(param_1 + 0x40U);
+    return *field;
+}
+
+/// Reads +0x30, calls the leaf with the unchanged pointer, and preserves the nested result after that call.
+/// @param param_1 Non-null byte pointer shared with the leaf's pointee type interpretation.
+/// @return The sum of the middle and leaf observations, forcing the direct call to remain non-tail.
+/// @pre `param_1` points to readable memory through byte offset 0x43.
+/// @post The middle field access and leaf call both use the same incoming pointer value.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+hypothesis_f05_middle(volatile unsigned char* param_1) noexcept {
+    auto* const field = reinterpret_cast<volatile unsigned int*>(param_1 + 0x30U);
+    const unsigned int middle_value = *field;
+    const unsigned int leaf_value = hypothesis_f05_leaf(param_1);
+    hypothesis_f05_call_result_witness = leaf_value + middle_value;
+    return hypothesis_f05_call_result_witness;
+}
+
+/// Reads +0x28 and independently calls the shared middle function from another static caller context.
+/// @param param_1 Non-null byte pointer shared with the middle and leaf functions.
+/// @return The sum of this caller's field and the nested result, preserving the direct call boundary.
+/// @pre `param_1` points to readable memory through byte offset 0x43.
+/// @post This caller has a distinct ABI endpoint identity even though it targets the same middle body.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+hypothesis_f05_other_root(volatile unsigned char* param_1) noexcept {
+    auto* const field = reinterpret_cast<volatile unsigned int*>(param_1 + 0x28U);
+    const unsigned int root_value = *field;
+    const unsigned int middle_value = hypothesis_f05_middle(param_1);
+    hypothesis_f05_call_result_witness = middle_value + root_value;
+    return hypothesis_f05_call_result_witness;
+}
+
+/// Reads +0x20, calls the middle function with the unchanged pointer, and preserves the nested result after that call.
+/// @param param_1 Non-null byte pointer shared through the root-to-leaf call chain.
+/// @return The sum of the root and nested observations, forcing the first direct call to remain non-tail.
+/// @pre `param_1` points to readable memory through byte offset 0x43.
+/// @post The root field access and middle call both use the same incoming pointer value.
+extern "C" __declspec(dllexport) __declspec(noinline) unsigned int
+hypothesis_f05_root(volatile unsigned char* param_1) noexcept {
+    auto* const field = reinterpret_cast<volatile unsigned int*>(param_1 + 0x20U);
+    const unsigned int root_value = *field;
+    const unsigned int middle_value = hypothesis_f05_middle(param_1);
+    hypothesis_f05_call_result_witness = middle_value + root_value;
+    return hypothesis_f05_call_result_witness;
 }
 
 /// Supplies a deterministic PE entry point that references both exported functions without requiring a CRT.

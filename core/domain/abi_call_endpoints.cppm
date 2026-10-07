@@ -185,11 +185,11 @@ struct AbiCallEndpointStructFieldInference final {
     bool budget_exceeded{};
 };
 
-/// Holds a call-scoped SameType candidate derived from one exact ABI boundary and an observed callee pointer use.
+/// Holds a call-scoped SameType candidate derived from an exact ABI boundary and a caller- or callee-side pointer use.
 struct AbiCallEndpointPointeeSameType final {
-    /// Immutable relation whose endpoints identify the callsite value and stable callee ABI input type subjects.
+    /// Immutable relation whose endpoints identify one call-boundary subject and one stable function-entry subject.
     HypothesisRecord hypothesis;
-    /// Sufficient recipe requiring the exact ABI binding and callee graph containing the pointer use.
+    /// Sufficient recipe requiring the exact ABI binding and graph containing the pointer use.
     DerivationRecord derivation;
     /// Exact memory operation that provides the independent pointer-use evidence for the relation.
     std::uint64_t pointer_use_operation_id{};
@@ -203,6 +203,9 @@ inline constexpr std::string_view abi_call_endpoint_hypothesis_kind{"AbiCallEndp
 /// Version of the conservative rule that transfers a callee pointee interpretation through an exact ABI boundary.
 inline constexpr std::string_view abi_call_endpoint_pointee_same_type_rule_version{
     "abi-call-endpoint-pointee-preservation.v1"};
+/// Identifies the stricter caller-side rule that links an unchanged formal pointer value to one call boundary.
+inline constexpr std::string_view abi_call_endpoint_caller_pointee_same_type_rule_version{
+    "abi-call-endpoint-caller-pointee-preservation.v1"};
 /// Context namespace reserved for type relations derived from one exact ABI call endpoint.
 inline constexpr std::string_view abi_call_endpoint_pointee_same_type_context_prefix{"abi-call-endpoint-pointee.v1:"};
 /// Identifies the bounded rule that proposes type-unknown members from exact ABI-rooted memory accesses.
@@ -433,6 +436,21 @@ derive_abi_call_endpoint_pointee_same_type(const HypothesisId& endpoint_hypothes
                                            const AbiCallEndpointBindingHypothesisPayload& endpoint,
                                            const FunctionDataFlowGraphPayload& callee_graph, ScopeRef scope);
 
+/// Derives caller-entry pointee equality when a complete formal pointer slot reaches a supported call boundary and
+/// its unchanged entry SSA value is independently observed as a memory-address base in the caller graph.
+/// @param endpoint_hypothesis_id Stable endpoint that binds one caller call-argument value to one callee entry use.
+/// @param endpoint Decoded endpoint payload whose caller body, graph, and ABI slot must remain exact.
+/// @param caller_body_id Stable owner of the function-entry ABI slot being interpreted.
+/// @param caller_body Exact caller body extent used to validate both the call and pointer-use instructions.
+/// @param caller_graph Retained caller DFG containing the formal entry value, call evidence, and memory observation.
+/// @param scope Project scope copied to the immutable SameType candidate and its sufficient recipe.
+/// @return A supported-recipe candidate, or empty when only ABI compatibility or an incomplete slot is present.
+/// @errors Returns a resource-mismatch diagnostic for forged graph-local references or malformed body evidence.
+[[nodiscard]] Result<std::optional<AbiCallEndpointPointeeSameType>> derive_abi_call_endpoint_caller_pointee_same_type(
+    const HypothesisId& endpoint_hypothesis_id, const AbiCallEndpointBindingHypothesisPayload& endpoint,
+    const HypothesisId& caller_body_id, const FunctionBodyHypothesisPayload& caller_body,
+    const FunctionDataFlowGraphPayload& caller_graph, ScopeRef scope);
+
 /// Derives ABI-only return links from the selected CALL output to values passed by exact callee RETURN operations.
 /// @param call_target Supported direct target relation fixing one callsite and one exact callee alternative.
 /// @param caller_body_id Stable caller body identity owning `caller_body` and `caller_graph`.
@@ -460,12 +478,21 @@ derive_abi_call_endpoint_pointee_same_type(const HypothesisId& endpoint_hypothes
                                                    std::string_view profile_id, std::uint32_t ordinal,
                                                    AbiValueClass value_class);
 
-/// Creates the stable pointee interpretation anchor for one exact callee body and ABI argument slot.
-/// @param callee_body_id Immutable body hypothesis whose parameter-like endpoint is interpreted.
+/// Creates the stable pointee interpretation anchor for one function body and ABI argument slot.
+/// @param body_id Immutable function-body hypothesis whose entry value is interpreted.
 /// @param profile_id Exact convention profile assigning the ABI slot.
 /// @param ordinal Zero-based argument position in that profile.
 /// @param value_class Physical endpoint class, kept separate from source-language type.
-/// @return Length-framed subject shared by graph versions of this body/slot interpretation.
+/// @return Length-framed stable subject shared by graph versions of this body/slot interpretation.
+[[nodiscard]] SubjectRef function_entry_type_subject(const HypothesisId& body_id, std::string_view profile_id,
+                                                     std::uint32_t ordinal, AbiValueClass value_class);
+
+/// Retains the historical helper name while returning the same generic function-entry subject identity.
+/// @param callee_body_id Immutable callee-body hypothesis used by existing endpoint producers and persisted IDs.
+/// @param profile_id Exact convention profile assigning the ABI slot.
+/// @param ordinal Zero-based argument position in that profile.
+/// @param value_class Physical endpoint class, kept separate from source-language type.
+/// @return The identity-preserving function-entry type subject for this body and slot.
 [[nodiscard]] SubjectRef abi_call_endpoint_callee_type_subject(const HypothesisId& callee_body_id,
                                                                std::string_view profile_id, std::uint32_t ordinal,
                                                                AbiValueClass value_class);
@@ -683,13 +710,25 @@ SubjectRef abi_call_endpoint_subject(const HypothesisId& call_target_hypothesis_
 /// @param ordinal Zero-based argument position.
 /// @param value_class Physical endpoint class, independent of a source-level type.
 /// @return Length-framed stable subject reused across DFG revisions of this body/slot.
+SubjectRef function_entry_type_subject(const HypothesisId& body_id, std::string_view profile_id, std::uint32_t ordinal,
+                                       AbiValueClass value_class) {
+    const auto body_identity = body_id.value();
+    const auto token = abi_call_endpoints_detail::class_token(value_class);
+    // Keep the historical v1 prefix so stable field and SameType proposition IDs remain replay-compatible.
+    return SubjectRef{"abi-callee-endpoint-type.v1:" + std::to_string(body_identity.size()) + ":" + body_identity +
+                      ":" + std::to_string(profile_id.size()) + ":" + std::string{profile_id} + ":" +
+                      std::to_string(ordinal) + ":" + std::string{token}};
+}
+
+/// Preserves callers that still use the original endpoint-specific helper name.
+/// @param callee_body_id Immutable body hypothesis whose entry value is interpreted.
+/// @param profile_id Exact convention profile assigning the ABI slot.
+/// @param ordinal Zero-based argument position.
+/// @param value_class Physical endpoint class, independent of a source-level type.
+/// @return The generic stable function-entry type subject with its historical identity bytes.
 SubjectRef abi_call_endpoint_callee_type_subject(const HypothesisId& callee_body_id, std::string_view profile_id,
                                                  std::uint32_t ordinal, AbiValueClass value_class) {
-    const auto body_id = callee_body_id.value();
-    const auto token = abi_call_endpoints_detail::class_token(value_class);
-    return SubjectRef{"abi-callee-endpoint-type.v1:" + std::to_string(body_id.size()) + ":" + body_id + ":" +
-                      std::to_string(profile_id.size()) + ":" + std::string{profile_id} + ":" +
-                      std::to_string(ordinal) + ":" + std::string{token}};
+    return function_entry_type_subject(callee_body_id, profile_id, ordinal, value_class);
 }
 
 /// Returns the canonical mandatory owner set for a call argument endpoint relation.
@@ -2162,6 +2201,189 @@ derive_abi_call_endpoint_pointee_same_type(const HypothesisId& endpoint_hypothes
         {endpoint_hypothesis_id, endpoint.callee_data_flow_id}, std::move(scope));
     return std::optional<AbiCallEndpointPointeeSameType>{
         AbiCallEndpointPointeeSameType{*record, derivation, pointer_use->access_operation_id}};
+}
+
+/// Derives the caller's pointee interpretation only when the same entry SSA value is passed and used as an address.
+/// @param endpoint_hypothesis_id Stable endpoint that identifies the exact call and callee alternative.
+/// @param endpoint Exact caller/callee ABI binding whose call operand is checked against the caller graph.
+/// @param caller_body_id Stable owner of the caller's function-entry ABI slot.
+/// @param caller_body Exact caller body extent used to reject graph operations outside this body candidate.
+/// @param caller_graph DFG carrying the entry input, exact call operand, and independent LOAD/STORE address use.
+/// @param scope Scope copied into the immutable relation and its sufficient evidence recipe.
+/// @return A contextual SameType candidate, or empty when the value, slot, or pointer-use evidence is inconclusive.
+/// @errors Returns a resource-mismatch diagnostic when endpoint identities or graph-local references disagree.
+[[nodiscard]] Result<std::optional<AbiCallEndpointPointeeSameType>> derive_abi_call_endpoint_caller_pointee_same_type(
+    const HypothesisId& endpoint_hypothesis_id, const AbiCallEndpointBindingHypothesisPayload& endpoint,
+    const HypothesisId& caller_body_id, const FunctionBodyHypothesisPayload& caller_body,
+    const FunctionDataFlowGraphPayload& caller_graph, ScopeRef scope) {
+    if (endpoint_hypothesis_id.empty() || endpoint.caller_body_id != caller_body_id ||
+        endpoint.caller_data_flow_id.empty() || endpoint.candidate.control_flow_overapproximated ||
+        caller_graph.abi_high_value_binding_rule_version != abi_high_value_candidate_rule_version ||
+        caller_graph.abi_high_value_binding_budget_exceeded)
+        return std::optional<AbiCallEndpointPointeeSameType>{};
+
+    // Exact contiguous byte coverage keeps partial register fragments from justifying pointee equality.
+    /// Checks whether observed ranges exactly cover one ABI slot without overflow or overlap.
+    /// @param pieces Storage fragments reported by one ABI or High-value observation.
+    /// @param slot Complete profile slot that must be covered.
+    /// @return True only when the fragments cover every byte exactly once.
+    const auto covers_complete_slot = [](std::vector<StorageLocation> pieces, const StorageLocation& slot) {
+        if (slot.size == 0U || slot.size > std::numeric_limits<std::uint64_t>::max() - slot.offset)
+            return false;
+        std::ranges::sort(pieces, [](const auto& left, const auto& right) {
+            return std::tie(left.space, left.offset, left.size) < std::tie(right.space, right.offset, right.size);
+        });
+        auto next = slot.offset;
+        for (const auto& piece : pieces) {
+            if (piece.space != slot.space || piece.size == 0U || piece.offset != next ||
+                piece.size > slot.offset + slot.size - next)
+                return false;
+            next += piece.size;
+        }
+        return next == slot.offset + slot.size;
+    };
+
+    const AbiHighValueCandidate* call_candidate{};
+    std::optional<std::uint32_t> high_call_value_id;
+    const AbiRegisterSlotObservation* call_slot{};
+    if (endpoint.candidate.caller_evidence_kind == AbiCallEndpointCallerEvidenceKind::high_call_argument_use) {
+        if (!endpoint.candidate.caller_high_value_candidate_index || !endpoint.candidate.caller_operation_id ||
+            !endpoint.candidate.caller_input_ordinal || !endpoint.candidate.caller_value_id ||
+            *endpoint.candidate.caller_high_value_candidate_index >= caller_graph.abi_high_value_candidates.size())
+            return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                               "Caller pointee inference lost its exact High call-argument candidate"));
+        call_candidate = &caller_graph.abi_high_value_candidates[*endpoint.candidate.caller_high_value_candidate_index];
+        if (call_candidate->high_operation_id != *endpoint.candidate.caller_operation_id ||
+            call_candidate->input_ordinal != *endpoint.candidate.caller_input_ordinal ||
+            call_candidate->high_value_id != *endpoint.candidate.caller_value_id ||
+            call_candidate->control_flow_overapproximated ||
+            call_candidate->slot_observation_index >=
+                caller_graph.abi_register_inputs.register_slot_observations.size())
+            return std::unexpected(
+                Error::make(DiagnosticCode::resource_mismatch,
+                            "Caller pointee inference disagrees with the endpoint's exact High use"));
+        call_slot =
+            &caller_graph.abi_register_inputs.register_slot_observations[call_candidate->slot_observation_index];
+        const auto operation =
+            std::ranges::find(caller_graph.operations, call_candidate->high_operation_id, &HighPcodeOperation::id);
+        const auto call_is_native = operation != caller_graph.operations.end() &&
+                                    (operation->opcode == "CALL" || operation->opcode == "CALLIND" ||
+                                     operation->opcode == "call" || operation->opcode == "callind");
+        if (!call_is_native || operation->address_space != call_slot->instruction_address.space.name() ||
+            operation->address != call_slot->instruction_address.offset ||
+            *endpoint.candidate.caller_input_ordinal >= operation->input_values.size() ||
+            operation->input_values[*endpoint.candidate.caller_input_ordinal] != call_candidate->high_value_id)
+            return std::optional<AbiCallEndpointPointeeSameType>{};
+        high_call_value_id = call_candidate->high_value_id;
+    } else if (endpoint.candidate.caller_evidence_kind == AbiCallEndpointCallerEvidenceKind::raw_call_boundary) {
+        if (!endpoint.candidate.caller_register_slot_observation_index ||
+            *endpoint.candidate.caller_register_slot_observation_index >=
+                caller_graph.abi_register_inputs.register_slot_observations.size())
+            return std::unexpected(Error::make(DiagnosticCode::resource_mismatch,
+                                               "Caller pointee inference lost its exact raw call-boundary slot"));
+        call_slot = &caller_graph.abi_register_inputs
+                         .register_slot_observations[*endpoint.candidate.caller_register_slot_observation_index];
+        if (call_slot->input_ordinal || call_slot->input_storage ||
+            !covers_complete_slot(call_slot->entry_backed_pieces, call_slot->slot_storage))
+            return std::optional<AbiCallEndpointPointeeSameType>{};
+    } else {
+        return std::optional<AbiCallEndpointPointeeSameType>{};
+    }
+
+    if (call_slot->site != AbiRegisterSlotObservationSite::call_argument ||
+        call_slot->profile_id != endpoint.candidate.profile_id || call_slot->ordinal != endpoint.candidate.ordinal ||
+        call_slot->value_class != endpoint.candidate.value_class || call_slot->control_flow_overapproximated ||
+        call_slot->instruction_address.space != caller_body.entry.space ||
+        !std::ranges::any_of(caller_body.body_ranges,
+                             [&](const auto& range) {
+                                 return range.start <= call_slot->instruction_address.offset &&
+                                        call_slot->instruction_address.offset < range.end_exclusive;
+                             }) ||
+        !abi_call_endpoints_detail::profile_for(caller_graph, call_slot->profile_id) ||
+        !covers_complete_slot(endpoint.candidate.matched_storage_pieces, call_slot->slot_storage) ||
+        (call_candidate && !covers_complete_slot(call_candidate->matched_storage_pieces, call_slot->slot_storage)))
+        return std::optional<AbiCallEndpointPointeeSameType>{};
+
+    // Locate one unique complete caller entry slot matching this call endpoint's exact ABI profile position.
+    std::optional<std::uint32_t> entry_slot_index;
+    for (std::size_t slot_index = 0U; slot_index < caller_graph.abi_register_inputs.register_slot_observations.size();
+         ++slot_index) {
+        const auto& entry_slot = caller_graph.abi_register_inputs.register_slot_observations[slot_index];
+        if (entry_slot.site != AbiRegisterSlotObservationSite::function_entry_input ||
+            entry_slot.profile_id != call_slot->profile_id || entry_slot.ordinal != call_slot->ordinal ||
+            entry_slot.value_class != call_slot->value_class || entry_slot.control_flow_overapproximated ||
+            entry_slot.instruction_address.space != caller_body.entry.space ||
+            !std::ranges::any_of(caller_body.body_ranges,
+                                 [&](const auto& range) {
+                                     return range.start <= entry_slot.instruction_address.offset &&
+                                            entry_slot.instruction_address.offset < range.end_exclusive;
+                                 }) ||
+            entry_slot.slot_storage != call_slot->slot_storage ||
+            !covers_complete_slot(entry_slot.entry_backed_pieces, entry_slot.slot_storage))
+            continue;
+        if (entry_slot_index)
+            return std::optional<AbiCallEndpointPointeeSameType>{};
+        entry_slot_index = static_cast<std::uint32_t>(slot_index);
+    }
+    if (!entry_slot_index)
+        return std::optional<AbiCallEndpointPointeeSameType>{};
+
+    const auto& entry_slot = caller_graph.abi_register_inputs.register_slot_observations[*entry_slot_index];
+    const auto accesses = derive_memory_access_observations(endpoint.caller_data_flow_id.value(), caller_graph.values,
+                                                            caller_graph.operations);
+    if (!accesses)
+        return std::unexpected(accesses.error());
+
+    // A memory base is accepted only when the exact SSA value has an entry-slot High-use row and no definition.
+    const auto pointer_use = std::ranges::find_if(*accesses, [&](const auto& access) {
+        if (access.graph_scope != endpoint.caller_data_flow_id.value() || !access.address_expression ||
+            access.instruction_address_space != caller_body.entry.space.name() ||
+            access.address_expression->pointer_width_bytes != entry_slot.slot_storage.size ||
+            !std::ranges::any_of(caller_body.body_ranges, [&](const auto& range) {
+                return range.start <= access.instruction_address && access.instruction_address < range.end_exclusive;
+            }))
+            return false;
+        return std::ranges::any_of(caller_graph.abi_high_value_candidates, [&](const auto& candidate) {
+            if (candidate.slot_observation_index != *entry_slot_index || candidate.control_flow_overapproximated ||
+                (high_call_value_id && candidate.high_value_id != *high_call_value_id) ||
+                !covers_complete_slot(candidate.matched_storage_pieces, entry_slot.slot_storage))
+                return false;
+            const auto value = std::ranges::find(caller_graph.values, candidate.high_value_id, &HighPcodeValue::id);
+            const auto base = std::ranges::find(access.address_expression->terms, candidate.high_value_id,
+                                                &MemoryExpressionTerm::value_id);
+            return value != caller_graph.values.end() && value->width_bytes == entry_slot.slot_storage.size &&
+                   !value->defining_operation && base != access.address_expression->terms.end() &&
+                   base->coefficient == 1U && base->atom_kind == MemoryExpressionAtomKind::value;
+        });
+    });
+    if (pointer_use == accesses->end())
+        return std::optional<AbiCallEndpointPointeeSameType>{};
+
+    const auto caller_subject = function_entry_type_subject(caller_body_id, endpoint.candidate.profile_id,
+                                                            endpoint.candidate.ordinal, endpoint.candidate.value_class);
+    const auto call_boundary_subject =
+        abi_call_endpoint_subject(endpoint.call_target_hypothesis_id, endpoint.candidate.profile_id,
+                                  endpoint.candidate.ordinal, endpoint.candidate.value_class);
+    const ConditionContextRef context{std::string{abi_call_endpoint_pointee_same_type_context_prefix} +
+                                      endpoint_hypothesis_id.value()};
+    const SameTypeHypothesisPayload relation{TypeOccurrenceRef{caller_subject, TypeInterpretationLevel::pointee},
+                                             TypeOccurrenceRef{call_boundary_subject, TypeInterpretationLevel::pointee},
+                                             std::nullopt, GuardPrecision::exact, context};
+    if (const auto valid = validate_same_type_hypothesis_payload(relation); !valid)
+        return std::unexpected(valid.error());
+    const auto record = create_same_type_hypothesis_record(relation, scope);
+    if (!record)
+        return std::unexpected(record.error());
+
+    // This recipe retains the exact caller graph and endpoint; it does not turn the static pointer into object
+    // identity.
+    const auto derivation = DerivationRecord::create(
+        record->id,
+        std::string{abi_call_endpoint_caller_pointee_same_type_rule_version} + ":" + endpoint_hypothesis_id.value() +
+            ":" + caller_graph.export_fingerprint + ":" + std::to_string(pointer_use->operation_id),
+        {endpoint_hypothesis_id, caller_body_id, endpoint.caller_data_flow_id}, std::move(scope));
+    return std::optional<AbiCallEndpointPointeeSameType>{
+        AbiCallEndpointPointeeSameType{*record, derivation, pointer_use->operation_id}};
 }
 
 namespace abi_call_endpoints_detail {

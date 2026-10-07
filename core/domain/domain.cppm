@@ -31,6 +31,7 @@ export import recode.core.call_target;
 export import recode.core.abi_call_endpoints;
 export import recode.core.type_relations;
 export import recode.core.struct_field;
+export import recode.core.type_aggregate;
 export import recode.core.function_candidates;
 export import recode.core.abi_register_evidence;
 export import recode.core.memory_expression;

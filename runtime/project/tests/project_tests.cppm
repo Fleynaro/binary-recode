@@ -139,7 +139,9 @@ void expect_project_report(std::string_view case_name, const std::string& report
 /// @param rejected_revisions_unchanged True only when both forged batches leave the project revision unchanged.
 /// @param replay_matches True only when reopen restores the exact payload and remaining active support.
 /// @param endpoint_query_matches True only when the unified type/fields endpoint target returns the same live field.
-/// @param node_ref_query_matches True only when one callee input NodeRef retains all caller contexts independently.
+/// @param node_ref_query_matches True only when one callee input NodeRef retains distinct field propositions by ID.
+/// @param caller_field_reaches_callee_field True only when the caller type query reaches the callee field through both
+/// exact endpoint-specific SameType proofs.
 /// @param wrong_context_isolated True only when another endpoint context cannot observe this caller's field.
 /// @param entry_field_observed True only when graph completion also publishes the unconditional entry-input field.
 /// @param entry_field_offset_bytes Byte displacement of the direct function-entry field.
@@ -150,59 +152,61 @@ void expect_project_report(std::string_view case_name, const std::string& report
     std::size_t independent_recipe_count, bool exact_support_retained, bool rerun_identity_stable,
     bool candidate_eligible, bool withdrawal_preserves_candidate, std::size_t remaining_recipe_count,
     bool forged_offset_rejected, bool forged_recipe_rejected, bool rejected_revisions_unchanged, bool replay_matches,
-    bool endpoint_query_matches, bool node_ref_query_matches, bool wrong_context_isolated, bool entry_field_observed,
-    std::uint64_t entry_field_offset_bytes, std::size_t entry_field_recipe_count) {
+    bool endpoint_query_matches, bool node_ref_query_matches, bool caller_field_reaches_callee_field,
+    bool wrong_context_isolated, bool entry_field_observed, std::uint64_t entry_field_offset_bytes,
+    std::size_t entry_field_recipe_count) {
     const auto mark = [](bool value) { return value ? "yes" : "no"; };
     std::ostringstream output;
-    output << "# Native no-prototype F10 structure-field candidate\n\n"
-           << "The source-built PE has a function-entry counter update at `+0x18` plus a call-context field with two "
-              "volatile reads and one write at `+0x20`. No source prototype, field declaration, or member type is "
-              "seeded.\n\n"
-           << "## Before\n\n"
-           << "- Supported pointee interpretation: exact to this call endpoint.\n"
-           << "- Exact endpoint-rooted memory: two LOADs and one STORE at fixed byte displacement `+0x20`.\n"
-           << "- Function-entry field: derived from the exact formal ABI slot and entry-block memory access.\n"
-           << "- Call-context field: absent until endpoint and pointer-use evidence are both available.\n\n"
-           << "## After\n\n"
-           << "| Property | Derived result |\n|---|---|\n"
-           << "| Stable nominated subject | endpoint pointee |\n"
-           << "| Byte offset | `0x" << std::format("{:x}", payload.byte_offset) << "` |\n"
-           << "| Storage width | " << payload.storage_width_bytes << " bytes |\n"
-           << "| Member type | unknown |\n"
-           << "| Applicability | exact endpoint call context |\n"
-           << "| Distinct exact LOAD/STORE operations retained | " << exact_access_count << " |\n"
-           << "| Independent access-specific recipes | " << independent_recipe_count << " |\n"
-           << "| Required support premises (endpoint, callee DFG, pointee SameType) | " << mark(exact_support_retained)
-           << " |\n"
-           << "| Candidate eligible | " << mark(candidate_eligible) << " |\n"
-           << "| Candidate and recipe IDs stable on rerun | " << mark(rerun_identity_stable) << " |\n\n"
-           << "## Direct function-entry field\n\n"
-           << "| Property | Derived result |\n|---|---|\n"
-           << "| Unconditional field at the function's ABI pointer input | " << mark(entry_field_observed) << " |\n"
-           << "| Direct entry byte displacement | `0x" << std::format("{:x}", entry_field_offset_bytes) << "` |\n"
-           << "| Independent entry DFG recipes for the fixed byte range | " << entry_field_recipe_count << " |\n\n"
-           << "## Independent support withdrawal\n\n"
-           << "| Scenario | Expected and observed result |\n|---|---|\n"
-           << "| Withdraw one access recipe activation | candidate remains eligible: "
-           << mark(withdrawal_preserves_candidate) << " |\n"
-           << "| Remaining active access recipes | " << remaining_recipe_count << " |\n\n"
-           << "## Unified scoped field lookup\n\n"
-           << "| Target | Expected and observed result |\n|---|---|\n"
-           << "| `type/fields(endpoint)` | same field, remaining live support: " << mark(endpoint_query_matches)
-           << " |\n"
-           << "| `type/fields(NodeRef)` | caller contexts retained as separate fields: " << mark(node_ref_query_matches)
-           << " |\n"
-           << "| Different caller context | field excluded: " << mark(wrong_context_isolated) << " |\n\n"
-           << "## Rejection and replay delta\n\n"
-           << "| Scenario | Expected and observed result |\n|---|---|\n"
-           << "| Forged offset `0x21` | rejected before append: " << mark(forged_offset_rejected) << " |\n"
-           << "| Recipe missing the pointee witness | rejected before append: " << mark(forged_recipe_rejected)
-           << " |\n"
-           << "| Project revision after both rejections | unchanged: " << mark(rejected_revisions_unchanged) << " |\n"
-           << "| Reopened field payload and remaining independent support | restored: " << mark(replay_matches)
-           << " |\n\n"
-           << "The field record remains a type-unknown proposal. This case does not establish an object identity, "
-              "complete structure extent, source member name, or selected layout.\n";
+    output
+        << "# Native no-prototype F10 structure-field candidate\n\n"
+        << "The source-built PE has a function-entry counter update at `+0x18`, a caller-side counter read at `+0x18`, "
+           "plus a call-context field with two "
+           "volatile reads and one write at `+0x20`. No source prototype, field declaration, or member type is "
+           "seeded.\n\n"
+        << "## Before\n\n"
+        << "- Supported pointee interpretation: exact to this call endpoint.\n"
+        << "- Exact endpoint-rooted memory: two LOADs and one STORE at fixed byte displacement `+0x20`.\n"
+        << "- Function-entry field: derived from the exact formal ABI slot and entry-block memory access.\n"
+        << "- Call-context field: absent until endpoint and pointer-use evidence are both available.\n\n"
+        << "## After\n\n"
+        << "| Property | Derived result |\n|---|---|\n"
+        << "| Stable nominated subject | endpoint pointee |\n"
+        << "| Byte offset | `0x" << std::format("{:x}", payload.byte_offset) << "` |\n"
+        << "| Storage width | " << payload.storage_width_bytes << " bytes |\n"
+        << "| Member type | unknown |\n"
+        << "| Applicability | exact endpoint call context |\n"
+        << "| Distinct exact LOAD/STORE operations retained | " << exact_access_count << " |\n"
+        << "| Independent access-specific recipes | " << independent_recipe_count << " |\n"
+        << "| Required support premises (endpoint, callee DFG, pointee SameType) | " << mark(exact_support_retained)
+        << " |\n"
+        << "| Candidate eligible | " << mark(candidate_eligible) << " |\n"
+        << "| Candidate and recipe IDs stable on rerun | " << mark(rerun_identity_stable) << " |\n\n"
+        << "## Direct function-entry field\n\n"
+        << "| Property | Derived result |\n|---|---|\n"
+        << "| Unconditional field at the function's ABI pointer input | " << mark(entry_field_observed) << " |\n"
+        << "| Direct entry byte displacement | `0x" << std::format("{:x}", entry_field_offset_bytes) << "` |\n"
+        << "| Independent entry DFG recipes for the fixed byte range | " << entry_field_recipe_count << " |\n\n"
+        << "## Independent support withdrawal\n\n"
+        << "| Scenario | Expected and observed result |\n|---|---|\n"
+        << "| Withdraw one access recipe activation | candidate remains eligible: "
+        << mark(withdrawal_preserves_candidate) << " |\n"
+        << "| Remaining active access recipes | " << remaining_recipe_count << " |\n\n"
+        << "## Unified scoped field lookup\n\n"
+        << "| Target | Expected and observed result |\n|---|---|\n"
+        << "| `type/fields(endpoint)` | same field, remaining live support: " << mark(endpoint_query_matches) << " |\n"
+        << "| `type/fields(NodeRef)` | distinct supported field propositions retained: " << mark(node_ref_query_matches)
+        << " |\n"
+        << "| Caller entry → callee field | both exact SameType proofs retained: "
+        << mark(caller_field_reaches_callee_field) << " |\n"
+        << "| Different caller context | field excluded: " << mark(wrong_context_isolated) << " |\n\n"
+        << "## Rejection and replay delta\n\n"
+        << "| Scenario | Expected and observed result |\n|---|---|\n"
+        << "| Forged offset `0x21` | rejected before append: " << mark(forged_offset_rejected) << " |\n"
+        << "| Recipe missing the pointee witness | rejected before append: " << mark(forged_recipe_rejected) << " |\n"
+        << "| Project revision after both rejections | unchanged: " << mark(rejected_revisions_unchanged) << " |\n"
+        << "| Reopened field payload and remaining independent support | restored: " << mark(replay_matches) << " |\n\n"
+        << "The field record remains a type-unknown proposal. This case does not establish an object identity, "
+           "complete structure extent, source member name, or selected layout.\n";
     return output.str();
 }
 
@@ -738,7 +742,490 @@ TEST(ProjectRuntimeTest, UncalledFunctionEntryPointerWriteProducesStructField) {
     runtime->shutdown();
 }
 
-/// Exercises F10 call, return, and field evidence through a real no-PDB PE whose source has no recorded prototypes.
+/// Verifies that two independently decompiled native functions can support one nominated field identity and that
+/// withdrawing one source removes only its lift proof while the other remains active.
+TEST(ProjectRuntimeTest, NativeIndependentEntryFieldsLiftToOneNominatedSubject) {
+    const auto fixture = std::filesystem::path(RECODE_HYPOTHESIS_F10_FIXTURE_PATH);
+    const auto specification =
+        std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ASSERT_TRUE(std::filesystem::exists(fixture));
+    ProjectConfig config;
+    config.id = core::ProjectId{"native-f06-field-lift-project"};
+    config.directory = std::filesystem::temp_directory_path() / "recode-native-f06-field-lift-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    config.promote_legacy_analysis = true;
+    config.primary_artifact = core::BinaryArtifact{core::ArtifactId{"native-f06-field-lift-fixture"},
+                                                   "hypothesis_f10_fixture.exe",
+                                                   "PE",
+                                                   fixture.string(),
+                                                   0U,
+                                                   "native-f06-field-lift-fixture",
+                                                   "x86-64",
+                                                   true};
+    config.sleigh_specification = specification;
+    auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2, 64}});
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+    const auto loaded = facade->load();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    const auto analyzed = facade->analyze();
+    ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
+
+    /// Holds exact native source-field provenance without converting the explicit type binding into object identity.
+    struct NativeEntryFieldEvidence final {
+        /// Exact function body candidate that owns the entry ABI interpretation.
+        core::HypothesisRecord body;
+        /// Exact native DFG whose formal pointer use and memory access derive the source field.
+        core::HypothesisRecord data_flow;
+        /// Stable pointee occurrence assigned to the formal pointer slot.
+        core::TypeOccurrenceRef occurrence;
+        /// Supported direct field proposal whose access recipes remain rooted in this function's graph.
+        core::StructFieldCandidate field;
+    };
+
+    /// Decompiles one exact export and reads its supported direct +0x18 field from the native graph.
+    /// @param function_name Exported fixture function whose first ABI argument is a pointer.
+    /// @return Exact body, DFG, stable entry subject, and field candidate, or a diagnostic when native evidence is
+    /// missing or ambiguous.
+    const auto native_entry_field = [&](std::string_view function_name) -> core::Result<NativeEntryFieldEvidence> {
+        const auto functions = facade->query()->functions();
+        const auto function = std::ranges::find(functions, function_name, &core::FunctionSnapshot::name);
+        if (function == functions.end())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "The native F06 source export was not discovered"));
+        const auto resource_identity = config.primary_artifact.sha256.empty()
+                                           ? config.id.value() + ":" + config.primary_artifact.id.value()
+                                           : config.primary_artifact.sha256;
+        const auto listing = facade->query()->hypothesis_query()->function_body_candidate_listing(resource_identity,
+                                                                                                  function->key.entry);
+        std::optional<core::contracts::FunctionBodyCandidate> body_candidate;
+        for (const auto& candidate : listing.candidates) {
+            if (!candidate.eligible || candidate.body.entry != function->key.entry)
+                continue;
+            if (body_candidate)
+                return std::unexpected(
+                    core::Error::make(core::DiagnosticCode::conflict,
+                                      "The native F06 export has multiple eligible body candidates at the same entry"));
+            body_candidate = candidate;
+        }
+        if (!body_candidate)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "The native F06 export has no eligible body candidate"));
+        const auto decompilation = facade->decompile_candidate(body_candidate->id).get();
+        if (!decompilation || !decompilation->graph_hypotheses)
+            return std::unexpected(
+                decompilation ? core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                  "The native F06 decompilation did not publish CFG/DFG hypotheses")
+                              : decompilation.error());
+        const auto view = facade->query()->hypothesis_query();
+        const auto graph = view->hypothesis(decompilation->graph_hypotheses->data_flow);
+        if (!graph || graph->identity.kind != core::function_data_flow_graph_hypothesis_kind)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "The native F06 DFG proposition is missing"));
+        const auto graph_payload = core::decode_function_data_flow_graph_payload(graph->identity.payload_key);
+        if (!graph_payload)
+            return std::unexpected(graph_payload.error());
+        const auto body_id = std::ranges::find_if(graph->identity.required_references, [&](const auto& owner) {
+            const auto record = view->hypothesis(owner);
+            return record && record->identity.kind == "FunctionBodyHypothesis.v1";
+        });
+        if (body_id == graph->identity.required_references.end())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "The native F06 DFG has no exact body owner"));
+        const auto body = view->hypothesis(*body_id);
+        if (!body)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "The native F06 body owner disappeared from its pinned view"));
+        const auto entry_pointer =
+            std::ranges::find_if(graph_payload->abi_high_value_candidates, [&](const auto& candidate) {
+                if (candidate.slot_observation_index >=
+                    graph_payload->abi_register_inputs.register_slot_observations.size())
+                    return false;
+                const auto& slot =
+                    graph_payload->abi_register_inputs.register_slot_observations[candidate.slot_observation_index];
+                const auto value =
+                    std::ranges::find(graph_payload->values, candidate.high_value_id, &core::HighPcodeValue::id);
+                return slot.site == core::AbiRegisterSlotObservationSite::function_entry_input && slot.ordinal == 0U &&
+                       slot.value_class == core::AbiValueClass::integer_or_pointer &&
+                       value != graph_payload->values.end() && value->width_bytes == 8U;
+            });
+        if (entry_pointer == graph_payload->abi_high_value_candidates.end())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "The native F06 DFG has no complete pointer-width entry input"));
+        const auto& entry_slot =
+            graph_payload->abi_register_inputs.register_slot_observations[entry_pointer->slot_observation_index];
+        const auto source_subject = core::function_entry_type_subject(body->id, entry_slot.profile_id,
+                                                                      entry_slot.ordinal, entry_slot.value_class);
+        const core::TypeOccurrenceRef occurrence{source_subject, core::TypeInterpretationLevel::pointee};
+        core::StructFieldQueryOptions options;
+        options.scope = graph->identity.scope;
+        options.limit = 256U;
+        const auto fields = view->struct_fields(core::StructFieldQueryTarget{occurrence}, options);
+        if (!fields)
+            return std::unexpected(fields.error());
+        const auto field = std::ranges::find_if(fields->fields, [&](const auto& candidate) {
+            return candidate.payload.type_subject == source_subject && candidate.payload.byte_offset == 0x18U &&
+                   candidate.payload.storage_width_bytes == 4U && !candidate.payload.field_type &&
+                   !candidate.payload.guard_expression && candidate.payload.condition_context.empty() &&
+                   candidate.payload.guard_precision == core::GuardPrecision::exact;
+        });
+        if (field == fields->fields.end())
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                  "The native F06 source has no supported unconditional four-byte field at +0x18"));
+        return NativeEntryFieldEvidence{*body, *graph, occurrence, *field};
+    };
+
+    const auto source_x_result = native_entry_field("hypothesis_f01_entry_field");
+    ASSERT_TRUE(source_x_result) << (source_x_result ? "" : source_x_result.error().message);
+    const auto source_w_result = native_entry_field("hypothesis_f10_callee");
+    ASSERT_TRUE(source_w_result) << (source_w_result ? "" : source_w_result.error().message);
+    const auto& source_x = *source_x_result;
+    const auto& source_w = *source_w_result;
+    ASSERT_NE(source_x.body.id, source_w.body.id);
+    ASSERT_NE(source_x.data_flow.id, source_w.data_flow.id);
+    ASSERT_NE(source_x.occurrence.subject, source_w.occurrence.subject);
+    ASSERT_EQ(source_x.data_flow.identity.scope, source_w.data_flow.identity.scope);
+
+    const core::SubjectRef nominated_root{"manual-f06-root:" + config.id.value()};
+    /// Creates explicit, supportable type-binding evidence; native ABI overlap alone is deliberately not treated as
+    /// SameType inference or object identity.
+    /// @param evidence Exact native source whose pointee interpretation is bound to the nominated root.
+    /// @return One immutable SameType proposition and its user-nomination proof recipe.
+    const auto make_binding = [&](const NativeEntryFieldEvidence& evidence)
+        -> core::Result<std::pair<core::HypothesisRecord, core::DerivationRecord>> {
+        const core::SameTypeHypothesisPayload payload{
+            evidence.occurrence,
+            core::TypeOccurrenceRef{nominated_root, core::TypeInterpretationLevel::pointee},
+            std::nullopt,
+            core::GuardPrecision::exact,
+            {}};
+        const auto record = core::create_same_type_hypothesis_record(payload, evidence.data_flow.identity.scope);
+        if (!record)
+            return std::unexpected(record.error());
+        const auto derivation = core::DerivationRecord::create(record->id, "test-explicit-stable-type-binding.v1",
+                                                               {evidence.body.id, evidence.data_flow.id},
+                                                               evidence.data_flow.identity.scope);
+        return std::pair{*record, derivation};
+    };
+    const auto binding_x = make_binding(source_x);
+    ASSERT_TRUE(binding_x) << (binding_x ? "" : binding_x.error().message);
+    const auto binding_w = make_binding(source_w);
+    ASSERT_TRUE(binding_w) << (binding_w ? "" : binding_w.error().message);
+    const auto snapshot_before_binding = facade->query()->hypothesis_query();
+    const auto binding_activation = [](const core::HypothesisRecord& record) {
+        return core::SupportActivationId{"test-f06-binding:" + record.id.value()};
+    };
+    const std::vector<core::events::HypothesisEvent> binding_events{
+        binding_x->first,
+        binding_x->second,
+        core::events::HypothesisSupportActivation{binding_x->second.id, binding_activation(binding_x->first)},
+        binding_w->first,
+        binding_w->second,
+        core::events::HypothesisSupportActivation{binding_w->second.id, binding_activation(binding_w->first)}};
+    const auto bindings_published =
+        facade->publish_hypothesis_events(binding_events, snapshot_before_binding->revision());
+    ASSERT_TRUE(bindings_published) << (bindings_published ? "" : bindings_published.error().message);
+
+    // Each separate explicit binding invokes the production field-lift publisher against its own native graph.
+    const auto lift_x = facade->derive_and_publish_struct_field_lifts(source_x.occurrence, nominated_root,
+                                                                      binding_x->first.id, *bindings_published);
+    ASSERT_TRUE(lift_x) << (lift_x ? "" : lift_x.error().message);
+    const auto lift_w = facade->derive_and_publish_struct_field_lifts(source_w.occurrence, nominated_root,
+                                                                      binding_w->first.id, *lift_x);
+    ASSERT_TRUE(lift_w) << (lift_w ? "" : lift_w.error().message);
+    const auto repeated_lift_x = facade->derive_and_publish_struct_field_lifts(source_x.occurrence, nominated_root,
+                                                                               binding_x->first.id, *lift_w);
+    ASSERT_TRUE(repeated_lift_x) << (repeated_lift_x ? "" : repeated_lift_x.error().message);
+    EXPECT_EQ(*repeated_lift_x, *lift_w) << "Repeating a lift with active inputs must not append duplicate support";
+
+    const auto before_withdrawal = facade->query()->hypothesis_query();
+    core::StructFieldQueryOptions root_options;
+    root_options.scope = source_x.data_flow.identity.scope;
+    root_options.limit = 256U;
+    const core::TypeOccurrenceRef root_occurrence{nominated_root, core::TypeInterpretationLevel::pointee};
+    const auto root_before =
+        before_withdrawal->struct_fields(core::StructFieldQueryTarget{root_occurrence}, root_options);
+    ASSERT_TRUE(root_before) << (root_before ? "" : root_before.error().message);
+    const auto lifted_field = std::ranges::find_if(root_before->fields, [](const auto& candidate) {
+        return candidate.payload.byte_offset == 0x18U && candidate.payload.storage_width_bytes == 4U &&
+               candidate.payload.type_subject.value().starts_with("manual-f06-root:");
+    });
+    ASSERT_NE(lifted_field, root_before->fields.end());
+    ASSERT_EQ(lifted_field->supports.size(), 2U)
+        << "Equal native field meaning must deduplicate to one ID with separate X and W recipes";
+    EXPECT_TRUE(std::ranges::any_of(lifted_field->supports, [&](const auto& support) {
+        return support.derivation.recipe_key.starts_with(core::struct_field_same_type_lift_rule_version) &&
+               std::ranges::contains(support.derivation.premises, source_x.field.record.id);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(lifted_field->supports, [&](const auto& support) {
+        return support.derivation.recipe_key.starts_with(core::struct_field_same_type_lift_rule_version) &&
+               std::ranges::contains(support.derivation.premises, source_w.field.record.id);
+    }));
+
+    /// Collects every active source-field activation so the scenario removes X's entire field evidence closure while
+    /// leaving the independent W source untouched.
+    /// @param evidence Native source candidate whose access recipes are to be withdrawn.
+    /// @return Exact withdrawal events for each active source access support.
+    const auto withdraw_field_supports = [](const NativeEntryFieldEvidence& evidence) {
+        std::vector<core::events::HypothesisEvent> events;
+        for (const auto& support : evidence.field.supports)
+            for (const auto& activation : support.active_activations)
+                events.emplace_back(core::events::HypothesisSupportWithdrawal{activation});
+        return events;
+    };
+    /// Collects each active producer activation with its exact recipe so owner loss can be reversed without inventing
+    /// a different graph identity or restoring a recipe that was never active.
+    /// @param view Pinned registry snapshot defining current graph producer tags.
+    /// @param hypothesis Exact graph proposition whose live producer tags are requested.
+    /// @return Bounded `(recipe, activation)` pairs, or a diagnostic if the recipe page is incomplete.
+    const auto active_support_activations = [](const auto& view, const core::HypothesisId& hypothesis)
+        -> core::Result<std::vector<std::pair<core::DerivationId, core::SupportActivationId>>> {
+        const auto recipes = view->supporting_derivations(hypothesis, 0U, 16U);
+        if (!recipes)
+            return std::unexpected(recipes.error());
+        if (recipes->total_items != recipes->derivation_ids.size())
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                  "The native graph test exceeded its bounded support-recipe enumeration"));
+        std::vector<std::pair<core::DerivationId, core::SupportActivationId>> activations;
+        for (const auto& recipe_id : recipes->derivation_ids)
+            for (const auto& activation : view->active_activations_of(recipe_id))
+                activations.emplace_back(recipe_id, activation);
+        return activations;
+    };
+    const auto withdraw_x = withdraw_field_supports(source_x);
+    ASSERT_FALSE(withdraw_x.empty());
+    const auto after_x_withdrawal_revision =
+        facade->publish_hypothesis_events(withdraw_x, before_withdrawal->revision());
+    ASSERT_TRUE(after_x_withdrawal_revision)
+        << (after_x_withdrawal_revision ? "" : after_x_withdrawal_revision.error().message);
+    const auto after_x_withdrawal = facade->query()->hypothesis_query();
+    const auto root_after_x =
+        after_x_withdrawal->struct_fields(core::StructFieldQueryTarget{root_occurrence}, root_options);
+    ASSERT_TRUE(root_after_x) << (root_after_x ? "" : root_after_x.error().message);
+    const auto remaining_field = std::ranges::find(root_after_x->fields, lifted_field->record.id,
+                                                   [](const auto& candidate) { return candidate.record.id; });
+    ASSERT_NE(remaining_field, root_after_x->fields.end());
+    ASSERT_EQ(remaining_field->supports.size(), 1U);
+    EXPECT_TRUE(std::ranges::contains(remaining_field->supports.front().derivation.premises, source_w.field.record.id));
+    EXPECT_TRUE(std::ranges::contains(before_withdrawal->eligible_hypotheses(), lifted_field->record.id))
+        << "The pinned BEFORE view must remain stable after current support withdrawal";
+
+    // A complete DFG owner loss must invalidate X's exact field route while leaving W's independent proof intact.
+    const auto source_x_initial_graph_activations =
+        active_support_activations(after_x_withdrawal, source_x.data_flow.id);
+    ASSERT_TRUE(source_x_initial_graph_activations)
+        << (source_x_initial_graph_activations ? "" : source_x_initial_graph_activations.error().message);
+    ASSERT_FALSE(source_x_initial_graph_activations->empty())
+        << "The native source DFG must expose at least one withdrawable export activation";
+    std::vector<core::events::HypothesisEvent> withdraw_x_graph_while_w_supports;
+    for (const auto& [recipe_id, activation] : *source_x_initial_graph_activations) {
+        static_cast<void>(recipe_id);
+        withdraw_x_graph_while_w_supports.emplace_back(core::events::HypothesisSupportWithdrawal{activation});
+    }
+    const auto graph_withdrawal_while_w_revision =
+        facade->publish_hypothesis_events(withdraw_x_graph_while_w_supports, after_x_withdrawal->revision());
+    ASSERT_TRUE(graph_withdrawal_while_w_revision)
+        << (graph_withdrawal_while_w_revision ? "" : graph_withdrawal_while_w_revision.error().message);
+    const auto after_graph_withdrawal_while_w = facade->query()->hypothesis_query();
+    EXPECT_FALSE(std::ranges::contains(after_graph_withdrawal_while_w->eligible_hypotheses(), source_x.data_flow.id));
+    EXPECT_FALSE(
+        std::ranges::contains(after_graph_withdrawal_while_w->eligible_hypotheses(), source_x.field.record.id));
+    EXPECT_FALSE(std::ranges::contains(after_graph_withdrawal_while_w->eligible_hypotheses(), binding_x->first.id));
+    EXPECT_TRUE(std::ranges::contains(after_graph_withdrawal_while_w->eligible_hypotheses(), lifted_field->record.id))
+        << "The nominated field must stay eligible through W after X loses its complete DFG owner";
+    const auto root_after_x_graph_loss =
+        after_graph_withdrawal_while_w->struct_fields(core::StructFieldQueryTarget{root_occurrence}, root_options);
+    ASSERT_TRUE(root_after_x_graph_loss) << (root_after_x_graph_loss ? "" : root_after_x_graph_loss.error().message);
+    const auto field_after_x_graph_loss = std::ranges::find(root_after_x_graph_loss->fields, lifted_field->record.id,
+                                                            [](const auto& candidate) { return candidate.record.id; });
+    ASSERT_NE(field_after_x_graph_loss, root_after_x_graph_loss->fields.end());
+    ASSERT_EQ(field_after_x_graph_loss->supports.size(), 1U);
+    EXPECT_TRUE(std::ranges::contains(field_after_x_graph_loss->supports.front().derivation.premises,
+                                      source_w.field.record.id));
+    EXPECT_TRUE(std::ranges::contains(before_withdrawal->eligible_hypotheses(), source_x.data_flow.id))
+        << "The pinned BEFORE view must retain X's graph after current owner withdrawal";
+
+    // Restore the same graph proof with a fresh tag; the withdrawn X field access remains withdrawn.
+    const auto source_x_graph_restore_tag = core::SupportActivationId{
+        "test-f06-restored-dfg-while-w:" + source_x_initial_graph_activations->front().second.value()};
+    const std::vector<core::events::HypothesisEvent> restore_x_graph_while_w_supports{
+        core::events::HypothesisSupportActivation{source_x_initial_graph_activations->front().first,
+                                                  source_x_graph_restore_tag}};
+    const auto graph_restore_while_w_revision =
+        facade->publish_hypothesis_events(restore_x_graph_while_w_supports, after_graph_withdrawal_while_w->revision());
+    ASSERT_TRUE(graph_restore_while_w_revision)
+        << (graph_restore_while_w_revision ? "" : graph_restore_while_w_revision.error().message);
+    const auto after_graph_restore_while_w = facade->query()->hypothesis_query();
+    EXPECT_TRUE(std::ranges::contains(after_graph_restore_while_w->eligible_hypotheses(), source_x.data_flow.id));
+    EXPECT_TRUE(std::ranges::contains(after_graph_restore_while_w->eligible_hypotheses(), lifted_field->record.id))
+        << "Restoring X's graph must not remove W's independent proof";
+
+    const auto withdraw_w = withdraw_field_supports(source_w);
+    ASSERT_FALSE(withdraw_w.empty());
+    const auto after_w_withdrawal_revision =
+        facade->publish_hypothesis_events(withdraw_w, after_graph_restore_while_w->revision());
+    ASSERT_TRUE(after_w_withdrawal_revision)
+        << (after_w_withdrawal_revision ? "" : after_w_withdrawal_revision.error().message);
+    const auto after_w_withdrawal = facade->query()->hypothesis_query();
+    EXPECT_FALSE(std::ranges::contains(after_w_withdrawal->eligible_hypotheses(), lifted_field->record.id))
+        << "The nominated field becomes stale only after both independent native sources disappear";
+
+    // A new activation tag reuses the exact X access recipe, restoring only its own field-lift proof.
+    const auto reactivated_recipe = source_x.field.supports.front().derivation.id;
+    const core::SupportActivationId reactivation_tag{"test-f06-reactivation:" + reactivated_recipe.value()};
+    const std::vector<core::events::HypothesisEvent> reactivate_x{
+        core::events::HypothesisSupportActivation{reactivated_recipe, reactivation_tag}};
+    const auto reactivated_revision = facade->publish_hypothesis_events(reactivate_x, after_w_withdrawal->revision());
+    ASSERT_TRUE(reactivated_revision) << (reactivated_revision ? "" : reactivated_revision.error().message);
+    const auto after_reactivation = facade->query()->hypothesis_query();
+    EXPECT_TRUE(std::ranges::contains(after_reactivation->eligible_hypotheses(), lifted_field->record.id));
+    EXPECT_TRUE(std::ranges::contains(after_reactivation->active_activations_of(reactivated_recipe), reactivation_tag));
+
+    const auto source_x_graph_activations = active_support_activations(after_reactivation, source_x.data_flow.id);
+    ASSERT_TRUE(source_x_graph_activations)
+        << (source_x_graph_activations ? "" : source_x_graph_activations.error().message);
+    ASSERT_FALSE(source_x_graph_activations->empty())
+        << "The native source DFG must expose at least one withdrawable export activation";
+    std::vector<core::events::HypothesisEvent> withdraw_x_graph;
+    for (const auto& [recipe_id, activation] : *source_x_graph_activations) {
+        static_cast<void>(recipe_id);
+        withdraw_x_graph.emplace_back(core::events::HypothesisSupportWithdrawal{activation});
+    }
+    const auto graph_withdrawal_revision =
+        facade->publish_hypothesis_events(withdraw_x_graph, after_reactivation->revision());
+    ASSERT_TRUE(graph_withdrawal_revision)
+        << (graph_withdrawal_revision ? "" : graph_withdrawal_revision.error().message);
+    const auto after_graph_withdrawal = facade->query()->hypothesis_query();
+    EXPECT_TRUE(after_graph_withdrawal->hypothesis(source_x.data_flow.id))
+        << "Withdrawing an export preserves the immutable native graph record";
+    EXPECT_FALSE(std::ranges::contains(after_graph_withdrawal->eligible_hypotheses(), source_x.data_flow.id));
+    EXPECT_TRUE(std::ranges::contains(after_graph_withdrawal->eligible_hypotheses(), source_x.body.id))
+        << "The graph producer withdrawal must not retire an independently supported function body";
+    EXPECT_FALSE(std::ranges::contains(after_graph_withdrawal->eligible_hypotheses(), source_x.field.record.id))
+        << "A native field must lose applicability with its exact required DFG owner";
+    EXPECT_FALSE(std::ranges::contains(after_graph_withdrawal->eligible_hypotheses(), binding_x->first.id))
+        << "The explicit source binding must become inapplicable when its exact graph owner disappears";
+    EXPECT_FALSE(std::ranges::contains(after_graph_withdrawal->eligible_hypotheses(), lifted_field->record.id))
+        << "The nominated field cannot outlive its only remaining native proof route";
+    EXPECT_TRUE(std::ranges::contains(after_reactivation->eligible_hypotheses(), lifted_field->record.id))
+        << "The pinned pre-withdrawal view must retain the field and owner captured at its revision";
+
+    // Re-advertising the same semantic graph reuses its immutable proposition but receives a fresh causal tag.
+    const auto restored_tag =
+        core::SupportActivationId{"test-f06-restored-dfg:" + source_x_graph_activations->front().second.value()};
+    const auto restored_recipe = after_graph_withdrawal->supporting_derivations(source_x.data_flow.id, 0U, 16U);
+    ASSERT_TRUE(restored_recipe) << (restored_recipe ? "" : restored_recipe.error().message);
+    ASSERT_FALSE(restored_recipe->derivation_ids.empty());
+    const auto restored_graph_revision = facade->publish_hypothesis_events(
+        std::vector<core::events::HypothesisEvent>{
+            core::events::HypothesisSupportActivation{restored_recipe->derivation_ids.front(), restored_tag}},
+        after_graph_withdrawal->revision());
+    ASSERT_TRUE(restored_graph_revision) << (restored_graph_revision ? "" : restored_graph_revision.error().message);
+    const auto after_graph_replacement = facade->query()->hypothesis_query();
+    EXPECT_TRUE(std::ranges::contains(after_graph_replacement->eligible_hypotheses(), source_x.data_flow.id));
+    EXPECT_TRUE(std::ranges::contains(after_graph_replacement->eligible_hypotheses(), source_x.field.record.id));
+    EXPECT_TRUE(std::ranges::contains(after_graph_replacement->eligible_hypotheses(), binding_x->first.id));
+    EXPECT_TRUE(std::ranges::contains(after_graph_replacement->eligible_hypotheses(), lifted_field->record.id))
+        << "Restoring the native graph with a new support tag must restore its derived field route";
+    EXPECT_TRUE(std::ranges::contains(
+        after_graph_replacement->active_activations_of(restored_recipe->derivation_ids.front()), restored_tag));
+    const auto replayed_lift = facade->derive_and_publish_struct_field_lifts(
+        source_x.occurrence, nominated_root, binding_x->first.id, *restored_graph_revision);
+    ASSERT_TRUE(replayed_lift) << (replayed_lift ? "" : replayed_lift.error().message);
+    EXPECT_EQ(*replayed_lift, *restored_graph_revision)
+        << "Recomputing after exact graph restoration must reuse the already active lift proof";
+
+    const auto final_id = lifted_field->record.id;
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    auto reopened_runtime = std::make_shared<RuntimeCore>();
+    auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed = reopened_facade->query()->hypothesis_query();
+    EXPECT_TRUE(std::ranges::contains(replayed->eligible_hypotheses(), final_id));
+    EXPECT_TRUE(std::ranges::contains(replayed->active_activations_of(reactivated_recipe), reactivation_tag));
+    EXPECT_TRUE(
+        std::ranges::contains(replayed->active_activations_of(restored_recipe->derivation_ids.front()), restored_tag));
+    EXPECT_TRUE(std::ranges::contains(replayed->eligible_hypotheses(), source_x.data_flow.id));
+
+    const auto mark = [](bool value) { return value ? "yes" : "no"; };
+    std::ostringstream report;
+    report
+        << "# Native independent field lift\n\n"
+        << "Two different native function bodies each produce an unconditional four-byte access at `+0x18`. The "
+           "test explicitly binds both pointee interpretations to one stable root; this is declared binding "
+           "evidence, not an inferred SameType claim from matching ABI registers.\n\n"
+        << "## Before\n\n"
+        << "| Source | Native evidence | Stable source subject |\n|---|---|---|\n"
+        << "| X (`hypothesis_f01_entry_field`) | `+0x18`, 4 bytes | X function entry slot |\n"
+        << "| W (`hypothesis_f10_callee`) | `+0x18`, 4 bytes | W function entry slot |\n\n"
+        << "## Nominated root after field lift\n\n"
+        << "| Property | Result |\n|---|---|\n"
+        << "| One shared `+0x18` field identity | "
+        << mark(source_x.field.record.id != source_w.field.record.id &&
+                lifted_field->record.id != source_x.field.record.id)
+        << " |\n"
+        << "| Independent X and W lift recipes | " << lifted_field->supports.size() << " |\n"
+        << "| Repeated X lift is idempotent | " << mark(*repeated_lift_x == *lift_w) << " |\n\n"
+        << "## Support withdrawal and replay\n\n"
+        << "| Action | Result |\n|---|---|\n"
+        << "| Withdraw all X source-field access tags | root field remains through W: "
+        << mark(remaining_field != root_after_x->fields.end()) << " |\n"
+        << "| Withdraw all X DFG exports while W remains active | X graph, field and binding become ineligible while "
+           "the shared field stays eligible through W: "
+        << mark(!std::ranges::contains(after_graph_withdrawal_while_w->eligible_hypotheses(), source_x.data_flow.id) &&
+                !std::ranges::contains(after_graph_withdrawal_while_w->eligible_hypotheses(),
+                                       source_x.field.record.id) &&
+                !std::ranges::contains(after_graph_withdrawal_while_w->eligible_hypotheses(), binding_x->first.id) &&
+                std::ranges::contains(after_graph_withdrawal_while_w->eligible_hypotheses(), final_id) &&
+                field_after_x_graph_loss->supports.size() == 1U &&
+                std::ranges::contains(field_after_x_graph_loss->supports.front().derivation.premises,
+                                      source_w.field.record.id))
+        << " |\n"
+        << "| Restore X's graph with a new tag while its field access stays withdrawn | W remains a sufficient proof: "
+        << mark(std::ranges::contains(after_graph_restore_while_w->eligible_hypotheses(), source_x.data_flow.id) &&
+                std::ranges::contains(after_graph_restore_while_w->eligible_hypotheses(), final_id))
+        << " |\n"
+        << "| Withdraw all W source-field access tags | root field becomes ineligible: "
+        << mark(!std::ranges::contains(after_w_withdrawal->eligible_hypotheses(), final_id)) << " |\n"
+        << "| Reactivate an X access with a new tag | root field returns: "
+        << mark(std::ranges::contains(after_reactivation->eligible_hypotheses(), final_id)) << " |\n"
+        << "| Withdraw all X DFG export activations | graph owner, source field, binding and lift become ineligible: "
+        << mark(!std::ranges::contains(after_graph_withdrawal->eligible_hypotheses(), source_x.data_flow.id) &&
+                !std::ranges::contains(after_graph_withdrawal->eligible_hypotheses(), source_x.field.record.id) &&
+                !std::ranges::contains(after_graph_withdrawal->eligible_hypotheses(), binding_x->first.id) &&
+                !std::ranges::contains(after_graph_withdrawal->eligible_hypotheses(), final_id))
+        << " |\n"
+        << "| Restore the exact graph through a fresh producer tag | original graph and lifted field recover: "
+        << mark(std::ranges::contains(after_graph_replacement->eligible_hypotheses(), source_x.data_flow.id) &&
+                std::ranges::contains(after_graph_replacement->eligible_hypotheses(), final_id))
+        << " |\n"
+        << "| Reopen and replay | exact root field and new activation restored: "
+        << mark(std::ranges::contains(replayed->eligible_hypotheses(), final_id) &&
+                std::ranges::contains(replayed->active_activations_of(reactivated_recipe), reactivation_tag) &&
+                std::ranges::contains(replayed->active_activations_of(restored_recipe->derivation_ids.front()),
+                                      restored_tag))
+        << " |\n\n"
+        << "The field keeps exact source DFG proof routes. This test does not infer cross-function SameType, merge "
+           "call contexts, prove object identity, or claim a complete structure layout.\n";
+    expect_project_report("f06-native-independent-field-lift", report.str());
+    reopened_facade->close();
+    reopened_runtime->shutdown();
+    reopened_facade.reset();
+    reopened_runtime.reset();
+    std::filesystem::remove_all(config.directory, filesystem_error);
+}
+
+/// Exercises native call, return, and field evidence, including independently justified caller/callee pointee links,
+/// through a real no-PDB PE whose source has no recorded prototypes.
 TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheFieldObservation) {
     const auto fixture = std::filesystem::path(RECODE_HYPOTHESIS_F10_FIXTURE_PATH);
     const auto pdb = fixture.parent_path() / "hypothesis_f10_fixture.pdb";
@@ -1087,45 +1574,88 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     EXPECT_EQ(endpoint_18_write_count, 1U);
     EXPECT_EQ(endpoint_20_operation_ids, field_access_operation_ids);
 
-    // The production type rule reuses the exact callsite endpoint only when the callee independently treats the
-    // full-width entry value as an address base; this yields scoped pointee equality, never an unconditional type
-    // merge.
+    // Each side earns a separate call-scoped SameType edge: the caller by reading through its unchanged entry pointer,
+    // and the callee by its own field accesses. Their shared boundary permits a route while preserving provenance.
     std::optional<core::HypothesisRecord> inferred_pointee_relation_record;
+    std::optional<core::HypothesisRecord> inferred_caller_pointee_relation_record;
     const core::ConditionContextRef expected_pointee_context{
         std::string{core::abi_call_endpoint_pointee_same_type_context_prefix} + argument_endpoint_record->id.value()};
+    const auto expected_caller_subject = core::function_entry_type_subject(
+        caller_candidate->id, argument_endpoint->candidate.profile_id, argument_endpoint->candidate.ordinal,
+        argument_endpoint->candidate.value_class);
+    const auto expected_call_boundary_subject = core::abi_call_endpoint_subject(
+        argument_endpoint->call_target_hypothesis_id, argument_endpoint->candidate.profile_id,
+        argument_endpoint->candidate.ordinal, argument_endpoint->candidate.value_class);
+    const auto expected_callee_subject = core::abi_call_endpoint_callee_type_subject(
+        argument_endpoint->callee_body_id, argument_endpoint->candidate.profile_id,
+        argument_endpoint->candidate.ordinal, argument_endpoint->candidate.value_class);
     for (const auto& id : after_callee->eligible_hypotheses()) {
         const auto record = after_callee->hypothesis(id);
         if (!record || record->identity.kind != core::same_type_hypothesis_kind)
             continue;
         const auto relation = core::decode_same_type_hypothesis_record(*record);
         ASSERT_TRUE(relation) << (relation ? "" : relation.error().message);
-        if (relation->payload.condition_context == expected_pointee_context)
+        if (relation->payload.condition_context == expected_pointee_context &&
+            ((relation->payload.left.subject == expected_call_boundary_subject &&
+              relation->payload.right.subject == expected_callee_subject) ||
+             (relation->payload.left.subject == expected_callee_subject &&
+              relation->payload.right.subject == expected_call_boundary_subject)))
             inferred_pointee_relation_record = *record;
+        if (relation->payload.condition_context == expected_pointee_context &&
+            ((relation->payload.left.subject == expected_caller_subject &&
+              relation->payload.right.subject == expected_call_boundary_subject) ||
+             (relation->payload.left.subject == expected_call_boundary_subject &&
+              relation->payload.right.subject == expected_caller_subject)))
+            inferred_caller_pointee_relation_record = *record;
     }
     ASSERT_TRUE(inferred_pointee_relation_record)
         << "Publishing a real full-width pointer use must derive SameType without seeding it from source metadata";
+    ASSERT_TRUE(inferred_caller_pointee_relation_record)
+        << "The caller's unchanged entry pointer and raw pre-clobber ABI slot must derive their own call-scoped edge";
     const auto inferred_pointee_relation = core::decode_same_type_hypothesis_record(*inferred_pointee_relation_record);
     ASSERT_TRUE(inferred_pointee_relation)
         << (inferred_pointee_relation ? "" : inferred_pointee_relation.error().message);
+    const auto inferred_caller_pointee_relation =
+        core::decode_same_type_hypothesis_record(*inferred_caller_pointee_relation_record);
+    ASSERT_TRUE(inferred_caller_pointee_relation)
+        << (inferred_caller_pointee_relation ? "" : inferred_caller_pointee_relation.error().message);
     EXPECT_EQ(inferred_pointee_relation->payload.left.level, core::TypeInterpretationLevel::pointee);
     EXPECT_EQ(inferred_pointee_relation->payload.right.level, core::TypeInterpretationLevel::pointee);
     EXPECT_EQ(inferred_pointee_relation->payload.condition_context, expected_pointee_context);
+    EXPECT_EQ(inferred_caller_pointee_relation->payload.left.level, core::TypeInterpretationLevel::pointee);
+    EXPECT_EQ(inferred_caller_pointee_relation->payload.right.level, core::TypeInterpretationLevel::pointee);
+    EXPECT_EQ(inferred_caller_pointee_relation->payload.condition_context, expected_pointee_context);
     core::SameTypeQueryOptions scoped_pointee_query;
     scoped_pointee_query.scope = inferred_pointee_relation_record->identity.scope;
     scoped_pointee_query.condition_context = inferred_pointee_relation->payload.condition_context;
-    const auto scoped_pointee_routes =
-        after_callee->related_types(inferred_pointee_relation->payload.left, scoped_pointee_query);
+    const core::TypeOccurrenceRef caller_pointee_source{expected_caller_subject,
+                                                        core::TypeInterpretationLevel::pointee};
+    const core::TypeOccurrenceRef boundary_pointee{expected_call_boundary_subject,
+                                                   core::TypeInterpretationLevel::pointee};
+    const core::TypeOccurrenceRef callee_pointee_target{expected_callee_subject,
+                                                        core::TypeInterpretationLevel::pointee};
+    const auto scoped_pointee_routes = after_callee->related_types(boundary_pointee, scoped_pointee_query);
     ASSERT_TRUE(scoped_pointee_routes) << (scoped_pointee_routes ? "" : scoped_pointee_routes.error().message);
     /// Finds the exact call-context target without depending on result-vector order.
     /// @param route SameType reachability row from the pinned revision query.
     /// @return True only when the callee pointee has at least one retained support route.
     EXPECT_TRUE(std::ranges::any_of(scoped_pointee_routes->related, [&](const auto& route) {
-        return route.target == inferred_pointee_relation->payload.right && !route.routes.empty();
+        return route.target == callee_pointee_target && !route.routes.empty();
     })) << "The exact call-context SameType relation must be visible through the pinned type query";
+    const auto caller_to_callee_routes = after_callee->related_types(caller_pointee_source, scoped_pointee_query);
+    ASSERT_TRUE(caller_to_callee_routes) << (caller_to_callee_routes ? "" : caller_to_callee_routes.error().message);
+    const auto cross_function_route = std::ranges::find_if(caller_to_callee_routes->related, [&](const auto& route) {
+        return route.target == callee_pointee_target && std::ranges::any_of(route.routes, [&](const auto& proof) {
+                   return proof.relation_ids.size() == 2U &&
+                          std::ranges::contains(proof.relation_ids, inferred_caller_pointee_relation_record->id) &&
+                          std::ranges::contains(proof.relation_ids, inferred_pointee_relation_record->id);
+               });
+    });
+    ASSERT_NE(cross_function_route, caller_to_callee_routes->related.end())
+        << "The caller type subject must reach the callee field subject through both endpoint-specific proofs";
     scoped_pointee_query.condition_context = core::ConditionContextRef{
         std::string{core::abi_call_endpoint_pointee_same_type_context_prefix} + "different-endpoint"};
-    const auto other_call_pointee_routes =
-        after_callee->related_types(inferred_pointee_relation->payload.left, scoped_pointee_query);
+    const auto other_call_pointee_routes = after_callee->related_types(boundary_pointee, scoped_pointee_query);
     ASSERT_TRUE(other_call_pointee_routes);
     /// Confirms a second callsite context cannot borrow this endpoint's pointee interpretation.
     /// @param route SameType reachability row from the pinned revision query.
@@ -1134,8 +1664,7 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
         return route.target == inferred_pointee_relation->payload.right;
     })) << "A distinct callsite context must not observe this endpoint's type route";
     scoped_pointee_query.condition_context = {};
-    const auto unscoped_pointee_routes =
-        after_callee->related_types(inferred_pointee_relation->payload.left, scoped_pointee_query);
+    const auto unscoped_pointee_routes = after_callee->related_types(boundary_pointee, scoped_pointee_query);
     ASSERT_TRUE(unscoped_pointee_routes);
     EXPECT_FALSE(std::ranges::any_of(unscoped_pointee_routes->related, [&](const auto& route) {
         return route.target == inferred_pointee_relation->payload.right;
@@ -1162,7 +1691,7 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     const auto field_payload =
         core::decode_struct_field_hypothesis_payload(field_candidate.hypothesis.identity.payload_key);
     ASSERT_TRUE(field_payload) << (field_payload ? "" : field_payload.error().message);
-    EXPECT_EQ(field_payload->type_subject, inferred_pointee_relation->payload.right.subject);
+    EXPECT_EQ(field_payload->type_subject, expected_callee_subject);
     EXPECT_EQ(field_payload->byte_offset, 0x20U);
     EXPECT_EQ(field_payload->storage_width_bytes, 4U);
     EXPECT_FALSE(field_payload->field_type)
@@ -1186,6 +1715,27 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     EXPECT_GE(field_candidates->total_items, 1U);
     EXPECT_TRUE(std::ranges::contains(field_candidates->candidates, field_candidate.hypothesis.id,
                                       &core::HypothesisCandidateSummary::id));
+    core::StructFieldQueryOptions caller_field_options;
+    caller_field_options.scope = field_candidate.hypothesis.identity.scope;
+    caller_field_options.condition_context = expected_pointee_context;
+    const auto fields_from_caller_entry =
+        after_callee->struct_fields(core::StructFieldQueryTarget{caller_pointee_source}, caller_field_options);
+    ASSERT_TRUE(fields_from_caller_entry) << (fields_from_caller_entry ? "" : fields_from_caller_entry.error().message);
+    const auto field_reached_from_caller =
+        std::ranges::find(fields_from_caller_entry->fields, field_candidate.hypothesis.id,
+                          [](const auto& field) { return field.record.id; });
+    ASSERT_NE(field_reached_from_caller, fields_from_caller_entry->fields.end())
+        << "A caller's independently read pointer field must query callee fields through the exact endpoint route";
+    EXPECT_TRUE(std::ranges::any_of(field_reached_from_caller->type_routes, [&](const auto& route) {
+        return route.condition_context == expected_pointee_context &&
+               std::ranges::any_of(route.proof.relation_ids,
+                                   [&](const auto& relation_id) {
+                                       return relation_id == inferred_caller_pointee_relation_record->id;
+                                   }) &&
+               std::ranges::any_of(route.proof.relation_ids, [&](const auto& relation_id) {
+                   return relation_id == inferred_pointee_relation_record->id;
+               });
+    }));
     const auto field_support_page = after_callee->supporting_derivations(field_candidate.hypothesis.id, 0U, 16U);
     ASSERT_TRUE(field_support_page) << (field_support_page ? "" : field_support_page.error().message);
     ASSERT_EQ(field_support_page->total_items, 3U);
@@ -1284,16 +1834,19 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
         core::StructFieldQueryTarget{callee_argument_node}, unified_field_options);
     ASSERT_TRUE(node_field_query) << (node_field_query ? "" : node_field_query.error().message);
     ASSERT_GE(node_field_query->fields.size(), 2U)
-        << "One callee SSA value is shared by several callers, but each endpoint context stays a separate field row";
-    std::set<std::pair<std::uint64_t, core::ConditionContextRef>> node_field_contexts;
+        << "The callee NodeRef must expose both its direct field evidence and the contextual caller-derived field";
+    std::set<core::HypothesisId> node_field_records;
     for (const auto& field : node_field_query->fields) {
         EXPECT_FALSE(field.supports.empty());
-        EXPECT_TRUE(std::ranges::any_of(field.type_routes, [&](const auto& route) {
-            return route.condition_context == field.payload.condition_context;
-        }));
-        node_field_contexts.emplace(field.payload.byte_offset, field.payload.condition_context);
+        EXPECT_FALSE(field.type_routes.empty())
+            << "Every NodeRef field row must retain the SameType route from the selected graph value";
+        if (!field.payload.condition_context.empty())
+            EXPECT_TRUE(std::ranges::any_of(field.type_routes, [&](const auto& route) {
+                return route.condition_context == field.payload.condition_context;
+            })) << "A contextual field must retain its exact endpoint route";
+        EXPECT_TRUE(node_field_records.insert(field.record.id).second)
+            << "A field identity must occur once even when several proof routes reach it";
     }
-    EXPECT_EQ(node_field_contexts.size(), node_field_query->fields.size());
     EXPECT_TRUE(std::ranges::any_of(
         node_field_query->fields, [&](const auto& field) { return field.record.id == field_candidate.hypothesis.id; }));
     EXPECT_TRUE(std::ranges::any_of(node_field_query->fields,
@@ -1305,13 +1858,13 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     ASSERT_TRUE(bounded_node_field_query) << (bounded_node_field_query ? "" : bounded_node_field_query.error().message);
     EXPECT_FALSE(bounded_node_field_query->complete);
     EXPECT_TRUE(bounded_node_field_query->incomplete_reason.has_value());
-    EXPECT_LE(bounded_node_field_query->fields.size(), 4U)
-        << "The NodeRef context budget returns a marked partial result instead of joining every caller";
+    EXPECT_LT(bounded_node_field_query->fields.size(), node_field_query->fields.size())
+        << "The NodeRef context budget returns a marked partial result instead of joining every field route";
 
     unified_field_options.condition_context = core::ConditionContextRef{
         std::string{core::abi_call_endpoint_pointee_same_type_context_prefix} + "different-endpoint"};
     const auto wrong_context_field_query = one_field_support_view->struct_fields(
-        core::StructFieldQueryTarget{inferred_pointee_relation->payload.right}, unified_field_options);
+        core::StructFieldQueryTarget{callee_pointee_target}, unified_field_options);
     ASSERT_TRUE(wrong_context_field_query)
         << (wrong_context_field_query ? "" : wrong_context_field_query.error().message);
     EXPECT_FALSE(std::ranges::any_of(wrong_context_field_query->fields, [&](const auto& field) {
@@ -1342,6 +1895,53 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     ASSERT_TRUE(no_fields_without_pointee);
     EXPECT_TRUE(no_fields_without_pointee->candidates.empty())
         << "Without independent address use, no source field candidate may be attached to the incoming bytes";
+
+    // Caller-side equality has the same fail-closed boundary: a raw call snapshot is insufficient without the
+    // caller's own address use, and partial slot coverage cannot be promoted to a complete pointer value.
+    ASSERT_EQ(argument_endpoint->candidate.caller_evidence_kind,
+              core::AbiCallEndpointCallerEvidenceKind::raw_call_boundary);
+    auto caller_without_memory_use = *caller_graph;
+    /// Identifies caller memory operations that are changed to non-memory uses for the ABI-only negative case.
+    /// @param operation Captured High-Pcode operation from the exact caller DFG.
+    /// @return True when the operation is a LOAD or STORE whose address use could establish pointee evidence.
+    const auto caller_memory_operation_count =
+        std::ranges::count_if(caller_without_memory_use.operations, [](const auto& operation) {
+            return operation.opcode == "LOAD" || operation.opcode == "load" || operation.opcode == "STORE" ||
+                   operation.opcode == "store";
+        });
+    ASSERT_GT(caller_memory_operation_count, 0U)
+        << "The positive native fixture must include a caller-side memory use before constructing the negative case";
+    for (auto& operation : caller_without_memory_use.operations) {
+        if (operation.opcode != "LOAD" && operation.opcode != "load" && operation.opcode != "STORE" &&
+            operation.opcode != "store")
+            continue;
+        operation.opcode = "COPY";
+        operation.opcode_value = std::to_underlying(core::PcodeOpcode::copy);
+    }
+    const auto no_caller_body_pointee_type = core::derive_abi_call_endpoint_caller_pointee_same_type(
+        argument_endpoint_record->id, *argument_endpoint, caller_candidate->id, caller_candidate->body,
+        caller_without_memory_use, argument_endpoint_record->identity.scope);
+    ASSERT_TRUE(no_caller_body_pointee_type)
+        << (no_caller_body_pointee_type ? "" : no_caller_body_pointee_type.error().message);
+    EXPECT_FALSE(no_caller_body_pointee_type->has_value())
+        << "A caller ABI snapshot alone must not establish a pointee interpretation";
+
+    ASSERT_TRUE(argument_endpoint->candidate.caller_register_slot_observation_index);
+    auto partial_caller_slot_graph = *caller_graph;
+    auto& partial_call_slot =
+        partial_caller_slot_graph.abi_register_inputs
+            .register_slot_observations[*argument_endpoint->candidate.caller_register_slot_observation_index];
+    ASSERT_GT(partial_call_slot.slot_storage.size, 1U);
+    const auto partial_slot_bytes = static_cast<std::uint32_t>(partial_call_slot.slot_storage.size / 2U);
+    partial_call_slot.entry_backed_pieces = {core::StorageLocation{
+        partial_call_slot.slot_storage.space, partial_call_slot.slot_storage.offset, partial_slot_bytes}};
+    const auto partial_caller_pointee_type = core::derive_abi_call_endpoint_caller_pointee_same_type(
+        argument_endpoint_record->id, *argument_endpoint, caller_candidate->id, caller_candidate->body,
+        partial_caller_slot_graph, argument_endpoint_record->identity.scope);
+    ASSERT_TRUE(partial_caller_pointee_type)
+        << (partial_caller_pointee_type ? "" : partial_caller_pointee_type.error().message);
+    EXPECT_FALSE(partial_caller_pointee_type->has_value())
+        << "A partial raw ABI slot cannot prove that the caller passed a complete pointer value";
 
     // Reserved type-relation contexts are treated as proof identities, so a forged endpoint context must not enter
     // the durable event log even when its SameType payload is otherwise well formed.
@@ -1526,9 +2126,16 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
         field_replay_matches,
         std::ranges::any_of(endpoint_field_query->fields,
                             [&](const auto& field) { return field.record.id == field_candidate.hypothesis.id; }),
-        node_field_contexts.size() == node_field_query->fields.size() &&
+        node_field_records.size() == node_field_query->fields.size() &&
             std::ranges::any_of(node_field_query->fields,
                                 [&](const auto& field) { return field.record.id == field_candidate.hypothesis.id; }),
+        std::ranges::any_of(
+            field_reached_from_caller->type_routes,
+            [&](const auto& route) {
+                return route.condition_context == expected_pointee_context &&
+                       std::ranges::contains(route.proof.relation_ids, inferred_caller_pointee_relation_record->id) &&
+                       std::ranges::contains(route.proof.relation_ids, inferred_pointee_relation_record->id);
+            }),
         !std::ranges::any_of(wrong_context_field_query->fields,
                              [&](const auto& field) { return field.record.id == field_candidate.hypothesis.id; }),
         std::ranges::contains(entry_node_fields->fields, entry_field->hypothesis.id,
@@ -1539,6 +2146,456 @@ TEST(ProjectRuntimeTest, NativeF10CallEndpointsUseNoPrototypeGraphsAndExposeTheF
     reopened_runtime->shutdown();
     reopened_facade.reset();
     reopened_runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
+/// Verifies endpoint-derived SameType proofs compose across two native call contexts without collapsing their proof.
+TEST(ProjectRuntimeTest, NativeF05ComposesCallContextsAcrossThreeFunctions) {
+    const auto fixture = std::filesystem::path(RECODE_HYPOTHESIS_F10_FIXTURE_PATH);
+    const auto specification =
+        std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ASSERT_TRUE(std::filesystem::exists(fixture));
+
+    const auto directory = std::filesystem::temp_directory_path() / "recode-native-f05-call-chain-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    recode::runtime::project::ProjectConfig config;
+    config.id = core::ProjectId{"native-f05-call-chain-project"};
+    config.directory = directory;
+    config.promote_legacy_analysis = true;
+    config.primary_artifact = core::BinaryArtifact{core::ArtifactId{"native-f05-fixture"},
+                                                   "hypothesis_f10_fixture.exe",
+                                                   "PE",
+                                                   fixture.string(),
+                                                   0U,
+                                                   "native-f05-fixture",
+                                                   "x86-64",
+                                                   true};
+    config.sleigh_specification = specification;
+    auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2U, 64U}});
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+    const auto loaded = facade->load();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    const auto analyzed = facade->analyze();
+    ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
+
+    const auto functions = facade->query()->functions();
+    const auto resource_identity = config.primary_artifact.sha256.empty()
+                                       ? config.id.value() + ":" + config.primary_artifact.id.value()
+                                       : config.primary_artifact.sha256;
+    const auto hypothesis_view = facade->query()->hypothesis_query();
+    const auto symbols = facade->query()->symbols();
+    /// Finds an exported function snapshot by its exact source-built PE export name.
+    /// @param name Export symbol retained by the fixture's export directory.
+    /// @return Matching current function snapshot, or no value when symbol/function linkage is missing or ambiguous.
+    const auto exported_function = [&](std::string_view name) -> std::optional<core::FunctionSnapshot> {
+        const auto symbol = std::ranges::find(symbols, name, &core::Symbol::name);
+        if (symbol == symbols.end() || !symbol->address)
+            return std::nullopt;
+        const auto match =
+            std::ranges::find(functions, *symbol->address, [](const auto& function) { return function.key.entry; });
+        return match == functions.end() ? std::nullopt : std::optional<core::FunctionSnapshot>{*match};
+    };
+    const auto root_function = exported_function("hypothesis_f05_root");
+    const auto other_root_function = exported_function("hypothesis_f05_other_root");
+    const auto middle_function = exported_function("hypothesis_f05_middle");
+    const auto leaf_function = exported_function("hypothesis_f05_leaf");
+    ASSERT_TRUE(root_function) << "The F05 root export must resolve to its exact native function snapshot";
+    ASSERT_TRUE(other_root_function) << "The second F05 caller export must have its own exact function snapshot";
+    ASSERT_TRUE(middle_function) << "The F05 middle export must resolve to its exact native function snapshot";
+    ASSERT_TRUE(leaf_function) << "The F05 leaf export must resolve to its exact native function snapshot";
+
+    /// Selects the one supported body interpretation associated with an exported function entry.
+    /// @param function Exact function snapshot found through the export table.
+    /// @return The unique eligible body candidate, or no value when the entry is missing or ambiguous.
+    const auto eligible_body_for =
+        [&](const core::FunctionSnapshot& function) -> std::optional<core::contracts::FunctionBodyCandidate> {
+        const auto listing = hypothesis_view->function_body_candidate_listing(resource_identity, function.key.entry);
+        std::optional<core::contracts::FunctionBodyCandidate> result;
+        for (const auto& candidate : listing.candidates) {
+            if (!candidate.eligible || candidate.body.entry != function.key.entry)
+                continue;
+            if (result)
+                return std::nullopt;
+            result = candidate;
+        }
+        return result;
+    };
+    const auto root_body = eligible_body_for(*root_function);
+    const auto other_root_body = eligible_body_for(*other_root_function);
+    const auto middle_body = eligible_body_for(*middle_function);
+    const auto leaf_body = eligible_body_for(*leaf_function);
+    ASSERT_TRUE(root_body) << "The F05 root must have one exact supported body candidate";
+    ASSERT_TRUE(other_root_body) << "The second F05 caller must have one exact supported body candidate";
+    ASSERT_TRUE(middle_body) << "The F05 middle must have one exact supported body candidate";
+    ASSERT_TRUE(leaf_body) << "The F05 leaf must have one exact supported body candidate";
+
+    // Publish in call order so each new callee graph completes only the immediately preceding static endpoint.
+    const auto root_decompilation = facade->decompile_candidate(root_body->id).get();
+    ASSERT_TRUE(root_decompilation) << (root_decompilation ? "" : root_decompilation.error().message);
+    ASSERT_TRUE(root_decompilation->graph_hypotheses);
+    const auto middle_decompilation = facade->decompile_candidate(middle_body->id).get();
+    ASSERT_TRUE(middle_decompilation) << (middle_decompilation ? "" : middle_decompilation.error().message);
+    ASSERT_TRUE(middle_decompilation->graph_hypotheses);
+    const auto leaf_decompilation = facade->decompile_candidate(leaf_body->id).get();
+    ASSERT_TRUE(leaf_decompilation) << (leaf_decompilation ? "" : leaf_decompilation.error().message);
+    ASSERT_TRUE(leaf_decompilation->graph_hypotheses);
+    const auto other_root_decompilation = facade->decompile_candidate(other_root_body->id).get();
+    ASSERT_TRUE(other_root_decompilation) << (other_root_decompilation ? "" : other_root_decompilation.error().message);
+    ASSERT_TRUE(other_root_decompilation->graph_hypotheses);
+    const auto root_graph_id = root_decompilation->graph_hypotheses->data_flow;
+    const auto other_root_graph_id = other_root_decompilation->graph_hypotheses->data_flow;
+    const auto middle_graph_id = middle_decompilation->graph_hypotheses->data_flow;
+    const auto leaf_graph_id = leaf_decompilation->graph_hypotheses->data_flow;
+    const auto snapshot = facade->query()->hypothesis_query();
+
+    /// Selects the unique native pointer endpoint completing one direct caller/callee pair.
+    /// @param caller_graph Exact caller DFG identity exported from its native body.
+    /// @param callee_body Exact callee function-body proposition selected by the PE export.
+    /// @param callee_graph Exact callee DFG identity exported after the caller graph.
+    /// @return Matching endpoint rows; the caller asserts the expected one-slot cardinality.
+    const auto endpoints_for = [&](const core::HypothesisId& caller_graph, const core::HypothesisId& callee_body,
+                                   const core::HypothesisId& callee_graph) {
+        std::vector<core::HypothesisRecord> result;
+        for (const auto& id : snapshot->eligible_hypotheses()) {
+            const auto record = snapshot->hypothesis(id);
+            if (!record || record->identity.kind != core::abi_call_endpoint_hypothesis_kind)
+                continue;
+            const auto endpoint = core::decode_abi_call_endpoint_hypothesis_payload(record->identity.payload_key);
+            if (endpoint && endpoint->caller_data_flow_id == caller_graph && endpoint->callee_body_id == callee_body &&
+                endpoint->callee_data_flow_id == callee_graph &&
+                endpoint->candidate.value_class == core::AbiValueClass::integer_or_pointer)
+                result.push_back(*record);
+        }
+        return result;
+    };
+    const auto root_middle_endpoints = endpoints_for(root_graph_id, middle_body->id, middle_graph_id);
+    const auto other_root_middle_endpoints = endpoints_for(other_root_graph_id, middle_body->id, middle_graph_id);
+    const auto middle_leaf_endpoints = endpoints_for(middle_graph_id, leaf_body->id, leaf_graph_id);
+    ASSERT_EQ(root_middle_endpoints.size(), 1U)
+        << "The native root-to-middle call must yield one exact pointer ABI endpoint";
+    ASSERT_EQ(other_root_middle_endpoints.size(), 1U)
+        << "The second native caller must yield a distinct pointer ABI endpoint to the shared middle body";
+    ASSERT_EQ(middle_leaf_endpoints.size(), 1U)
+        << "The native middle-to-leaf call must yield one exact pointer ABI endpoint";
+    const auto root_middle_endpoint =
+        core::decode_abi_call_endpoint_hypothesis_payload(root_middle_endpoints.front().identity.payload_key);
+    const auto other_root_middle_endpoint =
+        core::decode_abi_call_endpoint_hypothesis_payload(other_root_middle_endpoints.front().identity.payload_key);
+    const auto middle_leaf_endpoint =
+        core::decode_abi_call_endpoint_hypothesis_payload(middle_leaf_endpoints.front().identity.payload_key);
+    ASSERT_TRUE(root_middle_endpoint) << (root_middle_endpoint ? "" : root_middle_endpoint.error().message);
+    ASSERT_TRUE(other_root_middle_endpoint)
+        << (other_root_middle_endpoint ? "" : other_root_middle_endpoint.error().message);
+    ASSERT_TRUE(middle_leaf_endpoint) << (middle_leaf_endpoint ? "" : middle_leaf_endpoint.error().message);
+
+    /// Reconstructs the exact entry, call-boundary, callee-entry subjects and context from one endpoint record.
+    /// @param endpoint_record Immutable endpoint proposition that carries the stable static-call identity.
+    /// @param endpoint Typed endpoint payload whose body, call target, slot, and value class select each subject.
+    /// @return The caller, boundary, callee, and context in traversal order for the exact pointer slot.
+    const auto occurrence_subjects = [](const core::HypothesisRecord& endpoint_record,
+                                        const core::AbiCallEndpointBindingHypothesisPayload& endpoint) {
+        return std::tuple{
+            core::TypeOccurrenceRef{
+                core::function_entry_type_subject(endpoint.caller_body_id, endpoint.candidate.profile_id,
+                                                  endpoint.candidate.ordinal, endpoint.candidate.value_class),
+                core::TypeInterpretationLevel::pointee},
+            core::TypeOccurrenceRef{
+                core::abi_call_endpoint_subject(endpoint.call_target_hypothesis_id, endpoint.candidate.profile_id,
+                                                endpoint.candidate.ordinal, endpoint.candidate.value_class),
+                core::TypeInterpretationLevel::pointee},
+            core::TypeOccurrenceRef{
+                core::abi_call_endpoint_callee_type_subject(endpoint.callee_body_id, endpoint.candidate.profile_id,
+                                                            endpoint.candidate.ordinal, endpoint.candidate.value_class),
+                core::TypeInterpretationLevel::pointee},
+            core::ConditionContextRef{std::string{core::abi_call_endpoint_pointee_same_type_context_prefix} +
+                                      endpoint_record.id.value()}};
+    };
+    const auto root_middle_subjects = occurrence_subjects(root_middle_endpoints.front(), *root_middle_endpoint);
+    const auto other_root_middle_subjects =
+        occurrence_subjects(other_root_middle_endpoints.front(), *other_root_middle_endpoint);
+    const auto middle_leaf_subjects = occurrence_subjects(middle_leaf_endpoints.front(), *middle_leaf_endpoint);
+
+    /// Finds a supported typed SameType row with both exact endpoints and the endpoint's own call context.
+    /// @param left First type occurrence in the expected relation; payload order is symmetric.
+    /// @param right Second type occurrence in the expected relation; payload order is symmetric.
+    /// @param context Exact static call endpoint context that scopes this equality evidence.
+    /// @return Matching stable relation IDs in deterministic order.
+    const auto relation_ids_for = [&](const core::TypeOccurrenceRef& left, const core::TypeOccurrenceRef& right,
+                                      const core::ConditionContextRef& context) {
+        std::vector<core::HypothesisId> result;
+        for (const auto& id : snapshot->eligible_hypotheses()) {
+            const auto record = snapshot->hypothesis(id);
+            if (!record || record->identity.kind != core::same_type_hypothesis_kind)
+                continue;
+            const auto relation = core::decode_same_type_hypothesis_record(*record);
+            if (relation && relation->payload.condition_context == context &&
+                ((relation->payload.left == left && relation->payload.right == right) ||
+                 (relation->payload.left == right && relation->payload.right == left)))
+                result.push_back(id);
+        }
+        std::ranges::sort(result);
+        return result;
+    };
+    const auto root_to_boundary = relation_ids_for(std::get<0>(root_middle_subjects), std::get<1>(root_middle_subjects),
+                                                   std::get<3>(root_middle_subjects));
+    const auto other_root_to_boundary =
+        relation_ids_for(std::get<0>(other_root_middle_subjects), std::get<1>(other_root_middle_subjects),
+                         std::get<3>(other_root_middle_subjects));
+    const auto other_boundary_to_middle =
+        relation_ids_for(std::get<1>(other_root_middle_subjects), std::get<2>(other_root_middle_subjects),
+                         std::get<3>(other_root_middle_subjects));
+    const auto boundary_to_middle = relation_ids_for(
+        std::get<1>(root_middle_subjects), std::get<2>(root_middle_subjects), std::get<3>(root_middle_subjects));
+    const auto middle_to_boundary = relation_ids_for(
+        std::get<0>(middle_leaf_subjects), std::get<1>(middle_leaf_subjects), std::get<3>(middle_leaf_subjects));
+    const auto boundary_to_leaf = relation_ids_for(std::get<1>(middle_leaf_subjects), std::get<2>(middle_leaf_subjects),
+                                                   std::get<3>(middle_leaf_subjects));
+    ASSERT_EQ(root_to_boundary.size(), 1U) << "Root entry evidence must support its exact call boundary";
+    ASSERT_EQ(other_root_to_boundary.size(), 1U) << "The second caller must retain a separate caller-side relation";
+    ASSERT_EQ(other_boundary_to_middle.size(), 1U) << "The second call must retain its own callee-side relation";
+    ASSERT_EQ(boundary_to_middle.size(), 1U) << "Middle entry evidence must support the first callee boundary";
+    ASSERT_EQ(middle_to_boundary.size(), 1U) << "Middle entry evidence must support its second call boundary";
+    ASSERT_EQ(boundary_to_leaf.size(), 1U) << "Leaf entry evidence must support the second callee boundary";
+    const std::vector<core::HypothesisId> expected_relation_route{root_to_boundary.front(), boundary_to_middle.front(),
+                                                                  middle_to_boundary.front(), boundary_to_leaf.front()};
+    const std::vector<core::ConditionContextRef> expected_context_route{
+        std::get<3>(root_middle_subjects), std::get<3>(root_middle_subjects), std::get<3>(middle_leaf_subjects),
+        std::get<3>(middle_leaf_subjects)};
+
+    core::StructFieldQueryOptions field_options;
+    field_options.scope = root_middle_endpoints.front().identity.scope;
+    field_options.condition_context = std::get<3>(root_middle_subjects);
+    field_options.allow_context_composition = true;
+    const core::TypeOccurrenceRef root_pointee{std::get<0>(root_middle_subjects).subject,
+                                               core::TypeInterpretationLevel::pointee};
+    const auto fields_from_root = snapshot->struct_fields(core::StructFieldQueryTarget{root_pointee}, field_options);
+    ASSERT_TRUE(fields_from_root) << (fields_from_root ? "" : fields_from_root.error().message);
+    const auto leaf_field = std::ranges::find_if(fields_from_root->fields, [&](const auto& candidate) {
+        return candidate.payload.type_subject == std::get<2>(middle_leaf_subjects).subject &&
+               candidate.payload.byte_offset == 0x40U && candidate.payload.storage_width_bytes == 4U &&
+               candidate.payload.condition_context == std::get<3>(middle_leaf_subjects);
+    });
+    ASSERT_NE(leaf_field, fields_from_root->fields.end())
+        << "A field derived from the third function's exact native endpoint must be visible from the root query";
+    const auto leaf_field_route = std::ranges::find_if(leaf_field->type_routes, [&](const auto& route) {
+        return route.proof.relation_ids == expected_relation_route &&
+               route.proof.relation_contexts == expected_context_route;
+    });
+    ASSERT_NE(leaf_field_route, leaf_field->type_routes.end())
+        << "The field proof must retain all four relation identities and both independent call contexts";
+
+    core::StructFieldQueryOptions other_caller_options = field_options;
+    other_caller_options.condition_context = std::get<3>(other_root_middle_subjects);
+    const core::TypeOccurrenceRef other_root_pointee{std::get<0>(other_root_middle_subjects).subject,
+                                                     core::TypeInterpretationLevel::pointee};
+    const auto fields_from_other_root =
+        snapshot->struct_fields(core::StructFieldQueryTarget{other_root_pointee}, other_caller_options);
+    ASSERT_TRUE(fields_from_other_root) << (fields_from_other_root ? "" : fields_from_other_root.error().message);
+    const auto same_leaf_field = std::ranges::find(fields_from_other_root->fields, leaf_field->record.id,
+                                                   [](const auto& candidate) { return candidate.record.id; });
+    ASSERT_NE(same_leaf_field, fields_from_other_root->fields.end())
+        << "A second caller must reach the same leaf field through its own call context";
+    const std::vector<core::HypothesisId> other_caller_route{other_root_to_boundary.front(),
+                                                             other_boundary_to_middle.front(),
+                                                             middle_to_boundary.front(), boundary_to_leaf.front()};
+    const std::vector<core::ConditionContextRef> other_caller_context_route{
+        std::get<3>(other_root_middle_subjects), std::get<3>(other_root_middle_subjects),
+        std::get<3>(middle_leaf_subjects), std::get<3>(middle_leaf_subjects)};
+    EXPECT_TRUE(std::ranges::any_of(same_leaf_field->type_routes, [&](const auto& route) {
+        return route.proof.relation_ids == other_caller_route &&
+               route.proof.relation_contexts == other_caller_context_route;
+    })) << "The shared field must keep the second caller's distinct relation and context proof";
+
+    other_caller_options.condition_context = std::get<3>(root_middle_subjects);
+    const auto wrong_caller_context_fields =
+        snapshot->struct_fields(core::StructFieldQueryTarget{other_root_pointee}, other_caller_options);
+    ASSERT_TRUE(wrong_caller_context_fields)
+        << (wrong_caller_context_fields ? "" : wrong_caller_context_fields.error().message);
+    EXPECT_FALSE(std::ranges::contains(wrong_caller_context_fields->fields, leaf_field->record.id,
+                                       [](const auto& candidate) { return candidate.record.id; }))
+        << "One caller's requested context must not be substituted for another caller's start edge";
+    other_caller_options.condition_context = std::get<3>(other_root_middle_subjects);
+
+    field_options.allow_context_composition = false;
+    const auto strict_fields = snapshot->struct_fields(core::StructFieldQueryTarget{root_pointee}, field_options);
+    ASSERT_TRUE(strict_fields) << (strict_fields ? "" : strict_fields.error().message);
+    EXPECT_FALSE(std::ranges::contains(strict_fields->fields, leaf_field->record.id, [](const auto& candidate) {
+        return candidate.record.id;
+    })) << "Legacy strict mode must not cross the second static call context";
+    field_options.allow_context_composition = true;
+
+    /// Finds a live activation through one pinned view so a test can withdraw one exact evidence recipe.
+    /// @param view Immutable project read view whose active support state is the lookup authority.
+    /// @param conclusion Exact hypothesis whose producer activation will be retired.
+    /// @return One active support tag, or no value when the bounded query finds no live producer evidence.
+    const auto active_support_for =
+        [](const auto& view, const core::HypothesisId& conclusion) -> std::optional<core::SupportActivationId> {
+        const auto recipes = view->supporting_derivations(conclusion, 0U, 16U);
+        // A failed bounded read cannot identify a safe activation to withdraw, so leave the scenario unmodified.
+        if (!recipes)
+            return std::nullopt;
+        for (const auto& recipe_id : recipes->derivation_ids) {
+            const auto activations = view->active_activations_of(recipe_id);
+            if (!activations.empty())
+                return activations.front();
+        }
+        return std::nullopt;
+    };
+    const auto root_relation_activation = active_support_for(snapshot, root_to_boundary.front());
+    ASSERT_TRUE(root_relation_activation)
+        << "The native root-to-boundary SameType proof must expose a withdrawable durable activation";
+    const std::vector<core::events::HypothesisEvent> withdraw_root_relation{
+        core::events::HypothesisSupportWithdrawal{*root_relation_activation}};
+    const auto withdrawal_revision = facade->publish_hypothesis_events(withdraw_root_relation, snapshot->revision());
+    ASSERT_TRUE(withdrawal_revision) << (withdrawal_revision ? "" : withdrawal_revision.error().message);
+    const auto after_root_withdrawal = facade->query()->hypothesis_query();
+    const auto pre_withdrawal_eligible = snapshot->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(pre_withdrawal_eligible, root_to_boundary.front()), pre_withdrawal_eligible.end())
+        << "A pinned snapshot must preserve the root route captured before the durable withdrawal";
+    const auto pinned_root_fields_after_withdrawal =
+        snapshot->struct_fields(core::StructFieldQueryTarget{root_pointee}, field_options);
+    ASSERT_TRUE(pinned_root_fields_after_withdrawal)
+        << (pinned_root_fields_after_withdrawal ? "" : pinned_root_fields_after_withdrawal.error().message);
+    EXPECT_TRUE(std::ranges::contains(pinned_root_fields_after_withdrawal->fields, leaf_field->record.id,
+                                      [](const auto& candidate) { return candidate.record.id; }))
+        << "The old pinned field-query snapshot must preserve its captured route after current state advances";
+
+    const auto withdrawn_root_fields =
+        after_root_withdrawal->struct_fields(core::StructFieldQueryTarget{root_pointee}, field_options);
+    ASSERT_TRUE(withdrawn_root_fields) << (withdrawn_root_fields ? "" : withdrawn_root_fields.error().message);
+    EXPECT_FALSE(std::ranges::contains(withdrawn_root_fields->fields, leaf_field->record.id, [](const auto& candidate) {
+        return candidate.record.id;
+    })) << "Removing root A's only first-edge proof must remove its composed route to the leaf field";
+    const auto retained_other_root_fields =
+        after_root_withdrawal->struct_fields(core::StructFieldQueryTarget{other_root_pointee}, other_caller_options);
+    ASSERT_TRUE(retained_other_root_fields)
+        << (retained_other_root_fields ? "" : retained_other_root_fields.error().message);
+    EXPECT_TRUE(std::ranges::contains(retained_other_root_fields->fields, leaf_field->record.id,
+                                      [](const auto& candidate) { return candidate.record.id; }))
+        << "The independently supported root B route must survive withdrawal of root A's relation";
+    EXPECT_TRUE(std::ranges::contains(after_root_withdrawal->eligible_hypotheses(), leaf_field->record.id))
+        << "The shared leaf-field proposition remains supported by its own native access evidence";
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    auto replayed_runtime = std::make_shared<RuntimeCore>();
+    const auto reopened = recode::runtime::api::ProjectFacade::open(replayed_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed = reopened_facade->query()->hypothesis_query();
+    EXPECT_FALSE(std::ranges::contains(replayed->eligible_hypotheses(), root_to_boundary.front()))
+        << "Reopen must retain the explicit withdrawal of root A's only call-context proof";
+    EXPECT_TRUE(std::ranges::contains(replayed->eligible_hypotheses(), leaf_field->record.id))
+        << "Reopen must preserve the independently supported leaf field";
+    const auto replayed_root_fields =
+        replayed->struct_fields(core::StructFieldQueryTarget{root_pointee}, field_options);
+    ASSERT_TRUE(replayed_root_fields) << (replayed_root_fields ? "" : replayed_root_fields.error().message);
+    EXPECT_FALSE(std::ranges::contains(replayed_root_fields->fields, leaf_field->record.id, [](const auto& candidate) {
+        return candidate.record.id;
+    })) << "Replayed root A query must not restore the withdrawn route";
+    const auto replayed_other_root_fields =
+        replayed->struct_fields(core::StructFieldQueryTarget{other_root_pointee}, other_caller_options);
+    ASSERT_TRUE(replayed_other_root_fields)
+        << (replayed_other_root_fields ? "" : replayed_other_root_fields.error().message);
+    EXPECT_TRUE(std::ranges::contains(replayed_other_root_fields->fields, leaf_field->record.id,
+                                      [](const auto& candidate) { return candidate.record.id; }))
+        << "Replayed root B query must keep the independently supported route";
+
+    const auto leaf_graph_activation = active_support_for(replayed, leaf_graph_id);
+    ASSERT_TRUE(leaf_graph_activation)
+        << "The leaf DFG must have a durable active owner recipe before its withdrawal can be tested";
+    const auto replayed_eligible_before_graph_withdrawal = replayed->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(replayed_eligible_before_graph_withdrawal, leaf_graph_id),
+              replayed_eligible_before_graph_withdrawal.end());
+    const std::vector<core::events::HypothesisEvent> withdraw_leaf_graph{
+        core::events::HypothesisSupportWithdrawal{*leaf_graph_activation}};
+    const auto graph_withdrawal_revision =
+        reopened_facade->publish_hypothesis_events(withdraw_leaf_graph, replayed->revision());
+    ASSERT_TRUE(graph_withdrawal_revision)
+        << (graph_withdrawal_revision ? "" : graph_withdrawal_revision.error().message);
+    const auto after_leaf_graph_withdrawal = reopened_facade->query()->hypothesis_query();
+    EXPECT_TRUE(after_leaf_graph_withdrawal->hypothesis(leaf_graph_id))
+        << "The withdrawn DFG stays in immutable history after losing current applicability";
+    EXPECT_FALSE(std::ranges::contains(after_leaf_graph_withdrawal->eligible_hypotheses(), leaf_graph_id))
+        << "The leaf DFG is no longer eligible when its final export support is withdrawn";
+    EXPECT_FALSE(std::ranges::contains(after_leaf_graph_withdrawal->eligible_hypotheses(), leaf_field->record.id))
+        << "The contextual leaf field cannot remain eligible without its exact DFG owner";
+    EXPECT_FALSE(
+        std::ranges::contains(after_leaf_graph_withdrawal->eligible_hypotheses(), middle_leaf_endpoints.front().id))
+        << "The call endpoint and SameType route must lose support when their callee graph owner disappears";
+    EXPECT_FALSE(std::ranges::contains(after_leaf_graph_withdrawal->eligible_hypotheses(), boundary_to_leaf.front()))
+        << "The callee-side SameType proposition cannot outlive its exact DFG owner";
+    const auto stale_leaf_fields = after_leaf_graph_withdrawal->struct_fields(
+        core::StructFieldQueryTarget{other_root_pointee}, other_caller_options);
+    ASSERT_TRUE(stale_leaf_fields) << (stale_leaf_fields ? "" : stale_leaf_fields.error().message);
+    EXPECT_FALSE(std::ranges::contains(stale_leaf_fields->fields, leaf_field->record.id, [](const auto& candidate) {
+        return candidate.record.id;
+    })) << "Neither caller may traverse to field evidence owned by the withdrawn leaf graph";
+    const auto pinned_fields_after_graph_withdrawal =
+        replayed->struct_fields(core::StructFieldQueryTarget{other_root_pointee}, other_caller_options);
+    ASSERT_TRUE(pinned_fields_after_graph_withdrawal)
+        << (pinned_fields_after_graph_withdrawal ? "" : pinned_fields_after_graph_withdrawal.error().message);
+    EXPECT_TRUE(std::ranges::contains(pinned_fields_after_graph_withdrawal->fields, leaf_field->record.id,
+                                      [](const auto& candidate) { return candidate.record.id; }))
+        << "The pinned pre-withdrawal view must retain the DFG and field support captured at its revision";
+
+    reopened_facade->close();
+    replayed_runtime->shutdown();
+    reopened_facade.reset();
+    replayed_runtime.reset();
+    auto owner_replay_runtime = std::make_shared<RuntimeCore>();
+    const auto owner_reopened = recode::runtime::api::ProjectFacade::open(owner_replay_runtime, config);
+    ASSERT_TRUE(owner_reopened) << (owner_reopened ? "" : owner_reopened.error().message);
+    auto owner_reopened_facade = std::move(*owner_reopened);
+    const auto owner_replayed = owner_reopened_facade->query()->hypothesis_query();
+    EXPECT_TRUE(owner_replayed->hypothesis(leaf_graph_id));
+    EXPECT_FALSE(std::ranges::contains(owner_replayed->eligible_hypotheses(), leaf_graph_id));
+    EXPECT_TRUE(owner_replayed->hypothesis(leaf_field->record.id));
+    EXPECT_FALSE(std::ranges::contains(owner_replayed->eligible_hypotheses(), leaf_field->record.id));
+    EXPECT_FALSE(std::ranges::contains(owner_replayed->eligible_hypotheses(), middle_leaf_endpoints.front().id));
+    EXPECT_FALSE(std::ranges::contains(owner_replayed->eligible_hypotheses(), boundary_to_leaf.front()));
+    const auto owner_replayed_fields =
+        owner_replayed->struct_fields(core::StructFieldQueryTarget{other_root_pointee}, other_caller_options);
+    ASSERT_TRUE(owner_replayed_fields) << (owner_replayed_fields ? "" : owner_replayed_fields.error().message);
+    EXPECT_FALSE(std::ranges::contains(owner_replayed_fields->fields, leaf_field->record.id,
+                                       [](const auto& candidate) { return candidate.record.id; }));
+
+    std::string report{"# Native F05 three-function field query\n\n"};
+    report += "| Query result | Evidence |\n|---|---|\n";
+    report += "| Native direct calls | root A -> middle -> leaf; root B -> middle -> leaf |\n";
+    report += "| Independently derived call contexts | 3 |\n";
+    report +=
+        "| SameType proof edges to the leaf | " + std::to_string(leaf_field_route->proof.relation_ids.size()) + " |\n";
+    report += "| Retained context sequence | root-to-middle x 2; middle-to-leaf x 2 |\n";
+    report += "| Leaf field | `+0x40`, width 4, type unknown |\n";
+    report += "| Composition query exposes leaf field | yes |\n";
+    report += "| Second caller reaches same leaf field through its own context | yes |\n";
+    report += "| Cross-caller starting-context substitution | rejected |\n";
+    report += "| Strict exact-context query exposes leaf field | no |\n";
+    report += "| Withdraw root A caller-side SameType proof | root A route removed |\n";
+    report += "| Withdrawn pinned snapshot retains root A route | yes |\n";
+    report += "| Root B route after root A withdrawal | retained |\n";
+    report += "| Shared leaf-field support after root A withdrawal | retained |\n";
+    report += "| Reopen preserves root A route withdrawal | yes |\n";
+    report += "| Reopen preserves root B route and shared field | yes |\n";
+    report += "| Withdraw leaf DFG export support | leaf graph owner ineligible |\n";
+    report += "| Leaf field and call endpoint after owner withdrawal | ineligible, records retained |\n";
+    report += "| Other root route after leaf owner withdrawal | absent |\n";
+    report += "| Pinned snapshot before owner withdrawal | original leaf field retained |\n";
+    report += "| Reopen preserves leaf graph owner withdrawal | yes |\n";
+    expect_project_report("f05-native-call-context-composition", report);
+
+    owner_reopened_facade->close();
+    owner_replay_runtime->shutdown();
+    owner_reopened_facade.reset();
+    owner_replay_runtime.reset();
     std::filesystem::remove_all(directory, filesystem_error);
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
@@ -2733,6 +3790,897 @@ TEST(ProjectRuntimeTest, HypothesisPublicationPinsAndReplaysAcrossReopen) {
     reopened_facade.reset();
     reopened_runtime.reset();
     std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies project preflight admits one exact partial aggregate recipe, rejects forged field membership before append,
+/// and reconstructs the active layout candidate from durable events after reopening.
+TEST(ProjectRuntimeTest, PartialAggregateRequiresExactFieldsAndReplays) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-partial-aggregate-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"partial-aggregate-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+    const auto root = core::SubjectRef{"type-root:project-aggregate"};
+    const auto scope = core::ScopeRef{"resource:project-aggregate"};
+    const auto first = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            root, 0x10U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    const auto second = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            root, 0x18U, 8U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    const auto first_recipe = core::DerivationRecord::create(first->id, "aggregate-field-source.v1:first", {}, scope);
+    const auto second_recipe =
+        core::DerivationRecord::create(second->id, "aggregate-field-source.v1:second", {}, scope);
+    const core::SupportActivationId first_activation{"aggregate-field:first"};
+    const core::SupportActivationId second_activation{"aggregate-field:second"};
+    const std::vector<core::events::HypothesisEvent> field_events{
+        *first,  first_recipe,  core::events::HypothesisSupportActivation{first_recipe.id, first_activation},
+        *second, second_recipe, core::events::HypothesisSupportActivation{second_recipe.id, second_activation}};
+    const auto seeded =
+        facade->publish_hypothesis_events(field_events, facade->query()->hypothesis_query()->revision());
+    ASSERT_TRUE(seeded) << (seeded ? "" : seeded.error().message);
+
+    const std::array fields{*first, *second};
+    const auto aggregate = core::create_partial_type_aggregate_hypothesis_record({root, fields, scope});
+    ASSERT_TRUE(aggregate);
+    const auto aggregate_recipe = core::create_type_aggregate_support_derivation({*aggregate, fields, {}});
+    ASSERT_TRUE(aggregate_recipe);
+
+    auto wrong_membership = aggregate->identity;
+    wrong_membership.required_references = {first->id};
+    const auto forged_aggregate = core::HypothesisRecord::create(std::move(wrong_membership));
+    const auto before_forged_append = facade->state().revision;
+    const std::vector<core::events::HypothesisEvent> forged_membership_batch{forged_aggregate};
+    const auto rejected_membership = facade->publish_hypothesis_events(forged_membership_batch, before_forged_append);
+    ASSERT_FALSE(rejected_membership);
+    EXPECT_EQ(facade->state().revision, before_forged_append);
+    EXPECT_FALSE(facade->query()->hypothesis_query()->hypothesis(forged_aggregate.id));
+
+    const auto forged_recipe =
+        core::DerivationRecord::create(aggregate->id, "aggregate-fields-forged.v1", {first->id}, scope);
+    const std::vector<core::events::HypothesisEvent> forged_batch{*aggregate, forged_recipe};
+    const auto rejected = facade->publish_hypothesis_events(forged_batch, before_forged_append);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(facade->state().revision, before_forged_append);
+    EXPECT_FALSE(facade->query()->hypothesis_query()->hypothesis(aggregate->id));
+
+    const core::SupportActivationId aggregate_activation{"aggregate-fields-active"};
+    const std::vector<core::events::HypothesisEvent> aggregate_events{
+        *aggregate, *aggregate_recipe,
+        core::events::HypothesisSupportActivation{aggregate_recipe->id, aggregate_activation}};
+    const auto published = facade->publish_hypothesis_events(aggregate_events, before_forged_append);
+    ASSERT_TRUE(published) << (published ? "" : published.error().message);
+    const auto supported = facade->query()->hypothesis_query();
+    ASSERT_TRUE(supported->hypothesis(aggregate->id));
+    const auto supported_ids = supported->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(supported_ids, aggregate->id), supported_ids.end());
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    auto reopened_runtime = std::make_shared<RuntimeCore>();
+    auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed = reopened_facade->query()->hypothesis_query();
+    EXPECT_EQ(replayed->revision(), *published);
+    EXPECT_TRUE(replayed->hypothesis(aggregate->id));
+    const auto replayed_eligible = replayed->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(replayed_eligible, aggregate->id), replayed_eligible.end());
+    reopened_facade->close();
+    reopened_runtime->shutdown();
+    reopened_facade.reset();
+    reopened_runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
+/// Verifies conflicts remain separate field propositions and the caller can publish either coherent partial subset.
+TEST(ProjectRuntimeTest, PartialAggregateExplicitlySelectsConflictingAlternatives) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-selected-aggregate-alternatives-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"selected-aggregate-alternatives-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    const core::SubjectRef root{"type-root:explicit-alternatives"};
+    const core::ScopeRef scope{"resource:explicit-alternatives"};
+    const auto narrow = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            root, 0x10U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    const auto wide = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            root, 0x10U, 8U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    const auto common = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            root, 0x20U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(narrow);
+    ASSERT_TRUE(wide);
+    ASSERT_TRUE(common);
+
+    /// Creates the record, zero-premise source recipe, and activation that make one synthetic field queryable.
+    /// @param field Exact immutable field alternative inserted into the project fixture.
+    /// @param suffix Unique fixture label used for both recipe and activation identity.
+    /// @return Ordered field, recipe, and activation events for one independent proof.
+    const auto add_support = [&](const core::HypothesisRecord& field, std::string suffix) {
+        const auto recipe =
+            core::DerivationRecord::create(field.id, "selected-alternative-field.v1:" + suffix, {}, scope);
+        return std::vector<core::events::HypothesisEvent>{
+            field, recipe,
+            core::events::HypothesisSupportActivation{recipe.id,
+                                                      core::SupportActivationId{"selected-alternative:" + suffix}}};
+    };
+    auto seed_events = add_support(*narrow, "narrow");
+    /// Appends one field's complete support proof to the shared seed batch without publishing a prefix.
+    /// @param field Exact immutable field alternative to add.
+    /// @param suffix Unique label passed through to its independent support recipe.
+    /// @return Nothing; extends the event batch before its single atomic project commit.
+    const auto append_events = [&](const core::HypothesisRecord& field, std::string suffix) {
+        auto events = add_support(field, std::move(suffix));
+        seed_events.insert(seed_events.end(), std::make_move_iterator(events.begin()),
+                           std::make_move_iterator(events.end()));
+    };
+    append_events(*wide, "wide");
+    append_events(*common, "common");
+    const auto seeded = facade->publish_hypothesis_events(seed_events, facade->state().revision);
+    ASSERT_TRUE(seeded) << (seeded ? "" : seeded.error().message);
+
+    // The default collect-all action still refuses to choose between contradictory widths on the user's behalf.
+    const auto unselected = facade->derive_and_publish_partial_struct_aggregate(root, scope, *seeded);
+    ASSERT_FALSE(unselected);
+    EXPECT_NE(unselected.error().message.find("Overlapping field observations"), std::string::npos);
+    EXPECT_EQ(facade->state().revision, *seeded);
+
+    const std::array narrow_selection{narrow->id, common->id};
+    const auto narrow_layout =
+        facade->derive_and_publish_partial_struct_aggregate(root, scope, *seeded, narrow_selection);
+    ASSERT_TRUE(narrow_layout) << (narrow_layout ? "" : narrow_layout.error().message);
+    EXPECT_EQ(narrow_layout->field_count, 2U);
+
+    const std::array wide_selection{wide->id, common->id};
+    const auto wide_layout =
+        facade->derive_and_publish_partial_struct_aggregate(root, scope, narrow_layout->revision, wide_selection);
+    ASSERT_TRUE(wide_layout) << (wide_layout ? "" : wide_layout.error().message);
+    EXPECT_EQ(wide_layout->field_count, 2U);
+    EXPECT_NE(narrow_layout->aggregate_id, wide_layout->aggregate_id);
+
+    const std::array overlap_selection{narrow->id, wide->id};
+    const std::array overlap_groups{
+        core::TypeAggregateUnionMemberGroup{std::vector<core::HypothesisId>{narrow->id, wide->id}}};
+    const auto explicit_union = facade->derive_and_publish_partial_struct_aggregate(root, scope, wide_layout->revision,
+                                                                                    overlap_selection, overlap_groups);
+    ASSERT_TRUE(explicit_union) << (explicit_union ? "" : explicit_union.error().message);
+    EXPECT_EQ(explicit_union->field_count, 2U);
+    EXPECT_NE(explicit_union->aggregate_id, narrow_layout->aggregate_id);
+    EXPECT_NE(explicit_union->aggregate_id, wide_layout->aggregate_id);
+    const auto union_record = facade->query()->hypothesis_query()->hypothesis(explicit_union->aggregate_id);
+    ASSERT_TRUE(union_record);
+    const auto union_payload = core::decode_type_aggregate_hypothesis_payload(union_record->identity.payload_key);
+    ASSERT_TRUE(union_payload);
+    ASSERT_EQ(union_payload->explicit_union_member_groups.size(), 1U);
+    EXPECT_EQ(union_payload->explicit_union_member_groups.front().field_hypothesis_ids.size(), 2U);
+
+    const auto query = facade->query()->hypothesis_query();
+    core::StructFieldQueryOptions field_options;
+    field_options.scope = scope;
+    field_options.limit = 16U;
+    const auto retained_fields = query->struct_fields(
+        core::StructFieldQueryTarget{core::TypeOccurrenceRef{root, core::TypeInterpretationLevel::pointee}},
+        field_options);
+    ASSERT_TRUE(retained_fields);
+    EXPECT_EQ(retained_fields->fields.size(), 3U)
+        << "Choosing a layout must not withdraw or merge the incompatible field hypotheses";
+    const auto eligible_fields = query->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(eligible_fields, narrow->id), eligible_fields.end());
+    EXPECT_NE(std::ranges::find(eligible_fields, wide->id), eligible_fields.end());
+
+    const std::array stale_selection{core::HypothesisId{"hyp-sha256-v1-absent-field"}};
+    const auto before_stale_choice = facade->state().revision;
+    EXPECT_FALSE(
+        facade->derive_and_publish_partial_struct_aggregate(root, scope, before_stale_choice, stale_selection));
+    EXPECT_EQ(facade->state().revision, before_stale_choice);
+    const std::array duplicate_selection{narrow->id, narrow->id};
+    EXPECT_FALSE(
+        facade->derive_and_publish_partial_struct_aggregate(root, scope, before_stale_choice, duplicate_selection));
+    EXPECT_EQ(facade->state().revision, before_stale_choice);
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
+/// Verifies three source-function fields can be published under one root through an exact SameType chain and replay.
+TEST(ProjectRuntimeTest, ThreeFunctionAggregateRequiresSameTypeRouteAndReplays) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-three-function-aggregate-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"three-function-aggregate-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    const core::SubjectRef root{"type-root:project-f05"};
+    const core::SubjectRef function_x{"function-entry:project-f05-X"};
+    const core::SubjectRef function_y{"function-entry:project-f05-Y"};
+    const core::SubjectRef function_z{"function-entry:project-f05-Z"};
+    const core::ScopeRef scope{"resource:project-f05"};
+    const auto field_x = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            function_x, 0x20U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    const auto field_y = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            function_y, 0x30U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    const auto field_z = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            function_z, 0x40U, 8U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(field_x);
+    ASSERT_TRUE(field_y);
+    ASSERT_TRUE(field_z);
+
+    /// Creates one exact pointee equality row for the F05 source-to-root proof chain.
+    /// @param left Stable source or bridge subject at the first edge endpoint.
+    /// @param right Stable source or bridge subject at the second edge endpoint.
+    /// @return Canonical unguarded relation in the fixture's shared resource scope.
+    const auto relation = [&](const core::SubjectRef& left, const core::SubjectRef& right) {
+        return core::create_same_type_hypothesis_record(
+            core::SameTypeHypothesisPayload{core::TypeOccurrenceRef{left, core::TypeInterpretationLevel::pointee},
+                                            core::TypeOccurrenceRef{right, core::TypeInterpretationLevel::pointee},
+                                            std::nullopt,
+                                            core::GuardPrecision::exact,
+                                            {}},
+            scope);
+    };
+    const auto root_to_x = relation(root, function_x);
+    const auto x_to_y = relation(function_x, function_y);
+    const auto y_to_z = relation(function_y, function_z);
+    const auto root_to_z = relation(root, function_z);
+    ASSERT_TRUE(root_to_x);
+    ASSERT_TRUE(x_to_y);
+    ASSERT_TRUE(y_to_z);
+    ASSERT_TRUE(root_to_z);
+
+    std::vector<core::events::HypothesisEvent> seed_events;
+    /// Adds one immutable record and its root recipe/activation to the fixture's ordered seed batch.
+    /// @param record Field or SameType proposition that will be read by the aggregate proof.
+    /// @param tag Unique activation retained for the full test lifetime.
+    const auto append_root_supported = [&](const core::HypothesisRecord& record, std::string tag) {
+        const auto recipe = core::DerivationRecord::create(record.id, "project-f05-root-support.v1:" + tag, {}, scope);
+        seed_events.emplace_back(record);
+        seed_events.emplace_back(recipe);
+        seed_events.emplace_back(
+            core::events::HypothesisSupportActivation{recipe.id, core::SupportActivationId{std::move(tag)}});
+    };
+    append_root_supported(*field_x, "field-x-active");
+    append_root_supported(*field_y, "field-y-active");
+    append_root_supported(*field_z, "field-z-active");
+    append_root_supported(*root_to_x, "root-x-active");
+    append_root_supported(*x_to_y, "x-y-active");
+    append_root_supported(*y_to_z, "y-z-active");
+    append_root_supported(*root_to_z, "root-z-alternative-active");
+    const auto seed_revision = facade->publish_hypothesis_events(seed_events, facade->state().revision);
+    ASSERT_TRUE(seed_revision) << (seed_revision ? "" : seed_revision.error().message);
+
+    const std::array fields{*field_x, *field_y, *field_z};
+    const auto aggregate = core::create_partial_type_aggregate_hypothesis_record({root, fields, scope});
+    ASSERT_TRUE(aggregate);
+
+    const auto before_attempt = facade->state().revision;
+    const auto missing_route_recipe =
+        core::DerivationRecord::create(aggregate->id, std::string{core::type_aggregate_same_type_fields_rule_version},
+                                       {field_x->id, field_y->id, field_z->id}, scope);
+    const std::vector<core::events::HypothesisEvent> forged_events{*aggregate, missing_route_recipe};
+    const auto rejected = facade->publish_hypothesis_events(forged_events, before_attempt);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(facade->state().revision, before_attempt);
+    EXPECT_FALSE(facade->query()->hypothesis_query()->hypothesis(aggregate->id));
+
+    const auto publication = facade->derive_and_publish_partial_struct_aggregate(root, scope, before_attempt);
+    ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
+    EXPECT_EQ(publication->aggregate_id, aggregate->id);
+    EXPECT_EQ(publication->field_count, 3U);
+    EXPECT_FALSE(publication->query_read_set_fingerprint.empty());
+    EXPECT_FALSE(publication->already_applied);
+    EXPECT_GE(publication->support_recipe_ids.size(), 2U);
+    const auto repeated_publication =
+        facade->derive_and_publish_partial_struct_aggregate(root, scope, publication->revision);
+    ASSERT_TRUE(repeated_publication) << (repeated_publication ? "" : repeated_publication.error().message);
+    EXPECT_TRUE(repeated_publication->already_applied);
+    EXPECT_EQ(repeated_publication->revision, publication->revision);
+    EXPECT_EQ(repeated_publication->support_recipe_ids, publication->support_recipe_ids);
+
+    const auto active_view = facade->query()->hypothesis_query();
+    const auto active_ids = active_view->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(active_ids, aggregate->id), active_ids.end());
+    for (const auto& recipe_id : publication->support_recipe_ids)
+        EXPECT_TRUE(active_view->derivation(recipe_id));
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    auto reopened_runtime = std::make_shared<RuntimeCore>();
+    auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed = reopened_facade->query()->hypothesis_query();
+    EXPECT_EQ(replayed->revision(), publication->revision);
+    const auto replayed_ids = replayed->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(replayed_ids, aggregate->id), replayed_ids.end());
+    for (const auto& recipe_id : publication->support_recipe_ids)
+        EXPECT_TRUE(replayed->derivation(recipe_id));
+    reopened_facade->close();
+    reopened_runtime->shutdown();
+    reopened_facade.reset();
+    reopened_runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
+/// Verifies the project publisher reads every page before committing one exact field-set aggregate.
+TEST(ProjectRuntimeTest, PartialAggregatePublisherCollectsAllFieldPages) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-aggregate-field-pages-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"aggregate-field-pages-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    const core::SubjectRef root{"aggregate-root:page-boundary"};
+    const core::ScopeRef scope{"resource:aggregate-field-pages-project"};
+    constexpr std::size_t field_count = 257U;
+    std::vector<core::events::HypothesisEvent> seed_events;
+    seed_events.reserve(field_count * 3U);
+    for (std::size_t index = 0U; index < field_count; ++index) {
+        // Two-byte spacing keeps every one-byte observation non-overlapping while crossing the 256-row page limit.
+        const auto field = core::create_struct_field_hypothesis_record(
+            core::StructFieldHypothesisPayload{root,
+                                               static_cast<std::uint64_t>(index * 2U),
+                                               1U,
+                                               std::nullopt,
+                                               std::nullopt,
+                                               core::GuardPrecision::exact,
+                                               {}},
+            scope);
+        ASSERT_TRUE(field) << (field ? "" : field.error().message);
+        const auto recipe =
+            core::DerivationRecord::create(field->id, "aggregate-page-fixture.v1:" + std::to_string(index), {}, scope);
+        const core::SupportActivationId activation{"aggregate-page-field:" + std::to_string(index)};
+        seed_events.emplace_back(*field);
+        seed_events.emplace_back(recipe);
+        seed_events.emplace_back(core::events::HypothesisSupportActivation{recipe.id, activation});
+    }
+
+    const auto seeded = facade->publish_hypothesis_events(seed_events, facade->state().revision);
+    ASSERT_TRUE(seeded) << (seeded ? "" : seeded.error().message);
+    const auto publication = facade->derive_and_publish_partial_struct_aggregate(root, scope, *seeded);
+    ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
+    EXPECT_EQ(publication->field_count, field_count);
+    EXPECT_EQ(publication->support_recipe_ids.size(), 1U);
+    const auto aggregate = facade->query()->hypothesis_query()->hypothesis(publication->aggregate_id);
+    ASSERT_TRUE(aggregate);
+    const auto payload = core::decode_type_aggregate_hypothesis_payload(aggregate->identity.payload_key);
+    ASSERT_TRUE(payload);
+    EXPECT_EQ(payload->field_hypothesis_ids.size(), field_count);
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
+/// Verifies complete union membership is current only for its enumerated alternatives and refreshes after expansion.
+TEST(ProjectRuntimeTest, CompleteAggregateBecomesStaleWhenNewFieldAppears) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-complete-aggregate-currentness-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"complete-aggregate-currentness-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    const core::SubjectRef root{"type-root:complete-currentness"};
+    const core::ScopeRef scope{"resource:complete-currentness"};
+    /// Creates and grounds one field candidate so the project query sees each declared interpretation as supported.
+    /// @param offset Byte offset for this fixture member; overlapping offsets model competing storage widths.
+    /// @param activation Stable assertion tag for the field's root support recipe.
+    /// @param storage_width_bytes Storage width in bytes; callers use distinct widths at one offset for alternatives.
+    /// @return Immutable field record or its validation error.
+    const auto append_field_support = [&](std::uint64_t offset, std::string activation,
+                                          std::uint32_t storage_width_bytes =
+                                              4U) -> core::Result<core::HypothesisRecord> {
+        auto field = core::create_struct_field_hypothesis_record(
+            core::StructFieldHypothesisPayload{
+                root, offset, storage_width_bytes, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+            scope);
+        if (!field)
+            return std::unexpected(field.error());
+        const auto recipe =
+            core::DerivationRecord::create(field->id, "complete-currentness-field.v1:" + activation, {}, scope);
+        std::vector<core::events::HypothesisEvent> events{
+            *field, recipe,
+            core::events::HypothesisSupportActivation{recipe.id, core::SupportActivationId{activation}}};
+        const auto published = facade->publish_hypothesis_events(events, facade->state().revision);
+        if (!published)
+            return std::unexpected(published.error());
+        return *field;
+    };
+    const auto narrow = append_field_support(0x08U, "complete-currentness:narrow", 4U);
+    ASSERT_TRUE(narrow) << (narrow ? "" : narrow.error().message);
+    const auto wide = append_field_support(0x08U, "complete-currentness:wide", 8U);
+    ASSERT_TRUE(wide) << (wide ? "" : wide.error().message);
+    const auto ordinary = append_field_support(0x10U, "complete-currentness:ordinary");
+    ASSERT_TRUE(ordinary) << (ordinary ? "" : ordinary.error().message);
+    const std::array initial_group_members{narrow->id, wide->id};
+    const std::array initial_groups{core::TypeAggregateUnionMemberGroup{
+        std::vector<core::HypothesisId>{initial_group_members.begin(), initial_group_members.end()}}};
+    const std::array initial_field_ids{narrow->id, wide->id, ordinary->id};
+
+    const auto partial = facade->derive_and_publish_partial_struct_aggregate(root, scope, facade->state().revision,
+                                                                             initial_field_ids, initial_groups);
+    ASSERT_TRUE(partial) << (partial ? "" : partial.error().message);
+    const auto complete =
+        facade->derive_and_publish_complete_struct_aggregate(root, scope, partial->revision, initial_groups);
+    ASSERT_TRUE(complete) << (complete ? "" : complete.error().message);
+    ASSERT_TRUE(complete->enumeration_fingerprint.has_value());
+    EXPECT_EQ(complete->completeness, core::TypeAggregateCompleteness::complete_enumeration);
+    EXPECT_NE(complete->aggregate_id, partial->aggregate_id);
+    const auto complete_record = facade->query()->hypothesis_query()->hypothesis(complete->aggregate_id);
+    ASSERT_TRUE(complete_record);
+    const auto complete_payload = core::decode_type_aggregate_hypothesis_payload(complete_record->identity.payload_key);
+    ASSERT_TRUE(complete_payload);
+    ASSERT_EQ(complete_payload->explicit_union_member_groups.size(), 1U);
+    EXPECT_EQ(complete_payload->enumeration_fingerprint, complete->enumeration_fingerprint);
+    const auto current = facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(current) << (current ? "" : current.error().message);
+    EXPECT_EQ(current->status, recode::runtime::project::StructAggregateCurrentnessStatus::current);
+    EXPECT_EQ(current->current_enumeration_fingerprint, complete->enumeration_fingerprint);
+
+    const auto new_alternative = append_field_support(0x08U, "complete-currentness:new-alternative", 2U);
+    ASSERT_TRUE(new_alternative) << (new_alternative ? "" : new_alternative.error().message);
+    const auto stale = facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(stale) << (stale ? "" : stale.error().message);
+    EXPECT_EQ(stale->status, recode::runtime::project::StructAggregateCurrentnessStatus::stale);
+    EXPECT_NE(stale->stored_enumeration_fingerprint, stale->current_enumeration_fingerprint);
+
+    const auto after_addition = facade->query()->hypothesis_query();
+    const auto eligible_after_addition = after_addition->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(eligible_after_addition, partial->aggregate_id), eligible_after_addition.end())
+        << "The old partial candidate remains a valid observation of the fields it originally contained.";
+    EXPECT_EQ(std::ranges::find(eligible_after_addition, complete->aggregate_id), eligible_after_addition.end())
+        << "A complete claim must lose support in the same publication that expands its member enumeration.";
+
+    const auto stale_record = after_addition->hypothesis(complete->aggregate_id);
+    ASSERT_TRUE(stale_record);
+    const auto stale_recipe = after_addition->derivation(complete->support_recipe_ids.front());
+    ASSERT_TRUE(stale_recipe);
+    const auto before_stale_reactivation = facade->state().revision;
+    const std::vector<core::events::HypothesisEvent> stale_reactivation{
+        *stale_record, *stale_recipe,
+        core::events::HypothesisSupportActivation{stale_recipe->id,
+                                                  core::SupportActivationId{"complete-currentness:stale-retry"}}};
+    const auto rejected_stale_reactivation =
+        facade->publish_hypothesis_events(stale_reactivation, before_stale_reactivation);
+    EXPECT_FALSE(rejected_stale_reactivation);
+    EXPECT_EQ(facade->state().revision, before_stale_reactivation)
+        << "A caller cannot reactivate an obsolete completeness proof by replaying its old membership token.";
+    const std::vector<core::events::HypothesisEvent> activation_only_stale_reactivation{
+        core::events::HypothesisSupportActivation{stale_recipe->id,
+                                                  core::SupportActivationId{"complete-currentness:activation-only"}}};
+    const auto rejected_activation_only_stale_reactivation =
+        facade->publish_hypothesis_events(activation_only_stale_reactivation, before_stale_reactivation);
+    EXPECT_FALSE(rejected_activation_only_stale_reactivation);
+    EXPECT_EQ(facade->state().revision, before_stale_reactivation)
+        << "An activation-only retry must also revalidate the complete aggregate's current membership.";
+
+    const std::array refreshed_group_members{narrow->id, wide->id, new_alternative->id};
+    const std::array refreshed_groups{core::TypeAggregateUnionMemberGroup{
+        std::vector<core::HypothesisId>{refreshed_group_members.begin(), refreshed_group_members.end()}}};
+    const auto refreshed =
+        facade->derive_and_publish_complete_struct_aggregate(root, scope, facade->state().revision, refreshed_groups);
+    ASSERT_TRUE(refreshed) << (refreshed ? "" : refreshed.error().message);
+    EXPECT_EQ(refreshed->field_count, 4U);
+    EXPECT_NE(refreshed->aggregate_id, complete->aggregate_id);
+    const auto refreshed_status = facade->struct_aggregate_currentness(refreshed->aggregate_id);
+    ASSERT_TRUE(refreshed_status);
+    EXPECT_EQ(refreshed_status->status, recode::runtime::project::StructAggregateCurrentnessStatus::current);
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    auto reopened_runtime = std::make_shared<RuntimeCore>();
+    auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed = reopened_facade->query()->hypothesis_query();
+    const auto replayed_eligible = replayed->eligible_hypotheses();
+    EXPECT_EQ(std::ranges::find(replayed_eligible, complete->aggregate_id), replayed_eligible.end());
+    EXPECT_NE(std::ranges::find(replayed_eligible, refreshed->aggregate_id), replayed_eligible.end());
+    const auto replayed_stale = reopened_facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(replayed_stale);
+    EXPECT_EQ(replayed_stale->status, recode::runtime::project::StructAggregateCurrentnessStatus::stale);
+    reopened_facade->close();
+    reopened_runtime->shutdown();
+    reopened_facade.reset();
+    reopened_runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
+/// Verifies unrelated SameType evidence does not stale a complete layout, while a new route to a field does.
+TEST(ProjectRuntimeTest, CompleteAggregateInvalidationTracksNewTypeReachability) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-complete-aggregate-relation-scope-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"complete-aggregate-relation-scope-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    const core::SubjectRef root{"type-root:relation-scope"};
+    const core::SubjectRef unrelated_left{"type-root:unrelated-left"};
+    const core::SubjectRef unrelated_right{"type-root:unrelated-right"};
+    const core::SubjectRef newly_reachable_bridge{"type-root:newly-reachable-bridge"};
+    const core::SubjectRef newly_reachable{"type-root:newly-reachable"};
+    const core::ScopeRef scope{"resource:complete-aggregate-relation-scope"};
+
+    /// Creates an unconditional field candidate with a durable root recipe for this project's pinned query.
+    /// @param subject Stable field-owner subject to publish.
+    /// @param offset Non-overlapping byte offset used to distinguish fixture members.
+    /// @param tag Unique activation tag retained for the lifetime of this test.
+    /// @return The immutable field record or the project publication error.
+    const auto publish_field = [&](const core::SubjectRef& subject, std::uint64_t offset,
+                                   std::string tag) -> core::Result<core::HypothesisRecord> {
+        auto field = core::create_struct_field_hypothesis_record(
+            core::StructFieldHypothesisPayload{
+                subject, offset, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+            scope);
+        if (!field)
+            return std::unexpected(field.error());
+        const auto recipe = core::DerivationRecord::create(field->id, "relation-scope-field.v1:" + tag, {}, scope);
+        const std::vector<core::events::HypothesisEvent> events{
+            *field, recipe, core::events::HypothesisSupportActivation{recipe.id, core::SupportActivationId{tag}}};
+        const auto published = facade->publish_hypothesis_events(events, facade->state().revision);
+        if (!published)
+            return std::unexpected(published.error());
+        return *field;
+    };
+
+    /// Creates a supported exact pointee equality that can extend the root's layout query when connected.
+    /// @param left Stable pointee subject on one side of the equality.
+    /// @param right Stable pointee subject on the other side of the equality.
+    /// @param tag Unique activation tag for this independent relation assertion.
+    /// @return The immutable relation record or the project publication error.
+    const auto publish_relation = [&](const core::SubjectRef& left, const core::SubjectRef& right,
+                                      std::string tag) -> core::Result<core::HypothesisRecord> {
+        auto relation = core::create_same_type_hypothesis_record(
+            core::SameTypeHypothesisPayload{core::TypeOccurrenceRef{left, core::TypeInterpretationLevel::pointee},
+                                            core::TypeOccurrenceRef{right, core::TypeInterpretationLevel::pointee},
+                                            std::nullopt,
+                                            core::GuardPrecision::exact,
+                                            {}},
+            scope);
+        if (!relation)
+            return std::unexpected(relation.error());
+        const auto recipe = core::DerivationRecord::create(relation->id, "relation-scope-type.v1:" + tag, {}, scope);
+        const std::vector<core::events::HypothesisEvent> events{
+            *relation, recipe, core::events::HypothesisSupportActivation{recipe.id, core::SupportActivationId{tag}}};
+        const auto published = facade->publish_hypothesis_events(events, facade->state().revision);
+        if (!published)
+            return std::unexpected(published.error());
+        return *relation;
+    };
+
+    const auto root_field = publish_field(root, 0x08U, "root-field");
+    ASSERT_TRUE(root_field) << (root_field ? "" : root_field.error().message);
+    const auto complete = facade->derive_and_publish_complete_struct_aggregate(root, scope, facade->state().revision);
+    ASSERT_TRUE(complete) << (complete ? "" : complete.error().message);
+
+    // A relation in the same scope but outside the root component cannot alter the enumerated member set.
+    const auto unrelated = publish_relation(unrelated_left, unrelated_right, "unrelated-edge");
+    ASSERT_TRUE(unrelated) << (unrelated ? "" : unrelated.error().message);
+    const auto after_unrelated = facade->query()->hypothesis_query();
+    const auto eligible_after_unrelated = after_unrelated->eligible_hypotheses();
+    EXPECT_NE(std::ranges::find(eligible_after_unrelated, complete->aggregate_id), eligible_after_unrelated.end());
+    const auto still_current = facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(still_current) << (still_current ? "" : still_current.error().message);
+    EXPECT_EQ(still_current->status, recode::runtime::project::StructAggregateCurrentnessStatus::current);
+
+    // The staged edge and field arrive together, so invalidation must close over both before append.
+    const auto new_field = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            newly_reachable, 0x10U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(new_field) << (new_field ? "" : new_field.error().message);
+    const auto new_field_recipe =
+        core::DerivationRecord::create(new_field->id, "relation-scope-field.v1:new", {}, scope);
+    auto first_route = core::create_same_type_hypothesis_record(
+        core::SameTypeHypothesisPayload{
+            core::TypeOccurrenceRef{root, core::TypeInterpretationLevel::pointee},
+            core::TypeOccurrenceRef{newly_reachable_bridge, core::TypeInterpretationLevel::pointee},
+            std::nullopt,
+            core::GuardPrecision::exact,
+            {}},
+        scope);
+    auto second_route = core::create_same_type_hypothesis_record(
+        core::SameTypeHypothesisPayload{
+            core::TypeOccurrenceRef{newly_reachable_bridge, core::TypeInterpretationLevel::pointee},
+            core::TypeOccurrenceRef{newly_reachable, core::TypeInterpretationLevel::pointee},
+            std::nullopt,
+            core::GuardPrecision::exact,
+            {}},
+        scope);
+    ASSERT_TRUE(first_route) << (first_route ? "" : first_route.error().message);
+    ASSERT_TRUE(second_route) << (second_route ? "" : second_route.error().message);
+    const auto first_route_recipe =
+        core::DerivationRecord::create(first_route->id, "relation-scope-type.v1:first-new", {}, scope);
+    const auto second_route_recipe =
+        core::DerivationRecord::create(second_route->id, "relation-scope-type.v1:second-new", {}, scope);
+    const std::vector<core::events::HypothesisEvent> expansion_events{
+        *new_field,
+        new_field_recipe,
+        core::events::HypothesisSupportActivation{new_field_recipe.id,
+                                                  core::SupportActivationId{"relation-scope:new-field"}},
+        *second_route,
+        second_route_recipe,
+        core::events::HypothesisSupportActivation{second_route_recipe.id,
+                                                  core::SupportActivationId{"relation-scope:new-second-edge"}},
+        *first_route,
+        first_route_recipe,
+        core::events::HypothesisSupportActivation{first_route_recipe.id,
+                                                  core::SupportActivationId{"relation-scope:new-first-edge"}}};
+    const auto expanded = facade->publish_hypothesis_events(expansion_events, facade->state().revision);
+    ASSERT_TRUE(expanded) << (expanded ? "" : expanded.error().message);
+
+    const auto after_expansion = facade->query()->hypothesis_query();
+    const auto eligible_after_expansion = after_expansion->eligible_hypotheses();
+    EXPECT_EQ(std::ranges::find(eligible_after_expansion, complete->aggregate_id), eligible_after_expansion.end())
+        << "A new exact SameType route that exposes a newly supported field must retire the old completeness proof.";
+    const auto stale = facade->struct_aggregate_currentness(complete->aggregate_id);
+    ASSERT_TRUE(stale) << (stale ? "" : stale.error().message);
+    EXPECT_EQ(stale->status, recode::runtime::project::StructAggregateCurrentnessStatus::stale);
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
+/// Verifies project publication rederives stable-subject field lifts before append and replays their proof intact.
+TEST(ProjectRuntimeTest, SameTypeFieldLiftRejectsForgedConclusionAndReplays) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-field-lift-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"field-lift-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    const core::ScopeRef scope{"resource:field-lift-project"};
+    const core::SubjectRef source_subject{"type-root:X"};
+    const core::SubjectRef nominated_subject{"type-root:T_ROOT"};
+    const core::StructFieldHypothesisPayload source_payload{
+        source_subject, 0x20U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}};
+    const auto source_field = core::create_struct_field_hypothesis_record(source_payload, scope);
+    const auto relation = core::create_same_type_hypothesis_record(
+        core::SameTypeHypothesisPayload{
+            core::TypeOccurrenceRef{source_subject, core::TypeInterpretationLevel::pointee},
+            core::TypeOccurrenceRef{nominated_subject, core::TypeInterpretationLevel::pointee}},
+        scope);
+    ASSERT_TRUE(source_field) << (source_field ? "" : source_field.error().message);
+    ASSERT_TRUE(relation) << (relation ? "" : relation.error().message);
+    const auto lift = core::derive_struct_field_same_type_lift(
+        core::StructFieldLiftEvidence{*source_field, *relation, nominated_subject});
+    ASSERT_TRUE(lift) << (lift ? "" : lift.error().message);
+
+    // Ground both premises before the lift so publication and replay see one ordered, self-contained proof batch.
+    std::vector<core::events::HypothesisEvent> events;
+    /// Appends a fixture proposition with one independent root proof and activation.
+    /// @param record Immutable source proposition to include in the current batch.
+    /// @param recipe Stable fixture recipe key for the independent source support.
+    /// @param activation Unique lifecycle tag retained by the replay assertions.
+    const auto append_root_support = [&](const core::HypothesisRecord& record, std::string recipe,
+                                         std::string activation) {
+        const auto derivation = core::DerivationRecord::create(record.id, std::move(recipe), {}, scope);
+        events.emplace_back(record);
+        events.emplace_back(derivation);
+        events.emplace_back(
+            core::events::HypothesisSupportActivation{derivation.id, core::SupportActivationId{std::move(activation)}});
+    };
+    append_root_support(*source_field, "fixture-field-source.v1", "field-source-active");
+    append_root_support(*relation, "fixture-type-binding.v1", "type-binding-active");
+    events.emplace_back(lift->hypothesis);
+    events.emplace_back(lift->derivation);
+    const core::SupportActivationId lift_activation{"field-lift-active"};
+    events.emplace_back(core::events::HypothesisSupportActivation{lift->derivation.id, lift_activation});
+
+    const auto initial = facade->query()->hypothesis_query();
+    const auto published = facade->publish_hypothesis_events(events, initial->revision());
+    ASSERT_TRUE(published) << (published ? "" : published.error().message);
+    const auto committed = facade->query()->hypothesis_query();
+    EXPECT_TRUE(std::ranges::contains(committed->eligible_hypotheses(), lift->hypothesis.id));
+    EXPECT_EQ(committed->active_activations_of(lift->derivation.id),
+              (std::vector<core::SupportActivationId>{lift_activation}));
+
+    // A conclusion with a changed offset must not enter durable history even when its rule cites real premises.
+    auto forged_payload = core::decode_struct_field_hypothesis_payload(lift->hypothesis.identity.payload_key);
+    ASSERT_TRUE(forged_payload) << (forged_payload ? "" : forged_payload.error().message);
+    forged_payload->byte_offset += 4U;
+    const auto forged = core::create_struct_field_hypothesis_record(*forged_payload, scope);
+    ASSERT_TRUE(forged) << (forged ? "" : forged.error().message);
+    const auto forged_recipe = core::DerivationRecord::create(
+        forged->id, std::string{core::struct_field_same_type_lift_rule_version}, lift->derivation.premises, scope);
+    const std::vector<core::events::HypothesisEvent> forged_events{*forged, forged_recipe};
+    const auto rejected = facade->publish_hypothesis_events(forged_events, *published);
+    ASSERT_FALSE(rejected) << "Project pre-append validation must rederive the full nominated field payload";
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::resource_mismatch);
+    EXPECT_EQ(facade->query()->hypothesis_query()->revision(), *published);
+    EXPECT_FALSE(facade->query()->hypothesis_query()->hypothesis(forged->id));
+
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+    auto reopened_runtime = std::make_shared<RuntimeCore>();
+    auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed = reopened_facade->query()->hypothesis_query();
+    EXPECT_EQ(replayed->revision(), *published);
+    EXPECT_TRUE(std::ranges::contains(replayed->eligible_hypotheses(), lift->hypothesis.id));
+    EXPECT_TRUE(replayed->derivation(lift->derivation.id));
+    EXPECT_EQ(replayed->active_activations_of(lift->derivation.id),
+              (std::vector<core::SupportActivationId>{lift_activation}));
+    EXPECT_FALSE(replayed->hypothesis(forged->id));
+
+    reopened_facade->close();
+    reopened_runtime->shutdown();
+    reopened_facade.reset();
+    reopened_runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
+}
+
+/// Verifies that a later direct field fact inherits an already active explicit type nomination atomically.
+TEST(ProjectRuntimeTest, NewlyPublishedFieldIsLiftedThroughExistingUserNomination) {
+    const auto directory = std::filesystem::temp_directory_path() / "recode-incremental-field-lift-project";
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory, filesystem_error);
+
+    ProjectConfig config;
+    config.id = core::ProjectId{"incremental-field-lift-project"};
+    config.directory = directory;
+    auto runtime = std::make_shared<RuntimeCore>();
+    auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto facade = std::move(*opened);
+
+    const core::ScopeRef scope{"resource:incremental-field-lift-project"};
+    const core::SubjectRef source_subject{"native-entry:pointer-slot-0"};
+    const auto named_subject = core::user_named_type_subject("IncrementalWidget");
+    ASSERT_TRUE(named_subject) << (named_subject ? "" : named_subject.error().message);
+    const auto first_field = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            source_subject, 0x10U, 4U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(first_field) << (first_field ? "" : first_field.error().message);
+    const auto first_support =
+        core::DerivationRecord::create(first_field->id, "fixture.native-entry-field.v1", {}, scope);
+    const auto before_first = facade->query()->hypothesis_query();
+    const std::vector<core::events::HypothesisEvent> first_events{
+        *first_field, first_support,
+        core::events::HypothesisSupportActivation{first_support.id, core::SupportActivationId{"first-field"}}};
+    const auto first_revision = facade->publish_hypothesis_events(first_events, before_first->revision());
+    ASSERT_TRUE(first_revision) << (first_revision ? "" : first_revision.error().message);
+
+    const auto nomination = facade->nominate_struct_fields(
+        first_field->id, "IncrementalWidget", core::OperationId{"incremental-widget-nomination"}, *first_revision);
+    ASSERT_TRUE(nomination) << (nomination ? "" : nomination.error().message);
+    ASSERT_EQ(nomination->type_subject, *named_subject);
+    ASSERT_EQ(nomination->lifted_field_count, 1U);
+
+    const auto later_field = core::create_struct_field_hypothesis_record(
+        core::StructFieldHypothesisPayload{
+            source_subject, 0x28U, 8U, std::nullopt, std::nullopt, core::GuardPrecision::exact, {}},
+        scope);
+    ASSERT_TRUE(later_field) << (later_field ? "" : later_field.error().message);
+    const auto later_support =
+        core::DerivationRecord::create(later_field->id, "fixture.native-entry-field.v1", {}, scope);
+    const auto before_later = facade->query()->hypothesis_query();
+    const std::vector<core::events::HypothesisEvent> later_events{
+        *later_field, later_support,
+        core::events::HypothesisSupportActivation{later_support.id, core::SupportActivationId{"later-field"}}};
+    const auto later_revision = facade->publish_hypothesis_events(later_events, before_later->revision());
+    ASSERT_TRUE(later_revision) << (later_revision ? "" : later_revision.error().message);
+    EXPECT_EQ(later_revision->value, before_later->revision().value + 6U)
+        << "The three source events and three lift events must share one ordered project commit";
+
+    const auto after_later = facade->query()->hypothesis_query();
+    core::StructFieldQueryOptions options;
+    options.scope = scope;
+    options.limit = 32U;
+    const auto fields = after_later->struct_fields(
+        core::StructFieldQueryTarget{core::TypeOccurrenceRef{*named_subject, core::TypeInterpretationLevel::pointee}},
+        options);
+    ASSERT_TRUE(fields) << (fields ? "" : fields.error().message);
+    const auto lifted_later_field = std::ranges::find_if(fields->fields, [](const auto& candidate) {
+        return candidate.payload.type_subject.value().starts_with(core::user_type_subject_prefix) &&
+               candidate.payload.byte_offset == 0x28U && candidate.payload.storage_width_bytes == 8U;
+    });
+    ASSERT_NE(lifted_later_field, fields->fields.end());
+    ASSERT_EQ(lifted_later_field->supports.size(), 1U);
+    EXPECT_TRUE(lifted_later_field->supports.front().derivation.recipe_key.starts_with(
+        core::struct_field_same_type_lift_rule_version));
+    EXPECT_TRUE(std::ranges::contains(lifted_later_field->supports.front().derivation.premises, later_field->id));
+    EXPECT_TRUE(std::ranges::contains(lifted_later_field->supports.front().derivation.premises,
+                                      nomination->same_type_hypothesis));
+
+    const auto lifted_field_id = lifted_later_field->record.id;
+    const auto lift_recipe_id = lifted_later_field->supports.front().derivation.id;
+    facade->close();
+    runtime->shutdown();
+    facade.reset();
+    runtime.reset();
+
+    auto reopened_runtime = std::make_shared<RuntimeCore>();
+    auto reopened = recode::runtime::api::ProjectFacade::open(reopened_runtime, config);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    auto reopened_facade = std::move(*reopened);
+    const auto replayed = reopened_facade->query()->hypothesis_query();
+    EXPECT_TRUE(std::ranges::contains(replayed->eligible_hypotheses(), later_field->id));
+    EXPECT_TRUE(std::ranges::contains(replayed->eligible_hypotheses(), lifted_field_id));
+    EXPECT_TRUE(replayed->derivation(lift_recipe_id));
+    EXPECT_FALSE(replayed->active_activations_of(lift_recipe_id).empty());
+
+    reopened_facade->close();
+    reopened_runtime->shutdown();
+    reopened_facade.reset();
+    reopened_runtime.reset();
+    std::filesystem::remove_all(directory, filesystem_error);
 }
 
 /// Verifies one candidate commit retains its exact CFG, DFG, DFG-owned branch condition, and supports after reopen.
